@@ -1858,6 +1858,8 @@ CLAIMED DF-W83, windows, 2026-12-21
 
 For win: codex/utility-reference at 2bcd81a59 is ready (DF-E129). Based on main through #972. #973 landed during the run and changes a separate rack helper. Warnings-as-errors build, 27 GUI, 5 export and 28 related suites all passed. All three keymaps match.
 
+QUESTION FOR WIN: DF-E108, Cut and Delete Track. With a silent change to a plug-in’s opaque patch, requirePluginState adds a device.loadState before track.delete. Two new checks failed as predicted. Undo restores the live patch to the running plug-in and the stored row, as SC-09 requires, leaving the patch change as the preceding Undo step. Combining the two writes in one transaction would restore the older patch. Putting only the newer patch in the inverse would break ADR-0030 (the project after Undo equals the log up to its head). May Cut and Delete retain a separate Undo for a genuine silent change on the removed tracks only? I propose limiting capture to those tracks and their descendants, leaving unrelated devices alone. I am fixing Copy and Duplicate with a private live snapshot and no capture write, and the mixed file drop as one edit. The drop reproduced 11 failures across immediate import, the worker and the prompt.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
