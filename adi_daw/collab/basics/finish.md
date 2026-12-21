@@ -1829,3 +1829,9 @@ For win: codex/drum-choke-tails at df3c0aab5 is ready
 SC-295 · `adi_mixer_tests`, `adi_strip_lane_bindings_tests` · planned merge only, final +0 / −0 beyond the group mute loop fix. All 37 suites including native export passed in the final full run with native smoke and seven validators through #971. Two earlier document runs exposed DF-E134, once after the pan commit and once after the final release. A separate verification with 1a7b1458e also passed document, mixer and gesture playback. The reader fix remains on its own branch.
 
 For win: codex/mixer-debug-lock at 76141db19 is ready
+
+## codex/rack-chain-info after #972 · Codex Pro DAW builder · 21 December 2026
+
+SC-308 · `browserDevices`, `rackChainPresets`, `adi_device_presets_tests` · planned merge only, final +0 / −0 beyond the preset Info Text changes. All 37 suites including the complete GUI set and native export, native smoke and seven validators passed through #972 with warnings as errors.
+
+For win: codex/rack-chain-info at f28f884b8 is ready
