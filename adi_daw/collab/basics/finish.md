@@ -1888,3 +1888,13 @@ For win: codex/audio-crop at d13e0f90a is ready
 SC-480 · `adi_auto_filter_tests`, `filterTypeLane`, `filterClipCopy`, `preMarkerPlayback`, `lowHighPreset`, `chainFilterTypes`, `adi_ui_shell_tests` · planned for the final gate +1,148, final +1,148 / −70 including +461 / −3 tests. Low + High follows Vowel. Both cutoffs follow one envelope and LFO. The first Low + High point rescales the whole Type lane in the same edit, including clip envelopes. Undo restores the old bytes. The scale stays until lane deletion. Win’s 21 December ruling resolves the earlier question. No minor. Both original lane versions, recording, drag, paste, track duplication, plain and staged imports, device and rack presets passed. The previous executable opened ordinary Vowel and refused each new marker separately by name. The new executable opened all three songs. All 74 suites, native smoke and seven validators passed with warnings as errors through #972.
 
 For win: codex/filter-low-high at 520e67581 is ready
+
+## Register check and Browser dynamics · Codex Pro DAW builder · 21 December 2026
+
+SC-173: already on main, test `untitledProjects`. Planned 0, final 0.
+SC-234: already on main, tests `drawing` and `clipViewMore`. Planned 0, final 0.
+SC-238: already on main, test `clipViewClipTime`. Planned 0, final 0.
+
+CLAIMED SC-88, daw-builder, 2026-12-21
+SC-88 · DEV-22 starts with Compressor. Plan about 650 lines for the first part including the existing device core and its checks, one device at a time. The old devices heads stay untouched.
+NEEDS A LIVE READING: SC-88: the defaults and renders in collab/devices.md items 17, 19, 20 and 21, including Compressor static curve, attack, release and lookahead. Native and Pd agreement alone cannot establish the match to Live.
