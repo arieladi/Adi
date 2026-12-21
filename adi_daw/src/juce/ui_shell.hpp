@@ -734,9 +734,11 @@ class AdiRootComponent final : public juce::Component,
     // The drop with Warp, edge fades and copy is prepared off the message thread and committed as
     // one undo step. `done` gives the first clip and track, or 0 and the reason for refusal.
     using MaterialDone = std::function<void(std::int64_t clip, std::int64_t track, const std::string &why)>;
+    // Empty on an audio-only drag. Called on the message thread before the single commit.
+    using AppendMidi = std::function<bool(std::vector<OpRequest> &)>;
     std::function<bool(const std::vector<std::pair<std::string, std::string>> &files,
                        std::int64_t track, std::int64_t pos, bool separate, const ImportChoices &,
-                       MaterialDone done)>
+                       AppendMidi, MaterialDone done)>
         importMaterial;
     // ADI's import prompt (E5): open while a drop waits for its choices; none otherwise.
     class ImportPrompt;
@@ -860,18 +862,18 @@ class AdiRootComponent final : public juce::Component,
     bool dropAudio(const std::string &utf8Path, std::int64_t track, std::int64_t pos, const std::string &name);
     // `lane`: dropped on an Arrangement lane, where an empty MIDI track becomes an audio track (SC-567).
     bool dropAudioPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false,
-                        bool lane = false);
+                        bool lane = false, const AppendMidi &appendMidi = {});
     bool dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                       std::int64_t track, std::int64_t position, bool separate);
+                       std::int64_t track, std::int64_t position, bool separate, std::vector<OpRequest> *audio = nullptr);
     std::int64_t midiClipForExport() const noexcept;
     // Several files dropped at once, each a (path, clip name): one after another on that track, or
     // with `separate` (Ctrl/Cmd held) the first there and each other on a new audio track of its own
     // (`adi::ui::dropAudio`). Each file is read and captured first; one undo step for them all.
     // The drop once the choices are known: the plain import when all are off, else the queue.
     bool dropWithChoices(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                         std::int64_t pos, bool separate, const ImportChoices &);
+                         std::int64_t pos, bool separate, const ImportChoices &, const AppendMidi &appendMidi = {});
     bool dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                        std::int64_t pos, bool separate, bool lane = false);
+                        std::int64_t pos, bool separate, bool lane = false, const AppendMidi &appendMidi = {});
     // SC-567: whether `track` takes content of the family `midi` names: one of that family, or an
     // empty one of the other, which changes kind (`kindChangeFor`).
     bool takesContent(std::int64_t track, bool midi) {
@@ -1481,13 +1483,13 @@ class AdiRootComponent final : public juce::Component,
     std::unique_ptr<ImportPrompt> importPrompt_;
     std::optional<std::string> importing_;
     bool landPlainDrop(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped);
+                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped, const AppendMidi &);
     bool landWhatRead(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped,
-                      const std::vector<std::pair<std::string, std::string>> &failed);
+                      const std::vector<std::pair<std::string, std::string>> &failed, const AppendMidi &);
     bool capturing_ = false; // SC-377
     bool dropPlain(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t pos,
-                   bool separate);
+                   bool separate, const AppendMidi &);
     void finishImport(std::int64_t first, std::int64_t onTrack, const std::string &why);
     MixViewProvider defaultMixProvider_;
     const MixViewProvider *mixProvider_ = &defaultMixProvider_;

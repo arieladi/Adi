@@ -5341,7 +5341,8 @@ bool AdiRootComponent::deleteTrack() {
     return true;
 }
 bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                                     std::int64_t track, std::int64_t position, bool separate) {
+                                     std::int64_t track, std::int64_t position, bool separate,
+                                     std::vector<OpRequest> *audio) {
     const auto current = view_.current();
     if (!current || files.empty())
         return fail("Choose a MIDI file to import.");
@@ -5378,6 +5379,28 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         auto existingDestinations = destinations.size();
         std::int64_t clearUntil = 0;
         auto tracks = current->tracks;
+        // DF-E108: the audio part of this drag is ready but not yet in the store.
+        // Reserve its new clips (including split survivors) and include new audio
+        // tracks when placing MIDI tracks ahead of the returns.
+        if (audio) {
+            for (const auto &request : *audio) {
+                const auto &p = request.payload;
+                if (request.opType == "track.create") {
+                    auto added = std::make_shared<engine::TrackNode>();
+                    added->id = p.at("id").get<std::int64_t>();
+                    added->kind = "audio";
+                    added->indexInParent = p.at("index").get<std::int64_t>();
+                    trackIds.reserve("tracks", added->id);
+                    tracks.push_back(std::move(added));
+                }
+                if (request.opType == "clip.create")
+                    ids.reserve("clips", p.at("id").get<std::int64_t>());
+                if (const auto changes = p.find("changes"); changes != p.end())
+                    for (const auto &row : *changes)
+                        if (row.at("table") == "clips")
+                            ids.reserve("clips", row.at("id").get<std::int64_t>());
+            }
+        }
         auto insertAfter = track;
         std::size_t fileIndex = 0;
         const auto forSong = recordingDefaultsFor(store, commands_.recordingDefaults());
@@ -5464,6 +5487,11 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
                          std::make_move_iterator(splice.requests.end()));
         }
         batch.insert(batch.begin(), kindChange->begin(), kindChange->end());
+        if (audio) {
+            audio->insert(audio->end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+            for (auto &request : *audio) request.label = "Import Audio and MIDI";
+            return true;
+        }
         batch.front().selBefore = session_.advisory();
         if (!edited(submitter_.commitPrepared(batch, [&](Store &destination, Actor) {
                 return OpJournal(destination).commit(batch, options);
@@ -5540,7 +5568,7 @@ bool AdiRootComponent::dropAudio(const std::string &utf8Path, std::int64_t track
     return dropAudioFiles({{utf8Path, name}}, track, pos, false);
 }
 bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64_t track, std::int64_t pos,
-                                     bool separate, bool lane) {
+                                     bool separate, bool lane, const AppendMidi &appendMidi) {
     if (paths.isEmpty())
         return false;
     std::vector<std::pair<std::string, std::string>> files;
@@ -5551,7 +5579,7 @@ bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64
         const auto utf8 = path.toStdString();
         files.emplace_back(utf8, media::pathUtf8(media::pathFromUtf8(utf8).stem()));
     }
-    return dropAudioFiles(files, track, pos, separate, lane);
+    return dropAudioFiles(files, track, pos, separate, lane, appendMidi);
 }
 bool AdiRootComponent::sampleInstrumentTarget(std::int64_t track) const {
     const auto current = view_.current();
@@ -5572,7 +5600,7 @@ bool AdiRootComponent::loadSampleAsInstrument(std::int64_t track, const std::fil
     return true;
 }
 bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                                      std::int64_t track, std::int64_t pos, bool separate, bool lane) {
+                                      std::int64_t track, std::int64_t pos, bool separate, bool lane, const AppendMidi &appendMidi) {
     // Where it lands is checked before anything is asked or read.
     const auto current = view_.current();
     if (!current)
@@ -5597,7 +5625,7 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     if (importMaterial && importAsks(commands_.settings())) {
         importPrompt_ = std::make_unique<ImportPrompt>(
             files.size(), last,
-            [this, files, track, pos, separate](std::optional<ImportChoices> answer, bool stopAsking) {
+            [this, files, track, pos, separate, appendMidi](std::optional<ImportChoices> answer, bool stopAsking) {
                 // The prompt goes once it is answered (deleted after its own click returns); the drop
                 // goes on with its choices.
                 if (importPrompt_) {
@@ -5620,7 +5648,7 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
                 std::string why;
                 const bool kept = keepImportChoices(commands_.writableSettings(), *answer, why,
                                                     juce::Time::currentTimeMillis() * 1000, stopAsking);
-                dropWithChoices(files, track, pos, separate, *answer);
+                dropWithChoices(files, track, pos, separate, *answer, appendMidi);
                 if (!kept) {
                     const auto warning = "The import's choices were used but not saved: " + why;
                     if (importing_)
@@ -5634,19 +5662,19 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
         importPrompt_->toFront(true);
         return true;
     }
-    return dropWithChoices(files, track, pos, separate, last);
+    return dropWithChoices(files, track, pos, separate, last, appendMidi);
 }
 bool AdiRootComponent::dropWithChoices(const std::vector<std::pair<std::string, std::string>> &files,
                                        std::int64_t track, std::int64_t pos, bool separate,
-                                       const ImportChoices &choices) {
+                                       const ImportChoices &choices, const AppendMidi &appendMidi) {
     if (!choices.any() || !importMaterial)
-        return dropPlain(files, track, pos, separate);
+        return dropPlain(files, track, pos, separate, appendMidi);
     if (files.empty())
         return fail("Drop an audio file.");
     importing_.emplace();
     say(files.size() == 1 ? "Importing " + files.front().second + "..."
                           : "Importing " + std::to_string(files.size()) + " audio files...");
-    const bool started = importMaterial(files, track, pos, separate, choices, [this](std::int64_t clip,
+    const bool started = importMaterial(files, track, pos, separate, choices, appendMidi, [this](std::int64_t clip,
                                                                                       std::int64_t on,
                                                                                       const std::string &why) {
         finishImport(clip, on, clip == 0 && why.empty() ? "The files were not imported." : why);
@@ -5686,7 +5714,7 @@ void AdiRootComponent::finishImport(std::int64_t first, std::int64_t onTrack, co
     dirty_.mark(DirtySet::Status);
 }
 bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::string>> &files,
-                                 std::int64_t track, std::int64_t pos, bool separate) {
+                                 std::int64_t track, std::int64_t pos, bool separate, const AppendMidi &appendMidi) {
     // The batch is built from the CURRENT cell.
     if (captureAudio) {
         // SC-377: the files are read (hashed, decoded) on the app's worker; the window stays alive, says
@@ -5698,7 +5726,7 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
                 unique.push_back(path);
         const auto generation = view_.generation();
         const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
-        const bool started = captureAudio(unique, [safe, files, track, pos, separate, unique, generation](
+        const bool started = captureAudio(unique, [safe, files, track, pos, separate, unique, generation, appendMidi](
                                                       std::vector<CapturedFile> captured, const std::string &why) {
             if (!safe)
                 return;
@@ -5729,7 +5757,7 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
                     file.import.media = {}; // a file dropped twice is captured, and imported, once
                 dropped.push_back(std::move(file));
             }
-            (void)safe->landWhatRead(files, track, pos, separate, std::move(dropped), failed);
+            (void)safe->landWhatRead(files, track, pos, separate, std::move(dropped), failed, appendMidi);
         });
         if (!started)
             return fail("The last drop is still being read.");
@@ -5765,11 +5793,11 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
         }
         dropped.push_back(std::move(file));
     }
-    return landWhatRead(files, track, pos, separate, std::move(dropped), failed);
+    return landWhatRead(files, track, pos, separate, std::move(dropped), failed, appendMidi);
 }
 bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
                                     std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped,
-                                    const std::vector<std::pair<std::string, std::string>> &failed) {
+                                    const std::vector<std::pair<std::string, std::string>> &failed, const AppendMidi &appendMidi) {
     // SC-389: what was read lands, one undo step; what was not is named, with why.
     const auto said = [&failed](std::size_t landed) {
         std::string line;
@@ -5785,10 +5813,16 @@ bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std
                                 : ". The other " + std::to_string(landed) + " came in.";
         return line;
     };
-    if (dropped.empty())
+    if (dropped.empty()) {
+        std::vector<OpRequest> batch;
+        if (appendMidi && appendMidi(batch)) {
+            if (!failed.empty()) say(said(1));
+            return true;
+        }
         return failed.empty() ? fail("Drop an audio file.") : fail(said(0));
+    }
     const auto landed = dropped.size();
-    if (!landPlainDrop(files, track, pos, separate, std::move(dropped)))
+    if (!landPlainDrop(files, track, pos, separate, std::move(dropped), appendMidi))
         return false;
     if (!failed.empty())
         say(said(landed));
@@ -5796,7 +5830,7 @@ bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std
 }
 bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, std::string>> &files,
                                      std::int64_t track, std::int64_t pos, bool separate,
-                                     std::vector<DroppedAudio> dropped) {
+                                     std::vector<DroppedAudio> dropped, const AppendMidi &appendMidi) {
     (void)files;
     if (!view_.current())
         return fail("Dropping audio needs an open project.");
@@ -5823,6 +5857,12 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                                    &forSong, &submitter_.store(), editRate());
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
+    // As with unreadable audio (SC-389), keep a good file if its companion failed.
+    std::string midiWarning;
+    const auto finishBatch = [&](auto &requests) {
+        if (appendMidi && !appendMidi(requests))
+            midiWarning = error_;
+    };
     if (track != 0) {
         // SC-567: an empty MIDI track becomes an audio track in the drop's own batch.
         auto change = kindChangeFor(submitter_.store(), *view_.current(), track, false, edit.ops.front().label.c_str());
@@ -5839,14 +5879,18 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                 request.label = edit.ops.front().label;
             cleared.requests.insert(cleared.requests.end(), std::make_move_iterator(edit.ops.begin()),
                                     std::make_move_iterator(edit.ops.end()));
+            finishBatch(cleared.requests);
             if (!commitEdit(std::move(cleared)))
                 return false;
-        } else if (!submitEdits(std::move(edit.ops))) {
-            return false;
+        } else {
+            finishBatch(edit.ops);
+            if (!submitEdits(std::move(edit.ops))) return false;
         }
-    } else if (!submitEdits(std::move(edit.ops))) {
-        return false;
+    } else {
+        finishBatch(edit.ops);
+        if (!submitEdits(std::move(edit.ops))) return false;
     }
+    if (!midiWarning.empty()) say(midiWarning);
     // The first clip selected, as a click on it selects it: its track, and its time.
     auto &sel = arrangement.geometry.selection;
     sel.track = edit.select;

@@ -12824,9 +12824,17 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
     const bool onMidi = track != nullptr && isMidiTrack(*track);
     const auto at = audioDropTick(x);
     const bool separate = juce::ModifierKeys::currentModifiers.isCommandDown();
-    if (!audio.isEmpty())
-        view.root.dropAudioPaths(audio, !midi.empty() && onMidi ? 0 : on, at, separate, true);
+    if (audio.isEmpty()) {
+        view.root.dropMidiFiles(midi, on, at, separate);
+        return;
+    }
+    // Let the audio prompt and worker finish before publishing either half.
+    AdiRootComponent::AppendMidi appendMidi;
     if (!midi.empty())
-        view.root.dropMidiFiles(midi, !audio.isEmpty() && !onMidi ? 0 : on, at, separate);
+        appendMidi = [owner = juce::Component::SafePointer<AdiRootComponent>(&view.root),
+                      filesToAdd = std::move(midi), target = onMidi ? on : 0, at, separate](auto &batch) {
+            return owner && owner->dropMidiFiles(filesToAdd, target, at, separate, batch.empty() ? nullptr : &batch);
+        };
+    view.root.dropAudioPaths(audio, appendMidi && onMidi ? 0 : on, at, separate, true, appendMidi);
 }
 } // namespace adi::ui

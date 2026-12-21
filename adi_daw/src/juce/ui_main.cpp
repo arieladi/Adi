@@ -3446,7 +3446,8 @@ class AdiApplication final : public juce::JUCEApplication,
         // only, as one undo step (stale when the project moved meanwhile).
         root->importMaterial = [this](const std::vector<std::pair<std::string, std::string>> &files,
                                       std::int64_t track, std::int64_t pos, bool separate,
-                                      const ImportChoices &choices, AdiRootComponent::MaterialDone done) {
+                                      const ImportChoices &choices, AdiRootComponent::AppendMidi appendMidi,
+                                      AdiRootComponent::MaterialDone done) {
             if (importing_ && importing_->load())
                 return false;
             const auto now = juce::Time::currentTimeMillis() * 1000;
@@ -3471,15 +3472,19 @@ class AdiApplication final : public juce::JUCEApplication,
             // pointer, never by an address a later document could reuse.
             const auto installed = installGeneration_;
             const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
-            import_ = std::thread([this, job = std::move(job), finished = std::move(done), installed, asker, running = importing_,
+            import_ = std::thread([this, job = std::move(job), finished = std::move(done), installed, asker, appendMidi, running = importing_,
                                    stop = importStop_.get_token()] {
                 auto prepared =
                     std::make_shared<adi::clip_edit::MaterialEdit>(ProjectDocument::prepareMaterialBatch(job, stop));
                 running->store(false);
-                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared] {
+                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared, appendMidi] {
                     if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
                         asker == nullptr || asker.getComponent() != root_ || !document_)
                         return;
+                    if (prepared->edit.ok && appendMidi && !appendMidi(prepared->edit.requests)) {
+                        finished(0, 0, asker->error());
+                        return;
+                    }
                     const bool committed = document_->commitMaterialBatch(*prepared, job);
                     if (committed && !document_->synchronise())
                         report(document_->error());
