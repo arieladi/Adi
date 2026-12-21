@@ -2010,6 +2010,18 @@ Windows MSVC Debug with warnings as errors. All 27 GUI suites, five export probe
 
 For win: review of codex/mixed-undo at 4d4d3aa5c: LAND AFTER FIXES (Finding 1, Medium, Copy on import drops a good WAV when the accompanying MIDI file is damaged)
 
+DF-W32 and DF-E96(b) · codex/strip-readouts at a09018e62
+
+**Finding 1, Low.** With both views visible and a peak of 1.0 displayed, play a shorter 0.875 burst followed by silence between display frames. Click the column’s Peak Level reset after the burst but before the next frame. On the next silent frame I measured 0.875 on the display with 0.0 at the meter. A later 0.25 peak could not replace it. The reset should leave zero until the next signal, then hold 0.25.
+
+The click at src/juce/ui_mixer.cpp:363 clears the visual value and saved track entry. The unread scalar peak survives. MixerPeakFrame::read at line 621 takes it on the next frame, and line 812 writes it back. Discard the strip’s pending scalar hold on the explicit click when its meter is bound, leaving channel peaks available for the two moving meters. Add the burst, silence, click and lower burst to mixerHeldPeaks. The existing reset check clicks after a frame has already consumed the burst.
+
+With the product changes disabled and the tests untouched, four strip readout checks failed (transient, two views, allocation and spoken title), four channel checks failed across float and double and both stale-title checks failed. Restored results were 258/258, 100/100 and 198/198. Extra title checks passed after Undo, Redo and reopening, both adding a new volume curve and removing a captured one. The stored track name stayed unchanged. DF-E96(a) was outside this review.
+
+Windows MSVC Debug with warnings as errors. All 27 GUI suites, five export probes, three PC keymaps and native application smoke passed. The ready line gave a count for related suites. I selected and ran these 15, all passing (adi_strip_meter_tests, adi_mixer_tests, adi_group_summing_tests, adi_freeze_capture_tests, adi_freeze_fingerprint_tests, adi_freeze_commands_tests, adi_freeze_group_tests, adi_gain_stage_tests, adi_clip_properties_tests, adi_clip_playback_tests, adi_snapshots_tests, adi_snapshot_audio_tests, adi_automation_snapshot_tests, adi_automation_tests, adi_curves_tests). Used a controlled display clock and audio blocks. No Mac, Linux or live hardware run.
+
+For win: review of codex/strip-readouts at a09018e62: LAND AFTER FIXES (Finding 1, Low, a peak from before a click can refill the reset Peak Level display in silence)
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
