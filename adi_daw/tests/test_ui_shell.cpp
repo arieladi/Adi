@@ -8314,6 +8314,14 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             root.devices.submit = [&](const std::string &op, Payload payload) {
                 return document->deviceAction(op, std::move(payload));
             };
+            const auto infoAction = [](const juce::PopupMenu &menu) -> std::function<void()> {
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+                    const auto &item = it.getItem();
+                    if (item.text == "Edit Info Text" && item.isEnabled)
+                        return item.action;
+                }
+                return {};
+            };
             const auto own = chainMenu();
             bool hasSave = false, hasPalette = false;
             for (juce::PopupMenu::MenuItemIterator it(own); it.next();) {
@@ -8321,6 +8329,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                 if (it.getItem().customComponent) hasPalette = true;
             }
             auto &db = document->store().db();
+            if (!db.tableExists("object_info")) {
+                check(!infoAction(own), "SC-308: a plain project has no chain Info Text command");
+                std::ifstream infoSchema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                                         "docs/format/pending/info-text-1.41.sql");
+                check(static_cast<bool>(infoSchema), "SC-308: read the shared Info Text step");
+                db.exec(std::string{std::istreambuf_iterator<char>(infoSchema), std::istreambuf_iterator<char>()});
+            }
             if (!db.tableExists("device_chain_colors")) {
                 check(hasSave && !hasPalette, "SC-308: chain presets work before the colour step is enabled");
                 std::ifstream staged(ADI_CHAIN_COLOR_SCHEMA);
@@ -8337,6 +8352,40 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             const auto picked = [&] { return db.execAndGet(
                 "SELECT count(*) FROM device_chain_colors WHERE chain_id=909 AND color=0").getInt() == 1; };
             check(picked(), "SC-308: the rack chain menu assigns the first palette colour");
+            const auto editInfo = infoAction(chainMenu());
+            check(static_cast<bool>(editInfo), "SC-308: a rack chain offers Edit Info Text");
+            if (editInfo) {
+                editInfo();
+                auto *editor = dynamic_cast<juce::TextEditor *>(root.findChildWithID("objectInfo"));
+                check(editor && editor->isVisible() && editor->getText().isEmpty(),
+                      "SC-308: edit the chain in the shared Info View");
+                if (editor && editor->isVisible()) {
+                    editor->setText("Bright parallel");
+                    editor->onFocusLost();
+                    refresh();
+                    const auto noteCount = [&] { return db.execAndGet(
+                        "SELECT count(*) FROM object_info WHERE kind='chain' AND chain_id=909 AND text='Bright parallel'").getInt(); };
+                    check(noteCount() == 1, "SC-308: Info Text belongs to the selected chain");
+                    if (auto again = infoAction(chainMenu())) again();
+                    check(editor->isVisible() && editor->getText() == "Bright parallel",
+                          "SC-308: reopen the chain's own text");
+                    editor->onEscapeKey();
+                    if (noteCount() == 1)
+                        check(root.command(AppCommands::Undo) && !noteCount() && picked(),
+                              "SC-308: Undo removes only the note and keeps the chain colour");
+                    refresh();
+                }
+            }
+            std::vector<OpRequest> annotated(3);
+            annotated[0].opType = "device.insert";
+            annotated[0].payload = {{"id", 910}, {"chain", 909}, {"name", "Inside"}, {"rack", true},
+                                    {"rackKind", "audio_effect"}};
+            annotated[1].opType = annotated[2].opType = "info.setText";
+            annotated[1].payload = {{"kind", "chain"}, {"id", 909}, {"text", "Bright parallel"}};
+            annotated[2].payload = {{"kind", "device"}, {"id", 910}, {"text", "Inside the chain"}};
+            const bool hasNotes = document->ops().submit(std::move(annotated)).ok && document->synchronise();
+            check(hasNotes, "SC-308: add separate notes to a chain and a child rack");
+            refresh();
             const auto toSave = chainMenu();
             for (juce::PopupMenu::MenuItemIterator it(toSave); it.next();)
                 if (it.getItem().text.startsWith("Save Preset") && it.getItem().action) it.getItem().action();
@@ -8345,6 +8394,13 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                 return row.savedPreset && row.savedPreset->path == saved;
             });
             const bool listedPreset = entry != browser.rows().end();
+            if (listedPreset) {
+                std::ifstream input(saved, std::ios::binary);
+                const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+                check(contents.find("Bright parallel") != std::string::npos &&
+                          contents.find("Inside the chain") != std::string::npos,
+                      "SC-308: the saved chain preset contains both Info Text values");
+            }
             browser.loadDevicePreset = [&](const std::filesystem::path &file) {
                 return document->loadDevicePreset(preset::read(file), track, id) == id;
             };
@@ -8352,7 +8408,15 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             refresh();
             check(recalled && db.execAndGet("SELECT count(*) FROM device_chain_colors WHERE color=0").getInt() == 2,
                   "SC-308: save a coloured chain and recall it from the Browser under Audio Effect Rack");
-            if (recalled) check(root.command(AppCommands::Undo) && picked(), "SC-308: Undo only the recalled chain");
+            const auto pairs = [&] { return db.execAndGet(
+                "SELECT count(*) FROM device_chains c JOIN devices d ON d.chain_id=c.id "
+                "JOIN object_info a ON a.chain_id=c.id JOIN object_info b ON b.device_id=d.id "
+                "WHERE c.name='Bright' AND a.text='Bright parallel' AND b.text='Inside the chain'").getInt(); };
+            check(recalled && pairs() == 2, "SC-308: Browser recall attaches the notes to the new chain and child");
+            if (recalled) check(root.command(AppCommands::Undo) && picked() && pairs() == 1,
+                                "SC-308: Undo removes only the recalled chain and its notes");
+            if (hasNotes) check(root.command(AppCommands::Undo) && picked() && pairs() == 0,
+                                "SC-308: remove the original notes and child");
             browser.setDevicePresets({});
             browser.loadDevicePreset = {};
             root.devices.submit = {};
@@ -43571,6 +43635,119 @@ void overriddenEnvelopeDashed(AppCommands &commands, const std::filesystem::path
     document->release();
 }
 
+void controlBarScale(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "scale-controls.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "scale-controls.adi", true, {}, error);
+    check(document != nullptr, "SC-362: a Set for Scale Mode");
+    if (!document)
+        return;
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/scale-mode-1.39.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    OpRequest make;
+    make.opType = "clip.create";
+    make.payload = {{"id", 52}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(make).ok && document->synchronise(), "SC-362: create a MIDI clip");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "scale-controls");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1920, 900);
+    auto &selection = root.arrangement.geometry.selection;
+    selection.track = 2;
+    selection.clip = 52;
+    root.publishSelection();
+    root.frame();
+    auto &bar = root.transport;
+    check(bar.scaleMode.isVisible() && bar.scaleMode.getToggleState() && bar.scaleRoot.text == "C" &&
+              bar.scaleName.text == "Major" && bar.quantize.getRight() <= bar.scaleMode.getX() &&
+              bar.scaleMode.getRight() <= bar.scaleRoot.getX() && bar.scaleRoot.getRight() <= bar.scaleName.getX() &&
+              bar.scaleName.getRight() <= bar.follow.getX(), "SC-362: active C Major between Quantization and Follow");
+    check(bar.scaleMenu(true).getNumItems() == 12 && bar.scaleMenu(false).getNumItems() == 35 &&
+              bar.changeScale(true, 3, 2), "SC-362: twelve roots and 35 scales, choose D sharp Dorian");
+    root.frame();
+    const auto read = engine::readClipDetails(document->store(), 52, false);
+    check(read.clip && read.clip->scale.local && read.clip->scale.root == 3 && read.clip->scale.id == "dorian" &&
+              bar.scaleRoot.text == "D#/Eb" && bar.scaleName.text == "Dorian" && root.clipView.notes.highlightScale,
+          "SC-362: the selection follows the bar and Highlight Scale starts on");
+    allocations = 0;
+    audit = true;
+    for (int i = 0; i < 100; ++i)
+        bar.refreshScale();
+    audit = false;
+    check(allocations == 0, "SC-362: unchanged scale controls allocate nothing on a frame");
+    bar.scaleMode.onClick();
+    root.frame();
+    check(!bar.scaleMode.getToggleState() && !bar.scaleRoot.isEnabled() && !bar.scaleName.isEnabled() &&
+              bar.scaleRoot.isVisible() && bar.scaleName.isVisible() && bar.scaleRoot.text == "D#/Eb" &&
+              bar.scaleName.text == "Dorian" && root.clipView.scaleFoldBox().isEmpty(),
+          "SC-362: switching off keeps both choices visible and dimmed and hides the editor's Scale button");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-362: undo both scale changes together");
+    root.frame();
+    check(bar.scaleMode.getToggleState() && bar.scaleName.isEnabled() && root.current()->scaleMode->enabled,
+          "SC-362: one Undo restores the Set and clip together");
+}
+
+void timeRulerMenu(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "ruler-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "ruler-format.adi", true, {}, error);
+    check(document != nullptr, "SC-361: new Set for the time ruler");
+    if (!document)
+        return;
+    auto content = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+        commands, document->views(), document->sessionState(), "ruler-format");
+    AdiWindow window(std::move(content), commands, false);
+    window.setSize(1440, 900);
+    auto &root = window.root();
+    root.afterEdit = [&] { document->synchronise(); };
+    root.frame();
+    const auto choice = [&](int selected, bool enabled, int choose) {
+        auto *barMenu = window.menu();
+        if (!barMenu)
+            return false;
+        const auto options = barMenu->getMenuForIndex(barMenu->getMenuBarNames().indexOf("Options"), "Options");
+        int previous = 0;
+        for (juce::PopupMenu::MenuItemIterator it(options); it.next();) {
+            const auto &menu = it.getItem();
+            if (menu.text != "Time Ruler Format" || !menu.subMenu) {
+                previous = menu.itemID;
+                continue;
+            }
+            if (previous != AppCommands::FixedGrid || menu.isEnabled != enabled)
+                return false;
+            const juce::StringArray names{"Time", "24 fps (Film)", "25 fps (PAL)", "30 fps",
+                                          "29.97 fps (Drop Frame / NTSC-TV)", "29.97 fps (Non-Drop / NTSC)"};
+            int i = 0;
+            for (juce::PopupMenu::MenuItemIterator entry(*menu.subMenu); entry.next(); ++i) {
+                const auto &item = entry.getItem();
+                if (i >= names.size() || item.text != names[i] || item.isEnabled != enabled ||
+                    item.isTicked != (i == selected))
+                    return false;
+                if (i == choose && enabled && item.action)
+                    item.action();
+            }
+            return i == names.size();
+        }
+        return false;
+    };
+    check(choice(0, false, -1), "SC-361: the released schema leaves the six formats in order and disabled");
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/time-ruler-1.38.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    check(root.setTempoChange(0, "90") && document->synchronise(), "SC-361: 90 BPM for the 10.667 second mark");
+    root.frame();
+    root.arrangement.placeInsertMarker(4 * textproj::kWhole);
+    check(root.selectionText().contains("5.1.1 (Time: 0:10:667)") && choice(0, true, 5),
+          "SC-361: Time for a fresh Set, then choose Non-Drop");
+    root.frame();
+    check(choice(5, true, -1) && root.selectionText().contains("5.1.1 (Time: 00:00:10:20)"),
+          "SC-361: only the elapsed part of the status changes");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-361: Undo the ruler choice");
+    root.frame();
+    check(choice(0, true, -1), "SC-361: Time is ticked again after Undo");
+}
+
 void lockEnvelopes(const std::filesystem::path &parent) {
     const auto dir = parent / "lock-envelopes";
     std::filesystem::create_directories(dir);
@@ -51372,9 +51549,9 @@ int main(int argc, char **argv) {
               "the Mac's menu bar: File, Edit, Create, View, Options, Navigate, Help");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0, 0},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, then "
               "Solo in Place (§18.6) and Accessibility (§40.1.3)");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles,
@@ -51393,10 +51570,10 @@ int main(int argc, char **argv) {
               "Collect and Export after them, then audio/video and MIDI clip export. It ends with Quit [P:export#1]");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0, 0, 0,
                                                    C::Settings},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, Solo in "
               "Place (§18.6), Accessibility (§40.1.3), then Settings off the Mac "
               "(§2.3)");
 #endif
@@ -54595,6 +54772,8 @@ int main(int argc, char **argv) {
     trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
     trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
+    trace("controlBarScale", [&] { controlBarScale(temp.path()); });
+    trace("timeRulerMenu", [&] { timeRulerMenu(temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
