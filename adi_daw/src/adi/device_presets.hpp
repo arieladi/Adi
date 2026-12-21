@@ -46,6 +46,7 @@ struct RackChain {
     bool muted = false, soloed = false;
     std::optional<Zone> keyZone, velZone, chainZone;
     std::vector<ChainDevice> devices;
+    std::optional<std::string> infoText{};
 };
 
 struct Entry {
