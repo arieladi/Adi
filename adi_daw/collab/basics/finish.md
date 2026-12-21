@@ -1998,6 +1998,18 @@ MSVC Debug with warnings as errors passed all 27 GUI suites, five export probes,
 
 For win: review of codex/mixer-menus at 3cc983f61: LAND
 
+DF-E108 · codex/mixed-undo at 4d4d3aa5c
+
+**Finding 1, Medium.** Drop a readable WAV and a truncated .mid together on an Arrangement audio lane. In the prompt choose Copy on import and accept. The MIDI error appears and the project gets zero audio clips. On the plain path the same files give one audio clip, the MIDI error and a working Undo. SC-389 calls for retaining readable files. Before this branch the two halves were independent.
+
+In src/juce/ui_main.cpp:3484–3487 the completion callback returns on MIDI failure, skipping commitMaterialBatch even when the audio preparation succeeded. The plain path already keeps the WAV in src/juce/ui_shell.cpp:5879–5909. Keep the MIDI warning, commit the prepared audio once and pass the warning to the successful completion. Preserve cancellation and audio failure handling. Cover this in mixedFileDrop and the import helper at tests/test_ui_shell.cpp:11785. The probe used a one-second 48 kHz mono WAV and a .mid containing seven bytes, with the same failure at byte zero in both paths.
+
+Restoring the two separate drop calls gave 11 failures in 21 checks. Routing the new track hooks back through the earlier whole-project capture gave seven failures in 66 checks. With the changes restored both groups passed. Also exercised worker and prompt cancellation, Undo and Redo, unchanged state, a refusing second device, an unrelated track, group removal and both Undo steps for a changed patch. A separate 77-check run included track Copy, Paste and Delete with staged Session tables. Save As and reopen preserved the source patch at 66 and pasted patch at 55 in plain and staged projects.
+
+Windows MSVC Debug with warnings as errors. All 27 GUI suites, five export probes, three PC keymaps and native application smoke passed. The ready line gave a count for related suites. I selected and ran these 31, all passing (adi_store_tests, adi_project_files_tests, adi_project_replace_tests, adi_ops_tests, adi_track_delete_tests, adi_history_move_tests, adi_history_tests, adi_snapshots_tests, adi_history_list_tests, adi_ops_schema_tests, adi_device_tests, adi_device_host_tests, adi_plugin_editor_tests, adi_device_model_tests, adi_device_copy_tests, adi_device_presets_tests, adi_device_ops_tests, adi_session_tests, adi_mixer_tests, adi_param_automation_tests, adi_param_ops_tests, adi_param_live_replay_tests, adi_param_edits_tests, adi_project_view_tests, adi_media_ops_tests, adi_material_commands_tests, adi_undo_sequence_tests, adi_clip_edit_tests, adi_library_tests, adi_midi_clips_tests, adi_history_policy_tests). Used a simulated plug-in and the import callback fixture. No third-party plug-in or other platform tested.
+
+For win: review of codex/mixed-undo at 4d4d3aa5c: LAND AFTER FIXES (Finding 1, Medium, Copy on import drops a good WAV when the accompanying MIDI file is damaged)
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
