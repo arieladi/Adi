@@ -368,6 +368,13 @@ std::array<OpRequest, 2> audioTrackConversion(Store &store, std::int64_t track) 
     if (trackEntry == entries.end())
         throw std::runtime_error("Could not capture the track's original type");
     (*trackEntry)["before"]["kind"] = "audio";
+    // The delete inverse retains both directions for Undo. A new audio
+    // track can be neither endpoint of a MIDI To route (SC-277).
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [track](const auto &entry) {
+        if (entry.at("table") != "midi_track_outputs") return false;
+        const auto &route = entry.at("before");
+        return route.at("track_id") == track || route.at("destination_track_id") == track;
+    }), entries.end());
     OpRequest remove, replace;
     remove.opType = "track.delete";
     remove.payload = {{"id", track}};

@@ -35941,6 +35941,60 @@ void externalAudioInputMenus(AppCommands &commands, const std::filesystem::path 
     }
     document->release();
 }
+void mixedRoutingChoices(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = openProjectWithReturns(dir / "mixed-routing.adi", error);
+    check(doc != nullptr, "SC-277: open a mixed routing fixture");
+    if (!doc) return;
+    test::installMidiTrackOutputs(doc->store());
+    doc->store().db().exec("UPDATE tracks SET kind='instrument',name='Sender' WHERE id=2;"
+                           "UPDATE tracks SET name='Receiver' WHERE id=3");
+    doc->view().refresh(doc->store());
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                          doc->sessionState(), "mixed-routing");
+    root.afterEdit = [&] { doc->synchronise(); };
+    auto devices = std::make_shared<ParameterPublication>();
+    DevicePanelData synth;
+    synth.id = 31;
+    synth.track = 3;
+    synth.instrument = true;
+    devices->push_back(synth);
+    root.devices.publication = [devices] { return devices; };
+    root.setSize(1440, 1100);
+    if (!root.state().mixerView) root.command(AppCommands::ToggleMixerView);
+    if (!root.state().mixerInOut) root.command(AppCommands::ToggleMixerInOut);
+    root.resizeMixerView(360);
+    root.frame();
+    const auto audioChoice = [&] {
+        const auto options = root.audioOutputChoices(3);
+        return std::ranges::find(options, 2) != options.end();
+    };
+    const auto midiChoice = [&]() -> std::optional<bool> {
+        std::optional<bool> result;
+        for (const auto &strip : root.mixerView.strips()) {
+            if (strip->track() != 2 || !strip->isVisible()) continue;
+            strip->onRoutingMenu = [&](MixerStrip::RoutingChooser which, juce::PopupMenu menu) {
+                if (which != MixerStrip::RoutingChooser::MidiTo) return;
+                result = false;
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                    if (it.getItem().subMenu && it.getItem().text.contains("Receiver")) result = true;
+            };
+            strip->mouseDown(pressAt(*strip, {12.f, 110.f}, juce::ModifierKeys::leftButtonModifier));
+            strip->onRoutingMenu = {};
+        }
+        return result;
+    };
+    check(audioChoice(), "SC-277: Audio To offers the instrument track before routing");
+    check(midiChoice() == true, "SC-277: MIDI To offers the receiver before routing");
+    check(root.setTrackMidiOutput(2, {}, rows::MidiTrackOutput{3, 3}), "SC-277: send MIDI from 2 to 3");
+    root.frame();
+    check(!audioChoice(), "SC-277: Audio To excludes feedback over a MIDI To edge");
+    check(root.command(AppCommands::Undo) && root.setTrackAudioOutput(3, 2),
+          "SC-277: reverse the direction with an audio route");
+    root.frame();
+    check(midiChoice() == false, "SC-277: MIDI To excludes feedback over an Audio To edge");
+}
+
 void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = openProjectWithReturns(dir / "routing-menus.adi", error);
@@ -50017,6 +50071,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {
         deviceOutputGrantPublication();
+        mixedRoutingChoices(commands, temp.path());
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
@@ -54491,6 +54546,7 @@ int main(int argc, char **argv) {
     trace("automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
     trace("deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
+    trace("mixedRoutingChoices", [&] { mixedRoutingChoices(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
     trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
     trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });

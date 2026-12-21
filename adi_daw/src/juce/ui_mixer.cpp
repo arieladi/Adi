@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/engine/plan.hpp"
 #include "adi/row_ids.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include "adi/drum_pad.hpp"
@@ -1626,15 +1627,14 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
         menu.addSubMenu(juce::String::fromUTF8(port.name.c_str()), channels, true, nullptr, selectedPort);
     }
     if (panel_.root.editStore().db().tableExists("midi_track_outputs")) {
+        auto candidate = rows::readModel(panel_.root.editStore());
+        const auto sender = std::ranges::find(candidate.tracks, track_, &rows::Track::id);
+        if (sender == candidate.tracks.end()) return menu;
         for (const auto& target : panel_.root.reader().tracks()) {
             if (!target || target->id == track_ || !isMidiTrack(*target)) continue;
-            const auto* next = target.get();
-            std::size_t left = panel_.root.reader().tracks().size();
-            while (next && next->id != track_ && next->midiTrackOutput && left > 0) {
-                next = panel_.root.reader().findTrack(next->midiTrackOutput->destination);
-                --left;
-            }
-            if (left == 0 || (next && next->id == track_)) continue;
+            // Test the replacement, including dependencies through audio routes.
+            sender->midiTrackOutput = rows::MidiTrackOutput{target->id, 1};
+            if (engine::planGraph(candidate).cycle) continue;
             juce::PopupMenu channels;
             const bool selected = internal && internal->destination == target->id;
             for (int channel = 1; channel <= 16; ++channel) {

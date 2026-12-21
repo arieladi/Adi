@@ -262,6 +262,51 @@ void outputModeFollowsTrackLifecycle() {
     check(store && History(*store).redo().ok && mode(1).empty() && mode(copyId) == "ext:stereo:3",
           "Redo cascades only the original mode again");
 }
+void instrumentClearsMidiTo() {
+    test::TempDirectory directory{"track_delete", "instrument-midi-to"};
+    for (const bool hardware : {false, true}) {
+        StoreError error{};
+        const auto path = directory.path() / (hardware ? "hardware.adi" : "track.adi");
+        auto store = Store::createEmpty(path, error);
+        if (!store) throw std::runtime_error(toString(error));
+        auto &db = store->db();
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys'),(12,'instrument','Synth'),(15,'master','Main');"
+                "INSERT INTO device_chains(id,track_id) VALUES(1,11);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument'),"
+                "(2,'clap','test.fx','FX','effect')");
+        if (hardware)
+            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
+        else
+            test::installMidiTrackOutputs(*store);
+        const auto route = hardware
+            ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
+                                     {"dst", 0}, {"kind", "main"}, {"midiPort", "out:keys"}, {"midiChannel", 7},
+                                     {"mpeZone", "upper"}, {"mpeMembers", 3}})
+            : op("routing.setMidiTrackOutput", {{"id", 11}, {"destination", 12}, {"channel", 3}});
+        const auto routed = OpJournal(*store).commit(route);
+        check(routed.ok, "SC-277: store a MIDI To before inserting an instrument. " + routed.error);
+        if (!routed.ok) continue;
+        const auto count = [&] {
+            return db.execAndGet(hardware ? "SELECT count(*) FROM routing WHERE id=81"
+                                         : "SELECT count(*) FROM midi_track_outputs WHERE track_id=11").getInt();
+        };
+        const auto insert = [&](int id, int ref) {
+            return OpJournal(*store).commit(op("device.insert", {{"id", id}, {"chain", 1}, {"ord", id-1},
+                                                {"ref", ref}, {"name", ref == 1 ? "Keys" : "FX"}, {"latency", 0}}));
+        };
+        check(insert(1, 2).ok && count() == 1, "SC-277: an effect preserves the MIDI To route");
+        const auto before = digestProject(*store).text;
+        const auto inserted = insert(2, 1);
+        check(inserted.ok && count() == 0, hardware ? "SC-404: instrument insertion removes hardware MIDI To"
+                                                   : "SC-277: instrument insertion removes track MIDI To");
+        if (!inserted.ok) continue;
+        check(History(*store).undo().ok && count() == 1 && digestProject(*store).text == before,
+              "SC-277: one Undo restores the exact route with its channel and zone");
+        check(History(*store).redo().ok && count() == 0 && db.execAndGet("SELECT count(*) FROM devices").getInt() == 2,
+              "SC-277: one Redo inserts the instrument and clears its outgoing MIDI To");
+    }
+}
+
 void midiOutputFollowsTrackLifecycle() {
     test::TempDirectory directory{"track_delete", "midi-to"};
     StoreError error{};
@@ -801,4 +846,4 @@ void libraryClipTransfer() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -3439,6 +3439,13 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
     if (presetValue.mpeZone && store_->db().tableExists("device_mpe_zones"))
         add("device.setMpeZone", {{"dev", device}, {"mpeZone", presetValue.mpeZone->upper ? "upper" : "lower"},
                                   {"mpeMembers", presetValue.mpeZone->memberCount}});
+    else if (inPlace && store_->db().tableExists("device_mpe_zones")) {
+        // SC-406: a preset with no stored zone means the default lower/15.
+        SQLite::Statement zone(store_->db(), "SELECT 1 FROM device_mpe_zones WHERE device_id=?");
+        zone.bind(1, device);
+        if (zone.executeStep())
+            add("device.setMpeZone", {{"dev", device}});
+    }
     if (presetValue.panel)
         add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
     add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});

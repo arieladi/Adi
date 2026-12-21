@@ -2833,11 +2833,70 @@ bool inverseDeviceZone(OpContext& c, const Payload& p, Payload& inverse, std::st
     } catch (const std::exception& e) { error = e.what(); return false; }
 }
 
+// An instrument takes over the track's MIDI stream. Preserve the exact
+// outgoing routes for Undo, including a hardware port's channel map (SC-277).
+Payload instrumentOutputs(SQLite::Database& db, const Payload& p) {
+    const Payload* device = &p;
+    const bool image = p.contains("contents");
+    if (image) {
+        const auto& entries = p.at("contents").at("rows");
+        const auto root = std::find_if(entries.begin(), entries.end(), [&](const auto& row) {
+            return row.at("table") == "devices" && row.at("key").at("id") == p.at("id");
+        });
+        if (root == entries.end()) return {};
+        device = &root->at("before");
+    }
+    const auto rack = device->find(image ? "rack_kind" : "rackKind");
+    if (rack == device->end() || (*rack != "instrument" && *rack != "drum")) {
+        const auto ref = device->find(image ? "plugin_ref_id" : "ref");
+        if (ref == device->end() || ref->is_null()) return {};
+        SQLite::Statement plugin(db, "SELECT 1 FROM plugin_refs WHERE id=? AND subtype='instrument'");
+        plugin.bind(1, detail::signedInteger(*ref));
+        if (!plugin.executeStep()) return {};
+    }
+    const auto track = detail::deviceChainOwner(db, deviceInteger(*device, image ? "chain_id" : "chain"));
+    Payload outputs;
+    if (hasMidiDestination(db, track))
+        outputs["internal"] = *detail::captureRow(db, "midi_track_outputs", "track_id", track);
+    SQLite::Statement routes(db, "SELECT id,channel_map FROM routing WHERE src_kind='track' AND src_id=? "
+                                 "AND dst_kind='hw_out' AND dst_id=0 AND kind='main' AND channel_map IS NOT NULL ORDER BY id");
+    routes.bind(1, track);
+    while (routes.executeStep()) {
+        const auto map = routes.getColumn(1);
+        if (!rows::decodeMidiOutput({static_cast<const std::byte*>(map.getBlob()), static_cast<std::size_t>(map.getBytes())}))
+            continue;
+        const std::int64_t id = routes.getColumn(0).getInt64();
+        outputs["hardware"].push_back({{"route", *detail::captureRow(db, "routing", "id", id)},
+                                        {"contents", detail::captureRouting(db, std::span{&id, 1}).front()}});
+    }
+    return outputs;
+}
+
+void clearInstrumentOutputs(OpContext& c, const Payload& p) {
+    // Replaying an older insertion or undoing a removal keeps its original semantics.
+    const auto recorded = recordedDeleteInverse(c, "device.insert");
+    if (c.replay && (!recorded || !recorded->contains("_midiTo"))) return;
+    const auto outputs = instrumentOutputs(c.db, p);
+    if (recorded && recorded->at("_midiTo") != outputs)
+        throw std::runtime_error("MIDI outputs no longer match the recorded instrument insertion");
+    if (outputs.contains("internal")) {
+        SQLite::Statement clear(c.db, "DELETE FROM midi_track_outputs WHERE track_id=?");
+        clear.bind(1, detail::signedInteger(outputs.at("internal").at("track_id")));
+        clear.exec();
+    }
+    if (outputs.contains("hardware"))
+        for (const auto& item : outputs.at("hardware")) {
+            const auto id = detail::signedInteger(item.at("route").at("id"));
+            detail::deleteRouting(c.db, std::span{&id, 1});
+        }
+}
+
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p,"id");
         const auto chain = deviceInteger(p, "chain");
         const ReturnDeviceName title(c.db, chain);
+        clearInstrumentOutputs(c, p);
         if (p.contains("contents")) {
             detail::restoreDevice(c.db, id, p.at("contents"));
             if (!c.replay) {
@@ -2900,11 +2959,14 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
-bool deviceInsertInverse(OpContext&, const Payload& p, Payload& inv, std::string& err) {
+bool deviceInsertInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
     if (!p.contains("id")) { err = "device.insert payload has no id"; return false; }
-    inv = Payload::object();
-    inv["id"] = p.at("id");
-    return true;   // paired: device.remove
+    try {
+        inv = {{"id", p.at("id")}};
+        auto outputs = instrumentOutputs(c.db, p);
+        if (!outputs.empty()) inv["_midiTo"] = std::move(outputs);
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
 bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
@@ -2914,6 +2976,16 @@ bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
         const auto inverse = recordedDeleteInverse(c, "device.remove");
         const auto* expected = inverse && detail::isRackUndoPacket(*inverse) ? &inverse->at("contents") : nullptr;
         detail::deleteDevice(c.db, id, expected);
+        if (p.contains("_midiTo")) {
+            if (!c.replay || !c.replay->asInverse || c.replay->opType != "device.insert")
+                throw std::runtime_error("MIDI output restoration requires an instrument insertion inverse");
+            const auto& outputs = p.at("_midiTo");
+            if (outputs.contains("internal"))
+                detail::restoreRow(c.db, "midi_track_outputs", outputs.at("internal"));
+            if (outputs.contains("hardware"))
+                for (const auto& item : outputs.at("hardware"))
+                    detail::restoreRouting(c.db, item.at("route"), item.at("contents"));
+        }
         title.follow(c.db);
         return true;
     }

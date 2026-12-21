@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "midi_destinations_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/bounce_commands.hpp"
 #include "adi/digest.hpp"
@@ -511,6 +512,9 @@ void inPlace() {
     auto &midiDb = sourceMidi.store->db();
     midiDb.exec("UPDATE tracks SET kind='midi' WHERE id=21;"
                 "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(1,'saved',0.75);");
+    test::installMidiTrackOutputs(*sourceMidi.store);
+    midiDb.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(81,'midi','Sender',81);"
+                "INSERT INTO midi_track_outputs VALUES(81,21,3)");
     const auto midiState = digestProject(*sourceMidi.store).text;
     clip_edit::InPlaceBounceOptions replace;
     replace.sourceTrack = 21;
@@ -526,9 +530,13 @@ void inPlace() {
     check(replacedResult.ok && midiDb.execAndGet("SELECT kind FROM tracks WHERE id=21").getString() == "audio" &&
               midiDb.execAndGet("SELECT count(*) FROM devices WHERE id=1").getInt() == 0,
           replacedResult.error.empty() ? "Bounce in Place can convert MIDI to audio and remove baked devices" : replacedResult.error.c_str());
-    if (replacedResult.ok)
-        check(History(*sourceMidi.store).undo().ok && digestProject(*sourceMidi.store).text == midiState,
-              "one Undo restores the MIDI track and removed device with its state");
+    if (replacedResult.ok) {
+        check(midiDb.execAndGet("SELECT count(*) FROM midi_track_outputs").getInt() == 0,
+              "SC-277: Bounce in Place removes the incoming MIDI To route");
+        check(History(*sourceMidi.store).undo().ok && digestProject(*sourceMidi.store).text == midiState &&
+                  midiDb.execAndGet("SELECT count(*) FROM midi_track_outputs WHERE track_id=81 AND destination_track_id=21 AND channel=3").getInt() == 1,
+              "one Undo restores the MIDI track, its incoming route and removed device with its state");
+    }
     Project restricted;
     clip_edit::InPlaceBounceOptions options;
     options.sourceTrack = 21;
