@@ -7,6 +7,36 @@
 #include <cstddef>
 #include <new>
 namespace adi::ui {
+double roundSliderStep(double snapped, double interval) noexcept {
+    if (interval <= 0.)
+        return snapped;
+    // Match JUCE's seven decimal places. A step such as .25 needs two, not one.
+    for (double scale = 1.; scale <= 1.e7; scale *= 10.)
+        if (std::round(interval * scale) / scale == interval)
+            return std::round(snapped * scale) / scale;
+    return snapped;
+}
+
+void setSliderRange(juce::Slider &slider, double minimum, double maximum, double interval,
+                    juce::NormalisableRange<double>::ValueRemapFunction fromPosition,
+                    juce::NormalisableRange<double>::ValueRemapFunction toPosition) {
+    if (!fromPosition && !toPosition && std::trunc(interval) == interval) {
+        slider.setRange(minimum, maximum, interval);
+        return;
+    }
+    // JUCE snaps before notifying listeners. Its multiply-add can be fused on one platform
+    // and separate on another. Keep its choice of step, then remove that last-bit difference.
+    const auto snap = [interval](double low, double high, double value) {
+        const double snapped = juce::NormalisableRange<double>(low, high, interval).snapToLegalValue(value);
+        if (snapped == low || snapped == high)
+            return snapped;
+        return roundSliderStep(snapped, interval);
+    };
+    juce::NormalisableRange<double> range(minimum, maximum, std::move(fromPosition), std::move(toPosition), snap);
+    range.interval = interval;
+    slider.setNormalisableRange(range);
+}
+
 // JUCE's drag token refers to the slider. A callback may rebuild its owner;
 // there is no End notification to dispatch once its slider has been destroyed.
 class ValueSlider::DragNotification {

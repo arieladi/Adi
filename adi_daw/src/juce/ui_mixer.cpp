@@ -266,7 +266,7 @@ void configureMixValues(ValueSlider &volume, ValueSlider &pan, bool vertical) {
             [](double, double, double proportion) { return stripFaderLevel(1 - proportion); },
             [](double, double, double db) { return 1 - stripMeterDepth(db); }));
     else {
-        volume.setRange(kFloorDb, kTopDb, .01);
+        setSliderRange(volume, kFloorDb, kTopDb, .01);
         // Live's 0 dB sits at 83 % of the box, not at the linear 92 %.
         volume.setSkewFactor(2.27);
     }
@@ -424,7 +424,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     delay.setSliderSnapsToMousePosition(false);
     delay.setColour(juce::Slider::textBoxTextColourId, look::text);
     delay.getProperties().set("live.valueField", true);
-    delay.setRange(-1000, 1000, .01);
+    setSliderRange(delay, -1000, 1000, .01);
     delay.setMouseDragSensitivity(kDelayDragPixels);
     delay.textFromValueFunction = [this](double v) {
         const double magnitude = std::abs(v);
@@ -466,7 +466,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     addChildComponent(delay);
     cueVolume.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
     cueVolume.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    cueVolume.setRange(kCueFloorDb, kCueTopDb, .01);
+    setSliderRange(cueVolume, kCueFloorDb, kCueTopDb, .01);
     cueVolume.setSkewFactor(2.27); // as the volume's: the top of the travel finer than the foot
     cueVolume.textFromValueFunction = [](double v) {
         return v <= kCueFloorDb ? juce::String("-inf") : juce::String(v, 1) + " dB";
@@ -1174,7 +1174,7 @@ void MixerStrip::showDelay(std::int64_t samples, int rate) {
     // frame with nothing new must allocate nothing).
     const bool unitChanged = delay.getMaximum() != limit || delay.getInterval() != interval;
     if (unitChanged) {
-        delay.setRange(-limit, limit, interval);
+        setSliderRange(delay, -limit, limit, interval);
         delay.setMouseDragSensitivity(inSamples ? std::max(1, rate) * 2 : kDelayDragPixels);
     }
     delay.setValue(inSamples ? static_cast<double>(samples) : trackDelayMs(samples, rate), juce::dontSendNotification);
@@ -2369,11 +2369,9 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
                 return std::lerp(to[i - 1], to[i], (value - from[i - 1]) / (from[i] - from[i - 1]));
         return to.back();
     };
-    juce::NormalisableRange<double> range(kSendFloorDb, kSendTopDb,
+    setSliderRange(*knob, kSendFloorDb, kSendTopDb, .01,
         [interpolate](double, double, double position) { return interpolate(position, travel, levels); },
         [interpolate](double, double, double db) { return interpolate(db, levels, travel); });
-    range.interval = .01;
-    knob->setNormalisableRange(range);
     knob->textFromValueFunction = [](double v) {
         if (v <= kSendFloorDb)
             return juce::String("-inf");
@@ -2877,7 +2875,7 @@ struct RackMixerStrip::DrumIO {
                 label += " " + juce::String(gm);
             receive.addItem(label, key+1);
         }
-        play.setRange(0., 127., 1.);
+        setSliderRange(play, 0., 127., 1.);
         play.setTextBoxStyle(juce::Slider::TextBoxLeft, true, 40, 16);
         play.setChangeNotificationOnlyOnRelease(true);
         play.textFromValueFunction = [](double v) { return juce::String(noteName(static_cast<int>(v))); };
@@ -3007,7 +3005,7 @@ struct RackMixerStrip::DrumRoutes {
             if (i==controls.size()) {
                 auto &send = *controls.emplace_back(std::make_unique<Send>());
                 send.level.setTitle("Send " + juce::String::charToString(static_cast<juce::juce_wchar>('A'+i)));
-                send.level.setRange(-150.,6.,.1);
+                setSliderRange(send.level, -150., 6., .1);
                 send.level.setTextBoxStyle(juce::Slider::TextBoxLeft, true, kSendWidth-2, 16);
                 send.level.textFromValueFunction = [](double v) {
                     return v<=-150. ? juce::String("-inf") : juce::String(v,1);

@@ -49,6 +49,13 @@ inline bool movedPastSlop(const juce::MouseEvent &e) noexcept {
     return e.position.getDistanceFrom(e.mouseDownPosition) >= kDragSlop;
 }
 
+// Set stepped ranges here for both JUCE sliders and ValueSlider. Keep the step's decimal
+// precision in the value that listeners receive, independent of the slider's text format.
+double roundSliderStep(double snapped, double interval) noexcept;
+void setSliderRange(juce::Slider &, double minimum, double maximum, double interval,
+                    juce::NormalisableRange<double>::ValueRemapFunction fromPosition = {},
+                    juce::NormalisableRange<double>::ValueRemapFunction toPosition = {});
+
 // Numeric controls share input mechanics. Their range, presentation, units and
 // commit callbacks still belong to the control's existing owner.
 class ValueSlider : public juce::Slider, private juce::Timer {

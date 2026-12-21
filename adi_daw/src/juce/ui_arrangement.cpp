@@ -1210,7 +1210,7 @@ ArrangementView::ArrangementView(AdiRootComponent &r)
     waveformZoom_.setTooltip("Waveform Vertical Zoom for all audio clips in the Arrangement");
     waveformZoom_.setSliderStyle(juce::Slider::LinearHorizontal);
     waveformZoom_.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 35, 15);
-    waveformZoom_.setRange(0., 36., .1);
+    setSliderRange(waveformZoom_, 0., 36., .1);
     waveformZoom_.enableValueEdits(0., 1.);
     waveformZoom_.textFromValueFunction = [](double db) {
         return juce::String(db, std::abs(db - std::round(db)) < 1e-9 ? 0 : 1) + " dB";
@@ -2613,7 +2613,7 @@ juce::String fadeLengthText(double units, bool inBeats) {
 FadeBendSlider::FadeBendSlider() {
     setSliderStyle(juce::Slider::LinearHorizontal);
     setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    setRange(-100., 100., 1.);
+    setSliderRange(*this, -100., 100., 1.);
     setValue(0., juce::dontSendNotification);
     enableValueEdits(0., 1.);
     setTitle("Curve");
