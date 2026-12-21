@@ -1942,6 +1942,12 @@ MSVC Debug with warnings as errors passed the 27 GUI suites, 17 related suites i
 
 For win: review of codex/drum-choke-tails at 93812e0cc: LAND
 
+DF-E107 and DF-E17(a). With the production changes removed, the published checks caught lost marker details, a changed time signature row ID during Delete Time Undo, and raw moves covering existing clips. The marker, time, clip and UI seams suites failed 4, 3, 3 and 3 checks respectively. Restoring the engine alone still broke the Delete Overlaps off path in the old shell. With the full fix all 93 range checks passed.
+
+I also checked a linear clip moving over a musical clip in plain and staged songs, then reopened copies saved with history and checked Undo and Redo for the time signature and the accepted overlap. All five additional checks passed. MSVC Debug with warnings as errors passed 24 related suites, 27 GUI suites, five export probes, native smoke and all three PC shortcut maps. The shell's deliberate assertion and the debug shutdown allocation dump also appear on earlier runs. No other platform tested.
+
+For win: review of codex/arrangement-ops at 2ddcf7402: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
