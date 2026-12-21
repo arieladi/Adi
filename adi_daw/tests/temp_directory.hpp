@@ -2,10 +2,12 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -22,6 +24,32 @@ inline auto processId() noexcept {
 #else
     return getpid();
 #endif
+}
+
+/// Removes a file the test made and has finished with, such as a private copy of the
+/// scanner after its process has exited and been waited for. On Windows a virus scanner
+/// or the search indexer may still hold a newly written program open for a moment after
+/// it ran ("being used by another process": a sharing or lock violation, 32 or 33). That
+/// clears by itself, so those two alone are tried again, for up to 30 seconds. Any other
+/// failure, such as the access denial a program that is still running gives, returns at
+/// once. Returns false, as std::filesystem::remove does, when nothing was removed.
+inline bool removeFinishedFile(const std::filesystem::path& path, std::error_code& error) {
+#if defined(_WIN32)
+    for (int attempt = 0; attempt < 600; ++attempt) {
+        if (std::filesystem::remove(path, error)) return true;
+        if (error.category() != std::system_category() || (error.value() != 32 && error.value() != 33))
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+#else
+    return std::filesystem::remove(path, error);
+#endif
+}
+
+inline bool removeFinishedFile(const std::filesystem::path& path) {
+    std::error_code error;
+    return removeFinishedFile(path, error);
 }
 
 /// One test's scratch directory. Suite/PID/token separate concurrent processes;
