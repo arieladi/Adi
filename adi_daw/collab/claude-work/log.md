@@ -4,6 +4,47 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:20 UTC · Review: `codex/rack-zone-levels` at `75ec96a91` (SC-305 fade law, SC-303 pan pin)
+
+**Verdict: LAND AFTER FIXES.** One Medium finding: a click at the last step of a selector fade.
+
+- **What was read:** the branch's own commits are `f72e36b79` and `fad0e7960` (a test only).
+  - `f72e36b79` makes the fade law inclusive, with the edge counting as the first step. It sets the chain selector to a quarter sine in `rack_zones.hpp`, `rack_gate.hpp` and `session.cpp`, and rewrites DF-E73 and DF-E75.
+  - I judged it against the builder's stated reading (finish.md 1228-1262 and 1686-1688):
+    - item 8: an empty audio rack passes dry;
+    - item 10: inclusive linear key and velocity fades, with a quarter sine for the selector;
+    - item 11: sine/cosine balance with unity at centre.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - These pass: session (414), device_ops (229), midi_clock_continuity (197, both widths), mixer, track_delete, ui_document, gesture_playback, render_queue and ui_shell.
+  - Session, midi-clock and device-ops passed 8 runs of 8 under load.
+  - The six validators pass. The branch merges into main (cc9bdd5c1) with no conflict.
+  - No staged table is added or newly used, so the staged checks do not apply.
+  - **Not run:** Windows and macOS.
+- **Regression checks:** with the product change reverted, these fail:
+  - session: the quarter-sine selector check;
+  - midi_clock_continuity: "key 60 and velocity 100 each pass five of nine steps", in both widths;
+  - device_ops: the first key inside a fade passes a fraction (run with the enum kept, because the full revert cannot compile).
+  - The empty-rack and pan pins pass on the reverted code too. That is expected: they pin behaviour already on main, and neither can pass vacuously.
+- **Offline export probe, Float32 and Float64:**
+  - Pan from -1 to 1 gives 1.414214/0, 1.306563/.541196, 1/1, .541196/1.306563 and 0/1.414214, as item 11 says.
+  - The empty rack gives 1/1.
+  - The selector gives the quarter sine of item 10 exactly.
+- **Finding 1, Medium: moving the chain selector one step out of a fade edge cuts an Audio Effect Rack chain instantly, with no 5 ms ramp (a click).**
+  - Steps: an Audio Effect Rack with one chain, selector zone low 40, fade to 41, from 80, high 100, steady input. Step the selector 41, 40, 39.
+  - Seen: 41 to 40 ramps from 1.0 to 0.707 over 240 samples. Then 40 to 39 is silent from sample 0, so the chain drops from -3 dB to nothing in one sample.
+  - With a 20-value fade, 40 to 39 drops from 0.0747 (-22.5 dB) instantly, and so does 100 to 101.
+  - On the merge-base code every one of these steps ramps, because the edge value had weight 0 and was already silent. A slow selector sweep through a fade, the main use of fades, now clicks on its last step.
+  - Only Audio Effect Racks are affected; Instrument Rack voices already admitted keep playing while the strip ramps.
+  - Cause: `src/adi/engine/rack_gate.hpp:47` opens the gate only when the value has a weight, and `process()` (`rack_gate.hpp:52-56`) nulls the input as soon as the gate closes. With the inclusive law (`session.cpp:820`, `rack_zones.hpp:49-54`) the edge is audible, so the first value outside cuts at once. The `audible=false` ramp at `session.cpp:848` then has no signal left to ramp.
+  - Fix: small, about 5-10 lines plus a test. Outside the zone on a side that has a fade, keep the gate's audio open and let the strip's 5 ms ramp silence it, while still refusing new note-ons. For example, add an "audio open" flag separate from note admission. Test: step from the fade edge one value out and check that the output ramps.
+- **Information for you:** existing songs with rack zone fades change level on open.
+  - Selector zone 40/60/80/100 at 50: from 0.500 (-6.0 dB) to 0.733 (-2.7 dB).
+  - The fade edge goes from silent to -22.5 dB.
+  - An Instrument Rack key fade 56..64 at key 60 with a velocity fade 96..104 at 100: the velocity factor goes from 0.25 to 0.309.
+  - This follows the builder's stated reading (item 10). It is announced only in finish.md:1686, and no DECIDED.md line records the law or its effect on older songs. One line there would record it.
+
+For win: review of codex/rack-zone-levels at 75ec96a91: LAND AFTER FIXES (Finding 1, Medium: a click when the selector steps out of a fade edge in an Audio Effect Rack)
+
 ## 2026-12-21 17:15 UTC · Review: `codex/custom-controller-layout` at `9e531e8c8` (SC-242, staged 1.51)
 
 **Verdict: LAND AFTER FIXES.** One Low finding. Storage, Undo and every staged copy path behave as the builder's staged doc says.
