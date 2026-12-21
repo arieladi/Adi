@@ -876,8 +876,8 @@ void manyDeviceTickSpeed(const std::filesystem::path &dir) {
         device::DeviceIdentity identity_;
     };
     const auto compare = [&](int deviceCount, int parameterCount) {
-        const auto file = dir / ("stand-ins-" + std::to_string(deviceCount) + ".adi");
-        {
+        const auto makeProject = [&](const char *shape) {
+            const auto file = dir / ("stand-ins-" + std::to_string(deviceCount) + "-" + shape + ".adi");
             StoreError error{};
             auto store = Store::createEmpty(file, error);
             if (!store) throw std::runtime_error(toString(error));
@@ -893,72 +893,92 @@ void manyDeviceTickSpeed(const std::filesystem::path &dir) {
                         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(" + id + "," + id + ",0,1,'Stand-in');");
             }
             db.exec("INSERT INTO mixer_strip(track_id) SELECT id FROM tracks");
-        }
-        const auto measure = [&](int parameters) -> std::optional<double> {
+            return file;
+        };
+        // Both shapes are open at once and their timed ticks alternate, so load on a busy
+        // machine falls on both alike. Timed one after the other, a spell of load during only
+        // one shape read as parameter cost (macOS, 19 December: 3.71x at 700 parameters
+        // while the 2,000-parameter pair gave 0.99x).
+        struct Shape {
+            int parameters = 0;
             ParameterReads reads;
             std::vector<StandIn *> instances;
+            std::unique_ptr<ui::ProjectDocument> doc;
+            std::array<double, timedTicks> times{};
+            double median = 0;
+        };
+        std::array<Shape, 2> shapes;
+        shapes[0].parameters = 2;
+        shapes[1].parameters = parameterCount;
+        const std::array<const char *, 2> shapeNames{"sparse", "dense"};
+        std::array<float, frames> left{}, right{};
+        std::array<float *, 2> outputs{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = outputs.data();
+        io.numOut = static_cast<std::int32_t>(outputs.size());
+        io.frames = frames;
+        for (std::size_t index = 0; index < shapes.size(); ++index) {
+            auto &shape = shapes[index];
             std::string error;
-            auto doc = ui::ProjectDocument::open(file, false,
-                [&](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            shape.doc = ui::ProjectDocument::open(makeProject(shapeNames[index]), false,
+                [&shape](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
                     if (!request.ref || request.ref->uid != "test.many-parameters") return {};
-                    auto instance = std::make_unique<StandIn>(parameters, reads);
-                    instances.push_back(instance.get());
+                    auto instance = std::make_unique<StandIn>(shape.parameters, shape.reads);
+                    shape.instances.push_back(instance.get());
                     return instance;
                 }, error);
-            check(doc != nullptr, error.empty() ? "open plug-in tick benchmark project" : error.c_str());
-            if (!doc) return {};
-            check(instances.size() == static_cast<std::size_t>(deviceCount) &&
-                      doc->session().stats().loaded == deviceCount,
+            check(shape.doc != nullptr, error.empty() ? "open plug-in tick benchmark project" : error.c_str());
+            if (!shape.doc) return;
+            check(shape.instances.size() == static_cast<std::size_t>(deviceCount) &&
+                      shape.doc->session().stats().loaded == deviceCount,
                   "all shapes use the same live plug-in count and routing");
-            doc->prepare(48000, frames);
-            std::array<float, frames> left{}, right{};
-            std::array<float *, 2> outputs{left.data(), right.data()};
-            engine::AudioIo io;
-            io.out = outputs.data();
-            io.numOut = static_cast<std::int32_t>(outputs.size());
-            io.frames = frames;
-            doc->process(io);
-            check(std::all_of(instances.begin(), instances.end(), [](const StandIn *p) { return p->blocks == 1; }),
+            shape.doc->prepare(48000, frames);
+            shape.doc->process(io);
+            check(std::all_of(shape.instances.begin(), shape.instances.end(), [](const StandIn *p) { return p->blocks == 1; }),
                   "the running graph processes every stand-in");
-            for (int tick = 0; tick < warmupTicks; ++tick) doc->tick(tick * 20);
-            reads = {};
-            for (auto *instance : instances) instance->pumps = 0;
-            std::array<double, timedTicks> times{};
-            for (int tick = 0; tick < timedTicks; ++tick) {
+            for (int tick = 0; tick < warmupTicks; ++tick) shape.doc->tick(tick * 20);
+            shape.reads = {};
+            for (auto *instance : shape.instances) instance->pumps = 0;
+        }
+        for (int tick = 0; tick < timedTicks; ++tick) {
+            // Alternate which shape goes first, so neither always follows the other.
+            for (std::size_t turn = 0; turn < shapes.size(); ++turn) {
+                auto &shape = shapes[(static_cast<std::size_t>(tick) + turn) % shapes.size()];
                 const auto start = Clock::now();
-                doc->tick((warmupTicks + tick) * 20);
-                times[static_cast<std::size_t>(tick)] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                shape.doc->tick((warmupTicks + tick) * 20);
+                shape.times[static_cast<std::size_t>(tick)] =
+                    std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             }
-            std::sort(times.begin(), times.end());
-            const double median = (times[times.size() / 2 - 1] + times[times.size() / 2]) / 2;
-            const bool allPumped = std::all_of(instances.begin(), instances.end(), [&](const StandIn *p) {
+        }
+        for (auto &shape : shapes) {
+            std::sort(shape.times.begin(), shape.times.end());
+            shape.median = (shape.times[shape.times.size() / 2 - 1] + shape.times[shape.times.size() / 2]) / 2;
+            const bool allPumped = std::all_of(shape.instances.begin(), shape.instances.end(), [&](const StandIn *p) {
                 return p->pumps == timedTicks && p->blocks == 1;
             });
             std::printf("SC-417 %d x %d: %.3f ms median idle tick, %zu count / %zu descriptor / %zu value / %zu text reads, %s\n",
-                        deviceCount, parameters, median, reads.counts, reads.descriptors, reads.values, reads.texts,
+                        deviceCount, shape.parameters, shape.median, shape.reads.counts, shape.reads.descriptors,
+                        shape.reads.values, shape.reads.texts,
                         allPumped ? "all plug-ins pumped each tick" : "unexpected plug-in pump or process count");
             check(allPumped, "each idle tick pumps every live plug-in once without running the audio callback");
-            check(reads.counts == 0 && reads.descriptors == 0 && reads.values == 0 && reads.texts == 0,
+            check(shape.reads.counts == 0 && shape.reads.descriptors == 0 && shape.reads.values == 0 &&
+                      shape.reads.texts == 0,
                   "idle ticks without demand do not ask plug-ins for parameters");
-            reads = {};
-            const auto choices = doc->automationParameters(1);
+            shape.reads = {};
+            const auto choices = shape.doc->automationParameters(1);
             check(choices && choices->size() == 1 && choices->front().track == 1 &&
-                      choices->front().declarations().size() == static_cast<std::size_t>(parameters) &&
+                      choices->front().declarations().size() == static_cast<std::size_t>(shape.parameters) &&
                       choices->front().defaultValues().at("0") == 0.25 && choices->front().parameters().empty(),
                   "the lane chooser gets declarations and defaults from just its track");
-            check(reads.counts == 1 && reads.descriptors == static_cast<std::size_t>(parameters) &&
-                      reads.values == 0 && reads.texts == 0,
+            check(shape.reads.counts == 1 && shape.reads.descriptors == static_cast<std::size_t>(shape.parameters) &&
+                      shape.reads.values == 0 && shape.reads.texts == 0,
                   "opening the lane chooser reads metadata without polling live values");
-            doc->release();
-            return median;
-        };
-        const auto sparse = measure(2);
-        const auto dense = measure(parameterCount);
-        if (sparse && dense) {
-            std::printf("SC-417 %d devices: %.2fx idle tick at %d instead of 2 parameters\n",
-                        deviceCount, *dense / *sparse, parameterCount);
-            check(*dense < 3 * *sparse, "idle tick cost tracks plug-in count, not the size of each parameter table");
         }
+        for (auto &shape : shapes) shape.doc->release();
+        const double sparse = shapes[0].median, dense = shapes[1].median;
+        std::printf("SC-417 %d devices: %.2fx idle tick at %d instead of 2 parameters\n",
+                    deviceCount, dense / sparse, parameterCount);
+        check(dense < 3 * sparse, "idle tick cost tracks plug-in count, not the size of each parameter table");
     };
     compare(20, 700);
     compare(40, 2000);
@@ -1818,6 +1838,8 @@ void extractDrumChain(const std::filesystem::path &dir) {
     const auto kick = doc->extractRackChain(2, 71, 72, true);
     check(kick > 0, ("SC-304: extract the kick from the mixer. " + doc->error()).c_str());
     if (kick <= 0) return;
+    const auto step = doc->ops().nextUndo();
+    check(step && step->label == "Insert Device and Track", "SC-304: a mixer drag names the single insertion step");
     const auto only = [&](std::int64_t clip, int key) {
         const auto notesForClip = notes::captureNotes(store, clip);
         if (!notesForClip.ok || notesForClip.records().size() != 1) return false;
@@ -1851,6 +1873,30 @@ void extractDrumChain(const std::filesystem::path &dir) {
         check(false, "SC-304: restore the kit");
         return;
     }
+    db.exec("UPDATE rack_drum_chains SET receive_note=NULL,play_note=NULL WHERE chain_id=72");
+    doc->view().refresh(store);
+    const auto allBefore = digestProject(store).text;
+    const auto arrangementBefore = notes::captureNotes(store, 101).from();
+    const auto sessionBefore = notes::captureNotes(store, 102).from();
+    const auto all = doc->extractRackChain(2, 71, 72, true);
+    SQLite::Statement allChain(db, "SELECT t.name FROM tracks t JOIN device_chains root ON root.track_id=t.id "
+                                   "JOIN devices kit ON kit.chain_id=root.id AND kit.rack_kind='drum' "
+                                   "JOIN device_chains c ON c.parent_device_id=kit.id "
+                                   "JOIN rack_drum_chains r ON r.chain_id=c.id "
+                                   "JOIN devices d ON d.chain_id=c.id "
+                                   "WHERE t.id=? AND d.id=75 AND r.receive_note IS NULL AND r.is_return=0");
+    allChain.bind(1, all);
+    check(all > 0 && allChain.executeStep() && allChain.getColumn(0).getString() == "Kick" &&
+              !allChain.executeStep() && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
+              db.execAndGet("SELECT count(*) FROM note_expression").getInt() == 2 &&
+              notes::captureNotes(store, 101).from() == arrangementBefore &&
+              notes::captureNotes(store, 102).from() == sessionBefore,
+          "SC-304: All Notes moves the chain without creating clips or taking notes in either view");
+    if (all <= 0 || !doc->ops().undo().ok || !doc->synchronise() || digestProject(store).text != allBefore) {
+        check(false, "SC-304: undo extraction of an All Notes chain");
+        return;
+    }
+    db.exec("UPDATE rack_drum_chains SET receive_note=36,play_note=60 WHERE chain_id=72");
     db.exec("INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(80,71,3,'Layer');"
             "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note) VALUES(80,36,48);");
     doc->view().refresh(store);
@@ -1868,6 +1914,30 @@ void extractDrumChain(const std::filesystem::path &dir) {
         check(false, "SC-304: restore layered kit");
         return;
     }
+    test::installChainMix(store);
+    db.exec("UPDATE rack_drum_chains SET choke_group=1,play_note=48 WHERE chain_id=72;"
+            "UPDATE rack_drum_chains SET choke_group=2,play_note=72 WHERE chain_id=73;"
+            "UPDATE rack_drum_chains SET choke_group=3,play_note=84 WHERE chain_id=80;"
+            "INSERT INTO rack_chain_mix VALUES(72,-3.1,-0.3),(73,-6,0.4),(80,-9,0.5);"
+            "INSERT INTO rack_chain_sends(chain_id,return_chain_id,gain_db) VALUES(72,74,-6),(73,74,-12),(80,74,-18)");
+    doc->view().refresh(store);
+    check(doc->synchronise(), "SC-309: open a layered pad with separate mappings, levels and sends");
+    const auto original = digestProject(store).text;
+    const auto swap = [&](int from, int to) {
+        if (!doc->swapDrumPads(2, 71, from, to)) return false;
+        const auto undo = doc->ops().nextUndo();
+        const bool exchanged = db.execAndGet(
+            "SELECT count(*) FROM rack_drum_chains d JOIN rack_chain_mix USING(chain_id) "
+            "JOIN rack_chain_sends USING(chain_id) WHERE return_chain_id=74 AND "
+            "(d.chain_id,receive_note,play_note,choke_group,volume_db,pan,gain_db) IN "
+            "((72,38,48,1,-3.1,-0.3,-6),(73,36,72,2,-6,0.4,-12),(80,38,84,3,-9,0.5,-18))").getInt() == 3 &&
+            notes::captureNotes(store, 101).from() == arrangementBefore &&
+            notes::captureNotes(store, 102).from() == sessionBefore;
+        check(undo && undo->label == "Paste Into Drum Pad", "SC-309: the swap is named Paste Into Drum Pad");
+        return doc->ops().undo().ok && doc->synchronise() && digestProject(store).text == original && exchanged;
+    };
+    check(swap(36, 38), "SC-309: dragging a layered pad swaps only Receive notes in one step");
+    check(swap(38, 36), "SC-309: dropping on a layered pad carries both layers back in the opposite direction");
     const auto snare = doc->extractRackChain(2, 71, 73, false);
     check(snare > 0 && db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
               notes::captureNotes(store, 101).records().size() == 2 && notes::captureNotes(store, 102).records().size() == 2,
@@ -3598,6 +3668,8 @@ void builtinEqPairedGesture(const std::filesystem::path &dir) {
     };
     check(moved && valuesAre(draggedFrequency, draggedGain), "DEV-36: dragging the EQ node takes both values");
     if (!moved) return;
+    const auto edit = document->ops().nextUndo();
+    check(edit && edit->label == "EQ: EQ band", "DEV-36: the paired Undo label names the built-in EQ");
     const auto undone = document->ops().undo();
     document->tick(1);
     check(undone.ok && valuesAre(originalFrequency, originalGain),
@@ -3692,7 +3764,9 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     };
     // The source is an existing v1 song. The destination registers its first Utility on load.
     source->store().db().exec("INSERT INTO plugin_refs(id, format, uid, version, name, subtype) "
-                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect')");
+                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect');"
+                              "INSERT INTO device_chains(id,track_id) VALUES(91,5);"
+                              "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(91,91,91,'Legacy Utility')");
     const auto stereoAt = [&](ui::ProjectDocument &document, double position) {
         const auto panel = panelOn(document, audioTrack);
         const auto *runtime = panel ? document.session().instanceFor(panel->id) : nullptr;
@@ -3736,6 +3810,8 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
 
     const auto saved = preset::readDefault(library, {"internal", utilityUid, {}});
+    song->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                            "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     check(saved && song->loadDevicePreset(*saved, audioTrack, {}) && stereoAt(*song, 1./3),
           "SC-607: the explicit v1 preset converts both state and subsequent parameter writes");
     song.reset();
@@ -3799,7 +3875,11 @@ void chainUtilityChannels(const std::filesystem::path &dir) {
     const auto values = preset::read(saved);
     auto target = ui::ProjectDocument::open(dir / "utility-recall.adi", true, device::withBuiltinDevices(), error);
     if (!target) { check(false, "SC-308: open the preset destination"); return; }
+    target->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                              "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     const auto loaded = target->loadDevicePreset(values, 4, {});
+    check(loaded && target->store().db().execAndGet("SELECT version FROM plugin_refs WHERE id=91").getString() == "2",
+          "DF-E129: the first Utility in a chain upgrades its unused ref for every following device");
     check(loaded!=0, ("SC-308: load Utility chain. " + target->error()).c_str());
     if (!loaded) return;
     SQLite::Statement modes(target->store().db(),
@@ -3834,6 +3914,14 @@ void rackChainPresets(const std::filesystem::path &dir) {
     source.reset();
     source = ProjectDocument::open(path, false, {}, error);
     if (!source) { check(false, "SC-308: reopen a nested rack"); return; }
+    auto &origin = source->store().db();
+    if (!origin.tableExists("object_info")) {
+        std::ifstream schema(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                             "docs/format/pending/info-text-1.41.sql");
+        origin.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    }
+    origin.exec("INSERT INTO object_info(kind,chain_id,text) VALUES('chain',72,'Inner chain');"
+                "INSERT INTO object_info(kind,device_id,text) VALUES('device',82,'Inside gain'),('device',83,'After gain');");
     source->tick(0);
     const auto feed = source->parameterFeed().current();
     const auto rack = std::ranges::find(*feed, 80, &ui::DevicePanelData::id);
@@ -3867,6 +3955,10 @@ void rackChainPresets(const std::filesystem::path &dir) {
     auto &db = target->store().db();
     const auto before = OpJournal(target->store()).headSeq();
     const auto values = preset::read(saved);
+    const auto &children = values.chains.at(0).devices;
+    check(children.at(0).preset.chains.at(0).devices.at(0).preset.infoText == "Inside gain" &&
+              children.at(1).preset.infoText == "After gain",
+          "SC-308: the file retains each nested device note even when loading into a plain project");
     check(!target->loadDevicePreset(values, 4, {}) && OpJournal(target->store()).headSeq() == before &&
               db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
           "SC-308: a missing nested plug-in refuses the whole load without creating an empty rack");
@@ -3876,7 +3968,10 @@ void rackChainPresets(const std::filesystem::path &dir) {
         ref.format = identity.format; ref.uid = identity.uid; ref.name = "Gain"; ref.subtype = "effect";
         return ref;
     };
+    const bool plain = !db.tableExists("object_info");
     const auto other = target->loadDevicePreset(values, 4, {});
+    check(other && (!plain || !db.tableExists("object_info")),
+          "SC-308: a plain project loads the devices without adding Info Text storage");
     const auto intact = [&] {
         return db.execAndGet("SELECT count(*) FROM device_chains c JOIN devices r ON c.id=r.chain_id "
             "JOIN device_chains inner_c ON inner_c.parent_device_id=r.id JOIN devices d ON d.chain_id=inner_c.id "
@@ -6279,6 +6374,69 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
         check(exact, "the saved but unplaced WAV still holds all captured PCM");
     }
 }
+// SC-502: measure a click sent through a software cable with Loop and Monitor off.
+// At 48 kHz the reported 114 ms spans eleven full callbacks and 192 more frames.
+void calibratedOverdub(const std::filesystem::path &dir) {
+    constexpr int rate = 48000, frames = 480, total = 24 * frames, delay = 5472;
+    const auto record = [&](const char *file, std::int64_t compensation) {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
+        if (!doc) throw std::runtime_error(error);
+        const auto set = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return doc->ops().submit(request).ok;
+        };
+        if (!set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+            !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) ||
+            !set("transport.setMetronome", {{"on", true}}) || !doc->synchronise() ||
+            readTransportSettings(doc->store()).loopEnabled)
+            throw std::runtime_error("SC-502: could not arm a linear take");
+        device::DeviceCore driver;
+        if (!driver.open(*doc, rate, frames, frames).opened)
+            throw std::runtime_error("SC-502: could not open the software device");
+        doc->setInputChannels(1);
+        const auto tempo = doc->view().current()->tempo;
+        const auto beat = 2 * textproj::kPPQ;
+        if (!doc->startRecording(beat, 1, false, compensation)) throw std::runtime_error(doc->error());
+        std::vector<float> cable(total + delay), captured(total);
+        std::array<float, frames> right{};
+        for (int at = 0; at < total; at += frames) {
+            const float *inputs[]{cable.data() + at};
+            float *outputs[]{cable.data() + at + delay, right.data()};
+            driver.process(outputs, 2, inputs, 1, frames, engine::OutputChannelMap{3});
+        }
+        driver.close();
+        const bool settled = doc->settleRecording();
+        const auto landed = doc->takeLanded();
+        if (!settled || !landed || !landed->ok || landed->clips.size() != 1)
+            throw std::runtime_error("SC-502: expected one recorded clip");
+        SQLite::Statement row(doc->store().db(),
+            "SELECT c.pos_ticks,a.src_start_frames,m.rel_path FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+            "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+        row.bind(1, landed->clips.front());
+        if (!row.executeStep()) throw std::runtime_error("SC-502: missing take");
+        audio::WavReader saved(media::projectFolder(doc->store()) / media::pathFromUtf8(row.getColumn(2).getString()));
+        if (saved.channels() != 1 || saved.frames() != total || saved.read(captured.data(), total) != total)
+            throw std::runtime_error("SC-502: incomplete loopback file");
+        const auto onset = [](auto first, auto last) {
+            const auto click = std::find_if(first, last, [](float v) { return std::abs(v) > .1f; });
+            if (click == last) throw std::runtime_error("SC-502: missing click");
+            return click - first;
+        };
+        const auto sent = onset(cable.begin() + delay, cable.end());
+        check(sent < frames, "SC-502: the metronome clicks in the first block of the beat");
+        const auto returned = onset(captured.begin(), captured.end());
+        const auto placed = std::llround(tempo->ticksToSeconds(row.getColumn(0).getInt64()) * rate);
+        const auto grid = std::llround(tempo->ticksToSeconds(beat) * rate);
+        return placed - row.getColumn(1).getInt64() + returned - grid - sent;
+    };
+    const auto measured = record("calibrate.adi", 0);
+    check(measured == delay, "SC-502: uncompensated take is late by exactly the cable delay");
+    check(record("overdub.adi", measured) == 0, "SC-502: the compensated transient lands on the emitted click");
+}
+
 // `startSample` 0 is the take most songs begin with: Record from 1.1.1. The correction then reaches
 // before the song's start, and the clip must hide those first samples instead of landing late.
 void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample = 48000) {
@@ -8631,9 +8789,10 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
         sounding += block() > .05f;
     check(doc->mailbox().playing() && sounding == 20, "Play: the clip sounds in every block");
     // The silent blocks right after a commit, back to back.
+    constexpr int burstBlocks = 20;
     const auto silentAfter = [&] {
         int silent = 0;
-        for (int b = 0; b < 20; ++b)
+        for (int b = 0; b < burstBlocks; ++b)
             silent += block() == 0;
         return silent;
     };
@@ -8655,15 +8814,24 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
     const int committed = silentAfter();
     std::printf("silent blocks after a plain commit: %d\n", committed);
     check(committed == 0, "no block after a plain commit is silent");
-    // A commit while another control is still held stages its generation in the gesture runtime.
+    // DF-E134: cover both bursts on the running reader before the gesture. A replacement
+    // reader can miss its prime deadline even when these pages are already in memory.
+    auto *heldReader = doc->session().clips();
+    const auto atPan = doc->session().transport();
+    auto atRelease = atPan;
+    atRelease.advance(burstBlocks * frames);
+    check(heldReader && heldReader->primeAt(atPan, atRelease), "the playing reader covers pan and release");
     check(doc->beginMixerDrag(fader, -9, "Change Track Volume"), "a fader held while playing");
     OpRequest pan;
     pan.opType = "mixer.setPan";
     pan.payload = {{"id", 4}, {"pan", .25}};
     check(doc->ops().submit(pan).ok && doc->synchronise(), "a pan commit while the fader is held");
+    check(doc->session().clips() == heldReader, "a pan commit under a held fader keeps the playing reader");
     const int held = silentAfter();
     std::printf("silent blocks after a commit under a held fader: %d\n", held);
     check(held == 0, "no block after a commit under a held fader is silent");
+    check(*std::max_element(r.begin(), r.end()) > *std::max_element(l.begin(), l.end()),
+          "the rightward pan takes effect while the fader is held");
     check(doc->endMixerDrag(), "the held fader let go");
     check(silentAfter() == 0, "and none after it is let go");
     check(doc->mailbox().playing(), "and the transport plays on");
@@ -8846,7 +9014,8 @@ void largeSongResponse(const std::filesystem::path &dir) {
             clip.bind(1, id);
             clip.bind(2, firstTrack + i % trackCount);
             clip.bind(3, (i / trackCount) * clipLength);
-            clip.bind(4, clipLength);
+            // Leave room for the three one-tick moves below without covering the next clip.
+            clip.bind(4, id == firstClip ? clipLength - 3 : clipLength);
             clip.exec();
             clip.reset();
             if (!doc->store().putEventStream(id, "notes", bytes)) {
@@ -11163,8 +11332,16 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
+        extractDrumChain(dir.path());
         drumReturnMixerGating(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--utility-reference-only") {
+        test::TempDirectory dir("ui_document", "utility-reference");
+        chainUtilityChannels(dir.path());
+        songFolderDevicePresets(dir.path());
+        std::printf("%d checks, %d failures (Utility reference)\n", checks, failures);
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {
@@ -11201,6 +11378,8 @@ int main(int argc, char **argv) {
         test::TempDirectory shortMixed("ui_document", "short-mixed-latency");
         test::TempDirectory loopLatency("ui_document", "loop-latency");
         test::TempDirectory loopPassCount("ui_document", "loop-pass-count");
+        test::TempDirectory calibrated("ui_document", "calibrated-loop");
+        calibratedOverdub(calibrated.path());
         recordWithDeviceLatency(songStart.path(), 0);
         recordMidiWhenAudioFallsBeforeSongStart(shortMixed.path());
         loopRecordWithDeviceLatency(loopLatency.path());
@@ -11367,6 +11546,8 @@ int main(int argc, char **argv) {
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
         test::TempDirectory latencyDir("ui_document", "latency");
+        test::TempDirectory calibrated("ui_document", "calibrated-loop");
+        calibratedOverdub(calibrated.path());
         recordWithDeviceLatency(latencyDir.path());
         test::TempDirectory songStartLatencyDir("ui_document", "latency-at-song-start");
         recordWithDeviceLatency(songStartLatencyDir.path(), 0);

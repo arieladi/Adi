@@ -804,6 +804,16 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   if (p.deviceId == dev) { p.params.push_back(st.getColumn(1).getString()); break; }
           });
 
+    m.hasPanelAxesTable = db.tableExists("device_panel_axes");
+    if (m.hasPanelAxesTable)
+        query(m, db, "device_panel_axes",
+              "SELECT device_id,x_param_id,y_param_id FROM device_panel_axes ORDER BY device_id",
+              [&](const SQLite::Statement& st) {
+                  auto& axes = m.panelAxes[st.getColumn(0).getInt64()];
+                  if (!st.getColumn(1).isNull()) axes[0] = st.getColumn(1).getString();
+                  if (!st.getColumn(2).isNull()) axes[1] = st.getColumn(2).getString();
+              });
+
     query(m, db, "device_expression_routes",
           "SELECT device_id, route FROM device_expression_routes ORDER BY device_id",
           [&](const SQLite::Statement& st) {

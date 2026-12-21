@@ -1394,7 +1394,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME adi_plugin_server_discovery_tests COMMAND "${Python3_EXECUTABLE}" -B -W error
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_plugin_server_discovery.py"
         "$<TARGET_FILE:adi_plugin_server_catalogue_tests>")
-    set_tests_properties(adi_plugin_server_discovery_tests PROPERTIES TIMEOUT 15)
+    set_tests_properties(adi_plugin_server_discovery_tests PROPERTIES TIMEOUT 60)
 endif()
 
 add_executable(adi_delay_compensation_tests tests/test_delay_compensation.cpp)

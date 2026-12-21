@@ -245,7 +245,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         SpeakCommands,
         SpeakLimits,
         SpeakSeconds,
-        LastId = SpeakSeconds
+        SpeakInfoText,
+        SpeakParameterStates,
+        SpeakExtendedMidiNotes,
+        LastId = SpeakExtendedMidiNotes
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

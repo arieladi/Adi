@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_midi_tools.hpp"
 #include "ui_clipview.hpp"
+#include "ui_controls.hpp"
 #include "ui_shell.hpp"
 #include <cmath>
 
@@ -14,7 +15,7 @@ void valueBox(juce::Slider& slider, const juce::String& title, int minimum, int 
     slider.setTooltip(title);
     slider.setSliderStyle(juce::Slider::LinearBar);
     slider.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 48, 16);
-    slider.setRange(minimum, maximum, 1.);
+    setSliderRange(slider, minimum, maximum, 1.);
 }
 int integer(const juce::Slider& slider) {
     return static_cast<int>(std::lround(slider.getValue()));

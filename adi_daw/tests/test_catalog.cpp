@@ -13,15 +13,22 @@
 #include "temp_directory.hpp"
 
 #include "adi/blob.hpp"
+#include "adi/clip_commands.hpp"
+#include "adi/engine/clip_details.hpp"
+#include "adi/tuning_ops.hpp"
+#include "adi/edit_plan.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
+#include <array>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 namespace {
@@ -89,6 +96,159 @@ bool run(OpJournal& j, const char* type, Payload p, std::string& err) {
 }
 
 // --- registry shape -------------------------------------------------------------
+
+void testSongScale() {
+    Fixture f("song-scale");
+    auto& store = *f.store;
+    OpJournal journal(store);
+    std::string error;
+    const auto set = [&](bool on, int root, const char* name) {
+        return run(journal, "project.setScaleMode", {{"enabled", on}, {"root", root}, {"scale", name}}, error);
+    };
+    check(!set(true, 3, "dorian"), "SC-362: scale defaults wait for the reserved project format");
+    std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending/scale-mode-1.39.sql");
+    if (sql)
+        store.db().exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    check(run(journal, "track.create", {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}}, error), "scale track");
+    const auto clip = [&](int id) {
+        return run(journal, "clip.create", {{"id", id}, {"track", 1}, {"kind", "midi"},
+                                           {"pos", id * 5765760}, {"length", 5765760}}, error);
+    };
+    const auto name = [&](int id) { return scalarText(store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", id); };
+    check(clip(1) && name(1) == "major" && scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 1) == 0,
+          "SC-362: a new Set starts with C Major active for new MIDI clips");
+    const std::array<std::int64_t, 2> selected{1, 2};
+    const auto consolidate = [&] {
+        return clip_edit::prepareMidiConsolidation(store, {{1}, {0, 5765760}, {0, 17297280}}, selected,
+                                                   edit_plan::Options{48000, {}});
+    };
+    check(clip(2), "SC-362: create two ordinary MIDI clips with Scale Mode on");
+    const auto combined = consolidate();
+    check(combined.edit.ok && clip_edit::commitPrepared(store, combined.edit).ok &&
+              scalarText(store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", combined.clip) == "major" &&
+              scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", combined.clip) == 0 &&
+              History(store).undo().ok && name(1) == "major" && name(2) == "major",
+          "SC-362: Consolidate keeps C Major and Undo restores both clips. " + combined.edit.error);
+    check(History(store).undo().ok, "SC-362: remove the second C Major clip");
+    check(set(true, 3, "dorian") && clip(2) && name(2) == "dorian" && name(1) == "major" &&
+              scalarInt(store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3,
+          "SC-362: a new MIDI clip takes the Set's D sharp Dorian, leaving unselected clips alone");
+    check(!consolidate().edit.ok, "SC-362: Consolidate refuses different active scales");
+    check(!set(true, 12, "major") && !set(true, 0, "unknown"), "SC-362: reject a bad root or unknown scale");
+    check(set(false, 3, "dorian") && clip(3) && countRows(store,
+              "SELECT count(*) FROM clip_properties WHERE clip_id=3 AND scale_id IS NOT NULL") == 0 &&
+              countRows(store, "SELECT count(*) FROM extensions WHERE scope_kind='clip' AND scope_id=3") == 1,
+          "SC-362: a new clip with Scale Mode off remembers the inactive choice");
+    const auto consolidateOff = [&](bool shared) {
+        const std::array<std::int64_t, 2> pair{3, 4};
+        const auto joined = clip_edit::prepareMidiConsolidation(store, {{1}, {0, 3 * 5765760}, {0, 5 * 5765760}},
+                                                                 pair, edit_plan::Options{48000, {}});
+        if (!joined.edit.ok || !clip_edit::commitPrepared(store, joined.edit).ok)
+            return false;
+        const auto details = engine::readClipDetails(store, joined.clip, false).clip;
+        const bool correct = details && !details->scale.local &&
+            (shared ? details->rememberedScale && details->rememberedScale->root == 3 &&
+                          details->rememberedScale->id == "dorian" : !details->rememberedScale);
+        return History(store).undo().ok && correct;
+    };
+    check(clip(4) && consolidateOff(true),
+          "SC-362 A: clips made with Scale off consolidate and remember the shared inactive scale");
+    check(run(journal, "clip.setScale", {{"id", 4}, {"remember", {{"root", 0}, {"scale", "major"},
+          {"mask", 2741}}}}, error) && consolidateOff(false),
+          "SC-362 A: different inactive choices consolidate without inventing a common memory");
+    check(History(store).undo().ok && History(store).undo().ok, "SC-362 A: restore the initial inactive clip");
+    check(History(store).undo().ok && History(store).undo().ok && clip(4) && name(4) == "dorian",
+          "SC-362: undoing the switch restores the active scale");
+    engine::TuningDefinition tuning;
+    tuning.id = 1;
+    tuning.name = "Test tuning";
+    tuning.source = "edo";
+    for (int degree = 0; degree < 12; ++degree)
+        tuning.degrees.push_back({degree, degree * 100., ""});
+    check(run(journal, "tuning.create", {{"id", 1}, {"definition", tunings::definitionPayload(tuning)}}, error) &&
+          run(journal, "project.insertKeyEvent", {{"id", 1}, {"pos", 6 * 5765760},
+              {"scale", {{"root", 2}, {"scale", "minor"}, {"mask", 1453}, {"tuning", 1},
+                         {"degrees", {0, 2, 3, 5, 7, 8, 10}}}}}, error) && clip(5) && clip(6),
+          "SC-362 B: make MIDI clips before and at a tuned key change");
+    const auto before = engine::readClipDetails(store, 5, false).clip;
+    const auto atKey = engine::readClipDetails(store, 6, false).clip;
+    check(before && before->scale.local && before->scale.id == "dorian" && before->scale.root == 3,
+          "SC-362 B: a later key event leaves the Control Bar default in force");
+    check(atKey && !atKey->scale.local && atKey->scale.root == 2 && atKey->scale.id == "minor" &&
+          atKey->scale.tuningId == 1 && atKey->scale.degrees.size() == 7,
+          "SC-362 B: a covering key event supplies the clip scale and tuning");
+    f.store.reset();
+    StoreError status{};
+    f.store = Store::open(f.dir / "p.adi", status);
+    check(f.store && countRows(*f.store,
+              "SELECT count(*) FROM project_scale_mode WHERE enabled=1 AND root=3 AND scale_id='dorian'") == 1 &&
+              scalarText(*f.store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", 2) == "dorian" &&
+              scalarInt(*f.store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3,
+          "SC-362: the Set and selected clip reopen in D sharp Dorian");
+}
+
+void testControlBarPaste() {
+    Fixture staged("control-staged"), plain("control-plain");
+    for (const auto* step : {"time-ruler-1.38.sql", "scale-mode-1.39.sql"}) {
+        std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending" / step);
+        if (sql)
+            staged.store->db().exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    }
+    std::string error;
+    OpJournal settings(*staged.store);
+    check(run(settings, "project.setTimeRulerFormat", {{"format", 4}}, error) &&
+              run(settings, "project.setScaleMode", {{"enabled", true}, {"root", 3}, {"scale", "dorian"}}, error),
+          "SC-361/362: choose a non-default ruler and scale in the staged Set");
+    for (auto* song : {staged.store.get(), plain.store.get()}) {
+        OpJournal journal(*song);
+        check(run(journal, "track.create", {{"id", 1}, {"kind", "midi"}, {"name", "Keys"}}, error) &&
+                  run(journal, "clip.create", {{"id", 1}, {"track", 1}, {"kind", "midi"},
+                                               {"pos", 0}, {"length", 5765760}}, error),
+              "SC-362: create a MIDI clip in each Set");
+    }
+    const auto paste = [](Store& from, Store& to) {
+        const auto copy = clip_edit::copyClip(from, 1, 48000);
+        const auto edit = clip_edit::preparePaste(to, copy, 2, 1, {0, 5765760}, 48000);
+        return edit.ok && clip_edit::commitPrepared(to, edit).ok &&
+               countRows(to, "SELECT count(*) FROM clips WHERE id=2 AND kind='midi'") == 1;
+    };
+    check(paste(*staged.store, *plain.store) &&
+              scalarText(*plain.store, "SELECT scale_id FROM clip_properties WHERE clip_id=?", 2) == "dorian" &&
+              scalarInt(*plain.store, "SELECT scale_root FROM clip_properties WHERE clip_id=?", 2) == 3 &&
+              !plain.store->db().tableExists("project_scale_mode") && !plain.store->db().tableExists("project_time_ruler"),
+          "SC-362: paste the clip scale into a plain Set without adding project settings");
+    check(paste(*plain.store, *staged.store) &&
+              countRows(*staged.store, "SELECT count(*) FROM clip_properties WHERE clip_id=2 AND scale_id IS NOT NULL") == 0 &&
+              countRows(*staged.store, "SELECT count(*) FROM project_scale_mode WHERE root=3 AND scale_id='dorian'") == 1 &&
+              countRows(*staged.store, "SELECT count(*) FROM project_time_ruler WHERE format=4") == 1,
+          "SC-361/362: a plain clip stays unscaled and leaves the destination scale and ruler alone");
+}
+
+void testTimeRulerFormat() {
+    Fixture f("ruler");
+    std::string error;
+    const auto choose = [&](int format) {
+        OpJournal journal(*f.store);
+        return run(journal, "project.setTimeRulerFormat", {{"format", format}}, error);
+    };
+    check(!choose(1), "SC-361: no format write before the reserved schema step");
+    std::ifstream sql(fs::path(__FILE__).parent_path().parent_path() / "docs/format/pending/time-ruler-1.38.sql");
+    if (sql)
+        f.store->db().exec(std::string(std::istreambuf_iterator<char>(sql), {}));
+    check(choose(5), "SC-361: the Set accepts 29.97 Non-Drop after the format step");
+    if (!f.store->db().tableExists("project_time_ruler"))
+        return;
+    const auto format = [&] { return countRows(*f.store, "SELECT coalesce(max(format),0) FROM project_time_ruler"); };
+    check(format() == 5 && !choose(6) && !choose(-1), "SC-361: exactly six choices");
+    check(History(*f.store).undo().ok && format() == 0 && History(*f.store).redo().ok && format() == 5,
+          "SC-361: Undo returns to Time and Redo restores Non-Drop");
+    f.store.reset();
+    StoreError status{};
+    f.store = Store::open(f.dir / "p.adi", status);
+    check(f.store && format() == 5, "SC-361: the format survives closing and reopening this Set");
+    Fixture other("ruler-other");
+    check(!other.store->db().tableExists("project_time_ruler"), "SC-361: other Sets stay on the released schema");
+}
 
 void testRegistryGrew() {
     section("the catalogue");
@@ -424,6 +584,9 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("adi_catalog_tests -- OPS.md 9\n\n");
     try {
+        testTimeRulerFormat();
+        testSongScale();
+        testControlBarPaste();
         testRegistryGrew();
         testScalarSetters();
         testClips();

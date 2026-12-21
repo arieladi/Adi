@@ -238,6 +238,17 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     {
         SQLite::Statement st(db, "SELECT sample_rate FROM project WHERE id=1");
         snap->sampleRate = st.executeStep() ? st.getColumn(0).getInt() : 44100;
+        if (db.tableExists("project_scale_mode")) {
+            snap->scaleMode = Snapshot::ScaleMode{};
+            auto& choice = *snap->scaleMode;
+            SQLite::Statement scale(db, "SELECT enabled,root,scale_id FROM project_scale_mode WHERE project_id=1");
+            if (scale.executeStep())
+                choice = {scale.getColumn(0).getInt() != 0, scale.getColumn(1).getInt(), scale.getColumn(2).getString()};
+        }
+        if (db.tableExists("project_time_ruler")) {
+            SQLite::Statement format(db, "SELECT format FROM project_time_ruler WHERE project_id=1");
+            snap->timeRulerFormat = format.executeStep() ? format.getColumn(0).getInt() : 0;
+        }
     }
 
     // --- tempo -----------------------------------------------------------------
