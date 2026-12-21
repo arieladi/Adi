@@ -3764,7 +3764,9 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     };
     // The source is an existing v1 song. The destination registers its first Utility on load.
     source->store().db().exec("INSERT INTO plugin_refs(id, format, uid, version, name, subtype) "
-                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect')");
+                              "VALUES(91, 'internal', 'org.adidaw.builtin.utility', '1', 'Utility', 'effect');"
+                              "INSERT INTO device_chains(id,track_id) VALUES(91,5);"
+                              "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(91,91,91,'Legacy Utility')");
     const auto stereoAt = [&](ui::ProjectDocument &document, double position) {
         const auto panel = panelOn(document, audioTrack);
         const auto *runtime = panel ? document.session().instanceFor(panel->id) : nullptr;
@@ -3808,6 +3810,8 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     check(std::abs(insertedGain() - libraryGain) < 1e-7, "SC-668: without it the User Library's default applies again");
 
     const auto saved = preset::readDefault(library, {"internal", utilityUid, {}});
+    song->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                            "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     check(saved && song->loadDevicePreset(*saved, audioTrack, {}) && stereoAt(*song, 1./3),
           "SC-607: the explicit v1 preset converts both state and subsequent parameter writes");
     song.reset();
@@ -3871,7 +3875,11 @@ void chainUtilityChannels(const std::filesystem::path &dir) {
     const auto values = preset::read(saved);
     auto target = ui::ProjectDocument::open(dir / "utility-recall.adi", true, device::withBuiltinDevices(), error);
     if (!target) { check(false, "SC-308: open the preset destination"); return; }
+    target->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype,version) "
+                              "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','effect','1')");
     const auto loaded = target->loadDevicePreset(values, 4, {});
+    check(loaded && target->store().db().execAndGet("SELECT version FROM plugin_refs WHERE id=91").getString() == "2",
+          "DF-E129: the first Utility in a chain upgrades its unused ref for every following device");
     check(loaded!=0, ("SC-308: load Utility chain. " + target->error()).c_str());
     if (!loaded) return;
     SQLite::Statement modes(target->store().db(),
@@ -8781,9 +8789,10 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
         sounding += block() > .05f;
     check(doc->mailbox().playing() && sounding == 20, "Play: the clip sounds in every block");
     // The silent blocks right after a commit, back to back.
+    constexpr int burstBlocks = 20;
     const auto silentAfter = [&] {
         int silent = 0;
-        for (int b = 0; b < 20; ++b)
+        for (int b = 0; b < burstBlocks; ++b)
             silent += block() == 0;
         return silent;
     };
@@ -8805,15 +8814,24 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
     const int committed = silentAfter();
     std::printf("silent blocks after a plain commit: %d\n", committed);
     check(committed == 0, "no block after a plain commit is silent");
-    // A commit while another control is still held stages its generation in the gesture runtime.
+    // DF-E134: cover both bursts on the running reader before the gesture. A replacement
+    // reader can miss its prime deadline even when these pages are already in memory.
+    auto *heldReader = doc->session().clips();
+    const auto atPan = doc->session().transport();
+    auto atRelease = atPan;
+    atRelease.advance(burstBlocks * frames);
+    check(heldReader && heldReader->primeAt(atPan, atRelease), "the playing reader covers pan and release");
     check(doc->beginMixerDrag(fader, -9, "Change Track Volume"), "a fader held while playing");
     OpRequest pan;
     pan.opType = "mixer.setPan";
     pan.payload = {{"id", 4}, {"pan", .25}};
     check(doc->ops().submit(pan).ok && doc->synchronise(), "a pan commit while the fader is held");
+    check(doc->session().clips() == heldReader, "a pan commit under a held fader keeps the playing reader");
     const int held = silentAfter();
     std::printf("silent blocks after a commit under a held fader: %d\n", held);
     check(held == 0, "no block after a commit under a held fader is silent");
+    check(*std::max_element(r.begin(), r.end()) > *std::max_element(l.begin(), l.end()),
+          "the rightward pan takes effect while the fader is held");
     check(doc->endMixerDrag(), "the held fader let go");
     check(silentAfter() == 0, "and none after it is let go");
     check(doc->mailbox().playing(), "and the transport plays on");
@@ -11317,6 +11335,13 @@ int main(int argc, char **argv) {
         extractDrumChain(dir.path());
         drumReturnMixerGating(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--utility-reference-only") {
+        test::TempDirectory dir("ui_document", "utility-reference");
+        chainUtilityChannels(dir.path());
+        songFolderDevicePresets(dir.path());
+        std::printf("%d checks, %d failures (Utility reference)\n", checks, failures);
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {
