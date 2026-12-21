@@ -9,6 +9,7 @@
 #include "adi/freeze_state.hpp"
 #include "adi/history.hpp"
 #include "adi/textproj.hpp"
+#include "adi/ui/arrangement_geometry.hpp"
 #include "adi/media/blake3.hpp"
 #include "freeze_fixture.hpp"
 #include "replace_operator_new.hpp"
@@ -605,6 +606,14 @@ void clipVolumeFreezeStaleness() {
                   stale->findTrack(1) != prior->findTrack(1),
               authoredAtCapture ? "removing a captured curve makes the versioned freeze stale" :
                                   "adding a curve to a legacy freeze makes it stale");
+        const auto header = [](const engine::TrackNode &track) {
+            return ui::trackHeaderName(track, 1);
+        };
+        const auto *freshTrack = prior->findTrack(1);
+        const auto *staleTrack = stale->findTrack(1);
+        check(freshTrack && staleTrack && header(*freshTrack) == ui::displayName(freshTrack->name, 1) &&
+                  header(*staleTrack) == header(*freshTrack) + " stale" && staleTrack->name == freshTrack->name,
+              "DF-E96(b): a changed volume curve appends stale to the frozen title without renaming the track");
         const auto guarded = OpJournal(*project.store).commit(op("clip.setGain", {{"id", 1}, {"gain", 6.0}}));
         check(!guarded.ok && OpJournal(*project.store).headSeq() == changed.seqs.back(),
               "a stale freeze still refuses changes to other baked properties");

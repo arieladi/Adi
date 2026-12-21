@@ -636,6 +636,8 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         if (const auto at = rows.find(track_); at < rows.size()) {
             position_ = at + 1;
             number_ = rows[at].number();
+            if (t)
+                setTitle(juce::String::fromUTF8(trackHeaderName(*t, number_).c_str()));
             // A return's activator shows its letter, as Live's ("A", "B"); a track's its number. The
             // text changes only when the label does, so a steady frame allocates nothing.
             // A group's return is lettered with the group's initial first ("DA"; ADR-0247 d2), coded
@@ -1119,8 +1121,9 @@ void MixerStrip::paint(juce::Graphics &g) {
                 g.setFont(look::font(look::fontBody, true));
                 const int badgeSpace = track->frozen ? 14 : 0;
                 const int inset = rackFold_.isVisible() ? 18 : 4;
-                g.drawText(juce::String::fromUTF8(displayName(track->name, number_).c_str()), inset, 0,
-                           w - inset - 4 - badgeSpace, 17, juce::Justification::centredLeft);
+                controls::drawTrackTitle(g, {inset, 0, std::max(0, w - inset - 4 - badgeSpace), 17},
+                                         juce::String::fromUTF8(trackHeaderName(*track, number_).c_str()),
+                                         track->frozen && track->freezeStale);
                 if (track->frozen)
                     controls::frozenTrackBadge(g, {static_cast<float>(w - 14), 3, 11, 11});
             }

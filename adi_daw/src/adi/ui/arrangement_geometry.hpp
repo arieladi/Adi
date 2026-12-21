@@ -32,6 +32,14 @@ inline std::string displayName(const std::string &name, std::size_t position) {
         number.insert(0, hashes - number.size(), '0');
     return number + name.substr(hashes);
 }
+// DF-E96(b): status belongs to the frozen title and its spoken text, never
+// the editable name, routing labels or exported filename.
+inline std::string trackHeaderName(const engine::TrackNode &track, std::size_t position) {
+    auto title = displayName(track.name, position);
+    if (track.frozen && track.freezeStale)
+        title += " stale";
+    return title;
+}
 // displayName written into `out` in place: no temporary, so a string that already holds a name as long
 // allocates nothing (the Mix View's rows refill theirs each publication, walk-B B13).
 inline void assignDisplayName(std::string &out, const std::string &name, std::size_t position) {
