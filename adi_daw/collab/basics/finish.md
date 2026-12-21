@@ -1934,6 +1934,14 @@ The previous engine failed 16 of 209 checks with the published tests. At this he
 
 For win: review of codex/drum-choke-tails at df3c0aab5: LAND AFTER FIXES (1. Instrument latency can cut the first drum hit short or silence it completely)
 
+SC-295 second look. The instrument latency finding is fixed. With just the latency fix removed, the published tests failed 36 checks on delayed voices and eight more on their echo tails. All 253 passed at this head. At 48 kHz with a 128-sample delay, the voice now holds through frame 327 and starts its 48-sample fade at 328. A 256-sample delay also preserves the first hit.
+
+An additional 360 checks passed across both sample widths. I tried delays of 0, 1, 37, 127, 128, 129, 255 and 256 samples, with and without a choke group. I checked equal delays with compensation on and off and each pad delayed alone with compensation on. The harness used simulated instruments. No saved field changed.
+
+MSVC Debug with warnings as errors passed the 27 GUI suites, 17 related suites including clock continuity, graph workers and delay compensation, five export probes, native smoke, six validators and 186 landing checks. The ready line gave a total of 49 suites without listing all of them, so I chose the related suites. No other platform tested.
+
+For win: review of codex/drum-choke-tails at 93812e0cc: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
