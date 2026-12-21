@@ -922,6 +922,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // The options remain editable until a destination is confirmed. During
     // the export this window owns input, and its Cancel remains available.
     void openExport(const ExportChoices &initial) {
+        if (exportStopPrompt_ || exportAfterStop_) return;
         if (exportWindow_) {
             // A visible or rendering page keeps its state. Reopen a hidden page with the current range.
             if (exportWindow_->isVisible() || audioExport_) {
@@ -936,6 +937,44 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         if (!document_ || !root_ || projectOpen_ || projectSave_ || installingDocument_)
             return;
+        const auto &transport = document_->mailbox();
+        if (transport.playing() || transport.desiredPlaying()) {
+            auto *prompt = new juce::AlertWindow("Export Audio/Video", "This action will stop audio. Proceed?",
+                                                 juce::MessageBoxIconType::QuestionIcon, window_.get());
+            prompt->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
+            prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+            exportStopPrompt_ = prompt;
+            prompt->enterModalState(true, juce::ModalCallbackFunction::create(
+                [this, generation = installGeneration_, initial](int answer) {
+                    if (answer != 1 || juce::JUCEApplicationBase::getInstance() != this ||
+                        generation != installGeneration_ || !document_ || !root_ || projectOpen_ || projectSave_)
+                        return;
+                    // A second Stop would rewind if playback ended during the question.
+                    if (document_->mailbox().desiredPlaying() && !root_->command(AppCommands::Stop)) return;
+                    exportAfterStop_ = initial;
+                    exportStopDeadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                }), true);
+            return;
+        }
+        showExportOptions(initial);
+    }
+    void pollExportStop() {
+        if (!exportAfterStop_) return;
+        if (!root_ || projectOpen_ || projectSave_ || installingDocument_ || quitAfterExport_) {
+            exportAfterStop_.reset();
+            return;
+        }
+        if (document_->mailbox().desiredPlaying() || !document_->exportTransportStopped()) {
+            if (std::chrono::steady_clock::now() < exportStopDeadline_) return;
+            exportAfterStop_.reset();
+            root_->say("Playback did not stop. Try exporting again.");
+            return;
+        }
+        const auto initial = std::move(*exportAfterStop_);
+        exportAfterStop_.reset();
+        showExportOptions(initial);
+    }
+    void showExportOptions(const ExportChoices &initial) {
         // Rendered Track: the tracks in the lanes' order, as the Arrangement shows them.
         std::vector<ExportTrack> tracks;
         std::vector<textproj::Meter> meters;
@@ -1071,6 +1110,8 @@ class AdiApplication final : public juce::JUCEApplication,
         exportWindow_->setVisible(true);
     }
     void closeExport() {
+        exportAfterStop_.reset();
+        if (exportStopPrompt_) delete exportStopPrompt_.getComponent();
         exportReplacementPrompt_.reset();
         if (exportPage_) {
             exportPreferences_.remember(exportPage_->choices());
@@ -2458,6 +2499,7 @@ class AdiApplication final : public juce::JUCEApplication,
         chooser_.reset();
         replaceProjectPrompt_.reset();
         settingsWindow_.reset();
+        if (exportStopPrompt_) delete exportStopPrompt_.getComponent();
         if (snapshotPrompt_ != nullptr)
             delete snapshotPrompt_.getComponent();
         if (presetPrompt_ != nullptr)
@@ -4705,11 +4747,12 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
 #if JUCE_WINDOWS
-    // SC-506. Only the isolated Windows fixture runs this walk. Exercise the
-    // actual page, file picker callback and foreground render with no driver.
-    enum class NativeStep { Start, Play, Pick, Render };
+    // SC-506, SC-507. Only the isolated Windows fixture runs this walk.
+    // Exercise the warning, options, file picker and render without a driver.
+    enum class NativeStep { Start, Play, CancelQuestion, AcceptQuestion, Options, Restart, Pick, Render };
     NativeStep nativeStep_ = NativeStep::Start;
     std::int64_t nativeStream_ = 0;
+    std::int64_t nativeStopPosition_ = 0;
     std::chrono::steady_clock::time_point nativeDeadline_;
     void advanceNativeExport() {
         const auto finish = [this](bool passed, const std::string &why) {
@@ -4756,14 +4799,67 @@ class AdiApplication final : public juce::JUCEApplication,
                 return;
             }
             if (now>=nativeDeadline_) return finish(false,chooser_ ? "native Save is still open" : "timed out awaiting playback or the render");
-            if (nativeStep_==NativeStep::Play) {
+            ExportChoices initial;
+            initial.lengthTicks = textproj::kWhole;
+            const auto question = [] {
+                return dynamic_cast<juce::AlertWindow *>(juce::Component::getCurrentlyModalComponent());
+            };
+            if (nativeStep_==NativeStep::Play || nativeStep_==NativeStep::CancelQuestion) {
+                block();
+                if (nativeStep_==NativeStep::Play && !transport.playing()) return;
+                // JUCE removes a modal from the stack before disposing of its
+                // window. Reissue Export only after Cancel has finished.
+                if (question() || exportStopPrompt_) return;
+                if (exportWindow_ || !transport.playing() || !transport.desiredPlaying())
+                    return finish(false,"Cancel in the stop question changed playback or opened Export");
+                openExport(initial);
+                auto *prompt = question();
+                if (!prompt || !prompt->getButton("OK") || !prompt->getButton("Cancel") ||
+                    exportWindow_ || !transport.playing() || !transport.desiredPlaying())
+                    return finish(false,"SC-507: Export must ask before stopping or showing its options");
+                const auto before = transport.position();
+                block();
+                if (!transport.playing() || transport.position() != before + 64)
+                    return finish(false,"playback did not advance behind the stop question");
+                nativeStopPosition_ = transport.position();
+                const bool cancel = nativeStep_==NativeStep::Play;
+                nativeStep_ = cancel ? NativeStep::CancelQuestion : NativeStep::AcceptQuestion;
+                prompt->triggerButtonClick(cancel ? "Cancel" : "OK");
+                return;
+            }
+            if (nativeStep_==NativeStep::AcceptQuestion) {
+                if (exportWindow_) return finish(false,"Export opened before Stop reached the audio thread");
+                if (question() || exportStopPrompt_ || transport.desiredPlaying()) return;
+                block();
+                if (transport.playing() || transport.position() != nativeStopPosition_)
+                    return finish(false,"OK did not stop playback in place");
+                nativeStep_ = NativeStep::Options;
+                return;
+            }
+            if (nativeStep_==NativeStep::Options) {
+                if (!exportWindow_) return;
+                if (!exportPage_ || !exportWindow_->isVisible() || !exportWindow_->getPeer() || transport.playing())
+                    return finish(false,"the Export page did not open stopped");
+                exportPage_->onCancel();
+                block();
+                if ((exportWindow_ && exportWindow_->isVisible()) || transport.playing() || transport.desiredPlaying() ||
+                    transport.position() != nativeStopPosition_)
+                    return finish(false,"Cancel on the Export page changed the stopped position or left the page open");
+                if (!root_->command(AppCommands::PlayStop)) return finish(false,"Space after Cancel was refused");
+                nativeStep_ = NativeStep::Restart;
+                return;
+            }
+            if (nativeStep_==NativeStep::Restart) {
                 block();
                 if (!transport.playing()) return;
-                ExportChoices choices;
-                choices.lengthTicks = textproj::kWhole;
-                openExport(choices);
-                if (!exportPage_ || !exportWindow_ || !exportWindow_->getPeer() || !exportPage_->choose.isEnabled())
-                    return finish(false,"no native Export page");
+                // The first block after Space starts at the fixture's insert marker (zero).
+                if (transport.position() != 64) return finish(false,"Space after Cancel did not start at the marker");
+                if (!root_->command(AppCommands::Stop)) return finish(false,"Stop after Space was refused");
+                block();
+                openExport(initial);
+                if (!exportPage_ || !exportWindow_ || !exportWindow_->getPeer() || !exportPage_->choose.isEnabled() ||
+                    question())
+                    return finish(false,"stopped playback did not open the native Export page directly");
                 exportPage_->setDefaultDestination(output,folder);
                 if (exportPage_->destinationChosen()) return finish(false,"fixture already had a destination");
                 nativeStep_ = NativeStep::Pick;
@@ -4778,8 +4874,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     !exportPage_->exportButton.isEnabled() || std::filesystem::exists(output))
                     return finish(false,"native Save did not return the chosen destination to the page");
                 exportPage_->exportButton.onClick();
-                if (!audioExport_ || !transport.playing() || transport.desiredPlaying() || document_->exportReady())
-                    return finish(false,"Export did not queue Stop before rendering");
+                if (!audioExport_ || transport.playing() || transport.desiredPlaying())
+                    return finish(false,"Export did not start the render from stopped playback");
                 block();
                 if (transport.playing() || !document_->exportReady())
                     return finish(false,"the transport did not settle before rendering");
@@ -5840,6 +5936,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         requestProjectSaveCancellation();
         document_->tick(static_cast<std::int64_t>(juce::Time::getMillisecondCounter()));
+        pollExportStop();
         pollAudioExport();
         if (appControl_) appControl_->tick(document_.get());
         if (root_) {
@@ -6107,6 +6204,9 @@ class AdiApplication final : public juce::JUCEApplication,
     ExportPreferences exportPreferences_;
     std::optional<AudioExport> audioExport_;
     std::weak_ptr<render::HeavyJobLease> backgroundRender_;
+    juce::Component::SafePointer<juce::AlertWindow> exportStopPrompt_;
+    std::optional<ExportChoices> exportAfterStop_;
+    std::chrono::steady_clock::time_point exportStopDeadline_{};
     std::optional<juce::ScopedMessageBox> exportReplacementPrompt_;
     ExportInterruption exportInterruption_;
     juce::ScopedMessageBox exportInterruptionPrompt_;

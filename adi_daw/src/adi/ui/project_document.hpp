@@ -180,6 +180,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Stopped export holds the owner gate while awaiting Stop. Wait for the
     // driver's acknowledgement before capturing the device state and pinning.
     bool beginExport();
+    bool exportTransportStopped() const noexcept;
     bool exportReady() const noexcept;
     [[nodiscard]] std::shared_ptr<render::HeavyJobLease> exportLease() const noexcept { return exportLease_; }
     bool captureExportState();
