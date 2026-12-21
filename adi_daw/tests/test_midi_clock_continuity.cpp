@@ -42,6 +42,10 @@ struct Instrument final:device::DeviceInstance {
     std::array<Heard,512> heard{};
     std::array<std::uint64_t,128> voices{};
     bool sustainTail=false;
+    std::int32_t delaySamples=0;
+    std::array<double,256> history{};
+    std::size_t head=0;
+    std::int32_t latencySamples()const noexcept override{return delaySamples;}
     std::size_t count=0;
     std::int64_t clock=0;
     const device::DeviceIdentity& identity()const noexcept override{return identity_;}
@@ -61,7 +65,11 @@ struct Instrument final:device::DeviceInstance {
                 }
             }
             const bool ringing=sustainTail && count!=0;
-            const auto value=(ringing || std::any_of(voices.begin(),voices.end(),[](auto voice){return voice!=0;}))?0.25:0.;
+            auto value=(ringing || std::any_of(voices.begin(),voices.end(),[](auto voice){return voice!=0;}))?0.25:0.;
+            if(delaySamples>0){
+                std::swap(value,history[head]);
+                head=(head+1)%static_cast<std::size_t>(delaySamples);
+            }
             for(std::int32_t channel=0;channel<io.channels;++channel) {
                 if(io.wide())io.out64[channel][at]=value;
                 else io.out[channel][at]=static_cast<float>(value);
@@ -139,6 +147,7 @@ struct Fixture : Project {
     int blockFrames;
     std::int64_t clock=0;
     unsigned loads=0;
+    std::int32_t drumLatency=0;
     std::array<float,1024> narrow{};
     std::array<double,1024> wide{};
     explicit Fixture(Precision precision,int frames=100):width(precision),blockFrames(frames) {}
@@ -163,6 +172,7 @@ struct Fixture : Project {
             if(request.device->name=="Stop")return std::make_unique<Delay>(EventFlow::Stop);
             if(request.device->name=="Drum Echo")return std::make_unique<DrumEcho>();
             ++loads;auto value=std::make_unique<Instrument>();instrument=value.get();
+            instrument->delaySamples=drumLatency;
             if(loads<=instruments.size())instruments[loads-1]=instrument;
             return value;
         },spec))throw std::runtime_error(session.error());
@@ -736,7 +746,7 @@ void drumChoke(Precision width) {
     check(f.render(), "SC-295: the next attack reopens the ringing branch");
 }
 
-void drumChokeTail(Precision width, bool held) {
+void drumChokeTail(Precision width, bool held, int delay, bool echo) {
     Fixture f(width, 128);
     if (!test::installDrumChains(*f.store)) throw std::runtime_error("missing drum storage");
     f.store->db().exec(
@@ -750,14 +760,41 @@ void drumChokeTail(Precision width, bool held) {
     auto open = Fixture::note(1, 0, held ? 240240 : 24024);
     open.key = 46;
     // Frame 225 splits the 48-sample fade across blocks. Frame 200 keeps it in one.
-    auto hit = Fixture::note(2, held ? 54054 : 48048, 2402);
+    const bool split = held && echo;
+    auto hit = Fixture::note(2, split ? 54054 : 48048, 2402);
     hit.key = 42;
-    f.write({open, hit});
+    f.drumLatency = delay;
+    if (!echo) {
+        // Isolate the instrument delay from the separate effect-tail case.
+        f.store->db().exec("DELETE FROM devices WHERE id=3");
+        auto again=Fixture::note(3,96096,24024); // Frame 400, after the first fade.
+        again.key=46;
+        f.write({open,hit,again});
+    } else {
+        f.write({open, hit});
+    }
     f.load();
     auto* voice = dynamic_cast<Instrument*>(f.session.instanceFor(1));
     if (!voice) throw std::runtime_error("missing open drum");
     voice->sustainTail = true;
-    while (f.clock < 384) f.render();
+    if (!echo) {
+        std::array<double,768> result{};
+        for(std::size_t block=0;block<result.size();block+=128){
+            f.render();
+            for(std::size_t i=0;i<128;++i)
+                result[block+i]=width==Precision::Float64?f.wide[i]:f.narrow[i];
+        }
+        const auto start=static_cast<std::size_t>(delay);
+        const auto at=start+200u;
+        check(result[start-1]==0. && result[start]==.25 && result[at-1]==.25,
+              "SC-295: a delayed voice sounds until the second audible hit");
+        check(result[at]>.49 && result[at]<.5 && std::abs(result[at+23]-.125)<.00001 &&
+              std::abs(result[at+47])<.00001, "SC-295: choke follows the instrument latency across blocks");
+        check(result[start+399]==0. && result[start+400]==.25,
+              "SC-295: reopen on the delayed attack, never on its incoming note");
+        return;
+    }
+    while (f.clock < 384 + delay) f.render();
     // The second hit is over. The echo still contains the first voice as it
     // sounded one block earlier, including the start of the choke.
     const auto sample = [&](std::size_t i) { return width == Precision::Float64 ? f.wide[i] : f.narrow[i]; };
@@ -917,4 +954,4 @@ void audioRackNotes(Precision width) {
           "an audio effect rack passes a single compensated note pair");
 }
 }
-int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);for(bool reverse:{false,true}){drumChokeTail(width,reverse);simultaneousDrums(width,reverse,false);simultaneousDrums(width,reverse,true);}drumReturns(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{for(auto width:{Precision::Float32,Precision::Float64}){heldClock(width);identities(width);transportAndLegacy(width);pedalEdit(width);rejection(width);skippedControllers(width);exactBoundary(width);queuedEvents(width);queuedNoteAtSwap(width);delayedCurve(width);acquiredLocate(width);multiHopLocate(width);destinationIdentity(width);fanoutReleases(width);rackNotesAtSwap(width);audioRackNotes(width);rackInput(width);rackAdmission(width);drumAdmission(width);drumChoke(width);for(bool reverse:{false,true}){for(int delay:{0,128})drumChokeTail(width,reverse,delay,true);for(int delay:{37,128,256})drumChokeTail(width,reverse,delay,false);simultaneousDrums(width,reverse,false);simultaneousDrums(width,reverse,true);}drumReturns(width);rackVelocity(width);}check(allocations.load()==0 && frees.load()==0 && audio::callbackFileIo.load()==0,"every tested callback, queued handover, retry and acquired transport edit has zero allocation/free/file I/O");}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
