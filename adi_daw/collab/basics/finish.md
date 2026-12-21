@@ -1759,6 +1759,12 @@ SC-230. Chance and signed velocity deviation in the Note Editor, Play All and Pl
 
 For win: codex/note-chance-deviation at 5266e953a is ready.
 
+SC-243 review follow-up. Backspace resets the focused MIDI Tool parameter. Reactivating a window rebuilds a pending Auto Apply preview from the shared settings and leaves an idle tool idle. Planned two small fixes with keyboard and preview checks. Final +44/-2 for this follow-up, +228/-48 overall. The peer Backspace check, reactivated preview and stored Density each failed first. Now adi_ui_shell_tests --midi-tools-only passes 305 checks. Through #972 with warnings as errors, adi_midi_tools_tests, all 27 GUI suites, all five export checks and native smoke passed.
+
+NEEDS A LIVE READING: SC-243: In a fresh one-bar instrument clip with Scale Mode on in C Major, open Euclidean with all four voices enabled, Steps 16, Density 8, Division 1/16 and rotations zero. Which four pitches do the Voices boxes display, and which MIDI pitches and how many simultaneous notes are saved on the first hit? Repeat with Scale Mode off, then switch it on after opening Euclidean. Do the boxes and saved pitches change together?
+
+For win: codex/midi-tools-readings at 4e77ae3b2 is ready.
+
 ## Live readings · Codex Pro windows · 21 December 2026
 
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
