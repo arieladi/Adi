@@ -1490,6 +1490,7 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 if(copyClipEnvelopes)
                     result.clipEnvelopes.push_back(edit::copyAutomationMaterial(store,time,selection.tracks[track],
                         {base,first},{base,last},referenceRate));
+                if (!image.at("children").at("automation_data").empty()) edit::captureClipTargets(store,image);
                 image["trackIndex"]=track;result.images.push_back(std::move(image));
             }
         }
@@ -2150,6 +2151,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         edit::TimeMap time(db);const auto atNs=time.nanos(atTicks);(void)edit::addTime(atNs,copy.nanos);
         edit::RowEdits plan(db);CopyIds ids(db);std::vector<OpRequest> fades;
         mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos,false,edgeFades),fades);
+        std::vector<Payload> filterClips;
         for(const auto& image:copy.material.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
         for(const auto& original:copy.material.images) {
             verifyMediaKeys(store,original);
@@ -2160,6 +2162,10 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             core[position]=edit::addTime(base==0?atTicks:atNs,detail::signedInteger(core.at(position)));
             core["track_id"]=copy.material.selection.tracks[track];core["lane_id"]=nullptr;createImage(plan,image);
             if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
+            if (image.contains("filterScales")) {
+                edit::stageFilterClip(store,plan,ids,image,false);
+                filterClips.push_back(std::move(image));
+            }
         }
         for(const char* table:{"tempo_map","time_signature_map","key_map"}) {
             const auto target=mapContext(store,table,atTicks);bool restored=false;
@@ -2192,6 +2198,7 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
             row["end_ticks"]=edit::addTime(atTicks,detail::signedInteger(row.at("end_ticks")));plan.set("arranger_sections",id,row);
         }
         edit::pasteAutomationTime(store,plan,ids,copy.timeline.at("automation"),atTicks,copy.ticks,atNs,copy.nanos,referenceRate);
+        for (const auto& image : filterClips) edit::stageFilterClip(store,plan,ids,image,true);
         if(auto project=plan.current("project",1);project && detail::signedInteger(project->at("length_ticks"))>0 &&
            detail::signedInteger(project->at("length_ticks"))<endTicks) {
             (*project)["length_ticks"]=endTicks;plan.set("project",1,project);

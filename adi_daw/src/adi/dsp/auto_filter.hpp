@@ -53,11 +53,12 @@ class AutoFilterPath {
         SCQ,
         SCFilterGain,
         SCMono,
+        LowCut,
         Count
     };
     // The last two values are only addressed by v1 Morph automation.
     enum SlopeChoice { Twelve, TwentyFour, LegacySix, LegacyFortyEight };
-    enum Filter { LP, HP, BP, Notch, MorphFilter, DJ, Comb, Resampling, NotchLP, Vowel };
+    enum Filter { LP, HP, BP, Notch, MorphFilter, DJ, Comb, Resampling, NotchLP, Vowel, LowHigh };
     void prepare(double);
     void set(Param, double) noexcept;
     void tempo(double) noexcept;
@@ -78,15 +79,20 @@ class AutoFilterPath {
     }
 
   private:
-    struct Lane {
+    struct FilterState {
         std::array<surge_auto::SVF, 4> svf;
         std::array<surge_auto::K35, 4> k35Low, k35High;
         std::array<surge_auto::Ladder, 2> ladder;
+        double feedback = 0, onePole = 0, onePoleBand = 0;
+        void settle() noexcept;
+    };
+    struct Lane : FilterState {
+        FilterState lowCut;
         std::vector<double> comb;
         std::size_t write = 0;
         double combFade = 1, phase = 0, env = 0, envHeld = 0, holdPeak = 0, holdSamples = 0, quantLfo = 0,
                randomSmooth = 0, lastLfoSlot = -1, lastEnvSlot = -1, holdPhase = 1, held = 0,
-               feedback = 0, onePole = 0, onePoleBand = 0, sc1 = 0, sc2 = 0;
+               sc1 = 0, sc2 = 0;
     };
     std::array<Lane, 2> lane_;
     // Live 12.4's Auto Filter default (DEV-22): LP, 24 dB, 10 kHz, no resonance,
@@ -94,7 +100,7 @@ class AutoFilterPath {
     std::array<double, Count> target_{0,   1, 10000, 0,  0,   0,    0,         0, 0, 0,   0,
                                       1,   0, 1,     0,  50,  0,    0,         0, 0, 0,   8,
                                       .25, 0, 1,     0,  250, 0,    .25,       0, 0, 100, 0,
-                                      100, 0, 0,     0,  4,   200,  .70710678, 0, 1},
+                                      100, 0, 0,     0,  4,   200,  .70710678, 0, 1, 120},
         p_ = target_;
     double rate_ = 48000, bpm_ = 120, smooth_ = 0, beats_ = 0;
     /// Samples since prepare: the vendored filter states are settled on
@@ -105,6 +111,7 @@ class AutoFilterPath {
     static double random(std::uint64_t) noexcept;
     double lfo(Lane &, std::size_t) noexcept;
     double filter(Lane &, double, double, double) noexcept;
+    double filterSection(FilterState &, double, double, int, int) const noexcept;
 };
 class AutoFilter : public ControlFade<AutoFilterPath> {};
 } // namespace adi::dsp

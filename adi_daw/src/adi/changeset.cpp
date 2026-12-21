@@ -3,6 +3,7 @@
 #include "adi/changeset.hpp"
 
 #include "adi/store.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/textproj_store.hpp"
 
@@ -452,7 +453,7 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
                 }
                 inverse = std::move(inv);
             }
-            if (!d->apply(ctx, q.payload, err)) {
+            if (!filter_scale::apply(*d, ctx, q.payload, err)) {
                 p.refusal = Refusal::Invalid;
                 p.error = q.opType + ": " + err;
                 return p;

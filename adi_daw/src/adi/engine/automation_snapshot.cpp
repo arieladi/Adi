@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/automation_snapshot.hpp"
 #include "adi/blob.hpp"
+#include "adi/auto_filter_scale.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cmath>
@@ -94,6 +95,11 @@ std::vector<std::shared_ptr<const AutomationLaneNode>> readAutomationSnapshot(
         lane.paramName = metadata.getColumn(4).getString(); lane.timeBase = metadata.getColumn(5).getInt64();
         lane.valueDomain = metadata.getColumn(6).getString(); lane.unit = metadata.getColumn(7).getString();
         lane.defaultValue = metadata.getColumn(8).getDouble();
+        if (lane.ownerKind == "device" && lane.paramRef == "1") {
+            lane.tenChoiceFilter = filter_scale::isType(db, {{"owner_kind",lane.ownerKind},{"owner_id",lane.ownerId},
+                                                            {"param_ref",lane.paramRef}}) && !filter_scale::expanded(db, lane.id);
+            if (lane.tenChoiceFilter) lane.defaultValue = filter_scale::current(lane.defaultValue);
+        }
         if (!metadata.getColumn(9).isNull()) lane.minValue = metadata.getColumn(9).getDouble();
         if (!metadata.getColumn(10).isNull()) lane.maxValue = metadata.getColumn(10).getDouble();
         lane.enabled = metadata.getColumn(11).getInt64() != 0;
@@ -115,6 +121,7 @@ std::vector<std::shared_ptr<const AutomationLaneNode>> readAutomationSnapshot(
             // Decoding depends on unit and bounds as well as bytes. A metadata
             // edit can turn the very same encoded stream into an invalid one.
             const bool sameRules = oldLane != oldLanes.end() && oldLane->second->timeBase == lane.timeBase &&
+                oldLane->second->tenChoiceFilter == lane.tenChoiceFilter &&
                 oldLane->second->minValue == lane.minValue && oldLane->second->maxValue == lane.maxValue;
             if (sameRules && old != oldEnvelopes.end() && old->second->laneId == lane.id &&
                 old->second->clipId == envelope.clipId && old->second->encoded == envelope.encoded &&
@@ -122,6 +129,16 @@ std::vector<std::shared_ptr<const AutomationLaneNode>> readAutomationSnapshot(
                 lane.envelopes.push_back(old->second);
             } else {
                 decode(envelope, lane);
+                if (lane.tenChoiceFilter) {
+                    // Leave curveRanges and encoded in storage units for sharing.
+                    for (auto& point : envelope.points) {
+                        point.value = filter_scale::current(point.value);
+                        if (auto& slice = point.curveSlice) {
+                            slice->sourceFirst = filter_scale::current(slice->sourceFirst);
+                            slice->sourceLast = filter_scale::current(slice->sourceLast);
+                        }
+                    }
+                }
                 lane.envelopes.push_back(std::make_shared<const AutomationEnvelopeNode>(std::move(envelope)));
             }
         }

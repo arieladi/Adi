@@ -5,6 +5,7 @@
 #include "adi/freeze_state.hpp"
 #include "adi/engine/session_runtime.hpp"
 #include "adi/store.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/audio/io_audit.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -656,7 +657,7 @@ UpdateResult evaluate(const std::shared_ptr<Entry>& entry, const Input& input) {
             const bool isolatedFader = fader && storeWriteStamp(*domain->store) == startingStamp;
             for (const auto& request : prepared.value.requests) {
                 const auto* descriptor = OpRegistry::instance().find(request.opType); Payload inverse;
-                if (!descriptor->buildInverse(context, request.payload, inverse, error) || !descriptor->apply(context, request.payload, error)) {
+                if (!descriptor->buildInverse(context, request.payload, inverse, error) || !filter_scale::apply(*descriptor, context, request.payload, error)) {
                     scratch.rollback(); return reject(entry, domain, fail(Error::InvalidOperation, request.opType + ": " + error));
                 }
             }

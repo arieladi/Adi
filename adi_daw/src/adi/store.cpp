@@ -452,6 +452,12 @@ std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) 
                 info && info->parameterVersion == "2" && key == "parameter_version" &&
                 readerVersion >= minimum && rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
                 continue;
+            if (ns == "org.adidaw.builtin.auto-filter" && key == "type_11" &&
+                readerVersion >= minimum && rows.getColumn(3).getString() == "automation_lane" &&
+                !rows.getColumn(4).isNull()) continue;
+            if (ns == "org.adidaw.builtin.auto-filter" && key == "low_high" &&
+                readerVersion >= minimum && rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())
+                continue;
             if (ns == "org.adidaw.session" && key == "clip_slots" &&
                 readerVersion >= kSessionSchemaUserVersion && readerVersion >= minimum &&
                 rows.getColumn(3).getString() == "project" && rows.getColumn(4).isNull())

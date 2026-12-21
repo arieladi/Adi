@@ -51,6 +51,8 @@ namespace adi::engine {
 struct DeviceParameterSteps {
     bool stepped = false;
     std::int32_t count = 0;
+    // A menu can append choices without moving the steps in a saved lane.
+    std::int32_t playbackCount = 0;
 };
 using DeviceAutomationSteps = std::function<std::optional<DeviceParameterSteps>(
     std::int64_t device, std::uint32_t parameter)>;

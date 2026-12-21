@@ -2,6 +2,7 @@
 #include "adi/automation_splice_store.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/op_transaction_resources_detail.hpp"
 #include "adi/row_capture.hpp"
@@ -384,6 +385,24 @@ static void stageSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds 
     edits.set("automation_data", dataId, row);
 }
 
+void mapFilterKnots(std::span<NativeSpliceKnot> knots, double (*convert)(double)) {
+    for (auto& knot : knots) {
+        knot.point.value = convert(knot.point.value);
+        if (knot.slice) {
+            knot.slice->sourceFirst = convert(knot.slice->sourceFirst);
+            knot.slice->sourceLast = convert(knot.slice->sourceLast);
+        }
+    }
+}
+void stageFilterKnots(Store& store, edit::RowEdits& rows, clip_edit::CopyIds& ids,
+                      std::int64_t lane, std::span<NativeSpliceKnot> knots) {
+    const auto target = rows.current("automation_lanes", lane);
+    if (!target || !filter_scale::isType(store.db(), *target) || filter_scale::expanded(store.db(),lane,&rows)) return;
+    if (std::any_of(knots.begin(), knots.end(), [](const auto& knot) { return knot.point.value >= .95; }))
+        filter_scale::promote(store.db(), rows, lane, ids.next("extensions"));
+    else
+        mapFilterKnots(knots, filter_scale::previous);
+}
 void stageEnvelopeSplice(Store &store, edit::RowEdits &edits, clip_edit::CopyIds &ids,
                          const edit::TimeMap &time, std::int64_t laneId, std::int64_t begin,
                          std::int64_t end, std::span<const NativeSpliceKnot> replacement,
@@ -404,7 +423,8 @@ static PreparedEnvelopeSplice prepareSplice(Store &store, std::int64_t laneId, s
                                              std::int64_t end,
                                              std::span<const NativeSpliceKnot> replacement,
                                              double rate, std::size_t budget, std::string_view label,
-                                             std::optional<Payload> selection, const SpliceWork &work) {
+                                             std::optional<Payload> selection, const SpliceWork &work,
+                                             bool menuInput = false) {
     PreparedEnvelopeSplice result;
     try {
         require(!audio::onAudioThread, "automation splice belongs off the audio callback");
@@ -418,6 +438,15 @@ static PreparedEnvelopeSplice prepareSplice(Store &store, std::int64_t laneId, s
         const edit::TimeMap time(db);
         clip_edit::CopyIds ids(db);
         edit::RowEdits edits(db);
+        std::vector<NativeSpliceKnot> menu;
+        if (menuInput) {
+            const auto lane = edits.current("automation_lanes", laneId);
+            if (lane && filter_scale::isType(db, *lane)) {
+                menu.assign(replacement.begin(), replacement.end());
+                stageFilterKnots(store, edits, ids, laneId, menu);
+                replacement = menu;
+            }
+        }
         stageSplice(store, edits, ids, time, laneId, begin, end, replacement, rate,
                     &inputs, budget, work);
         const auto changes = edits.changes();
@@ -452,9 +481,9 @@ PreparedEnvelopeSplice prepareEnvelopeSplice(Store &store, std::int64_t laneId, 
                                              std::span<const NativeSpliceKnot> replacement,
                                              double rate, std::size_t budget, std::string_view label,
                                              std::optional<Payload> selection,
-                                             std::optional<std::int64_t> endsAt) {
+                                             std::optional<std::int64_t> endsAt, bool menuInput) {
     return prepareSplice(store, laneId, begin, end, replacement, rate, budget, label,
-                         std::move(selection), {std::nullopt, false, endsAt});
+                         std::move(selection), {std::nullopt, false, endsAt}, menuInput);
 }
 
 PreparedEnvelopeSplice prepareSimplifyEnvelope(Store &store, std::int64_t laneId, std::int64_t begin,

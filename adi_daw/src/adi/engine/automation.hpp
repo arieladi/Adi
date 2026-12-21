@@ -76,6 +76,7 @@ struct AutomationLaneProgram {
     std::vector<ClipEnvelope> clipEnvelopes;
     std::vector<ClipAutomationRegion> clipRegions; // disjoint, by begin
     std::vector<std::int64_t> changes; // arrangement + clip/point/wrap boundaries
+    bool filterType11 = false;
 };
 
 /// The value of a lane at a session sample. O(log n), noexcept, no allocation.

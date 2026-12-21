@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/track_image.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_property_ops.hpp"
 #include "adi/clip_volume.hpp"
@@ -233,6 +234,10 @@ public:
             else if(removed.table=="clips"){kind="clip";idColumn="id";}
             else if(removed.table=="devices"){kind="device";idColumn="id";}
             else if(removed.table=="routing"){kind="routing";idColumn="id";}
+            if (removed.table == "automation_lanes" && removed.before.at("owner_kind") == "device" &&
+                removed.before.at("param_ref") == "1")
+                matching("extensions", "scope_kind='automation_lane' AND scope_id=? AND ns='org.adidaw.builtin.auto-filter' "
+                         "AND key='type_11'", Payload::array({removed.before.at("id")}));
             if(kind.empty())continue;
             const auto& id=removed.before.at(idColumn);
             if(kind=="track" || kind=="device")matching("routing","(src_kind=? AND src_id=?) OR (dst_kind=? AND dst_id=?)",Payload::array({kind,id,kind,id}));
@@ -567,6 +572,8 @@ class TrackCopyImage {
             return identityOf(endpointTable(row.before.at("owner_kind")), row.before.at("owner_id"));
         if (row.table == "controller_maps")
             return identityOf(endpointTable(row.before.at("target_kind")), row.before.at("target_id"));
+        if (row.table == "extensions" && filter_scale::isMarker(row.before))
+            return identityOf("automation_lanes", row.before.at("scope_id"));
         if (row.table == "extensions" && clip_properties::isScaleMemoryRow(row.before))
             return identityOf("clips", row.before.at("scope_id"));
         return std::nullopt;
@@ -668,7 +675,8 @@ std::vector<Payload> takeLibraryDevices(SQLite::Database &db, Payload &rows) {
                     if (const auto found = owner.find(*parent); found != owner.end())
                         owner.emplace(key, found->second);
             };
-            if (key.first == "automation_lanes" || key.first == "controller_maps")
+            if (key.first == "automation_lanes" || key.first == "controller_maps" ||
+                (key.first == "extensions" && filter_scale::isMarker(values)))
                 inherit(TrackCopyImage::polymorphicOwner({key.first, entry.at("key"), values, nullptr}));
             for (const auto *link : links[key.first])
                 inherit(referencedRow(*link, values));

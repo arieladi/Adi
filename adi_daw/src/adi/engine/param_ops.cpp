@@ -336,6 +336,15 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                 if(reference!=origin->pluginRef)return {{gesture::Error::TargetConflict,"device reference changed during capture"},{}};
                 proposal.rowGuards.push_back({"plugin_refs",{{"id",ref}},reference});
             }
+            const auto storedPosition = [&](const Payload& row) {
+                const double norm = row.at("normalized_value").get<double>();
+                if (origin->pluginRef && origin->pluginRef->at("format") == "internal" &&
+                    origin->pluginRef->at("uid") == "org.adidaw.builtin.auto-filter" && row.at("param_id") == "1") {
+                    const auto& real = row.at("real_value");
+                    return std::round(real.is_null() ? norm * 9 : real.get<double>()) / 10;
+                }
+                return norm;
+            };
             auto appendParameter=[&](const std::string& id,double norm) {
                 const auto declared=baseline.declarations.find(id);
                 if(declared==baseline.declarations.end())throw std::runtime_error("captured parameter declaration is unavailable");
@@ -350,7 +359,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                     if(row!=original)return {{gesture::Error::TargetConflict,"captured parameter row changed"},{}};
                     proposal.rowGuards.push_back({"plugin_params",key,row});
                     const auto wanted=value->image.parameters.at(endpoint);
-                    const auto before=row?row->at("normalized_value").get<double>():baseline.parameters.at(endpoint);
+                    const auto before=row?storedPosition(*row):baseline.parameters.at(endpoint);
                     if(!std::isfinite(wanted) || wanted<0 || wanted>1)return {{gesture::Error::InvalidInput,"parameter value is outside normalized range"},{}};
                     // The paired preview uses the delivery tolerance. Its readback can differ
                     // from a stored double by the native EQ's float rounding.
@@ -398,7 +407,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                         const auto existing=std::find_if(parameters.begin(),parameters.end(),[&wantId=id](const auto& row){return row.at("param_id")==wantId;});
                         if (editorState && !value->image.roles.empty() && existing != parameters.end())
                             continue;
-                        const auto before=existing==parameters.end()?baseline.parameters.at(id):existing->at("normalized_value").template get<double>();
+                        const auto before=existing==parameters.end()?baseline.parameters.at(id):storedPosition(*existing);
                         if(wanted==before)continue;
                         if(existing==parameters.end())appendParameter(id,before);
                         appendParameter(id,wanted);
@@ -409,7 +418,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                     const auto id=row.at("param_id").get<std::string>();
                     const auto found=value->image.parameters.find(id);
                     if(found==value->image.parameters.end())throw std::runtime_error("whole state snapshot omitted a stored parameter");
-                    if(row.at("normalized_value")!=found->second)appendParameter(id,found->second);
+                    if(storedPosition(row)!=found->second)appendParameter(id,found->second);
                 }
                 for(auto& [hash,bytes]:resources)proposal.stateBlobs.push_back({hash,std::move(bytes)});
             }
@@ -2311,6 +2320,9 @@ bool ParamOps::Runtime::appliedImpl(const Payload& payload, std::int64_t nowMs, 
     if (i < 0) { ++stats_.unknownParam; return false; }
     const device::ParamDescriptor* d = a.inst->paramAt(i);
     if (!fromUi) cancelUi(deviceId,a,i);
+    if (paramId == "1" && a.inst->identity().format == "internal" &&
+        a.inst->identity().uid == "org.adidaw.builtin.auto-filter")
+        norm = std::round(hasReal ? real : norm * 9) / 10;
 
     // Decision 3: the value the device already holds is not re-sent. This is
     // how our own ops, coming back through the journal, do nothing.

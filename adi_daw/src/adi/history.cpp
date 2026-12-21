@@ -9,6 +9,7 @@
 #include "adi/plugin_editor_save.hpp"
 
 #include "adi/store.hpp"
+#include "adi/auto_filter_scale.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -129,7 +130,7 @@ bool applyOne(OpContext& ctx, const ChainOp& recorded, bool asInverse, std::stri
     OpContext replayContext{ctx.store, ctx.db};
     replayContext.replay = OpReplayMetadata{recorded.opType, recorded.inverse,
                                            recorded.hasInverse, asInverse};
-    if (!target->apply(replayContext, *payload, err)) return false;
+    if (!filter_scale::apply(*target, replayContext, *payload, err)) return false;
     return applied == nullptr || applied->append(ctx.store, opType, targetName, *payload,
         recorded.seq, recorded.txnId, asInverse, err);
 }

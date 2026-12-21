@@ -62,6 +62,7 @@ struct AutomationTransform {
 
 // Independent material snapshot, including all global envelopes on the track.
 void captureClipTargets(Store&,Payload& image);
+void stageFilterClip(Store&, RowEdits&, clip_edit::CopyIds&, const Payload& image, bool finish);
 bool remapClipTargets(Store&,Payload& image,Payload& envelopes,clip_edit::CopyIds&);
 Payload copyAutomationMaterial(Store&,const TimeMap&,std::int64_t track,
                                clip_edit::TimePoint begin,clip_edit::TimePoint end,double rate);

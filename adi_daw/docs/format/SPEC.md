@@ -1576,6 +1576,42 @@ know" format. Silent degradation at render time is data loss with extra steps.
 
 ---
 
+#### Auto Filter with two cutoffs (SC-480)
+
+Auto Filter keeps its v1 and v2 slope and sidechain choices. The ten original
+Type choices keep their ordinals, from LP (0) through Vowel (9). A reader
+with SC-480 decodes a legacy normalized Type as `round(position * 9)`
+before displaying it on the eleven-choice menu. A stored real ordinal
+takes precedence. The last choice, Low + High (10), uses Frequency (id 3)
+for High Cut and Low Cut (id 43, 20 Hz to 20 kHz, default 120 Hz) for the
+other edge. Each has its own automation lane. Both receive the same LFO
+and envelope movement in octaves. A full preset with id 43 uses the
+eleven-choice Type scale. Older presets without it keep the ten choices.
+
+The essential project extension `org.adidaw.builtin.auto-filter/low_high`
+has no payload and `min_reader` zero. A song needs it while a filter uses
+the new Type, a nondefault Low Cut, a Low Cut automation lane or a macro
+mapping to Low Cut. Removing the final use removes the marker. Registering
+an ordinary filter does not add it. The existing v2 `parameter_version`
+marker has its own lifetime, tied to the plug-in reference (ADR-0287).
+A v2 reader predating SC-480 understands that earlier marker alone.
+Readers without SC-480 must refuse playback of a song marked `low_high`
+under the same exception to rule 2 as ADR-0287 decision 4.
+
+Each Type automation lane starts on the original ten-choice scale. Its
+first Low + High value adds the essential extension
+`org.adidaw.builtin.auto-filter/type_11` with `scope_kind=automation_lane`,
+the lane ID as `scope_id`, no payload and `min_reader` zero. In the same edit,
+convert the default, every Arrangement and clip point, and saved curve
+endpoints to `round(position * 9) / 10`. Undo restores the original bytes.
+A marked lane keeps the eleven choices until deletion, even if all its
+Low + High points are replaced. Vowel is 1 on an unmarked lane and 0.9
+on a marked lane. Copying a whole lane preserves its scale. Pasting
+points converts them to the destination scale, expanding it first if
+needed. A reader that does not know the extension must refuse playback.
+The two essential extensions are independent. Neither changes the schema
+minor or the device reference version.
+
 ### 9.2 Native editing metadata (schema 1.12, N17)
 
 These two core tables are additive; schema 1.9 stays frozen. They carry

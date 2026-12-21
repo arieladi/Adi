@@ -35,10 +35,11 @@ void AutoFilterPath::set(Param id, double v) noexcept {
     constexpr double lo[] = {0,       0,    20,      0, 0, -100, -24,     0,   0,   0, 0,
                              .1,      0,    .015625, 0, 0, 0,    0,       0,   0,   0, 2,
                              .015625, -100, .1,      0, 1, 0,    .015625, 0,   -24, 0, 0,
-                             0,       -24,  0,       0, 0, 20,   .1,      -24, 0};
-    constexpr double hi[] = {9,  3,   22000, 100, 100, 100, 24, 4,  3,  100, 100,   60, 3,    64,
+                             0,       -24,  0,       0, 0, 20,   .1,      -24, 0, 20};
+    constexpr double hi[] = {10,  3,   22000, 100, 100, 100, 24, 4,  3,  100, 100,   60, 3,    64,
                              7,  100, 1,     360, 100, 360, 2,  64, 16, 100, 1000,  1,  3000, 1,
-                             16, 1,   24,    100, 1,   100, 24, 1,  1,  6,   22000, 18, 24,   1};
+                             16, 1,   24,    100, 1,   100, 24, 1,  1,  6,   22000, 18, 24,   1, 20000};
+    static_assert(std::size(lo) == Count && std::size(hi) == Count);
     v = std::clamp(v, lo[n], hi[n]);
     switch (id) {
     case Type:
@@ -134,10 +135,8 @@ double AutoFilterPath::lfo(Lane &s, std::size_t channel) noexcept {
 }
 double AutoFilterPath::filter(Lane &s, double x, double freq, double modulation) noexcept {
     constexpr int poles[]{1, 2, 0, 3}; // old algorithm indices for 12/24 and legacy 6/48
-    const int type = static_cast<int>(p_[Type]), slope = poles[static_cast<int>(p_[Slope])],
-              circuit = static_cast<int>(p_[Circuit]);
-    const double res = std::min(.98, p_[Resonance] / 100), m = p_[Morph] / 100,
-                 drive = p_[Drive] / 100;
+    const int type = static_cast<int>(p_[Type]), slope = poles[static_cast<int>(p_[Slope])];
+    const double res = std::min(.98, p_[Resonance] / 100), m = p_[Morph] / 100;
     if (type == DJ) {
         // The bipolar DJ travel spans 20 Hz to 20 kHz on each side.
         const double control = std::clamp(p_[Control] / 100 + modulation / std::log2(1000.), -1., 1.);
@@ -199,6 +198,17 @@ double AutoFilterPath::filter(Lane &s, double x, double freq, double modulation)
             y = s.svf[2].process(y, freq, res, rate_).low;
         return y;
     }
+    if (type == LowHigh) {
+        // SC-480: two independent sections, one envelope and LFO per channel.
+        const double low = std::clamp(p_[LowCut] * std::pow(2., modulation), 20., rate_ * .475);
+        return filterSection(s, filterSection(s.lowCut, x, low, HP, slope), freq, LP, slope);
+    }
+    return filterSection(s, x, freq, type, slope);
+}
+double AutoFilterPath::filterSection(FilterState &s, double x, double freq, int type, int slope) const noexcept {
+    const int circuit = static_cast<int>(p_[Circuit]);
+    const double res = std::min(.98, p_[Resonance] / 100), m = p_[Morph] / 100,
+                 drive = p_[Drive] / 100;
     const double driven = x + drive * (std::tanh(x * std::pow(16., drive)) - x);
     double y = driven;
     if (circuit == 1) {
@@ -391,33 +401,37 @@ void AutoFilterPath::settle() noexcept {
     // The vendored filter states settle on exact 0 (a found defect: flushed
     // at the end of each block, they made the output depend on the host's
     // block size).
-    for (auto &s : lane_) {
-        for (auto &svf : s.svf) {
-            flush(svf.i1);
-            flush(svf.i2);
-        }
-        for (std::size_t k = 0; k < s.k35Low.size(); ++k) {
-            flush(s.k35Low[k].lz);
-            flush(s.k35Low[k].hz);
-            flush(s.k35Low[k].z2);
-            flush(s.k35High[k].lz);
-            flush(s.k35High[k].hz);
-            flush(s.k35High[k].z2);
-        }
-        for (auto &ladder : s.ladder) {
-            for (double &v : ladder.delay) {
-                flush(v);
-            }
-            for (double &v : ladder.stage) {
-                flush(v);
-            }
-            for (double &v : ladder.stageTanh) {
-                flush(v);
-            }
-        }
-        flush(s.onePole);
-        flush(s.onePoleBand);
-        flush(s.feedback);
+    for (auto &lane : lane_) {
+        lane.settle();
+        lane.lowCut.settle();
     }
+}
+void AutoFilterPath::FilterState::settle() noexcept {
+    for (auto &cell : svf) {
+        flush(cell.i1);
+        flush(cell.i2);
+    }
+    for (std::size_t k = 0; k < k35Low.size(); ++k) {
+        flush(k35Low[k].lz);
+        flush(k35Low[k].hz);
+        flush(k35Low[k].z2);
+        flush(k35High[k].lz);
+        flush(k35High[k].hz);
+        flush(k35High[k].z2);
+    }
+    for (auto &core : ladder) {
+        for (double &v : core.delay) {
+            flush(v);
+        }
+        for (double &v : core.stage) {
+            flush(v);
+        }
+        for (double &v : core.stageTanh) {
+            flush(v);
+        }
+    }
+    flush(onePole);
+    flush(onePoleBand);
+    flush(feedback);
 }
 } // namespace adi::dsp

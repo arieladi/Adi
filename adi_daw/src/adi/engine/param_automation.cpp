@@ -37,7 +37,8 @@ void DeviceAutomation::offer(Lane& lane, EventList& out, std::int32_t frame, std
                                             : valueAt(program, sample), 0.0, 1.0);
     if (lane.steps.stepped && lane.steps.count > 1) {
         const double divisions = lane.steps.count - 1;
-        v = std::round(v * divisions) / divisions;
+        const double output = lane.steps.playbackCount > 1 ? lane.steps.playbackCount - 1 : divisions;
+        v = std::round(v * divisions) / output;
     }
     if (lane.sent && v == lane.last) return;
     Event e;
@@ -181,6 +182,7 @@ std::shared_ptr<DeviceAutomationBinding> bindDeviceAutomation(std::shared_ptr<co
             const auto resolved = steps(lane.ownerId, paramId);
             if (!resolved) continue;
             laneSteps = *resolved;
+            if (lane.filterType11 && laneSteps.playbackCount == 11) laneSteps.count = 11;
         }
         auto& device = out->byDevice[lane.ownerId];
         if (!device) device = std::make_unique<DeviceAutomation>(transport, interval);

@@ -937,7 +937,12 @@ void Session::restoreState(const Store& store, const rows::Device& row,
     }
     for (const rows::PluginParam& p : model_.pluginParams) {
         if (p.deviceId != row.id) continue;
-        const device::ParamValue want = valueOf(p);
+        auto want = valueOf(p);
+        if (p.paramId == "1" && inst.identity().format == "internal" &&
+            inst.identity().uid == "org.adidaw.builtin.auto-filter") {
+            const double type = std::round(p.real.value_or(p.normalized * 9));
+            want = device::ParamValue::withReal(type / 10, type);
+        }
         if (any && std::fabs(inst.getParam(p.paramId).normalized - want.normalized) <= 1e-6) {
             ++stats_.paramsMatched;
             continue;
@@ -2307,6 +2312,9 @@ std::shared_ptr<DeviceAutomationBinding> Session::bindResolvedDeviceAutomation(
             if (descriptor->missing) return DeviceParameterSteps{};
             if (descriptor->shape == device::ParamShape::Switch)
                 return DeviceParameterSteps{true, 2};
+            if (parameter == 1 && instance->identity().format == "internal" &&
+                instance->identity().uid == "org.adidaw.builtin.auto-filter")
+                return DeviceParameterSteps{true, 10, 11};
             const bool stepped = descriptor->shape == device::ParamShape::Menu || descriptor->stepCount > 1;
             return DeviceParameterSteps{stepped, descriptor->stepCount};
         }, [&](std::int64_t id) {
