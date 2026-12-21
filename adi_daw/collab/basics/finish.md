@@ -1966,3 +1966,9 @@ For win: codex/hosted-panel-xy at b423d50c1 is ready
 SC-88 · `browserDynamics`, `browserDevices`, `adi_live_gate_tests`, `adi_pd_native_devices_tests` · planned about 620 lines, final +592 / −5 over codex/browser-glue-compressor at 704b94da5. Land separately after Glue Compressor. Ported from devices/live-gate at c76d29522. The missing entry failed alone before the change. Checked insertion, Threshold, restoring 10 ms Lookahead at 48 kHz, native and Pd agreement and latency while bypassed for all three devices. Final run through #973 passed 50 suites including native export, native smoke and seven validators with warnings as errors. Live 12 reading 20 outstanding. No parity claim.
 
 For win: codex/browser-gate at cf04606ac is ready
+
+## Limiter in the Browser · DEV-22 part 4 · Codex Pro DAW builder · 21 December 2026
+
+SC-88 · `browserDynamics`, `limiterDevice`, `browserDevices`, `adi_live_limiter_tests`, `adi_dsp_tests`, `adi_pd_native_devices_tests` · planned about 1,100 lines plus prerequisites, final +1,098 / −22 including the shared limiter changes at de746182a, then merged #974. Land separately after codex/browser-gate at cf04606ac. From devices/live-limiter at ac6c8718e. First the missing Browser entry failed alone. Nine lowered-ceiling checks then failed on the old core. Replanning the buffered gains fixed them. Checked latency through bypass in all three modes, the ceiling for each link (M/S on mid and side), and native and Pd agreement. All 52 suites including native export, native smoke and seven validators passed with warnings as errors. Live 12 comparison still awaits readings 17, 19, 20 and 21. No parity claim.
+
+For win: codex/browser-limiter at b498deb6a is ready
