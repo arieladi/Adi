@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "adi/engine/transport.hpp"
+#include "adi/rack_auto_select.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/ui/panel_layout.hpp"
 #include <array>
@@ -78,7 +79,6 @@ struct WindowState {
     std::set<std::int64_t> hiddenAutomationOverlays, collapsedAutomationLanes;
     std::set<std::int64_t> foldedDevices; // devices folded in the strip, per window
     std::set<std::int64_t> rackMixerTracks, rackMixerChains; // SC-303, unfolded title bars
-    std::set<std::int64_t> rackAutoSelect; // SC-305, independent for each rack
     bool mixerView = false;               // Live's Mixer View, hidden until asked for
     static constexpr int kMixerViewDefault = 323, kMixerViewMinimum = 260;
     int mixerViewHeight = kMixerViewDefault;
@@ -149,7 +149,8 @@ struct FloatingState {
 };
 class ViewStateStore {
   public:
-    explicit ViewStateStore(Store &s) : store_(s) {}
+    explicit ViewStateStore(Store &s);
+    RackAutoSelect &rackAutoSelect() noexcept { return rackAutoSelect_; }
     FloatingState loadFloating(const std::string& key) const;
     bool saveFloating(const std::string& key,const FloatingState&,std::string& error);
     WindowState load(const std::string &window, DesktopDefaults defaults = {}) const;
@@ -164,6 +165,7 @@ class ViewStateStore {
   private:
     Store &store_;
     mutable std::optional<StackPins> stackPins_;
+    RackAutoSelect rackAutoSelect_;
 };
 class DirtySet {
   public:

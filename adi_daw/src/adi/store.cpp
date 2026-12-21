@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/store.hpp"
+#include "adi/rack_auto_select.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/appdata.hpp"
@@ -60,6 +61,28 @@
 #endif
 
 namespace adi {
+
+RackAutoSelect::RackAutoSelect(SQLite::Database& db) {
+    if (!db.tableExists("rack_auto_select")) return;
+    SQLite::Statement rows(db, "SELECT device_id,enabled FROM rack_auto_select");
+    while (rows.executeStep()) set(rows.getColumn(0).getInt64(), rows.getColumn(1).getInt() != 0);
+}
+
+void RackAutoSelect::write(SQLite::Database& db) const {
+    if (empty() || !db.tableExists("rack_auto_select")) return;
+    // A rack may have been deleted since its last click.
+    SQLite::Statement save(db, "INSERT INTO rack_auto_select(device_id,enabled) "
+                               "SELECT id,? FROM devices WHERE id=? AND is_rack=1 "
+                               "ON CONFLICT(device_id) DO UPDATE SET enabled=excluded.enabled "
+                               "WHERE rack_auto_select.enabled<>excluded.enabled");
+    for (const auto& [device, on] : switches_) {
+        save.bind(1, on ? 1 : 0);
+        save.bind(2, device);
+        save.exec();
+        save.reset();
+    }
+}
+
 namespace {
 
 std::string sqlitePath(const std::filesystem::path& path) {
@@ -620,6 +643,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
         if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)
             released.push_back({kDrumRackSchemaUserVersion % 1000, {"rack_drum_chains", "rack_chain_sends"}});
+        if constexpr (kUserVersion >= kRackAutoSelectSchemaUserVersion)
+            released.push_back({kRackAutoSelectSchemaUserVersion % 1000, {"rack_auto_select"}});
         return released;
     }();
     return steps;

@@ -654,6 +654,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void watchProjectWrites();
     void pollProjectWrites();
     ViewStateStore views_;
+    std::optional<std::int64_t> rackSettingsHead_;
     SessionState sessionState_;
     engine::Session session_;
     engine::DeviceLoader renderLoader_;

@@ -1455,15 +1455,11 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         follow.setTooltip("Select all chains receiving a signal in this rack.");
         follow.setClickingTogglesState(true);
         follow.getProperties().set("live.small", true);
-        follow.setToggleState(owner.strip.root.state().rackAutoSelect.contains(owner.id), juce::dontSendNotification);
+        follow.setToggleState(autoSelectEnabled(), juce::dontSendNotification);
         follow.onClick = [this] {
             if (!owner.validTarget()) return;
-            auto &root = owner.strip.root;
-            auto &enabledRacks = root.state().rackAutoSelect;
-            if (follow.getToggleState()) enabledRacks.insert(owner.id);
-            else enabledRacks.erase(owner.id);
+            owner.strip.root.viewStateStore().rackAutoSelect().set(owner.id, follow.getToggleState());
             snapshot();
-            root.persist();
         };
         owner.addAndMakeVisible(follow);
         if (owner.data && owner.data->uid == kDrumRackUid) {
@@ -1617,6 +1613,9 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         list.setSelectedRows(keep, juce::dontSendNotification);
         list.repaint();
     }
+    bool autoSelectEnabled() const {
+        return owner.strip.root.viewStateStore().rackAutoSelect().enabled(owner.id, owner.data && owner.data->uid == kDrumRackUid);
+    }
     void updateCreation() {
         const auto *track = owner.data ? owner.strip.root.reader().findTrack(owner.data->track) : nullptr;
         create.setEnabled(track && !track->frozen && !track->frozenByGroup && bottom->getNumRows()<6);
@@ -1633,7 +1632,13 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
                 updateCreation();
             }
         }
-        if (!follow.getToggleState()) return;
+        if (returnList) return;
+        const bool following = autoSelectEnabled();
+        if (follow.getToggleState() != following) {
+            follow.setToggleState(following, juce::dontSendNotification);
+            snapshot();
+        }
+        if (!following) return;
         juce::SparseSet<int> active;
         int first = -1;
         bool changed = false;

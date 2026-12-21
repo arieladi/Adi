@@ -21,6 +21,8 @@ std::int64_t integerOr(const nlohmann::json &j, std::int64_t fallback) {
 }
 }
 
+ViewStateStore::ViewStateStore(Store &s) : store_(s), rackAutoSelect_(s.db()) {}
+
 const ViewStateStore::StackPins &ViewStateStore::stackPins() const {
     if (stackPins_) return *stackPins_;
     // Not emplace(): clang (libstdc++ and libc++) settles optional<StackPins>'s
@@ -231,9 +233,6 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         if (j.contains("rackMixerChains"))
             for (const auto &id : j.at("rackMixerChains"))
                 state.rackMixerChains.insert(id.get<std::int64_t>());
-        if (j.contains("rackAutoSelect"))
-            for (const auto &id : j.at("rackAutoSelect"))
-                state.rackAutoSelect.insert(id.get<std::int64_t>());
         if (j.contains("foldedGroups"))
             for (const auto &id : j.at("foldedGroups"))
                 state.foldedGroups.insert(id.get<std::int64_t>());
@@ -372,7 +371,6 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
         j["folded"] = state.foldedDevices;
         j["rackMixerTracks"] = state.rackMixerTracks;
         j["rackMixerChains"] = state.rackMixerChains;
-        j["rackAutoSelect"] = state.rackAutoSelect;
         j["foldedGroups"] = state.foldedGroups;
         j["foldedTracks"] = state.foldedTracks;
         j["laneHeights"] = nlohmann::json::array();

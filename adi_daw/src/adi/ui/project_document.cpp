@@ -737,6 +737,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
+    if (!store_->readOnly()) rackSettingsHead_ = History(*store_).head();
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -1201,7 +1202,12 @@ History::SnapshotResult ProjectDocument::takeSnapshot(const std::string &name,
         const auto image = plugin_editor_save::prepare(*store_, editors);
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         History history(*store_);
-        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image);
+        // Auto Select alone is not a song edit. Save the switches alongside
+        // a changed song, without adding a journal entry of their own.
+        const auto head = history.head();
+        const auto *switches = head != rackSettingsHead_ ? &views_.rackAutoSelect() : nullptr;
+        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image, switches);
+        if (result.ok) rackSettingsHead_ = head;
         if (result.ok && viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
         return result;
     } catch (const std::exception& exception) {
@@ -1251,8 +1257,10 @@ StoreFileResult ProjectDocument::prepareFileSaveWithOpenEditors(const std::files
         std::shared_ptr<const plugin_editor_save::Image> image;
         if (!editors.empty()) image = std::make_shared<const plugin_editor_save::Image>(
             plugin_editor_save::prepare(*store_, editors));
+        const auto &switches = views_.rackAutoSelect();
         return store_->prepareFileSave(path, kind, file, collision, expectedTarget, policy, std::move(image),
-                                       previousAttempt);
+                                       previousAttempt, switches.empty() ? nullptr :
+                                           std::make_shared<const RackAutoSelect>(switches));
     } catch (const std::exception& exception) {
         return {false, exception.what(), {}};
     }
@@ -1320,6 +1328,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
     std::string refreshError;
     try {
+        rackSettingsHead_ = History(*store_).head();
         watchProjectWrites();
         view_.refresh(*store_, session_.overriddenLanes());
         if (!synchronise()) refreshError = error_;

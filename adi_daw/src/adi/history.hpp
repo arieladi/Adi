@@ -30,6 +30,7 @@
 
 namespace adi {
 namespace plugin_editor_save { struct Image; }
+class RackAutoSelect;
 
 class Store;
 
@@ -193,7 +194,8 @@ public:
     /// local time being UTC plus the offset the CALLER supplies (ADR-0128 d4).
     SnapshotResult takeSnapshot(const std::string &name, std::int64_t createdUtc, int utcOffsetMinutes,
                                 bool automatic = false, const HistorySnapshotPolicy &policy = {},
-                                const plugin_editor_save::Image* openEditors = nullptr);
+                                const plugin_editor_save::Image* openEditors = nullptr,
+                                const RackAutoSelect* rackAutoSelect = nullptr);
 
     /// Explicit user removal of snapshot metadata; never an undo operation.
     Result removeSnapshot(std::int64_t snapshotId);

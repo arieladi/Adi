@@ -14,6 +14,7 @@
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
+#include "adi/digest.hpp"
 #include "adi/drum_pad.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
@@ -6500,6 +6501,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
             if (item->getTitle() == title) return item;
         return nullptr;
     };
+    auto *automatic = root.devices.panels.empty() ? nullptr :
+        dynamic_cast<juce::Button *>(child(*root.devices.panels.front(), "Auto Select"));
+    check(automatic && automatic->getToggleState(), "SC-305: a new Drum Rack follows its pads by default");
     auto *pads = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
     check(pads && pads->isVisible() && !pads->getBounds().isEmpty(), "SC-295: Drum Rack presents a Pad View");
     if (!pads) return;
@@ -6997,6 +7001,7 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     auto document = ProjectDocument::open(dir / "rack-auto.adi", true, {}, error);
     check(document != nullptr, "SC-305: a project for rack Auto Select");
     if (!document) return;
+    test::installRackAutoSelect(document->store());
     auto &db = document->store().db();
     db.exec("INSERT INTO device_chains(id,track_id) VALUES(77,2);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument');"
@@ -7054,9 +7059,10 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     toggle->setToggleState(true, juce::dontSendNotification);
     toggle->onClick();
     root.frame();
-    check(document->views().load("rack-auto").rackAutoSelect.contains(78) &&
-              !document->views().load("other-window").rackAutoSelect.contains(78) && list->isRowSelected(0),
-          "SC-305: the switch belongs to this window and ignores pre-activation activity");
+    check(toggle->getToggleState() && list->isRowSelected(0) &&
+              document->takeSnapshot("No song edit", 1'700'000'000'000'000, 0).ok &&
+              db.execAndGet("SELECT count(*) FROM rack_auto_select").getInt() == 0,
+          "SC-305: turning on Auto Select ignores old activity and alone does not save the switch");
     high->signal();
     root.frame();
     check(!list->isRowSelected(0) && list->isRowSelected(1),
@@ -7074,8 +7080,75 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     toggle->onClick();
     high->signal();
     root.frame();
-    check(list->isRowSelected(0) && !document->views().load("rack-auto").rackAutoSelect.contains(78) &&
+    check(list->isRowSelected(0) && !toggle->getToggleState() &&
               History(document->store()).head() == history, "SC-305: stopping follow writes no song undo step");
+    {
+        AdiRootComponent sibling(document->view(), document->ops(), document->mailbox(), commands,
+                                 document->views(), document->sessionState(), "rack-sibling");
+        sibling.setSize(1200, 720);
+        sibling.frame();
+        sibling.devices.publication = [&] { return publication; };
+        sibling.arrangement.geometry.selection.track = 2;
+        sibling.frame();
+        juce::Button *other = nullptr;
+        if (sibling.devices.panels.size() == 1)
+            for (auto *item : sibling.devices.panels.front()->getChildren())
+                if (item->getTitle() == "Auto Select") other = dynamic_cast<juce::Button *>(item);
+        check(other && !other->getToggleState(), "SC-305: a second window starts with the shared switch off");
+        toggle->setToggleState(true, juce::dontSendNotification);
+        toggle->onClick();
+        sibling.frame();
+        check(other && other->getToggleState(), "SC-305: the open second window follows the switch change");
+    }
+    OpRequest mute;
+    mute.opType = "chain.setMute";
+    mute.payload = {{"id",79},{"muted",true}};
+    const bool edited = document->ops().submit(std::move(mute)).ok && document->synchronise();
+    const auto after = History(document->store()).head();
+    const auto digest = digestProject(document->store()).text;
+    const auto saved = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_auto_select WHERE device_id=78 AND enabled=1").getInt() == 1;
+    };
+    db.exec("CREATE TEMP TRIGGER refuse_auto BEFORE INSERT ON rack_auto_select "
+            "BEGIN SELECT RAISE(ABORT,'refuse switch'); END;");
+    const auto failed = document->takeSnapshot("Refused", 1'700'000'050'000'000, 0);
+    db.exec("DROP TRIGGER refuse_auto");
+    check(!failed.ok && failed.error.find("refuse switch") != std::string::npos && !saved() &&
+              db.execAndGet("SELECT count(*) FROM history_snapshots WHERE name='Refused'").getInt() == 0,
+          "SC-305: a switch write failure rolls back the snapshot and permits retry");
+    check(edited && document->takeSnapshot("Muted low", 1'700'000'100'000'000, 0).ok && saved() &&
+              History(document->store()).head() == after && digestProject(document->store()).text == digest,
+          "SC-305: a song edit saves Auto Select with the snapshot without another undo step");
+    toggle->setToggleState(false, juce::dontSendNotification);
+    toggle->onClick();
+    check(document->takeSnapshot("Same head", 1'700'000'200'000'000, 0).ok && saved(),
+          "SC-305: the next toggle alone leaves the saved value unchanged");
+    const auto target = dir / "auto-select-as.adi";
+    check(document->saveAs(target, false), "SC-305: Save As carries current rack switches to the new song");
+    auto original = ProjectDocument::open(dir / "rack-auto.adi", false, {}, error);
+    check(original && original->store().db().execAndGet("SELECT count(*) FROM rack_auto_select "
+                                                        "WHERE device_id=78 AND enabled=1").getInt() == 1 &&
+              document->store().db().execAndGet("SELECT count(*) FROM rack_auto_select "
+                                                "WHERE device_id=78 AND enabled=1").getInt() == 0,
+          "SC-305: the saved copy has Auto Select off, reopening the original still finds it on");
+    const auto follows = [&](ProjectDocument &song) -> std::optional<bool> {
+        ParameterFeed devices;
+        devices.publish(song.session(), song.view().generation());
+        AdiRootComponent other(song.view(), song.ops(), song.mailbox(), commands, song.views(),
+                               song.sessionState(), "second-rack-window");
+        other.setSize(1200, 720);
+        other.frame();
+        other.devices.publication = [&] { return devices.current(); };
+        other.arrangement.geometry.selection.track = 2;
+        other.frame();
+        if (other.devices.panels.size() == 1)
+            for (auto *item : other.devices.panels.front()->getChildren())
+                if (item->getTitle() == "Auto Select")
+                    if (auto *button = dynamic_cast<juce::Button *>(item)) return button->getToggleState();
+        return std::nullopt;
+    };
+    check(original && follows(*original) == true && follows(*document) == false,
+          "SC-305: another window reads the rack switch from its own song");
 }
 
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
@@ -50007,6 +50080,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--rack-navigation-only") {
         deviceSelectorList(commands, temp.path());
+        rackAutoSelect(commands, temp.path());
         std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
     }
