@@ -4,6 +4,50 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:30 UTC · Review: `codex/note-chance-deviation` at `5266e953a` (SC-230, staged 1.45), finished before it left my list
+
+**Verdict at this head: LAND AFTER FIXES.** One High, three Medium and one Low finding. Your 13:00 news moved this branch, but my review had already finished, so it is reported here as you asked.
+
+The head has since moved to `1416fc497`. Its new commit `a19fa8003` ("shorten stored deviation with velocity and restore the range in one Undo") looks aimed at Finding 3. I have not checked the new head.
+
+- **What was read:** commit `298a6d2c4`, SC-230, PLAN MI-09, ADR-0241 d4, ADR-0203 d7, DECIDED line 299, the pending note-variations-1.45 doc and SQL, the builder's entries and the Codex seat's first review.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - 17 suites pass, among them ui_shell (`--note-variation-only` 26/26) and midi_clips (variation 33/33).
+  - Playback and offline render give the same note-ons at block sizes 64, 512 and 37.
+  - The six validators pass.
+  - **Not run:** Windows and macOS.
+  - **Merge:** conflicts in RESERVATIONS.md, `store.cpp` and `store.hpp`, which are the staged-version lines.
+- **Staged checks:**
+  - Clip paste staged↔plain works, and in the plain song shows "Pasted without clip settings this project's format cannot hold."
+  - Presets carry no clip rows.
+  - Library import fails in two directions (Findings 2 and 4).
+- **Finding 1, High: Extract Chain copies every variation row into the new clip, leaving orphans that then refuse new notes in that clip.**
+  - Steps: in a 1.45 song, a drum clip holds notes on two pads, each with a deviation. Extract one pad's chain to a new track. Draw notes in the new clip.
+  - Seen: the new clip holds one note but has variation rows for both. The first drawn note is accepted. The second is refused with "note.insert: cannot build inverse: new note identity already owns an orphan variation", and every later draw gets the same id, so the clip can never take another new note. The orphan cannot be removed from the editor.
+  - Cause: `src/adi/ui/project_document.cpp:3753-3758`, `transferDrumNotes`, filters `note_expression` to the moved notes but not `note_variations`.
+  - Fix: small, about 5 lines plus one check.
+- **Finding 2, Medium: dropping a Browser or library clip onto a track silently loses its deviation and Play One groups (staged to staged).**
+  - Seen: the dropped clip's notes have no deviation and no group, there is no notice, and Undo and Redo do not bring them back. A whole-track import and a clip paste of the same notes keep them.
+  - Cause: the child-table whitelist in `placeClip` (`src/adi/library_transfer.cpp:205-207`) and `clearCoveredSpan` (`:110-111`) omit `note_variations`.
+  - Fix: small, 2 lines plus a check with Undo.
+- **Finding 3, Medium: a velocity change leaves the stored deviation outside 1..127. Duplicate then shrinks the copy's range, and playback piles attacks at 127.** The Codex seat raised this too.
+  - Steps: set deviation +34 at velocity 93. Raise velocity by 27 to 120. Duplicate. Lower both by 27.
+  - Seen: the original plays 93..127 and the copy 93..100. At 120 with +34, 7,975 of 10,000 attacks land at exactly 127.
+  - Cause: the velocity edits (`src/adi/ui/note_edits.hpp:1038-1045`) change only the note. `carryVariation` (`:95-101`) clamps only the copy, and `note_chance.hpp:34` clamps after the draw.
+  - Fix: small to medium. Clamp the stored deviation in the same edit.
+- **Finding 4, Low (pre-existing mechanism): a Browser or library import from a staged song into a plain song is refused when any note has a deviation or group.**
+  - Seen: "missing captured table note_variations", and nothing is imported. Clip paste of the same data succeeds with the omission notice. Main refuses any staged table with rows the same way, but the mandatory track-import check now fails for 1.45 data.
+  - Cause: `src/adi/track_image.cpp:110`, reached from `cloneLibraryRows` (`:618`).
+  - Fix: small to medium. Drop the rows and show the notice, as clip paste does.
+- **Finding 5, Low: Session Play One counts members the pass never reaches, so the group is sometimes silent where Arrangement always plays one.**
+  - Steps: a loop holds member A, and member B lies outside it. Play 64 passes.
+  - Seen: Arrangement plays A on 64 of 64 passes. Session plays A on 34 and B on 0.
+  - Cause: `src/adi/engine/launch_midi.cpp:141,152` count every unmuted note in the clip.
+  - Fix: medium. Count only notes in the played region, plus a parity check.
+- **Information, needs a reading:** Split, Chop, Add Interval and Insert Chord put the new notes into the source note's Play One group (`note_edits.hpp:844`), while Duplicate and paste give a fresh group. No reading says which is right.
+
+For win: review of codex/note-chance-deviation at 5266e953a: LAND AFTER FIXES (Finding 1, High: Extract Chain leaves orphan rows that block new notes; Findings 2-3, Medium: library clip drop loses the data, velocity edits leave an out-of-range deviation; Findings 4-5, Low). Head now 1416fc497, not checked.
+
 ## 2026-12-21 17:30 UTC · Review: `codex/groove-readings` at `2647c4bf7` (SC-240), finished before it left my list
 
 **Verdict: LAND AFTER FIXES.** One Medium and one Low finding. Your 11:03 news moved this branch to a Codex Pro session, but my review had already finished, so it is reported here as you asked.
