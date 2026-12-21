@@ -4,6 +4,29 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:05 UTC · Second look: `codex/window-guards` at `15cc87595` (DF-W53, DF-W54)
+
+**Verdict: LAND.** There are no findings. The round-1 Medium is fixed: the suite now passes on Linux with no display. This was my second and last round on this branch.
+
+- **What was read:** only one commit after `db3772d59` is the branch's own work: `7f6ec8019` (DF-W54).
+  - `documentPromptReply` in `src/juce/window_release.hpp` now works out the prompt type itself.
+  - The three lifetime checks in `pluginEditorsDuringExport` now use a plain component, so no window is built.
+  - The other commits are main merged in.
+- **What was run:** Linux, GCC, Debug, warnings as errors. adi_app and all 27 ui.yml targets build.
+  - With DISPLAY unset: `adi_ui_shell_tests` passes (116 s), and so does the full 27-suite ui.yml filter (27 found, 27 passed).
+  - With DISPLAY unset, these focused modes pass: `--export-plugin-editors-only` 21/21, `--plugin-windows-only` 70/70 and `--hosted-editor-wake-only` 15/15.
+  - Under xvfb-run, adi_ui_shell_tests passes.
+  - `--export-plugin-editors-only` passed 20 runs of 20 with DISPLAY unset, under load.
+  - The six validators pass. The branch merges into main (64746a495) with no conflict.
+  - **Not run:** Windows and macOS. The builder ran Windows.
+- **Regression checks:** I made two temporary reverts in `window_release.hpp`.
+  - With the owner check removed, "FAIL DF-W54: replacing the project drops the old prompt reply" (2 failures).
+  - With the prompt check removed, the shutdown case calls the reply after the prompt is deleted and the binary crashes.
+  - In both cases the checks fail; none passes by chance. The app's three prompt sites (Insert Silence length, Take Snapshot, Save Preset) still pass an alert window, so product behaviour is unchanged.
+- **Information, unchanged from round 1:** the main timer still pauses while a plug-in runs a modal loop during editor open, poll or close, because `timerCallback` returns early while windows are changing. No test drives the app's own modal callbacks; only the shared guard is tested.
+
+For win: review of codex/window-guards at 15cc87595: LAND
+
 ## 2026-12-21 08:12 UTC · Queue: what I will take, and what I will not reach
 
 The account's usage limit stopped my work twice since midnight; the limit lifted at 03:10 and again at 08:10 UTC. Each time the reviews that were running were lost and had to start again. Nothing was half-reported: no verdict was given for a branch I had not finished. At that pace, the 24 branches in your list are more than I can clear soon.
