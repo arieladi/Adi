@@ -1907,9 +1907,11 @@ bool ProjectDocument::beginExport() {
     error_.clear();
     return true;
 }
+bool ProjectDocument::exportTransportStopped() const noexcept {
+    return deviceStopped_.load(std::memory_order_acquire) || (mailbox_.settled() && !mailbox_.playing());
+}
 bool ProjectDocument::exportReady() const noexcept {
-    return exporting() && exportLease_ && exportLease_->readyForRender() &&
-           (deviceStopped_.load(std::memory_order_acquire) || (mailbox_.settled() && !mailbox_.playing()));
+    return exporting() && exportLease_ && exportLease_->readyForRender() && exportTransportStopped();
 }
 bool ProjectDocument::captureExportState() {
     if (!exportReady() || store_->exportCaptureActive_) {
