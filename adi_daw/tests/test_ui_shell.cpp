@@ -48904,6 +48904,52 @@ void combinedAudioInputName(const std::filesystem::path &dir) {
           "DF-W51: Input Config shows the active interface without changing the device setup");
     type->combinedDevice = false;
     check(inputLabel() == "No Device", "DF-W51: a separate output never supplies a missing input name");
+    type->combinedDevice = true;
+    AudioDevicePage page(manager, prefs);
+    AudioDevicePage::MicrophoneHooks hooks;
+    hooks.permission = [] { return AudioInputPermission::granted; };
+    page.setMicrophoneHooks(hooks);
+    juce::ComboBox *input = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Input Device")
+            input = box;
+    check(input && input->getSelectedId() == 2, "DF-W51: the combined input starts selected");
+    if (!input) return;
+    input->setSelectedId(1, juce::sendNotificationSync);
+    check(input->getSelectedId() == 1 && inputLabel() == "No Device" &&
+              prefs.get("audio.inputDevice") == kNoInputDevice && openRecordingInput(manager, prefs).isNotEmpty(),
+          "DF-W51: No Device stays selected across a refresh even when input channels are active");
+    input->setSelectedId(2, juce::sendNotificationSync);
+    check(input->getText() == "Interface" && manager.getAudioDeviceSetup().inputDeviceName == "Interface" &&
+              prefs.get("audio.inputDevice") != kNoInputDevice && openRecordingInput(manager, prefs).isEmpty(),
+          "DF-W51: choosing the interface again binds the input and permits recording");
+
+    // A fresh combined driver may report an active input with no explicit name.
+    if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
+        std::string why;
+        prefs.set("audio.inputDevice", std::string{}, {}, why);
+        auto setup = manager.getAudioDeviceSetup();
+        setup.inputDeviceName.clear();
+        setup.inputChannels.clear();
+        check(manager.setAudioDeviceSetup(setup, true).isEmpty(), "DF-W51: return to the unnamed combined input");
+        auto *combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+        if (!combined) { check(false, "DF-W51: the combined interface is open"); return; }
+        combined->activeIns.setBit(0);
+        page.setMicrophoneHooks(hooks);
+        page.channels.input.onClick();
+        auto *panel = page.configPanel();
+        check(panel != nullptr, "DF-W51: open Input Config for the displayed interface");
+        if (!panel) return;
+        auto edited = settings::defaultChannelConfig(2, 2);
+        edited.monoInputs[0].on = false;
+        edited.stereoInputs[0].on = false;
+        auto accept = panel->onOk;
+        accept(edited);
+        const auto *active = manager.getCurrentAudioDevice();
+        check(settings::channelConfig(prefs, "Interface") == edited && active &&
+                  active->getActiveInputChannels().toInteger() == 2,
+              "DF-W51: Input Config saves under the displayed name and activates only channel two");
+    }
 }
 void releaseBackgroundAudio(const std::filesystem::path &dir) {
     settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");

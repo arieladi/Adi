@@ -558,6 +558,10 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
         if (none)
             (void)settings_.set("audio.inputDevice", std::string(kNoInputDevice), {settings::Actor::User, {}, 0}, why);
         apply([none, this](auto &setup) { setup.inputDeviceName = none ? juce::String() : input_.getText(); });
+        // Recording can start before the app's asynchronous device-change notification.
+        const auto bound = manager_.getAudioDeviceSetup().inputDeviceName;
+        if (!none && error_.isEmpty() && bound.isNotEmpty() && settings_.get("audio.inputDevice") == kNoInputDevice)
+            (void)settings_.set("audio.inputDevice", bound.toStdString(), {settings::Actor::User, {}, 0}, why);
     };
     output_.onChange = [this] {
         apply([this](auto &setup) {
@@ -682,12 +686,12 @@ void AudioDevicePage::openConfig(bool inputs) {
         return;
     closeConfig();
     const auto setup = manager_.getAudioDeviceSetup();
-    const auto name = inputs ? setup.inputDeviceName : setup.outputDeviceName;
+    const auto name = inputs ? inputConfigName() : setup.outputDeviceName;
     auto panel = std::make_unique<ChannelConfigPanel>(
         inputs,
         channelConfigFor(settings_, name.toStdString(), device->getInputChannelNames().size(),
                          device->getOutputChannelNames().size()),
-        inputs ? inputConfigName() : name);
+        name);
     juce::Component::SafePointer<AudioDevicePage> self(this);
     panel->onOk = [self, inputs, name](const settings::ChannelConfig &edited) {
         // Closing the dialog destroys this callable, so use a local handle afterwards.
@@ -699,6 +703,15 @@ void AudioDevicePage::openConfig(bool inputs) {
         const bool saved = keepChannelConfig(page->settings_, name.toStdString(), inputs, edited, why);
         if (saved && !inputs && page->onOutputConfig)
             page->onOutputConfig(edited);
+        if (const auto *active = page->manager_.getCurrentAudioDevice();
+            saved && inputs && active && !active->getActiveInputChannels().isZero() &&
+            name.isNotEmpty() && page->manager_.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+            page->inputConfigName() == name && page->settings_.get("audio.inputDevice") != kNoInputDevice) {
+            const auto target = name;
+            page->closeConfig();
+            page->apply([&target](auto &current) { current.inputDeviceName = target; });
+            return;
+        }
         page->error_ = saved ? useChannelConfig(page->manager_, page->settings_) : juce::String::fromUTF8(why.c_str());
         page->closeConfig();
         if (saved)
@@ -765,11 +778,11 @@ void AudioDevicePage::refresh() {
         ++id;
     }
     auto setup = manager_.getAudioDeviceSetup();
-    // Only the local display copy changes. Input Config can name an interface even before it records.
-    if (const auto *device = manager_.getCurrentAudioDevice();
-        device && setup.inputDeviceName.isEmpty() && !device->getActiveInputChannels().isZero())
-        setup.inputDeviceName = inputConfigName();
+    // A combined driver's active channels must not hide an explicit No Device choice.
     const juce::String keptInput(settings_.get("audio.inputDevice").get<std::string>());
+    if (const auto *device = manager_.getCurrentAudioDevice();
+        device && keptInput != kNoInputDevice && setup.inputDeviceName.isEmpty() && !device->getActiveInputChannels().isZero())
+        setup.inputDeviceName = inputConfigName();
     auto devices = [&setup, &keptInput](juce::ComboBox &box, juce::AudioIODeviceType *type, bool inputs) {
         box.clear(juce::dontSendNotification);
         box.addItem("No Device", 1);
