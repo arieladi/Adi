@@ -1819,3 +1819,9 @@ For win: codex/rack-zone-levels at 75ec96a91 is ready
 SC-295 · `drumChokeTail`, `simultaneousDrums`, `drumChoke` · planned voice fade, effect tail and note-order checks, final +109 / −30. Item 13. The highest simultaneous Receive key wins before Play translation. At the new hit a held or releasing voice fades for 1 ms before downstream effects. Tests cover a delayed echo, a fade across blocks and both audio precisions. The previous engine failed 16 assertions. All 41 suites including the complete GUI set and native export, native smoke and seven validators passed with warnings as errors through #971.
 
 For win: codex/drum-choke-tails at df3c0aab5 is ready
+
+## codex/mixer-debug-lock after #971 · Codex Pro DAW builder · 21 December 2026
+
+SC-295 · `adi_mixer_tests`, `adi_strip_lane_bindings_tests` · planned merge only, final +0 / −0 beyond the group mute loop fix. All 37 suites including native export passed in the final full run with native smoke and seven validators through #971. Two earlier document runs exposed DF-E134, once after the pan commit and once after the final release. A separate verification with 1a7b1458e also passed document, mixer and gesture playback. The reader fix remains on its own branch.
+
+For win: codex/mixer-debug-lock at 76141db19 is ready
