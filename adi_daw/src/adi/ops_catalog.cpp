@@ -17,6 +17,7 @@
 #include "adi/split_pan_ops.hpp"
 #include "adi/track_colours.hpp"
 #include "adi/device_key_routes.hpp"
+#include "adi/panel_axes.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/launch_ops.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -53,6 +54,7 @@
 #include "adi/track_recording.hpp"
 #include "adi/return_send_tap.hpp"
 #include "adi/clip_property_ops.hpp"
+#include "adi/ui/scales.hpp"
 #include "adi/pitch_edit_store.hpp"
 #include "adi/summing_flavors.hpp"
 #include "adi/track_image.hpp"
@@ -429,6 +431,76 @@ bool summingDriveInverse(OpContext& c, const Payload& p, Payload& inv, std::stri
 // Hand-written: creation, deletion, and anything touching a blob
 // ---------------------------------------------------------------------------
 
+// SC-362: remember the Set choice independently of a clip's active or remembered scale.
+static Payload songScale(SQLite::Database& db) {
+    SQLite::Statement read(db, "SELECT enabled,root,scale_id FROM project_scale_mode WHERE project_id=1");
+    if (read.executeStep())
+        return {{"enabled", read.getColumn(0).getInt() != 0}, {"root", read.getColumn(1).getInt()},
+                {"scale", read.getColumn(2).getString()}};
+    return {{"enabled", true}, {"root", 0}, {"scale", "major"}};
+}
+bool setScaleModeApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto root = p.at("root").get<std::int64_t>();
+        const auto& name = p.at("scale").get_ref<const std::string&>();
+        const bool enabled = p.at("enabled").get<bool>();
+        if (root < 0 || root > 11 || !ui::findScale(name)) {
+            err = "Unknown root or scale";
+            return false;
+        }
+        if (enabled && root == 0 && name == "major")
+            c.db.exec("DELETE FROM project_scale_mode WHERE project_id=1");
+        else {
+            SQLite::Statement write(c.db, "INSERT OR REPLACE INTO project_scale_mode(project_id,enabled,root,scale_id) VALUES(1,?,?,?)");
+            write.bind(1, enabled ? 1 : 0);
+            write.bind(2, root);
+            write.bind(3, name);
+            write.exec();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+bool setScaleModeInverse(OpContext& c, const Payload&, Payload& inv, std::string& err) {
+    try {
+        if (!c.db.tableExists("project_scale_mode")) {
+            err = "Scale Mode requires the staged project format";
+            return false;
+        }
+        inv = songScale(c.db);
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
+// SC-361. Only the staged schema can accept a ruler choice. Time needs no row.
+bool setTimeRulerApply(OpContext& c, const Payload& p, std::string& err) {
+    try {
+        const auto format = p.at("format").get<std::int64_t>();
+        if (format < 0 || format > 5) {
+            err = "Unknown time ruler format";
+            return false;
+        }
+        if (!format)
+            c.db.exec("DELETE FROM project_time_ruler WHERE project_id=1");
+        else {
+            SQLite::Statement write(c.db, "INSERT OR REPLACE INTO project_time_ruler(project_id,format) VALUES(1,?)");
+            write.bind(1, format);
+            write.exec();
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+bool setTimeRulerInverse(OpContext& c, const Payload&, Payload& inv, std::string& err) {
+    try {
+        if (!c.db.tableExists("project_time_ruler")) {
+            err = "Time Ruler Format requires the staged project format";
+            return false;
+        }
+        SQLite::Statement read(c.db, "SELECT format FROM project_time_ruler WHERE project_id=1");
+        inv = {{"format", read.executeStep() ? read.getColumn(0).getInt() : 0}};
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
 bool setProjectNameApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         SQLite::Statement st(c.db, "UPDATE project SET name = ? WHERE id = 1");
@@ -624,6 +696,11 @@ void restoreClipAudio(SQLite::Database& db, std::int64_t clip, const Payload& ro
     }
     q.exec();
 }
+bool keyEventCovers(SQLite::Database& db, std::int64_t position) {
+    SQLite::Statement event(db, "SELECT 1 FROM key_map WHERE pos_ticks<=? LIMIT 1");
+    event.bind(1, position);
+    return event.executeStep();
+}
 bool clipCreateApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         if(p.contains("row")) {clip_edit::restoreDeleted(c,p);return true;}
@@ -637,6 +714,20 @@ bool clipCreateApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(5, p.at("pos").get<std::int64_t>());
         st.bind(6, p.at("length").get<std::int64_t>());
         st.exec();
+        // A local scale would mask both the inherited key and its tuning (ADR-0178).
+        if (p.at("kind") == "midi" && c.db.tableExists("project_scale_mode") &&
+            !keyEventCovers(c.db, p.at("pos").get<std::int64_t>())) {
+            const auto chosen = songScale(c.db);
+            const auto* scale = ui::findScale(chosen.at("scale").get_ref<const std::string&>());
+            if (!scale)
+                throw std::runtime_error("Unknown project scale");
+            Payload value{{"root", chosen.at("root")}, {"scale", scale->id}, {"mask", scale->mask}};
+            if (!chosen.at("enabled").get<bool>())
+                value = Payload{{"remember", value}};
+            value["id"] = p.at("id");
+            if (!clip_properties::scale(c, value, err))
+                return false;
+        }
         if(p.contains("audio")) {
             if(p.at("kind")!="audio")throw std::runtime_error("captured audio needs an audio clip");
             restoreClipAudio(c.db,p.at("id").get<std::int64_t>(),p.at("audio"));
@@ -1563,6 +1654,9 @@ bool transportMetronome(OpContext& c,const Payload& p,std::string& error){return
 
 // --- field tables ---------------------------------------------------------------
 
+constexpr Field kFScaleMode[] = {{"enabled", FieldType::Bool, true}, {"root", FieldType::Int, true},
+                                 {"scale", FieldType::Text, true}};
+constexpr Field kFTimeRuler[] = {{"format", FieldType::Int, true}};
 constexpr Field kFProjectName[] = {{"name", FieldType::Text, true}};
 constexpr Field kFSummingEnabled[] = {{"id", FieldType::Int, true}, {"enabled", FieldType::Bool, true}};
 constexpr Field kFSummingFlavor[] = {{"id", FieldType::Int, true}, {"flavor", FieldType::Text, true}};
@@ -1689,6 +1783,7 @@ constexpr Field kFDeviceInsert[] = {{"id", FieldType::Int, true},
                                     {"state", FieldType::Array, false},
                                     {"route", FieldType::Text, false},
                                     {"panel", FieldType::Array, false},
+                                    {"axes", FieldType::Array, false},
                                     {"rackKind", FieldType::Text, false},
                                     {"remoteHost", FieldType::Int, false},
                                     {"contents", FieldType::Object, false, "causal device and owned dependants, captured for Undo"}};
@@ -1725,6 +1820,7 @@ constexpr Field kFDeviceState[] = {{"dev", FieldType::Int, true},
 // configured one. The handler insists the key is present.
 constexpr Field kFDevicePanel[] = {{"dev", FieldType::Int, true},
                                    {"params", FieldType::Array, false},
+                                   {"axes", FieldType::Array, false},
                                    {"macroMappings", FieldType::Array, false}};
 constexpr Field kFDeviceRoute[] = {{"dev", FieldType::Int, true},
                                    {"route", FieldType::Text, false}};
@@ -2619,6 +2715,52 @@ Payload capturePanel(OpContext& c, std::int64_t dev) {
     return out;
 }
 
+
+// SC-326: absence of the table means an older song. Never accept an
+// assignment that cannot be recalled, or turn a default panel into a list.
+Payload captureAxes(OpContext& c, std::int64_t dev) {
+    if (!c.db.tableExists("device_panel_axes")) return nullptr;
+    SQLite::Statement q(c.db, "SELECT x_param_id,y_param_id FROM device_panel_axes WHERE device_id=?");
+    q.bind(1, dev);
+    if (!q.executeStep()) return nullptr;
+    panel::Axes axes;
+    for (int i = 0; i < 2; ++i)
+        if (!q.getColumn(i).isNull()) axes[static_cast<std::size_t>(i)] = q.getColumn(i).getString();
+    return panel::encodeAxes(axes);
+}
+
+void writeAxes(OpContext& c, std::int64_t dev, const Payload& encoded, const Payload& params, bool prune) {
+    auto axes = panel::readAxes(encoded);
+    if (!params.is_null())
+        for (auto& id : axes)
+            if (!id.empty() && std::find(params.begin(), params.end(), id) == params.end()) {
+                if (!prune) throw std::runtime_error("The X-Y parameter is missing from the plug-in panel");
+                id.clear();
+            }
+    if (!c.db.tableExists("device_panel_axes")) {
+        if (axes != panel::Axes{}) throw std::runtime_error("This project version cannot save plug-in X-Y assignments");
+        return;
+    }
+    SQLite::Statement del(c.db, "DELETE FROM device_panel_axes WHERE device_id=?");
+    del.bind(1, dev);
+    del.exec();
+    if (axes == panel::Axes{}) return;
+    SQLite::Statement hosted(c.db,
+        "SELECT 1 FROM devices d JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+        "WHERE d.id=? AND d.is_rack=0 AND r.format<>'internal'");
+    hosted.bind(1, dev);
+    if (!hosted.executeStep()) throw std::runtime_error("Only hosted plug-ins can have X-Y assignments");
+    SQLite::Statement save(c.db,
+        "INSERT INTO device_panel_axes(device_id,x_param_id,y_param_id) VALUES (?,?,?)");
+    save.bind(1, dev);
+    for (int i = 0; i < 2; ++i) {
+        const auto& id = axes[static_cast<std::size_t>(i)];
+        if (id.empty()) save.bind(2+i);
+        else save.bind(2+i, id);
+    }
+    save.exec();
+}
+
 }  // namespace
 
 // --- device.insert / device.remove -----------------------------------------
@@ -2741,6 +2883,8 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
         if (p.contains("state"))  replayState(c, id, p.at("state"));
         // ADR-0154: the panel travels with the device too.
         if (p.contains("panel") && !p.at("panel").is_null()) writePanel(c, id, p.at("panel"));
+        if (p.contains("axes"))
+            writeAxes(c, id, p.at("axes"), p.contains("panel") ? p.at("panel") : Payload(nullptr), false);
         // ADR-0149: the route travels with the device, so undoing a removal
         // plays it the way it played, and a new device takes the registry's
         // default through here, once.
@@ -2823,6 +2967,8 @@ bool captureDeviceSettings(OpContext& c, const Payload& p, Payload& inv, std::st
         {
             const Payload panel = capturePanel(c, id);
             if (!panel.is_null()) inv["panel"] = panel;
+            const auto axes = captureAxes(c, id);
+            if (!axes.is_null()) inv["axes"] = axes;
         }
         SQLite::Statement r(c.db,
             "SELECT route FROM device_expression_routes WHERE device_id = ?");
@@ -3052,6 +3198,9 @@ bool deviceSetPanelApply(OpContext& c, const Payload& p, std::string& err) {
         }
         const auto dev = p.at("dev").get<std::int64_t>();
         writePanel(c, dev, p.at("params"));
+        if (p.contains("axes")) writeAxes(c, dev, p.at("axes"), p.at("params"), false);
+        else if (const auto axes = captureAxes(c, dev); !axes.is_null())
+            writeAxes(c, dev, axes, p.at("params"), true);
         // SC-652: ids remove mappings. Undo supplies their exact captured rows.
         if (p.contains("macroMappings")) {
             for (const auto& mapping : p.at("macroMappings")) {
@@ -3072,6 +3221,8 @@ bool deviceSetPanelInverse(OpContext& c, const Payload& p, Payload& inv, std::st
         inv = Payload::object();
         inv["dev"] = dev;
         inv["params"] = capturePanel(c, dev);
+        if (const auto axes = captureAxes(c, dev); !axes.is_null() || p.contains("axes"))
+            inv["axes"] = axes;
         if (p.contains("macroMappings")) {
             for (const auto& mapping : p.at("macroMappings"))
                 inv["macroMappings"].push_back(mapping.is_object() ? mapping.at("id") :
@@ -3169,6 +3320,10 @@ const OpDescriptor kHandWritten[] = {
      kFId, false, false, media::unlinkApply, media::unlinkInverse, "media.import"},
     {"media.relink", "Relink the same media content", Scope::Edit, EngineImpact::Snapshot, kFMediaRelink,
      false, false, media::relinkApply, media::relinkInverse, ""},
+    {"project.setScaleMode", "Change Scale Mode", Scope::Edit, EngineImpact::Snapshot,
+     kFScaleMode, false, false, setScaleModeApply, setScaleModeInverse, ""},
+    {"project.setTimeRulerFormat", "Change Time Ruler Format", Scope::Edit, EngineImpact::Snapshot,
+     kFTimeRuler, false, false, setTimeRulerApply, setTimeRulerInverse, ""},
     {"project.setName", "Rename the project", Scope::Edit, EngineImpact::None, kFProjectName, false, false,
      setProjectNameApply, setProjectNameInverse, ""},
 

@@ -49,8 +49,6 @@
 namespace adi::engine {
 namespace {
 
-// Preserve playback with Monitor Off until the overlap behavior is measured (R45).
-constexpr bool kMonitorOffMutesPreviousTake = false;
 constexpr std::size_t kMaximumStoredLaunchTracks = 1024;
 constexpr double kMetronomeNominalAmplitude = 0.8;
 constexpr double kMetronomeCeilingKnee = 0.95;
@@ -1786,7 +1784,9 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         const bool armed = recordArmed(track);
         const bool armedAuto = track.monitorMode == 2 && armed;
         const bool armedOff = track.monitorMode == 0 && armed;
-        if (armedAuto || (armedOff && kMonitorOffMutesPreviousTake))
+        // SC-245: suppress the old clip only over the captured samples.
+        // Monitor Off never adds the live input, even inside the punch.
+        if (armedAuto || armedOff)
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
         const auto binding = monitorInputs_.find(track.id);
