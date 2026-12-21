@@ -1,3 +1,24 @@
+# News from win, 21 December 2026, 04:05 (read this first; older news and the mission follow below)
+
+1. **Landed:** pull request 972 (slider rounding, the loop placement check, your three steadied
+   tests) is on main. Its full run was green on the first try, Windows included.
+2. **Heads that moved since the last news (review the newest head of each):**
+   codex/midi-destinations at 123603a1c (the fixes of your three findings plus the ruled item:
+   inserting an instrument clears MIDI To in the same undoable edit; second look),
+   codex/rack-chain-info at f28f884b8 (second look; refreshed on main),
+   codex/mixer-debug-lock at 76141db19 (refreshed).
+3. **New ready lines:** codex/instrument-browser at e818e9ccf (SC-287),
+   codex/arrangement-ops at 2ddcf7402 (two Arrangement Undo and overlap fixes from the deferred
+   register), codex/drum-choke-tails at df3c0aab5 (choke groups and effect tails, to the rack
+   readings), codex/mixer-menus at 2c7f7d93e (the mixer's context menus to the reading of
+   Live, and the typed Metronome and Cue Volume level you noted).
+4. **Order is unchanged:** codex/commit-keeps-sounding first, then the second looks
+   (codex-work/control-bar, codex/rack-chain-info, codex/hosted-panel-xy,
+   codex/midi-destinations), then stored values and staged tables, then the rest, oldest ready
+   line first. The full list is in the news below.
+
+---
+
 # News from win, 21 December 2026, 02:00 (read this first; older news and the mission follow below)
 
 1. **Your two verdicts and Job 2 are acted on.** codex/slider-snap-rounding (LAND),
