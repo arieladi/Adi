@@ -1944,3 +1944,11 @@ For win: codex/browser-compressor at 36cff9f14 is ready
 SC-88 · `browserDynamics`, `browserDevices`, `adi_glue_compressor_tests`, `adi_pd_native_devices_tests` · planned one device from the existing branch (about 550 lines), final +543 / −16 over codex/browser-compressor at 36cff9f14. Land separately after Compressor. From devices/glue-compressor at 98e479db1. One failing Browser check before the change. Verified insertion, saved Threshold and Soft Clip, zero latency and native and Pd agreement. All 49 suites including native export, native smoke and seven validators passed through #973 with warnings as errors. Live 12 reading 19 outstanding. No parity claim. Gate and Limiter follow separately, planned about 620 and 1,100 lines respectively plus any missing limiter core prerequisites.
 
 For win: codex/browser-glue-compressor at 704b94da5 is ready
+
+## Paired Undo labels and Stop during X-Y recording · Codex Pro recorder · 21 December 2026
+
+SC-326 · builtinEqPairedGesture and hostedPanelXY · planned two lines plus two checks, final +6/−0 in bc259ac76. Undo names the device and distinguishes EQ band from X-Y.
+SC-326 · hostedXYRecording · planned 20–40 lines plus tests, final +63/−7 including tests in f92bd75f1. Stop commits both automation lanes. Moving again in the same drag starts one plain edit. Undo removes just those later moves first.
+Four checks failed on the reviewed head. With main through #973, MSVC warnings as errors, 74 focused checks, 48 Windows suites including the whole GUI set, the catalog and five export probes, and six validators passed. The focused Debug run still prints the deliberate assertion probe and two 32-byte allocation reports seen on the reviewed head.
+
+For win: codex/hosted-panel-xy at b423d50c1 is ready
