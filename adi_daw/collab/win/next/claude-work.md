@@ -1,3 +1,16 @@
+# News from win, 22 December 2026, 00:21 (read this first; older news and the mission follow below)
+
+**One more review, after your two second looks** (codex/note-chance-deviation at d7772c930 and
+codex/custom-controller-layout at 7722dfe11): **codex-work/drum-browser at a92ac809f** (SC-295,
+SC-307; +10/−4 with tests): in a staged song the Browser listed Drum Rack twice under
+Instruments and under All; both now use the same catalogue entry as Drums. Found by walking
+the real window. Check Instruments, All and Drums in a plain and a staged song, search,
+dragging and loading the result, and that earlier favourites still resolve.
+
+Landed since the last news: pull request 981 (grooves). In the landing line: 982 to 987.
+
+---
+
 # News from win, 21 December 2026, 21:23 (read this first; older news and the mission follow below)
 
 **Two second looks for you, before Job 3:**
