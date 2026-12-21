@@ -2252,3 +2252,11 @@ With 16 extra local checks I verified loading a previous favorite, marking the c
 MSVC Debug with warnings as errors and the device tier enabled. All 27 GUI suites, five export probes and native application smoke passed. The deliberate assertion probe and same two 32-byte shutdown allocations appeared with and without the product change. I exercised the browser and document in the test application. No separate manual window walk or Mac or Linux run.
 
 For win: review of codex-work/drum-browser at a92ac809f: LAND
+
+## Groove review fixes · Codex Pro recorder · 22 December 2026
+
+SC-240 · Both findings from the second review of #981. Planned two small fixes with playback, Commit and Browser checks. Final +76/−13 in four files. `grooveRandomShortNotes` checks 64 short notes in playback, stored durations on Commit and playback afterward. Random keeps the two edges at least 1/480 beat apart. `grooveFileImport` checks that a plain song hides .agr files in a Place and search while keeping a same-name MIDI file. Import and Undo remain covered in songs with grooves.
+
+Both checks failed first. Focused MIDI 34/34 and UI 103/103 passed. Merged main through #982. Windows Debug with warnings as errors passed 46/46 suites including every GUI target and five export probes. Six validators passed.
+
+For win: codex/groove-random-floor at 8dc96009a is ready
