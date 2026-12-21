@@ -2007,7 +2007,9 @@ class AdiApplication final : public juce::JUCEApplication,
             prompt->addButton("Choose File...", 2);
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         const auto generation = installGeneration_;
-        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, prompt, backups, project, generation](int chosen) {
+        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, dialog = backupPrompt_, backups, project, generation](int chosen) {
+            if (!dialog || generation != installGeneration_ || installingDocument_)
+                return;
             if (chosen == 2) {
                 juce::MessageManager::callAsync([this, generation] {
                     if (juce::JUCEApplicationBase::getInstance() == this && generation == installGeneration_)
@@ -2019,8 +2021,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 quitAfterFailedOpen();
                 return;
             }
-            const auto index = prompt->getComboBoxComponent("backup")->getSelectedItemIndex();
-            if (generation != installGeneration_ || index < 0 || static_cast<std::size_t>(index) >= backups.size()) {
+            const auto index = dialog->getComboBoxComponent("backup")->getSelectedItemIndex();
+            if (index < 0 || static_cast<std::size_t>(index) >= backups.size()) {
                 quitAfterFailedOpen();
                 return;
             }
@@ -2228,10 +2230,10 @@ class AdiApplication final : public juce::JUCEApplication,
         prompt->getComboBoxComponent("take")->setSelectedItemIndex(0);
         prompt->addButton("Recover and Open", 1, juce::KeyPress(juce::KeyPress::returnKey));
         prompt->addButton("Not Now", 0, juce::KeyPress(juce::KeyPress::escapeKey));
-        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, prompt, takes = std::move(takes)](int answer) mutable {
-            if (document_ || projectOpen_ || quitAfterExport_)
+        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, dialog = recordingRecoveryPrompt_, takes = std::move(takes)](int answer) mutable {
+            if (!dialog || installingDocument_ || document_ || projectOpen_ || quitAfterExport_)
                 return;
-            const auto index = prompt->getComboBoxComponent("take")->getSelectedItemIndex();
+            const auto index = dialog->getComboBoxComponent("take")->getSelectedItemIndex();
             if (answer != 1 || index < 0 || static_cast<std::size_t>(index) >= takes.size()) {
                 openStartupProject(startupProject_);
                 return;
@@ -2253,6 +2255,15 @@ class AdiApplication final : public juce::JUCEApplication,
         if (projectSave_) {
             if (root_)
                 root_->say("The project is still being saved.");
+            return;
+        }
+        if (floating_ && floating_->changingWindows()) {
+            // New may install synchronously. Retry on the next ordinary timer turn.
+            if (!deferredOpen_)
+                deferredOpen_ = [this, file, create, generation = installGeneration_] {
+                    if (generation == installGeneration_)
+                        openProject(file, create);
+                };
             return;
         }
         if (projectOpen_ || installingDocument_) {
@@ -2468,6 +2479,8 @@ class AdiApplication final : public juce::JUCEApplication,
             libraryThread_.join();
     }
     void shutdown() override {
+        installingDocument_ = true;
+        ++installGeneration_; // invalidate outstanding document callbacks before any window can pump
         // A cancelled open or a normal Quit during discovery is not an interrupted launch.
         if (getApplicationReturnValue() == 0) projectPlugins_.guard->started(true);
         stopTimer();
@@ -3437,12 +3450,13 @@ class AdiApplication final : public juce::JUCEApplication,
             prompt->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
             prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
             prompt->enterModalState(
-                true, juce::ModalCallbackFunction::create([prompt, reply = std::move(reply)](int chosen) {
-                    if (chosen == 1)
-                        reply(prompt->getTextEditorContents("length").toStdString());
-                    else
-                        reply(std::nullopt);
-                }),
+                true, juce::ModalCallbackFunction::create(documentPromptReply(owner, prompt,
+                    [reply = std::move(reply)](juce::AlertWindow &dialog, int chosen) {
+                        if (chosen == 1)
+                            reply(dialog.getTextEditorContents("length").toStdString());
+                        else
+                            reply(std::nullopt);
+                    })),
                 true);
         };
         // A mixer drag heard while it moves (MX-23, SRF-02): the document's live gesture.
@@ -3597,12 +3611,13 @@ class AdiApplication final : public juce::JUCEApplication,
             // The same decoder as the drop path recognises files by content.
             chooser_ = std::make_unique<juce::FileChooser>("Import Audio File", folder, "*");
             chooser_->launchAsync(juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::openMode,
-                                  [this, chosen = std::move(chosen)](const juce::FileChooser &chooser) {
+                                  [this, chosen = std::move(chosen), generation = installGeneration_](const juce::FileChooser &chooser) {
                                       juce::MessageManager::callAsync([this] {
                                           if (juce::JUCEApplicationBase::getInstance() == this)
                                               chooser_.reset();
                                       });
-                                      chosen(chooser.getResult());
+                                      if (generation == installGeneration_ && !installingDocument_)
+                                          chosen(chooser.getResult());
                                   });
             return true;
         };
@@ -4015,9 +4030,11 @@ class AdiApplication final : public juce::JUCEApplication,
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         snapshotPrompt_ = prompt;
         prompt->enterModalState(
-            true, juce::ModalCallbackFunction::create([this, prompt, micros, offset](int chosen) {
-                const auto name = prompt->getTextEditorContents("name").toStdString();
-                if (chosen == 1 && document_) {
+            true, juce::ModalCallbackFunction::create(documentPromptReply(
+                root_, prompt, [this, micros, offset, generation = installGeneration_](juce::AlertWindow &dialog, int chosen) {
+                    if (chosen != 1 || generation != installGeneration_ || installingDocument_ || !document_)
+                        return;
+                    const auto name = dialog.getTextEditorContents("name").toStdString();
                     const auto taken = document_->takeSnapshot(name, micros, offset);
                     if (taken.ok) {
                         const auto snapshots = History(document_->store()).listSnapshots();
@@ -4032,8 +4049,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         root_->say(taken.ok
                             ? withWarning("Snapshot taken: " + taken.name, document_->pluginStateWarning())
                             : taken.error);
-                }
-            }),
+                })),
             true);
     }
     void promptDevicePreset(const DevicePanelData &target, std::optional<rows::DeviceChain> chain = {}) {
@@ -4056,24 +4072,25 @@ class AdiApplication final : public juce::JUCEApplication,
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         presetPrompt_ = prompt;
         prompt->enterModalState(
-            true, juce::ModalCallbackFunction::create([this, prompt, target, source, library, chain](int chosen) {
-                if (chosen != 1 || !root_ || !document_)
-                    return;
-                if (!source.sameConnection(appliedSource(document_->store())) || library != userLibraryPath()) {
-                    root_->say("The project or User Library changed. Open Save Preset again.");
-                    return;
-                }
-                std::filesystem::path saved;
-                const auto name = prompt->getTextEditorContents("name").trim().toStdString();
-                const auto ok = chain ? document_->saveChainPreset(target, chain->id, library, name, saved)
-                                      : document_->saveDevicePreset(target, library, name, saved);
-                if (!ok) {
-                    root_->say(document_->error());
-                    return;
-                }
-                root_->say("Saved preset " + media::pathUtf8(saved.stem()) + ".");
-                refreshDevicePresets();
-            }),
+            true, juce::ModalCallbackFunction::create(documentPromptReply(root_, prompt,
+                [this, target, source, library, chain, generation = installGeneration_](juce::AlertWindow &dialog, int chosen) {
+                    if (chosen != 1 || generation != installGeneration_ || installingDocument_ || !root_ || !document_)
+                        return;
+                    if (!source.sameConnection(appliedSource(document_->store())) || library != userLibraryPath()) {
+                        root_->say("The project or User Library changed. Open Save Preset again.");
+                        return;
+                    }
+                    std::filesystem::path saved;
+                    const auto name = dialog.getTextEditorContents("name").trim().toStdString();
+                    const auto ok = chain ? document_->saveChainPreset(target, chain->id, library, name, saved)
+                                          : document_->saveDevicePreset(target, library, name, saved);
+                    if (!ok) {
+                        root_->say(document_->error());
+                        return;
+                    }
+                    root_->say("Saved preset " + media::pathUtf8(saved.stem()) + ".");
+                    refreshDevicePresets();
+                })),
             true);
     }
     void saveDefaultPreset(const DevicePanelData &target) {
@@ -5913,9 +5930,12 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void timerCallback() override {
-        if (ticking_)
+        // Project open and history reload may replace the host. A nested pump must not do so.
+        if (ticking_ || installingDocument_ || (floating_ && floating_->changingWindows()))
             return;
         const juce::ScopedValueSetter<bool> ticking(ticking_, true);
+        if (auto deferred = std::exchange(deferredOpen_, {}))
+            deferred();
         // The plug-in catalogue's running discovery: its progress, and its result once it has finished.
         if (catalogue_)
             catalogue_->poll();
@@ -6092,6 +6112,7 @@ class AdiApplication final : public juce::JUCEApplication,
         std::unique_ptr<ProjectDocument::OpenJob> job;
     };
     std::optional<PendingProjectOpen> projectOpen_;
+    std::function<void()> deferredOpen_;
     std::unique_ptr<ProjectProgressWindow> openProgress_;
     bool installingDocument_ = false, ticking_ = false;
     std::optional<std::pair<std::uint64_t, HistoryRestoreTarget>> pendingHistoryReload_;

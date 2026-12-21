@@ -33911,6 +33911,7 @@ void hostedEditorKeepsDeviceAwake(AppCommands &commands, const std::filesystem::
         check(instance->blocks > closed, "ADR-0043: a reopened editor wakes the finite-tail processor again");
         wrapper->editor()->close(); // SDK-initiated editor invalidation before the host collects the window.
         host.frame(key);
+        host.settleEditorFrame(key);
         passQuietTime();
         const auto invalidated = instance->blocks;
         check(host.contains(key) && !drive() && instance->blocks == invalidated,
@@ -33961,7 +33962,10 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
     check(window->getPeer() == nullptr && hiddenWindow->getPeer() == nullptr,
           "the editor windows have no native peer");
 
+    host.frame(visible);
     root.setEnabled(false); // Foreground Export owns input.
+    host.settleEditorFrame(visible);
+    check(host.drains(visible) == 0, "DF-W53: Export blocks an editor update already in the queue");
     check(host.contains(visible) && host.content(visible) == content && !window->isVisible() && !window->isEnabled(),
           "Export hides and disables the open editor without destroying it");
     const bool focused = root.openPluginWindow(101);
@@ -33985,6 +33989,62 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
     const auto openedBefore = opened;
     check(root.openPluginWindow(103) && opened == openedBefore + 1 && host.contains(unopened),
           "a fresh editor request works again after Export");
+
+    // The editor pumps messages inside poll. Its own close must wait for poll to return.
+    const auto nested = AdiRootComponent::pluginWindowKey(105);
+    int calls = 0;
+    const auto poll = [&](const SnapshotReader &) {
+        if (++calls != 1)
+            return;
+        host.frame(nested);
+        host.settleEditorFrame(nested);
+        host.close(nested);
+        host.collect();
+        check(host.contains(nested), "DF-W53: the editor still owns its content during poll");
+        check(host.changingWindows(), "DF-W54: installing a new project must wait for the editor poll");
+    };
+    check(host.openView(nested, 105, makeEditor(), poll, false), "DF-W53: open a message-pumping editor");
+    host.frame(nested);
+    host.settleEditorFrame(nested);
+    host.collect();
+    check(calls == 1 && !host.contains(nested), "DF-W53: no nested poll and one close after poll");
+
+    // DF-W54: the outgoing editor can pump a pending open while the whole document closes.
+    int destroyed = 0;
+    bool installedDuringTeardown = false;
+    const auto onTeardown = [&](bool installed) {
+        if (!installed)
+            return;
+        ++destroyed;
+        check(host.changingWindows(), "DF-W54: a nested message sees the teardown in progress");
+        host.collect();
+        host.closeAll(false);
+        installedDuringTeardown = host.openView(AdiRootComponent::pluginWindowKey(107), 107, makeEditor(), {}, false);
+    };
+    check(host.openView(AdiRootComponent::pluginWindowKey(106), 106, makeEditor(), {}, false, {}, false, onTeardown),
+          "DF-W54: open an editor whose close pumps messages");
+    host.closeAll(false);
+    check(destroyed == 1 && !installedDuringTeardown && host.count() == 0 && !host.changingWindows(),
+          "DF-W54: document teardown refuses an editor opened from a nested callback");
+
+    auto owner = std::make_unique<juce::Component>();
+    // A lifetime probe needs no top-level window or primary display.
+    auto dialog = std::make_unique<juce::Component>("Original");
+    int replies = 0;
+    const auto accept = [&](juce::Component &alert, int result) {
+        if (result == 1 && alert.getName() == "Original")
+            ++replies;
+    };
+    const auto reply = documentPromptReply(owner.get(), dialog.get(), accept);
+    reply(1);
+    check(replies == 1, "DF-W54: a live snapshot prompt returns its name");
+    owner.reset();
+    reply(1);
+    check(replies == 1, "DF-W54: replacing the project drops the old prompt reply");
+    const auto duringQuit = documentPromptReply(&root, dialog.get(), accept);
+    dialog.reset();
+    duringQuit(1);
+    check(replies == 1, "DF-W54: shutdown can delete the prompt before its reply arrives");
 }
 // D3: a plug-in's own window (Live 12 manual 23.3, 23.3.1.1, 41.4; N8, #391), with a fake opener in
 // the app's place: the wrench on plug-in devices only; a click opens the editor in a floating window
@@ -34223,8 +34283,10 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
     // SC-321: the frame clock firing while the editor is destroyed (a plug-in pumping messages as its
     // editor closes) never reaches the freed editor.
     const auto beforeReentrantClose = completedClosures;
+    host.frame(key3); // DF-W53: work queued for this editor must die with it.
     editorClosing = [&] {
         host.frame(key3);
+        host.settleEditorFrame(key3);
         host.close(key3);
         host.collect();
     };
@@ -34238,6 +34300,8 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "ADR-0269 d8: reentrant native teardown completes the window's state exactly once");
     // The second editor has no saved position, and the first editor has been moved.
     check(root.togglePluginWindow(3, false), "SC-653: reopen the first editor");
+    host.settleEditorFrame(key3);
+    check(host.drains(key3) == 0, "DF-W53: the reopened editor does not receive an old frame");
     auto *firstEditor = host.window(key3);
     if (firstEditor) firstEditor->setTopLeftPosition(130, 85);
     check(root.togglePluginWindow(5, true) && host.window(key5) &&
@@ -34308,10 +34372,18 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
           "and opening one on purpose shows it, and the others Show/Hide had hidden");
     // Errors reach the Status Bar: the editor's, on its window's clock, and the opener's.
     editorError = "Plug-in refused to show its editor";
+    const auto drainedBeforeRefresh = host.drains(key3);
     host.frame(key3);
-    check(root.error() == editorError, "an editor's error reaches the Status Bar");
+    host.frame(key3);
+    check(host.drains(key3) == drainedBeforeRefresh && root.error() != editorError,
+          "DF-W53: display refresh never enters the plug-in or applies its resize");
+    host.settleEditorFrame(key3);
+    host.settleEditorFrame(key3);
+    check(host.drains(key3) == drainedBeforeRefresh + 1 && root.error() == editorError,
+          "DF-W53: a single message polls the editor and delivers its error to the Status Bar");
     editorGone = true;
     host.frame(key3);
+    host.settleEditorFrame(key3);
     check(root.error().find("closed its window") != std::string::npos && !host.shown(key3),
           "an editor the plug-in dropped hides its window at once and says so");
     host.collect();
@@ -50795,6 +50867,11 @@ int main(int argc, char **argv) {
         independentAnalysers(commands, temp.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--plugin-windows-only") {
+        pluginWindows(commands, settings, temp.path());
+        std::printf("%d checks, %d failures (plug-in windows)\n", checks, failures);
+        return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
         // Deliberately before every UiPeerRoot/addToDesktop/reference() branch below.
