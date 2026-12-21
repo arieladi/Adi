@@ -234,3 +234,13 @@ Warnings as errors with the device patch tier on. All 74 suites passed (27 GUI, 
 1. Independent confirmation of the existing Compare finding. Insert Auto Filter, set Type in A to Low + High, switch to B, set Comb and switch back. A should have Type 10 with low_high present. It returned as Type 9 (Vowel) without the mark. Undo returned B to Comb. Redo and reopening both gave Vowel on A again. A local document check failed at the switch and on reopen. Removed the probe and rebuilt, all 39 unchanged focused checks passed. At src/adi/ui/project_document.cpp:2660 Compare supplies only norm. At src/adi/engine/param_ops.cpp:2323–2325 the compatibility path interprets that as a ten-choice value. Carry the real Type index into the Compare edit and cover the switch and reopen. No second issue to add.
 
 For win: review of codex/filter-low-high at 520e67581: LAND AFTER FIXES (1. Compare saves the wrong Type)
+
+## One Drum Rack in Instruments and All · Codex work seat · 22 December 2026
+
+SC-295 and SC-307, drumBrowser, +10/−4 including tests. Based on e4bf31a6d through #981. Instruments and All now use the same catalog Drum Rack as Drums. The loader and previous favorites remain available. No saved fields changed.
+
+Before the change, the staged project showed two results in Instruments and two in All, both caught by the new checks. Drums showed one. Afterward all 65 focused checks passed, including dragging and loading the search result. The real window on the same staged song now lists one Drum Rack above Instrument Rack. Plain song and rack drop checks passed in the full shell run.
+
+Warnings as errors with window and device patch tiers on. All 27 GUI and five export suites passed, as did native smoke. Both focused runs printed the intentional assertion probe and the same two 32-byte shutdown blocks.
+
+For win: codex-work/drum-browser at a92ac809f is ready
