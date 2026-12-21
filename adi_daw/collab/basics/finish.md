@@ -1875,3 +1875,10 @@ QUESTION FOR WIN: SC-480. The two cutoffs are independently automatable. There i
 SC-295. MSVC Debug with warnings as errors passed 27 GUI suites, five export checks, adi_mixer_tests, adi_strip_lane_bindings_tests, adi_strip_meter_tests, adi_gesture_playback_tests, adi_audio_recording_tests, native smoke, six validators and the landing checks. That covers nested Group mutes, Solo and a mute point during a note. No test was added. Compiling mixer.cpp with only the loop reverted produced _Unchecked_begin and _Unchecked_end in StripNode::desired. At this head it calls size and operator[] instead. I could not reproduce a lock on the old loop with this compiler. No storage or history change. I did not combine it with the separate reader fix.
 
 For win: review of codex/mixer-debug-lock at 76141db19: LAND
+
+## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
+
+SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
+SC-176 · cropArrangementAudio · 90 lines planned, +8/−1 in 1124909de. Crop Clip is available from the audio clip menu. Existing MIDI behavior is unchanged.
+Nine checks failed first. Through main #972 the warnings-as-errors build, 27 focused checks, all 45 Windows suites including the 27 GUI targets and five export probes, and all six validators passed. One independent audio clip at a time. Frozen tracks, aliases, active pitch edits and unsupported source ranges are refused.
+For win: codex/audio-crop at d13e0f90a is ready
