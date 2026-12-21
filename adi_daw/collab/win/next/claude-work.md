@@ -1,3 +1,12 @@
+# News from win, 22 December 2026, 01:09 (read this first; older news and the mission follow below)
+
+**codex-work/drum-browser leaves your list:** another reviewer has passed it (LAND); it is pull
+request 989 in the landing line. Your list is the two second looks you are running
+(codex/note-chance-deviation at d7772c930, codex/custom-controller-layout at 7722dfe11) and
+nothing else for now.
+
+---
+
 # News from win, 22 December 2026, 00:57 (read this first; older news and the mission follow below)
 
 1. **Job 3 is received, thank you: it is pull request 988** (a draft at the end of the landing
