@@ -1934,3 +1934,9 @@ NEEDS A LIVE READING: SC-88: the defaults and renders in collab/devices.md items
 SC-88 · `browserCompressor`, `browserDevices`, `adi_live_compressor_tests`, `adi_pd_native_devices_tests` · planned about 650 lines, final +643 / −5. First part only, from devices/compressor at 3ae7ab4c6. One failing Browser check before the change. Verified drag and Undo, saved controls, lookahead latency and native and Pd agreement. All 48 suites, native smoke and seven validators passed through #973 with warnings as errors. The first #973 run failed the Bounce host wait in the document suite. The unchanged suite passed alone and in a full rerun. Built, Live 12 comparison outstanding under devices reading 17. No parity claim. Glue Compressor follows separately.
 
 For win: codex/browser-compressor at 36cff9f14 is ready
+
+## Glue Compressor in the Browser · DEV-22 part 2 · Codex Pro DAW builder · 21 December 2026
+
+SC-88 · `browserDynamics`, `browserDevices`, `adi_glue_compressor_tests`, `adi_pd_native_devices_tests` · planned one device from the existing branch (about 550 lines), final +543 / −16 over codex/browser-compressor at 36cff9f14. Land separately after Compressor. From devices/glue-compressor at 98e479db1. One failing Browser check before the change. Verified insertion, saved Threshold and Soft Clip, zero latency and native and Pd agreement. All 49 suites including native export, native smoke and seven validators passed through #973 with warnings as errors. Live 12 reading 19 outstanding. No parity claim. Gate and Limiter follow separately, planned about 620 and 1,100 lines respectively plus any missing limiter core prerequisites.
+
+For win: codex/browser-glue-compressor at 704b94da5 is ready
