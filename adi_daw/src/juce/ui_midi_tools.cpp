@@ -106,8 +106,8 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
         else shaper_ = {};
         sync();
     };
-    pattern.onClick = [this] { voices_ = false; sync(); };
-    voices.onClick = [this] { voices_ = true; sync(); };
+    pattern.onClick = [this] { voices_ = false; activate(); };
+    voices.onClick = [this] { voices_ = true; activate(); };
     down.onClick = [this] { transpose(-1); };
     up.onClick = [this] { transpose(1); };
     down.setTooltip("Lower all pitches");
@@ -189,7 +189,7 @@ void MidiToolPanel::transpose(int direction) {
 
 void MidiToolPanel::activate() {
     sync();
-    if (image()) prepare(); // Another window may have changed the shared parameters.
+    if (image() && (generate_ ? previewRhythm_ != rhythm_ : previewShaper_ != shaper_)) prepare();
 }
 
 void MidiToolPanel::sync() {
@@ -247,6 +247,8 @@ bool MidiToolPanel::prepare() {
     const auto edit = generate_ ? midi_tools::generate(*clip, rhythm_, selection, grid)
                                 : midi_tools::shape(*clip, shaper_, editor.selected(), selection, grid);
     preview_ = midi_tools::preview(panel_.root.editStore(), *clip, edit);
+    if (generate_) previewRhythm_ = rhythm_;
+    else previewShaper_ = shaper_;
     if (!preview_.diff.ok) {
         panel_.root.say(preview_.diff.error);
         return false;
@@ -261,6 +263,9 @@ void MidiToolPanel::change() {
 }
 bool MidiToolPanel::finish() {
     if (!image()) return true;
+    // A click can return here without a key or menu activating this window first.
+    activate();
+    if (!image()) return false;
     auto pending = std::move(preview_.diff);
     preview_ = {};
     const bool applied = panel_.root.commitNoteDiff(std::move(pending));

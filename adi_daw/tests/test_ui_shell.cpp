@@ -18264,6 +18264,26 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             commands.detach(root);
             commands.activate(root);
             check(!tools->image() && head() == before, "SC-243: activation never starts an edit");
+            // Return by the buttons alone, without a key or menu activating this window.
+            for (const bool switchTabs : {true, false}) {
+                tools->offset.setValue(4, juce::sendNotificationSync);
+                check(tools->image() && panel.details()->notes.size() < dense, "SC-243: pending sparse pattern");
+                reopened.sync();
+                reopened.offset.setValue(12, juce::sendNotificationSync);
+                reopened.cancel();
+                if (switchTabs) {
+                    tools->voices.onClick();
+                    tools->pattern.onClick();
+                    check(tools->offset.getValue() == 12. && tools->image() && panel.details()->notes.size() == dense &&
+                              head() == before, "SC-243: mouse tab change refreshes the preview without committing it");
+                }
+                tools->accept.onClick();
+                check(tools->offset.getValue() == 12. && engine::readClipDetails(*store, 11).clip->notes.size() == dense,
+                      "SC-243: mouse Apply stores the other window's Density with or without a tab change");
+                check(root.command(AppCommands::Undo), "SC-243: undo mouse Apply");
+                root.frame();
+                check(head() == before && !tools->image(), "SC-243: one edit on mouse return");
+            }
         }
         tools->reset.onClick();
         tools->voices.onClick();

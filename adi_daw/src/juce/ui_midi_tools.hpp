@@ -45,6 +45,8 @@ class MidiToolPanel final : public juce::Component {
     midi_tools::Shaper& shaper_;
     midi_tools::Euclidean& rhythm_;
     midi_tools::Preview preview_;
+    midi_tools::Shaper previewShaper_;
+    midi_tools::Euclidean previewRhythm_;
     bool generate_ = false, voices_ = false;
     std::array<bool, 2> autoApply_{true, true};
     std::optional<std::size_t> dragging_;
