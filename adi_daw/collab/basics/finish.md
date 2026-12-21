@@ -1970,6 +1970,12 @@ MSVC Debug with warnings as errors passed all 27 GUI suites, four export probes,
 
 For win: review of codex/live-navigation at 2e7c8bcf5: LAND
 
+SC-287 matches reading 7. Removing the Browser decision and the combined edit label while keeping the callback signatures for the tests gave five failures in 187 checks. The regressions covered destination and name, selection and Device View, arming, the Undo label and the known plug-in target. Explicit drops on audio remained refused. The private expanded run passed 211 checks with OneShot, Sampler, Drum Rack, Instrument Rack, Exclusive Arm off, and a known CLAP instrument via the missing-binary placeholder. I checked saved copies with history in plain and staged songs. One Undo removed both items and Redo restored both. No live third-party plug-in was run for this check.
+
+The clean head passed 188 Browser checks, 27 GUI suites, five export probes including the native dialog, native smoke and all three PC keymaps in MSVC Debug with warnings as errors. I chose the 17 related suites because the ready line gives their count only. All passed (adi_browser_catalogue_tests, adi_device_model_tests, adi_device_copy_tests, adi_device_presets_tests, adi_device_ops_tests, adi_device_tests, adi_builtin_devices_tests, adi_plugin_registry_tests, adi_track_role_tests, adi_project_view_tests, adi_session_ops_tests, adi_history_tests, adi_history_stored_tests, adi_history_policy_tests, adi_ops_tests, adi_undo_sequence_tests, adi_track_recording_tests).
+
+For win: review of codex/instrument-browser at e818e9ccf: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
