@@ -1818,6 +1818,8 @@ For win: codex/arrangement-ops at 2ddcf7402 is ready. DF-E107 and DF-E17(a), mer
 
 CLAIMED DF-E129, windows, 2026-12-21
 
+CLAIMED DF-E108, windows, 2026-12-21
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
