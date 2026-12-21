@@ -1,5 +1,5 @@
 #N canvas 0 0 1100 900 12;
-#X obj 20 20 adc~ 1 2;
+#X obj 20 20 adc~ 1 2 3 4;
 #X obj 20 100 adi.compressor~;
 #X obj 20 180 dac~ 1 2;
 #X obj 300 20 adi.param \$0 1 -70 6 -20 dB lin Threshold;
@@ -27,6 +27,12 @@
 #X obj 20 260 r \$0-query_latency;
 #X msg 20 300 latency;
 #X obj 20 340 s \$0-report_latency;
+#X obj 650 20 adi.param \$0 12 0 1 0 - toggle Sidechain;
+#X msg 650 60 p 11 \$1;
+#X connect 0 2 1 2;
+#X connect 0 3 1 3;
+#X connect 28 0 29 0;
+#X connect 29 0 1 0;
 #X connect 0 0 1 0;
 #X connect 0 1 1 1;
 #X connect 1 0 2 0;

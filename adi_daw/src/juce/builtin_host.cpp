@@ -408,6 +408,10 @@ public:
         return info_.instrument?engine::EventFlow::Consume:engine::EventFlow::Through;
     }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
+    std::int32_t sidechainInputChannels() const noexcept override {
+        // Four-input canonical canvases take a stereo program and a stereo key.
+        return info_.inputs == 4 ? 2 : 0;
+    }
     bool loaded()const noexcept override{return native_!=nullptr;}
     std::int32_t paramCount()const noexcept override{return static_cast<std::int32_t>(descriptors_.size());}
     const ParamDescriptor* paramAt(std::int32_t index)const noexcept override {

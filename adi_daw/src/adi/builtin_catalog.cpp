@@ -54,7 +54,7 @@ constexpr BuiltinInfo entries[]={
  {"org.adidaw.builtin.oneshot","OneShot","Instruments","Instruments",0,ready,true,true},
  // DEV-21: the second authorized instrument; its declarations are not a canvas.
  {"org.adidaw.builtin.sampler","Sampler","Instruments","Instruments",0,ready,true,true},
- {"org.adidaw.builtin.compressor","Compressor","Audio Effects","Dynamics",2,ready,false},
+ {"org.adidaw.builtin.compressor","Compressor","Audio Effects","Dynamics",4,ready,false},
  {"org.adidaw.builtin.limiter","Limiter","Audio Effects","Dynamics",2,ready,false},
  {"org.adidaw.builtin.gate","Gate","Audio Effects","Dynamics",2,ready,false},
  {"org.adidaw.builtin.glue-compressor","Glue Compressor","Audio Effects","Dynamics",2,ready,false},

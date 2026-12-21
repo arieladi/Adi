@@ -11,6 +11,7 @@
 #include "juce/device_core.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -398,26 +399,28 @@ struct RoutingTone final : Node {
         }
     }
 };
-void nativeSerialEqThroughDeviceCallback() {
+void nativeKeyThroughDeviceCallback(bool compressor) {
     Fixture fixture;
-    fixture.store->db().exec("INSERT INTO plugin_refs(id,format,uid,name) "
-                             "VALUES(77,'internal','org.adidaw.mix.eq','EQ')");
+    fixture.store->db().exec(compressor
+        ? "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.compressor','Compressor')"
+        : "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.mix.eq','EQ')");
     fixture.store->db().exec("UPDATE devices SET plugin_ref_id=77 WHERE id=30");
     const auto file = fixture.store->path();
     fixture.store.reset();
     std::string error;
-    RoutingTone key(.5, false), programme(std::pow(10., -.9), true);
+    RoutingTone key(compressor ? .9 : .5, false), programme(std::pow(10., -.9), true);
     auto document = ui::ProjectDocument::open(file, false, device::withBuiltinDevices(), error);
-    check(document != nullptr, "device callback fixture opens native EQ");
+    check(document != nullptr, "device callback fixture opens the keyed device");
     if (!document) return;
     auto &session = document->session();
     document->tick(0);
-    auto *eq = session.instanceFor(30);
+    auto *recipient = session.instanceFor(30);
     const auto set = [&](const char *id, double value) {
-        return eq && eq->setParam(id, device::ParamValue::fromNormalized(value));
+        return recipient && recipient->setParam(id, device::ParamValue::fromNormalized(value));
     };
-    const bool ready = set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.);
-    check(ready, "native EQ callback fixture selects external dynamic reduction");
+    const bool ready = compressor ? set("12", 1.) : set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.);
+    check(ready, compressor ? "SC-293: enable the stock Compressor external input"
+                            : "native EQ callback fixture selects external dynamic reduction");
     if (!ready) return;
     session.setSourcesFor([&](std::int64_t track) {
         if (track == 2) return std::vector<Node *>{&key};
@@ -461,16 +464,22 @@ void nativeSerialEqThroughDeviceCallback() {
     check(absent > 0. && target.sidechainChannels == 2, "absent external key leaves the real programme audible");
     if (absent > 0.) {
         const auto beforeRoute = OpJournal(document->store()).headSeq();
-        const bool routed = document->setDeviceKey(target, 2, "post_fx");
-        check(routed && energy() / absent < .1, "real device key reaches the serial EQ and reduces programme by over 10 dB");
+        const auto choices = document->deviceKeyChoices(target);
+        const auto selected = std::find_if(choices.begin(), choices.end(), [](const auto &choice) {
+            return choice.source == 2 && choice.tap == "post_fx";
+        });
+        const bool routed = selected != choices.end() && document->setDeviceKeyChoice(target, *selected);
+        check(routed && energy() / absent < .1, compressor
+            ? "SC-293: the Post FX key ducks the stock Compressor by over 10 dB in the audio callback"
+            : "real device key reaches the serial EQ and reduces programme by over 10 dB");
         const auto afterRoute = OpJournal(document->store()).headSeq();
         const bool undone = routed && document->ops().undo().ok && document->synchronise();
         check(undone && OpJournal(document->store()).headSeq() == beforeRoute &&
-                  document->session().instanceFor(30) == eq && std::abs(energy() / absent - 1.) < .003,
-              "one key-route Undo restores the missing-key signal through the same EQ");
+                  document->session().instanceFor(30) == recipient && std::abs(energy() / absent - 1.) < .003,
+              "one key-route Undo restores the missing-key signal through the same device");
         const bool redone = undone && document->ops().redo().ok && document->synchronise();
         check(redone && OpJournal(document->store()).headSeq() == afterRoute && energy() / absent < .1,
-              "one key-route Redo restores serial EQ reduction");
+              "one key-route Redo restores keyed reduction");
         key.amplitude = 0.;
         check(redone && std::abs(energy() / absent - 1.) < .003,
               "routed silence and an absent route settle to the same programme");
@@ -631,7 +640,10 @@ int main() {
         persistence();
         preparedAndDocument();
         resumeRefusedKeyPreparation();
-        nativeSerialEqThroughDeviceCallback();
+        nativeKeyThroughDeviceCallback(false);
+#if ADI_WITH_PD
+        nativeKeyThroughDeviceCallback(true);
+#endif
         for (const auto p : {Precision::Float32, Precision::Float64})
             for (int c : {1, 2})
                 for (const auto *tap : {"pre_fx", "post_fx", "post_mixer"})

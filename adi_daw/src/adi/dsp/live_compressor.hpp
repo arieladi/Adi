@@ -29,7 +29,7 @@ namespace adi::dsp {
 
 class LiveCompressor {
 public:
-    enum Param { Threshold, Ratio, Attack, Release, Knee, Lookahead, Mode, Envelope, Makeup, Output, DryWet, Count };
+    enum Param { Threshold, Ratio, Attack, Release, Knee, Lookahead, Mode, Envelope, Makeup, Output, DryWet, Sidechain, Count };
     enum DetectorMode { Peak, Rms, Expand };
     enum EnvelopeMode { Lin, Log };
     struct Range {
@@ -37,10 +37,10 @@ public:
     };
     // Threshold dB; Ratio n:1 (100 is infinite); Attack and Release ms; Knee dB;
     // Lookahead 0/1/10 ms as 0/1/2; Mode; Envelope; Makeup on/off; Output dB;
-    // Dry/Wet %. Initial values are ADI's until reading 17.
+    // Dry/Wet %, external Sidechain on/off. Initial values are ADI's until reading 17.
     static constexpr Range ranges[Count] = {
         {-70, 6, -20}, {1, 100, 4}, {0.01, 1000, 2}, {1, 3000, 50}, {0, 18, 6}, {0, 2, 0},
-        {0, 2, Peak},  {0, 1, Log}, {0, 1, 0},       {-36, 36, 0},  {0, 100, 100}};
+        {0, 2, Peak},  {0, 1, Log}, {0, 1, 0},       {-36, 36, 0},  {0, 100, 100}, {0, 1, 0}};
     static constexpr int kMaxLookahead = 4096;  // 10 ms at 384 kHz is 3,840
 
     LiveCompressor() noexcept;
@@ -60,7 +60,8 @@ public:
     [[nodiscard]] std::array<double, 5> states() const noexcept {
         return {power_, level_, reductionDb_, wet_ - wetTarget_, output_ - outputTarget_};
     }
-    void process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames) noexcept;
+    void process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames,
+                 const float* keyL = nullptr, const float* keyR = nullptr) noexcept;
 
 private:
     void update() noexcept;

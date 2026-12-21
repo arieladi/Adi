@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [adi.compressor~]: Live 12's Compressor core (dsp/live_compressor.hpp) as a
-// stereo Pd external. `p <index> <value>` sets a control in its own unit;
+// stereo Pd external with a stereo key. `p <index> <value>` sets a control in its own unit;
 // `latency` reports the lookahead in samples on the third outlet.
 #include "adi/dsp/live_compressor.hpp"
 #include "juce/pd_builtins.hpp"
@@ -23,7 +23,8 @@ void *create() {
     auto *x = reinterpret_cast<Object *>(pd_new(klass));
     x->signals = new adi::device::FloatSignals;
     x->core = new adi::dsp::LiveCompressor;
-    inlet_new(&x->object, &x->object.ob_pd, &s_signal, &s_signal);
+    for (int i = 1; i < 4; ++i)
+        inlet_new(&x->object, &x->object.ob_pd, &s_signal, &s_signal);
     outlet_new(&x->object, &s_signal);
     outlet_new(&x->object, &s_signal);
     x->latency = outlet_new(&x->object, &s_float);
@@ -36,17 +37,19 @@ void destroy(Object *x) {
 t_int *perform(t_int *w) {
     auto *x = reinterpret_cast<Object *>(w[1]);
     x->core->process(reinterpret_cast<const float *>(w[2]), reinterpret_cast<const float *>(w[3]),
-                     reinterpret_cast<float *>(w[4]), reinterpret_cast<float *>(w[5]),
-                     static_cast<std::size_t>(w[6]));
-    return w + 7;
+                     reinterpret_cast<float *>(w[6]), reinterpret_cast<float *>(w[7]),
+                     static_cast<std::size_t>(w[8]),
+                     reinterpret_cast<const float *>(w[4]), reinterpret_cast<const float *>(w[5]));
+    return w + 9;
 }
 void dsp(Object *x, t_signal **s) {
-    x->signals->begin(s, 2, 2);
+    x->signals->begin(s, 4, 2);
     x->core->prepare(s[0]->s_sr);
     report(x);
     t_int a[] = {reinterpret_cast<t_int>(x), x->signals->at(0), x->signals->at(1),
-                 x->signals->at(2),          x->signals->at(3), static_cast<t_int>(s[0]->s_n)};
-    dsp_addv(perform, 6, a);
+                 x->signals->at(2),          x->signals->at(3),
+                 x->signals->at(4),          x->signals->at(5), static_cast<t_int>(s[0]->s_n)};
+    dsp_addv(perform, 8, a);
     x->signals->end();
 }
 void parameter(Object *x, t_symbol *, int n, t_atom *a) {

@@ -150,7 +150,54 @@ void limiterDevice() {
     }
 }
 #endif
+#if ADI_WITH_PD
+void compressorKey() {
+    const auto compressor = load("org.adidaw.builtin.compressor");
+    check(compressor->sidechainInputChannels() == 2 && compressor->configureSidechain(true),
+          "SC-293: Compressor accepts a stereo device key");
+    check(compressor->setParam("12", ParamValue::fromNormalized(1.)),
+          "SC-293: switch the detector to the external sidechain");
+    compressor->prepare(48000, 64);
+    std::array<float,64> signal{}, left{}, right{}, zero{}, key{};
+    float* input[]{signal.data(),signal.data()};
+    float* side[]{zero.data(),key.data()};
+    float* output[]{left.data(),right.data()};
+    NodeIo io;
+    io.in=input; io.out=output; io.channels=2; io.sidechain=side; io.frames=64;
+    key.fill(1.f);
+    compressor->process(io);
+    check(left.back()==0.f && right.back()==0.f, "SC-293: the key alone stays silent");
+    signal.fill(.05f);
+    for(int i=0;i<64;++i) compressor->process(io);
+    check(left.back()>0.f && left.back()<.02f && right.back()==left.back(),
+          "SC-293: the right key channel ducks both output channels");
+    key.fill(0.f);
+    for(int i=0;i<512;++i) compressor->process(io);
+    check(std::abs(left.back()-.05f)<1.e-5f, "SC-293: release when the key falls silent");
+    signal.fill(.8f);
+    compressor->process(io);
+    check(std::abs(left.back()-.8f)<1.e-5f, "SC-293: a silent external key stays distinct from the track");
+    check(compressor->setParam("12", ParamValue::fromNormalized(0.)), "SC-293: turn off external detection");
+    for(int i=0;i<64;++i) compressor->process(io);
+    check(left.back()<.3f, "SC-293: internal detection follows the track again");
+    check(compressor->setParam("12", ParamValue::fromNormalized(1.)) &&
+          compressor->setParam("9", ParamValue::fromNormalized(1.)), "SC-293: recall Makeup with an external key");
+    const auto reopened = load("org.adidaw.builtin.compressor");
+    check(reopened->loadState("state",compressor->saveState("state")) &&
+          reopened->getParam("12").normalized==1., "SC-293: reopen with external detection");
+    reopened->prepare(48000,64);
+    io.sidechain=nullptr;
+    reopened->process(io);
+    check(left.back()==.8f, "SC-293: no automatic Makeup or internal fallback when the key is absent");
+    const Payload prior{{"version",1},{"uid","org.adidaw.builtin.compressor"},{"params",Payload::object()}};
+    check(reopened->loadState("state",Payload::to_cbor(prior)) && reopened->getParam("12").normalized==0.,
+          "SC-293: presets without Sidechain revert to the original internal detector");
+}
+#endif
 void catalogueAndHost() {
+#if ADI_WITH_PD
+    compressorKey();
+#endif
 #if ADI_WITH_PD
     if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterDevice();
 #endif

@@ -32,7 +32,7 @@ void LiveCompressor::set(Param id, double v) noexcept {
     const int n = static_cast<int>(id);
     if (n < 0 || n >= Count || !std::isfinite(v)) return;
     v = std::clamp(v, ranges[n].low, ranges[n].high);
-    if (id == Lookahead || id == Mode || id == Envelope || id == Makeup) v = std::round(v);
+    if (id == Lookahead || id == Mode || id == Envelope || id == Makeup || id == Sidechain) v = std::round(v);
     p_[static_cast<std::size_t>(n)] = v;
     update();
 }
@@ -62,19 +62,23 @@ void LiveCompressor::update() noexcept {
     constexpr double ms[] = {0, 1, 10};
     lookahead_ = std::min(kMaxLookahead - 1,
                           static_cast<int>(std::lround(ms[static_cast<std::size_t>(p_[Lookahead])] * rate_ / 1000)));
-    makeupDb_ = p_[Makeup] >= .5 && static_cast<int>(p_[Mode]) != Expand ? -staticGainDb(0) : 0;
+    makeupDb_ = p_[Makeup] >= .5 && p_[Sidechain] < .5 && static_cast<int>(p_[Mode]) != Expand ? -staticGainDb(0) : 0;
     outputTarget_ = toGain(p_[Output]);
     wetTarget_ = p_[DryWet] / 100;
 }
 
-void LiveCompressor::process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames) noexcept {
+void LiveCompressor::process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames,
+                             const float* keyL, const float* keyR) noexcept {
+    const bool external = p_[Sidechain] >= .5;
     const int mode = static_cast<int>(p_[Mode]);
     const bool linear = static_cast<int>(p_[Envelope]) == Lin;
     const std::size_t size = kMaxLookahead;
     for (std::size_t i = 0; i < frames; ++i) {
         const double l = std::isfinite(inL[i]) ? inL[i] : 0.0, r = std::isfinite(inR[i]) ? inR[i] : 0.0;
-        // The detector, linked on the louder channel.
-        double detected = std::max(std::abs(l), std::abs(r));
+        // An absent external plane is silence. Only the program enters the delay.
+        const double triggerL = external ? (keyL && std::isfinite(keyL[i]) ? keyL[i] : 0.) : l;
+        const double triggerR = external ? (keyR && std::isfinite(keyR[i]) ? keyR[i] : 0.) : r;
+        double detected = std::max(std::abs(triggerL), std::abs(triggerR));
         if (mode == Rms) {
             power_ += rms_ * (detected * detected - power_);
             detected = std::sqrt(std::max(power_, 0.0));

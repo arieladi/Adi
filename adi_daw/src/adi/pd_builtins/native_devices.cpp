@@ -512,6 +512,7 @@ std::unique_ptr<NativePdDevice> makeNativePdDevice(std::string_view patchText, i
         // Instruments: no audio in (DEV-21).
         if (sameCanvas(patchText, canonical::oneShot)) return createOneShot(patchText);
     } else if (inChannels == 4) {
+        if (sameCanvas(patchText, canonical::compressor)) return create<dsp::LiveCompressor>(patchText, 4);
         if (sameCanvas(patchText, canonical::autoFilter)) return create<dsp::AutoFilter>(patchText, 4);
         if (sameCanvas(patchText, canonical::multibandDynamics))
             return create<dsp::MultibandDynamics>(patchText, 4);
@@ -521,7 +522,6 @@ std::unique_ptr<NativePdDevice> makeNativePdDevice(std::string_view patchText, i
         if (sameCanvas(patchText, canonical::chordComb)) return create<ChordCombStereo>(patchText, 2);
         if (sameCanvas(patchText, canonical::chorusEnsemble)) return create<dsp::ChorusEnsemble>(patchText, 2);
         if (sameCanvas(patchText, canonical::colorCab)) return create<ColorCabStereo>(patchText, 2);
-        if (sameCanvas(patchText, canonical::compressor)) return create<dsp::LiveCompressor>(patchText, 2);
         if (sameCanvas(patchText, canonical::liveLimiter)) return create<dsp::LiveLimiter>(patchText, 2);
         if (sameCanvas(patchText, canonical::liveGate)) return create<dsp::LiveGate>(patchText, 2);
         if (sameCanvas(patchText, canonical::glueCompressor)) return create<dsp::GlueCompressor>(patchText, 2);
