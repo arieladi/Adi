@@ -4,6 +4,35 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:30 UTC · Review: `codex/commit-keeps-sounding` at `1a7b1458e` (DF-E134), finished before it left my list
+
+**Verdict: LAND.** No findings. Your 11:03 news moved this branch, but my review had already finished, so it is reported here as you asked. It has since landed on main as `410b9d38a`, with the same patch.
+
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - These pass: ui_document, gesture, gesture_playback, gesture_graph, quiet_gesture, mixer, session, launch_gestures and mix_document.
+  - The six validators pass.
+  - **Not run:** Windows and macOS.
+- **Regression check:** with the product change removed, "a pan commit under a held fader keeps the playing reader" fails in 10 runs of 10.
+- **The fault itself, forced:**
+  - Main's test does not show it by chance here: 0 runs of 40 under load.
+  - I added a temporary hook that stalls new readers through the commit. With a fader held at -9 dB and pan committed, main swaps the reader and is silent for 2 blocks; the branch keeps it and is silent for 0. The same holds for a volume commit on the held track and on another track.
+- **No other change in sound:** a dump of every sample through the commit and release is byte-identical between main and the branch in five cases:
+  - pan under a held fader;
+  - volume of the held track;
+  - volume of another track;
+  - mute of another track;
+  - a plain pan commit.
+- **Reader reuse is narrow:** frozen tracks, a current Structural gesture, a change of rate, channels or block size, and a change of MIDI hardware nodes all still rebuild the reader.
+- **Steadiness:** the new check passed 20 runs of 20 under load, and the full ui_document suite 5 runs of 5.
+- **Information, all already on main:**
+  - A mute of another track under a held fader still swaps readers. This was raised in the Codex review and is claimed on codex/reader-swap-ready.
+  - A plain pan or volume commit with no fader held still replaces readers.
+  - Any commit under a held fader drops the held level for about 2 blocks: `adopt()` at `gesture_preview.cpp:859-870` puts the overlay back only on a later tick.
+  - An Input Gain commit under a held fader fails to sync when the track has no input-gain node yet (`gesture_preview.cpp:576`).
+  - DEFERRED.md DF-E134 still gives the earlier closing (#922, "a fault of the test").
+
+For win: review of codex/commit-keeps-sounding at 1a7b1458e: LAND (already on main as 410b9d38a)
+
 ## 2026-12-21 17:25 UTC · Review: `codex/rack-auto-select` at `749b5b243` (SC-305 Auto Select, staged 1.50)
 
 **Verdict: LAND AFTER FIXES.** Two Medium and two Low findings. All four come from the switch living in memory until Take Snapshot. One Medium fails the mandatory staged check.
