@@ -4,6 +4,28 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:05 UTC · Second look: `codex/audio-settings` at `666c02e11` (DF-E84, DF-W51)
+
+**Verdict: LAND.** There are no findings. The round-1 Medium is fixed: a No Device choice can now be taken back from the chooser. This was my second and last round on this branch.
+
+- **What was read:** all of `4e3b285f8`, the fix since my last verdict, in `app_audio_page.cpp` and the test. The merge `666c02e11` brings in no branch file changes.
+- **What was run:** Linux, GCC, Debug, warnings as errors. adi_ui_shell_tests, adi_settings_tests and adi_app build.
+  - With DISPLAY unset, these pass: adi_ui_shell_tests, adi_ui_appearance_settings_tests and adi_settings_tests.
+  - `--audio-settings-only` gives 50 checks with no display. Under xvfb-run it passed 5 runs of 5, with 53 checks each; the Input Config dialog check runs only with a display.
+  - The six validators and `audit_setting_readers.py` pass. The branch merges into main with no conflict. No staged table is used.
+  - **Not run:** Windows and macOS.
+- **Regression check:** with only `4e3b285f8`'s product change reverted, the three new DF-W51 checks fail for their stated reasons: No Device stays chosen, choosing the interface again permits recording, and Input Config saves under the shown name.
+- **Probe on a combined driver with an unnamed input** (the builder's case):
+  - Choosing No Device sticks across a refresh and a new page, and recording is refused.
+  - Choosing the interface again binds it, stores it and permits recording. The Input Config saved while No Device was chosen is applied (only channel 2 active).
+  - A restart from the saved file shows the interface with channel 2 active.
+  - Choosing No Device, then restarting with the channel forced active, still shows No Device.
+  - A stored "system input" with Input Config OK binds the interface explicitly.
+  - On the code before the fix the same probe gives the round-1 fault.
+- **DF-E84 still holds:** the Loopback row is hidden on the page and in Find, and a stored loopback source survives a save and reload through the page.
+
+For win: review of codex/audio-settings at 666c02e11: LAND
+
 ## 2026-12-21 17:05 UTC · Second look: `codex/window-guards` at `15cc87595` (DF-W53, DF-W54)
 
 **Verdict: LAND.** There are no findings. The round-1 Medium is fixed: the suite now passes on Linux with no display. This was my second and last round on this branch.
