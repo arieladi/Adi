@@ -4,6 +4,57 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:10 UTC · Second look: `codex/midi-destinations` at `c18094a82` (SC-277, SC-404, SC-406)
+
+**Verdict: LAND AFTER FIXES.** One new Medium finding. All three round-1 findings are fixed, and both ruled items hold. This was my second and last round on this branch.
+
+- **What was read:** `123603a1c`, `e4e2033a8` and `c18094a82`, plus the two merges of main, the builder's entries for SC-277, SC-404 and SC-406, and your rulings:
+  - one MIDI To per MIDI track;
+  - a plug-in's MPE zone is saved with the device;
+  - inserting an instrument clears MIDI To in the same undoable edit;
+  - the MIDI To commands refuse on a track that holds an instrument.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - These suites pass: track_delete, freeze_commands, track_bounce, ui_document, gesture_playback, midi_clips, device_presets, device_copy, mpe and ui_shell.
+  - Nine neighbouring suites pass: builtin_devices, device_model, device_ops, freeze_fingerprint, history, ops, plan, replay and session.
+  - The six validators pass.
+  - **Not run:** Windows and macOS.
+- **Merge, needed before landing:** against main at cc9bdd5c1, `git merge-tree` reports content conflicts in 11 files, because #973 to #977 landed meanwhile. The files are:
+  - RESERVATIONS.md, device_presets.hpp, gesture_preview.cpp, ops_catalog.cpp;
+  - store.cpp, store.hpp, store_rows.cpp, track_image.cpp;
+  - project_document.cpp, test_device_copy.cpp, test_track_delete.cpp.
+- **Regression checks:** with the three commits' product changes reverted, these fail:
+  - track_delete, 7 checks: insertion clears the track and hardware MIDI To; one Redo clears; the commands refuse after insertion; the sender check on a fresh routing.connect;
+  - freeze_commands: Flatten;
+  - track_bounce: Bounce in Place;
+  - ui_document `--swap-zone-only`: a preset with no zone restores the default;
+  - ui_shell `--routing-choosers-only`: both feedback cases.
+- **Round-1 findings, all fixed:**
+  - Bounce in Place and Flatten leave no hidden route. One Undo restores the exact route.
+  - Hot-Swap to a preset with no zone returns to the default lower zone with 15 members. Undo restores the old zone.
+  - The choosers no longer offer loops that are then refused.
+- **Ruled items hold:**
+  - Insert or paste of an instrument clears the track or hardware MIDI To, and one Undo restores it exactly, channel and zone included.
+  - The MIDI To commands refuse with "A track with an instrument cannot send MIDI. Use Audio To instead." and leave the song unchanged. Clearing is still allowed, and replay of older songs is exempt.
+  - Notes held during the insert get their note-off and do not stick. After Undo during clip playback, the stop gives one extra note-off, not a stuck note.
+- **Mandatory staged checks pass, with Undo restoring the destination exactly:**
+  - Clip paste staged↔plain.
+  - Device preset with a zone, both ways: dropped in the plain song with no table created, kept in the staged song.
+  - Rack preset with a zoned child: all four directions behave the same way.
+  - Track import staged↔plain and staged→staged: no staged table reaches the plain song, and the zone is copied between staged songs.
+- **Finding 1, Medium: moving an instrument onto a MIDI track keeps that track's MIDI To. The moved instrument is silent, its notes play the other track, and the route can no longer be changed.**
+  - Steps: in a staged song, MIDI track Keys has no device and a MIDI To to track Synth, which holds an instrument. Drag the instrument from a third track onto Keys, in the Arrangement or the device strip. Play a clip on Keys.
+  - Seen:
+    - The move commits, but Keys keeps its MIDI To row. A hardware MIDI To also stays (routing row 81).
+    - The moved instrument hears 0 events, and Synth's instrument hears all 3.
+    - The strip now shows Audio To, so the route that takes the notes is hidden.
+    - Changing it is refused with the instrument message.
+    - A paste of the same instrument clears the route correctly, and Undo restores it.
+  - Not on main, where there is no track MIDI To and a hardware MIDI To beside an instrument stayed editable.
+  - Cause: the ruled clearing is only in `deviceInsertApply` / `deviceInsertInverse` (`src/adi/ops_catalog.cpp:2894`, `clearInstrumentOutputs`, and `:2962`). `deviceMoveApply` (`ops_catalog.cpp:3083`) only updates chain and order. `prepareDeviceMove` (`builtin_insert.cpp:742-790`) checks the instrument rules for a cross-track move but appends no clearing. `requireMidiSender` (`ops_catalog.cpp:1030`) then refuses every later change.
+  - Fix: small, about 15-25 lines plus a test of about 30. When an instrument, or an instrument or drum rack, moves to another track, `prepareDeviceMove` appends `routing.setMidiTrackOutput` with no destination and a `routing.disconnect` for each hardware MIDI route of that track. These go in the same batch, so Undo restores them. Test both kinds with Undo and Redo.
+
+For win: review of codex/midi-destinations at c18094a82: LAND AFTER FIXES (Finding 1, Medium: moving an instrument onto a track keeps its MIDI To; the branch also needs a merge of main, 11 files conflict)
+
 ## 2026-12-21 17:05 UTC · Second look: `codex/midi-tools-readings` at `4e77ae3b2` (SC-243)
 
 **Verdict: LAND AFTER FIXES.** Two Low findings. Round 1's Finding 1 (the Mac delete key) is fixed. Round 1's Finding 2 is fixed for a return by key or menu, but not for a return by mouse (Finding 1 below). This was my second and last round on this branch.
