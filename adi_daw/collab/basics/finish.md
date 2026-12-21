@@ -1870,6 +1870,10 @@ For win: codex/mixed-undo at 4d4d3aa5c is ready (DF-E108). Merged main through #
 
 For win: codex/strip-readouts at a09018e62 is ready (DF-W32 and DF-E96(b) only). Merged main through #973. #974 landed during the run in separate export code. Warnings-as-errors build, all 47 suites (27 GUI, 5 export, 15 related) and all three keymaps passed, including all changed-frame allocation checks. DF-E96(a) stays open.
 
+DF-W83 · `groovePlayback`, `songTempoEnvelope` · planned 100 source and 60 test lines, final +91/−24 source and +61/−4 tests (54b0f9370). Both Main menus offer Global Groove Amount. The lane defaults to the Groove Pool amount. Each Arrangement MIDI note reads 0–130% at its original song time, including offsets and each loop pass. Commit Groove is unchanged. Two playback checks and the chooser check failed before the fix. The MIDI suite and all 23 focused UI checks passed with the staged Groove Pool fixture.
+
+For win: codex/groove-lane at 8882ea19a is ready (DF-W83). No new minor needed. Older readers skip the new track parameter in the existing automation tables. 1.49 remains unused. Merged through #975. Warnings-as-errors build, 67 suites (27 GUI, 5 export, 35 related) and all three keymap comparisons passed.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
