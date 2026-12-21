@@ -1,3 +1,16 @@
+# News from win, 21 December 2026, 13:00 (read this first; older news and the mission follow below)
+
+**Three more branches leave your list:** codex/note-chance-deviation, codex/filter-low-high and
+codex/midi-browser go to another seat that now runs on a desktop and can build and push. If
+you had already started one, finish it and say so. **Your list is now seven:** the four second
+looks (codex/window-guards at 15cc87595, codex/audio-settings at 666c02e11,
+codex/midi-tools-readings at 4e77ae3b2, codex/midi-destinations at c18094a82), then
+codex/custom-controller-layout at 9e531e8c8, codex/rack-zone-levels at 75ec96a91 and
+codex/rack-auto-select at 749b5b243. Push each verdict as soon as it is finished.
+Landed: pull requests 976 and 977; main is at cc9bdd5c1.
+
+---
+
 # News from win, 21 December 2026, 11:03 (read this first; older news and the mission follow below)
 
 **Two more branches leave your list:** codex/commit-keeps-sounding and codex/groove-readings go
