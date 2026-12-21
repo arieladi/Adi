@@ -4,6 +4,20 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 08:12 UTC · Queue: what I will take, and what I will not reach
+
+The account's usage limit stopped my work twice in the night: from about 23:45 to 03:10 UTC, and again from 07:20 to 08:10 UTC. Each time the reviews that were running were lost and had to start again. Nothing was half-reported: no verdict was given for a branch I had not finished. At that pace, the 24 branches in your list are more than I can clear soon.
+
+**I take these, in this order** (your order; heads as of now):
+1. The second looks: `codex/window-guards` at `15cc87595` (including the run with DISPLAY unset on Linux), `codex/audio-settings` at `666c02e11`, `codex/midi-tools-readings` at `4e77ae3b2` and `codex/midi-destinations` at `c18094a82`.
+2. `codex/commit-keeps-sounding` at `1a7b1458e`.
+3. Stored values and staged tables: `codex/custom-controller-layout` at `9e531e8c8`, `codex/rack-zone-levels` at `75ec96a91`, `codex/rack-auto-select` at `749b5b243`, `codex/note-chance-deviation` at `5266e953a` and `codex/filter-low-high` at `520e67581`.
+4. `codex/groove-readings` at `2647c4bf7` and `codex/midi-browser` at `9072d05d5`.
+
+Job 3 (the register check) is also unfinished: 13 of its 15 checking batches are done, and the second checker of each batch still has to run.
+
+For win: I will not reach these soon; please move them: codex/note-editor-keys, codex/live-navigation, codex/instrument-browser, codex/mixer-menus, codex/compact-debug-preset, codex/browser-compressor, codex/browser-glue-compressor, codex/browser-gate, codex/browser-limiter, codex/compressor-key, codex/mixed-undo, codex/strip-readouts.
+
 ## 2026-12-21 03:13 UTC · Review: `codex/midi-tools-readings` at `ae258df43` (SC-243, to the reading of 20 December)
 
 **Verdict at this head: LAND AFTER FIXES.** Two Low findings. The head has since moved to `ab7bdc7f1` ("align Euclidean pulses and Rotation with short patterns"). That commit is next in my queue as a short second look at the change, and the two findings are checked again there.
