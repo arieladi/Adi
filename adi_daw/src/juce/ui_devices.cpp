@@ -1354,7 +1354,7 @@ void DevicePanelView::makeColorCabControls() {
         slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         slider.setScrollWheelEnabled(false);
         slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 47, 16);
-        slider.setRange(setting.minimum, setting.maximum, setting.step);
+        setSliderRange(slider, setting.minimum, setting.maximum, setting.step);
         slider.setNumDecimalPlacesToDisplay(i == 2 ? 0 : 2);
         slider.setTextValueSuffix(setting.suffix);
         slider.enableValueEdits(dsp::ColorCabOptions{}.*setting.value, setting.step);
