@@ -3602,6 +3602,41 @@ class AdiApplication final : public juce::JUCEApplication,
             });
             return true;
         };
+        // The selected interval belongs to the song revision at the key press.
+        root->captureCrop = [this](std::int64_t clip, auto range, AdiRootComponent::CropDone done) {
+            if ((importing_ && importing_->load()) || document_->store().readOnly())
+                return false;
+            const auto project = document_->projectPath();
+            const auto head = OpJournal(document_->store()).headSeq();
+            const auto installed = installGeneration_;
+            const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
+            if (import_.joinable())
+                import_.join();
+            importing_ = std::make_shared<std::atomic<bool>>(true);
+            importStop_ = std::stop_source{};
+            import_ = std::thread([this, project, clip, range, head, installed, asker, finished = std::move(done),
+                                   running = importing_, stop = importStop_.get_token()] {
+                auto prepared = std::make_shared<clip_edit::MaterialEdit>();
+                StoreError openError{};
+                if (auto store = Store::open(project, openError, true))
+                    *prepared = clip_edit::prepareAudioCrop(*store, clip, range, stop);
+                else
+                    prepared->edit.error = "Cannot read the project for Crop.";
+                running->store(false);
+                juce::MessageManager::callAsync([this, installed, asker, finished, prepared, stop, head] {
+                    if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
+                        asker == nullptr || asker.getComponent() != root_ || !document_)
+                        return;
+                    const auto &expected = prepared->edit.options.expectHead;
+                    if (stop.stop_requested() || (prepared->edit.ok && (!expected || *expected != head))) {
+                        prepared->edit.ok = false;
+                        prepared->edit.error = stop.stop_requested() ? "Crop cancelled." : "The project changed during Crop.";
+                    }
+                    finished(*prepared);
+                });
+            });
+            return true;
+        };
         root->cancelCapture = [this] { importStop_.request_stop(); };
         root->chooseAudioFile = [this](AdiRootComponent::ChosenAudioFile chosen) {
             if (chooser_)

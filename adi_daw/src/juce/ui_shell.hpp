@@ -50,6 +50,7 @@
 #include <variant>
 namespace adi { struct DrumTarget; }
 namespace adi::library { struct Item; }
+namespace adi::clip_edit { struct MaterialEdit; }
 namespace adi::automation {
 struct NativeSpliceKnot;
 }
@@ -733,6 +734,8 @@ class AdiRootComponent final : public juce::Component,
     };
     using CaptureDone = std::function<void(std::vector<CapturedFile> captured, const std::string &why)>;
     std::function<bool(std::vector<std::string> utf8Paths, CaptureDone done)> captureAudio;
+    using CropDone = std::function<bool(clip_edit::MaterialEdit &)>;
+    std::function<bool(std::int64_t, std::optional<std::pair<std::int64_t, std::int64_t>>, CropDone)> captureCrop;
     std::function<void()> cancelCapture;
     // Whether a plain drop's files are still being read (Esc cancels).
     bool capturing() const noexcept { return capturing_; }
