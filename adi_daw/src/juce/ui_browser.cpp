@@ -4,6 +4,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <future>
 #include "adi/groove.hpp"
+#include "ui_groove_file.hpp"
 #include "ui_browser_tag_groups.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
@@ -1495,6 +1496,17 @@ void BrowserPanel::refillRows() {
         append(groove::swings());
         try { append(groove::read(root_.editStore().db()).patterns); }
         catch (const std::exception& ex) { root_.say(ex.what()); }
+        if (library_ && !root_.grooves.swapping()) {
+            std::vector<const LibraryFile *> files;
+            library_->appendFiles(LibraryQuery{search.getText().toStdString()}, nullptr, files);
+            for (const auto *file : files) {
+                if (file->kind != LibraryFile::Kind::Groove) continue;
+                Row row;
+                row.file = file;
+                rows_.push_back(std::move(row));
+                shown_.push_back(file);
+            }
+        }
         return;
     }
     const bool swappingDevices = hotSwap_ && !hotSwap_->samples;
@@ -1909,6 +1921,8 @@ juce::String BrowserPanel::columnText(const Row &row, Column column) const {
             return kKindFolder;
         if (!file)
             return {};
+        if (file->kind == LibraryFile::Kind::Groove)
+            return "Groove";
         if (file->kind == LibraryFile::Kind::Midi)
             return kKindMidi;
         if (file->kind == LibraryFile::Kind::Project)
@@ -2059,6 +2073,8 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
         glyph = isLibraryClip(*r.file) ? Clips : Project;
     else if (r.file->kind == LibraryFile::Kind::Midi)
         glyph = Sounds;
+    else if (r.file->kind == LibraryFile::Kind::Groove)
+        glyph = Grooves;
     icon(g, glyph,
          juce::Rectangle<float>(6.f + static_cast<float>(indent), (static_cast<float>(height) - 13.f) / 2.f, 13.f, 13.f));
     // An entry this build cannot load is dimmed (its reason is said when it is chosen).
@@ -2273,6 +2289,20 @@ bool BrowserPanel::load(int row) {
             const juce::File file(nativeFilePath(entry.file->path));
             open(file);
             return true;
+        }
+        if (entry.file->kind == LibraryFile::Kind::Groove) {
+            if (!root_.grooves.available) {
+                root_.say("This project version cannot store grooves.");
+                return false;
+            }
+            try {
+                const auto pattern = readGrooveFile(entry.file->path);
+                const auto key = groove::read(root_.editStore().db()).nextId();
+                return root_.submitEdit("groove.set", groove::edit(key, pattern), "Import Groove");
+            } catch (const std::exception &error) {
+                root_.say(error.what());
+                return false;
+            }
         }
         if (entry.file->kind == LibraryFile::Kind::Midi) {
             const auto path = media::pathUtf8(entry.file->path);

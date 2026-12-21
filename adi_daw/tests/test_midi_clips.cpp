@@ -165,12 +165,33 @@ void grooveExtract() {
     source.notes.push_back(hit);
     const auto extracted = clip_edit::extractGroove(source,2*grid);
     check(extracted.length == 2*grid && extracted.notes.size()==1 && extracted.notes.front().start_ticks==grid/8 &&
-          extracted.notes.front().vel_on==93,"SC-240: only sounding hits inside the playing portion become a groove");
+          extracted.notes.front().vel_on==127,"SC-240: only sounding hits inside the playing portion become a groove");
     OpRequest create;
     create.opType = "clip.create";
     create.payload = {{"id",2},{"track",1},{"kind","midi"},{"pos",4*grid},{"length",2*grid}};
     const std::array requests{create,clip_edit::grooveNotes(*f.store,2,20,extracted)};
     check(OpJournal(*f.store).commit(requests).ok,"SC-240: drop the groove as a new editable MIDI clip");
+    constexpr auto beat = textproj::kPPQ;
+    source.contentOffsetTicks = 0;
+    source.notes.clear();
+    constexpr std::array levels{100,60,90,50,110,70,80,40};
+    constexpr std::array expected{115,69,104,58,127,81,92,46};
+    hit.active = true;
+    for (std::size_t i=0; i<16; ++i) {
+        hit.startTicks = i==5 ? 26*beat/10 : static_cast<std::int64_t>(i)*beat/2;
+        hit.velocity = static_cast<std::uint8_t>(levels[i%8]);
+        source.notes.push_back(hit);
+    }
+    const auto pattern = clip_edit::extractGroove(source,8*beat);
+    bool matches = pattern.length==8*beat && pattern.base==grid && pattern.timing==100 &&
+                   pattern.quantize==0 && pattern.random==0 && pattern.velocity==0 && pattern.notes.size()==16;
+    for (std::size_t i=0; matches && i<pattern.notes.size(); ++i) {
+        const auto& n = pattern.notes[i];
+        matches = n.start_ticks==source.notes[i].startTicks && n.key==36 &&
+                  n.dur_ticks==beat/16 && n.vel_on==expected[i%8];
+    }
+    check(matches,"SC-240: two bars retain the late eighth and normalize C1 hits to 127 at 1/64 length");
+    source.contentOffsetTicks = grid;
     source.kind = "audio";
     source.loopEnabled = true;
     source.loopLengthTicks = 2*grid;
@@ -182,7 +203,7 @@ void grooveExtract() {
           audioPattern.notes[1].start_ticks==grid && audioPattern.notes[1].vel_on==92,
           "SC-240: rotate a loop to its audible start, omitting the transient beyond the loop");
     const auto copy = engine::readClipDetails(*f.store,2);
-    check(copy.clip && copy.clip->notes.size()==1 && copy.clip->notes.front().velocity==93 &&
+    check(copy.clip && copy.clip->notes.size()==1 && copy.clip->notes.front().velocity==127 &&
           copy.clip->notes.front().startTicks==grid/8 && History(*f.store).undo().ok &&
           !engine::readClipDetails(*f.store,2).clip,"SC-240: the new notes and clip undo together");
 }
@@ -209,6 +230,78 @@ void grooveCommit() {
     check(history.undo().ok && f.store->getEventStream(1,"notes")==before && groove::read(db).forClip(1) &&
           history.redo().ok && f.store->getEventStream(1,"notes")==after && groove::read(db).assignments.empty(),
           "SC-240: one Undo and Redo restore the exact stream and assignment");
+}
+void assignRandomGroove(Fixture& f) {
+    auto& db = f.store->db();
+    test::applyGrooves(db);
+    auto p = groove::swings().at(-5);
+    p.timing = 0;
+    p.random = 100;
+    OpRequest add;
+    add.opType = "groove.set";
+    add.payload = groove::edit(1,p);
+    if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("create random groove");
+    db.exec("INSERT INTO clip_grooves VALUES(1,1)");
+}
+void grooveRandomCommit() {
+    constexpr auto step = textproj::kPPQ/4;
+    constexpr auto duration = step*4/5;
+    Fixture f;
+    f.clip(1,step,duration,514*step);
+    std::vector<NoteRecord> stream;
+    for (std::uint64_t i=1; i<=512; ++i)
+        stream.push_back({static_cast<std::int64_t>(i)*step,duration,i,60,91,64,0,0,10000,0,0});
+    if (!f.store->putEventStream(1,"notes",writeStream<NoteRecord>(FourCC::Notes,stream)))
+        throw std::runtime_error("write groove notes");
+    assignRandomGroove(f);
+    const auto commit = [&] {
+        const auto edit = clip_edit::prepareCommitGroove(*f.store,1,48000);
+        if (!edit.ok || !clip_edit::commitPrepared(*f.store,edit).ok)
+            throw std::runtime_error("commit random groove");
+        return f.store->getEventStream(1,"notes");
+    };
+    const auto first = commit();
+    const auto notes = rows::readModel(*f.store).notes;
+    bool within = notes.size()==stream.size();
+    std::int64_t earliest=0,latest=0;
+    int changedLengths=0;
+    for (const auto& n : notes) {
+        const auto on = n.startTicks-static_cast<std::int64_t>(n.noteId)*step;
+        const auto off = on+n.durTicks-duration;
+        earliest = std::min({earliest,on,off});
+        latest = std::max({latest,on,off});
+        within = within && n.velOn==91 && n.durTicks>0;
+        if (on!=off) ++changedLengths;
+    }
+    check(within && earliest>=-step*214/1000 && latest<=step*214/1000 &&
+          earliest<-step/5 && latest>step/5,"SC-240: Random spans about 51 ticks either way at 960 PPQ");
+    check(changedLengths>500,"SC-240: Random moves note ends independently");
+    History history(*f.store);
+    check(history.undo().ok && history.redo().ok && f.store->getEventStream(1,"notes")==first &&
+          history.undo().ok && commit()!=first,"SC-240: Redo replays the draw, another Commit draws again");
+}
+void grooveRandomLoop() {
+    const auto render = [] {
+        Fixture f;
+        constexpr auto beat = textproj::kPPQ;
+        f.clip(1,beat/4,beat/5,4*beat);
+        f.store->db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760");
+        assignRandomGroove(f);
+        f.load();
+        while (f.clock<96000) f.render(512,{},nullptr,true);
+        std::vector<std::int64_t> edges;
+        for (std::size_t i=0; i<f.instrument->count; ++i) {
+            const auto& h = f.instrument->heard[i];
+            if (h.e.type==EventType::NoteOn || h.e.type==EventType::NoteOff)
+                edges.push_back(h.clock%24000);
+        }
+        return edges;
+    };
+    const auto pass = render();
+    check(pass.size()==8 && (pass[0]!=pass[2] || pass[1]!=pass[3]) &&
+          std::equal(pass.begin()+2,pass.begin()+6,pass.begin()+4),
+          "SC-240: first pass differs, all later passes repeat both edges");
+    check(pass!=render(),"SC-240: another isolated render draws a new performance");
 }
 void grooveHistory() {
     const auto& swings = groove::swings();
@@ -3190,7 +3283,7 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "program") clipPrograms(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); } }
+    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomLoop(); } }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "meter") armedMidiMeter();
           if (only == "all" || only == "effect") monitoredNoteEffect(); }
