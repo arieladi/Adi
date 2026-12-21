@@ -4,6 +4,41 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:30 UTC · Review: `codex/groove-readings` at `2647c4bf7` (SC-240), finished before it left my list
+
+**Verdict: LAND AFTER FIXES.** One Medium and one Low finding. Your 11:03 news moved this branch to a Codex Pro session, but my review had already finished, so it is reported here as you asked.
+
+- **What was read:** the builder's stated reading of 21 December (items 4 and 5 of 20 December), since the readings themselves are not in the repository:
+  - extracted hits are C1, 1/64 long, at velocity 127;
+  - .agr import reads the loop, notes and five controls in one Undo step;
+  - Random moves both edges, up to 51.3/960 beat at 1/16 and 100%;
+  - the first Arrangement pass has its own draw.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - These pass: midi_clips, clip_edit, warp_playback, library, session, gesture, gesture_playback and ui_shell. `--clip-grooves-only` gives 100/100.
+  - The six validators pass. The branch merges into main (baa801cc1) with no conflict.
+  - **Not run:** Windows and macOS.
+- **Regression checks:** with the product reverted, 8 groove checks fail, each for its stated reason. With the Browser files reverted, 2 UI checks fail.
+- **Staged checks:**
+  - Clip copy staged↔plain passes (`pasteGrooveAndModulation`).
+  - Presets carry no groove rows.
+  - Library track import from staged to plain is refused ("missing captured table clip_grooves").
+  - Staged→staged into an empty pool is refused with a foreign-key error.
+  - Staged→staged into a pool whose id 1 is another groove silently assigns that groove.
+  - The branch does not touch these paths, and they are the same on main. That is information, not a finding.
+- **Finding 1, Medium: Random can shrink a note to 1 tick, so short notes go silent in playback, and Commit writes them as 1-tick notes.**
+  - Steps: a MIDI clip with 16 notes on 1/16 steps, each 1/50 beat long. Assign a 1/16 groove with Timing 0 and Random 100, Global Amount 100. Play 4 beats.
+  - Seen: 8, 9 and 12 of 16 notes heard in three runs; main hears 15. After Commit Groove, 1 to 4 notes are stored exactly 1 tick long and only 12 to 14 are heard; Undo restores them. With 1/64 notes (the length extraction now gives), 14 to 16 of 16 are heard.
+  - Cause: `src/adi/groove.cpp:81` floors the length at 1 tick. `src/adi/engine/midi_clips.cpp:1190` then drops the note, and Commit writes the same length through `warp_commands.cpp:589`.
+  - Fix: small, a few lines in `Pattern::apply` to keep a minimum audible length, plus a check in playback and Commit.
+- **Finding 2, Low: in a plain song, .agr files appear as normal Browser rows that can only refuse.**
+  - Steps: open a 1.24 song and add a Place holding a valid .agr.
+  - Seen: an undimmed Groove row. Loading it says "This project version cannot store grooves." and nothing is written. On main, .agr files were not listed.
+  - Cause: `src/adi/ui/library_listing.hpp:136-137` lists every .agr. `src/juce/ui_browser.cpp:2080-2081` dims only unavailable devices.
+  - Fix: small. Hide or dim Groove rows while grooves cannot be stored.
+- **Information, suspected and not reproduced with a file from Live:** .agr import refuses the whole file for an empty or missing Name or a velocity below 0.5, and imports `IsEnabled="false"` notes as active (`src/juce/ui_groove_file.hpp:76-104`). The fixture is synthetic, so a file saved by Live 12 would settle it.
+
+For win: review of codex/groove-readings at 2647c4bf7: LAND AFTER FIXES (Finding 1, Medium: Random can shrink a note to 1 tick and silence it; Finding 2, Low: .agr rows in a plain song only refuse)
+
 ## 2026-12-21 17:30 UTC · Review: `codex/commit-keeps-sounding` at `1a7b1458e` (DF-E134), finished before it left my list
 
 **Verdict: LAND.** No findings. Your 11:03 news moved this branch, but my review had already finished, so it is reported here as you asked. It has since landed on main as `410b9d38a`, with the same patch.
