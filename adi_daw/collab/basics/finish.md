@@ -1291,7 +1291,7 @@ CLAIMED SC-309, daw-builder, 2026-12-19
 
 ## Drum Rack choke behavior · Codex Pro DAW builder · 19 December 2026
 
-NEEDS A LIVE READING: SC-295: A8D-004. With two drum chains in the same choke group, measure the release of a one-shot and a long-release instrument, whether a reverb inside the choked chain dies with the hit, and which hits sound at exactly the same position in both input orders. Repeat with the chains swapped in the list.
+READ 20 December 2026: SC-295: A8D-004. With two drum chains in the same choke group, measure the release of a one-shot and a long-release instrument, whether a reverb inside the choked chain dies with the hit, and which hits sound at exactly the same position in both input orders. Repeat with the chains swapped in the list.
 
 ## Project data recovery · Codex Pro windows · 19 December 2026
 
@@ -1449,7 +1449,7 @@ NEEDS A LIVE READING: SC-309: Alt-drag a drum pad onto another when their Play n
 
 ## Drum Rack and pad gestures · Codex Pro DAW builder · 19 December 2026
 
-SC-295 · `drumAdmission`, `drumChoke`, `simultaneousDrums`, `drumReturns`, `testDrumEdits`, `drumPadSample`, `playDrumKit`, `drumBrowser`, `drumEditor` · planned +2,700, final +2,028 / −93, counting the shared pad grid once. One Drum Rack on a MIDI track, occupied note rows, 128 keys, Multi, Preview, Receive, Play, All Notes, 16 choke groups and up to six post-fader returns to the rack or song returns. Mapping and routing are staged at 1.44. The two-millisecond strip fade and simultaneous attacks remain provisional pending A8D-004.
+SC-295 · `drumAdmission`, `drumChoke`, `simultaneousDrums`, `drumReturns`, `testDrumEdits`, `drumPadSample`, `playDrumKit`, `drumBrowser`, `drumEditor` · planned +2,700, final +2,028 / −93, counting the shared pad grid once. One Drum Rack on a MIDI track, occupied note rows, 128 keys, Multi, Preview, Receive, Play, All Notes, 16 choke groups and up to six post-fader returns to the rack or song returns. Mapping and routing are staged at 1.44. The A8D-004 reading on 20 December is implemented in df3c0aab5.
 
 SC-309 · `drumKitSamples`, `drumPadSample`, `playDrumKit`, `drumEditor` · planned +500, final +593 / −82. File order, Alt or Command layers for samples and pads, effects on pads and returns, replacement with effects intact, row and page scrolling. A combined pad keeps the receiving pad’s Play, choke and sends pending the reading requested above.
 
@@ -1809,3 +1809,9 @@ CLAIMED DF-E96(b), windows, 2026-12-21
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
 
 For win: codex/rack-zone-levels at 75ec96a91 is ready
+
+## Drum choke groups · Codex Pro DAW builder · 21 December 2026
+
+SC-295 · `drumChokeTail`, `simultaneousDrums`, `drumChoke` · planned voice fade, effect tail and note-order checks, final +109 / −30. Item 13. The highest simultaneous Receive key wins before Play translation. At the new hit a held or releasing voice fades for 1 ms before downstream effects. Tests cover a delayed echo, a fade across blocks and both audio precisions. The previous engine failed 16 assertions. All 41 suites including the complete GUI set and native export, native smoke and seven validators passed with warnings as errors through #971.
+
+For win: codex/drum-choke-tails at df3c0aab5 is ready
