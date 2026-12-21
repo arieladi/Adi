@@ -8781,9 +8781,10 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
         sounding += block() > .05f;
     check(doc->mailbox().playing() && sounding == 20, "Play: the clip sounds in every block");
     // The silent blocks right after a commit, back to back.
+    constexpr int burstBlocks = 20;
     const auto silentAfter = [&] {
         int silent = 0;
-        for (int b = 0; b < 20; ++b)
+        for (int b = 0; b < burstBlocks; ++b)
             silent += block() == 0;
         return silent;
     };
@@ -8805,15 +8806,24 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
     const int committed = silentAfter();
     std::printf("silent blocks after a plain commit: %d\n", committed);
     check(committed == 0, "no block after a plain commit is silent");
-    // A commit while another control is still held stages its generation in the gesture runtime.
+    // DF-E134: cover both bursts on the running reader before the gesture. A replacement
+    // reader can miss its prime deadline even when these pages are already in memory.
+    auto *heldReader = doc->session().clips();
+    const auto atPan = doc->session().transport();
+    auto atRelease = atPan;
+    atRelease.advance(burstBlocks * frames);
+    check(heldReader && heldReader->primeAt(atPan, atRelease), "the playing reader covers pan and release");
     check(doc->beginMixerDrag(fader, -9, "Change Track Volume"), "a fader held while playing");
     OpRequest pan;
     pan.opType = "mixer.setPan";
     pan.payload = {{"id", 4}, {"pan", .25}};
     check(doc->ops().submit(pan).ok && doc->synchronise(), "a pan commit while the fader is held");
+    check(doc->session().clips() == heldReader, "a pan commit under a held fader keeps the playing reader");
     const int held = silentAfter();
     std::printf("silent blocks after a commit under a held fader: %d\n", held);
     check(held == 0, "no block after a commit under a held fader is silent");
+    check(*std::max_element(r.begin(), r.end()) > *std::max_element(l.begin(), l.end()),
+          "the rightward pan takes effect while the fader is held");
     check(doc->endMixerDrag(), "the held fader let go");
     check(silentAfter() == 0, "and none after it is let go");
     check(doc->mailbox().playing(), "and the transport plays on");
