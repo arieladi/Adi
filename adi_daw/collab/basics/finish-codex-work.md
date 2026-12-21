@@ -244,3 +244,13 @@ Before the change, the staged project showed two results in Instruments and two 
 Warnings as errors with window and device patch tiers on. All 27 GUI and five export suites passed, as did native smoke. Both focused runs printed the intentional assertion probe and the same two 32-byte shutdown blocks.
 
 For win: codex-work/drum-browser at a92ac809f is ready
+
+## Hat drops, pad swaps and missing drum chain commands · Codex work seat · 22 December 2026
+
+SC-295 and SC-309, real window on a92ac809f with the device patch tier on. The two starter hats loaded on C1 and C#1, so the earlier refused drop was a build setting. I set Hat Open to choke group 1 and left Hat Closed at None. Dragging one pad onto the other swapped Receive notes. Both Play pitches stayed at 60 and the choke stayed with Hat Open. One Undo of Paste Into Drum Pad reversed the swap and Redo restored it. Choosing C#1 on both chains showed Multi. Dragging Multi onto empty C1 moved both chains. The saved rows had Receive 36, Play 60 and their original choke settings. This matches the plain drag reading. This walk checked controls only. It did not measure the audio cut or exercise Alt during a drag.
+
+SC-308, main 734532139, staged 1.41 through 1.44. Give track 1 a Drum Rack with chain Hat and track 2 an Instrument Rack with chain Keys. Right-click each rack title. Keys had a submenu with Save Preset, Edit Info Text and colours. Typing a note there stored it on the Keys chain. Hat was visible in the rack but had no submenu. Edit Info Text on the rack itself is a different target. This also happened with the two loaded hat chains above. At src/adi/ui/parameter_feed.cpp:166 staged drum racks get a device identifier. At src/juce/ui_devices.cpp:3215 the chain menu requires an empty identifier.
+
+CLAIMED SC-308 drum chain Info Text and colour, codex-work/drum-chain-info. Planned under 45 changed lines including a test. I will keep the existing preset availability unchanged.
+
+QUESTION FOR WIN: Should drum chain preset recall include Receive, Play, choke and return assignments as a separate job? I recommend it. The current capture at src/adi/device_presets.cpp:412–443 saves generic chain state without drum mappings. Enabling Save Preset for these chains alone would lose them.
