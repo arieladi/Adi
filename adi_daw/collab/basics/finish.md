@@ -2003,3 +2003,9 @@ SC-293 · `compressorKey`, `keyMenus`, `nativeKeyThroughDeviceCallback` · plann
 SC-302 · `compressorKeyMix`, `keyMenus`, `adi_pd_native_devices_tests` · planned about 170 lines, final +134 / −25 at 44fb9bda9. Checked Gain and Mix, Listen with lookahead, stopping Listen without key leakage, control layout and saved values. Existing device parameters and key route format. The first standalone Compressor run crashed with four double delay lines. Storing the delayed float signals at their own precision restored the prior buffer size and the unchanged suite passed. Through #974 all 52 suites, native smoke and seven validators passed with warnings as errors. Land after codex/browser-limiter b498deb6a. The sidechain uses Auto Filter’s ±24 dB and linear mix convention pending a Live 12 reading.
 
 For win: codex/compressor-key at 44fb9bda9 is ready
+
+## Drum choke timing · review fix · Codex Pro DAW builder · 21 December 2026
+
+SC-295 · `drumChokeTail` · planned one latency fix with held, release and retrigger checks, final +96 / −13 at 0081b90f5. Before the fix, the delayed instruments failed 36 checks. Both Choke and Attack now wait for the difference in input arrivals between the gate and the choke node. At 48 kHz with 128-frame blocks and a 128-sample instrument, the hit at frame 200 starts the 48-sample fade at 328. Both sample widths passed delays of 37, 128 and 256 samples, the delayed reopening and the echo tail. Simulated instruments. Pending events use preallocated storage for at least 8,192 changes per choke node. All 49 suites, native smoke and seven validators passed with warnings as errors through #975.
+
+For win: codex/drum-choke-tails at 93812e0cc is ready
