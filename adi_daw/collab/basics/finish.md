@@ -1759,6 +1759,8 @@ For win: codex/midi-browser at 9072d05d5 is ready. SC-241, SC-59 and SC-592, mai
 
 SC-460 · `mixerAutomationMenus`, `mixerAutomationReset` and the send edits in `adi_ui_seams_tests` · planned 180 source and 115 test lines, final +188/−70 source and +108/−6 tests (7ee8e0265). First 17 failures on the menus, then three on Ctrl+Del. All 46 focused checks and the UI seams suite pass. Volume, Pan and Send follow reading 15. Split pan, single and all send actions, reset and deletion are undoable. Ctrl+Del addresses the focused control. ADI tap choices follow the measured groups. Three unavailable actions have hover explanations.
 
+For win: codex/instrument-browser at e818e9ccf is ready. SC-287, merged through #971. Warnings-as-errors build, 188 browser checks, all 49 suites (27 GUI, 5 export including the native dialog, 17 related) and all three keymaps passed on this head.
+
 ## Hosted X-Y review · Codex Pro recorder · 21 December 2026
 
 SC-326 · hostedXYRecording and hostedPanelXY · planned 120 lines plus tests for recording and 20 plus tests for Hot-Swap. Final +149/−9 and +55/−2 including tests in ea0542770 and 2493ccfc1. An armed recording drag now writes both lanes in one Record Automation step. Hot-Swap preserves an omitted panel and keeps existing axis choices where the controls remain available. Five checks failed before the fixes. With main through #971, MSVC warnings as errors, all 65 focused checks, 47 suites including the whole GUI set and five export probes, and six validators passed. The focused Debug run still prints the test harness assertion probe and the two 32-byte allocation reports seen before the fixes.
