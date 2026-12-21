@@ -3703,6 +3703,10 @@ namespace {
 template<class Append>
 void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std::int64_t chain,
                        std::int64_t destination, const Payload &mapping, Append &&append) {
+    // All Notes represents no specific pad. Move the branch alone and
+    // leave both Arrangement and Session clips on the original track.
+    const auto &receive = mapping.at("receive_note");
+    if (receive.is_null()) return;
     auto &db = store.db();
     std::array<bool, 128> shared{};
     SQLite::Statement siblings(db, "SELECT m.receive_note FROM device_chains c LEFT JOIN rack_drum_chains m "
@@ -3717,7 +3721,6 @@ void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std:
     clip_edit::CopyIds ids(db);
     SQLite::Statement clips(db, "SELECT id FROM clips WHERE track_id=? AND kind='midi' AND lane_id IS NULL ORDER BY id");
     clips.bind(1, track);
-    const auto &receive = mapping.at("receive_note");
     while (clips.executeStep()) {
         const auto clip = clips.getColumn(0).getInt64();
         const auto snapshot = notes::captureNotes(store, clip);
@@ -3731,7 +3734,7 @@ void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std:
         for (const auto &record : snapshot.records()) {
             const auto value = notes::values(record, error);
             if (!value) throw std::runtime_error(error);
-            if (!receive.is_null() && receive != value->key) continue;
+            if (receive != value->key) continue;
             moved.insert(value->id);
             selected.records.push_back(record);
             if (!shared.at(static_cast<std::size_t>(value->key))) diff.removed.push_back(record);
@@ -3835,7 +3838,7 @@ std::int64_t ProjectDocument::extractRackChain(std::int64_t track, std::int64_t 
                                       : insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, destination);
             if (insertion.ops.empty()) throw std::runtime_error(insertion.refusal);
             requests = std::move(insertion.ops);
-            constexpr auto label = "Extract Chain";
+            const auto label = fromMixer && mapping && !isReturn ? "Insert Device and Track" : "Extract Chain";
             for (auto &op : requests) op.label = label;
             requests.front().selBefore = sessionState_.advisory();
             if (!branch->name.empty()) requests.front().payload["name"] = branch->name;
@@ -4035,7 +4038,7 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
                     Payload mapping{{"id", id}, {"receive", picked ? to : from}};
                     if (!rows.getColumn(2).isNull()) mapping["play"] = rows.getColumn(2).getInt();
                     if (!rows.getColumn(3).isNull()) mapping["choke"] = rows.getColumn(3).getInt();
-                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Swap Drum Pads"));
+                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Paste Into Drum Pad"));
                     inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
                         adi::detail::captureRow(db, "rack_drum_chains", "chain_id", id)});
                 }
