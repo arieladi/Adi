@@ -76,7 +76,7 @@ inline bool scannerSearchSettingsContracts() {
         verify(live->loaded() && loader.knownPlugins()==known && loader.stats().scans==prior.scans &&
             loader.stats().catalogueReads==prior.catalogueReads && warm->catalogue->clap.size()==2,
             "root replacement preserves loaded instance and immutable accepted catalogue without reads/probes");
-        verify(fs::remove(config.executable),"remove private helper after discovery");
+        verify(adi::test::removeFinishedFile(config.executable),"remove private helper after discovery");
         auto second=loader.fn()(request,error);
         verify(second && second->loaded() && loader.stats().scans==prior.scans,"known project instance still loads without helper after root change");
         const auto cached=loader.discover(DiscoveryMode::CacheOnly);
