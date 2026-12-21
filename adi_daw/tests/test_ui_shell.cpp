@@ -39307,8 +39307,10 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         };
         const auto plainFader = three->volumeMenuItems();
         juce::PopupMenu::MenuItemIterator plainItem(plainFader);
-        check(plainFader.getNumItems() == 1 && plainItem.next() && plainItem.getItem().text == "Show Automation",
-              "with no Volume lane, the fader offers Show Automation");
+        check(plainItem.next() && plainItem.getItem().text == "Show Automation" && plainItem.getItem().isEnabled &&
+                  plainItem.next() && plainItem.getItem().text == "Show Automation In New Lane" &&
+                  plainItem.getItem().isEnabled && !reenable(plainFader),
+              "SC-460: without a Volume lane the fader starts with both Show Automation commands");
         automation::LaneSpec spec;
         spec.id = 90;
         spec.ownerId = 4;
@@ -39325,8 +39327,8 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         for (juce::PopupMenu::MenuItemIterator it(fader); it.next();)
             if (it.getItem().text == "Delete Automation")
                 canDelete = it.getItem().isEnabled;
-        check(item != nullptr && !item->isEnabled && canDelete,
-              "the fader's own automation can be deleted while Re-Enable is unavailable");
+        check(!item && canDelete,
+              "SC-460: an active Volume envelope adds Delete Automation without a Re-Enable entry");
         const int y = laneTop(root, 4) + 4;
         check(root.arrangement.automationLaneAt(y) == nullptr, "outside Automation Mode a lane's menu has no envelope item");
         root.setAutomationMode(true);
@@ -50043,6 +50045,7 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixer-menus-only") {
+        mixerDragLive(commands, temp.path());
         mixerAutomationMenus(commands, temp.path());
         mixerAutomationReset(commands, temp.path());
         loopMetronome(commands, settings, temp.path());
