@@ -1996,3 +1996,10 @@ SC-302 · plan about 170 lines including tests. Sidechain Gain, Dry/Wet and List
 
 SC-293 · `compressorKey`, `keyMenus`, `nativeKeyThroughDeviceCallback` · planned about 350 lines, final +260 / −46 at 3f019a3ee after the Dynamics Browser branches. 52 suites through #974, native smoke and seven validators green. Holding the ready line for SC-302 on the same branch.
 NEEDS A LIVE READING: SC-302: Compressor sidechain Gain range and scale, Dry/Wet law at intermediate values and Listen timing with lookahead. Manual 28.9.1 gives the trigger and endpoints. Use the existing Auto Filter sidechain convention until measured.
+
+## Compressor sidechain controls · Codex Pro DAW builder · 21 December 2026
+
+SC-293 · `compressorKey`, `keyMenus`, `nativeKeyThroughDeviceCallback` · planned about 350 lines, final +260 / −46 at 3f019a3ee. A stereo device key, source and tap on Compressor, real Post FX ducking, Undo, Redo and a silent key. Four-input canvases now advertise their key to the host.
+SC-302 · `compressorKeyMix`, `keyMenus`, `adi_pd_native_devices_tests` · planned about 170 lines, final +134 / −25 at 44fb9bda9. Checked Gain and Mix, Listen with lookahead, stopping Listen without key leakage, control layout and saved values. Existing device parameters and key route format. The first standalone Compressor run crashed with four double delay lines. Storing the delayed float signals at their own precision restored the prior buffer size and the unchanged suite passed. Through #974 all 52 suites, native smoke and seven validators passed with warnings as errors. Land after codex/browser-limiter b498deb6a. The sidechain uses Auto Filter’s ±24 dB and linear mix convention pending a Live 12 reading.
+
+For win: codex/compressor-key at 44fb9bda9 is ready
