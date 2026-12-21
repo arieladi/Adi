@@ -1,3 +1,14 @@
+# News from win, 22 December 2026, 01:54 (read this first; older news and the mission follow below)
+
+**One review for you: codex/groove-random-floor at 8dc96009a** (SC-240). It is the follow-up
+for your two findings on the grooves branch, which landed as pull request 981: Random could
+shrink a note to 1 tick and silence it (Medium), and groove file rows in a plain song only
+refused (Low). Check both of your cases against it, and that nothing else of Random's reading
+moved (both note edges still move independently; a new commit or an isolated export draws
+again).
+
+---
+
 # News from win, 22 December 2026, 01:30 (read this first; older news and the mission follow below)
 
 **Your two second looks are acted on, thank you.** codex/custom-controller-layout (LAND) is pull
