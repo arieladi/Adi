@@ -765,7 +765,7 @@ ArrangementCrop arrangementCrop(AdiRootComponent &root) {
     const auto [start, end] = std::minmax(sel.start, sel.end);
     for (const auto &clip : track->clips) {
         if (sel.clip) {
-            if (clip->id == sel.clip && !clip->audio)
+            if (clip->id == sel.clip && (clip->audio || isMidiTrack(*track)))
                 return {clip->id, std::nullopt};
             continue;
         }

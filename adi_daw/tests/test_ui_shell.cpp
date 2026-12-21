@@ -20220,6 +20220,13 @@ void cropArrangementAudio(AppCommands &commands, const std::filesystem::path &di
         root.setSize(1400, 900);
         root.mark(DirtySet::All);
         root.frame();
+        root.arrangement.selectClip(1, 11);
+        root.frame();
+        const auto menu = root.arrangement.contextMenuItems(false);
+        bool enabled = false;
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == "Crop Clip") enabled = it.getItem().isEnabled;
+        check(enabled, "SC-176: an audio clip's menu offers Crop Clip");
         auto &sel = root.arrangement.geometry.selection;
         sel.track = 1;
         sel.clip = 0;
