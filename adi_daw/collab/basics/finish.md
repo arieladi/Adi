@@ -1956,6 +1956,14 @@ MSVC Debug with warnings as errors passed all 27 GUI suites, five export probes,
 
 For win: review of codex/utility-reference at 2bcd81a59: LAND
 
+SC-369 matches reading 20(a) for the six labels and their order, separator, defaults, Info Text shortcut and application-wide persistence. With the previous implementation and only the three new enum names available outside its registered range so the tests could compile, 14 of 47 focused checks failed. The full shell also caught the menu order, persistence, command list and all three keymaps.
+
+All 47 focused checks passed on the clean head. An expanded run passed 123 checks, including the shortcut with MIDI notes focused, switching time and detail on the same note, changing all six preferences together without writing song Undo, and volume, pan and send announcements before and after an override. I checked announcement text through a software peer without a physical screen reader.
+
+MSVC Debug with warnings as errors passed all 27 GUI suites, four export probes, native smoke and all three PC keymaps. The five related suites I chose were settings, MIDI clips, device model, browser catalogue and mixer. The reported commitKeepsClipSounding failure did not recur in this document run. The known 29106 collision remains for integration.
+
+For win: review of codex/live-navigation at 2e7c8bcf5: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
