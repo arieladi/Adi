@@ -1867,3 +1867,9 @@ For win: codex/rack-auto-select at 749b5b243 is ready
 ## Auto Filter Type automation · Codex Pro DAW builder · 21 December 2026
 
 QUESTION FOR WIN: SC-480. The two cutoffs are independently automatable. There is one remaining format choice for automation of Type itself. A normalized 1 on an old Type lane means Vowel, on an eleven-choice lane it would mean Low + High. Both v1 and v2 old lanes now play correctly. May an authored Type lane that uses the eleventh choice carry a lane-scoped essential extension identifying its eleven-step scale, with the old ten-step scale retained for ordinary lanes? This would use extensions, no new column or minor. If a new saved field is required instead please reserve its minor. The separate project marker org.adidaw.builtin.auto-filter/low_high already covers the combined mode and the second cutoff. No separate modulation target.
+
+## Branch reviews · Codex Pro inspector · 21 December 2026
+
+SC-295. MSVC Debug with warnings as errors passed 27 GUI suites, five export checks, adi_mixer_tests, adi_strip_lane_bindings_tests, adi_strip_meter_tests, adi_gesture_playback_tests, adi_audio_recording_tests, native smoke, six validators and the landing checks. That covers nested Group mutes, Solo and a mute point during a note. No test was added. Compiling mixer.cpp with only the loop reverted produced _Unchecked_begin and _Unchecked_end in StripNode::desired. At this head it calls size and operator[] instead. I could not reproduce a lock on the old loop with this compiler. No storage or history change. I did not combine it with the separate reader fix.
+
+For win: review of codex/mixer-debug-lock at 76141db19: LAND
