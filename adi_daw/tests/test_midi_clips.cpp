@@ -12,6 +12,7 @@
 #include "adi/store.hpp"
 #include "adi/ui/midi_output_feed.hpp"
 #include "adi/ui/note_edits.hpp"
+#include "adi/note_diff.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -472,6 +473,81 @@ void variationCopies() {
           engine::readClipDetails(*f.store,8).clip->notes.at(0).probability == 3700 &&
           history.undo().ok && history.redo().ok && count() == 2,
           "SC-230: paste back into staged format does not inherit a colliding note's variation");
+}
+
+void velocityDeviationEdits() {
+    Fixture f;
+    f.clip(1,0,24024);
+    stageVariations(*f.store);
+    const auto reopen = [&] {
+        const auto path = f.store->path();
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(path,error);
+        if (!f.store) throw std::runtime_error("reopen velocity edit: " + std::string(toString(error)));
+    };
+    const auto read = [&] { return engine::readClipDetails(*f.store,1); };
+    const auto matches = [&](std::size_t count, int velocity, int deviation) {
+        const auto current = read();
+        return current.clip && current.clip->notes.size() == count &&
+               std::all_of(current.clip->notes.begin(),current.clip->notes.end(),[&](const ClipNote& n) {
+                   return n.velocity == velocity && n.variation.deviation == deviation && n.releaseVelocity == 37;
+               });
+    };
+    OpRequest request;
+    request.opType = "note.setVariation";
+    request.payload = {{"clip",1},{"note",42},{"deviation",34}};
+    check(OpJournal(*f.store).commit(request).ok && matches(1,93,34), "SC-230: start at 93 to 127");
+    const auto rowId = [&] {
+        return f.store->db().execAndGet("SELECT coalesce(max(id),0) FROM note_variations").getInt64();
+    };
+    const auto original = rowId();
+    const auto top = ui::drawVelocities(*read().clip,{{42,127}});
+    check(OpJournal(*f.store).commit(top.ops).ok && matches(1,127,0) && rowId() == 0,
+          "SC-230: raising the base to 127 removes the ungrouped range");
+    reopen();
+    check(History(*f.store).undo().ok && matches(1,93,34) && rowId() == original,
+          "SC-230: one Undo restores the removed range with its original row identity");
+    const auto raise = ui::drawVelocities(*read().clip,{{42,120}});
+    check(OpJournal(*f.store).commit(raise.ops).ok && matches(1,120,7),
+          "SC-230: raising velocity clips the stored positive deviation");
+    reopen();
+    check(History(*f.store).undo().ok && matches(1,93,34),
+          "SC-230: one Undo restores velocity and the original deviation after reopen");
+    check(History(*f.store).redo().ok && matches(1,120,7), "SC-230: Redo restores the shortened range");
+    const auto copy = ui::copyNotes(*read().clip,{42},textproj::kPPQ / 2,0,"Duplicate Note");
+    check(!copy.ops.empty() && OpJournal(*f.store).commit(copy.ops).ok && matches(2,120,7),
+          "SC-230: Duplicate after reopen preserves the edited range");
+    reopen();
+    check(matches(2,120,7), "SC-230: both ranges survive reopening the duplicate");
+    check(History(*f.store).undo().ok && matches(1,120,7), "SC-230: undoing Duplicate keeps the shortened source");
+    check(History(*f.store).redo().ok && matches(2,120,7),
+          "SC-230: source and duplicate agree through reopen, Undo and Redo");
+    const auto both = [&](int velocity) {
+        const auto current = read();
+        if (!current.clip || current.clip->notes.size() != 2) return false;
+        const auto& ns = current.clip->notes;
+        const auto edit = ui::drawVelocities(*current.clip,{{ns[0].id,velocity},{ns[1].id,velocity}});
+        const auto result = notes::commitScalarGesture(*f.store,edit.ops);
+        return result && result->ok;
+    };
+    check(both(93) && matches(2,93,7), "SC-230: returning both to 93 keeps both ranges at 93 to 100");
+    if (read().clip->notes.size() != 2) return;
+    const auto second = read().clip->notes.back().id;
+    request.payload = {{"clip",1},{"notes",Payload::array({{{"note",42},{"deviation",-34},{"group",3},{"mode","one"}},
+                                                        {{"note",second},{"deviation",-34}}})}};
+    check(OpJournal(*f.store).commit(request).ok && matches(2,93,-34),
+          "SC-230: negative ranges with and without a group");
+    check(both(8) && matches(2,8,-7), "SC-230: one stroke clamps both negative endpoints at 1");
+    reopen();
+    check(History(*f.store).undo().ok && matches(2,93,-34) && History(*f.store).redo().ok && matches(2,8,-7),
+          "SC-230: undo and redo the stroke with both deviations after reopen");
+    check(both(1) && matches(2,1,0) &&
+          f.store->db().execAndGet("SELECT count(*) FROM note_variations").getInt() == 1 &&
+          read().clip->notes.front().variation.group == 3 && read().clip->notes.front().variation.playOne,
+          "SC-230: a zero range keeps group membership and removes the ungrouped side row");
+    check(History(*f.store).undo().ok && matches(2,8,-7) && History(*f.store).redo().ok && matches(2,1,0),
+          "SC-230: the collapsed range and its side row round trip");
 }
 
 void noteVariationHistory() {
@@ -3367,6 +3443,7 @@ int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
     try { if (only == "all" || only == "variation") {
         noteVariationHistory();
+        velocityDeviationEdits();
         variationPlayback(false);
         variationPlayback(true);
         variationCopies();

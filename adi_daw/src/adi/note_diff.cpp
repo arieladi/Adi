@@ -154,11 +154,16 @@ void canonical(const Payload& row,std::int64_t clip) {
         throw std::runtime_error("captured stream is not this clip's canonical notes row");
     (void)integer(row.at("id"));
 }
-std::set<std::uint64_t> identities(const std::optional<Payload>& row,std::int64_t clip) {
+std::set<std::uint64_t> identities(const std::optional<Payload>& row,std::int64_t clip,
+                                   std::map<std::uint64_t,int>* velocities) {
     std::set<std::uint64_t> result;if(!row)return result;
     canonical(*row,clip);std::string error;auto stream=detail::decodeNotes(blobBytes(row->at("data")),error);
     if(!stream)throw std::runtime_error(error);
-    for(const auto& record:stream->records)result.insert(recordValues(record).id);
+    for (const auto& record : stream->records) {
+        const auto note = recordValues(record);
+        result.insert(note.id);
+        if (velocities) velocities->emplace(note.id,note.velocity);
+    }
     return result;
 }
 std::vector<Payload> selectedExpressions(const std::vector<Payload>& rows,std::uint64_t id) {
@@ -253,8 +258,23 @@ std::optional<Payload> variationRow(SQLite::Database& db, std::int64_t clip, std
     if (st.executeStep()) return ::adi::detail::captureQueryRow(st);
     return {};
 }
-void variationMembership(SQLite::Database& db, Plan& plan, const Diff& effects) {
-    if ((effects.removed.empty() && effects.added.empty()) || !db.tableExists("note_variations")) return;
+std::optional<Payload> atVelocity(Payload row, int velocity) {
+    const auto deviation = integer(row.at("deviation"));
+    row["deviation"] = std::clamp<std::int64_t>(deviation,1-velocity,127-velocity);
+    if (row.at("deviation") == 0 && row.at("group_id").is_null()) return {};
+    return row;
+}
+void planVariations(SQLite::Database& db, Plan& plan, const Diff& effects) {
+    if (!db.tableExists("note_variations")) return;
+    // Use the gesture's final velocity for both scalar edits and composed note diffs.
+    for (const auto& change : effects.changed) {
+        const auto next = recordValues(change.newRecord);
+        if (next.velocity == recordValues(change.oldRecord).velocity) continue;
+        auto prior = variationRow(db,plan.clip,next.id);
+        if (!prior) continue;
+        auto adjusted = atVelocity(*prior,next.velocity);
+        if (prior != adjusted) plan.variations.push_back({std::move(prior),std::move(adjusted)});
+    }
     for (const auto& record : effects.removed)
         if (auto row = variationRow(db, plan.clip, recordValues(record).id))
             plan.variations.push_back({std::move(row), std::nullopt});
@@ -279,7 +299,7 @@ Plan fromStreamPlan(OpContext& context,const detail::SnapshotData& captured,
     }
     (*result.stream.after)["data"]=blob(planned.bytes);
     if(!historicalScalar) {
-        variationMembership(context.db,result,planned.effects);
+        planVariations(context.db,result,planned.effects);
         for(const auto& removed:planned.effects.removed)
             for(const auto& row:expressionRows(expressionIndex,recordValues(removed).id))result.expressions.push_back({row,std::nullopt});
     }
@@ -421,7 +441,11 @@ Plan restorePlan(OpContext& context,const Payload& packet) {
     }
     result.stream=parsePair(captureValue.at("stream"));
     if(!sameSqlRow(result.stream.before,canonicalRow(context.db,result.clip)))throw std::runtime_error("captured current notes row changed");
-    const auto beforeIds=identities(result.stream.before,result.clip),afterIds=identities(result.stream.after,result.clip);
+    const bool velocityDiff = captureValue.contains("variations") && context.replay &&
+                              context.replay->opType == "note.applyDiff";
+    std::map<std::uint64_t,int> beforeVelocity, afterVelocity;
+    const auto beforeIds = identities(result.stream.before,result.clip,velocityDiff ? &beforeVelocity : nullptr);
+    const auto afterIds = identities(result.stream.after,result.clip,velocityDiff ? &afterVelocity : nullptr);
     if(result.stream.before && result.stream.after) {
         auto before=*result.stream.before,after=*result.stream.after;before.erase("data");after.erase("data");
         if(!sameSqlRow(before,after))throw std::runtime_error("note capture changes stream metadata");
@@ -463,8 +487,16 @@ Plan restorePlan(OpContext& context,const Payload& packet) {
             auto pair = parsePair(change);
             const auto& row = pair.before ? *pair.before : *pair.after;
             const auto id = detail::expressionNoteId(integer(row.at("note_id")));
-            const bool edit = context.replay->opType == "note.setVariation" &&
-                              beforeIds.contains(id) && afterIds.contains(id);
+            const bool retained = beforeIds.contains(id) && afterIds.contains(id);
+            bool edit = retained && context.replay->opType == "note.setVariation";
+            if (retained && velocityDiff && beforeVelocity.at(id) != afterVelocity.at(id)) {
+                // A retained note in a diff can change only by the exact forward clamp.
+                const bool undo = context.replay->asInverse;
+                const auto& oldRow = undo ? pair.after : pair.before;
+                const auto& newRow = undo ? pair.before : pair.after;
+                const auto velocity = undo ? beforeVelocity.at(id) : afterVelocity.at(id);
+                edit = oldRow && sameSqlRow(atVelocity(*oldRow,velocity),newRow);
+            }
             if (!seen.insert(id).second || integer(row.at("clip_id")) != result.clip ||
                 (pair.after && (pair.after->at("clip_id") != row.at("clip_id") ||
                                 pair.after->at("note_id") != row.at("note_id"))) ||
@@ -812,7 +844,7 @@ Plan forwardSequence(OpContext& context,const detail::SnapshotData& data,const P
     auto result=planSequence(data,sequence.at("steps"));
     checkSequenceExpressionGuards(sequence.at("expression_guards"),result.rows,
                                   data.captured.expressionRows);
-    variationMembership(context.db,result.rows,result.effects);
+    planVariations(context.db,result.rows,result.effects);
     validatePlan(context,result.rows);
     return std::move(result.rows);
 }
@@ -888,6 +920,26 @@ bool legacyApply(OpContext& context,const Payload& packet,std::string& error,Leg
         if(packet.contains("note_capture")) {
             if(action==Legacy::Velocity)throw std::runtime_error("velocity inverse remains scalar");
             applyPlan(context,restorePlan(context,packet));
+        } else if (action == Legacy::Velocity && packet.contains("deviation")) {
+            if (!context.replay || !context.replay->asInverse || context.replay->opType != "note.setVelocity")
+                throw std::runtime_error("only velocity Undo can restore a stored deviation");
+            auto scalar = packet;
+            scalar.erase("deviation");
+            scalar.erase("variation_id");
+            auto plan = legacyPlan(context,scalar,action).rows;
+            const auto id = noteId(packet.at("note"));
+            const auto rowId = integer(packet.at("variation_id"));
+            auto prior = variationRow(context.db,plan.clip,id);
+            auto row = prior.value_or(Payload{{"id",rowId},{"clip_id",plan.clip},
+                {"note_id",detail::expressionSqlId(id)},{"group_id",nullptr},{"mode",nullptr}});
+            const int velocity = smallInteger(packet.at("vel"));
+            const int deviation = smallInteger(packet.at("deviation"));
+            if (integer(row.at("id")) != rowId || !deviation ||
+                deviation < 1-velocity || deviation > 127-velocity)
+                throw std::runtime_error("invalid stored velocity deviation");
+            row["deviation"] = deviation;
+            plan.variations = {{std::move(prior),std::move(row)}};
+            applyPlan(context,plan);
         } else applyPlan(context,legacyPlan(context,packet,action).rows);
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
@@ -899,8 +951,19 @@ bool legacyInverse(OpContext& context,const Payload& packet,Payload& inverse,std
             inverse=inverseCapture(restorePlan(context,packet));return true;
         }
         auto plan=legacyPlan(context,packet,action);
-        if(action==Legacy::Velocity)inverse={{"clip",integer(packet.at("clip"))},{"note",noteId(packet.at("note"))},{"vel",plan.before->velocity}};
-        else inverse=inverseCapture(plan.rows);
+        if (action == Legacy::Velocity) {
+            // Coalescing keeps the first scalar inverse. Preserve the opening range
+            // even if only a later value shortens it or removes its side row.
+            const auto id = noteId(packet.at("note"));
+            inverse = {{"clip",plan.rows.clip},{"note",id},{"vel",plan.before->velocity}};
+            if (context.db.tableExists("note_variations")) {
+                const auto row = variationRow(context.db,plan.rows.clip,id);
+                if (row && row->at("deviation") != 0) {
+                    inverse["variation_id"] = row->at("id");
+                    inverse["deviation"] = row->at("deviation");
+                }
+            }
+        } else inverse=inverseCapture(plan.rows);
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
