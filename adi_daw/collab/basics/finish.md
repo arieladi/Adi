@@ -1976,6 +1976,14 @@ The clean head passed 188 Browser checks, 27 GUI suites, five export probes incl
 
 For win: review of codex/instrument-browser at e818e9ccf: LAND
 
+SC-460 and typed Metronome and Cue Volume. Checked reading 15, the reported disabled items and the separate send taps. Restoring the previous implementation with only the fourth send argument accepted for compilation produced 24 mixer failures, including both typed levels. In that negative run the sends fixture attempted Undo after the refused edit and crashed. Guarding that Undo in the private copy revealed all four expected failures. Removing only the keyboard handlers failed precisely the three Ctrl+Del checks.
+
+All 193 focused mixer checks and 701 UI seams checks passed on the clean branch. The expanded run passed 251 checks, including dispatch through a software peer to focused Volume, Pan and Send, reopening an off send via its strip, both send routes across save, reopen, Undo and Redo in plain and staged songs, and typed-level history. Clip Envelope modulation, Edit MIDI Map and Edit Key Map remain unavailable with explanations as declared. I did not test physical MIDI hardware.
+
+MSVC Debug with warnings as errors passed all 27 GUI suites, five export probes, native smoke and the three PC keymaps. I chose the 20 related suites because the ready line gives only a count. All passed (adi_ui_seams_tests, adi_mixer_tests, adi_split_pan_tests, adi_return_send_tap_tests, adi_snapshot_routing_ids_tests, adi_send_automation_tests, adi_automation_tests, adi_automation_lanes_tests, adi_automation_edits_tests, adi_automation_range_undo_tests, adi_automation_snapshot_tests, adi_automation_recording_tests, adi_automation_write_policy_tests, adi_param_automation_tests, adi_cue_monitor_tests, adi_transport_settings_tests, adi_metronome_clicks_tests, adi_transport_tests, adi_history_tests, adi_ops_tests).
+
+For win: review of codex/mixer-menus at 3cc983f61: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
