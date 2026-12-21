@@ -173,6 +173,51 @@ void pasteStagedTablesIntoPlainProject() {
         check(false,"SC-190: paste a clip with a staged child table into a 1.24 project without that table");
     }
 }
+void cropAudioPublication() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    auto original = clip_edit::prepareImportAudio(store, p.options(), 48000);
+    if (!clip_edit::commitMaterial(store, original).ok) throw std::runtime_error("SC-185: import the source");
+    const auto crop = [&] { return clip_edit::prepareAudioCrop(store, 7, std::nullopt); };
+    const auto folder = p.temporary.path() / "Samples" / "Processed" / "Crop";
+    const auto before = digestProject(store).text;
+    auto blocked = crop();
+    if (!blocked.edit.ok) throw std::runtime_error(blocked.edit.error);
+    const auto target = p.temporary.path() / media::pathFromUtf8(
+        blocked.edit.requests.front().payload.at("row").at("rel_path").get<std::string>());
+    check(target.parent_path() == folder && !std::filesystem::exists(target),
+          "SC-185: a prepared crop leaves its public filename free");
+    if (target.parent_path() != folder || std::filesystem::exists(target)) return;
+    std::ofstream(target, std::ios::binary) << "occupied";
+    const auto refused = clip_edit::commitMaterial(store, blocked);
+    check(!refused.ok && std::filesystem::file_size(target) == 8 && digestProject(store).text == before,
+          "SC-185: losing the filename race overwrites nothing and rolls back both rows");
+    std::stop_source stop;
+    stop.request_stop();
+    check(!clip_edit::prepareAudioCrop(store, 7, std::nullopt, stop.get_token()).edit.ok &&
+              digestProject(store).text == before, "SC-185: cancelled crop leaves the song alone");
+    StoreError error{};
+    auto capture = Store::open(store.path(), error, true);
+    if (!capture) throw std::runtime_error("SC-185: cannot open read connection");
+    auto first = clip_edit::prepareAudioCrop(*capture, 7, std::nullopt);
+    capture.reset();
+    auto stale = crop();
+    check(first.edit.ok && clip_edit::commitMaterial(store, first).ok, "SC-185: crop one complete stereo sample");
+    const auto path = [&] {
+        return p.temporary.path() / media::pathFromUtf8(db.execAndGet(
+            "SELECT rel_path FROM media_files m JOIN audio_clips a ON a.media_id=m.id WHERE a.clip_id=7").getString());
+    };
+    const auto saved = path();
+    const auto checkpoint = digestProject(store).text;
+    check(stale.edit.ok && clip_edit::commitMaterial(store, stale).stale && digestProject(store).text == checkpoint,
+          "SC-185: an earlier capture cannot replace a more recent crop");
+    auto second = crop();
+    check(second.edit.ok && clip_edit::commitMaterial(store, second).ok && path() != saved &&
+              std::filesystem::is_regular_file(saved) && std::filesystem::is_regular_file(target) &&
+              audio::WavReader(path()).frames() == 1024 && audio::WavReader(path()).channels() == 2,
+          "SC-185: repeated crops leave both owned WAVs and the unrelated file in place");
+}
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
     auto prepared=clip_edit::prepareImportAudio(*p.store,options,48000);
@@ -883,4 +928,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

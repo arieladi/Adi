@@ -20159,6 +20159,138 @@ void arrangementKeyboardNavigation(AppCommands &commands, const std::filesystem:
           "right on a group title unfolds it without moving the insert marker or toggling it back");
 }
 
+void cropArrangementAudio(AppCommands &commands, const std::filesystem::path &dir) {
+    constexpr auto beat = textproj::kPPQ;
+    constexpr std::int64_t framesPerBeat = 30000;
+    const auto wav = dir / "Stripes.wav";
+    std::vector<float> signal(32 * framesPerBeat);
+    for (std::size_t i = 0; i < signal.size(); ++i)
+        signal[i] = static_cast<float>(i) / 1048576.f;
+    {
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(signal.data(), static_cast<std::uint32_t>(signal.size()));
+        writer.close();
+    }
+    const auto read = [](const auto &path, std::uint32_t frames) {
+        audio::WavReader file(path);
+        std::vector<float> values(frames);
+        if (file.frames() != frames || file.channels() != 1 || file.sampleRate() != 48000 ||
+            file.format() != audio::WavFormat::Float32 || file.read(values.data(), frames) != frames)
+            values.clear();
+        return values;
+    };
+    for (const int mode : {0, 1, 2}) {
+        const bool warped = mode != 0, loop = mode == 2;
+        StoreError error{};
+        auto store = Store::createEmpty(dir / ("crop-" + std::to_string(mode) + ".adi"), error);
+        if (!store) return check(false, "SC-185: create the audio crop project");
+        auto &db = store->db();
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Crop',48000);"
+                "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,96);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Stripes',0)");
+        if (!media::importMedia(*store, wav, 7, 100).ok) return check(false, "SC-185: import crop sample");
+        if (warped) {
+            SQLite::Statement row(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,content_offset_ticks,"
+                                      "loop_enabled,loop_start_ticks,loop_len_ticks) VALUES(11,1,'audio',0,?,?,?,?,?)");
+            row.bind(1, 32 * beat);
+            row.bind(2, loop ? 2 * beat : 0);
+            row.bind(3, loop ? 1 : 0);
+            row.bind(4, loop ? 2 * beat : 0);
+            row.bind(5, loop ? 6 * beat : 32 * beat);
+            row.exec();
+            const std::array markers{WarpMarker{0, 0}, WarpMarker{12 * framesPerBeat, 12 * beat},
+                                     WarpMarker{32 * framesPerBeat, 32 * beat}};
+            const auto map = audio::writeWarpMap(markers, signal.size());
+            SQLite::Statement attach(db, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,"
+                                         "warp_mode,warp_markers) VALUES(11,7,960000,1,'beats',?)");
+            attach.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+            attach.exec();
+        } else {
+            db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(11,1,'audio',1,0,20000000000);"
+                    "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled) VALUES(11,7,960000,0)");
+        }
+        engine::ProjectView view;
+        view.refresh(*store);
+        OpSubmitter submitter(*store, view);
+        TransportMailbox mailbox;
+        ViewStateStore persistence(*store);
+        SessionState session(*store);
+        AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "crop-audio");
+        commands.activate(root);
+        root.setSize(1400, 900);
+        root.mark(DirtySet::All);
+        root.frame();
+        auto &sel = root.arrangement.geometry.selection;
+        sel.track = 1;
+        sel.clip = 0;
+        sel.start = 16 * beat;
+        sel.end = (loop ? 4 : 8) * beat;
+        sel.marked = true;
+        juce::ApplicationCommandInfo info(AppCommands::CropClip);
+        commands.getCommandInfo(AppCommands::CropClip, info);
+        check((info.flags & juce::ApplicationCommandInfo::isDisabled) == 0, "SC-185: Edit offers audio Crop Clip");
+        const juce::KeyPress shortcut('j', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0);
+        std::function<bool()> complete;
+        bool cancelled = false;
+        if (mode == 1) {
+            root.cancelCapture = [&] { cancelled = true; };
+            root.captureCrop = [&](std::int64_t id, auto range, AdiRootComponent::CropDone done) {
+                complete = [&, id, range, done] {
+                    auto input = Store::open(store->path(), error, true);
+                    if (!input) return false;
+                    std::stop_source stop;
+                    if (cancelled) stop.request_stop();
+                    auto prepared = clip_edit::prepareAudioCrop(*input, id, range, stop.get_token());
+                    input.reset();
+                    return done(prepared);
+                };
+                return true;
+            };
+            check(root.keyPressed(shortcut) && complete && root.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+                      cancelled && !complete() && db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=11").getInt64() == 7,
+                  "SC-185: Esc cancels the capture before it publishes a new sample");
+            cancelled = false;
+            complete = {};
+        }
+        const bool cropped = root.keyPressed(shortcut) && (mode != 1 || (complete && complete()));
+        check(cropped, "SC-185: Ctrl+Shift+J crops the audio time selection");
+        if (cropped) {
+            const auto count = static_cast<std::uint32_t>((loop ? 6 : 8) * framesPerBeat);
+            const auto first = (loop ? 2 : 8) * framesPerBeat;
+            SQLite::Statement row(db, "SELECT c.pos_ticks,c.length_ticks,c.pos_ns,c.length_ns,c.content_offset_ticks,"
+                                      "c.loop_enabled,c.loop_start_ticks,c.loop_len_ticks,a.media_id,a.src_start_frames,"
+                                      "a.src_len_frames,a.warp_enabled,m.rel_path,a.warp_markers FROM clips c "
+                                      "JOIN audio_clips a ON c.id=a.clip_id JOIN media_files m ON m.id=a.media_id WHERE c.id=11");
+            if (!row.executeStep()) return check(false, "SC-185: the cropped clip keeps its identity");
+            const auto value = [&](int col) { return row.getColumn(col).getInt64(); };
+            check(warped ? value(0) == (loop ? 4 : 8) * beat && value(1) == (loop ? 12 : 8) * beat
+                         : value(2) == 5000000000LL && value(3) == 5000000000LL,
+                  "SC-185: only the selected Arrangement span remains in its original clock");
+            check(value(4) == (loop ? 4 * beat : 0) && (value(5) != 0) == loop && (!loop || (value(6) == 0 && value(7) == 6 * beat)) &&
+                      value(8) != 7 && value(9) == 0 && value(10) == count && (value(11) != 0) == warped,
+                  "SC-185: new sample at zero, repeated selection owns one pass at the original phase");
+            const auto path = media::pathFromUtf8(row.getColumn(12).getString());
+            check(path.parent_path() == "Samples/Processed/Crop" && path.filename().string().starts_with("Stripes [") &&
+                      read(dir / path, count) == std::vector<float>(signal.begin() + first, signal.begin() + first + count),
+                  "SC-185: the new project WAV holds precisely the selected source frames");
+            if (warped) {
+                const auto blob = row.getColumn(13);
+                const auto map = audio::readWarpMap({static_cast<const std::byte *>(blob.getBlob()),
+                                                     static_cast<std::size_t>(blob.getBytes())}, count);
+                check(map && map.markers.back().tick == (loop ? 6 : 8) * beat &&
+                          (loop || (map.markers.size() == 3 && map.markers[1] == WarpMarker{120000, 4 * beat})),
+                      "SC-185: rebase interior Warp markers and both endpoints");
+            }
+            row.reset();
+            check(submitter.nextUndo() && submitter.nextUndo()->label == "Crop Clip" && root.command(AppCommands::Undo) &&
+                      db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=11").getInt64() == 7 &&
+                      root.command(AppCommands::Redo) && db.execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id=11").getInt64() == count,
+                  "SC-185: one Undo and Redo recover the old and new sources");
+        }
+        commands.detach(root);
+    }
+    check(read(wav, static_cast<std::uint32_t>(signal.size())) == signal, "SC-185: Crop never edits the original sample");
+}
 void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "clip-view-clip-time.adi", err);
@@ -49854,6 +49986,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--arrangement-crop-only") {
+        cropArrangementAudio(commands, temp.path());
+        std::printf("%d checks, %d failures (audio crop)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--clip-grooves-only") {
         clipWarpSwitch(commands, temp.path());
         std::printf("%d checks, %d failures (clip envelopes and grooves)\n", checks, failures);
@@ -54574,6 +54711,7 @@ int main(int argc, char **argv) {
     trace("clipViewMore", [&] { clipViewMore(commands, temp.path()); });
     trace("noteEditorThemeRows", [&] { noteEditorThemeRows(commands, temp.path()); });
     trace("clipViewTime", [&] { clipViewTime(commands, temp.path()); });
+    trace("cropArrangementAudio", [&] { cropArrangementAudio(commands, temp.path()); });
     trace("clipViewClipTime", [&] { clipViewClipTime(commands, temp.path()); });
     trace("clipViewMulti", [&] { clipViewMulti(commands, temp.path()); });
     trace("independentAnalysers", [&] { independentAnalysers(commands, temp.path()); });
