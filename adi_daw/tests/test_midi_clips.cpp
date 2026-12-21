@@ -575,8 +575,9 @@ void liveMidiTrackDestinations() {
 void hardwareMidiOutput(EventFlow localFlow) {
     Fixture f(48000, 64);
     f.firstDeviceFlow = localFlow;
-    if (localFlow == EventFlow::Stop)
-        f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
+    // A local probe can consume or stop MIDI, but a new hardware sender
+    // cannot already host an instrument (SC-404).
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.clip(1, 0, 24024);
     const std::array<controllers::Point, 1> values{{{0, 0, 0.5, 0, 0, 0}}};
     const auto prepared = controllers::prepareWrite(*f.store, 1, 3, 1, values);
@@ -650,6 +651,7 @@ void hardwareMidiOutput(EventFlow localFlow) {
 
 void hardwareMidiMuteAutomation() {
     Fixture f(48000, 64);
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=1;"
         "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
         "VALUES(1,'track',1,'mute',1,'real')");
@@ -697,6 +699,7 @@ void hardwareMidiMuteAutomation() {
 
 void hardwareMpeOutput() {
     Fixture f(48000, 64);
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.clip(1, 0, 24024);
     const std::array<controllers::Point, 1> values{{{0, 0, 0.5, 0, 0, 0}}};
     const auto controller = controllers::prepareWrite(*f.store, 1, 3, 1, values);
@@ -2971,6 +2974,10 @@ void clipPrograms() {
           heard[3].clock == 100 && heard[3].e.type == EventType::NoteOn,
           "SC-56 sends bank MSB, LSB, then program before the first note at the clip frame");
     HardwareTrace trace;
+    OpRequest removeInstrument;
+    removeInstrument.opType = "device.remove";
+    removeInstrument.payload = {{"id", 1}};
+    check(OpJournal(*f.store).commit(removeInstrument).ok, "remove the local instrument before selecting hardware MIDI To");
     connectMidiHardware(*f.store);
     f.refresh();
     f.session.transport().locate(0);

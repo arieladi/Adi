@@ -12,6 +12,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "adi/track_image.hpp"
+#include "adi/row_capture.hpp"
 #include "adi/library_transfer.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/edit_time.hpp"
@@ -286,6 +287,11 @@ void instrumentClearsMidiTo() {
         const auto routed = OpJournal(*store).commit(route);
         check(routed.ok, "SC-277: store a MIDI To before inserting an instrument. " + routed.error);
         if (!routed.ok) continue;
+        auto captured = route;
+        if (hardware) {
+            captured.payload = {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
+                                {"dst", 0}, {"kind", "main"}, {"row", *detail::captureRow(db, "routing", "id", 81)}};
+        }
         const auto count = [&] {
             return db.execAndGet(hardware ? "SELECT count(*) FROM routing WHERE id=81"
                                          : "SELECT count(*) FROM midi_track_outputs WHERE track_id=11").getInt();
@@ -310,6 +316,12 @@ void instrumentClearsMidiTo() {
                   count() == 0 && digestProject(*store).text == withInstrument,
               hardware ? "SC-404: refuse a hardware MIDI To after instrument insertion without changing the song"
                        : "SC-277: refuse a track MIDI To after instrument insertion without changing the song");
+        if (hardware) {
+            const auto restored = OpJournal(*store).commit(captured);
+            check(!restored.ok && restored.error.find("instrument") != std::string::npos &&
+                      count() == 0 && digestProject(*store).text == withInstrument,
+                  "SC-404: a fresh routing.connect with a captured MIDI row also checks the sender");
+        }
     }
 }
 

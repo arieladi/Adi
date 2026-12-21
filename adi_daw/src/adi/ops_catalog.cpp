@@ -1168,6 +1168,13 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
                 detail::signedInteger(row.at("dst_id")) != detail::signedInteger(p.at("dst")) ||
                 row.at("kind") != p.at("kind"))
                 throw std::runtime_error("captured routing row differs from the declared route");
+            if (!c.replay && p.at("kind") == "main" && p.at("srcKind") == "track" &&
+                p.at("dstKind") == "hw_out" && p.at("dst") == 0 && row.contains("channel_map") &&
+                row.at("channel_map").is_binary()) {
+                const auto& bytes = row.at("channel_map").get_binary();
+                if (rows::decodeMidiOutput(std::as_bytes(std::span(bytes.data(), bytes.size()))))
+                    requireMidiSender(c, detail::signedInteger(p.at("src")));
+            }
             if (newTrackMain && (!row.contains("enabled") || detail::signedInteger(row.at("enabled")) != 0) &&
                 otherMainOutput(c.db, detail::signedInteger(row.at("src_id")), id))
                 throw std::runtime_error("track already has an enabled main output");
