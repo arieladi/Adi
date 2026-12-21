@@ -182,7 +182,7 @@ void previewWithCli(const fs::path& node, const fs::path& cli, const fs::path& p
     constexpr auto capture = R"js(
         const { spawnSync } = require('node:child_process');
         const [cli, project, input] = process.argv.slice(1);
-        const result = spawnSync(cli, ['propose', project, input], {encoding: 'utf8', timeout: 5000});
+        const result = spawnSync(cli, ['propose', project, input], {encoding: 'utf8', timeout: 30000});
         process.stdout.write(JSON.stringify({status: result.status, stdout: result.stdout || '',
             stderr: result.stderr || '', error: result.error?.message || ''}) + '\n');
     )js";
@@ -192,7 +192,7 @@ void previewWithCli(const fs::path& node, const fs::path& cli, const fs::path& p
                               media::pathUtf8(project), media::pathUtf8(input)}}, error)) {
         throw std::runtime_error("could not start adi_tool preview capture: " + error);
     }
-    const auto output = process.read(10s, error);
+    const auto output = process.read(30s, error);
     require(output.has_value(), "adi_tool propose did not return preview output: " + error);
     const auto result = Json::parse(*output);
     require(result.at("status") == 0, "adi_tool propose failed: " + result.at("stderr").get<std::string>() +

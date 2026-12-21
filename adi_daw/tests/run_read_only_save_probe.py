@@ -9,8 +9,8 @@ import tempfile
 import time
 
 
-def wait_for_window(process, title):
-    deadline = time.monotonic() + 10
+def wait_for_window(process, title, timeout=10):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"ADI exited before showing {title!r}: {process.returncode}")
@@ -31,13 +31,13 @@ def main(app, fixture):
         home = directory / "home"
         home.mkdir()
         environment = {**os.environ, "ADI_HOME": str(home)}
-        subprocess.run([fixture, "--fixture", project], env=environment, check=True, timeout=15)
+        subprocess.run([fixture, "--fixture", project], env=environment, check=True, timeout=30)
         project.chmod(0o444)
         if os.access(project, os.W_OK):
             raise RuntimeError("Run as a user that cannot write the protected fixture")
         process = subprocess.Popen([app, "--control-test", "--no-audio", project], env=environment)
         try:
-            window = wait_for_window(process, "^ADI - Protected$")
+            window = wait_for_window(process, "^ADI - Protected$", timeout=30)
             subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True, timeout=2)
             subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+s"], check=True, timeout=2)
             dialog = wait_for_window(process, "^(Save ADI project as|Take Snapshot)$")

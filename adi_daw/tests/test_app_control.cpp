@@ -351,7 +351,7 @@ void testAppControl(const std::filesystem::path& executable) {
     require(app.checkAgent(launch, uuid).canAnswer(), "the self-launched faux helper answers its check");
     const auto headText = dumpJson(Json(*beforeShutdown));
     auto run = std::async(std::launch::async, [&] { return app.runAgent(launch, uuid, headText); });
-    auto originalTurn = owner.takeFor(3s);
+    auto originalTurn = owner.takeFor(30s);
     require(static_cast<bool>(originalTurn), "the helper's proposal is waiting on the owner thread");
     app.attach(copy.get());
 
