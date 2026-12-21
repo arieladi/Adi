@@ -2071,6 +2071,16 @@ Clean head, Windows Debug with warnings as errors. All 53 suites passed (27 GUI,
 
 For win: review of codex/commit-keeps-sounding at 1a7b1458e: LAND AFTER FIXES (1. Muting another track under a held fader can still silence playback. 2. A pending Warp or late sample reader is published before it can play.)
 
+SC-240, first review against readings 4 and 5 of 20 December. With production reverted to 08ea02466, eight MIDI and two Browser checks failed. The new Base list symbol is absent there. A test-only table matching the four original menu choices exposed two more triplet failures. The unchanged review head passed 31 focused MIDI and 101 UI checks.
+
+An independent compressed two-bar fixture with the late eighth, fractional velocities, 1/8T and signed Velocity loaded through the indexed Browser. Both patterns and the song amount survived Undo, Redo and Save a Copy followed by reopen. An unstaged project refused import without writing. At 960 PPQ, 2,048 committed notes ranged from −51.288 to +51.156 ticks across both edges, all lengths changed. In two isolated performances, passes 2–16 agreed within each performance, the first differed, refresh kept the draw and zero Global Amount removed Random. Expanded runs passed 38 MIDI and 110 UI checks. No original groove file, hardware, macOS or Linux run. Live transport restarts were outside the reading.
+
+Windows Debug with warnings as errors. All 52 suites passed (27 GUI, 5 export and 20 related including MIDI, Warp, library and Browser), plus all six validators, the landing-tool tests, three keymaps and native smoke. The ready line did not enumerate all 43 suites, so I matched the named sets and expanded the related coverage.
+
+Integration note for win. A read-only merge preview found eight conflicting files with codex/groove-lane at 8882ea19a, none with main at cc9bdd5c1. Land the Random change first. The later integration must keep both edge draws and the first/repeat distinction while sampling Main at each original attack. Recheck both rows together.
+
+For win: review of codex/groove-readings at 2647c4bf7: LAND
+
 ## Reader changes during playback · Codex Pro DAW builder · 21 December 2026
 
 CLAIMED DF-E134 second follow-up, daw-builder, 2026-12-21 · assigned by win. A mute under a held fader and an unready replacement during playback, including Warp and an edit later in the song. Branch codex/reader-swap-ready.
