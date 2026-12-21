@@ -1862,6 +1862,10 @@ QUESTION FOR WIN: DF-E108, Cut and Delete Track. With a silent change to a plug-
 
 DF-E108 (mixed files) · `mixedFileDrop` · planned 90 source and 90 test lines, final +95/−36 source and +124/−16 tests (852663473). Eleven failures first, then 21/21 passed. A single drop on an audio or MIDI lane now waits for the prompt and worker. Cancel leaves no clips or Undo step. One Undo and Redo cover both files and the new track. Also checked Copy on import. The existing 52 plug-in state checks passed.
 
+DF-E108 (track commands) · `pluginWindowStateUndo`, track clipboard commands · planned 180 source and 100 test lines, final +267/−113 source (including the indented capture loop) and +110/−3 tests (d3433d70b). The original capture added an Undo step. After correcting the test transaction’s expected head, seven checks failed. The final 66 focused checks passed. Copy and Duplicate keep live device state private until the new track commits. Cut and Delete read only the removed tracks and descendants. Before writing a silent change, all selected devices must return their images. Checked unchanged state, refusal on the second device, no read on another track, the device name in Undo, and both Undo and Redo steps per the ruling.
+
+DF-W32, DF-E96(b) · `mixerHeldPeaks`, `groupTracks`, `undoRedoControlBar` · planned 40 source and 10 test lines, final +40/−24 source and +11 tests (ed55471a9). The first full run caught three allocation failures. Reused visible meter storage, made the spoken title on demand, and skipped temporary rack containers and repeated fold text on unchanged strips. The existing checks and a new audit with both views and a live meter passed, 258/258 focused.
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
