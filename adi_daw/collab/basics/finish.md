@@ -1922,6 +1922,14 @@ SC-304 and SC-309 match readings 12 and 14 for mixer extraction and plain swaps.
 
 For win: review of codex/drum-drag-notes at dbf6f48e3: LAND
 
+1. SC-295, Medium. With two pads in choke group 1, start a sustained hit on Receive 46 at frame 0 and hit Receive 42 at frame 200. Use 48 kHz, blocks of 128 and two instruments each reporting and actually delaying their audio by 128 samples. The first voice should play through frame 327, then fade over 48 samples starting with the second audible hit at 328. It starts fading at 200 and is silent by 248. With 256 samples of latency the first hit never sounds. Both sample widths reproduce this. With no choke both hits sound, and with zero latency the new fade is correctly placed. The early cut also occurs on the previous engine.
+
+In src/adi/engine/rack_gate.hpp:76 and :109 the gate tags Choke and Attack at the incoming frame. The node installed after the instrument at session.cpp:768 reads the same frame at rack_choke.hpp:60. Delay both tags by the effective latency between gate and choke node, carrying pending tags across blocks in preallocated storage. Keep the fade before downstream effects. Add the delayed instrument case to drumChokeTail.
+
+The previous engine failed 16 of 209 checks with the published tests. At this head all 209 passed, including the delayed effect tail, held and releasing voices, the cross-block fade and simultaneous Receive priority. The additional delayed instrument probe failed eight checks across two sample widths. MSVC Debug with warnings as errors passed 27 GUI suites, nine related suites, five export probes, native smoke, six validators and the landing checks. Simulated instruments only. No new stored fields.
+
+For win: review of codex/drum-choke-tails at df3c0aab5: LAND AFTER FIXES (1. Instrument latency can cut the first drum hit short or silence it completely)
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
