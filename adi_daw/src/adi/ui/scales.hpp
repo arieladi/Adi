@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // The scales the Clip View's Scale chooser offers (Live 12 manual 8.2.5), headless: each a name, the
-// id a clip stores, and its pitches as semitones above the root. The names and their order follow
-// Live 12's chooser as far as the manual shows them; they are to be read again on Live (ADR-0108).
+// id a clip stores, and its pitches as semitones above the root. The names and order also
+// match the Control Bar's chooser (SC-362, Live 12.4 reading of 18 December 2026).
 //
 // A clip keeps the scale as a root (0 to 11), the id, and a 12-bit mask relative to the root, bit n
 // set when the pitch n semitones above the root belongs (`clip.setScale`, N33).
@@ -14,6 +14,8 @@
 #include <string_view>
 
 namespace adi::ui {
+inline constexpr std::array kScaleRoots{"C", "C#/Db", "D", "D#/Eb", "E", "F",
+                                       "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B"};
 struct ScaleName {
     const char *id;
     const char *name;

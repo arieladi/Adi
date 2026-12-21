@@ -43465,6 +43465,119 @@ void overriddenEnvelopeDashed(AppCommands &commands, const std::filesystem::path
     document->release();
 }
 
+void controlBarScale(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "scale-controls.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "scale-controls.adi", true, {}, error);
+    check(document != nullptr, "SC-362: a Set for Scale Mode");
+    if (!document)
+        return;
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/scale-mode-1.39.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    OpRequest make;
+    make.opType = "clip.create";
+    make.payload = {{"id", 52}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    check(document->ops().submit(make).ok && document->synchronise(), "SC-362: create a MIDI clip");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "scale-controls");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1920, 900);
+    auto &selection = root.arrangement.geometry.selection;
+    selection.track = 2;
+    selection.clip = 52;
+    root.publishSelection();
+    root.frame();
+    auto &bar = root.transport;
+    check(bar.scaleMode.isVisible() && bar.scaleMode.getToggleState() && bar.scaleRoot.text == "C" &&
+              bar.scaleName.text == "Major" && bar.quantize.getRight() <= bar.scaleMode.getX() &&
+              bar.scaleMode.getRight() <= bar.scaleRoot.getX() && bar.scaleRoot.getRight() <= bar.scaleName.getX() &&
+              bar.scaleName.getRight() <= bar.follow.getX(), "SC-362: active C Major between Quantization and Follow");
+    check(bar.scaleMenu(true).getNumItems() == 12 && bar.scaleMenu(false).getNumItems() == 35 &&
+              bar.changeScale(true, 3, 2), "SC-362: twelve roots and 35 scales, choose D sharp Dorian");
+    root.frame();
+    const auto read = engine::readClipDetails(document->store(), 52, false);
+    check(read.clip && read.clip->scale.local && read.clip->scale.root == 3 && read.clip->scale.id == "dorian" &&
+              bar.scaleRoot.text == "D#/Eb" && bar.scaleName.text == "Dorian" && root.clipView.notes.highlightScale,
+          "SC-362: the selection follows the bar and Highlight Scale starts on");
+    allocations = 0;
+    audit = true;
+    for (int i = 0; i < 100; ++i)
+        bar.refreshScale();
+    audit = false;
+    check(allocations == 0, "SC-362: unchanged scale controls allocate nothing on a frame");
+    bar.scaleMode.onClick();
+    root.frame();
+    check(!bar.scaleMode.getToggleState() && !bar.scaleRoot.isEnabled() && !bar.scaleName.isEnabled() &&
+              bar.scaleRoot.isVisible() && bar.scaleName.isVisible() && bar.scaleRoot.text == "D#/Eb" &&
+              bar.scaleName.text == "Dorian" && root.clipView.scaleFoldBox().isEmpty(),
+          "SC-362: switching off keeps both choices visible and dimmed and hides the editor's Scale button");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-362: undo both scale changes together");
+    root.frame();
+    check(bar.scaleMode.getToggleState() && bar.scaleName.isEnabled() && root.current()->scaleMode->enabled,
+          "SC-362: one Undo restores the Set and clip together");
+}
+
+void timeRulerMenu(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "ruler-settings.json");
+    AppCommands commands(settings);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "ruler-format.adi", true, {}, error);
+    check(document != nullptr, "SC-361: new Set for the time ruler");
+    if (!document)
+        return;
+    auto content = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+        commands, document->views(), document->sessionState(), "ruler-format");
+    AdiWindow window(std::move(content), commands, false);
+    window.setSize(1440, 900);
+    auto &root = window.root();
+    root.afterEdit = [&] { document->synchronise(); };
+    root.frame();
+    const auto choice = [&](int selected, bool enabled, int choose) {
+        auto *barMenu = window.menu();
+        if (!barMenu)
+            return false;
+        const auto options = barMenu->getMenuForIndex(barMenu->getMenuBarNames().indexOf("Options"), "Options");
+        int previous = 0;
+        for (juce::PopupMenu::MenuItemIterator it(options); it.next();) {
+            const auto &menu = it.getItem();
+            if (menu.text != "Time Ruler Format" || !menu.subMenu) {
+                previous = menu.itemID;
+                continue;
+            }
+            if (previous != AppCommands::FixedGrid || menu.isEnabled != enabled)
+                return false;
+            const juce::StringArray names{"Time", "24 fps (Film)", "25 fps (PAL)", "30 fps",
+                                          "29.97 fps (Drop Frame / NTSC-TV)", "29.97 fps (Non-Drop / NTSC)"};
+            int i = 0;
+            for (juce::PopupMenu::MenuItemIterator entry(*menu.subMenu); entry.next(); ++i) {
+                const auto &item = entry.getItem();
+                if (i >= names.size() || item.text != names[i] || item.isEnabled != enabled ||
+                    item.isTicked != (i == selected))
+                    return false;
+                if (i == choose && enabled && item.action)
+                    item.action();
+            }
+            return i == names.size();
+        }
+        return false;
+    };
+    check(choice(0, false, -1), "SC-361: the released schema leaves the six formats in order and disabled");
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending/time-ruler-1.38.sql");
+    document->store().db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    check(root.setTempoChange(0, "90") && document->synchronise(), "SC-361: 90 BPM for the 10.667 second mark");
+    root.frame();
+    root.arrangement.placeInsertMarker(4 * textproj::kWhole);
+    check(root.selectionText().contains("5.1.1 (Time: 0:10:667)") && choice(0, true, 5),
+          "SC-361: Time for a fresh Set, then choose Non-Drop");
+    root.frame();
+    check(choice(5, true, -1) && root.selectionText().contains("5.1.1 (Time: 00:00:10:20)"),
+          "SC-361: only the elapsed part of the status changes");
+    check(root.command(AppCommands::Undo) && document->synchronise(), "SC-361: Undo the ruler choice");
+    root.frame();
+    check(choice(0, true, -1), "SC-361: Time is ticked again after Undo");
+}
+
 void lockEnvelopes(const std::filesystem::path &parent) {
     const auto dir = parent / "lock-envelopes";
     std::filesystem::create_directories(dir);
@@ -51261,9 +51374,9 @@ int main(int argc, char **argv) {
               "the Mac's menu bar: File, Edit, Create, View, Options, Navigate, Help");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0, 0},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, then "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, then "
               "Solo in Place (§18.6) and Accessibility (§40.1.3)");
         check(items("File") == std::vector<int>{C::NewProject, C::OpenProject, C::OpenBackup, 0, 0, C::TakeSnapshot, C::SaveAs,
                                                 C::SaveCopy, C::CollectAllAndSave, C::CollectAndExport, C::ManageProjectFiles,
@@ -51282,10 +51395,10 @@ int main(int argc, char **argv) {
               "Collect and Export after them, then audio/video and MIDI clip export. It ends with Quit [P:export#1]");
         check(items("Options") == std::vector<int>{C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
                                                    C::NarrowGrid, C::WidenGrid, C::TripletGrid,
-                                                   C::SnapToGrid, C::FixedGrid, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
+                                                   C::SnapToGrid, C::FixedGrid, 0, 0, C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches,
                                                    C::CueSwitches, C::SoloInPlace, 0, 0, 0,
                                                    C::Settings},
-              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Delay Compensation, Chase MIDI Notes, Solo in "
+              "the Options menu: Follow, Draw Mode, Computer MIDI Keyboard, Lock Envelopes, the grid, Time Ruler Format, Delay Compensation, Chase MIDI Notes, Solo in "
               "Place (§18.6), Accessibility (§40.1.3), then Settings off the Mac "
               "(§2.3)");
 #endif
@@ -54484,6 +54597,8 @@ int main(int argc, char **argv) {
     trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
     trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
     trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
+    trace("controlBarScale", [&] { controlBarScale(temp.path()); });
+    trace("timeRulerMenu", [&] { timeRulerMenu(temp.path()); });
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });

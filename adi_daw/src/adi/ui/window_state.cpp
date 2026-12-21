@@ -99,6 +99,7 @@ bool ViewStateStore::saveFloating(const std::string& key,const FloatingState& s,
 }
 WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defaults) const {
     WindowState state(defaults);
+    state.highlightScale = store_.db().tableExists("project_scale_mode");
     SQLite::Statement query(
         store_.db(),
         "SELECT value FROM ui_view WHERE scope_kind='project' AND scope_id IS NULL AND key=?");
