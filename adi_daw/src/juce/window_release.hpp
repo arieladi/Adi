@@ -17,10 +17,10 @@ void releaseWindow(std::unique_ptr<Window> &window, Root *&root) noexcept {
 }
 
 // DF-W54: a modal completion can arrive after the prompt or its project window was deleted.
-template <class Reply>
-auto documentPromptReply(juce::Component *root, juce::AlertWindow *prompt, Reply reply) {
+template <class Prompt, class Reply>
+auto documentPromptReply(juce::Component *root, Prompt *prompt, Reply reply) {
     return [owner = juce::Component::SafePointer<juce::Component>(root),
-            dialog = juce::Component::SafePointer<juce::AlertWindow>(prompt),
+            dialog = juce::Component::SafePointer<Prompt>(prompt),
             answer = std::move(reply)](int chosen) {
         if (owner && dialog)
             answer(*dialog.getComponent(), chosen);

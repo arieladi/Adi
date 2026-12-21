@@ -33766,11 +33766,11 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
           "DF-W54: document teardown refuses an editor opened from a nested callback");
 
     auto owner = std::make_unique<juce::Component>();
-    auto dialog = std::make_unique<juce::AlertWindow>("Take Snapshot", "", juce::MessageBoxIconType::NoIcon);
-    dialog->addTextEditor("name", "Original");
+    // A lifetime probe needs no top-level window or primary display.
+    auto dialog = std::make_unique<juce::Component>("Original");
     int replies = 0;
-    const auto accept = [&](juce::AlertWindow &alert, int result) {
-        if (result == 1 && alert.getTextEditorContents("name") == "Original")
+    const auto accept = [&](juce::Component &alert, int result) {
+        if (result == 1 && alert.getName() == "Original")
             ++replies;
     };
     const auto reply = documentPromptReply(owner.get(), dialog.get(), accept);
