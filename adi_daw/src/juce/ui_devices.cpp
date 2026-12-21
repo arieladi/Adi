@@ -3215,26 +3215,31 @@ juce::PopupMenu DevicePanelView::commands() {
     if (data && !mixCard_ && data->uid.empty()) {
         const auto rack = strip.root.rackMenu(id);
         if (!rack.chains.empty()) m.addSeparator();
+        enum class ChainCommand { Save, Info, Color };
         for (const auto &chain : rack.chains) {
-            const auto apply = [safe, epoch, expected = *data, chain](std::optional<int> color) {
+            const auto apply = [safe, epoch, expected = *data, chain](ChainCommand command, int color = -1) {
                 if (!safe || safe->menuEpoch_ != epoch) return;
                 safe->endInteraction(Interaction::Menu);
                 if (!safe || !safe->validTarget() || !safe || !safe->strip.validExpected(expected) || !safe) return;
                 const auto current = safe->strip.root.rackMenu(expected.id);
                 const auto found = std::ranges::find(current.chains, chain.id, &rows::DeviceChain::id);
                 if (found == current.chains.end() || found->name != chain.name) return;
-                if (!color) {
+                if (command == ChainCommand::Info) {
+                    safe->strip.root.editObjectInfo("chain", found->id);
+                } else if (command == ChainCommand::Save) {
                     if (auto save = safe->strip.saveChainPreset) save(expected, *found);
                 } else if (current.colors && found->color == chain.color) {
-                    safe->strip.action("chain.setColor", {{"id", chain.id}, {"color", *color < 0 ? Payload(nullptr) : Payload(*color)}});
+                    safe->strip.action("chain.setColor", {{"id", chain.id}, {"color", color < 0 ? Payload(nullptr) : Payload(color)}});
                 }
             };
             juce::PopupMenu menu;
             if (strip.saveChainPreset)
-                menu.addItem(juce::String::fromUTF8("Save Preset\xe2\x80\xa6"), [apply] { apply({}); });
+                menu.addItem(juce::String::fromUTF8("Save Preset\xe2\x80\xa6"), [apply] { apply(ChainCommand::Save); });
+            if (strip.root.hasObjectInfo())
+                menu.addItem("Edit Info Text", [apply] { apply(ChainCommand::Info); });
             if (rack.colors) {
-                addPalette(menu, chain.color.value_or(-1), [apply](int index) { apply(index); });
-                menu.addItem("No Colour", chain.color.has_value(), false, [apply] { apply(-1); });
+                addPalette(menu, chain.color.value_or(-1), [apply](int index) { apply(ChainCommand::Color, index); });
+                menu.addItem("No Colour", chain.color.has_value(), false, [apply] { apply(ChainCommand::Color); });
             }
             if (menu.getNumItems() > 0)
                 m.addSubMenu(chain.name.empty() ? juce::String("Chain") : juce::String::fromUTF8(chain.name.c_str()), menu);

@@ -38,6 +38,8 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.35 | assigned by the lead | SC-217: the relative clip envelopes on an audio clip (Gain, Transpose, Sample Offset) as plan row AU-06 and ADR-0230 d4 rule them, breakpoints in the clip's beat time; the case of Warp switched off waits for a reading of Live | none yet | reserved 18 December |
 | 1.36 | assigned by the lead | SC-228 and SC-240 together: the groove pool (plan row MI-05) | none yet | reserved 18 December |
 | 1.37 | assigned by the lead | SC-242: the controller layout per MIDI track, with its custom mapping to follow the reading of the dialog (Live 12 manual, 15.3.2 and ADR-0178 d5) | `track_controller_layouts` | reserved 18 December |
+| 1.38 | Codex work seat | SC-361, Time Ruler Format saved with the Set in `project_time_ruler` | none | reserved 19 December |
+| 1.39 | Codex work seat | SC-362, Scale Mode for the Set in `project_scale_mode`. MIDI clips reuse `clip_properties` and the existing inactive scale memory | none | reserved 19 December |
 | 1.40 | assigned by the lead | SC-243: MIDI Tool settings, pending the reading of what the song retains (Live 12 manual, 11.1 and plan MI-07) | none yet | reserved 18 December |
 | 1.41 | Codex work seat | SC-367, object Info Text in `object_info`, including rack chains | none | reserved 19 December |
 | 1.42 | Codex Pro DAW builder | SC-308: a rack chain’s colour, one optional palette index in `device_chain_colors` keyed to `device_chains` | none | reserved by the lead 18 December |
