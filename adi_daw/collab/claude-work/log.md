@@ -4,6 +4,39 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-22 00:20 UTC · Second look: `codex/note-chance-deviation` at `d7772c930` (SC-230, staged 1.45)
+
+**Verdict: LAND.** No findings. All five round-1 findings are fixed and verified. This was my second and last round on this branch.
+
+- **What was read:** both fix commits since `5266e953a`, the merges of main through #980, the 1.45 format note, the SC-230 row and the builder's entries.
+  - `a19fa8003`: a velocity change shortens the stored deviation, and one Undo restores both.
+  - `f9e7c695b`: the Extract Chain filter, the library drop whitelist and id reservation, the plain-import notice, and Session pass member counts.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - 37 suites pass, among them midi_clips, ui_document, ui_shell (`--note-variation-only` 35/35), library, launch_midi, note_diff, clip_edit, clip_playback, gesture_playback and track_delete.
+  - `adi_midi_clips_tests variation` passed 6 runs of 6.
+  - The six validators pass.
+  - **Not run:** Windows and macOS, and the export window probe this round. Export uses the same playback path and draw.
+- **Regression checks:** with the two fix commits' product changes reverted:
+  - midi_clips: 15 checks fail, 12 for the velocity change and 3 for Session Play One;
+  - ui_document: 3 checks fail, all for Extract Chain;
+  - `--note-variation-only`: 4 checks fail, for the library drop and the plain-import notices.
+  - Arrangement checks still pass, as expected, because Arrangement was not changed.
+- **Round-1 findings, all fixed:**
+  1. **Extract Chain** moves only the moved notes' rows, the other pad's note id can be drawn in the new clip, and Undo and Redo are exact.
+  2. **A library clip drop** keeps deviation and groups, whether over its own source clip, half over it or on an empty track. The row counts are 2→2, 2→4 and 2→4, with no orphans, and Undo and Redo are exact. Staged track import keeps them too.
+  3. **Velocity 93 with +34**, raised to 120 by `note.setVelocity` or `note.applyDiff`, stores +7. Raised to 127, it stores 0 and the row goes. One Undo restores 93/+34 with the original row, and Duplicate agrees.
+  4. **A staged→plain track import or clip drop** succeeds with "Imported without clip settings this project's format cannot hold." and keeps Chance. The plain song gets no staged table.
+  5. **Session** counts the launch pass and the loop passes separately, so exactly one member plays each pass, including notes at the loop end, chased notes and a prefix.
+- **Mandatory staged checks:**
+  - Clip paste staged↔plain passes (`variationCopies`).
+  - Track import and clip drop pass both ways with Undo and Redo, and the plain song gains no table. Its Group, Ungroup and deviation controls are hidden.
+  - Presets carry no note rows.
+- **Command ids:** Group Notes and Ungroup take 29109 to 29111, after 29108. Main (#981) and every land branch through #987 end at 29108, so there is no clash.
+- **Merge:** one trivial conflict with main (#981) in `src/adi/engine/midi_clips.cpp` near line 1185. Main adds the groove pattern lookup where the branch adds the first-note and size map; keep both. After the merge, the groove-moved velocity is the base for the deviation, and playback clamps to 1..127.
+- **Information, unchanged and needing a reading:** Split, Chop, Add Interval and Insert Chord still put new notes in the source note's Play One group (`note_edits.hpp:844`), while Duplicate and paste give a fresh group.
+
+For win: review of codex/note-chance-deviation at d7772c930: LAND (one trivial merge conflict with main #981 in midi_clips.cpp; keep both sides)
+
 ## 2026-12-22 00:20 UTC · Second look: `codex/custom-controller-layout` at `7722dfe11` (SC-242, staged 1.51)
 
 **Verdict: LAND.** No findings. The round-1 Low is fixed for all three ways in. This was my second and last round on this branch.
