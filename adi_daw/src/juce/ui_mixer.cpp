@@ -319,7 +319,9 @@ void configureRackFold(juce::TextButton &fold) {
 void showRackFold(juce::TextButton &fold, bool available, bool expanded) {
     fold.setVisible(available);
     fold.setToggleState(expanded, juce::dontSendNotification);
-    fold.setButtonText(expanded ? "-" : "+");
+    const auto *symbol = expanded ? "-" : "+";
+    if (fold.getButtonText() != symbol)
+        fold.setButtonText(symbol);
 }
 } // namespace
 PeakHold::PeakHold() : juce::Button("Peak Level") {
@@ -564,6 +566,18 @@ void ArmButton::paintButton(juce::Graphics &g, bool over, bool down) {
     g.setColour(getToggleState() ? look::text : look::ink);
     g.fillEllipse(getLocalBounds().toFloat().withSizeKeepingCentre(8, 8));
 }
+// Like the Arrangement clip title, build this only when a reader asks.
+std::unique_ptr<juce::AccessibilityHandler> MixerStrip::createAccessibilityHandler() {
+    struct Handler final : juce::AccessibilityHandler {
+        explicit Handler(MixerStrip &owner) : AccessibilityHandler(owner, juce::AccessibilityRole::group), strip(owner) {}
+        juce::String getTitle() const override {
+            const auto *trackNode = strip.panel_.root.reader().findTrack(strip.track_);
+            return trackNode ? juce::String::fromUTF8(trackHeaderName(*trackNode, strip.number_).c_str()) : juce::String{};
+        }
+        MixerStrip &strip;
+    };
+    return std::make_unique<Handler>(*this);
+}
 void MixerStrip::bind(std::int64_t id) {
     if (track_ != id)
         for (juce::Component *control : std::initializer_list<juce::Component *>{
@@ -598,19 +612,20 @@ MixerPeaks MixerPeakFrame::read(MixerPeakFrame *frame, const engine::StripMeter 
         return {};
     // A strip can be rebound outside a display frame. Show its current
     // levels immediately without taking the next frame's held values.
-    auto *cached = frame ? &frame->readings_[meter] : nullptr;
-    if (cached && cached->frame == frame->frame_)
-        return cached->peaks;
-    const auto peak = [cached](const auto &source) {
+    if (frame) {
+        const auto hit = std::ranges::find(frame->readings_, meter, &Reading::meter);
+        if (hit != frame->readings_.end()) return hit->peaks;
+    }
+    const auto peak = [frame](const auto &source) {
         const float current = source.peak.load(std::memory_order_relaxed);
-        return cached ? std::max(current, source.takePeak()) : current;
+        return frame ? std::max(current, source.takePeak()) : current;
     };
     MixerPeaks result;
     result.strip = peak(*meter);
     for (std::size_t i = 0; i < result.channels.size(); ++i)
         result.channels[i] = peak(meter->stereo[i]);
-    if (cached)
-        *cached = {frame->frame_, result};
+    if (frame)
+        frame->readings_.push_back({meter, result});
     return result;
 }
 void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
@@ -636,8 +651,6 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         if (const auto at = rows.find(track_); at < rows.size()) {
             position_ = at + 1;
             number_ = rows[at].number();
-            if (t)
-                setTitle(juce::String::fromUTF8(trackHeaderName(*t, number_).c_str()));
             // A return's activator shows its letter, as Live's ("A", "B"); a track's its number. The
             // text changes only when the label does, so a steady frame allocates nothing.
             // A group's return is lettered with the group's initial first ("DA"; ADR-0247 d2), coded
@@ -3310,14 +3323,18 @@ void MixerPanel::placeColumns() {
     // Count all unfolded columns, but realise just the viewport plus a margin (UI-ARCHITECTURE §10).
     const auto &geometry = root.arrangement.geometry;
     const auto tracks = geometry.rows(root.reader());
-    std::map<std::int64_t, std::vector<ChainColumn>> branches;
+    // Even an empty std::map allocates its sentinel on MSVC. A frame
+    // with no expanded racks needs no temporary tree.
+    std::optional<std::map<std::int64_t, std::vector<ChainColumn>>> branches;
     std::size_t count = 0;
     for (const auto t : tracks) {
         if (!geometry.inView(t.track->id)) continue;
         ++count;
+        if (t.track->rackChains.empty() || !root.state().rackMixerTracks.contains(t.track->id)) continue;
         if (auto extra = expanded(*t.track); !extra.empty()) {
             count += extra.size();
-            branches.emplace(t.track->id, std::move(extra));
+            if (!branches) branches.emplace();
+            branches->emplace(t.track->id, std::move(extra));
         }
     }
     const int total = static_cast<int>(count) * kStripWidth;
@@ -3345,12 +3362,13 @@ void MixerPanel::placeColumns() {
             const bool available = std::any_of(nodes.begin(), nodes.end(), [](const auto &node) {
                 return node.parentChain == 0 && node.inMixer;
             });
-            showRackFold(s.rackFold_, available, branches.contains(id));
+            showRackFold(s.rackFold_, available, branches && branches->contains(id));
             position(s, column);
         }
         ++column;
-        const auto it = branches.find(id);
-        if (it == branches.end()) continue;
+        if (!branches) continue;
+        const auto it = branches->find(id);
+        if (it == branches->end()) continue;
         for (const auto &branch : it->second) {
             if (column >= end) break;
             if (column >= first) {

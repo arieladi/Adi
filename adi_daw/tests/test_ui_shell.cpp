@@ -39944,6 +39944,15 @@ void mixerHeldPeaks(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(column->peakHold.held == 0.f && row->peak(0) < .01f && column->peak(1) < .01f,
           "DF-W32: silence never replays an old peak after reset and decay");
+    auto spoken = row->createAccessibilityHandler();
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "Double bass"}}, "Rename Track"),
+          "DF-W32: rename a track metered by both views");
+    allocations = 0;
+    audit = true;
+    root.frame();
+    audit = false;
+    check(allocations == 0, "DF-W32: no allocation on a changed frame with a live meter in two views");
+    check(spoken->getTitle() == "Double bass", "DF-E96(b): the spoken mixer title follows the track");
 }
 
 void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &dir) {
@@ -50020,6 +50029,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--strip-readouts-only") {
         mixerHeldPeaks(commands, temp.path());
+        groupTracks(commands, temp.path());
+        undoRedoControlBar(temp.path());
         std::printf("%d checks, %d failures (Strip readouts)\n", checks, failures);
         return failures ? 1 : 0;
     }

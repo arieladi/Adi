@@ -2655,7 +2655,7 @@ void AdiRootComponent::frame() noexcept {
     else
         followPluginWindows();
     const bool mixerChanged = (lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0;
-    mixerPeaks.begin(mixerChanged);
+    mixerPeaks.begin();
     mixer.frame(mixerChanged, &mixerPeaks);
     if (mixerView.isVisible()) {
         if (const auto track = std::exchange(revealInMixer_, 0); track != 0 && track == selectedTrack &&

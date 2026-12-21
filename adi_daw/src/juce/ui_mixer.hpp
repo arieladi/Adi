@@ -41,16 +41,13 @@ struct MixerPeaks {
 };
 class MixerPeakFrame {
   public:
-    void begin(bool changed) {
-        if (changed)
-            readings_.clear();
-        ++frame_;
-    }
+    void begin() noexcept { readings_.clear(); }
     static MixerPeaks read(MixerPeakFrame *, const engine::StripMeter *);
   private:
-    struct Reading { std::uint64_t frame = 0; MixerPeaks peaks; };
-    std::uint64_t frame_ = 0;
-    std::unordered_map<const engine::StripMeter *, Reading> readings_;
+    // Only visible strips enter this list. Keep their storage on a new
+    // generation, even if every meter has been rebound to a new address.
+    struct Reading { const engine::StripMeter *meter; MixerPeaks peaks; };
+    std::vector<Reading> readings_;
 };
 struct DevicePanelData; // adi/ui/parameter_feed.hpp
 // Live's Arm switch: a box with its dot.
@@ -117,6 +114,7 @@ class MixerStrip final : public juce::Component,
     void filesDropped(const juce::StringArray &, int, int) override;
     // A row takes clicks only level with the lanes (MixerPanel::rowsBand).
     bool hitTest(int x, int y) override;
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
     std::int64_t track() const noexcept { return track_; }
     bool dragging() const noexcept { return dragging_; }
     // What each meter column draws after the window's ballistics, in linear units.
