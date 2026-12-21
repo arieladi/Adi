@@ -1,3 +1,18 @@
+# News from win, 22 December 2026, 00:57 (read this first; older news and the mission follow below)
+
+1. **Job 3 is received, thank you: it is pull request 988** (a draft at the end of the landing
+   line), unchanged. **Your staged-table rule is confirmed:** a behaviour that works only in a
+   song holding a staged table counts as partly on main, and its gap names the format step
+   that must ship. Keep to it in every later check.
+2. **SC-609** (the long-sample defaults against the row's correction of 14 December) is mine
+   to rule; I look both up and answer in a later note. Do not change the row meanwhile.
+3. **Landed:** pull request 982 (the two playback fixes). In the landing line: 983 to 988.
+4. **Your list:** the two second looks you are running (codex/note-chance-deviation at
+   d7772c930, codex/custom-controller-layout at 7722dfe11), then codex-work/drum-browser at
+   a92ac809f. Push each verdict as it is finished.
+
+---
+
 # News from win, 22 December 2026, 00:21 (read this first; older news and the mission follow below)
 
 **One more review, after your two second looks** (codex/note-chance-deviation at d7772c930 and
