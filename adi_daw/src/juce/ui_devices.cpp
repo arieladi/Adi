@@ -2312,9 +2312,10 @@ void DevicePanelView::present(const DevicePanelData &d) {
                 });
                 const bool randomWave = d.format == "internal" && d.uid == "org.adidaw.builtin.delay" &&
                                         r.id == "22" && std::round(builtin_card::value(d, "21") * 6) >= 5;
-                const bool externalMakeup = keySource_ && r.id == "9" && builtin_card::value(d, "12") >= .5;
+                const bool external = keySource_ && builtin_card::value(d, "12") >= .5;
+                const bool inactive = keySource_ && (external ? r.id == "9" : r.id == "13" || r.id == "14");
                 c->setEnabled(!r.missing && declared != d.declarations().end() && declared->modifiable &&
-                              !randomWave && !externalMakeup);
+                              !randomWave && !inactive);
                 if (nativeFunction() && !r.missing && declared != d.declarations().end() && !declared->modifiable)
                     c->setTooltip("Read-only in this device tier. The current setting is retained; editing is not connected.");
                 break;
@@ -2329,6 +2330,17 @@ void DevicePanelView::present(const DevicePanelData &d) {
     presentBuiltinCard();
     if (cardSafe && (loadStateChanged || !parameterPages.empty() || mixCard_ || hadBuiltinCard || builtinCard_)) resized();
 }
+namespace {
+constexpr int keyMenuHeight = 41;
+juce::Rectangle<int> keyControlBounds(const std::string &id, int height) {
+    constexpr int h = ParameterControl::kHeight, w = ParameterControl::kWidth;
+    if (height >= h + keyMenuHeight && (id == "12" || id == "15"))
+        return {id == "12" ? 0 : w, 0, w - 4, h};
+    if (height >= 2 * h + keyMenuHeight && (id == "13" || id == "14"))
+        return {id == "13" ? 0 : w, h + keyMenuHeight, w - 4, h};
+    return {};
+}
+} // namespace
 int DevicePanelView::widthFor(int height) const noexcept {
     if (strip.folded(id))
         return kFoldedWidth;
@@ -2341,9 +2353,8 @@ int DevicePanelView::widthFor(int height) const noexcept {
                     (eqPresentation() && parameterPageUnavailableReason().empty() &&
                      (!functionBands_.empty() || !functionSections_.empty()) ? kPageHeight : 0);
     const int rows = std::max(1, (height - top - 2) / ParameterControl::kHeight);
-    const bool switchAbove = keySource_ && height - top >= ParameterControl::kHeight + 44;
     const auto count = static_cast<std::size_t>(std::count_if(controls.begin(), controls.end(), [&](const auto &c) {
-        return !(switchAbove && c->parameter == "12") && parameterShown(c->parameter);
+        return (!keySource_ || keyControlBounds(c->parameter, height - top).isEmpty()) && parameterShown(c->parameter);
     }));
     const int columns = static_cast<int>((count + static_cast<std::size_t>(rows) - 1) /
                                          static_cast<std::size_t>(rows));
@@ -2483,13 +2494,13 @@ void DevicePanelView::resized() {
     functionSection.setBounds(108 + rail, top + 1, std::max(0, std::min(150, getWidth() - 114 - rail)), kPageHeight - 3);
     if (functionControls) top += kPageHeight;
     const int keySpace = keySource_ ? keyWidth : 0;
-    const bool switchAbove = keySource_ && getHeight() - top >= ParameterControl::kHeight + 44;
+    const bool switchAbove = keySource_ && getHeight() - top >= ParameterControl::kHeight + keyMenuHeight;
     if (keySource_) {
         const int y = top + (switchAbove ? ParameterControl::kHeight : 0);
         keySource_->setVisible(!isFolded);
         keyTap_->setVisible(!isFolded);
-        keySource_->setBounds(6, y, keyWidth - 4, 19);
-        keyTap_->setBounds(6, y + 22, keyWidth - 4, 19);
+        keySource_->setBounds(6, y, keyWidth - 4, 18);
+        keyTap_->setBounds(6, y + 20, keyWidth - 4, 18);
     }
     const int rows = std::max(1, (getHeight() - top - 2) / ParameterControl::kHeight);
     int visible = 0;
@@ -2497,9 +2508,12 @@ void DevicePanelView::resized() {
         const bool shown = !isFolded && parameterShown(control->parameter);
         control->setVisible(shown);
         if (!shown) continue;
-        if (switchAbove && control->parameter == "12") {
-            control->setBounds(6, top, ParameterControl::kWidth - 4, ParameterControl::kHeight);
-            continue;
+        if (keySource_) {
+            const auto bounds = keyControlBounds(control->parameter, getHeight() - top);
+            if (!bounds.isEmpty()) {
+                control->setBounds(bounds.translated(6, top));
+                continue;
+            }
         }
         const int column = visible / rows, row = visible++ % rows;
         control->setBounds(6 + rail + keySpace + column * ParameterControl::kWidth,

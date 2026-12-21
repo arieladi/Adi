@@ -2303,7 +2303,10 @@ void keyMenus(AppCommands& commands,const std::filesystem::path& directory){
         compressor.available=true;
         compressor.sidechainChannels=2;
         compressor.records={{.id="12", .name="Sidechain", .text={}, .shape=panel::Shape::Switch},
-                            {.id="9", .name="Makeup", .text={}, .shape=panel::Shape::Switch}};
+                            {.id="9", .name="Makeup", .text={}, .shape=panel::Shape::Switch},
+                            {.id="13", .name="S/C Gain", .text={}},
+                            {.id="14", .name="S/C Mix", .text={}},
+                            {.id="15", .name="S/C Listen", .text={}, .shape=panel::Shape::Switch}};
         for(const auto& r:compressor.records) {
             compressor.declared.push_back({r.id,r.name});
             compressor.resolved.entries.push_back({r.id});
@@ -2315,12 +2318,29 @@ void keyMenus(AppCommands& commands,const std::filesystem::path& directory){
                 if(auto* b=dynamic_cast<juce::TextButton*>(child); b && b->getTitle()==title && b->isVisible()) return b;
             return nullptr;
         };
+        const auto keyControls=[&](bool active) {
+            int found=0;
+            for(const auto& c:view.controls) {
+                if(c->parameter!="13" && c->parameter!="14" && c->parameter!="15") continue;
+                ++found;
+                if(!c->isVisible() || !view.getLocalBounds().contains(c->getBounds()) ||
+                   c->isEnabled()!=(active || c->parameter=="15")) return false;
+                for(const auto& other:view.controls)
+                    if(c!=other && c->getBounds().intersects(other->getBounds())) return false;
+            }
+            return found==3;
+        };
+        check(keyControls(false),"SC-302: Gain and Mix wait for Sidechain while Listen stays available");
         auto* from=button("Sidechain Input");
         check(from && !from->isEnabled(), "SC-293: Compressor shows its inactive external input");
         compressor.records[0].playing=1.;
         view.present(compressor);
         from=button("Sidechain Input");
         auto* point=button("Sidechain Tap");
+        check(keyControls(true) && point && std::all_of(view.controls.begin(),view.controls.end(),[&](const auto& c){
+            return (c->parameter!="13" && c->parameter!="14") || (c->getY()>=point->getBottom() &&
+                   c->getRight()<=point->getRight());
+        }), "SC-302: enabled Gain and Mix fit directly below the tap");
         check(from && from->isEnabled() && from->getButtonText()=="Kick" &&
               point && point->isEnabled() && point->getButtonText()=="Pre FX",
               "SC-293: Compressor names the connected track and its tap");

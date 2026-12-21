@@ -32,7 +32,7 @@ void LiveCompressor::set(Param id, double v) noexcept {
     const int n = static_cast<int>(id);
     if (n < 0 || n >= Count || !std::isfinite(v)) return;
     v = std::clamp(v, ranges[n].low, ranges[n].high);
-    if (id == Lookahead || id == Mode || id == Envelope || id == Makeup || id == Sidechain) v = std::round(v);
+    if (id == Lookahead || id == Mode || id == Envelope || id == Makeup || id == Sidechain || id == Listen) v = std::round(v);
     p_[static_cast<std::size_t>(n)] = v;
     update();
 }
@@ -63,21 +63,26 @@ void LiveCompressor::update() noexcept {
     lookahead_ = std::min(kMaxLookahead - 1,
                           static_cast<int>(std::lround(ms[static_cast<std::size_t>(p_[Lookahead])] * rate_ / 1000)));
     makeupDb_ = p_[Makeup] >= .5 && p_[Sidechain] < .5 && static_cast<int>(p_[Mode]) != Expand ? -staticGainDb(0) : 0;
+    keyGain_ = toGain(p_[KeyGain]);
     outputTarget_ = toGain(p_[Output]);
     wetTarget_ = p_[DryWet] / 100;
 }
 
 void LiveCompressor::process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames,
                              const float* keyL, const float* keyR) noexcept {
-    const bool external = p_[Sidechain] >= .5;
+    const double mix = p_[Sidechain] >= .5 ? p_[KeyMix] / 100 : 0.;
+    const bool listen = p_[Listen] >= .5;
     const int mode = static_cast<int>(p_[Mode]);
     const bool linear = static_cast<int>(p_[Envelope]) == Lin;
     const std::size_t size = kMaxLookahead;
     for (std::size_t i = 0; i < frames; ++i) {
         const double l = std::isfinite(inL[i]) ? inL[i] : 0.0, r = std::isfinite(inR[i]) ? inR[i] : 0.0;
-        // An absent external plane is silence. Only the program enters the delay.
-        const double triggerL = external ? (keyL && std::isfinite(keyL[i]) ? keyL[i] : 0.) : l;
-        const double triggerR = external ? (keyR && std::isfinite(keyR[i]) ? keyR[i] : 0.) : r;
+        // Gain belongs to the external signal alone. The detector and Listen
+        // share the same trigger, independent of the main Dry/Wet and Output.
+        const double extL = keyL && std::isfinite(keyL[i]) ? keyL[i] : 0.;
+        const double extR = keyR && std::isfinite(keyR[i]) ? keyR[i] : 0.;
+        const double triggerL = l * (1 - mix) + extL * keyGain_ * mix;
+        const double triggerR = r * (1 - mix) + extR * keyGain_ * mix;
         double detected = std::max(std::abs(triggerL), std::abs(triggerR));
         if (mode == Rms) {
             power_ += rms_ * (detected * detected - power_);
@@ -95,8 +100,12 @@ void LiveCompressor::process(const float* inL, const float* inR, float* outL, fl
             reductionDb_ += (target < reductionDb_ ? attack_ : release_) * (target - reductionDb_);
         }
         // The audio waits the lookahead; the detector did not.
-        line_[0][write_] = l;
-        line_[1][write_] = r;
+        line_[0][write_] = static_cast<float>(l);
+        line_[1][write_] = static_cast<float>(r);
+        // Delay the audition separately. Switching Listen never replaces the
+        // queued program or changes reported latency.
+        line_[2][write_] = static_cast<float>(triggerL);
+        line_[3][write_] = static_cast<float>(triggerR);
         const std::size_t read = (write_ + size - static_cast<std::size_t>(lookahead_)) % size;
         write_ = (write_ + 1) % size;
         const double dryL = line_[0][read], dryR = line_[1][read];
@@ -121,8 +130,8 @@ void LiveCompressor::process(const float* inL, const float* inR, float* outL, fl
             output_ = outputTarget_;
         }
         const double gain = toGain(reductionDb_ + makeupDb_) * output_;
-        outL[i] = static_cast<float>(dryL + wet_ * (dryL * gain - dryL));
-        outR[i] = static_cast<float>(dryR + wet_ * (dryR * gain - dryR));
+        outL[i] = static_cast<float>(listen ? line_[2][read] : dryL + wet_ * (dryL * gain - dryL));
+        outR[i] = static_cast<float>(listen ? line_[3][read] : dryR + wet_ * (dryR * gain - dryR));
     }
 }
 

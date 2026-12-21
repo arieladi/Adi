@@ -151,6 +151,53 @@ void limiterDevice() {
 }
 #endif
 #if ADI_WITH_PD
+void compressorKeyMix() {
+    const auto device = load("org.adidaw.builtin.compressor");
+    const auto set = [&](const char* id, double value) {
+        return device->setParam(id, ParamValue::fromNormalized(value));
+    };
+    check(set("12",1.) && set("13",.625) && set("14",.25) && set("15",1.),
+          "SC-302: select +6 dB, 25 percent external and Listen");
+    check(set("6",.5) && set("10",0.) && set("11",0.), "SC-302: 1 ms lookahead, output down and completely dry");
+    const auto restored = load("org.adidaw.builtin.compressor");
+    check(restored->loadState("state",device->saveState("state")) &&
+          restored->getParam("13").normalized==.625 && restored->getParam("14").normalized==.25 &&
+          restored->getParam("15").normalized==1., "SC-302: reopen the key controls");
+    device->prepare(48000,64);
+    std::array<float,64> signal{}, left{}, right{}, keyL{}, keyR{};
+    signal.fill(.04f); keyL.fill(.2f); keyR.fill(-.3f);
+    float* input[]{signal.data(),signal.data()};
+    float* side[]{keyL.data(),keyR.data()};
+    float* output[]{left.data(),right.data()};
+    NodeIo io;
+    io.in=input; io.out=output; io.channels=2; io.sidechain=side; io.frames=64;
+    device->process(io);
+    const double gain=std::pow(10.,6./20.);
+    check(device->latencySamples()==48 && left[47]==0.f && right[47]==0.f &&
+          std::abs(left[48]-(.03+.05*gain))<1.e-6 && std::abs(right[48]-(.03-.075*gain))<1.e-6,
+          "SC-302: hear the stereo trigger delayed by lookahead, independent of main Output and Dry/Wet");
+    check(set("14",0.), "SC-302: use only the track");
+    device->process(io);
+    check(left.back()==.04f && right.back()==.04f, "SC-302: zero sidechain mix ignores key gain");
+    check(set("14",1.), "SC-302: use only the external key");
+    device->process(io);
+    check(std::abs(left.back()-.2*gain)<1.e-6 && std::abs(right.back()+.3*gain)<1.e-6,
+          "SC-302: full mix uses the gained external signal alone");
+    // The main Output and Dry/Wet smooth for 10 ms even while listening.
+    for(int i=0;i<256;++i) device->process(io);
+    check(set("15",0.), "SC-302: stop monitoring");
+    device->process(io);
+    check(left.front()==.04f && right.front()==.04f && left.back()==.04f && right.back()==.04f,
+          "SC-302: no delayed key leaks into the dry track when Listen stops");
+    check(set("10",.5) && set("11",1.) && set("13",0.), "SC-302: reduce the key to -24 dB");
+    // Allow the previous gain reduction to release.
+    for(int i=0;i<512;++i) device->process(io);
+    check(std::abs(left.back()-.04f)<1.e-6f, "SC-302: quiet key leaves the programme alone");
+    check(set("13",.625), "SC-302: raise the key to +6 dB");
+    for(int i=0;i<64;++i) device->process(io);
+    check(left.back()>.005f && left.back()<.015f && right.back()==left.back(),
+          "SC-302: key gain drives compression without amplifying the programme");
+}
 void compressorKey() {
     const auto compressor = load("org.adidaw.builtin.compressor");
     check(compressor->sidechainInputChannels() == 2 && compressor->configureSidechain(true),
@@ -197,6 +244,7 @@ void compressorKey() {
 void catalogueAndHost() {
 #if ADI_WITH_PD
     compressorKey();
+    compressorKeyMix();
 #endif
 #if ADI_WITH_PD
     if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterDevice();
