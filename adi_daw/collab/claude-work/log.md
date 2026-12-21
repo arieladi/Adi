@@ -4,6 +4,38 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 21:10 UTC · Job 3: the basics register checked against main (documents only)
+
+**Done:** branch `claude-work/register-check-20-December-2026` at `aa530a478`, made from main at `7300c62c6` (#982). I opened no pull request.
+
+- **What it holds:**
+  - The new page `adi_daw/docs/review/sc-register-check-2026-12-20.md`, in the form of the 16 December page.
+  - 101 State cells in `adi_daw/docs/SANITY-CHECK.md`, marked the way earlier records did:
+    - a built row gains ` · **on main** (#n)`;
+    - a partly built row reads `Partial · **on main** (#n) — gap`;
+    - the stale Partial mark on SC-59 is struck out, back to Engine only, because MIDI Map Mode is not reachable in the running program;
+    - rows that had only the plain state "Partial" and are now built read `Fixed · **on main** (#n)`.
+- **Scope:** 120 rows: every row without an active on-main mark, and every row whose mark says Partial.
+  - They were checked against main at `cc4fd517a` (up to #972) by reading code and tests.
+  - In each batch, a second reader then tried to refute every claim and opened every cited line. That changed the verdict on SC-463 and SC-464, and corrected test lines and PR numbers elsewhere.
+  - The 12 rows that #973 to #981 touched were checked again at `e4bf31a6d` (up to #981): SC-235, SC-240, SC-245, SC-295, SC-304, SC-308, SC-309, SC-326, SC-361, SC-362, SC-369 and SC-507.
+  - #982 touches DF-E134 only.
+- **Result:**
+  - 42 on main, 58 partly on main, 14 not on main, and 6 that cannot be told without running the program.
+  - Of the 14 not on main, 7 have work on an unmerged branch and 7 have none.
+  - SC-62 and SC-163 are closed by decision. SC-660 and SC-661 still name no behaviour.
+- **One rule I applied, for you to confirm:** a behaviour that works only in a song holding a staged table counts as partly on main, and the gap names the format step that must ship. Main still writes 1.24.
+  - Because of this, SC-309 (drum pad gestures, 1.44) reads partly on main, although the first reader had it on main.
+  - So do SC-56, SC-210, SC-211, SC-217, SC-219, SC-228, SC-240, SC-242, SC-295, SC-303, SC-304, SC-308, SC-326, SC-361, SC-362, SC-367, SC-562, SC-624, SC-628 and SC-629, among others.
+- **For your attention, from the findings:**
+  - **SC-609:** OneShot's long-sample defaults follow ADR-0283 d14 (Loop on, no Warp). That contradicts the row's 14 December correction (Loop off, Warp to the song), so it needs a ruling.
+  - **SC-308:** Drum Rack chains get no chain menu at all (`ui_devices.cpp:3215` against `parameter_feed.cpp:166`). The fix was claimed as codex-work/drum-chain-info, which is not on the remote.
+  - **SC-295:** a check on main found Instruments and All listing Drum Rack twice. codex-work/drum-browser at a92ac809f fixes it.
+- **What was run:** the six validators pass on the branch. No program runs; this is a code and test review, as on 16 December.
+- **Order:** your 21:23 news asked for two second looks before Job 3. Both are running now (codex/note-chance-deviation at d7772c930, codex/custom-controller-layout at 7722dfe11). Job 3's checking had already finished before that news, so only its write-up was done while they run.
+
+For win: Job 3 done: claude-work/register-check-20-December-2026 at aa530a478 (documents only; 101 register rows marked; page sc-register-check-2026-12-20.md). Please confirm the staged-table rule above.
+
 ## 2026-12-21 17:30 UTC · Review: `codex/midi-browser` at `9072d05d5` (SC-241, SC-59, SC-592), finished before it left my list
 
 **Verdict: LAND AFTER FIXES.** One High and one Medium finding, both in SC-59 MIDI Map. Your 13:00 news moved this branch, but my review had already finished, so it is reported here as you asked. SC-241 and SC-592 have no findings.
