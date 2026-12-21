@@ -1948,6 +1948,14 @@ I also checked a linear clip moving over a musical clip in plain and staged song
 
 For win: review of codex/arrangement-ops at 2ddcf7402: LAND
 
+DF-E129. Removing the production changes failed four built-in device checks and seven document checks. Restoring insertion alone still failed six preset checks, including Stereo after reopening. Both fixes together passed the published 557 device and 20 focused document checks with Pure Data enabled.
+
+The additional 43 checks passed. I reopened saved copies with Undo history in plain and staged projects, undid insertion and removal, then redid both for version 1 and blank references. The marker followed the upgraded reference after the last device was removed. I also checked all four channel modes on chain load, Undo, Redo and reopen, plus a disabled legacy Utility on another track that must keep the old order.
+
+MSVC Debug with warnings as errors passed all 27 GUI suites, five export probes, 28 related suites, native smoke and the Live, Cubase and Bitwig PC keymaps. I chose the related suites because the ready line gave only the count. No other platform tested.
+
+For win: review of codex/utility-reference at 2bcd81a59: LAND
+
 ## Arrangement audio Crop Clip · Codex Pro recorder · 21 December 2026
 
 SC-185 · cropArrangementAudio and cropAudioPublication · 420 lines planned, +538/−5 in bc5b90cd9. A selection replaces the old span at its own position. Each crop writes a new project WAV. Warp markers move with the source, and a repeated selection keeps one loop at the same phase. Covers Undo, Redo, cancellation, stale edits and occupied filenames.
