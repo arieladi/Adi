@@ -2098,3 +2098,17 @@ Windows WERROR, JUCE and Pd enabled. Passed 48/48 including the 27 GUI targets, 
 Taking out only the Compressor catalogue and native registrations failed the SC-88 Browser and catalogue checks and native/Pd independence and audio comparison. Restoring both passed all three focused runs. The core suite caught 18/20 temporary faults including a callback allocation. Two coverage gaps for future changes in `tests/test_live_compressor.cpp` are worth closing. Line 135 checks only settled Lin, so forcing Log still passes. Check sample 95 of a 0.5 step at 48 kHz, −20 dB, 4:1, hard knee and 10 ms attack. Lin gives 0.5 and Log 0.401739. Line 203 checks recovery only. Removing input sanitizing left all 64 bad-block frames nonfinite and passed. Also check that block against silence.
 
 Reading 17 remains open for fresh defaults and Auto Release, the stepped curve, burst attack and release, impulse delay and the provisional Makeup, RMS and mix laws. No Live match inferred.
+
+## SC-88 Glue Compressor review 1 · Codex Pro recorder · 21 December 2026
+
+For win: review of codex/browser-glue-compressor at 704b94da5: LAND AFTER FIXES (finding 1, lowering Range leaves gain reduction above the new limit)
+
+1. At 48 kHz play 0.5 on both channels for ten seconds at defaults. Move Range from 70 to 0 dB while the tone continues. Output is still 0.29593 a second later, 4.56 dB down. At Range 3 dB the result is 0.24343, 6.25 dB down. Fixed 1.2 s Release reproduces both. The Range limit should apply to the audible reduction. Expect 0.5 at zero and at least 0.35397 at 3 dB (Live manual p. 587 and the core’s Range contract). In `src/adi/dsp/glue_compressor.cpp:59,81–90,105` the cap applies to the target alone. Clamp both stored reductions to the new limit when Range falls so the Auto follower cannot reintroduce the excess. Extend `tests/test_glue_compressor.cpp:81` with a move during compression.
+
+Windows WERROR with JUCE and Pd. Passed 49/49 including the 27 GUI targets, five export probes, browserDynamics, browserDevices, Glue Compressor and native/Pd. Native smoke and all six tracked validate_*.py scripts passed. The ready line does not identify a seventh validator or list every suite. No Pd-off or Live run. The additional host checks reproduced finding 1 at the automation frame and one second later. All eight controls round-tripped independently. Plain and staged insert, Undo, Redo, save, reopen and render passed. Makeup, Soft Clip and Dry/Wet changed at the requested frames with zero latency and no allocation. No lock found on the new audio path.
+
+Removing only the catalogue and native registrations failed the Glue Compressor Browser, catalogue and native/Pd checks. Restoring them passed all three, with zero native/Pd error.
+
+The unchanged core suite caught 15 of 16 single faults including a callback allocation and the 3.14 dB Auto switch regression. One coverage gap in `tests/test_glue_compressor.cpp:166–170` remains. Checking only a loud left lets a left-only detector pass. Swap the channels too. With 0.01 left and 0.5 right at defaults the isolated fault gives unity gain on both channels, while this head correctly gives 0.29907 on both.
+
+Reading 19 still needs the fresh defaults, stepped curve and knee, Auto recovery after short and sustained bursts, and Soft Clip peak and harmonics. Detector, mix law and Live agreement remain provisional.
