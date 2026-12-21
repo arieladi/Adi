@@ -39876,6 +39876,70 @@ void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir
     check(commands.setWrapTabNavigation(previousWrap, error) && commands.setTabMovesFocus(previousTab, error),
           "SC-590: restore the two navigation settings");
 }
+void mixerHeldPeaks(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "mixer-peak.adi", error);
+    check(document != nullptr, "DF-W32: open the two-view meter fixture");
+    if (!document)
+        return;
+    engine::StripNode source;
+    source.prepare(48000, 8);
+    std::array<float, 8> left{}, right{}, outLeft{}, outRight{};
+    const float *in[]{left.data(), right.data()};
+    float *out[]{outLeft.data(), outRight.data()};
+    engine::NodeIo io;
+    io.in = in;
+    io.out = out;
+    io.channels = 2;
+    io.frames = 8;
+    const auto publish = [&](float l, float r) {
+        left.fill(l);
+        right.fill(r);
+        source.process(io);
+    };
+    double now = 0.;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "meter-views");
+    root.mixer.meter = root.mixerView.meter = [&](std::int64_t track) {
+        return track == 4 ? &source.meter() : nullptr;
+    };
+    root.mixer.clock = root.mixerView.clock = [&] { return now; };
+    root.setSize(1920, 1440);
+    root.frame();
+    if (!root.state().mixerView)
+        root.command(AppCommands::ToggleMixerView);
+    root.mark(DirtySet::All);
+    root.frame();
+    root.mixerView.reveal(0);
+    root.mixer.resolveMeters();
+    root.mixerView.resolveMeters();
+    const auto strip = [](MixerPanel &panel) -> MixerStrip * {
+        for (const auto &s : panel.strips())
+            if (s->track() == 4 && s->isVisible()) return s.get();
+        return nullptr;
+    };
+    auto *row = strip(root.mixer);
+    auto *column = strip(root.mixerView);
+    check(row && row->hasMeter(), "DF-W32: Arrangement binds the audio track meter");
+    check(column && column->hasMeter(), "DF-W32: Mixer View binds the same audio track meter");
+    if (!row || !column)
+        return;
+    publish(1.25f, 0.f);
+    publish(0.f, .5f);
+    publish(0.f, 0.f);
+    now += .025;
+    root.frame();
+    check(source.meter().peak.load() == 0.f && column->peakHold.held == 1.25f && source.meter().takePeak() == 0.f,
+          "DF-W32: the peak display catches and consumes the transient between two frames");
+    check(row->peak(0) == 1.25f && column->peak(0) == 1.25f && row->peak(1) == .5f && column->peak(1) == .5f,
+          "DF-W32: each view sees both channel peaks without stealing one or copying the louder side");
+    column->peakHold.onClick();
+    now += 10.;
+    root.frame();
+    check(column->peakHold.held == 0.f && row->peak(0) < .01f && column->peak(1) < .01f,
+          "DF-W32: silence never replays an old peak after reset and decay");
+}
+
 void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = openProjectWithReturns(dir / "mixer-automation-menus.adi", error);
@@ -49949,6 +50013,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (send arrows)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--strip-readouts-only") {
+        mixerHeldPeaks(commands, temp.path());
+        std::printf("%d checks, %d failures (Strip readouts)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixer-monitor-only") {
         trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
         std::printf("%d checks, %d failures (Mixer monitoring)\n", checks, failures);
@@ -54450,6 +54519,7 @@ int main(int argc, char **argv) {
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
     trace("readerNavigation", [&] { readerNavigation(commands, temp.path()); });
     trace("arrangementTabOrder", [&] { arrangementTabOrder(commands, temp.path()); });
+    trace("mixerHeldPeaks", [&] { mixerHeldPeaks(commands, temp.path()); });
     trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
     trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
     trace("firstSendDragHeard", [&] { firstSendDragHeard(commands, temp.path()); });

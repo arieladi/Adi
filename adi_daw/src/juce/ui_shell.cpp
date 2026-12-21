@@ -2654,12 +2654,14 @@ void AdiRootComponent::frame() noexcept {
         windowFollower_.triggerAsyncUpdate(); // not inside JUCE's vblank listener walk (A28)
     else
         followPluginWindows();
-    mixer.frame((lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0);
+    const bool mixerChanged = (lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0;
+    mixerPeaks.begin(mixerChanged);
+    mixer.frame(mixerChanged, &mixerPeaks);
     if (mixerView.isVisible()) {
         if (const auto track = std::exchange(revealInMixer_, 0); track != 0 && track == selectedTrack &&
             arrangement.geometry.inView(track))
             mixerView.reveal(arrangement.geometry.rows(reader()).find(track));
-        mixerView.frame((lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0);
+        mixerView.frame(mixerChanged, &mixerPeaks);
     }
     refreshMixerStatus();
     transport.refreshFollow();

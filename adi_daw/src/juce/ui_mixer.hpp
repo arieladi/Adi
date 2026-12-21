@@ -33,6 +33,25 @@ struct MidiNoteActivity;
 namespace adi::ui {
 class AdiRootComponent;
 class MixerPanel;
+// One consuming reader for the two mixer layouts. A layout-only refresh
+// outside the root frame must not drain another view's unread peaks.
+struct MixerPeaks {
+    float strip = 0;
+    std::array<float, 2> channels{};
+};
+class MixerPeakFrame {
+  public:
+    void begin(bool changed) {
+        if (changed)
+            readings_.clear();
+        ++frame_;
+    }
+    static MixerPeaks read(MixerPeakFrame *, const engine::StripMeter *);
+  private:
+    struct Reading { std::uint64_t frame = 0; MixerPeaks peaks; };
+    std::uint64_t frame_ = 0;
+    std::unordered_map<const engine::StripMeter *, Reading> readings_;
+};
 struct DevicePanelData; // adi/ui/parameter_feed.hpp
 // Live's Arm switch: a box with its dot.
 class ArmButton final : public juce::TextButton {
@@ -73,7 +92,7 @@ class MixerStrip final : public juce::Component,
     void appendArrangementStops(std::vector<juce::Component *> &);
     ~MixerStrip() override { pan.setLookAndFeel(nullptr); }
     void bind(std::int64_t track);
-    void frame(bool changed) noexcept;
+    void frame(bool changed, MixerPeakFrame * = nullptr) noexcept;
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;
@@ -386,7 +405,8 @@ class MixerStrip final : public juce::Component,
         double peakSince = 0;
     };
     using Levels = std::array<MeterLevel, 2>;
-    static bool updateLevels(Levels &, const engine::StripMeter *, double now, double seconds, bool firstFrame);
+    static bool updateLevels(Levels &, const engine::StripMeter *, const MixerPeaks &, double now, double seconds,
+                             bool firstFrame);
     static void paintLevels(juce::Graphics &, juce::Rectangle<int>, const Levels &, const engine::StripMeter *,
                             bool vertical, bool unavailable, int height);
     Levels levels_{};
@@ -406,7 +426,7 @@ class RackMixerStrip final : public juce::Component, public juce::DragAndDropTar
     bool keyPressed(const juce::KeyPress &) override;
     void bind(std::int64_t track, const engine::RackChainNode &, int number, bool foldable, bool showDrumIO = false,
               const DevicePanelData *routing = nullptr);
-    void frame();
+    void frame(MixerPeakFrame * = nullptr);
     void resized() override;
     void paint(juce::Graphics &) override;
     std::int64_t chain() const noexcept { return chain_; }
@@ -451,7 +471,7 @@ class MixerPanel final : public juce::Component, public juce::DragAndDropTarget 
     // either side, the mixer with its meter, the strip down the right-hand edge.
     static constexpr int kInOutWidth = 78, kControlsWidth = 116, kRightStrip = 27;
     static constexpr int kFullWidth = kInOutWidth + kControlsWidth + kRightStrip;
-    void frame(bool changed) noexcept;
+    void frame(bool changed, MixerPeakFrame * = nullptr) noexcept;
     void resized() override;
     void paint(juce::Graphics &) override;
     // The frame above and below the lanes stands in front of a row scrolled past either edge.

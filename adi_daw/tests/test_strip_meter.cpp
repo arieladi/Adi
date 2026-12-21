@@ -72,12 +72,18 @@ template<class T> void held() {
     fill(T{1.25});strip.process(io);fill(T{0.25});strip.process(io);strip.process(io);
     check(meter.peak.load()==0.25f && meter.rms.load()==0.25f,"instantaneous meter still follows the latest callback");
     check(meter.takePeak()==1.25f,"slow reader retains an over-full-scale transient across lower callbacks");
+    check(meter.stereo[0].takePeak() == 1.25f && meter.stereo[1].takePeak() == 1.25f,
+          "DF-W32: channel holds survive lower callbacks and a scalar read");
     check(meter.takePeak()==0,"taking the peak clears only the held readout");
     check(meter.peak.load()==0.25f && meter.rms.load()==0.25f,"taking the hold does not reset callback peak or RMS");
     fill(T{0});left[0]=T{1.5};io.frames=2;strip.process(io);
     check(meter.takePeak()==1.5f,"first processing segment publishes before callback completion");
+    check(meter.stereo[0].takePeak() == 1.5f && meter.stereo[1].takePeak() == 0.f,
+          "DF-W32: each channel publishes the first segment before the callback completes");
     io.blockOffset=2;io.frames=6;strip.process(io);
     check(meter.peak.load()==1.5f && meter.takePeak()==0,"later silence does not republish a consumed early segment");
+    check(meter.stereo[0].takePeak() == 0.f && meter.stereo[1].takePeak() == 0.f,
+          "DF-W32: silent remainder does not replay a channel peak");
     fill(T{0.125});io.blockOffset=0;io.frames=2;strip.process(io);
     check(meter.takePeak()==0.125f,"a new callback starts a fresh consumed interval");
     fill(T{0.75});io.blockOffset=2;io.frames=6;strip.process(io);

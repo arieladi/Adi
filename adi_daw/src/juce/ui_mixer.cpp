@@ -593,7 +593,27 @@ void MixerStrip::setDelayTooltip(const juce::String &tip) {
         if (auto *label = dynamic_cast<juce::Label *>(c))
             label->setTooltip(tip);
 }
-void MixerStrip::frame(bool changed) noexcept {
+MixerPeaks MixerPeakFrame::read(MixerPeakFrame *frame, const engine::StripMeter *meter) {
+    if (!meter)
+        return {};
+    // A strip can be rebound outside a display frame. Show its current
+    // levels immediately without taking the next frame's held values.
+    auto *cached = frame ? &frame->readings_[meter] : nullptr;
+    if (cached && cached->frame == frame->frame_)
+        return cached->peaks;
+    const auto peak = [cached](const auto &source) {
+        const float current = source.peak.load(std::memory_order_relaxed);
+        return cached ? std::max(current, source.takePeak()) : current;
+    };
+    MixerPeaks result;
+    result.strip = peak(*meter);
+    for (std::size_t i = 0; i < result.channels.size(); ++i)
+        result.channels[i] = peak(meter->stereo[i]);
+    if (cached)
+        *cached = {frame->frame_, result};
+    return result;
+}
+void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
     const auto *t = panel_.root.reader().findTrack(track_);
     // Live makes Track Delay unavailable while Options > Delay Compensation is off (manual 18.7;
     // MX-04); its value stays as stored, and comes back with the switch.
@@ -772,15 +792,14 @@ void MixerStrip::frame(bool changed) noexcept {
         }
         return;
     }
-    const float stripPeak = meter_ != nullptr ? meter_->peak.load(std::memory_order_relaxed) : 0.f;
-    // Live's peak level holds the highest peak it is shown (manual 18.1); the engine holds nothing
-    // between reads, so a callback no frame read is not in it (the held peak is N9's open half).
+    const auto reading = MixerPeakFrame::read(peaks, meter_);
+    const float stripPeak = reading.strip;
     if (panel_.vertical() && stripPeak > peakHold.held) {
         peakHold.held = stripPeak;
         panel_.peakLevels[track_] = stripPeak; // a track's entry is made at its first rise only
         peakHold.repaint();
     }
-    if (updateLevels(levels_, meter_, now, seconds, firstFrame)) {
+    if (updateLevels(levels_, meter_, reading, now, seconds, firstFrame)) {
         repaint(panel_.vertical() ? meterArea().expanded(1)
                                   : juce::Rectangle<int>((showsInOut() ? MixerPanel::kInOutWidth : 0) + 105, 0,
                                                          10, getHeight()));
@@ -1884,15 +1903,15 @@ void MixerStrip::paintMixerInOut(juce::Graphics &g) const {
     const auto [name, enabled] = outputChannel();
     chooser(103, name, enabled);
 }
-bool MixerStrip::updateLevels(Levels &levels, const engine::StripMeter *meter, double now, double seconds,
-                              bool firstFrame) {
+bool MixerStrip::updateLevels(Levels &levels, const engine::StripMeter *meter, const MixerPeaks &peaks,
+                              double now, double seconds, bool firstFrame) {
     // The window's ballistics: the level falls from where it was drawn; the peak line holds
     // kPeakHoldSeconds from its last rise, then falls for the part of this frame past the hold.
     bool meterChanged = false;
     for (std::size_t channel = 0; channel < levels.size(); ++channel) {
         auto &level = levels[channel];
         const auto *readout = meter != nullptr ? &meter->stereo[channel] : nullptr;
-        const float peakNow = readout != nullptr ? readout->peak.load(std::memory_order_relaxed) : 0.f;
+        const float peakNow = peaks.channels[channel];
         const float rmsNow = readout != nullptr ? readout->rms.load(std::memory_order_relaxed) : 0.f;
         const float rms = !firstFrame && rmsNow > level.rms
             ? std::min(rmsNow, level.rms + rmsNow * static_cast<float>(seconds / kLevelRiseSeconds))
@@ -3166,10 +3185,10 @@ void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node,
     resized();
     repaint();
 }
-void RackMixerStrip::frame() {
+void RackMixerStrip::frame(MixerPeakFrame *peaks) {
     const double now = panel_.clock ? panel_.clock() : juce::Time::getMillisecondCounterHiRes() / 1000.;
     const bool first = lastFrame_ < 0;
-    if (MixerStrip::updateLevels(levels_, meter_, now, first ? 0. : std::max(0., now - lastFrame_), first))
+    if (MixerStrip::updateLevels(levels_, meter_, MixerPeakFrame::read(peaks, meter_), now, first ? 0. : std::max(0., now - lastFrame_), first))
         repaint(meterArea_);
     lastFrame_ = now;
 }
@@ -3566,7 +3585,7 @@ void MixerPanel::setProcessingTime(const engine::TrackProcessingBlock *reading) 
             strip->repaint(0, strip->getHeight() - MixerStrip::kImpactHeight, strip->getWidth(), MixerStrip::kImpactHeight);
 }
 
-void MixerPanel::frame(bool changed) noexcept {
+void MixerPanel::frame(bool changed, MixerPeakFrame *peaks) noexcept {
     if (changed) {
         // A deleted track's Peak Level goes with it, so an id used again starts at -Inf.
         for (auto at = peakLevels.begin(); at != peakLevels.end();)
@@ -3575,9 +3594,9 @@ void MixerPanel::frame(bool changed) noexcept {
     }
     for (auto &s : strips_)
         if (s->isVisible())
-            s->frame(changed);
+            s->frame(changed, peaks);
     for (auto &s : chains_)
-        if (s->isVisible()) s->frame();
+        if (s->isVisible()) s->frame(peaks);
 }
 void MixerPanel::paint(juce::Graphics &g) {
     if (vertical_) {

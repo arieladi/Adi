@@ -343,7 +343,9 @@ void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
         segmentPeak = std::max(segmentPeak, channelPeak);
         meterEnergy_ += channelEnergy;
         if (const auto channel = static_cast<std::size_t>(c); channel < meter_.stereo.size()) {
-            meterChannelPeak_[channel] = std::max(meterChannelPeak_[channel], channelPeak);
+            // Keep the channel maxima of this segment until the off-group
+            // contribution has also been counted. Never replay an earlier part.
+            would_.channelPeak[channel] = std::max(would_.channelPeak[channel], channelPeak);
             meterChannelEnergy_[channel] += channelEnergy;
         }
     }
@@ -352,6 +354,7 @@ void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
     segmentPeak = std::max(segmentPeak, would_.peak);
     meterEnergy_ += would_.energy;
     for (std::size_t channel = 0; channel < meter_.stereo.size(); ++channel) {
+        StripMeter::holdPeak(meter_.stereo[channel].heldPeak_, static_cast<float>(would_.channelPeak[channel]));
         meterChannelPeak_[channel] = std::max(meterChannelPeak_[channel], would_.channelPeak[channel]);
         meterChannelEnergy_[channel] += would_.channelEnergy[channel];
     }
@@ -372,7 +375,7 @@ void StripNode::writeMeter(const NodeIo& io, const T* const* audio) noexcept {
     }
     // A frame can consume the hold between processing parts. Republishing the
     // cumulative callback peak would resurrect an already consumed transient.
-    meter_.holdPeak(static_cast<float>(segmentPeak));
+    StripMeter::holdPeak(meter_.heldPeak_, static_cast<float>(segmentPeak));
     if (activity_ && segmentPeak > 0.0) activity_->signal();
 }
 

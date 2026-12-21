@@ -154,6 +154,12 @@ struct StripConfig {
 struct StripMeter {
     struct Channel {
         std::atomic<float> peak{0}, rms{0};
+        [[nodiscard]] float takePeak() const noexcept {
+            return heldPeak_.exchange(0.0f, std::memory_order_relaxed);
+        }
+    private:
+        friend class StripNode;
+        mutable std::atomic<float> heldPeak_{0};
     };
     static constexpr std::size_t kStereoChannels = 2;
     std::array<Channel, kStereoChannels> stereo{};
@@ -170,12 +176,12 @@ private:
     // One render producer; consumers only exchange zero. After a failed first
     // strong CAS, a second attempt with zero cannot be disturbed by another
     // clear. At most two CAS calls, with no callback retry loop.
-    void holdPeak(float value) noexcept {
-        auto previous = heldPeak_.load(std::memory_order_relaxed);
+    static void holdPeak(std::atomic<float>& held, float value) noexcept {
+        auto previous = held.load(std::memory_order_relaxed);
         if (value <= previous) return;
-        if (heldPeak_.compare_exchange_strong(previous, value, std::memory_order_relaxed)) return;
+        if (held.compare_exchange_strong(previous, value, std::memory_order_relaxed)) return;
         if (value > previous)
-            (void)heldPeak_.compare_exchange_strong(previous, value, std::memory_order_relaxed);
+            (void)held.compare_exchange_strong(previous, value, std::memory_order_relaxed);
     }
     mutable std::atomic<float> heldPeak_{0};
 };
