@@ -5,6 +5,7 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
+#include "adi/panel_axes.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/drum_pad.hpp"
@@ -3121,6 +3122,8 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
         const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &row) { return row.deviceId == target.id; });
         if (panel != panels.end())
             values.panel = panel->params;
+        const auto& axes = session_.model().panelAxes;
+        if (const auto found = axes.find(target.id); found != axes.end()) values.axes = found->second;
         return values;
     } catch (const std::exception &e) {
         error_ = e.what();
@@ -3431,8 +3434,28 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         addParam(param, normalized);
     if (presetValue.infoText && store_->db().tableExists("object_info"))
         add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
-    if (presetValue.panel)
-        add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
+    const bool supportsAxes = store_->db().tableExists("device_panel_axes");
+    const bool hasAxes = supportsAxes && presetValue.axes != panel::Axes{};
+    if (presetValue.panel || hasAxes) {
+        // setPanel requires the full control list. A preset with only axes
+        // must respect the panel already configured on the target.
+        Payload panelEdit{{"dev", device}, {"params", nullptr}};
+        if (presetValue.panel) panelEdit["params"] = *presetValue.panel;
+        else if (inPlace) {
+            const auto &panels = session_.model().devicePanels;
+            const auto current = std::find_if(panels.begin(), panels.end(), [&](const auto &row) {
+                return row.deviceId == device;
+            });
+            if (current != panels.end()) {
+                panelEdit["params"] = current->params;
+                for (auto &axis : presetValue.axes)
+                    if (std::ranges::find(current->params, axis) == current->params.end()) axis.clear();
+            }
+        }
+        // Omitting axes lets the op prune existing choices against the new panel.
+        if (hasAxes) panelEdit["axes"] = panel::encodeAxes(presetValue.axes);
+        add("device.setPanel", std::move(panelEdit));
+    }
     add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});
 }
 
@@ -4783,15 +4806,26 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
     using Event = engine::ParameterPairEvent;
     std::vector<OpRequest> requests;
     const auto now = captureNowMs();
+    const auto owns = [&](const AutomationPass &pass) {
+        return owner && pass.owner && owner->sameOwner(*pass.owner);
+    };
     const auto cancel = [&] {
-        return !owner || parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
+        if (!owner) return true;
+        // Cancel can clear the token. Discard only the passes opened by this drag.
+        std::erase_if(parameterWrites_, [&](const auto &entry) {
+            if (!owns(entry.second)) return false;
+            if (const auto lane = entry.second.suspendedLane)
+                session_.finishAutomationWrite(*lane, false);
+            return true;
+        });
+        return parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
     };
     if (event == Event::Cancel) {
         const bool cancelled = cancel();
         if (cancelled) {
             feed_.publish(session_, realisedGeneration_);
             error_.clear();
-        } else error_ = "The paired EQ edit is waiting to restore its values.";
+        } else error_ = "The paired edit is waiting to restore its values.";
         return cancelled;
     }
     const auto published = feed_.current();
@@ -4802,16 +4836,77 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         error_ = "That device changed while it was being edited. Start a new edit.";
         return false;
     }
-    const bool taken = parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
+    // Stop has already committed this drag's automation and released its preview.
+    // Only a further move needs a new preview and a separate Undo step.
+    bool resume = false;
+    if (owner && event != Event::Begin) {
+        const auto held = std::ranges::find_if(stoppedPairs_, [&](const StoppedPair &pair) {
+            return pair.owner.lock() == owner && pair.id == id && pair.device.sameInstance(expected) &&
+                   pair.first == values[0].first && pair.second == values[1].first;
+        });
+        if (held != stoppedPairs_.end()) {
+            stoppedPairs_.erase(held);
+            owner.reset();
+            if (event == Event::End) {
+                error_.clear();
+                return true;
+            }
+            resume = true;
+        }
+    }
+    // Read both defaults before the preview changes either knob. Recording can
+    // also start in the middle of a gesture, so retry on the first armed Value.
+    engine::Session::DriverClock clock;
+    const bool writing = (event == Event::Begin || event == Event::Value) && recording_ &&
+                         session_.automationArmed() && session_.readDriverClock(clock) && clock.playing;
+    std::array<std::optional<AutomationPass>, 2> opening;
+    if (writing) {
+        const auto *instance = session_.instanceFor(id);
+        for (std::size_t axis = 0; instance && axis < values.size(); ++axis) {
+            const auto &param = values[axis].first;
+            if (parameterWrites_.contains({id, param})) continue;
+            for (std::int32_t index = 0; index < instance->paramCount(); ++index) {
+                const auto *desc = instance->paramAt(index);
+                if (!desc || desc->id != param) continue;
+                opening[axis] = prepareParameterAutomation(id, *desc, instance->getParam(param).normalized, std::nullopt);
+                break;
+            }
+        }
+    }
+    const bool taken = (!resume || parameterOps_.uiParameterPairEvent(id, values, Event::Begin, now, owner, requests)) &&
+                       parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
     const bool committed = commitCaptured(requests);
     followOverrides();
     if (!committed || !taken) {
         (void)cancel();
         feed_.publish(session_, realisedGeneration_);
-        if (committed) error_ = "The plug-in did not take the paired EQ edit.";
+        if (committed) error_ = "The plug-in did not take the paired edit.";
         return false;
     }
+    if (writing) {
+        for (std::size_t axis = 0; axis < values.size(); ++axis) {
+            const auto &[param, normalized] = values[axis];
+            const auto key = std::make_pair(id, param);
+            if (opening[axis]) {
+                opening[axis]->owner = owner;
+                parameterWrites_.try_emplace(key, std::move(*opening[axis]));
+            }
+            const auto found = parameterWrites_.find(key);
+            if (event != Event::Value || found == parameterWrites_.end() || !owns(found->second)) continue;
+            auto &pass = found->second;
+            suspendParameterAutomation(pass);
+            pass.value(clock, normalized);
+            pass.touched = true;
+        }
+    }
     if (event == Event::End) {
+        for (const auto &axis : values) {
+            const auto found = parameterWrites_.find({id, axis.first});
+            if (found == parameterWrites_.end() || !owns(found->second)) continue;
+            if (!commitParameterAutomation(id, axis.first)) return false;
+            owner.reset();
+            return true;
+        }
         const auto result = ops_.commitPrepared([&](Store &, Actor) -> CommitResult {
             auto outcome = parameterOps_.commitPending(*owner, now);
             if (outcome.durable) return std::move(*outcome.durable);
@@ -5045,10 +5140,10 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
 }
 
 std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameterAutomation(std::int64_t id,
-        const device::ParamDescriptor &descriptor,double before,double after) {
+        const device::ParamDescriptor &descriptor,double before,std::optional<double> after) {
     const auto *instance=session_.instanceFor(id);
-    if(!instance || !descriptor.automatable || descriptor.missing ||
-       !std::isfinite(before) || !std::isfinite(after) || before==std::clamp(after,0.0,1.0))return std::nullopt;
+    if(!instance || !descriptor.automatable || descriptor.missing || !std::isfinite(before) ||
+       (after && (!std::isfinite(*after) || before==std::clamp(*after,0.0,1.0))))return std::nullopt;
     const auto ref=engine::automationParamRef(instance->identity().format,descriptor.id);
     std::uint32_t numeric=0;
     if(!ref || !parseDeviceParamRef(*ref,numeric))return std::nullopt;
@@ -5147,7 +5242,19 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
     const auto found=parameterWrites_.find({id,param});
     if(found==parameterWrites_.end() || !releaseParameterPreview(found->second.owner))return false;
     std::vector<AutomationPass> passes;
-    passes.push_back(std::move(found->second));parameterWrites_.erase(found);
+    // A paired gesture has one preview and one history step, including when
+    // Stop closes the writes before the pointer is released.
+    const auto owner = found->second.owner;
+    passes.push_back(std::move(found->second));
+    parameterWrites_.erase(found);
+    if (owner) {
+        for (auto it = parameterWrites_.begin(); it != parameterWrites_.end();) {
+            if (it->second.owner && owner->sameOwner(*it->second.owner)) {
+                passes.push_back(std::move(it->second));
+                it = parameterWrites_.erase(it);
+            } else ++it;
+        }
+    }
     return commitAutomation(std::move(passes));
 }
 
@@ -5492,7 +5599,20 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
 void ProjectDocument::stopRecording() {
     if (!recording_)
         return;
-    closeAutomationWrites();
+    std::erase_if(stoppedPairs_, [](const StoppedPair &pair) { return pair.owner.expired(); });
+    const auto previous = stoppedPairs_.size();
+    if (!parameterWrites_.empty()) {
+        for (const auto &pending : parameterOps_.pendingGestures()) {
+            if (!pending.owner || pending.pairedParameterId.empty()) continue;
+            const auto pass = std::ranges::find_if(parameterWrites_, [&](const auto &entry) {
+                return entry.second.owner == pending.owner;
+            });
+            if (pass != parameterWrites_.end() && pass->second.device)
+                stoppedPairs_.push_back({pending.owner, *pass->second.device, pending.deviceId,
+                                         pending.parameterId, pending.pairedParameterId});
+        }
+    }
+    if (!closeAutomationWrites()) stoppedPairs_.resize(previous);
     if (recordingAudio_)
         session_.recording().stop();
     if (midiRecording_)

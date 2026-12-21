@@ -59,6 +59,7 @@
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "knobs_device.hpp"
+#include "adi/panel_axes.hpp"
 #include "mix_seek_fixture.hpp"
 #include "ui_picture_compare.hpp"
 #include "ui_test_hygiene.hpp"
@@ -34651,6 +34652,260 @@ void chordCombInfo(AppCommands &commands, const std::filesystem::path &dir) {
               root.infoText().contains("higher harmonics fade sooner"),
           "SC-484: Info View describes Color on the knob itself");
 }
+void hostedXYRecording(const std::filesystem::path &dir, bool stopHeld) {
+    const auto loader = [](const engine::DeviceRequest &, std::string &) {
+        return std::make_unique<test::Knobs>("0000001f", "clap", "00000020");
+    };
+    std::string error;
+    auto song = ProjectDocument::open(dir / (stopHeld ? "stop-xy.adi" : "record-xy.adi"), true, loader, error);
+    if (!song) { check(false, "SC-326: open the automation fixture"); return; }
+    auto &db = song->store().db();
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                      "docs/format/pending/device-panel-axes-1.46.sql");
+    db.exec(std::string{std::istreambuf_iterator<char>{sql}, {}});
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = test::kKnobsUid;
+    plugin.name = "Two controls";
+    plugin.subtype = "effect";
+    song->prepare(48000, 64);
+    if (!song->insertPlugin(plugin, 2)) { check(false, "SC-326: insert automation fixture"); return; }
+    const auto id = song->parameterFeed().current()->front().id;
+    check(song->deviceAction("device.setPanel", {{"dev", id}, {"params", nullptr},
+              {"axes", Payload::array({"0000001f", "00000020"})}}), "SC-326: assign two CLAP parameters");
+    song->setAutomationArmed(true);
+    check(song->startRecording(0, 0, false) && song->session().automationArmed(), "SC-326: record automation");
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.frames = 64;
+    io.numOut = 2;
+    io.out = outputs;
+    song->process(io);
+    song->tick(0);
+    const auto target = song->parameterFeed().current()->front();
+    const auto before = OpJournal(song->store()).headSeq();
+    std::shared_ptr<const gesture::OwnerToken> owner;
+    using Event = engine::ParameterPairEvent;
+    const auto send = [&](Event event, double x, double y) {
+        const engine::ParameterPair pair{{{"0000001f", x}, {"00000020", y}}};
+        const bool ok = song->parameterPairGestureExpected(id, pair, event, target.runtime, target.instance, owner);
+        if (!ok) std::fprintf(stderr, "X-Y event %d: %s\n", static_cast<int>(event), song->error().c_str());
+        return ok;
+    };
+    check(send(Event::Begin, .5, .25) && send(Event::Value, .2, .7) && send(Event::Cancel, .2, .7) &&
+              !owner && OpJournal(song->store()).headSeq() == before, "SC-326: cancelling records neither axis");
+    bool moved = send(Event::Begin, .5, .25);
+    for (int step = 1; step <= 8; ++step) {
+        moved = moved && send(Event::Value, step / 10., 1. - step / 10.);
+        io.streamTimeSamples += io.frames;
+        song->process(io);
+    }
+    if (stopHeld) {
+        song->stopRecording();
+        const auto atStop = OpJournal(song->store()).headSeq();
+        const auto automation = song->ops().nextUndo();
+        check(moved && owner && automation && automation->label == "Record Automation" && atStop != before,
+              "SC-326: Stop closes both automation lanes while the pointer stays down");
+        const bool resumed = send(Event::Value, .4, .6) && send(Event::Value, .7, .3) && song->error().empty();
+        const auto *live = song->session().instanceFor(id);
+        check(resumed && live && std::abs(live->getParam("0000001f").normalized - .7) < 1.e-6 &&
+                  std::abs(live->getParam("00000020").normalized - .3) < 1.e-6 && OpJournal(song->store()).headSeq() == atStop,
+              "SC-326: continuing after Stop previews both values with no refusal");
+        check(resumed && send(Event::End, .7, .3) && !owner && OpJournal(song->store()).headSeq() != atStop &&
+                  song->ops().undo().ok && song->synchronise() && OpJournal(song->store()).headSeq() == atStop,
+              "SC-326: one Undo removes just the moves after Stop");
+    } else {
+        check(moved && send(Event::End, .8, .2) && !owner, "SC-326: record eight X-Y moves and release");
+        song->stopRecording();
+    }
+    song->release();
+    const auto recorded = [&](const std::string &ref, double first, double last) {
+        const auto lane = db.execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='device' "
+                                        "AND owner_id=" + std::to_string(id) + " AND param_ref='" + ref + "'").getInt64();
+        const auto data = song->store().getAutomationData(lane, {});
+        if (!data) return false;
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        bool started = false;
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto point = points.at(i)) {
+                if (std::abs(point->value - first) < 1.e-6) started = true;
+                if (started && std::abs(point->value - last) < 1.e-6) return true;
+            }
+        return false;
+    };
+    const auto undo = song->ops().nextUndo();
+    check(recorded("31", .1, .8) && recorded("32", .9, .2), "SC-326: both CLAP lanes follow the drag");
+    check(undo && undo->label == "Record Automation" && song->ops().undo().ok && song->synchronise() &&
+              OpJournal(song->store()).headSeq() == before && db.execAndGet("SELECT count(*) FROM automation_lanes").getInt() == 0 &&
+              song->ops().redo().ok && song->synchronise() && recorded("31", .1, .8) && recorded("32", .9, .2),
+          "SC-326: one Record Automation step undoes and redoes both lanes without a static edit");
+}
+
+void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
+    hostedXYRecording(dir, false);
+    hostedXYRecording(dir, true);
+    std::string error;
+    auto document = ProjectDocument::open(dir / "plugin-xy.adi", true, test::knobsLoader("0000001f", "clap"), error);
+    if (!document) { check(false, "SC-326: the X-Y fixture opens"); return; }
+    auto &db = document->store().db();
+    std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                      "docs/format/pending/device-panel-axes-1.46.sql");
+    db.exec(std::string{std::istreambuf_iterator<char>{sql}, {}});
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = test::kKnobsUid;
+    plugin.name = "Two controls";
+    plugin.subtype = "effect";
+    if (!document->insertPlugin(plugin, 2)) { check(false, "SC-326: insert hosted device"); return; }
+    const auto id = document->parameterFeed().current()->front().id;
+    auto *knobs = dynamic_cast<test::Knobs *>(document->session().instanceFor(id));
+    if (!knobs) { check(false, "SC-326: runtime knobs"); return; }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "plugin-xy");
+    UiPeerRoot surface;
+    surface.setSize(1440, 900);
+    surface.addAndMakeVisible(root);
+    root.setBounds(surface.getLocalBounds());
+    surface.setVisible(true);
+    surface.addToDesktop(0);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.devices.publication = [&] { return document->parameterFeed().current(); };
+    root.devices.pollParameterEdits = [&] { document->pollParameterEdits(); };
+    root.devices.parameterDemand = [&](const void *owner, const std::vector<std::int64_t> &ids) {
+        document->setParameterDemand(owner, ids);
+    };
+    root.devices.submit = [&](const std::string &op, Payload payload) {
+        return document->deviceAction(op, std::move(payload));
+    };
+    root.devices.guardedPairGesture = [&](auto dev, const auto &values, auto event, const auto &runtime,
+                                          auto instance, auto &owner) {
+        return document->parameterPairGestureExpected(dev, values, event, runtime, instance, owner);
+    };
+    std::int64_t now = 0;
+    const auto frame = [&] { document->tick(now++); root.frame(); };
+    root.arrangement.geometry.selection.track = 2;
+    root.publishSelection();
+    frame();
+    frame();
+    const auto part = [&](const juce::String &name) -> juce::Component * {
+        if (root.devices.panels.empty()) return nullptr;
+        return root.devices.panels.front()->findChildWithID(name);
+    };
+    const auto choose = [&](const juce::String &axis, const juce::String &label) {
+        auto *box = dynamic_cast<juce::ComboBox *>(part(axis));
+        if (!box || !box->isShowing() || !box->isEnabled()) return false;
+        for (int i = 0; i < box->getNumItems(); ++i)
+            if (box->getItemText(i) == label) {
+                box->setSelectedItemIndex(i, juce::sendNotificationSync);
+                frame();
+                return true;
+            }
+        return false;
+    };
+    const bool ready = choose("panelX", "Cutoff") && choose("panelY", "Gain");
+    auto *pad = part("panelXY");
+    check(ready && pad && pad->isShowing() && pad->getHeight() > 20 &&
+              db.execAndGet("SELECT count(*) FROM device_panels").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM device_panel_axes WHERE x_param_id='0000001f' AND y_param_id='gain'").getInt() == 1,
+          "SC-326: both choosers assign a default panel without configuring its controls");
+    auto *peer = surface.getPeer();
+    if (!ready || !pad || !peer) return;
+    const auto centre = surface.getLocalPoint(pad, pad->getLocalBounds().getCentre()).toFloat();
+    const auto corner = surface.getLocalPoint(pad, juce::Point<int>{pad->getWidth() - 4, 4}).toFloat();
+    const auto head = [&] { return OpJournal(document->store()).headSeq(); };
+    const auto before = head();
+    auto when = juce::Time::currentTimeMillis();
+    const auto mouse = [&](juce::Point<float> at, juce::ModifierKeys mods) {
+        juce::ModifierKeys::currentModifiers = mods;
+        peer->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, at, mods, 1.f, 0.f, when += 1000);
+    };
+    mouse(centre, {});
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, {});
+    frame();
+    check(knobs->getParam("0000001f").normalized > .85 && knobs->getParam("gain").normalized > .85 && head() != before,
+          "SC-326: an upper-right drag raises both parameters on the hosted device");
+    const auto pairUndo = document->ops().nextUndo();
+    check(pairUndo && pairUndo->label == "UI knobs: X-Y", "SC-326: Undo names the hosted X-Y device");
+    const bool undone = root.command(AppCommands::Undo);
+    frame();
+    check(undone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
+              knobs->getParam("gain").normalized == .25, "SC-326: one Undo restores both controls");
+    check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", Payload::array({"gain"})}}),
+          "SC-326: hide Cutoff");
+    frame();
+    knobs->windowGesture(0, .42);
+    frame();
+    check(choose("panelX", "Cutoff") && db.execAndGet(
+              "SELECT count(*) FROM device_panel_params WHERE param_id='0000001f'").getInt() == 1,
+          "SC-326: choosing a temporary touch makes it a permanent panel control");
+    const auto library = dir / "xy-library";
+    document->devicePresetLibrary = [library] { return library; };
+    const auto published = document->parameterFeed().current();
+    check(published && !published->empty() &&
+              document->saveDefaultDevicePreset(published->front(), library) && document->insertPlugin(plugin, 2) &&
+              db.execAndGet("SELECT count(*) FROM device_panel_axes WHERE x_param_id='0000001f' AND y_param_id='gain'").getInt() == 2,
+          "SC-326: a second instance inherits both axes from the saved default");
+    std::string otherError;
+    auto plain = ProjectDocument::open(dir / "plain-xy.adi", true, test::knobsLoader("0000001f", "clap"), otherError);
+    if (!plain) { check(false, "SC-326: open a plain preset destination"); return; }
+    plain->devicePresetLibrary = [library] { return library; };
+    const auto controls = [](SQLite::Database& song) {
+        return song.execAndGet("SELECT count(*) FROM device_panel_params WHERE param_id IN ('0000001f','gain')").getInt();
+    };
+    const bool transferred = plain->insertPlugin(plugin, 2);
+    check(transferred && !plain->store().db().tableExists("device_panel_axes") && controls(plain->store().db()) == 2,
+          "SC-326: a staged preset loads in a plain song with both configured controls");
+    if (transferred) {
+        const auto reverse = dir / "plain-library";
+        const auto source = plain->parameterFeed().current();
+        document->devicePresetLibrary = [reverse] { return reverse; };
+        check(source && !source->empty() && plain->saveDefaultDevicePreset(source->front(), reverse) &&
+                  document->insertPlugin(plugin, 2) && controls(db) == 6 &&
+                  db.execAndGet("SELECT count(*) FROM device_panel_axes").getInt() == 2,
+              "SC-326: a plain preset loads in a staged song without inventing axis choices");
+    }
+    const auto swap = [&](preset::Preset values) {
+        const auto panels = document->parameterFeed().current();
+        const auto target = std::find_if(panels->begin(), panels->end(), [&](const auto &entry) { return entry.id == id; });
+        return target != panels->end() && document->hotSwapPreset(*target, std::move(values)) == id;
+    };
+    const auto axesMatch = [&](const panel::Axes &expected) {
+        const auto &choices = document->session().model().panelAxes;
+        return choices.contains(id) && choices.at(id) == expected;
+    };
+    preset::Preset plainPanel;
+    plainPanel.device = {plugin.format, plugin.uid, {}};
+    plainPanel.name = "Panel only";
+    plainPanel.panel = std::vector<std::string>{"0000001f", "gain"};
+    const panel::Axes both{"0000001f", "gain"};
+    check(axesMatch(both) && swap(plainPanel) && axesMatch(both),
+          "SC-326: Hot-Swap keeps both axis choices when an older preset includes both controls");
+    check(document->ops().undo().ok && document->synchronise() && axesMatch(both),
+          "SC-326: undo the plain preset");
+    plainPanel.panel = std::vector<std::string>{"gain"};
+    check(swap(plainPanel) && axesMatch({"", "gain"}),
+          "SC-326: a panel-only preset prunes just the missing axis");
+    check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", *plainPanel.panel},
+              {"axes", Payload::array({nullptr, "gain"})}}), "SC-326: choose Gain on the one-control panel");
+    const auto gainOnly = [&] {
+        const auto &panels = document->session().model().devicePanels;
+        return std::any_of(panels.begin(), panels.end(), [&](const auto &row) {
+            return row.deviceId == id && row.params == *plainPanel.panel;
+        });
+    };
+    preset::Preset axesOnly;
+    axesOnly.device = plainPanel.device;
+    axesOnly.name = "Default panel";
+    axesOnly.axes = {"gain", "0000001f"};
+    check(gainOnly() && swap(axesOnly) && gainOnly() && axesMatch({"gain", ""}),
+          "SC-326: preset axes respect the current one-control panel when the preset has no panel");
+    check(document->ops().undo().ok && document->synchronise() && gainOnly() && axesMatch({"", "gain"}),
+          "SC-326: undo restores the previous assignment on the same panel");
+}
+
 void pluginConfigureTouches(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "plugin-touches.adi", true, test::knobsLoader("0000001f", "clap"), error);
@@ -50062,6 +50317,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--hosted-xy-only") {
+        hostedPanelXY(commands, temp.path());
+        pluginConfigureTouches(commands, temp.path());
+        std::printf("%d checks, %d failures (hosted panel)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--hosted-editor-wake-only") {
         hostedEditorKeepsDeviceAwake(commands, temp.path());
         std::printf("%d checks, %d failures (hosted editor wake)\n", checks, failures);
@@ -54605,6 +54866,7 @@ int main(int argc, char **argv) {
     trace("hostedEditorKeepsDeviceAwake", [&] { hostedEditorKeepsDeviceAwake(commands, temp.path()); });
     trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
     trace("chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
+    trace("hostedPanelXY", [&] { hostedPanelXY(commands, temp.path()); });
     trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
     trace("automationArm", [&] { automationArm(commands, temp.path()); });
     trace("automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
