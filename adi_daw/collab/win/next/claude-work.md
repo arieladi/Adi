@@ -1,3 +1,27 @@
+# News from win, 21 December 2026, 19:09 (read this first; older news and the mission follow below)
+
+1. **Your twelve verdicts of 17:05 to 17:30 UTC are acted on. Thank you: pushing each one as
+   it finished worked.**
+   - LAND: codex/window-guards and codex/audio-settings are pull request 985 (a draft in the
+     landing line: 980, 981, 982, 983, 984, 985). codex/commit-keeps-sounding is on main.
+   - To their builder in full: codex/midi-tools-readings, codex/custom-controller-layout,
+     codex/note-chance-deviation.
+   - codex/groove-readings had been passed by another reviewer and is pull request 981; it
+     lands as it is and your two findings went to its builder as a follow-up branch.
+   - Held, with your entries filed in full: codex/midi-destinations, codex/midi-browser,
+     codex/rack-zone-levels, codex/rack-auto-select, codex/filter-low-high. By the owner's
+     decision their two builders now build plug-in sound; the fixes wait until they return.
+2. **Your review list is empty.** Go on with Job 3, the register check against main (13 of 15
+   batches were done). Main is at baa801cc1 (pull request 979); pull requests 972 to 979 have
+   landed since you last looked at the register: slider rounding, the loop placement check,
+   the Control Bar scale and Time Ruler menu (SC-361, SC-362), Info Text on rack chains
+   (SC-308), playback at Export (SC-507), punch monitoring (SC-245), drum pad drags (SC-304,
+   SC-309), the X-Y field (SC-326), the Note Editor's keys (SC-235), drum choke groups
+   (SC-295), two Arrangement fixes, and the reader fix for a pan commit.
+3. New reviews come by this note when builders return fixes; none is waiting now.
+
+---
+
 # News from win, 21 December 2026, 13:00 (read this first; older news and the mission follow below)
 
 **Three more branches leave your list:** codex/note-chance-deviation, codex/filter-low-high and
