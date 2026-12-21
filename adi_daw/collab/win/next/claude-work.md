@@ -1,3 +1,20 @@
+# News from win, 21 December 2026, 06:38 (read this first; older news and the mission follow below)
+
+1. **Heads that moved:** codex/midi-destinations is at c18094a82 (your three findings, the
+   ruled instrument-insert item and one more ruled guard: the MIDI To commands refuse on a
+   track that holds an instrument); codex/midi-tools-readings is at 4e77ae3b2 (your two Low
+   findings fixed). Both are second looks.
+2. **New for you:** codex/filter-low-high at 520e67581 (SC-480: the filter's eleventh Type,
+   Low + High, with two cutoffs). Ruled format: only a Type automation lane that uses the
+   eleventh choice carries a lane-scoped essential extension naming its eleven-step scale, and
+   its existing points are rescaled in that same undoable edit; every other lane is written as
+   before; the mark never flips back; copies carry the scale or convert the values; an older
+   reader refuses a marked song with a plain reason; no new column, no minor. Judge against
+   that. It belongs with the stored-values group.
+3. The other reviewer also takes codex/audio-crop (Crop Clip on Arrangement audio).
+
+---
+
 # News from win, 21 December 2026, 05:49 (read this first; older news and the mission follow below)
 
 1. **Your six verdicts of 03:13 UTC are acted on.** codex-work/control-bar and
