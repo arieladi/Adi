@@ -28,6 +28,50 @@ void tools() {
     const auto read = [&] { return engine::readClipDetails(*store, 1, true, true).clip.value(); };
     auto clip = read();
     Euclidean pattern;
+    const auto opened = preview(*store, clip, generate(clip, pattern, {}, beat));
+    check(opened.image && opened.image->notes.size() == 32, "SC-243: four voices play eight notes apiece");
+    for (int v = 0; v < 4; ++v) {
+        const auto& part = pattern.voices[static_cast<std::size_t>(v)];
+        check(part.key == 39 - v, "SC-243: voices open at D#1, D1, C#1 and C1");
+        for (int step = 0; step < 16; ++step) {
+            check(hit(pattern, v, step) == (step % 2 == 0), "SC-243: all rings strike the same odd-numbered steps");
+            if (step % 2) continue;
+            bool found = false;
+            for (const auto& n : opened.image->notes)
+                if (n.key == part.key && n.startTicks == step * (beat / 4))
+                    found = n.velocity == 100 && n.durationTicks == beat / 4;
+            check(found, "SC-243: a sixteenth at velocity 100 on each hit");
+        }
+    }
+    Euclidean dense;
+    dense.steps = 6;
+    dense.density = 16;
+    const auto crowded = preview(*store, clip, generate(clip, dense, {}, beat));
+    check(crowded.image && crowded.image->notes.size() == 64, "SC-243: Density 16 on six steps fills all four voices");
+    Euclidean ten;
+    ten.steps = 10;
+    ten.density = 3;
+    const auto sparse = preview(*store, clip, generate(clip, ten, {}, beat));
+    check(sparse.image && sparse.image->notes.size() == 20, "SC-243: ten steps and Density 3 yield five hits per voice");
+    for (int v = 0; v < 4; ++v) {
+        for (int step = 0; step < 16; ++step) {
+            const auto hasHit = [&](const auto& image) {
+                for (const auto& n : image->notes)
+                    if (n.key == 39 - v && n.startTicks == step * (beat / 4))
+                        return n.velocity == 100 && n.durationTicks == beat / 4;
+                return false;
+            };
+            check(hasHit(crowded.image), "SC-243: every sixteenth plays on every voice at 6/16");
+            const bool expected = step == 0 || step == 3 || step == 6 || step == 10 || step == 13;
+            check(hit(ten, v, step) == expected && hasHit(sparse.image) == expected,
+                  "SC-243: both the ring and the notes repeat hits 1, 4, 7, 11, 14 at 10/3");
+        }
+    }
+    Euclidean triplets;
+    triplets.division = 24;
+    const auto triplet = preview(*store, clip, generate(clip, triplets, {}, beat));
+    check(triplet.image && triplet.image->notes.front().durationTicks == beat / 6,
+          "SC-243: a sixteenth triplet lasts one sixth of a beat");
     for (auto& voice : pattern.voices) voice.on = false;
     check(generate(clip, pattern, {}, beat).ops.empty(), "disabled voices are silent");
     pattern.voices[0] = {true, 60, 88, 0};
@@ -70,9 +114,10 @@ void tools() {
     pattern.steps = 4;
     pattern.density = 2;
     const auto mixed = preview(*store, clip, generate(clip, pattern, std::pair{beat, 2 * beat}, beat));
-    check(mixed.image && mixed.image->notes.size() == 9 && mixed.image->notes[0].velocity == 46 &&
+    check(mixed.image && mixed.image->notes.size() == 10 && mixed.image->notes[0].velocity == 46 &&
           mixed.image->notes[1].key == 65 && mixed.image->notes[1].startTicks == beat / 4 &&
-          mixed.image->notes[3].velocity == 77, "replace collisions only and rotate the second voice");
+          mixed.image->notes[3].key == 65 && mixed.image->notes[3].startTicks == 3 * beat / 4 &&
+          mixed.image->notes[4].velocity == 77, "replace collisions only and rotate both hits of the second voice");
     clip.scale.local = true;
     clip.scale.mask = 2741;
     check(nextKey(clip, 60, 1) == 62 && nextKey(clip, 60, -1) == 59, "move in scale degrees");
@@ -80,7 +125,7 @@ void tools() {
     clip.loopStartTicks = beat;
     clip.loopLengthTicks = beat * 2;
     const auto looped = preview(*store, clip, generate(clip, pattern, {}, beat));
-    check(looped.image && looped.image->notes.size() == 10 && looped.image->notes[0].velocity == 88,
+    check(looped.image && looped.image->notes.size() == 12 && looped.image->notes[0].velocity == 88,
           "repeat in the loop and leave the lead-in alone");
 }
 } // namespace

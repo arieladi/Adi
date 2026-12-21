@@ -18245,6 +18245,16 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         click(panel.tabBox(3));
         auto *tools = panel.midiTools();
         check(tools && tools->automatic.getToggleState() && !tools->reset.isEnabled(), "Velocity Shaper defaults");
+        check(tools->amount.getMinimum() == 1. && tools->amount.getMaximum() == 16. &&
+                  tools->offset.getMinimum() == 0. && tools->offset.getMaximum() == 255.,
+              "SC-243: Shaper Loop and Rotate limits");
+        const auto divisionsAre = [&](std::initializer_list<const char*> names) {
+            int index = 0;
+            for (const auto* name : names)
+                if (tools->division.getItemText(index++) != name) return false;
+            return index == tools->division.getNumItems() && tools->division.getText() == "1/16";
+        };
+        check(divisionsAre({"1/16", "1/8", "Grid"}), "SC-243: Shaper divisions");
         if (!tools) return;
         ed.select({1});
         check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
@@ -18303,22 +18313,106 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         tools->mouseUp(pressAt(*tools, centre));
         check(tools->reset.isEnabled() && tools->image() && head() == before, "the envelope can be edited in place");
         tools->automatic.onClick();
+        const juce::KeyPress clearParameter(juce::KeyPress::deleteKey);
+        tools->amount.setValue(16, juce::sendNotificationSync);
+        tools->offset.setValue(255, juce::sendNotificationSync);
+        check(tools->amount.keyPressed(clearParameter) && tools->amount.getValue() == 1. &&
+                  tools->offset.keyPressed(clearParameter) && tools->offset.getValue() == 0. && head() == before,
+              "SC-243: Delete resets Loop and Rotate without applying while Auto Apply is off");
         click(panel.tabBox(4));
         check(tools->automatic.getToggleState() && tools->amount.getValue() == 16. && tools->offset.getValue() == 8.,
               "Euclidean has independent Auto Apply and Pattern settings");
-        tools->amount.setValue(1, juce::sendNotificationSync);
-        check(!tools->offset.isEnabled() && tools->offset.getValue() == 1. &&
-              std::isfinite(tools->offset.valueToProportionOfLength(1.)), "one step has a finite, fixed Density");
-        tools->amount.setValue(16, juce::sendNotificationSync);
-        check(tools->offset.isEnabled(), "Density is editable again with more than one step");
-        tools->offset.setValue(8, juce::sendNotificationSync);
+        check(divisionsAre({"1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T"}),
+              "SC-243: Euclidean divisions include triplets in order");
+        check(tools->amount.getMinimum() == 2. && tools->amount.getMaximum() == 16. &&
+                  tools->offset.getMinimum() == 1. && tools->offset.getMaximum() == 16.,
+              "SC-243: Steps and Density limits");
+        tools->amount.setValue(6, juce::sendNotificationSync);
+        tools->offset.setValue(16, juce::sendNotificationSync);
+        check(tools->offset.isEnabled() && tools->offset.getValue() == 16. &&
+                  std::isfinite(tools->offset.valueToProportionOfLength(16.)), "SC-243: six steps allow Density 16");
+        tools->rotation[0].setValue(99, juce::sendNotificationSync);
+        check(tools->rotation[0].getValue() == 15., "SC-243: Rotation still reaches 15 at Steps 6");
+        tools->amount.setValue(10, juce::sendNotificationSync);
+        check(tools->rotation[0].getValue() == 15., "SC-243: changing the cycle does not reduce the Rotation field");
+        tools->rotation[0].setValue(0, juce::sendNotificationSync);
+        const juce::KeyPress eraseValue(juce::KeyPress::deleteKey);
+        check(tools->amount.keyPressed(eraseValue) && tools->amount.getValue() == 16. &&
+                  tools->offset.keyPressed(eraseValue) && tools->offset.getValue() == 8.,
+              "SC-243: Delete restores Steps and Density separately");
+        tools->amount.setValue(10, juce::sendNotificationSync);
+        tools->offset.setValue(3, juce::sendNotificationSync);
+        tools->rotation[0].setValue(5, juce::sendNotificationSync);
+        {
+            MidiToolPanel reopened(panel);
+            reopened.showTool(true);
+            check(reopened.amount.getValue() == 10. && reopened.offset.getValue() == 3. &&
+                      reopened.rotation[0].getValue() == 5.,
+                  "SC-243: a fresh panel reads the same running program settings");
+            check(!reopened.image(), "SC-243: the other panel has no pending edit");
+            reopened.amount.setValue(12, juce::sendNotificationSync);
+            reopened.cancel();
+            commands.detach(root);
+            commands.activate(root);
+            check(tools->amount.getValue() == 12., "SC-243: returning to an open window refreshes the shared parameters");
+            tools->offset.setValue(12, juce::sendNotificationSync);
+            const auto dense = panel.details()->notes.size();
+            tools->offset.setValue(4, juce::sendNotificationSync);
+            check(tools->image() && panel.details()->notes.size() < dense, "SC-243: Density 4 is pending in the first window");
+            commands.detach(root);
+            reopened.offset.setValue(12, juce::sendNotificationSync);
+            reopened.cancel();
+            commands.activate(root);
+            check(tools->offset.getValue() == 12. && tools->image() && panel.details()->notes.size() == dense &&
+                      head() == before, "SC-243: activation refreshes the pending pattern without committing it");
+            check(tools->apply() && engine::readClipDetails(*store, 11).clip->notes.size() == dense,
+                  "SC-243: Apply stores the refreshed pattern, not the old Density");
+            check(root.command(AppCommands::Undo), "SC-243: undo the refreshed pattern");
+            root.frame();
+            commands.detach(root);
+            commands.activate(root);
+            check(!tools->image() && head() == before, "SC-243: activation never starts an edit");
+            // Return by the buttons alone, without a key or menu activating this window.
+            for (const bool switchTabs : {true, false}) {
+                tools->offset.setValue(4, juce::sendNotificationSync);
+                check(tools->image() && panel.details()->notes.size() < dense, "SC-243: pending sparse pattern");
+                reopened.sync();
+                reopened.offset.setValue(12, juce::sendNotificationSync);
+                reopened.cancel();
+                if (switchTabs) {
+                    tools->voices.onClick();
+                    tools->pattern.onClick();
+                    check(tools->offset.getValue() == 12. && tools->image() && panel.details()->notes.size() == dense &&
+                              head() == before, "SC-243: mouse tab change refreshes the preview without committing it");
+                }
+                tools->accept.onClick();
+                check(tools->offset.getValue() == 12. && engine::readClipDetails(*store, 11).clip->notes.size() == dense,
+                      "SC-243: mouse Apply stores the other window's Density with or without a tab change");
+                check(root.command(AppCommands::Undo), "SC-243: undo mouse Apply");
+                root.frame();
+                check(head() == before && !tools->image(), "SC-243: one edit on mouse return");
+            }
+        }
+        tools->reset.onClick();
         tools->voices.onClick();
+        for (std::size_t i = 0; i < tools->pitch.size(); ++i) {
+            check(tools->pitch[i].getValue() == 39. - static_cast<double>(i) &&
+                      tools->pitch[i].keyPressed(eraseValue) && tools->pitch[i].getValue() == 36.,
+                  "SC-243: each opening pitch resets to C1 on Delete");
+        }
+        tools->reset.onClick();
         for (std::size_t i = 1; i < 4; ++i) tools->enabled[i].onClick();
         tools->up.onClick();
+        tools->velocity[0].setValue(127, juce::sendNotificationSync);
+        check(tools->velocity[0].keyPressed(clearParameter) && tools->velocity[0].getValue() == 100.,
+              "SC-243: Delete resets voice velocity");
         tools->velocity[0].setValue(86, juce::sendNotificationSync);
-        check(tools->pitch[0].getValue() == 61. && tools->pitch[3].getValue() == 68.,
+        check(tools->pitch[0].getValue() == 40. && tools->pitch[3].getValue() == 37.,
               "the voice arrows transpose all four pitches");
         tools->pattern.onClick();
+        tools->rotation[0].setValue(15, juce::sendNotificationSync);
+        check(tools->rotation[0].getValue() == 15. && tools->rotation[0].keyPressed(clearParameter) &&
+                  tools->rotation[0].getValue() == 0., "SC-243: at 16 steps, rotation goes to 15 and resets to zero");
         tools->rotation[0].setValue(1, juce::sendNotificationSync);
         check(head() == before && tools->image() && panel.details()->notes.size() > 3,
               "the pattern tab previews new notes and preserves other pitches");
@@ -18327,6 +18421,23 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
               "one Euclidean Apply is one undo step");
         root.frame();
         check(head() == before && panel.details()->notes.size() == 3, "restore the three input notes");
+        {
+            UiPeerRoot surface;
+            surface.setSize(root.getWidth(), root.getHeight());
+            surface.addAndMakeVisible(root);
+            surface.setVisible(true);
+            surface.addToDesktop(0);
+            tools->amount.setValue(6, juce::sendNotificationSync);
+            tools->amount.grabKeyboardFocus();
+            auto *peer = surface.getPeer();
+            const bool focused = tools->amount.hasKeyboardFocus(false);
+            const bool handled = peer && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::backspaceKey));
+            check(focused && handled && tools->amount.getValue() == 16. && head() == before &&
+                      engine::readClipDetails(*store, 11).clip.has_value(),
+                  "SC-243: Backspace resets focused Steps and leaves the clip intact");
+            if (head() != before) return;
+            tools->cancel();
+        }
         panel.setToolsTab(0);
     }
     const int both = ClipViewPanel::kToolsWidth;
