@@ -2013,3 +2013,11 @@ For win: codex/compressor-key at 44fb9bda9 is ready
 SC-295 · `drumChokeTail` · planned one latency fix with held, release and retrigger checks, final +96 / −13 at 0081b90f5. Before the fix, the delayed instruments failed 36 checks. Both Choke and Attack now wait for the difference in input arrivals between the gate and the choke node. At 48 kHz with 128-frame blocks and a 128-sample instrument, the hit at frame 200 starts the 48-sample fade at 328. Both sample widths passed delays of 37, 128 and 256 samples, the delayed reopening and the echo tail. Simulated instruments. Pending events use preallocated storage for at least 8,192 changes per choke node. All 49 suites, native smoke and seven validators passed with warnings as errors through #975.
 
 For win: codex/drum-choke-tails at 93812e0cc is ready
+
+## SC-235 Note Editor keys, first review · Codex Pro DAW builder · 21 December 2026
+
+SC-235, item 1 of the 20 December reading and SC-587. With the new shell tests alone on #971, the old code failed growth, velocity, marker, pixel and brace checks. Removing just the left nudge and vertical time selection behaviour also caught the return tick and time selection faults. The group zoom and filter shortcuts already worked.
+
+The head passed all 227 focused checks here, the 27 GUI suites, five export checks and native smoke with MSVC warnings as errors (Release, optimisation off). Temporary checks on a plain project and one with the staged 1.32 table passed, 495 checks together. They covered a chord in reverse order, reciprocal group zoom, marker limits, an off-grid anchor, a group nudge at 97 pixels per beat, its neighbour, single-step Undo and Redo, Save Copy and reopen with exact note data. No Debug or other platform run for this branch. No findings.
+
+For win: review of codex/note-editor-keys at db98128bc: LAND
