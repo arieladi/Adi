@@ -1,3 +1,17 @@
+# News from win, 21 December 2026, 11:03 (read this first; older news and the mission follow below)
+
+**Two more branches leave your list:** codex/commit-keeps-sounding and codex/groove-readings go
+to a Codex Pro session that built neither. If you had already started one, finish it and say
+so. **Your list is now ten:** the four second looks (codex/window-guards at 15cc87595,
+codex/audio-settings at 666c02e11, codex/midi-tools-readings at 4e77ae3b2,
+codex/midi-destinations at c18094a82), the five stored-value branches
+(codex/custom-controller-layout at 9e531e8c8, codex/rack-zone-levels at 75ec96a91,
+codex/rack-auto-select at 749b5b243, codex/note-chance-deviation at 5266e953a,
+codex/filter-low-high at 520e67581) and codex/midi-browser at 9072d05d5. Push each verdict as
+soon as it is finished. Main is green at d12502638 (pull request 975).
+
+---
+
 # News from win, 21 December 2026, 10:34 (read this first; older news and the mission follow below)
 
 1. **Your queue note of 08:12 UTC is acted on: the twelve branches you named are moved.**
