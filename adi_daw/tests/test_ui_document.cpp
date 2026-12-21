@@ -8,6 +8,7 @@
 #include "adi/builtin_catalog.hpp"
 #include "adi/rack_presets.hpp"
 #include "adi/clip_commands.hpp"
+#include "adi/warp_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/launcher.hpp"
@@ -8835,6 +8836,84 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
     check(doc->endMixerDrag(), "the held fader let go");
     check(silentAfter() == 0, "and none after it is let go");
     check(doc->mailbox().playing(), "and the transport plays on");
+
+    // DF-E134: stall only the replacement's disk worker. The old graph must
+    // keep sounding while the owner prepares the new playhead and loop pages.
+    const auto replace = [&](auto edit, const char *what) {
+        auto *running = doc->session().clips();
+        auto &graph = doc->session().graph();
+        check(running && running->prime(), "the active reader is warm before the edit");
+        const auto *before = graph.adoptedTransportState();
+        engine::ClipPlayback::stallNewReadersForTest = true;
+        const bool edited = edit() && doc->synchronise();
+        engine::ClipPlayback::stallNewReadersForTest = false;
+        auto *replacement = doc->session().clips();
+        check(edited && replacement && replacement != running, what);
+        if (!replacement || replacement == running)
+            return;
+        const auto peak = block();
+        check(peak > 0 && graph.adoptedTransportState() == before && doc->mailbox().playing(),
+              "an unready replacement leaves the playing block on the old reader");
+        replacement->stallForTest(false);
+        bool continuous = true;
+        for (int i = 0; i < 200 && graph.adoptedTransportState() == before; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continuous = block() > 0 && continuous;
+        }
+        check(continuous && graph.adoptedTransportState() != before &&
+                  graph.adoptedTransportState() == graph.currentTransportState() && block() > 0,
+              "the prepared edit reaches playback without a gap");
+    };
+    const auto toneId = doc->view().current()->findTrack(4)->clips.front()->id;
+    replace([&] {
+        ui::AudioImport another;
+        if (!doc->prepareImport(wav.string(), 1'700'000'000'000'001, another))
+            return false;
+        auto later = ui::dropAudio(*doc->view().current(), 4, 32 * textproj::kPPQ, "later", another);
+        return later.refusal.empty() && doc->ops().submit(std::move(later.ops)).ok;
+    }, "place another clip 32 beats later");
+    replace([&] { return doc->ops().undo().ok; }, "undo the later clip");
+    replace([&] { return doc->ops().redo().ok; }, "redo the later clip");
+    OpRequest loop;
+    loop.opType = "transport.setLoop";
+    loop.payload = {{"on", true}, {"start", 0}, {"end", 8 * textproj::kPPQ}};
+    check(doc->ops().submit(loop).ok && doc->synchronise() && block() > 0 &&
+              doc->session().transport().looping(), "loop playback before the next replacement");
+    OpRequest gain;
+    gain.opType = "clip.setGain";
+    gain.payload = {{"id", toneId}, {"gain", -18.}};
+    auto &host = doc->session().graph();
+    const auto unchanged = block();
+    engine::ClipPlayback::stallNewReadersForTest = true;
+    const bool pending = doc->ops().submit(gain).ok && doc->synchronise();
+    engine::ClipPlayback::stallNewReadersForTest = false;
+    check(pending && block() > 0 && host.adoptedTransportState() != host.currentTransportState(),
+          "a gain change waits on the original sound");
+    const auto stale = host.currentGeneration();
+    check(doc->ops().undo().ok && doc->synchronise() && host.currentGeneration() > stale,
+          "Undo supersedes the stalled edit before it sounds");
+    bool stillOriginal = true;
+    int undoBlocks = 0;
+    do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        stillOriginal = std::abs(block() - unchanged) < .0001f && stillOriginal;
+        ++undoBlocks;
+    } while (host.adoptedTransportState() != host.currentTransportState() && undoBlocks < 200);
+    check(stillOriginal && host.adoptedTransportState() == host.currentTransportState() &&
+              std::abs(block() - unchanged) < .0001f, "the superseded gain never reaches the speakers");
+    check(doc->beginMixerDrag(fader, -9, "Change Track Volume"), "hold a fader during a source change");
+    replace([&] { return doc->ops().submit(gain).ok; }, "commit clip gain under the held fader");
+    check(block() < unchanged * .3f, "the new gain is audible after the handover");
+    check(doc->endMixerDrag() && block() > 0, "release after the source change");
+    replace([&] {
+        clip_edit::WarpOptions warp;
+        warp.analysis.sourceBpm = 120.;
+        auto prepared = clip_edit::prepareSetWarp(doc->store(), toneId, warp, 48000);
+        return prepared.ok && doc->ops().commitPrepared(std::move(prepared),
+            [](Store& store, clip_edit::PreparedEdit& edit, Actor actor) {
+                return clip_edit::commitPrepared(store, edit, actor);
+            }).ok;
+    }, "enable Beats Warp on the sounding clip at 120 BPM");
     doc->release();
 }
 // walk-B B12: Space commits `transport.play` and then posts Play, and that commit builds a new

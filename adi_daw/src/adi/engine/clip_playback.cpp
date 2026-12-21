@@ -1339,6 +1339,7 @@ struct ClipPlayback::Impl {
     std::map<std::int64_t, DecodeProblem> terminalProblems;
     std::chrono::steady_clock::time_point nextDecodePoll;
     std::atomic<bool> stalled{false};
+    std::atomic<bool> awaitingPrime{false};
     std::atomic<const ClipPlayback::RequestSnapshotProbeForTest*> requestProbe{nullptr};
     // Last member so all workers join before any of their clips are destroyed.
     std::vector<std::jthread> workers;
@@ -1853,6 +1854,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
         for(auto* clip:t->clips) clip->playbackDelay=t->playbackDelay;
     }
     if(impl_->clips.empty() || impl_->synchronousReads) return;
+    if (stallNewReadersForTest) stallForTest(true);
     // A single worker handles native-rate playback and small conversion jobs.
     // Spread heavier conversion work without increasing the number of workers
     // with every added clip. Each clip still has exactly one page writer.
@@ -2912,9 +2914,23 @@ std::vector<std::string> ClipPlayback::decodeProblems() const {
     }
     return result;
 }
+bool ClipPlayback::awaitingPrime() const noexcept {
+    return impl_->awaitingPrime.load(std::memory_order_acquire);
+}
+void ClipPlayback::setAwaitingPrime(bool waiting) noexcept {
+    impl_->awaitingPrime.store(waiting, std::memory_order_release);
+}
 bool ClipPlayback::prime(std::chrono::milliseconds timeout,std::stop_token stop) {
     if(audio::onAudioThread)return false;
-    return primeTargets(impl_->transport,nullptr,timeout,true,stop);
+    // A driver that explicitly primes between callbacks need not pump the
+    // document timer. Complete the same handshake, including the loop head.
+    const auto& target = impl_->transport;
+    if (!awaitingPrime()) return primeTargets(target,nullptr,timeout,true,stop);
+    auto head = target;
+    head.locate(target.loopBegin());
+    if (!primeTargets(target, target.looping() ? &head : nullptr, timeout, true, stop)) return false;
+    setAwaitingPrime(false);
+    return true;
 }
 bool ClipPlayback::waitForWarp(std::stop_token stop) const {
     if(audio::onAudioThread)return false;
