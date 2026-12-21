@@ -48703,6 +48703,13 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
                 return row.get();
         return nullptr;
     };
+    constexpr auto loopback = "audio.loopbackSource";
+    const auto *source = settings::find(loopback);
+    panel.showPage("Audio");
+    check(source && source->page == "Audio" && tabOf(*source).empty() && !rowFor(loopback),
+          "DF-E84: keep Loopback in the registry but hide it from the Audio page until wired");
+    panel.find("Loopback");
+    check(!rowFor(loopback), "DF-E84: Find cannot offer the inactive loopback input");
     panel.showPage("Display & Input");
     auto *row = rowFor(language->key);
     check(row && !row->control->isEnabled() && row->getTooltip().contains("Not available in this build"),
@@ -49669,7 +49676,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::StringArray ins, outs{"Speakers"};
     juce::String unavailableOutput;
     double nativeRate = 48000.;
-    bool reportsInactiveInputs = false, requireSafeBufferRetry = false;
+    bool reportsInactiveInputs = false, requireSafeBufferRetry = false, combinedDevice = false;
     int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
@@ -49683,7 +49690,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     int getIndexOfDevice(juce::AudioIODevice *device, bool asInput) const override {
         return device != nullptr ? getDeviceNames(asInput).indexOf(device->getName()) : -1;
     }
-    bool hasSeparateInputsAndOutputs() const override { return true; }
+    bool hasSeparateInputsAndOutputs() const override { return !combinedDevice; }
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
         if (in.isNotEmpty())
             ++inputAttempts;
@@ -49691,6 +49698,86 @@ struct ListedAudioType final : juce::AudioIODeviceType {
                           nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
     }
 };
+void combinedAudioInputName(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "combined-audio.json");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface"}, 0);
+    auto *const type = driver.get();
+    type->outs = juce::StringArray{"Interface"};
+    type->reportsInactiveInputs = true;
+    type->combinedDevice = true;
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "DF-W51: open one interface without a separate input device");
+    auto *const device = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(device && device->getName() == "Interface" && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "DF-W51: the device has a name, the input setup does not");
+    if (!device)
+        return;
+    const auto inputLabel = [&]() {
+        AudioDevicePage page(manager, prefs);
+        for (auto *child : page.getChildren())
+            if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Input Device")
+                return box->getText();
+        return juce::String{};
+    };
+    check(inputLabel() == "No Device", "DF-W51: merely advertising inputs does not mean they are active");
+    check(AudioDevicePage(manager, prefs).inputConfigName() == "Interface",
+          "DF-W51: Input Config names the interface even before a channel is enabled");
+    device->activeIns.setBit(0);
+    check(inputLabel() == "Interface", "DF-W51: a combined device with an active input shows its name");
+    check(AudioDevicePage(manager, prefs).inputConfigName() == "Interface" &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "DF-W51: Input Config shows the active interface without changing the device setup");
+    type->combinedDevice = false;
+    check(inputLabel() == "No Device", "DF-W51: a separate output never supplies a missing input name");
+    type->combinedDevice = true;
+    AudioDevicePage page(manager, prefs);
+    AudioDevicePage::MicrophoneHooks hooks;
+    hooks.permission = [] { return AudioInputPermission::granted; };
+    page.setMicrophoneHooks(hooks);
+    juce::ComboBox *input = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Input Device")
+            input = box;
+    check(input && input->getSelectedId() == 2, "DF-W51: the combined input starts selected");
+    if (!input) return;
+    input->setSelectedId(1, juce::sendNotificationSync);
+    check(input->getSelectedId() == 1 && inputLabel() == "No Device" &&
+              prefs.get("audio.inputDevice") == kNoInputDevice && openRecordingInput(manager, prefs).isNotEmpty(),
+          "DF-W51: No Device stays selected across a refresh even when input channels are active");
+    input->setSelectedId(2, juce::sendNotificationSync);
+    check(input->getText() == "Interface" && manager.getAudioDeviceSetup().inputDeviceName == "Interface" &&
+              prefs.get("audio.inputDevice") != kNoInputDevice && openRecordingInput(manager, prefs).isEmpty(),
+          "DF-W51: choosing the interface again binds the input and permits recording");
+
+    // A fresh combined driver may report an active input with no explicit name.
+    if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
+        std::string why;
+        prefs.set("audio.inputDevice", std::string{}, {}, why);
+        auto setup = manager.getAudioDeviceSetup();
+        setup.inputDeviceName.clear();
+        setup.inputChannels.clear();
+        check(manager.setAudioDeviceSetup(setup, true).isEmpty(), "DF-W51: return to the unnamed combined input");
+        auto *combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+        if (!combined) { check(false, "DF-W51: the combined interface is open"); return; }
+        combined->activeIns.setBit(0);
+        page.setMicrophoneHooks(hooks);
+        page.channels.input.onClick();
+        auto *panel = page.configPanel();
+        check(panel != nullptr, "DF-W51: open Input Config for the displayed interface");
+        if (!panel) return;
+        auto edited = settings::defaultChannelConfig(2, 2);
+        edited.monoInputs[0].on = false;
+        edited.stereoInputs[0].on = false;
+        auto accept = panel->onOk;
+        accept(edited);
+        const auto *active = manager.getCurrentAudioDevice();
+        check(settings::channelConfig(prefs, "Interface") == edited && active &&
+                  active->getActiveInputChannels().toInteger() == 2,
+              "DF-W51: Input Config saves under the displayed name and activates only channel two");
+    }
+}
 void releaseBackgroundAudio(const std::filesystem::path &dir) {
     settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");
     constexpr auto key = "audio.releaseDeviceInBackground";
@@ -50730,6 +50817,12 @@ int main(int argc, char **argv) {
         check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
 #endif
         std::printf("%d checks, %d failures (popup lifetime)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--audio-settings-only") {
+        settingsAvailabilityAndTestTone(temp.path());
+        combinedAudioInputName(temp.path());
+        std::printf("%d checks, %d failures (audio settings)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--appearance-settings-only") {
@@ -54637,7 +54730,7 @@ int main(int argc, char **argv) {
             liveFirst = pages[i] == kLiveTabs[i];
         check(liveFirst && panel.page() == "Display & Input",
               "Live's ten tabs in Live's order, ADI's own pages after them; it opens on Display & Input");
-        // Every setting on exactly one tab; the tabs are the registry's settings, rearranged.
+        // Each offered setting belongs to exactly one tab.
         std::size_t placed = 0;
         bool once = true;
         for (const auto &tab : settingsTabs())
@@ -54648,8 +54741,9 @@ int main(int argc, char **argv) {
                 }
         std::size_t paged = 0;
         for (const auto &s : settings::registry())
-            paged += s.page.empty() ? std::size_t{0} : std::size_t{1}; // internal preferences (DEV-23) have no page
-        check(once && placed == paged, "every setting is on one tab, once");
+            if (!s.page.empty() && s.key != "audio.loopbackSource")
+                ++paged;
+        check(once && placed == paged, "every offered setting is on one tab, once");
         {
             // Live's sections in Live's order (N14), then ADI's own settings on the tab, in the
             // tab's own group: Live 12 manual 2.3.1 lists neither Zoom on Selection, the tooltips
@@ -55455,6 +55549,7 @@ int main(int argc, char **argv) {
     trace("recordingOptions", [&] { recordingOptions(commands, settings, temp.path()); });
     trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
+    trace("combinedAudioInputName", [&] { combinedAudioInputName(temp.path()); });
     trace("settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
     trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
