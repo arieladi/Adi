@@ -40104,6 +40104,13 @@ void readerNavigation(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-369: moving on replaces the description");
     check(peer->handleKeyPress(up) && notes && says("C3", "2.1.1"), "SC-369: reading backwards follows the anchor");
     check(notes && root.lastAnnouncement == notes->getDescription(), "SC-369: Alt+Up posts the note that was reached");
+    const int extendedNotes = AppCommands::commandFor("options.speak-extended-midi-note-description");
+    check(extendedNotes != 0 && commands.speaks(extendedNotes), "SC-369: extended MIDI description starts on");
+    check(extendedNotes != 0 && root.command(extendedNotes) && peer->handleKeyPress(down) &&
+              root.lastAnnouncement == "E3" && notes->getDescription() == root.lastAnnouncement,
+          "SC-369: compact speech identifies the note without the range or velocity");
+    check(extendedNotes != 0 && root.command(extendedNotes) && peer->handleKeyPress(up) && says("C3", "2.1.1"),
+          "SC-369: extended speech restores times and velocity");
     const juce::KeyPress extend(juce::KeyPress::downKey, juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
     check(peer->handleKeyPress(extend) && notes && says("E3", "2.2.1") &&
               root.lastAnnouncement.contains("2 selected"), "SC-369: extending reads the new anchor and selection size");
@@ -40241,13 +40248,53 @@ void readerNavigation(AppCommands &commands, const std::filesystem::path &dir) {
     juce::ApplicationCommandInfo info(C::ToggleOverview);
     commands.getCommandInfo(C::ToggleOverview, info);
     root.announce({});
-    check(root.command(C::SpeakCommands) && commands.manager.invokeDirectly(C::ToggleOverview, false) &&
-              root.lastAnnouncement == info.shortName, "SC-369: a menu invocation announces its current name");
+    check(commands.speaks(C::SpeakCommands) && commands.manager.invokeDirectly(C::ToggleOverview, false) &&
+              root.lastAnnouncement == info.shortName, "SC-369: menu invocations are spoken by default");
     root.announce({});
     check(root.command(C::SpeakCommands) && commands.manager.invokeDirectly(C::ToggleOverview, false) &&
               root.lastAnnouncement.isEmpty(), "SC-369: turning menu speech off silences the same command");
+    check(root.command(C::SpeakCommands), "SC-369: restore the menu speech setting");
+    const int infoSpeech = C::commandFor("options.speak-info-text");
+    const int stateSpeech = C::commandFor("options.speak-parameter-states");
+    check(infoSpeech != 0 && !commands.speaks(infoSpeech) && stateSpeech != 0 && !commands.speaks(stateSpeech),
+          "SC-369: Info Text and parameter states are off by default");
+    juce::Slider gain;
+    root.addAndMakeVisible(gain);
+    gain.setBounds(10, 10, 100, 32);
+    gain.setTitle("Gain");
+    gain.setTooltip("Sets the gain.");
+    gain.setRange(0., 12., 1.);
+    gain.setTextValueSuffix(" dB");
+    gain.setValue(4., juce::dontSendNotification);
+    root.announce({});
+    root.hover(&gain, {8, 8});
+    check(root.lastAnnouncement.isEmpty(), "SC-369: hovering is quiet by default");
+    root.hover(nullptr, {});
+    const juce::KeyPress speakKey('H', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier |
+                                      juce::ModifierKeys::altModifier, 0);
+    check(infoSpeech != 0 && commands.manager.getKeyMappings()->findCommandForKeyPress(speakKey) == infoSpeech &&
+              root.command(infoSpeech), "SC-369: the Info Text shortcut toggles the menu choice");
+    root.hover(&gain, {8, 8});
+    check(root.lastAnnouncement == root.infoText() && root.lastAnnouncement.contains("Sets the gain."),
+          "SC-369: moving onto a control speaks its Info View text");
+    root.announce({});
+    root.hover(&gain, {9, 8});
+    check(root.lastAnnouncement.isEmpty() && infoSpeech != 0 && root.command(infoSpeech),
+          "SC-369: motion inside the same control does not repeat the text");
+    root.hover(nullptr, {});
+    check(stateSpeech != 0 && root.command(stateSpeech), "SC-369: enable parameter states");
+    root.announceLimits(gain);
+    check(root.lastAnnouncement.contains("4 dB") && !root.lastAnnouncement.contains("Minimum"),
+          "SC-369: parameter state includes its current value independently of limits");
+    check(root.command(C::SpeakLimits), "SC-369: request both announcements");
+    root.announceLimits(gain);
+    check(root.lastAnnouncement.contains("4 dB") && root.lastAnnouncement.contains("Minimum 0 dB, maximum 12 dB"),
+          "SC-369: speaking slider limits retains the parameter value");
+    check(root.command(C::SpeakLimits) && stateSpeech != 0 && root.command(stateSpeech),
+          "SC-369: restore parameter and limit choices");
     check(C::commandFor("options.speak-menu-commands") != 0 && C::commandFor("options.speak-slider-limits") != 0 &&
-              C::commandFor("options.speak-time-in-seconds") != 0, "SC-369: three speech choices in Options");
+              C::commandFor("options.speak-time-in-seconds") != 0 && extendedNotes != 0 && infoSpeech != 0 &&
+              stateSpeech != 0, "SC-369: six speech choices in Options");
 }
 // SC-590: dispatch real key presses through the software peer, including the
 // controls that have no native window and the separate track-control panel.
@@ -51944,14 +51991,25 @@ int main(int argc, char **argv) {
             const auto toggle = [&](int id, const char *label) {
                 const bool before = commands.speaks(id);
                 if (!hasSwitch(id, label, before) || !window.root().command(id)) return false;
-                AppCommands restored(settings);
+                settings::AppSettings savedSpeech(appdata::App::Daw, settings.file());
+                AppCommands restored(savedSpeech);
                 const bool changed = hasSwitch(id, label, !before) && restored.speaks(id) == !before;
                 return window.root().command(id) && changed && hasSwitch(id, label, before);
             };
-            check(toggle(C::SpeakCommands, "Speak Menu Commands") &&
-                      toggle(C::SpeakLimits, "Speak Minimum and Maximum Slider Values") &&
-                      toggle(C::SpeakSeconds, "Speak Time in Seconds"),
-                  "SC-369: Options > Accessibility has three independent persistent switches");
+            std::vector<int> speechOrder;
+            const auto speechChoices = speech();
+            for (juce::PopupMenu::MenuItemIterator it(speechChoices); it.next();)
+                speechOrder.push_back(it.getItem().isSeparator ? 0 : it.getItem().itemID);
+            check(speechOrder == std::vector<int>{C::SpeakInfoText, 0, C::SpeakCommands, C::SpeakLimits,
+                                           C::SpeakSeconds, C::SpeakParameterStates, C::SpeakExtendedMidiNotes},
+                  "SC-369: Speak Info Text comes before the separator and five speech options");
+            check(toggle(C::SpeakInfoText, "Speak Info Text") &&
+                      toggle(C::SpeakCommands, "Speak Menu Commands") &&
+                      toggle(C::SpeakLimits, "Speak Minimum and Maximum Sliders Values") &&
+                      toggle(C::SpeakSeconds, "Speak Time in Seconds") &&
+                      toggle(C::SpeakParameterStates, "Speak Parameter States") &&
+                      toggle(C::SpeakExtendedMidiNotes, "Speak Extended MIDI Note Description"),
+                  "SC-369: all six Accessibility options persist independently across launches");
         }
         {
             const auto fileIndex = names.indexOf("File");
@@ -52070,8 +52128,10 @@ int main(int argc, char **argv) {
                       C::ToggleGroovePool == C::TapTempo + 1 && C::ExtractGroove == C::ToggleGroovePool + 1 &&
                       C::SaveDefaultSet == C::ExtractGroove + 1 && C::SaveTemplate == C::SaveDefaultSet + 1 &&
                       C::SpeakCommands == C::SaveTemplate + 1 && C::SpeakLimits == C::SpeakCommands + 1 &&
-                      C::SpeakSeconds == C::SpeakLimits + 1 &&
-                      C::GroupNotesAll == C::SpeakSeconds + 1 && C::GroupNotesOne == C::GroupNotesAll + 1 &&
+                      C::SpeakSeconds == C::SpeakLimits + 1 && C::SpeakInfoText == C::SpeakSeconds + 1 &&
+                      C::SpeakParameterStates == C::SpeakInfoText + 1 &&
+                      C::SpeakExtendedMidiNotes == C::SpeakParameterStates + 1 &&
+                      C::GroupNotesAll == C::SpeakExtendedMidiNotes + 1 && C::GroupNotesOne == C::GroupNotesAll + 1 &&
                       C::UngroupNotes == C::GroupNotesOne + 1 && C::LastId == C::UngroupNotes,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "

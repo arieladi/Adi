@@ -530,6 +530,9 @@ const StableEntry *stableEntry(int id) noexcept {
         {"options.speak-menu-commands", "Options"},
         {"options.speak-slider-limits", "Options"},
         {"options.speak-time-in-seconds", "Options"},
+        {"options.speak-info-text", "Options"},
+        {"options.speak-parameter-states", "Options"},
+        {"options.speak-extended-midi-note-description", "Options"},
         {"edit.group-notes-all", "Edit"},
         {"edit.group-notes-one", "Edit"},
         {"edit.ungroup-notes", "Edit"},
@@ -686,6 +689,9 @@ const char *speechKey(int id) {
     case AppCommands::SpeakCommands: return "accessibility.menuCommands";
     case AppCommands::SpeakLimits: return "accessibility.sliderLimits";
     case AppCommands::SpeakSeconds: return "accessibility.seconds";
+    case AppCommands::SpeakInfoText: return "accessibility.infoText";
+    case AppCommands::SpeakParameterStates: return "accessibility.parameterStates";
+    case AppCommands::SpeakExtendedMidiNotes: return "accessibility.extendedMidiNotes";
     default: return nullptr;
     }
 }
@@ -865,8 +871,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo",
                                   "Groove Pool", "Extract Groove",
                                   "Save Live Set As Default Set...", "Save Live Set As Template...",
-                                  "Speak Menu Commands", "Speak Minimum and Maximum Slider Values",
-                                  "Speak Time in Seconds", "Group Notes (Play All)", "Group Notes (Play One)", "Ungroup Notes"};
+                                  "Speak Menu Commands", "Speak Minimum and Maximum Sliders Values",
+                                  "Speak Time in Seconds", "Speak Info Text", "Speak Parameter States",
+                                  "Speak Extended MIDI Note Description",
+                                  "Group Notes (Play All)", "Group Notes (Play One)", "Ungroup Notes"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1509,9 +1517,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case DelayCompensation: // manual 18.7: the Options menu's switch, ticked from the setting (MX-04)
         info.setTicked(delayCompensation_);
         break;
+    case SpeakInfoText:
+        info.addDefaultKeypress('h', cmd | alt | shift);
+        [[fallthrough]];
     case SpeakCommands:
     case SpeakLimits:
     case SpeakSeconds:
+    case SpeakParameterStates:
+    case SpeakExtendedMidiNotes:
         info.setTicked(speaks(id));
         break;
     case ChaseMidiNotes: // SC-232: the Options menu's switch, ticked from `midi.chaseNotes`
@@ -2744,6 +2757,8 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
     hovered_ = target;
     refreshMixerStatus();
     refreshHoveredInfo();
+    if (infoText_.isNotEmpty() && commands_.speaks(AppCommands::SpeakInfoText))
+        announce(infoText_);
 }
 void AdiRootComponent::refreshMixerStatus() {
     auto *target = hovered_.getComponent();
@@ -3373,9 +3388,20 @@ void AdiRootComponent::announce(const juce::String &words) {
         juce::AccessibilityHandler::postAnnouncement(words, juce::AccessibilityHandler::AnnouncementPriority::medium);
 }
 void AdiRootComponent::announceLimits(juce::Slider &slider) {
-    if (isParentOf(&slider) && commands_.speaks(AppCommands::SpeakLimits))
-        announce("Minimum " + slider.getTextFromValue(slider.getMinimum()) + ", maximum " +
-                 slider.getTextFromValue(slider.getMaximum()));
+    if (!isParentOf(&slider)) return;
+    juce::StringArray words;
+    if (commands_.speaks(AppCommands::SpeakParameterStates)) {
+        words.add(slider.getTextFromValue(slider.getValue()));
+        if (const auto *strip = slider.findParentComponentOfClass<MixerStrip>()) {
+            const auto automation = strip->automation(slider);
+            if (automation == MixerStrip::Automation::Followed) words.add("automated");
+            if (automation == MixerStrip::Automation::Overridden) words.add("automation overridden");
+        }
+    }
+    if (commands_.speaks(AppCommands::SpeakLimits))
+        words.add("Minimum " + slider.getTextFromValue(slider.getMinimum()) + ", maximum " +
+                  slider.getTextFromValue(slider.getMaximum()));
+    if (!words.isEmpty()) announce(words.joinIntoString(", "));
 }
 void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
     if (auto *slider = dynamic_cast<juce::Slider *>(focused))
@@ -8864,6 +8890,9 @@ bool AdiRootComponent::command(int id) {
     }
     case AppCommands::SpeakCommands:
     case AppCommands::SpeakLimits:
+    case AppCommands::SpeakInfoText:
+    case AppCommands::SpeakParameterStates:
+    case AppCommands::SpeakExtendedMidiNotes:
     case AppCommands::SpeakSeconds: {
         std::string why;
         if (!commands_.toggleSpeech(id, why)) return fail(why);
@@ -9258,8 +9287,11 @@ class ShellMenu final : public juce::MenuBarModel {
                         menu.addSeparator();
                     else if (id == kAccessibilityMenu) {
                         juce::PopupMenu speech;
+                        speech.addCommandItem(&commands.manager, AppCommands::SpeakInfoText);
+                        speech.addSeparator();
                         for (const int choice : {AppCommands::SpeakCommands, AppCommands::SpeakLimits,
-                                                 AppCommands::SpeakSeconds})
+                                                 AppCommands::SpeakSeconds, AppCommands::SpeakParameterStates,
+                                                 AppCommands::SpeakExtendedMidiNotes})
                             speech.addCommandItem(&commands.manager, choice);
                         menu.addSubMenu("Accessibility", std::move(speech));
                     }

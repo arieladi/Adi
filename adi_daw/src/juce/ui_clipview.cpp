@@ -1269,7 +1269,9 @@ juce::String NoteEditor::reading() const {
     const auto window = ClipWindow::of(*clip);
     const auto begin = window.toArrangement(note->startTicks);
     const auto end = window.toArrangement(note->startTicks + note->durationTicks);
-    auto words = juce::String(named(note->key)) + ", " + position(begin) + " to " + position(end) +
+    auto words = juce::String(named(note->key));
+    if (panel.root.commands().speaks(AppCommands::SpeakExtendedMidiNotes))
+        words += ", " + position(begin) + " to " + position(end) +
                  ", velocity " + juce::String(static_cast<int>(note->velocity));
     if (!note->active) words += ", muted";
     if (selected().size() > 1) words += ", " + juce::String(static_cast<int>(selected().size())) + " selected";
