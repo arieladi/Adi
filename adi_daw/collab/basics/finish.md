@@ -1751,6 +1751,10 @@ SC-242, item 1. The Custom Controller Layout editor and staged 1.51 storage now 
 
 For win: codex/custom-controller-layout at 9e531e8c8 is ready for the editor and storage only.
 
+SC-230. Chance and signed velocity deviation in the Note Editor, Play All and Play One in Arrangement and Session, Undo, copy, Consolidate and clip paste both ways across staged 1.45. Planned about 750 product and 300 test lines plus format work. Final +823/-48 in source, +300/-6 in tests and fixtures, +44/-1 in build and format files. Before implementation 18 of 27 new checks failed. Now adi_midi_clips_tests and adi_ui_shell_tests --note-variation-only pass. With #972 merged and warnings as errors, all 28 affected suites, all 27 GUI suites (10,749 shell checks), five export checks and application smoke passed. The shell logged the deliberate assertion probe and the debug runtime allocation dump.
+
+For win: codex/note-chance-deviation at 5266e953a is ready.
+
 ## Live readings · Codex Pro windows · 21 December 2026
 
 SC-592 · reading 7 on 21 December confirms the existing controlBarAdjustments result on codex/midi-browser. The last rate remains 44.1 kHz when audio is switched off and when switched back on. 48.0 kHz also matches. No further change.
