@@ -235,6 +235,10 @@ std::optional<Monitor> monitorCellAt(juce::Rectangle<float> box, juce::Point<int
             return i == 0 ? Monitor::In : i == 1 ? Monitor::Auto : Monitor::Off;
     return std::nullopt;
 }
+bool deleteEnvelopeKey(const juce::KeyPress &key) {
+    return key.getKeyCode() == juce::KeyPress::deleteKey &&
+           key.getModifiers().withoutMouseButtons() == juce::ModifierKeys::ctrlModifier;
+}
 void configureMixValues(ValueSlider &volume, ValueSlider &pan, bool vertical) {
     if (vertical) {
         // Live's Mixer View: the fader is the ◁ beside the meter, on the meter's scale.
@@ -371,6 +375,18 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         active.getProperties().set("live.font", static_cast<double>(look::fontTitle)); // Live's big number in its mixer
     }
     configureMixValues(volume, pan, panel.vertical());
+    volume.beforeValueKey = [this](const juce::KeyPress &key) {
+        if (!deleteEnvelopeKey(key))
+            return false;
+        panel_.root.deleteControlAutomation(volumeTarget(track_));
+        return true;
+    };
+    pan.beforeValueKey = [this](const juce::KeyPress &key) {
+        if (!deleteEnvelopeKey(key))
+            return false;
+        panel_.root.deleteControlAutomation(panTarget(track_));
+        return true;
+    };
     for (auto *s : {&volume, &pan}) {
         addAndMakeVisible(*s);
         s->applyInputSettings(panel_.root.commandSettings());
@@ -2364,6 +2380,15 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     knob->valueFromTextFunction = [control = knob.get()](const juce::String &text) {
         return levelValue(text, kSendFloorDb).value_or(control->getValue());
     };
+    knob->beforeValueKey = [this, index](const juce::KeyPress &key) {
+        if (!deleteEnvelopeKey(key))
+            return false;
+        const auto snapshot = panel_.root.current();
+        if (snapshot && index < returns_.size())
+            if (const auto *send = findSend(snapshot->sends, track_, returns_[index]))
+                panel_.root.deleteControlAutomation(sendTarget(send->id, {}));
+        return true;
+    };
     knob->enableValueEdits(kSendFloorDb, 1.); // SC-630: 1 dB per arrow, 0.1 dB with Shift.
     knob->applyInputSettings(panel_.root.commandSettings());
     knob->setScrollWheelEnabled(false);
@@ -2500,8 +2525,58 @@ void MixerStrip::enableAllSends() {
         panel_.root.submitEdits(std::move(edit.ops));
 }
 namespace {
+// Popup items have no tooltip property. Keep the ordinary menu drawing
+// and give disabled commands a component that can explain the missing action.
+class UnavailableMixerCommand final : public juce::PopupMenu::CustomComponent, public juce::SettableTooltipClient {
+  public:
+    explicit UnavailableMixerCommand(const juce::String &reason) { setTooltip(reason); }
+    void getIdealSize(int &width, int &height) override {
+        if (const auto *entry = getItem())
+            getLookAndFeel().getIdealPopupMenuItemSize(entry->text + "  " + entry->shortcutKeyDescription,
+                                                       false, 0, width, height);
+    }
+    void paint(juce::Graphics &g) override {
+        if (const auto *entry = getItem())
+            getLookAndFeel().drawPopupMenuItem(g, getLocalBounds(), false, false, false, false, false, entry->text,
+                                                entry->shortcutKeyDescription, nullptr, nullptr);
+    }
+};
+void unavailableMixerItem(juce::PopupMenu &menu, const char *text, const char *reason, const char *shortcut = "") {
+    juce::PopupMenu::Item entry(text);
+    entry.isEnabled = false;
+    entry.shortcutKeyDescription = shortcut;
+    entry.customComponent = new UnavailableMixerCommand(reason);
+    menu.addItem(std::move(entry));
+}
+void addMixerActions(juce::PopupMenu &menu, AdiRootComponent &root, const AutomationTarget &target,
+                     bool changed, std::function<void()> reset) {
+    const auto current = root.current();
+    const auto *lane = current ? envelopeOf(*current, target).lane : nullptr;
+    menu.addSeparator();
+    unavailableMixerItem(menu, "Show Modulation Source 1: Clip Envelope", "Mixer controls have no clip modulation source yet.");
+    menu.addSeparator();
+    if (lane)
+        root.addAutomationDeleteItem(menu, target, "Ctrl+Del");
+    if (changed) {
+        juce::PopupMenu::Item entry("Return to Default");
+        entry.shortcutKeyDescription = "Del";
+        entry.isEnabled = !root.editStore().readOnly();
+        entry.action = std::move(reset);
+        menu.addItem(std::move(entry));
+    }
+    if (lane || changed)
+        menu.addSeparator();
+    unavailableMixerItem(menu, "Edit MIDI Map", "MIDI Map Mode is unavailable in this build.", "Ctrl+M");
+    unavailableMixerItem(menu, "Edit Key Map", "Computer keys cannot be mapped to mixer controls yet.", "Ctrl+K");
+    menu.addSeparator();
+    menu.addItem("Copy Parameter Name", [name = target.paramName] {
+        juce::SystemClipboard::copyTextToClipboard(juce::String(name));
+    });
+    if (lane && lane->overridden)
+        root.addReenableAutomation(menu, lane);
+}
 void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, const AutomationTarget &target,
-                             std::int64_t track) {
+                             std::int64_t track, bool changed = false) {
     if (menu.getNumItems() > 0)
         menu.addSeparator();
     const auto safe = juce::Component::SafePointer<AdiRootComponent>(&root);
@@ -2509,16 +2584,15 @@ void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, cons
         if (safe)
             safe->showAutomation(track, target);
     });
-    addControlAutomationItems(menu, root, track, target, [safe, track, target] {
+    const auto reset = [safe, track, target] {
         const auto current = safe ? safe->current() : nullptr;
         if (!current || !current->findTrack(track)) return;
         const auto *lane = laneOf(*current, target.ownerKind, target.ownerId, target.paramRef);
-        if (!lane) return;
         // Session refresh overrides changed baselines. An unchanged default
         // needs the same override without putting a redundant edit in Undo.
         const bool send = target.ownerKind == "routing";
         if (safe->automationCurrent(target) == (send ? kSendSilenceDb : 0.)) {
-            if (safe->overrideLane) safe->overrideLane(lane->id);
+            if (lane && safe->overrideLane) safe->overrideLane(lane->id);
         } else if (send) {
             for (const auto &route : current->sends)
                 if (route && route->id == target.ownerId && route->sourceId == track) {
@@ -2531,7 +2605,16 @@ void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, cons
             safe->submitEdit("mixer.setPan", {{"id", track}, {"pan", 0.}}, "Change \"Track Panning\"");
         else
             safe->submitEdit("mixer.setVolume", {{"id", track}, {"db", 0.}}, "Change Track Volume");
+    };
+    if (target.paramRef == "mute") {
+        addControlAutomationItems(menu, root, track, target, reset);
+        return;
+    }
+    menu.addItem("Show Automation In New Lane", !root.editStore().readOnly(), false, [safe, track, target] {
+        if (safe)
+            safe->addAutomationLane(track, target);
     });
+    addMixerActions(menu, root, target, changed, reset);
 }
 void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t destination, bool newLane) {
     const auto current = root.current();
@@ -2569,52 +2652,65 @@ void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t
 }
 } // namespace
 juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
-    // Live's Enable Send, ticked while the send is on. A track's sends are on from the start; a
-    // return's are off until it is chosen (ADR-0203 d3).
     juce::PopupMenu m;
-    if (index >= sends_.size() || index >= returns_.size())
+    const auto current = panel_.root.current();
+    if (!current || index >= sends_.size() || index >= returns_.size())
         return m;
-    const bool on = sendOn(index);
-    const SafePointer<MixerStrip> safe(this);
     const auto id = track_;
-    m.addItem("Enable Send", true, on, [safe, id, index, on] {
-        if (safe && safe->track_ == id)
+    const auto destination = returns_[index];
+    const auto *strip = current->findTrack(id);
+    if (!strip)
+        return m;
+    const auto *send = findSend(current->sends, id, destination);
+    const bool on = adi::ui::sendOn(*strip, send);
+    const bool writable = !panel_.root.editStore().readOnly();
+    const SafePointer<MixerStrip> safe(this);
+    // Check the destination again when a popup outlives a return reorder.
+    const auto valid = [safe, id, index, destination] {
+        return safe && safe->track_ == id && index < safe->returns_.size() && safe->returns_[index] == destination;
+    };
+    m.addItem(on ? "Disable Send" : "Enable Send", writable, false, [safe, valid, index, on] {
+        if (valid())
             safe->enableSend(index, !on);
     });
-    // A return's sends start off; Live's menu also switches them all on at once (§18.4).
-    if (kind_ == "return")
-        m.addItem("Enable All Sends", [safe, id] {
-            if (safe && safe->track_ == id)
-                safe->enableAllSends();
-        });
-    // Where this send taps its track (ADR-0245 d10; DF-W33): Live's three, the one it uses ticked.
-    if (const auto current = panel_.root.current()) {
+    m.addItem(on ? "Disable All Sends" : "Enable All Sends", writable, false, [safe, valid, id, on] {
+        if (!valid())
+            return;
+        auto &root = safe->panel_.root;
+        if (const auto snapshot = root.current()) {
+            std::vector<std::int64_t> destinations;
+            returnsFor(snapshot->tracks, id, destinations);
+            auto edit = adi::ui::enableAllSends(*snapshot, id, destinations, !on);
+            if (edit.refusal.empty())
+                root.submitEdits(std::move(edit.ops));
+            else
+                root.say(std::move(edit.refusal));
+        }
+    });
+    if (send) {
+        addMixerAutomationItems(m, panel_.root, sendTarget(send->id, current->tracks, destination), id,
+                                sends_[index]->getValue() > kSendFloorDb);
+    } else {
         m.addSeparator();
-        const auto tap = adi::ui::sendTap(*current, track_, returns_[index]);
-        // A plain local for the lambda: Clang 14 rejects a lambda capturing a structured binding.
-        for (const auto &place : {std::pair{"Pre FX", IndividualSendTap::PreFx},
-                                  std::pair{"Post FX", IndividualSendTap::PostFx},
-                                  std::pair{"Post Mixer", IndividualSendTap::PostMixer}}) {
-            const IndividualSendTap which = place.second;
-            m.addItem(place.first, true, tap == which, [safe, id, index, which] {
-                if (safe && safe->track_ == id)
-                    safe->chooseSendTap(index, which);
-            });
-        }
-        const auto destination = returns_[index];
-        if (const auto *send = findSend(current->sends, track_, destination)) {
-            const auto target = sendTarget(send->id, current->tracks, destination);
-            addMixerAutomationItems(m, panel_.root, target, id);
-        } else {
-            m.addSeparator();
-            for (const bool newLane : {false, true})
-                m.addItem(newLane ? "Show Automation In New Lane" : "Show Automation",
-                          !panel_.root.editStore().readOnly(), false,
-                          [owner = SafePointer<AdiRootComponent>(&panel_.root), id, destination, newLane] {
-                              if (owner)
-                                  showSendAutomation(*owner, id, destination, newLane);
-                          });
-        }
+        for (const bool newLane : {false, true})
+            m.addItem(newLane ? "Show Automation In New Lane" : "Show Automation", writable, false,
+                      [owner = SafePointer<AdiRootComponent>(&panel_.root), id, destination, newLane] {
+                          if (owner)
+                              showSendAutomation(*owner, id, destination, newLane);
+                      });
+        addMixerActions(m, panel_.root, sendTarget(0, current->tracks, destination), false, {});
+    }
+    // ADI's per-send taps follow the measured control groups (ADR-0245 d10).
+    m.addSeparator();
+    const auto tap = adi::ui::sendTap(*current, id, destination);
+    for (const auto &place : {std::pair{"Pre FX", IndividualSendTap::PreFx},
+                              std::pair{"Post FX", IndividualSendTap::PostFx},
+                              std::pair{"Post Mixer", IndividualSendTap::PostMixer}}) {
+        const IndividualSendTap which = place.second;
+        m.addItem(place.first, writable, tap == which, [safe, valid, index, which] {
+            if (valid())
+                safe->chooseSendTap(index, which);
+        });
     }
     return m;
 }
@@ -2665,12 +2761,22 @@ juce::PopupMenu MixerStrip::activatorMenuItems() {
 }
 juce::PopupMenu MixerStrip::panMenuItems() {
     juce::PopupMenu m;
-    m.addItem(1, "Stereo Pan", true, true);
-    // Live's Split Stereo Pan Mode (ADR-0203 d9) needs a pan mode and two pans per
-    // strip in the format and the mixer: the engine's (collab/window.md, N12).
-    m.addItem(2, "Split Stereo Pan", false, false);
-    if (const auto current = panel_.root.current(); current && current->findTrack(track_))
-        addMixerAutomationItems(m, panel_.root, panTarget(track_), track_);
+    const auto current = panel_.root.current();
+    const auto *strip = current ? current->findTrack(track_) : nullptr;
+    if (!strip)
+        return m;
+    const bool split = strip->panMode == "split";
+    const char *modeLabel = split ? "Select Stereo Pan Mode" : "Select Split Stereo Pan Mode";
+    m.addItem(modeLabel, !panel_.root.editStore().readOnly(), false,
+              [safe = SafePointer<AdiRootComponent>(&panel_.root), id = track_, split, modeLabel] {
+                  if (!safe)
+                      return;
+                  const auto snapshot = safe->current();
+                  if (snapshot && snapshot->findTrack(id))
+                      safe->submitEdit("mixer.setPanMode", {{"id", id}, {"mode", split ? "stereo" : "split"}},
+                                       modeLabel);
+              });
+    addMixerAutomationItems(m, panel_.root, panTarget(track_), track_, pan.getValue() != 0.);
     return m;
 }
 void MixerStrip::panMenu() {
@@ -2679,7 +2785,7 @@ void MixerStrip::panMenu() {
 juce::PopupMenu MixerStrip::volumeMenuItems() {
     juce::PopupMenu m;
     if (const auto current = panel_.root.current(); current && current->findTrack(track_))
-        addMixerAutomationItems(m, panel_.root, volumeTarget(track_), track_);
+        addMixerAutomationItems(m, panel_.root, volumeTarget(track_), track_, std::abs(volume.getValue()) > .001);
     return m;
 }
 void MixerStrip::volumeMenu() {

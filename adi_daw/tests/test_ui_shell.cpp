@@ -32634,6 +32634,16 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
                   root.undoTitle(false) == "Undo Change Cue Volume" && root.command(AppCommands::Undo) &&
                   sameLevel(readCueSettings(document->store()).volumeDb, -12.),
               "the Cue Volume reset is undoable through the shared value control");
+        check(typeInto(*clickRow, "-3.456") && clickRow->keyPressed(enter) &&
+                  sameLevel(stored().metronomeOptions.levelDb, -3.46),
+              "the typed Metronome level is stored at the slider step");
+        check(root.command(AppCommands::Undo) && sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "Undo restores the click level before typed rounding");
+        check(cueRow && typeInto(*cueRow, "-3.456 dB") && cueRow->keyPressed(enter) &&
+                  sameLevel(readCueSettings(document->store()).volumeDb, -3.46),
+              "the typed Cue Volume is stored at the slider step");
+        check(root.command(AppCommands::Undo) && sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+              "Undo restores the cue level before typed rounding");
     }
 
     // Loop Selection (Ctrl/Cmd+L, manual 6.6) over a time selection from bar 3 to bar 5.
@@ -39797,8 +39807,10 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         };
         const auto plainFader = three->volumeMenuItems();
         juce::PopupMenu::MenuItemIterator plainItem(plainFader);
-        check(plainFader.getNumItems() == 1 && plainItem.next() && plainItem.getItem().text == "Show Automation",
-              "with no Volume lane, the fader offers Show Automation");
+        check(plainItem.next() && plainItem.getItem().text == "Show Automation" && plainItem.getItem().isEnabled &&
+                  plainItem.next() && plainItem.getItem().text == "Show Automation In New Lane" &&
+                  plainItem.getItem().isEnabled && !reenable(plainFader),
+              "SC-460: without a Volume lane the fader starts with both Show Automation commands");
         automation::LaneSpec spec;
         spec.id = 90;
         spec.ownerId = 4;
@@ -39815,8 +39827,8 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         for (juce::PopupMenu::MenuItemIterator it(fader); it.next();)
             if (it.getItem().text == "Delete Automation")
                 canDelete = it.getItem().isEnabled;
-        check(item != nullptr && !item->isEnabled && canDelete,
-              "the fader's own automation can be deleted while Re-Enable is unavailable");
+        check(!item && canDelete,
+              "SC-460: an active Volume envelope adds Delete Automation without a Re-Enable entry");
         const int y = laneTop(root, 4) + 4;
         check(root.arrangement.automationLaneAt(y) == nullptr, "outside Automation Mode a lane's menu has no envelope item");
         root.setAutomationMode(true);
@@ -40493,15 +40505,68 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     };
     const auto volume = volumeTarget(4);
     const auto pan = panTarget(4);
+    const auto groups = [&] {
+        juce::StringArray entries;
+        for (juce::PopupMenu::MenuItemIterator it(captured); it.next();) {
+            const auto &entry = it.getItem();
+            entries.add(entry.isSeparator ? juce::String("|") : entry.text);
+        }
+        return entries.joinIntoString(" / ");
+    };
+    const auto unavailable = [&](const char *name) {
+        const auto entry = item(name);
+        if (!entry || entry->isEnabled || !entry->customComponent) return false;
+        auto *hint = dynamic_cast<juce::TooltipClient *>(entry->customComponent.get());
+        return hint && hint->getTooltip().isNotEmpty();
+    };
+    const juce::String base = "Show Automation / Show Automation In New Lane / | / Show Modulation Source 1: Clip Envelope / | / ";
+    const juce::String maps = "Edit MIDI Map / Edit Key Map / | / Copy Parameter Name";
+    const juce::String taps = " / | / Pre FX / Post FX / Post Mixer";
+    check(openMenu(*row, row->volume) && groups() == base + maps &&
+              unavailable("Show Modulation Source 1: Clip Envelope") && unavailable("Edit Key Map") &&
+              item("Edit MIDI Map")->shortcutKeyDescription == "Ctrl+M" &&
+              item("Edit Key Map")->shortcutKeyDescription == "Ctrl+K",
+          "SC-460: Volume at default, in order, with shortcuts and reasons on unavailable entries");
+    root.setAutomationMode(true);
+    check(openMenu(*row, row->volume) && groups() == base + maps,
+          "SC-460: Automation Mode does not change the unautomated menu");
+    root.setAutomationMode(false);
+    check(openMenu(*row, row->pan) && groups() == "Select Split Stereo Pan Mode / | / " + base + maps &&
+              invoke("Select Split Stereo Pan Mode") && root.current()->findTrack(4)->panMode == "split",
+          "SC-460: Pan offers the split mode first and actually switches the strip");
+    if (root.current()->findTrack(4)->panMode == "split") {
+        check(openMenu(*row, row->pan) && invoke("Select Stereo Pan Mode") &&
+                  root.current()->findTrack(4)->panMode == "stereo" && root.command(AppCommands::Undo) &&
+                  root.current()->findTrack(4)->panMode == "split" && root.command(AppCommands::Undo) &&
+                  root.current()->findTrack(4)->panMode == "stereo",
+              "SC-460: switching pan mode in either direction is undoable");
+    }
+    check(root.submitEdit("mixer.setVolume", {{"id", 4}, {"db", -5.}}, "Change Track Volume"),
+          "SC-460: move Volume off default without an envelope");
+    root.frame();
+    check(openMenu(*row, row->volume) && groups() == base + "Return to Default / | / " + maps &&
+              item("Return to Default")->shortcutKeyDescription == "Del" && invoke("Return to Default") &&
+              root.automationCurrent(volume) == 0. && root.command(AppCommands::Undo) && root.automationCurrent(volume) == -5.,
+          "SC-460: Del restores a moved Volume without automation and Undo brings it back");
+    check(root.command(AppCommands::Undo), "SC-460: restore the original Volume");
+    root.frame();
     const auto beforeVolume = History(document->store()).head();
     check(openMenu(*row, row->volume) && !item("Delete Automation") && invoke("Show Automation") &&
               root.automationMode() && root.automationTarget(4) == volume &&
               History(document->store()).head() == beforeVolume && !authored(volume),
           "SC-460: right-click the unautomated Volume to show its envelope without creating a history step");
     check(root.addAutomationPoint(4, 0, -18) && authored(volume), "SC-460: a point belongs to Volume");
-    check(openMenu(*row, row->volume) && item("Show Automation In New Lane") && item("Return to Default") &&
-              item("Return to Default")->shortcutKeyDescription == "Del" && item("Edit MIDI Map") &&
-              item("Edit Key Map") && item("Copy Parameter Name") && invoke("Show Automation In New Lane") &&
+    const auto volumeMenu = [&] {
+        const bool reset = std::abs(row->volume.getValue()) > .001;
+        return openMenu(*row, row->volume) &&
+               groups() == base + "Delete Automation / " + (reset ? "Return to Default / " : "") + "| / " + maps &&
+               item("Delete Automation")->shortcutKeyDescription == "Ctrl+Del";
+    };
+    check(volumeMenu(), "SC-460: Delete Automation precedes an optional reset and has Ctrl+Del");
+    root.setAutomationMode(false);
+    check(volumeMenu(), "SC-460: the envelope still adds Delete Automation outside Automation Mode");
+    root.setAutomationMode(true);
+    check(openMenu(*row, row->volume) && invoke("Show Automation In New Lane") &&
               envelopeOf(*root.current(), volume).lane && envelopeOf(*root.current(), volume).lane->visible &&
               authored(volume) && root.command(AppCommands::Undo) && authored(volume),
           "SC-555: Volume offers the same commands and promotes its existing envelope in one undo step");
@@ -40512,13 +40577,27 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(openMenu(*row, row->pan) && invoke("Show Automation In New Lane") && visibleLane(pan) &&
               root.automationTarget(4) == volume && root.command(AppCommands::Undo) && !visibleLane(pan),
           "SC-618: Pan opens in a separate lane without replacing Volume");
-    check(openMenu(*row, row->pan) && item("Stereo Pan") && item("Split Stereo Pan") &&
+    check(openMenu(*row, row->pan) && item("Select Split Stereo Pan Mode") &&
               invoke("Show Automation") && root.automationTarget(4) == pan && root.addAutomationPoint(4, 0, .25),
           "SC-460: Pan keeps its mode choices and shows its own envelope");
     const auto beforeSend = History(document->store()).head();
     const auto destination = row->sendsTo(0);
     auto &sendKnob = *row->sendKnobs().front();
-    check(openMenu(*row, sendKnob) && item("Enable Send") && item("Post Mixer") && !item("Delete Automation") &&
+    const auto off = [&](std::size_t index) {
+        const auto *route = findSend(root.current()->sends, 4, row->sendsTo(index));
+        return route && !route->enabled;
+    };
+    check(row->sendKnobs().size() == 2 && openMenu(*row, sendKnob) &&
+              groups() == "Disable Send / Disable All Sends / | / " + base + maps + taps &&
+              invoke("Disable All Sends") && off(0) && off(1) && root.undoTitle(false) == "Undo Disable All Sends",
+          "SC-460: Send lists the measured groups before the tap choices and can disable both sends");
+    if (History(document->store()).head() != beforeSend)
+        check(root.command(AppCommands::Undo) && !off(0) && !off(1) && !findSend(root.current()->sends, 4, destination),
+              "SC-460: one Undo restores the absent and stored send routes");
+    check(openMenu(*row, sendKnob) && invoke("Disable Send") && off(0) && !off(1) &&
+              root.command(AppCommands::Undo) && !findSend(root.current()->sends, 4, destination),
+          "SC-460: Disable Send changes only the clicked one and can be undone");
+    check(openMenu(*row, sendKnob) && item("Disable Send") && item("Post Mixer") && !item("Delete Automation") &&
               History(document->store()).head() == beforeSend && !findSend(root.current()->sends, 4, destination),
           "SC-460: opening the Send menu writes nothing and preserves its routing commands");
     const bool promoted = invoke("Show Automation In New Lane");
@@ -40550,8 +40629,19 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
           "SC-460: the same controls are present in the Mixer View");
     if (!column || column->sendKnobs().empty())
         return;
+    const juce::KeyPress deleteEnvelope(juce::KeyPress::deleteKey, juce::ModifierKeys::ctrlModifier, 0);
+    check(column->volume.keyPressed(deleteEnvelope) && !authored(volume) && authored(pan) && authored(send) &&
+              root.command(AppCommands::Undo) && authored(volume),
+          "SC-460: Ctrl+Del on Volume removes its envelope even with Send showing, and Undo restores it");
+    check(column->pan.keyPressed(deleteEnvelope) && authored(volume) && !authored(pan) && authored(send) &&
+              root.command(AppCommands::Undo) && authored(pan),
+          "SC-460: Ctrl+Del on Pan deletes only its own envelope");
+    check(column->sendKnobs().front()->keyPressed(deleteEnvelope) && authored(volume) && authored(pan) && !authored(send) &&
+              root.command(AppCommands::Undo) && authored(send),
+          "SC-460: Ctrl+Del on Send addresses the correct return");
     const auto remove = [&](juce::Component &control) {
-        return openMenu(*column, control) && item("Re-Enable Automation") && invoke("Delete Automation");
+        return openMenu(*column, control) && !item("Re-Enable Automation") && item("Delete Automation") &&
+               item("Delete Automation")->shortcutKeyDescription == "Ctrl+Del" && invoke("Delete Automation");
     };
     check(remove(column->volume) && !authored(volume) && authored(pan) && authored(send) &&
               root.undoTitle(false) == "Undo Delete Automation" && root.command(AppCommands::Undo) && authored(volume),
@@ -50624,6 +50714,14 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--send-arrows-only") {
         sendArrowKeys(commands, temp.path());
         std::printf("%d checks, %d failures (send arrows)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--mixer-menus-only") {
+        mixerDragLive(commands, temp.path());
+        mixerAutomationMenus(commands, temp.path());
+        mixerAutomationReset(commands, temp.path());
+        loopMetronome(commands, settings, temp.path());
+        std::printf("%d checks, %d failures (Mixer menus)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixer-monitor-only") {
