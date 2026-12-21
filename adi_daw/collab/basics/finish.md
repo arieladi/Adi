@@ -2152,3 +2152,19 @@ Passed adi_analyser_taps_tests, adi_audio_recording_tests, adi_automation_record
 Validators passed validate_ci.py, validate_ops.py, validate_parity.py, validate_pd.py, validate_schema.py, validate_starter_drums.py and test_land_checks.py.
 
 For win: codex/reader-swap-ready at e91cddcb5 is ready
+
+## SC-88 Limiter review 1 · Codex Pro recorder · 21 December 2026
+
+For win: review of codex/browser-limiter at b498deb6a: LAND AFTER FIXES (finding 1, saved L/R and M/S start in Stereo)
+
+1. Render a reopened 48 kHz song starting with constant left 0.5, right 0.03. Use Standard, 3 ms Lookahead, Ceiling −18 dB, default Gain. With L/R saved, right should pass at 0.03. It starts at 0.007709 on frame 144 and reaches 0.03 at frame 287. With M/S saved the first output pair is 0.126767 and 0.007501 instead of 0.251785 and zero. Plain and staged songs agree after Undo, Redo and reopen. The core with Link set before prepare gives the expected pair immediately. In `src/juce/builtin_host.cpp:633–638` preparation precedes saved controls. `src/adi/dsp/live_limiter.cpp:32,84–93,166–174` starts in Stereo and treats the restored Link as a live switch, filling and fading in the saved path. Start with full weight on the selected link before the first nonempty block after prepare. Preserve the fade for later changes. Add the unequal-channel restore test at the first audible frame.
+
+Windows warnings as errors, JUCE and Pd enabled. Passed 52/52 on the unchanged head, including all 27 GUI targets, five export probes, browserDynamics, limiterDevice, browserDevices, adi_live_limiter_tests, adi_dsp_tests and adi_pd_native_devices_tests. Native smoke, all six tracked validate_*.py scripts and test_land_checks.py (186 checks) passed. The ready line does not enumerate all suites or identify the seventh validator. No Pd-off or Live run. Separate host probes failed 4 of 848 checks, all four in finding 1. Keep the DEV-22 landing order after Gate.
+
+All six controls round-tripped independently. A 0 dB lane and bypass separately passed the original channels after the reported delay. Ceiling automation on 0.5 at frames 16 and 48 produced 0.125893 and 0.015849 immediately, with no allocation. No lock found in the new process path.
+
+The previous shared limiter core failed all nine lowered-ceiling checks. The current core passed 58/58. Forcing 3 ms and unity ceiling failed twelve host checks across active and bypass latency, restoration and all three links. Removing the catalogue and native registrations failed Browser, catalogue and native/Pd. All three restored runs passed with zero native/Pd error.
+
+Two coverage gaps survived the separate core faults. `tests/test_live_limiter.cpp:175–179` uses mono for M/S, so substituting L/R passed. Use the unequal signal in finding 1. At lines 485–499 Release changes only under the allocation check, so forcing 300 ms passed. After 10 ms at 0.5 then 100 ms at 0.03, Ceiling −18 dB, the 1 and 3000 ms settings gave 0.030000 and 0.008257. The fault gave 0.013673 at both. Check that difference.
+
+Reading 21 still needs defaults and ranges, Auto Release, lookahead delays, sample and true peaks in each mode, Soft Clip curve and harmonics, and hard-left M/S levels. Earlier device readings 17, 19 and 20 remain open. No Live agreement claimed.
