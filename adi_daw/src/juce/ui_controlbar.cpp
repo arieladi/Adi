@@ -68,7 +68,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
         slider_.setTitle(title);
         slider_.setSliderStyle(juce::Slider::LinearHorizontal);
         slider_.setTextBoxStyle(juce::Slider::TextBoxRight, true, 60, 22);
-        slider_.setRange(floor_, ceiling_, .01);
+        setSliderRange(slider_, floor_, ceiling_, .01);
         slider_.setSkewFactor(2.27);
         slider_.setSliderSnapsToMousePosition(false);
         slider_.enableValueEdits(0., 1.);
@@ -429,7 +429,7 @@ BarValue::BarValue(const juce::String &value, char separator, int parts, bool wh
     setSliderStyle(juce::Slider::RotaryVerticalDrag);
     setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     // A tempo drag steps by one BPM every three pixels, including over the decimals.
-    setRange(-2048., 2048., wholeBpmDrag ? 1. : .001);
+    setSliderRange(*this, -2048., 2048., wholeBpmDrag ? 1. : .001);
     setMouseDragSensitivity(wholeBpmDrag ? 3 * 4096 : 16384);
     setSliderSnapsToMousePosition(false);
     setScrollWheelEnabled(false);
