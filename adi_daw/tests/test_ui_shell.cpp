@@ -10980,12 +10980,16 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     commands.clipClipboard().held = std::monostate{};
     int captures = 0;
     bool allowCapture = false;
-    root.beforeDeleteTrack = [&](std::string &reason) {
+    const auto capture = [&](std::string &reason) {
         ++captures;
         if (!allowCapture)
             reason = "Plug-in state capture refused.";
         return allowCapture;
     };
+    root.beforeDeleteTrack = [&](std::span<const std::int64_t> ids, std::string &reason) {
+        return ids.size() == 1 && ids.front() == arrangement.geometry.selection.track && capture(reason);
+    };
+    root.copyTrackDevices = [&](Payload &, OpTransactionInputs &, std::string &reason) { return capture(reason); };
     const auto head = OpJournal(document->store()).headSeq();
     for (const auto command : {AppCommands::Copy, AppCommands::Cut, AppCommands::Duplicate})
         check(!root.command(command) && root.error() == "Plug-in state capture refused." &&

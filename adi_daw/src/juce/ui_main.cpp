@@ -3585,7 +3585,17 @@ class AdiApplication final : public juce::JUCEApplication,
         // Undo and Redo commit the knob edits still held first (DF-W29).
         root->editsHeld = [this] { return document_->hasPendingParameterGestures(); };
         root->pluginEditorStateHeld = [this] { return document_->hasPluginEditorState(); };
-        root->beforeDeleteTrack = [this](std::string &reason) {
+        root->copyTrackDevices = [this](Payload &contents, OpTransactionInputs &inputs, std::string &reason) {
+            if (document_->copyTrackDevices(contents, inputs)) return true;
+            reason = document_->error();
+            return false;
+        };
+        root->beforeDeleteTrack = [this](std::span<const std::int64_t> tracks, std::string &reason) {
+            if (document_->requireTrackPluginState(tracks)) return true;
+            reason = document_->error();
+            return false;
+        };
+        root->beforeClipTrackDrop = [this](std::string &reason) {
             if (document_->requirePluginState())
                 return true;
             reason = document_->error();

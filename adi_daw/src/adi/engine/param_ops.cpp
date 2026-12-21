@@ -146,7 +146,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     std::size_t drain(std::int64_t, std::vector<OpRequest>&);
     std::size_t snapshot(std::int64_t, std::int64_t, std::vector<OpRequest>&);
     SnapshotAllResult snapshotAll(std::int64_t nowMs, SnapshotGestures, SnapshotPolicy,
-                                  std::optional<std::int64_t> onlyDevice, EditorCapture, const EditorClone&);
+                                  std::span<const std::int64_t> selected, EditorCapture, const EditorClone&);
     std::vector<std::int64_t> openPluginEditors() const;
     void abandonPluginEditor(std::int64_t) noexcept;
     std::optional<DevicePresetState> readDeviceState(std::int64_t, std::string&, bool clipboard);
@@ -1864,7 +1864,7 @@ void ParamOps::Runtime::abandonPluginEditor(std::int64_t id) noexcept {
 }
 
 ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, SnapshotGestures gestures,
-                                                          SnapshotPolicy policy, std::optional<std::int64_t> onlyDevice,
+                                                          SnapshotPolicy policy, std::span<const std::int64_t> selected,
                                                           EditorCapture editorCapture, const EditorClone& makeClone) {
     SnapshotAllResult result;
     const auto refuse = [&](gesture::Status status, std::optional<std::int64_t> id = {}) {
@@ -1940,104 +1940,121 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
         }
 
         auto& session = *replay_->session;
-        for (std::size_t i = 0; i < session.entryCount(); ++i) {
-            const auto& entry = session.entryAt(i);
-            if (entry.parked || entry.retired || (onlyDevice && entry.deviceId != *onlyDevice)) continue;
-            const auto id = entry.deviceId;
-            if (entry.placeholder) {
-                if (bestEffort && entry.resolvedRemoteHost) markSnapshotStale(id);
-                continue;
-            }
-            if (std::find(result.staleDevices.begin(), result.staleDevices.end(), id) != result.staleDevices.end())
-                continue; // A failed signalled read already left this device's state stale.
-            device = id;
-            const auto found = devices_.find(id);
-            auto* instance = session.instanceFor(id);
-            if (!instance || found == devices_.end() || !found->second.active ||
-                found->second.session != &session || !found->second.stateFence ||
-                session.resolveDevice(found->second.runtimeToken) != instance)
-                return refuse({gesture::Error::TargetConflict, "live device is not attached for state capture"}, id);
-            auto& attached = found->second;
-            if ((editorCapture == EditorCapture::Open && attached.editor) ||
-                (editorCapture == EditorCapture::Close && !attached.editor))
-                continue;
-            const auto epoch = instance->stateEpoch();
-            const auto marks = attached.stateFence->watermarks();
-            const auto inputPending = [&] {
-                return attached.captureBlocked || attached.capture->hasPendingEvents() ||
-                       instance->hasPendingParamChanges();
-            };
-            if (epoch != attached.seenEpoch || marks.fault || marks.closed ||
-                marks.reserved != marks.consumed || inputPending())
-                return refuse({gesture::Error::Busy, "device input is pending before state capture"}, id);
-            ParameterImage image;
-            if (auto status = readSnapshotImage(attached, image); !status.ok()) {
-                if (!bestEffort) return refuse(std::move(status), id);
-                markSnapshotStale(id);
-                continue;
-            }
-            const auto after = attached.stateFence->watermarks();
-            if (instance->stateEpoch() != epoch || after.reserved != marks.reserved ||
-                after.fault || after.closed || inputPending())
-                return refuse({gesture::Error::Busy, "device input changed during state capture"}, id);
-
-            if (editorCapture == EditorCapture::Open) {
-                attached.editor = Attached::Editor{std::move(image), attached.committed.parameters};
-                continue;
-            }
-            std::optional<ParameterImage> opening;
-            if (attached.editor) {
-                const auto source = replay_->source;
-                const auto sequence = source.sequence();
-                const auto token = attached.runtimeToken;
-                const auto fence = attached.stateFence;
-                const auto origin = *attached.editor;
-                const auto committed = attached.committed;
-                auto [adjustedOpening, sameRoles] = rebaseEditorOpening(origin, committed, image, session.spec(), makeClone);
-                opening = std::move(adjustedOpening);
-                const auto current = devices_.find(id);
-                const auto currentMarks = fence->watermarks();
-                if (!source.alive() || !source.sameConnection(replay_->source) || source.sequence() != sequence ||
-                    current == devices_.end() || &current->second != &attached || !attached.active || !attached.editor ||
-                    session.resolveDevice(token) != instance || instance->stateEpoch() != epoch ||
-                    currentMarks.reserved != marks.reserved || currentMarks.fault || currentMarks.closed || inputPending())
-                    return refuse({gesture::Error::Busy, "device input changed during editor capture"}, id);
-                auto openingParameters = editorParameters(*opening);
-                auto currentParameters = editorParameters(image);
-                for (auto& [parameter, value] : openingParameters) {
-                    const auto currentValue = currentParameters.find(parameter);
-                    if (currentValue != currentParameters.end() && std::fabs(value - currentValue->second) <= tolerance_)
-                        value = currentValue->second;
-                }
-                const bool changed = !sameRoles || openingParameters != currentParameters;
-                if (editorCapture == EditorCapture::Save) {
-                    if (!changed) opening->roles = image.roles;
-                    result.openEditors.push_back({id, {std::move(openingParameters), std::move(opening->roles)},
-                                                      {std::move(currentParameters), std::move(image.roles)}});
+        // A later refusal must not leave an earlier silent patch in history.
+        // Only multi-device removals need this staging. Save retains its own
+        // per-device policy. Never ask a plug-in for the same image twice.
+        std::map<std::int64_t, ParameterImage> staged;
+        for (const bool collect : {true, false}) {
+            if (collect && selected.size() <= 1) continue;
+            for (std::size_t i = 0; i < session.entryCount(); ++i) {
+                const auto& entry = session.entryAt(i);
+                if (entry.parked || entry.retired || (!selected.empty() &&
+                    std::find(selected.begin(), selected.end(), entry.deviceId) == selected.end())) continue;
+                const auto id = entry.deviceId;
+                if (entry.placeholder) {
+                    if (bestEffort && entry.resolvedRemoteHost) markSnapshotStale(id);
                     continue;
                 }
-                if (!changed) {
-                    if (editorCapture == EditorCapture::Close) attached.editor.reset();
+                if (std::find(result.staleDevices.begin(), result.staleDevices.end(), id) != result.staleDevices.end())
+                    continue; // A failed signalled read already left this device's state stale.
+                device = id;
+                const auto found = devices_.find(id);
+                auto* instance = session.instanceFor(id);
+                if (!instance || found == devices_.end() || !found->second.active ||
+                    found->second.session != &session || !found->second.stateFence ||
+                    session.resolveDevice(found->second.runtimeToken) != instance)
+                    return refuse({gesture::Error::TargetConflict, "live device is not attached for state capture"}, id);
+                auto& attached = found->second;
+                if ((editorCapture == EditorCapture::Open && attached.editor) ||
+                    (editorCapture == EditorCapture::Close && !attached.editor))
+                    continue;
+                const auto epoch = instance->stateEpoch();
+                const auto marks = attached.stateFence->watermarks();
+                const auto inputPending = [&] {
+                    return attached.captureBlocked || attached.capture->hasPendingEvents() ||
+                           instance->hasPendingParamChanges();
+                };
+                if (epoch != attached.seenEpoch || marks.fault || marks.closed ||
+                    marks.reserved != marks.consumed || inputPending())
+                    return refuse({gesture::Error::Busy, "device input is pending before state capture"}, id);
+                ParameterImage image;
+                if (!collect && selected.size() > 1) {
+                    auto it = staged.find(id);
+                    if (it == staged.end() || !it->second.token.sameInstance(attached.runtimeToken))
+                        return refuse({gesture::Error::TargetConflict, "device changed during track removal"}, id);
+                    image = std::move(it->second);
+                } else if (auto status = readSnapshotImage(attached, image); !status.ok()) {
+                    if (!bestEffort) return refuse(std::move(status), id);
+                    markSnapshotStale(id);
                     continue;
                 }
-            }
+                const auto after = attached.stateFence->watermarks();
+                if (instance->stateEpoch() != epoch || after.reserved != marks.reserved ||
+                    after.fault || after.closed || inputPending())
+                    return refuse({gesture::Error::Busy, "device input changed during state capture"}, id);
 
-            const auto imageToken = image.token;
-            auto nextOpening = opening && editorCapture != EditorCapture::Close
-                ? std::optional<ParameterImage>{image} : std::nullopt;
-            auto task = beginGesture(id, {}, std::move(image), true, false, {}, opening ? &*opening : nullptr);
-            if (!task)
-                return refuse({gesture::Error::CaptureFailed, "could not retain the device state capture"}, id);
-            task->captureForSave = true;
-            task->complete = true;
-            advanceGestures(nowMs);
-            const auto status = commit(task);
-            if (!status.ok()) return refuse(status, id);
-            if (opening) {
-                const auto current = devices_.find(id);
-                if (current != devices_.end() && current->second.runtimeToken.sameInstance(imageToken)) {
-                    if (editorCapture == EditorCapture::Close) current->second.editor.reset();
-                    else current->second.editor = Attached::Editor{std::move(*nextOpening), current->second.committed.parameters};
+                if (collect) {
+                    staged.emplace(id, std::move(image));
+                    continue;
+                }
+                if (editorCapture == EditorCapture::Open) {
+                    attached.editor = Attached::Editor{std::move(image), attached.committed.parameters};
+                    continue;
+                }
+                std::optional<ParameterImage> opening;
+                if (attached.editor) {
+                    const auto source = replay_->source;
+                    const auto sequence = source.sequence();
+                    const auto token = attached.runtimeToken;
+                    const auto fence = attached.stateFence;
+                    const auto origin = *attached.editor;
+                    const auto committed = attached.committed;
+                    auto [adjustedOpening, sameRoles] = rebaseEditorOpening(origin, committed, image, session.spec(), makeClone);
+                    opening = std::move(adjustedOpening);
+                    const auto current = devices_.find(id);
+                    const auto currentMarks = fence->watermarks();
+                    if (!source.alive() || !source.sameConnection(replay_->source) || source.sequence() != sequence ||
+                        current == devices_.end() || &current->second != &attached || !attached.active || !attached.editor ||
+                        session.resolveDevice(token) != instance || instance->stateEpoch() != epoch ||
+                        currentMarks.reserved != marks.reserved || currentMarks.fault || currentMarks.closed || inputPending())
+                        return refuse({gesture::Error::Busy, "device input changed during editor capture"}, id);
+                    auto openingParameters = editorParameters(*opening);
+                    auto currentParameters = editorParameters(image);
+                    for (auto& [parameter, value] : openingParameters) {
+                        const auto currentValue = currentParameters.find(parameter);
+                        if (currentValue != currentParameters.end() && std::fabs(value - currentValue->second) <= tolerance_)
+                            value = currentValue->second;
+                    }
+                    const bool changed = !sameRoles || openingParameters != currentParameters;
+                    if (editorCapture == EditorCapture::Save) {
+                        if (!changed) opening->roles = image.roles;
+                        result.openEditors.push_back({id, {std::move(openingParameters), std::move(opening->roles)},
+                                                          {std::move(currentParameters), std::move(image.roles)}});
+                        continue;
+                    }
+                    if (!changed) {
+                        if (editorCapture == EditorCapture::Close) attached.editor.reset();
+                        continue;
+                    }
+                }
+
+                const auto imageToken = image.token;
+                auto nextOpening = opening && editorCapture != EditorCapture::Close
+                    ? std::optional<ParameterImage>{image} : std::nullopt;
+                auto task = beginGesture(id, {}, std::move(image), true, false, {}, opening ? &*opening : nullptr);
+                if (!task)
+                    return refuse({gesture::Error::CaptureFailed, "could not retain the device state capture"}, id);
+                task->captureForSave = true;
+                task->complete = true;
+                advanceGestures(nowMs);
+                const auto status = commit(task);
+                if (!status.ok()) return refuse(status, id);
+                if (opening) {
+                    const auto current = devices_.find(id);
+                    if (current != devices_.end() && current->second.runtimeToken.sameInstance(imageToken)) {
+                        if (editorCapture == EditorCapture::Close) current->second.editor.reset();
+                        else current->second.editor = Attached::Editor{std::move(*nextOpening), current->second.committed.parameters};
+                    }
                 }
             }
         }
@@ -2920,7 +2937,12 @@ ParamOps::SnapshotAllResult ParamOps::snapshotAll(std::int64_t now, SnapshotGest
 ParamOps::SnapshotAllResult ParamOps::snapshotDeviceState(std::int64_t deviceId, std::int64_t now,
                                                          SnapshotGestures gestures, EditorCapture editorCapture,
                                                          const EditorClone& makeClone) {
-    return runtime_->snapshotAll(now, gestures, SnapshotPolicy::RequireAll, deviceId, editorCapture, makeClone);
+    return runtime_->snapshotAll(now, gestures, SnapshotPolicy::RequireAll, std::span(&deviceId, 1), editorCapture, makeClone);
+}
+ParamOps::SnapshotAllResult ParamOps::snapshotForRemoval(std::span<const std::int64_t> devices, std::int64_t now,
+                                                        SnapshotGestures gestures, const EditorClone& makeClone) {
+    if (devices.empty()) return {};
+    return runtime_->snapshotAll(now, gestures, SnapshotPolicy::RequireAll, devices, EditorCapture::Settle, makeClone);
 }
 std::vector<std::int64_t> ParamOps::openPluginEditors() const { return runtime_->openPluginEditors(); }
 bool ParamOps::hasPluginEditorState(std::optional<std::int64_t> deviceId) const noexcept {

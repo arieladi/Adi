@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/ui/midi_ports.hpp"
+#include "adi/op_transaction_resources.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/settings/store.hpp"
@@ -345,6 +346,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         std::string sourceFile, kind, name;
         std::int64_t parent = 0, index = 0;
         Payload contents;
+        OpTransactionInputs inputs{};
     };
     // The Arrangement's clipboard holds captured material and outlives a window.
     struct ClipClipboard {
@@ -702,7 +704,9 @@ class AdiRootComponent final : public juce::Component,
     // The app stops audio and reloads the document for cross-checkpoint navigation.
     std::function<bool(HistoryRestoreTarget)> restoreStoredHistory;
     std::function<std::int64_t()> retainedDeviceId;
-    std::function<bool(std::string &)> beforeDeleteTrack;
+    std::function<bool(std::string &)> beforeClipTrackDrop;
+    std::function<bool(std::span<const std::int64_t>, std::string &)> beforeDeleteTrack;
+    std::function<bool(Payload &, OpTransactionInputs &, std::string &)> copyTrackDevices;
     // Commits the parameter edits the document still holds before Undo, Redo or a restored step acts
     // (DF-W29); false, with the document's reason said, when it could not.
     std::function<bool()> settleEdits;

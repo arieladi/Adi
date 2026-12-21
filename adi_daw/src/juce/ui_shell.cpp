@@ -3811,7 +3811,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
     if (!copy && (track->frozen || track->frozenByGroup != 0))
         return fail("Unfreeze the source track before moving its clip.");
     std::string error;
-    if (beforeDeleteTrack && !beforeDeleteTrack(error))
+    if (beforeClipTrackDrop && !beforeClipTrackDrop(error))
         return fail(std::move(error));
 
     using namespace track_edits_detail;
@@ -4158,10 +4158,13 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             if (selected == nullptr || selected->kind == "master")
                 return fail("Select a track other than Main.");
             std::string error;
-            if (beforeDeleteTrack && !beforeDeleteTrack(error))
+            if (command == ClipCommand::Cut && beforeDeleteTrack &&
+                !beforeDeleteTrack(std::span(&selected->id, 1), error))
                 return fail(std::move(error));
             copy = {projectFile(store), selected->kind, selected->name, selected->parent, selected->indexInParent,
                     detail::captureTrackForCopy(store.db(), selected->id)};
+            if (command != ClipCommand::Cut && copyTrackDevices && !copyTrackDevices(copy.contents, copy.inputs, error))
+                return fail(std::move(error));
             for (const auto &row : copy.contents.at("rows"))
                 if (row.at("table") == "tracks" && row.at("before").at("kind") == "master")
                     return fail("The Main track cannot be copied.");
@@ -4216,8 +4219,17 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             if (order[i]->indexInParent != next)
                 requests.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", next}}, label));
         }
-        if (!submitEdits(std::move(requests)))
-            return false;
+        if (copy.inputs.stateBlobs.empty()) {
+            if (!submitEdits(std::move(requests))) return false;
+        } else {
+            CommitOptions options;
+            options.expectHead.emplace(OpJournal(store).headSeq());
+            requests.front().selBefore = session_.advisory();
+            if (!edited(submitter_.commitPrepared(requests, [&](Store &destination, Actor) {
+                    return OpJournal(destination).commitCaptured(requests, appliedSource(destination), options, copy.inputs);
+                })))
+                return false;
+        }
         sel.track = id;
         sel.toTrack = 0;
         sel.picked.clear();
@@ -5301,7 +5313,7 @@ bool AdiRootComponent::deleteTrack() {
     if (requests.empty())
         return false;
     std::string error;
-    if (beforeDeleteTrack && !beforeDeleteTrack(error))
+    if (beforeDeleteTrack && !beforeDeleteTrack(selected, error))
         return fail(std::move(error));
 
     // A second Delete can arrive before the next frame refreshes the presented order.

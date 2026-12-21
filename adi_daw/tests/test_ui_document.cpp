@@ -2,6 +2,7 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/automation_lanes.hpp"
+#include "adi/track_image.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/digest.hpp"
 #include "adi/blob.hpp"
@@ -2801,7 +2802,7 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
     };
 
     // SC-09: change only the opaque chunk, without opening an editor or notifying the host.
-    enum class Edit { Duplicate, Paste, Remove, DeleteTrack };
+    enum class Edit { Duplicate, Paste, Remove, CopyTrack, DeleteTrack };
     const auto unannouncedDeviceEdits = [&](const char *name, Edit edit) {
         auto doc = start(name);
         if (!doc) return;
@@ -2853,11 +2854,46 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
                       storedPatch() == -1, "SC-09: removing the selected device removes its row");
             check(undo(*doc) && patch(*doc, id) == 44 && storedPatch() == 44,
                   "SC-09: Undo after device deletion restores the unannounced patch");
+        } else if (edit == Edit::CopyTrack) {
+            auto &store = doc->store();
+            const auto previous = OpJournal(store).headSeq();
+            const auto stored = storedPatch();
+            const auto blobs = [&] { return store.db().execAndGet("SELECT count(*) FROM state_blobs").getInt(); };
+            const auto count = blobs();
+            auto contents = detail::captureTrackForCopy(store.db(), track);
+            OpTransactionInputs inputs;
+            check(change(55) && doc->copyTrackDevices(contents, inputs) && !inputs.stateBlobs.empty() &&
+                      previous == OpJournal(store).headSeq() && storedPatch() == stored && blobs() == count,
+                  "DF-E108: track Copy keeps silent changes on the clipboard without writing history or blobs");
+            auto cloned = detail::copyTrackContents(store.db(), contents, 0, 2, doc->retainedDeviceId());
+            const auto destination = cloned.at("root").get<std::int64_t>();
+            OpRequest create;
+            create.opType = "track.create";
+            create.payload = {{"id", destination}, {"kind", "audio"}, {"name", "Copy"}, {"contents", std::move(cloned)}};
+            std::vector<OpRequest> requests{std::move(create)};
+            CommitOptions options;
+            options.expectHead.emplace(OpJournal(store).headSeq());
+            check(change(66) && doc->ops().commitPrepared(requests, [&](Store &target, Actor) {
+                      return OpJournal(target).commitCaptured(requests, appliedSource(target), options, inputs);
+                  }).ok && doc->synchronise(), "DF-E108: paste the captured track in one transaction");
+            // The panel publishes on its next tick. Check the playing instance
+            // directly, including the frame before that publication.
+            const auto pasted = [&] {
+                SQLite::Statement query(store.db(), "SELECT d.id FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                                                    "WHERE c.track_id=? AND d.name=?");
+                query.bind(1, destination);
+                query.bind(2, ref.name);
+                return query.executeStep() && patch(*doc, query.getColumn(0).getInt64()) == 55;
+            };
+            check(pasted(), "DF-E108: Paste plays the original Copy-time patch");
+            check(patch(*doc, id) == 66, "DF-E108: Paste preserves the later patch on the source");
+            check(undo(*doc) && !pasted() && OpJournal(store).headSeq() == previous && patch(*doc, id) == 66 &&
+                      redo(*doc) && pasted(), "DF-E108: one Undo and Redo for a track and its live state");
         } else {
             OpRequest removeTrack;
             removeTrack.opType = "track.delete";
             removeTrack.payload = {{"id", track}};
-            check(change(55) && doc->requirePluginState() && doc->ops().submit(removeTrack).ok &&
+            check(change(55) && doc->requireTrackPluginState(std::span(&track, 1)) && doc->ops().submit(removeTrack).ok &&
                       doc->synchronise() && storedPatch() == -1, "SC-09: deleting the track removes its device row");
             check(undo(*doc) && patch(*doc, id) == 55 && storedPatch() == 55,
                   "SC-09: Undo after track deletion restores the unannounced patch");
@@ -2866,7 +2902,74 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
     unannouncedDeviceEdits("silent-duplicate.adi", Edit::Duplicate);
     unannouncedDeviceEdits("silent-paste.adi", Edit::Paste);
     unannouncedDeviceEdits("silent-device-delete.adi", Edit::Remove);
+    unannouncedDeviceEdits("silent-track-copy.adi", Edit::CopyTrack);
     unannouncedDeviceEdits("silent-track-delete.adi", Edit::DeleteTrack);
+    // DF-E108: one descendant, a second device that can refuse, and a
+    // completely unrelated track whose plug-in must not even be asked.
+    {
+        auto doc = start("track-removal-state.adi");
+        if (!doc) return;
+        const auto submit = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return doc->ops().submit(std::move(request)).ok && doc->synchronise();
+        };
+        const auto id = fixtureId(*doc);
+        const bool setup = submit("track.create", {{"id", 70}, {"kind", "group"}, {"name", "Band"}, {"index", 0}}) &&
+                           submit("track.setParent", {{"id", track}, {"parent", 70}}) &&
+                           doc->insertPlugin(ref, track) && doc->insertPlugin(ref, 5) && doc->capturePluginState();
+        check(setup, "DF-E108: prepare a group with two devices and a separate track");
+        if (!setup) return;
+        std::int64_t second = 0, other = 0;
+        const auto publication = doc->parameterFeed().current();
+        for (const auto &item : *publication)
+            if (item.name == ref.name && item.id != id) {
+                if (item.track == track) second = item.id;
+                if (item.track == 5) other = item.id;
+            }
+        check(live(*doc, id) && live(*doc, second) && live(*doc, other), "DF-E108: the three devices are live");
+        if (!live(*doc, id) || !live(*doc, second) || !live(*doc, other)) return;
+        auto &store = doc->store();
+        const auto head = [&] { return OpJournal(store).headSeq(); };
+        const auto before = head();
+        const std::array<std::int64_t, 1> removed{70};
+        const auto captured = [&] { return doc->requireTrackPluginState(removed); };
+        const auto stored = [&](std::int64_t device) {
+            SQLite::Statement q(store.db(), "SELECT b.data FROM plugin_state p JOIN state_blobs b ON "
+                                            "p.state_hash=b.hash_blake3 WHERE p.device_id=? AND p.stream_role='chunk'");
+            q.bind(1, device);
+            if (!q.executeStep()) return -1;
+            const auto data = q.getColumn(0);
+            return data.getBytes() ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -2;
+        };
+        check(captured() && head() == before, "DF-E108: byte-identical device states add no Undo");
+        live(*doc, id)->patch = 73;
+        live(*doc, second)->refuseSave = true;
+        check(!captured() && doc->error().find("Could not save plug-in state") != std::string::npos &&
+                  head() == before && stored(id) == 1 && stored(second) == 1,
+              "DF-E108: a failed read refuses the removal without committing earlier reads");
+        live(*doc, second)->refuseSave = false;
+        live(*doc, other)->patch = 91;
+        bool touched = false;
+        live(*doc, other)->onSave = [&] { touched = true; };
+        const bool saved = captured();
+        live(*doc, other)->onSave = {};
+        const auto state = doc->ops().nextUndo();
+        check(saved && !touched && stored(other) == 1 && stored(id) == 73,
+              "DF-E108: only the changed descendant is captured");
+        const auto &deviceName = live(*doc, id)->identity().name;
+        check(state && !deviceName.empty() && state->label == deviceName + ": state",
+              "DF-E108: the capture step names the running device");
+        check(saved && submit("track.delete", {{"id", 70}}) && stored(id) == -1 &&
+                  undo(*doc) && stored(id) == 73 && patch(*doc, id) == 73,
+              "DF-E108: first Undo restores the group and the patch it played");
+        check(undo(*doc) && head() == before && stored(id) == 1 && patch(*doc, id) == 1,
+              "DF-E108: second Undo restores the earlier live and saved patch");
+        check(redo(*doc) && stored(id) == 73 && patch(*doc, id) == 73 &&
+                  redo(*doc) && stored(id) == -1 && stored(other) == 1 && patch(*doc, other) == 91,
+              "DF-E108: Redo twice removes the group and leaves the unrelated patch alone");
+    }
 
     if (auto doc = start("unchanged.adi")) {
         const auto id = fixtureId(*doc);
