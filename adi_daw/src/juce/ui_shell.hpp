@@ -979,7 +979,7 @@ class AdiRootComponent final : public juce::Component,
     bool pluginWindowsShown() const noexcept { return pluginWindowsShown_; }
     // A built-in device loaded from the browser (D4): the app wires the load (`insertBuiltin`, one
     // undo step); `insertDevice` checks there is a track and says why it cannot.
-    std::function<bool(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before)> loadBuiltin;
+    std::function<bool(const std::string &uid, DeviceLoadTarget)> loadBuiltin;
     std::function<bool(std::int64_t track, const std::filesystem::path &, std::string &error)> loadSampleInstrument;
     std::function<bool(std::int64_t, std::int64_t, int, std::span<const std::filesystem::path>, bool)> loadDrumSamples;
     std::function<bool(std::int64_t, std::int64_t, int, int, bool)> swapDrumPads;
@@ -988,9 +988,10 @@ class AdiRootComponent final : public juce::Component,
     // kind (N57, `ProjectDocument::insertPlugin`): one undo step, and the Status Bar says how it went in.
     // `kindGuessed`: the reference's subtype is the Browser's guess (a VST3 before N58), which a kind the
     // project already holds for the plug-in overrides. Unset outside the application.
-    std::function<bool(rows::PluginRef, std::int64_t track, std::optional<std::int64_t> before, bool kindGuessed)> loadPlugin;
+    std::function<bool(rows::PluginRef, DeviceLoadTarget, bool kindGuessed)> loadPlugin;
     bool loadDeviceWithStatus(std::string factoryName, const std::function<bool()> &load);
-    bool insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before);
+    bool insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
+                      bool newInstrumentTrack = false);
     DeviceChainStrip devices;
     DockResizer dockResizer;
     // Live's Clip View, above the Device View in the detail row (STEP-7-PLAN 7.7).

@@ -2340,7 +2340,8 @@ AdiRootComponent::RackMenu AdiRootComponent::rackMenu(std::int64_t device) const
     }
     return menu;
 }
-bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
+bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
+                                    bool newInstrumentTrack) {
     const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
     if (!loadBuiltin)
@@ -2349,7 +2350,7 @@ bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, 
     if (track != 0 && (!current || current->findTrack(track) == nullptr))
         return fail("Select a track to load " + name + " onto.");
     const juce::Component::SafePointer<AdiRootComponent> alive(this);
-    if (!loadDeviceWithStatus(name, [&] { return loadBuiltin(uid, track, before); }))
+    if (!loadDeviceWithStatus(name, [&] { return loadBuiltin(uid, {track, before, newInstrumentTrack}); }))
         return false;
     if (alive) {
         // The strip updates on the next frame and the browser keeps focus.
