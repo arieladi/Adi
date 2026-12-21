@@ -27465,6 +27465,77 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
     commands.detach(root);
     document->release();
 }
+void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
+    const auto place = dir / "rhythms";
+    std::filesystem::create_directories(place);
+    const auto writeFile = [&](const char *file, int grid) {
+        // Build our own one-bar test pattern with a late pickup and a fractional velocity.
+        const auto text = std::string("<Ableton><Groove><Name Value=\"Shuffle &amp; Skip\"/><Grid Value=\"") +
+            std::to_string(grid) + "\"/><TimingAmount Value=\"72\"/><VelocityAmount Value=\"-27\"/>"
+            "<RandomAmount Value=\"9\"/><QuantizationAmount Value=\"12.5\"/><Clip><Value><MidiClip>"
+            "<Loop><LoopStart Value=\"0\"/><LoopEnd Value=\"4\"/></Loop><Notes><KeyTracks><KeyTrack>"
+            "<MidiKey Value=\"38\"/><Notes><MidiNoteEvent Time=\"0.25\" Duration=\"0.125\" Velocity=\"76.8\"/>"
+            "<MidiNoteEvent Time=\"1.5625\" Duration=\"0.25\" Velocity=\"113\" OffVelocity=\"52\"/>"
+            "</Notes></KeyTrack></KeyTracks></Notes></MidiClip></Value></Clip></Groove></Ableton>";
+        juce::MemoryOutputStream bytes;
+        {
+            juce::GZIPCompressorOutputStream gzip(bytes, 6, juce::GZIPCompressorOutputStream::windowBitsGZIP);
+            check(gzip.write(text.data(), text.size()), "SC-240: compress the test groove");
+        }
+        std::ofstream stream(place / file, std::ios::binary);
+        stream.write(static_cast<const char *>(bytes.getData()), static_cast<std::streamsize>(bytes.getDataSize()));
+    };
+    writeFile("Pocket.AGR", 4);
+    writeFile("Bad grid.agr", 6);
+    std::ofstream(place / "Broken.agr", std::ios::binary) << "bad header";
+    std::string error;
+    auto document = ProjectDocument::open(dir / "load-groove.adi", true, {}, error);
+    if (!document) return check(false, "SC-240: open groove import song");
+    test::applyGrooves(document->store().db());
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "groove-import");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.frame();
+    check(root.grooves.setAmount(63.), "SC-240: set the song amount before importing");
+    LibraryListing listing;
+    listing.places.push_back({"Rhythms", place, "rhythms"});
+    listing.files = readUnindexedPlace(listing.places.back(), {});
+    auto &browser = root.browser;
+    browser.setListing(std::move(listing));
+    for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i)
+        if (browser.sidebar()[static_cast<std::size_t>(i)].place == "rhythms") {
+            browser.choose(i);
+            break;
+        }
+    const auto load = [&](const char *file) {
+        const auto &items = browser.rows();
+        const auto hit = std::find_if(items.begin(), items.end(), [&](const auto &row) {
+            return row.file && row.file->path == place / file;
+        });
+        return hit != items.end() && browser.load(static_cast<int>(hit - items.begin()));
+    };
+    const auto pool = [&] { return groove::read(document->store().db()); };
+    const auto before = OpJournal(document->store()).headSeq();
+    check(browser.rows().size() == 3 && !load("Bad grid.agr") && !load("Broken.agr") &&
+              OpJournal(document->store()).headSeq() == before, "SC-240: reject corrupt and out-of-range grooves");
+    const bool loaded = load("Pocket.AGR");
+    const auto result = pool();
+    check(loaded && result.patterns.size() == 1 && result.amount == 63. && result.assignments.empty(),
+          "SC-240: Browser import adds a groove without changing the song amount or assigning a clip");
+    if (result.patterns.empty()) return;
+    const auto &pattern = result.patterns.begin()->second;
+    constexpr auto beat = textproj::kPPQ;
+    check(pattern.name == "Shuffle & Skip" && pattern.base == beat / 6 && pattern.length == 4 * beat &&
+              pattern.quantize == 12.5 && pattern.timing == 72. && pattern.random == 9. && pattern.velocity == -27.,
+          "SC-240: read the name, loop length, triplet index and signed percentages");
+    check(pattern.notes.size() == 2 && pattern.notes[0].key == 38 && pattern.notes[0].vel_on == 77 &&
+              pattern.notes[0].start_ticks == beat / 4 && pattern.notes[0].dur_ticks == beat / 8 &&
+              pattern.notes[1].start_ticks == 25 * beat / 16 && pattern.notes[1].vel_off == 52,
+          "SC-240: keep note positions, durations, key and velocities");
+    check(document->ops().undo().ok && document->synchronise() && pool().patterns.empty() &&
+              OpJournal(document->store()).headSeq() == before && document->ops().redo().ok &&
+              document->synchronise() && pool().patterns.size() == 1, "SC-240: Undo and Redo one groove import");
+}
 void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "clip-warp.adi", true, {}, error);
@@ -27635,6 +27706,24 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                       pool().amount==65., "SC-240: both controls read the same saved amount");
                 if (pool().patterns.empty()) return;
                 const auto key = pool().patterns.begin()->first;
+                auto triplet = pool().patterns.at(key);
+                triplet.base = groove::divisions[2].ticks;
+                triplet.quantize = 35;
+                triplet.timing = 82;
+                triplet.random = 13;
+                triplet.velocity = -45;
+                check(std::string_view(groove::divisions[2].label)=="1/8T" && triplet.base==textproj::kPPQ/3 &&
+                      std::string_view(groove::divisions[4].label)=="1/16T" &&
+                      groove::divisions[4].ticks==textproj::kPPQ/6 && root.grooves.write(key,triplet),
+                      "SC-240: the Base list includes eighth and sixteenth triplets in Grid order");
+                root.frame();
+                const auto storedPool = pool();
+                const auto* storedGroove = storedPool.forClip(id);
+                check(storedGroove && storedGroove->base==triplet.base && storedGroove->quantize==35 &&
+                      storedGroove->timing==82 && storedGroove->random==13 && storedGroove->velocity==-45 &&
+                      storedPool.amount==65. && root.command(AppCommands::Undo),
+                      "SC-240: all five settings return independently of Global Amount");
+                root.frame();
                 check(root.grooves.swap(key,0) && root.grooves.audition(-1) && root.grooves.swap(key,0),
                       "SC-240: hot-swap a pattern in place");
                 root.frame();
@@ -50388,6 +50477,7 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--clip-grooves-only") {
+        grooveFileImport(commands, temp.path());
         clipWarpSwitch(commands, temp.path());
         std::printf("%d checks, %d failures (clip envelopes and grooves)\n", checks, failures);
         return failures ? 1 : 0;
@@ -55159,6 +55249,7 @@ int main(int argc, char **argv) {
     trace("clipVolumeCurveManyClips", [&] { clipVolumeCurveManyClips(commands, temp.path()); });
     trace("fadeEditorCrossfades", [&] { fadeEditorCrossfades(commands, temp.path()); });
     trace("arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
+    trace("grooveFileImport", [&] { grooveFileImport(commands, temp.path()); });
     trace("clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });
     trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });
     trace("sampleEditorMouse", [&] { sampleEditorMouse(commands, settings, temp.path()); });
