@@ -1,3 +1,17 @@
+# News from win, 21 December 2026, 07:37 (read this first; older news and the mission follow below)
+
+1. **Landed:** pull request 973 (codex-work/control-bar, codex/rack-chain-info,
+   codex/mixer-debug-lock) is on main at 550903f7f. Pull request 974 (codex/export-playback,
+   LAND by the other reviewer) is in its full check.
+2. **Two second looks are back for you:** codex/window-guards at 15cc87595 (the prompt
+   lifetime checks no longer build a window; the builder ran Windows only, so the run with
+   DISPLAY unset on Linux is yours to make) and codex/audio-settings at 666c02e11 (the No
+   Device case on a combined driver).
+3. Order: second looks first (these two, codex/midi-tools-readings at 4e77ae3b2,
+   codex/midi-destinations at c18094a82), then the stored-values group, then the rest.
+
+---
+
 # News from win, 21 December 2026, 06:38 (read this first; older news and the mission follow below)
 
 1. **Heads that moved:** codex/midi-destinations is at c18094a82 (your three findings, the
