@@ -8854,9 +8854,11 @@ void commitKeepsClipSounding(const std::filesystem::path &dir) {
         const auto peak = block();
         check(peak > 0 && graph.adoptedTransportState() == before && doc->mailbox().playing(),
               "an unready replacement leaves the playing block on the old reader");
-        replacement->stallForTest(false);
+        // The document tick can already have superseded that reader.
+        if (auto *current = doc->session().clips())
+            current->stallForTest(false);
         bool continuous = true;
-        for (int i = 0; i < 200 && graph.adoptedTransportState() == before; ++i) {
+        for (int i = 0; i < 200 && graph.adoptedTransportState() != graph.currentTransportState(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continuous = block() > 0 && continuous;
         }
