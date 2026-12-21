@@ -8262,6 +8262,7 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
           "Audio Effects lists Live's seven folders with their effects, each dimmed when this build cannot load it");
     check(find("Glue Compressor") >= 0, "SC-88: the Audio Effects Browser shows Glue Compressor");
     check(find("Gate") >= 0, "SC-88: the Audio Effects Browser shows Gate");
+    check(find("Limiter") >= 0, "SC-88: the Audio Effects Browser shows Limiter");
     const int compressorRow = find("Compressor");
     check(compressorRow >= 0 && browser.rows()[static_cast<std::size_t>(compressorRow)].device->group == "Dynamics",
           "SC-88: opening Dynamics in the Audio Effects Browser shows Compressor");
