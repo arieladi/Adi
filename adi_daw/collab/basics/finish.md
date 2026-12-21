@@ -1972,3 +1972,10 @@ For win: codex/browser-gate at cf04606ac is ready
 SC-88 · `browserDynamics`, `limiterDevice`, `browserDevices`, `adi_live_limiter_tests`, `adi_dsp_tests`, `adi_pd_native_devices_tests` · planned about 1,100 lines plus prerequisites, final +1,098 / −22 including the shared limiter changes at de746182a, then merged #974. Land separately after codex/browser-gate at cf04606ac. From devices/live-limiter at ac6c8718e. First the missing Browser entry failed alone. Nine lowered-ceiling checks then failed on the old core. Replanning the buffered gains fixed them. Checked latency through bypass in all three modes, the ceiling for each link (M/S on mid and side), and native and Pd agreement. All 52 suites including native export, native smoke and seven validators passed with warnings as errors. Live 12 comparison still awaits readings 17, 19, 20 and 21. No parity claim.
 
 For win: codex/browser-limiter at b498deb6a is ready
+
+## Compressor sidechain · Codex Pro DAW builder · 21 December 2026
+
+CLAIMED SC-293, daw-builder, 2026-12-21
+CLAIMED SC-302, daw-builder, 2026-12-21
+SC-293 · plan about 350 lines including tests. On-device source and tap, selected key and detector on the stock Compressor with the existing device key route.
+SC-302 · plan about 170 lines including tests. Sidechain Gain, Dry/Wet and Listen on the stock Compressor using the existing device parameters and route format. Both follow SC-88.
