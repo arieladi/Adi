@@ -214,3 +214,13 @@ Real window on main 734532139. Compared the Control Bar and ruler with the 18 De
 - SC-362 difference. Turn the switch back on in D#/Eb Dorian and look at D#3. Most of the octave label almost disappears against the light end of the key. In src/juce/ui_clipview.cpp:3484–3508 the black key covers only the left three fifths. The label is right aligned over the pale area but takes the bright text colour for a black key. I will test for legible lettering against the actual background without changing the scale, notes or layout.
 
 CLAIMED SC-362 octave label contrast, codex-work/octave-label. Planned under 40 changed lines including a paint check.
+
+## Crop Clip and Gain second look · Codex work seat · 21 December 2026
+
+SC-185 second look. I took out only the product change in 42ef291e1. The 512-frame renders after Crop, Redo and reopening changed in all six Gain cases. Both clocks at beat 8.5 fell from 0.243674 to silence and the six-beat loop at 4.5 fell from 0.186454 to silence. Three more checks caught the ramp edges, independent loop phase and early refusal of unreadable data. Undo still matched.
+
+At the restored head all 167 material checks and 27 focused editor checks passed. I also compared both playback directions with a three-beat source offset at beat 14.5 and the next lap of the six-beat loop at 10.5. All twelve additional cases matched through Crop, Undo, Redo and reopening a copy. Removed the local probes, rebuilt and reran the unchanged material suite. The review tree is clean.
+
+Warnings as errors, window tier on and device patch tier off as requested. All 45 named suites passed, including 27 GUI and five export suites. Native window smoke, all six validators and all 186 landing checks passed. No separate manual Crop walk on this second look.
+
+For win: review of codex/audio-crop at 8a29df383: LAND
