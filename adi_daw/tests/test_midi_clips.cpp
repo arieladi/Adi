@@ -358,7 +358,7 @@ void stageVariations(Store& store) {
     store.db().exec(std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()});
 }
 
-void variationPlayback(bool slot) {
+void variationPlayback(bool slot, bool outside = false, bool chase = false, bool prefix = false) {
     Fixture f(48000, 64);
     auto& db = f.store->db();
     if (slot) test::applySessionSchema(db);
@@ -378,10 +378,29 @@ void variationPlayback(bool slot) {
     }
     std::swap(notes[1], notes[2]);
     std::swap(notes[2], notes[4]);
+    if (chase) {
+        for (auto& note : notes) note.start_ticks += 24024;
+        notes.front().start_ticks -= 3003; // Still sounding at the loop start.
+        auto earlier = notes.front();
+        earlier.start_ticks = 24024 - earlier.dur_ticks; // Ends exactly at the start.
+        earlier.note_id = 15;
+        earlier.key = 65;
+        notes.insert(notes.begin(), earlier);
+    }
+    if (outside) {
+        auto extra = notes.front();
+        extra.note_id = 15;
+        extra.start_ticks = 24024; // At the exclusive end of every pass.
+        extra.key = 65;
+        notes.push_back(extra);
+    }
     check(f.store->putEventStream(1,"notes",writeStream<NoteRecord>(FourCC::Notes, notes)), "SC-230: write grouped notes");
     db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=24024;"
             "INSERT INTO note_variations VALUES (1,1,10,20,8,'one'),(2,1,11,-20,8,'one'),"
             "(3,1,12,0,9,'all'),(4,1,13,0,9,'all')");
+    if (chase) db.exec("UPDATE clips SET loop_start_ticks=24024,content_offset_ticks=24024");
+    if (prefix) db.exec("UPDATE clips SET content_offset_ticks=12012");
+    if (outside || chase) db.exec("INSERT INTO note_variations VALUES (5,1,15,0,8,'one')");
     if (slot) {
         db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
                 "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,1);"
@@ -403,16 +422,22 @@ void variationPlayback(bool slot) {
         check(f.session.postLaunchGesture(std::array{launch}), "SC-230: launch variation slot");
     }
     const auto before = allocations.load();
-    while (f.clock < start + 6400)
-        f.render(static_cast<int>(std::min<std::int64_t>(64, start + 6400 - f.clock)));
+    const auto loopOrigin = start + (prefix ? 50 : 0);
+    while (f.clock < loopOrigin + 6400)
+        f.render(static_cast<int>(std::min<std::int64_t>(64, loopOrigin + 6400 - f.clock)));
     check(allocations.load() == before && f.instrument->balance() == 0, "SC-230: balanced playback without allocation");
     std::array<std::array<int, 5>, 64> loops{};
     bool up = false, down = false, range = true;
     for (const auto& h : std::span(f.instrument->heard).first(f.instrument->count)) {
         if (h.e.type != EventType::NoteOn) continue;
         const auto k = h.e.dim - 60;
-        if (k < 0 || k > 4 || h.clock < start || h.clock >= start + 6400) { range = false; continue; }
-        ++loops[static_cast<std::size_t>((h.clock - start) / 100)][static_cast<std::size_t>(k)];
+        if (prefix && k == 5 && h.clock >= start && h.clock < loopOrigin) {
+            ++loops[0][0]; // The prefix note competes only on the initial pass.
+            continue;
+        }
+        if (k < 0 || k > 4 || h.clock < start || h.clock >= loopOrigin + 6400) { range = false; continue; }
+        const auto pass = h.clock < loopOrigin ? 0u : static_cast<std::size_t>((h.clock - loopOrigin) / 100);
+        ++loops[pass][static_cast<std::size_t>(k)];
         const auto vel = std::lround(h.e.value * 127);
         if (k == 0) { up |= vel > 70; range &= vel >= 70 && vel <= 90; }
         if (k == 1) { down |= vel < 70; range &= vel >= 50 && vel <= 70; }
@@ -426,7 +451,16 @@ void variationPlayback(bool slot) {
         silent &= loop[4] == 0;
     }
     check(silent, slot ? "SC-230: Session zero Chance" : "SC-230: Arrangement zero Chance");
-    check(one, slot ? "SC-230: Session Play One each loop" : "SC-230: Arrangement Play One each loop");
+    if (prefix)
+        check(one, "SC-230: Session drops the prefix from later Play One draws");
+    else if (chase)
+        check(one, slot ? "SC-230: Session counts chased members but excludes earlier releases"
+                        : "SC-230: Arrangement counts chased members but excludes earlier releases");
+    else if (outside)
+        check(one, slot ? "SC-230: Session Play One excludes members at the loop end"
+                        : "SC-230: Arrangement Play One excludes members at the loop end");
+    else
+        check(one, slot ? "SC-230: Session Play One each loop" : "SC-230: Arrangement Play One each loop");
     check(together && all > 0 && all < 64, slot ? "SC-230: Session Play All" : "SC-230: Arrangement Play All");
     check(up && down && range, slot ? "SC-230: Session signed velocity" : "SC-230: Arrangement signed velocity");
 }
@@ -3446,6 +3480,11 @@ int main(int argc,char** argv){
         velocityDeviationEdits();
         variationPlayback(false);
         variationPlayback(true);
+        variationPlayback(false,true);
+        variationPlayback(true,true);
+        variationPlayback(false,false,true);
+        variationPlayback(true,false,true);
+        variationPlayback(true,false,true,true);
         variationCopies();
     } }
     catch (const std::exception& e) { check(false, e.what()); }

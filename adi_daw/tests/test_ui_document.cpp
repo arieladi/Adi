@@ -1827,6 +1827,11 @@ void extractDrumChain(const std::filesystem::path &dir) {
     const bool seeded = doc->ops().submit(std::move(setup)).ok;
     check(seeded, "SC-304: create two drums in each performance");
     if (!seeded) return;
+    std::ifstream variations(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                             "docs/format/pending/note-variations-1.45.sql");
+    db.exec(std::string{std::istreambuf_iterator<char>(variations), std::istreambuf_iterator<char>()});
+    db.exec("INSERT INTO note_variations VALUES(1,101,36,10,7,'one'),(2,101,38,-11,7,'one'),"
+            "(3,102,36,10,7,'one'),(4,102,38,-11,7,'one')");
     db.exec("INSERT INTO note_expression(id,clip_id,note_id,dimension,data) VALUES"
             "(1,101,36,64,X'123456'),(2,101,38,64,X'6789');"
             "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(2,10,102,0);"
@@ -1866,9 +1871,25 @@ void extractDrumChain(const std::filesystem::path &dir) {
                              "WHERE d.id=75 AND r.receive_note=36 AND r.play_note=60").getInt() == 1;
     };
     check(moved(), "SC-304: mixer extraction moves only matching notes with their expression, mapping and Session slot");
+    const auto variationsMoved = [&] {
+        return db.execAndGet("SELECT count(*) FROM note_variations").getInt() == 4 &&
+               db.execAndGet("SELECT count(*) FROM note_variations WHERE mode='one' AND "
+                             "((clip_id IN (101,102) AND note_id=38 AND deviation=-11) OR "
+                             "(clip_id NOT IN (101,102) AND note_id=36 AND deviation=10))").getInt() == 4;
+    };
+    check(variationsMoved(), "SC-230: Extract Chain carries only the moved notes' variations in both views");
+    const auto extracted = db.execAndGet("SELECT id FROM clips WHERE id NOT IN (101,102) AND pos_ticks=480").getInt64();
+    OpRequest draw;
+    draw.opType = "note.insert";
+    draw.payload = {{"clip", extracted}, {"note", 38}, {"start", 720}, {"dur", 120}, {"key", 36}, {"vel", 90}};
+    const bool drawn = doc->ops().submit(draw).ok;
+    check(drawn, "SC-230: the extracted clip can reuse the other pad's note identity");
+    if (drawn) check(doc->ops().undo().ok && doc->synchronise(), "SC-230: undo the new note");
+
     check(doc->ops().undo().ok && doc->synchronise() && History(store).head() == head &&
               digestProject(store).text == before && doc->ops().redo().ok && doc->synchronise() && moved(),
           "SC-304: the entire drum extraction undoes and redoes in one step");
+    check(variationsMoved(), "SC-230: Redo keeps each extracted variation with its note");
     if (!doc->ops().undo().ok || !doc->synchronise()) {
         check(false, "SC-304: restore the kit");
         return;

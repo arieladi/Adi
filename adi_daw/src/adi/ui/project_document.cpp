@@ -3782,11 +3782,12 @@ void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std:
             found = true;
         }
         if (!found) throw std::runtime_error("The drum notes changed during extraction.");
-        if (children.contains("note_expression")) {
-            auto &curves = children.at("note_expression");
-            curves.erase(std::remove_if(curves.begin(), curves.end(), [&](const auto &row) {
+        for (const auto *table : {"note_expression", "note_variations"}) {
+            if (!children.contains(table)) continue;
+            auto &rows = children.at(table);
+            rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto &row) {
                 return !moved.contains(notes::detail::expressionNoteId(adi::detail::signedInteger(row.at("note_id"))));
-            }), curves.end());
+            }), rows.end());
         }
         const auto next = ids.next("clips");
         auto copy = clip_edit::cloneImage(image, next, ids);

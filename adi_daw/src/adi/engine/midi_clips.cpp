@@ -1020,7 +1020,8 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto& notes = slotNotes[clip.id];
             const auto label = "clip_slots#" + std::to_string(clip.id) + ": ";
             std::vector<std::string> midiProblems;
-            auto prepared = LaunchMidiClip::prepare(clip.id,notes,slotExpression[clip.id],slotControllers[clip.id],&midiProblems,clip.midiProgram);
+            auto prepared = LaunchMidiClip::prepare(clip.id,notes,slotExpression[clip.id],slotControllers[clip.id],
+                                                    &midiProblems,clip.midiProgram,&clip);
             if (!prepared) {
                 impl_->problems.push_back(label + "invalid MIDI intervals; slot silent");
                 continue;

@@ -1085,6 +1085,7 @@ bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t 
         auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0, editRate());
         transfer.requests.front().selBefore = session_.advisory();
         const auto placed = transfer.track, clip = transfer.clip;
+        const bool omittedVariations = transfer.omittedVariations;
         if (!edited(submitter_.commitPrepared(std::move(transfer), library::commit)))
             return false;
         arrangement.revealTrack = placed;
@@ -1098,6 +1099,8 @@ bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t 
             selection.clearMaterial();
             publishSelection();
         }
+        if (omittedVariations)
+            say("Imported without clip settings this project's format cannot hold.");
         return true;
     } catch (const std::exception &e) {
         return fail(e.what());

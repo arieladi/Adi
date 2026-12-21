@@ -20,6 +20,7 @@
 #include "../src/juce/ui_shell.hpp"
 #include "../src/juce/ui_midi_tools.hpp"
 #include "adi/history.hpp"
+#include "adi/library_transfer.hpp"
 #include "../src/juce/ui_project_media.hpp"
 #include "../src/juce/window_release.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -19262,6 +19263,53 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
             if (it.getItem().text == "Swap Lane") swap = it.getItem().itemID;
         check(swap != 0 && ed.chooseContextItem(swap) && !ed.velocityArea().isEmpty() && ed.chanceArea().isEmpty(),
               "SC-230: Swap Lane in the Chance header restores Velocity");
+        const auto item = library::capture(*store, 1, 11);
+        const auto variedRows = [&] {
+            return db.execAndGet("SELECT count(*) FROM note_variations WHERE deviation=27 AND mode='one' "
+                                 "AND note_id IN (1,2)").getInt();
+        };
+        check(variedRows() == 2, "SC-230: two grouped notes with deviation before the library drop");
+        const bool dropped = root.placeLibraryItem(item, 1, 4 * bar);
+        check(dropped && variedRows() == 4, "SC-230: a library clip keeps both deviations and Play One on an existing track");
+        if (dropped) {
+            check(root.command(AppCommands::Undo) && variedRows() == 2 && root.command(AppCommands::Redo) &&
+                      variedRows() == 4, "SC-230: the dropped variations undo and redo with the clip");
+            check(root.command(AppCommands::Undo), "SC-230: remove the dropped copy");
+        }
+        auto plain = Store::createEmpty(dir / "plain-library.adi", err);
+        if (!plain) { check(false, "SC-230: open the plain library destination"); return; }
+        auto &target = plain->db();
+        target.exec("INSERT INTO project(id,name) VALUES(1,'Plain')");
+        engine::ProjectView plainView;
+        plainView.refresh(*plain);
+        OpSubmitter plainOps(*plain, plainView);
+        TransportMailbox plainMailbox;
+        ViewStateStore plainPersistence(*plain);
+        SessionState plainSession(*plain);
+        AdiRootComponent destination(plainView, plainOps, plainMailbox, commands, plainPersistence, plainSession, "plain-drop");
+        commands.activate(destination);
+        destination.setSize(1200, 800);
+        const auto omitted = [&] {
+            return destination.status.messageText().contains("without clip settings") &&
+                   !target.tableExists("note_variations") && target.execAndGet("SELECT count(*) FROM clips").getInt() == 1;
+        };
+        const bool imported = destination.placeLibraryItem(library::capture(*store, 1, std::nullopt), 0, 0);
+        check(imported && omitted(), "SC-230: a plain track import warns when the note settings are omitted");
+        if (imported) check(destination.command(AppCommands::Undo), "SC-230: undo the plain track import");
+        check(plainOps.submit(op("track.create", {{"id", 12}, {"kind", "midi"}, {"index", 0}}, "Create track")).ok,
+              "SC-230: create a plain MIDI track for the clip");
+        destination.frame();
+        const bool placed = destination.placeLibraryItem(item, 12, 0);
+        check(placed && omitted(), "SC-230: a plain clip drop warns when the note settings are omitted");
+        if (placed) {
+            const auto copyId = target.execAndGet("SELECT id FROM clips WHERE track_id=12").getInt64();
+            const auto copied = engine::readClipDetails(*plain, copyId);
+            check(copied.clip && copied.clip->notes.size() == 4 &&
+                      copied.clip->notes.front().probability == note(1).probability &&
+                      destination.command(AppCommands::Undo) && target.execAndGet("SELECT count(*) FROM clips").getInt() == 0,
+                  "SC-230: the plain drop keeps Chance and undoes in a single step");
+        }
+        commands.activate(root);
         return;
     }
     check(g > 0 && beat % g == 0, "the editing grid divides the beat");
