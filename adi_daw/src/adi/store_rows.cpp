@@ -15,10 +15,23 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <cstring>
 #include <set>
+
+adi::NoteVariations adi::readNoteVariations(const SQLite::Database& db, std::int64_t clip) {
+    NoteVariations values;
+    if (!db.tableExists("note_variations")) return values;
+    SQLite::Statement st(db, "SELECT note_id,group_id,deviation,mode FROM note_variations WHERE clip_id=?");
+    st.bind(1, clip);
+    while (st.executeStep()) {
+        const auto id = std::bit_cast<std::uint64_t>(st.getColumn(0).getInt64());
+        values[id] = {st.getColumn(1).getInt64(), st.getColumn(2).getInt(), !st.isColumnNull(3) && st.getColumn(3).getString() == "one"};
+    }
+    return values;
+}
 
 std::map<std::int64_t,adi::ClipWarpSettings> adi::readClipWarpSettings(
     const SQLite::Database& db,std::optional<std::int64_t> clip) {
@@ -133,6 +146,7 @@ void readClipNotesInto(const Store& store, std::int64_t clipId, std::vector<Note
                        std::vector<std::string>& problems) {
     const auto blob = store.getEventStream(clipId, "notes");
     if (!blob) return;
+    const auto variations = readNoteVariations(store.db(), clipId);
 
     const StreamReader<NoteRecord> r(*blob, FourCC::Notes);
     if (!r.ok()) {
@@ -157,6 +171,7 @@ void readClipNotesInto(const Store& store, std::int64_t clipId, std::vector<Note
         n.tuningCents = static_cast<double>(rec->tuning_cents);
         n.flags = rec->flags;
         n.noteId = rec->note_id;
+        if (const auto it = variations.find(n.noteId); it != variations.end()) n.variation = it->second;
         notes.push_back(n);
     }
 }

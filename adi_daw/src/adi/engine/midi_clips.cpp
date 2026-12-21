@@ -61,11 +61,12 @@ struct NoteIdentity {
 };
 struct AuthoredNote {
     ClipClock clip;
-    std::int64_t start=0,duration=0,key=0,channel=0,velocity=0,release=0,probability=0;
+    std::int64_t start=0,duration=0,key=0,channel=0,velocity=0,release=0;
     std::uint16_t flags=0;
     double tuning=0,rate=0;
     std::uint64_t route=0;
     std::uint64_t expression=0;
+    NoteChance chance{};
     friend bool operator==(const AuthoredNote&,const AuthoredNote&)=default;
 };
 struct RouteVersion {
@@ -118,6 +119,7 @@ struct TrackState {
     std::atomic<std::uint64_t> renderedControllerGeneration{0};
     std::int64_t expected=-1;
     std::uint64_t prefix=0;
+    std::uint64_t pass=0;
     std::uint32_t serial=0;
     bool arrangement = true;
     std::atomic<std::uint32_t> dropped{0};
@@ -519,6 +521,9 @@ public:
         for(const auto& a:state->active)
             if(a.used && !a.releasing && a.generation==generation &&
                a.occurrence==n.start.noteId)return;
+        double velocity = n.start.value;
+        const auto pass = NoteChance::mix(state->pass) ^ NoteChance::mix(static_cast<std::uint64_t>(n.identity.clip));
+        if (!n.authored.chance.attack(pass, n.identity.note ? n.identity.note : n.start.noteId, velocity)) return;
         // Reserve enough room for every currently owned off, even when an
         // adversarial clip floods one callback. Refused ons cannot hang.
         std::size_t active=0;for(const auto& a:state->active)active+=a.used?1u:0u;
@@ -526,11 +531,13 @@ public:
         if(state->serial==std::numeric_limits<std::uint32_t>::max()){++state->dropped;return;}
         for(auto& a:state->active)if(!a.used) {
             auto e=n.start;e.frame=frame;e.noteId=state->prefix | ++state->serial;
+            e.value=velocity;
             if(!out.push(e))return;
             a.note=n;a.used=true;a.pending=false;a.releasing=false;a.sounding=false;a.retryOn=false;a.occurrence=n.start.noteId;
             a.retainedOn=0;a.retainedOff=0;
             a.generation=generation;
             a.note.start.noteId=e.noteId;a.note.stop.noteId=e.noteId;
+            a.note.start.value=velocity;
             chaseExpression(a,time);
             if(n.tuning!=0 && n.expression[0].first==n.expression[0].last) {
                 e.type=EventType::NoteExpression;e.dim=static_cast<std::uint16_t>(ExpressionDim::Pitch);
@@ -578,7 +585,9 @@ public:
             if(next && next->on<=first &&
                ((!active.releasing && !active.pending && next->off>=first) || retainedRelease)) {
                 const auto runtimeId=active.note.start.noteId;
+                const auto attack=active.note.start.value;
                 active.note=*next;
+                active.note.start.value=attack;
                 active.note.start.noteId=runtimeId;active.note.stop.noteId=runtimeId;
                 active.occurrence=next->start.noteId;active.generation=generation;
                 if(active.note.authored.expression)chaseExpression(active,first);
@@ -724,6 +733,7 @@ public:
                 const bool wrapped = !newGeneration && state->arrangement && state->revision == transport.revision() &&
                                      transport.looping() && state->expected == transport.loopEnd() && first == transport.loopBegin();
                 if (!(wrapped ? wrapNotes(out, begin) : flush(out, begin, newGeneration))) return false;
+                ++state->pass;
             } else if(!adoptNotes(out,first))return false;
             state->generation = generation;
             state->revision = transport.revision();
@@ -757,6 +767,7 @@ public:
                 if (!releaseControls(out, frame) || !wrapNotes(out, frame))
                     return false;
                 invalidateControls();
+                ++state->pass;
                 discontinuity = true;
                 located = true;
                 controlsReset=true;controlChase=true;
@@ -1018,9 +1029,9 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             for (const auto& problem : midiProblems)
                 impl_->problems.push_back(label + problem);
             if (std::any_of(notes.begin(), notes.end(), [](const auto& note) {
-                    return note.probability != 10000 || (note.flags & NoteFlags::TiedToNext);
+                    return (note.flags & NoteFlags::TiedToNext) != 0;
                 }))
-                impl_->problems.push_back(label + "probability and ties omitted; notes play independently");
+                impl_->problems.push_back(label + "ties omitted; notes play independently");
         }
         for (const auto& [id, source] : impl_->tracks) {
             (void)id;
@@ -1154,6 +1165,8 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             bool unsupported=false;
             std::string expressionProblem;
             const double tempoOrigin=startSeconds-tempoAtOrigin;
+            const auto firstNote = source.notes.size();
+            std::map<std::pair<std::int64_t,std::int64_t>,std::size_t> sizes;
             for(const auto* record : notes->second) {
                 const auto& note = *record;
                 if((note.flags&1u)!=0)continue;
@@ -1161,7 +1174,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                 // chased by add()'s visible-start clamp; an earlier finished
                 // note is skipped. Keep the same bounded arithmetic domain.
                 if(note.startTicks < -tickLimit||note.startTicks>tickLimit||note.durTicks<=0||note.durTicks>tickLimit||note.key<0||note.key>127||note.channel<0||note.channel>15||note.velOn<1||note.velOn>127||note.velOff<0||note.velOff>127||!std::isfinite(note.tuningCents))throw std::runtime_error("invalid MIDI note; clip silent");
-                unsupported=unsupported || note.probability!=10000 || (note.flags&12u)!=0;
+                unsupported=unsupported || (note.flags&12u)!=0;
                 auto add=[&](std::int64_t on,std::int64_t off,std::int64_t authoredStart){
                     const auto repeat=on;
                     on=std::max<std::int64_t>(on,0);
@@ -1177,8 +1190,11 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                     const auto stable=note.noteId && identities.at({note.clipId,note.noteId})==1?note.noteId:0;
                     n.identity={clip.id,repeat,stable};
                     n.authored={clipClock(clip),note.startTicks,note.durTicks,note.key,note.channel,
-                                note.velOn,note.velOff,note.probability,note.flags,note.tuningCents,rate,
+                                note.velOn,note.velOff,note.flags,note.tuningCents,rate,
                                 source.controllerVersion->identity.route->generation,0};
+                    auto& chance = n.authored.chance;
+                    chance = {note.variation,note.probability,authoredStart - note.startTicks};
+                    if (chance.variation.playOne) chance.rank = sizes[{chance.variation.group,chance.iteration}]++;
                     if(const auto foundCurve=noteCurves.find({clip.id,stable});foundCurve!=noteCurves.end()) {
                         const auto sampleCount=source.expressionSamples.size();
                         try {prepareExpression(n,foundCurve->second,source.expressionSamples,tempo,rate,tempoOrigin,
@@ -1210,11 +1226,15 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                     if(static_cast<std::uint64_t>((length-base)/loop)>maxOccurrences)throw std::runtime_error("MIDI repeat budget exceeded; clip silent");
                 }
             }
+            for (auto i = firstNote; i < source.notes.size(); ++i) {
+                auto& chance = source.notes[i].authored.chance;
+                if (chance.variation.playOne) chance.members = sizes.at({chance.variation.group,chance.iteration});
+            }
             if (clipEnd > clipStart && clip.midiProgram != MidiProgram{}) {
                 source.events.push_back({clipStart, source.programs.size(), false, true});
                 source.programs.push_back(clip.midiProgram);
             }
-            if(unsupported)impl_->problems.push_back("clips#"+std::to_string(clip.id)+": probability and ties not rendered; notes play independently at full probability");
+            if(unsupported)impl_->problems.push_back("clips#"+std::to_string(clip.id)+": ties not rendered; notes play independently");
             if(!expressionProblem.empty())impl_->problems.push_back("clips#"+std::to_string(clip.id)+": "+expressionProblem);
         } catch(const std::exception& e) {
             source.notes.resize(before);source.expressionSamples.resize(expressionBefore);

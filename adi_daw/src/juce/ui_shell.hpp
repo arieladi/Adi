@@ -245,7 +245,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         SpeakCommands,
         SpeakLimits,
         SpeakSeconds,
-        LastId = SpeakSeconds
+        GroupNotesAll,
+        GroupNotesOne,
+        UngroupNotes,
+        LastId = UngroupNotes
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();

@@ -225,10 +225,10 @@ bool fadeApply(OpContext& context,const Payload& payload,std::string& error) {
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-const std::set<std::string> clipTables={"clips","event_streams","note_expression","audio_clips","clip_modulation","clip_grooves","object_info","automation_data","automation_segment_ranges","clip_properties","midi_clip_programs","clip_playback_details","clip_warp_fade_domains","clip_ram","clip_warp_settings","clip_beat_origins","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
+const std::set<std::string> clipTables={"clips","event_streams","note_expression","note_variations","audio_clips","clip_modulation","clip_grooves","object_info","automation_data","automation_segment_ranges","clip_properties","midi_clip_programs","clip_playback_details","clip_warp_fade_domains","clip_ram","clip_warp_settings","clip_beat_origins","clip_pitch_edits",pitchExtractions,clip_volume::kTable,clip_fade_shapes::kTable,"extensions"};
 void validDuplicate(const Payload& payload) {
     const auto id=detail::signedInteger(payload.at("id"));std::size_t roots=0;
-    bool midi=false,audio=false,extraction=false,program=false,fadeOrVolume=false;
+    bool midi=false,audio=false,extraction=false,program=false,variation=false,fadeOrVolume=false;
     for(const auto& change:payload.at("changes")) {
         const auto table=change.at("table").get<std::string>();
         if(!clipTables.contains(table) || !change.at("before").is_null() || !change.at("after").is_object())
@@ -242,11 +242,13 @@ void validDuplicate(const Payload& payload) {
                 throw std::runtime_error("duplicate child belongs to another clip");
             extraction|=table==pitchExtractions;
             program|=table=="midi_clip_programs";
+            variation|=table=="note_variations";
             fadeOrVolume|=table==clip_volume::kTable || table==clip_fade_shapes::kTable;
         }
     }
     if(roots!=1)throw std::runtime_error("duplicate needs one new clip");
     if(program && !midi)throw std::runtime_error("program changes require a MIDI clip");
+    if(variation && !midi)throw std::runtime_error("note variations require a MIDI clip");
     if(extraction && !midi)throw std::runtime_error("pitch extraction ownership requires a MIDI clip");
     if(fadeOrVolume && !audio)throw std::runtime_error("fade and volume shapes require an audio clip");
 }
@@ -298,6 +300,8 @@ void validSplit(const Payload& payload,bool joining) {
     for(const auto& change:payload.at("changes")) {
         const auto table=change.at("table").get<std::string>();
         if(!clipTables.contains(table))throw std::runtime_error("split cannot change unrelated tables");
+        if(table=="note_variations" && sourceBefore->at("kind")!="midi")
+            throw std::runtime_error("note variations require a MIDI clip");
         if(table=="midi_clip_programs" && sourceBefore->at("kind")!="midi")
             throw std::runtime_error("program changes require a MIDI clip");
         if(table==pitchExtractions && sourceBefore->at("kind")!="midi")

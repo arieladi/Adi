@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "adi/note_variation.hpp"
 #include "adi/clip_modulation.hpp"
 
 #include "adi/blob.hpp"
@@ -26,6 +27,7 @@ struct ClipNote {
     std::uint16_t flags = 0, probability = 10000;
     float tuningCents = 0.0f;
     bool active = true;
+    NoteVariation variation{};
 };
 struct ClipSignature {
     std::int64_t numerator = 4, denominator = 4;
@@ -76,6 +78,7 @@ struct ClipDetails {
     ClipSignature signature;
     ClipScale scale;
     std::optional<MidiProgram> midiProgram; // available with the staged 1.33 table
+    bool variationsAvailable = false; // staged 1.45
     std::optional<ClipScale> rememberedScale; // Last authored 12-TET scale while the clip inherits.
     std::vector<ClipNote> notes;
     std::string notesProblem, propertiesProblem;

@@ -18,6 +18,8 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <unordered_set>
 #include <numeric>
 #include <string_view>
 #include <utility>
@@ -910,12 +912,30 @@ juce::Rectangle<int> NoteEditor::scrubArea() const noexcept {
     const auto ruler = rulerArea();
     return {ruler.getX(), ruler.getBottom(), ruler.getWidth(), kScrubHeight};
 }
+void NoteEditor::showNoteLanes(bool velocity, bool chance) {
+    velocityLane_ = velocity;
+    chanceLane_ = chance;
+    chanceFocus_ = false;
+    typedVelocity_.clear();
+    if (!laneHeight_ && (velocity || chance)) laneHeight_ = kVelocityHeight;
+    panel.resized();
+    keys.clampScroll(notesArea().getHeight());
+    panel.repaint();
+}
+juce::Rectangle<int> NoteEditor::chanceArea() const noexcept {
+    const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
+    if (!chanceLane_ || !laneHeight_ || room < kLaneFloor) return {};
+    const int maxHeight = velocityLane_ && room >= 2*kLaneFloor ? room-kLaneFloor : room;
+    const int h = std::clamp(velocityLane_ ? chanceHeight_ : laneHeight_, kLaneFloor, maxHeight);
+    return {kKeysWidth, getHeight()-h, std::max(0,getWidth()-kKeysWidth), h};
+}
 juce::Rectangle<int> NoteEditor::velocityArea() const noexcept {
     // As high as its divider left it, while the key tracks keep their floor; with no room for both, no lane.
     // Hidden (its divider dragged to the foot, manual 10.1), no lane.
-    const int room = getHeight() - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
-    const int h = room >= kLaneFloor && laneHeight_ > 0 ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
-    return {kKeysWidth, getHeight() - h, std::max(0, getWidth() - kKeysWidth), h};
+    const int bottom = getHeight() - chanceArea().getHeight();
+    const int room = bottom - scrubArea().getBottom() - kStretchHeight - kKeysFloor;
+    const int h = velocityLane_ && room >= kLaneFloor && laneHeight_ > 0 ? std::clamp(laneHeight_, kLaneFloor, room) : 0;
+    return {kKeysWidth, bottom - h, std::max(0, getWidth() - kKeysWidth), h};
 }
 void NoteEditor::setLaneHeight(int height) {
     // Held to the room there is once the editor has a size; before that, kept as given. Dragged below
@@ -932,7 +952,7 @@ juce::Rectangle<int> NoteEditor::laneDivider() const noexcept {
     // A hidden lane keeps its divider at the editor's foot, to be dragged up again.
     if (laneHeight_ == 0)
         return {0, getHeight() - 3, getWidth(), 3};
-    const auto lane = velocityArea();
+    const auto lane = velocityArea().isEmpty() ? chanceArea() : velocityArea();
     return lane.isEmpty() ? lane : juce::Rectangle<int>(0, lane.getY() - 3, getWidth(), 6);
 }
 juce::Rectangle<int> NoteEditor::stretchArea() const noexcept {
@@ -940,7 +960,7 @@ juce::Rectangle<int> NoteEditor::stretchArea() const noexcept {
     return {scrub.getX(), scrub.getBottom(), scrub.getWidth(), kStretchHeight};
 }
 juce::Rectangle<int> NoteEditor::notesArea() const noexcept {
-    const int bottom = getHeight() - velocityArea().getHeight();
+    const int bottom = getHeight() - velocityArea().getHeight() - chanceArea().getHeight();
     const int top = stretchArea().getBottom();
     return {kKeysWidth, top, std::max(0, getWidth() - kKeysWidth), std::max(0, bottom - top)};
 }
@@ -1467,7 +1487,7 @@ juce::Rectangle<int> NoteEditor::readoutBox() const noexcept {
     return lane.isEmpty() ? juce::Rectangle<int>() : juce::Rectangle<int>(2, lane.getY() + 35, kKeysWidth - 5, 12);
 }
 juce::String NoteEditor::velocityReadout() const {
-    if (typedVelocity_.isNotEmpty())
+    if (!chanceFocus_ && typedVelocity_.isNotEmpty())
         return typedVelocity_;
     const auto *clip = panel.details();
     if (clip == nullptr || selected_.empty())
@@ -1482,6 +1502,102 @@ juce::String NoteEditor::velocityReadout() const {
     if (low > high)
         return {};
     return low == high ? juce::String(low) : juce::String(low) + " - " + juce::String(high);
+}
+bool NoteEditor::groupNotes(int item) {
+    const auto* clip = panel.details();
+    if (!clip || !contextEntry(item).enabled) return false;
+    const auto picked = note_edits_detail::pick(*clip, selected());
+    if (picked.empty()) return false;
+    const bool remove = item == kUngroupNotes;
+    if (!remove) lastPlayOne_ = item == kPlayOne;
+    const auto group = remove ? 0 : note_edits_detail::CopiedGroups(*clip).fresh();
+    NoteEdit edit;
+    edit.select = selected();
+    auto entries = Payload::array();
+    for (const auto* note : picked) {
+        if (remove && !note->variation.group) continue;
+        Payload data{{"note",note->id},{"group",group},
+                     {"mode",remove ? "" : lastPlayOne_ ? "one" : "all"}};
+        if (!remove) data["prob"] = picked.front()->probability;
+        entries.push_back(std::move(data));
+    }
+    if (!entries.empty()) edit.ops.push_back(note_edits_detail::op("note.setVariation",
+        {{"clip",clip->id},{"notes",std::move(entries)}},remove ? "Ungroup Notes" : "Group Notes"));
+    return commit(std::move(edit));
+}
+std::vector<const engine::ClipNote*> NoteEditor::chanceTargets(bool allIfEmpty) const {
+    std::vector<const engine::ClipNote*> result;
+    const auto* clip = panel.details();
+    if (!clip) return result;
+    std::unordered_set<std::int64_t> groups;
+    for (const auto& n : clip->notes)
+        if (isSelected(n.id) && n.variation.group) groups.insert(n.variation.group);
+    for (const auto& n : clip->notes)
+        if (isSelected(n.id) || groups.contains(n.variation.group) || (allIfEmpty && selected_.empty()))
+            result.push_back(&n);
+    return result;
+}
+bool NoteEditor::applyVariation(const VariationValues& values, bool chance) {
+    const auto* clip = panel.details();
+    if (!clip || (!chance && !clip->variationsAvailable)) return false;
+    NoteEdit edit;
+    edit.select = selected();
+    auto entries = Payload::array();
+    const std::map<std::uint64_t,int> changes(values.begin(),values.end());
+    for (const auto& note : clip->notes) {
+        const auto it = changes.find(note.id);
+        if (it == changes.end()) continue;
+        const int value = chance ? std::clamp(it->second,0,10000)
+                                 : std::clamp(it->second,1-note.velocity,127-note.velocity);
+        if (value == (chance ? note.probability : note.variation.deviation)) continue;
+        entries.push_back({{"note",note.id},{chance ? "prob" : "deviation",value}});
+    }
+    if (!entries.empty()) edit.ops.push_back(note_edits_detail::op("note.setVariation",
+        {{"clip",clip->id},{"notes",std::move(entries)}}, chance ? "Change Chance" : "Velocity Deviation"));
+    return commit(std::move(edit));
+}
+void NoteEditor::changeChance(int value, bool relative) {
+    VariationValues values;
+    for (const auto* n : chanceTargets())
+        values.emplace_back(n->id, value*100 + (relative ? n->probability : 0));
+    applyVariation(values,true);
+}
+juce::String NoteEditor::chanceReadout() const {
+    if (chanceFocus_ && typedVelocity_.isNotEmpty()) return typedVelocity_ + "%";
+    int low = 101, high = -1;
+    for (const auto* n : chanceTargets()) {
+        const int value = (shown(*n).probability + 50) / 100;
+        low = std::min(low,value);
+        high = std::max(high,value);
+    }
+    if (high < low) return {};
+    return (low == high ? juce::String(low) : juce::String(low) + "-" + juce::String(high)) + "%";
+}
+int NoteEditor::chanceAt(int y) const {
+    const auto lane = chanceArea().withTrimmedTop(1);
+    const auto height = std::max(1,lane.getHeight()-10);
+    return std::clamp(juce::roundToInt(100.0*(lane.getBottom()-5-y)/height),0,100);
+}
+const engine::ClipNote* NoteEditor::markerAt(juce::Point<int> at, bool chance) const {
+    const auto* clip = panel.details();
+    const auto lane = chance ? chanceArea() : velocityArea();
+    if (!clip || !lane.contains(at)) return nullptr;
+    const auto window = ClipWindow::of(*clip);
+    const engine::ClipNote* best = nullptr;
+    double nearest = 6, vertical = 0;
+    std::unordered_set<std::int64_t> groups;
+    for (const auto& n : clip->notes) {
+        if (chance && n.variation.group && !groups.insert(n.variation.group).second) continue;
+        const double d = std::abs(lane.getX()+time.x(window.toArrangement(n.startTicks))-at.x);
+        const double dy = chance ? std::abs(n.probability - 100*chanceAt(at.y))
+                                 : std::abs(n.velocity - velocityAt(at.y,lane.getY()+6,lane.getHeight()-11));
+        if (d < nearest || (best && d == nearest && dy < vertical)) {
+            nearest = d;
+            vertical = dy;
+            best = &n;
+        }
+    }
+    return best;
 }
 void NoteEditor::beginVelocityDrag(bool byNote) {
     const auto *clip = panel.details();
@@ -1587,6 +1703,8 @@ juce::String NoteEditor::statusText(const std::vector<textproj::Meter> &meters) 
     };
     const auto window = ClipWindow::of(*clip);
     std::int64_t from = std::numeric_limits<std::int64_t>::max(), to = std::numeric_limits<std::int64_t>::min();
+    std::int64_t group = 0;
+    bool mixed = false, playOne = false;
     int lowKey = 128, highKey = -1, lowVelocity = 128, highVelocity = -1, lowChance = 100000, highChance = -1, count = 0;
     for (const auto &stored : clip->notes) {
         if (!isSelected(stored.id))
@@ -1601,6 +1719,8 @@ juce::String NoteEditor::statusText(const std::vector<textproj::Meter> &meters) 
         highVelocity = std::max<int>(highVelocity, n.velocity);
         lowChance = std::min<int>(lowChance, n.probability);
         highChance = std::max<int>(highChance, n.probability);
+        if (count > 1 && group != n.variation.group) mixed = true;
+        if (n.variation.group) { group = n.variation.group; playOne = n.variation.playOne; }
     }
     if (count == 0) {
         if (const auto span = timeSelection())
@@ -1613,7 +1733,8 @@ juce::String NoteEditor::statusText(const std::vector<textproj::Meter> &meters) 
                                          : juce::String(named(lowKey)) + " - " + juce::String(named(highKey));
     return "Note Selection   Time: " + where(from) + " - " + where(to) + " (" + length(from, to) + ")   Pitch: " + pitch +
            "   Velocity: " + (lowVelocity == highVelocity ? juce::String(lowVelocity) : juce::String(lowVelocity) + " - " + juce::String(highVelocity)) +
-           "   Probability: " + (lowChance == highChance ? percent(lowChance) : percent(lowChance) + " - " + percent(highChance));
+           "   Probability: " + (lowChance == highChance ? percent(lowChance) : percent(lowChance) + " - " + percent(highChance)) +
+           (group ? mixed ? "   Group *" : playOne ? "   Play One" : "   Play All" : "");
 }
 juce::Colour NoteEditor::noteFill(const engine::ClipNote &note) const {
     if (!note.active)
@@ -1907,6 +2028,8 @@ bool NoteEditor::chooseSpelling(int item) {
 }
 bool NoteEditor::hasContext() const { return contextOverride.value_or(isShowing() && hasKeyboardFocus(true)); }
 void NoteEditor::contextClick(juce::Point<int> at) {
+    laneMenu_ = at.x < kKeysWidth && at.y >= notesArea().getBottom() && at.y < getHeight() &&
+                (velocityArea().isEmpty() != chanceArea().isEmpty());
     if (const auto *n = noteAt(at); n != nullptr && !isSelected(n->id)) {
         selected_.set({n->id});
         otherSelected_.clear();
@@ -1951,6 +2074,13 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
     case kSplit:
         return {notes ? "Chop Notes on Grid" : timed ? "Split Notes at Time Selection" : "Split Notes at Insert Marker",
                 notes || timed || insert_.has_value()};
+    case kPlayAll:
+    case kPlayOne:
+        return {item == kPlayOne ? "Group Notes (Play One)" : "Group Notes (Play All)",
+                clip->variationsAvailable && selected_.size() >= 2};
+    case kUngroupNotes:
+        return {"Ungroup Notes", clip->variationsAvailable && std::any_of(clip->notes.begin(), clip->notes.end(),
+            [this](const auto& n){ return isSelected(n.id) && n.variation.group != 0; })};
     case kJoin:
         return {"Join Notes", notes};
     case kFitToRange:
@@ -1979,11 +2109,16 @@ juce::PopupMenu NoteEditor::contextMenu() const {
     juce::PopupMenu menu;
     if (panel.details() == nullptr)
         return menu;
+    if (laneMenu_) {
+        menu.addItem(kSwapLane, "Swap Lane");
+        return menu;
+    }
     // 0 is a separator; -1 the Grid submenu.
     static constexpr int kItems[] = {kCut, kCopy, kPaste, kDuplicate, kDelete, 0, kDeactivate, 0, kSelectAll, kInvertSelection, 0,
-                                     kQuantize, kQuantizeSettings, kSplit, kJoin, kFitToRange, 0, kCrop, kDuplicateTime, kDeleteTime, kInsertTime,
+                                     kQuantize, kQuantizeSettings, kSplit, kJoin, kFitToRange, 0, kPlayAll, kPlayOne, kUngroupNotes, 0, kCrop, kDuplicateTime, kDeleteTime, kInsertTime,
                                      kDuplicateLoop, 0, -1, kFoldToNotes, kFoldToScale, kHighlightScale};
     for (const int item : kItems) {
+        if (item >= kPlayAll && item <= kUngroupNotes && !panel.details()->variationsAvailable) continue;
         if (item == 0) {
             menu.addSeparator();
         } else if (item < 0) {
@@ -2002,6 +2137,10 @@ bool NoteEditor::chooseContextItem(int item) {
     const auto key = [this](int code, int mods = 0) { return keyPressed(juce::KeyPress(code, juce::ModifierKeys(mods), 0)); };
     const int command = juce::ModifierKeys::commandModifier;
     switch (item) {
+    case kSwapLane:
+        laneMenu_ = false;
+        showNoteLanes(!chanceArea().isEmpty(),chanceArea().isEmpty());
+        return true;
     case kCut:
         return cutSelected();
     case kCopy:
@@ -2025,6 +2164,10 @@ bool NoteEditor::chooseContextItem(int item) {
         return panel.showQuantizeSettings();
     case kSplit:
         return splitOrChop();
+    case kPlayAll:
+    case kPlayOne:
+    case kUngroupNotes:
+        return groupNotes(item);
     case kJoin:
         return join();
     case kFitToRange:
@@ -2147,6 +2290,14 @@ engine::ClipNote NoteEditor::shown(const engine::ClipNote &note) const noexcept 
                 out.durationTicks = length;
         return out;
     }
+    if (drag_ == Drag::Chance || drag_ == Drag::Deviation) {
+        for (const auto& [id, value] : shapePreview_)
+            if (id == note.id) {
+                if (drag_ == Drag::Chance) out.probability = static_cast<std::uint16_t>(value);
+                else out.variation.deviation = value;
+            }
+        return out;
+    }
     if (drag_ == Drag::Shape || drag_ == Drag::Handle || drag_ == Drag::Velocity || drag_ == Drag::LaneDraw) {
         for (const auto &[id, value] : shapePreview_)
             if (id == note.id)
@@ -2218,7 +2369,7 @@ juce::MouseCursor::StandardCursorType NoteEditor::cursorAt(juce::Point<int> at, 
         return rulerPart == RulerPart::Loop ? Cursor::DraggingHandCursor : Cursor::LeftRightResizeCursor;
     if (keysArea().contains(at))
         return Cursor::NormalCursor; // piano keys take priority over the lane divider
-    if (laneDivider().contains(at))
+    if (laneDivider().contains(at) || (!velocityArea().isEmpty() && !chanceArea().isEmpty() && std::abs(at.y-chanceArea().getY()) < 3))
         return noteAt(at) == nullptr && otherClipAt(at) != 0 ? Cursor::NormalCursor : Cursor::UpDownResizeCursor;
     if (stretchPartAt(at) != StretchPart::None)
         return Cursor::LeftRightResizeCursor;
@@ -2248,10 +2399,12 @@ void NoteEditor::mouseMove(const juce::MouseEvent &e) {
     const auto at = e.getPosition();
     hover_ = getLocalBounds().contains(at) ? std::optional{at} : std::nullopt;
     hoverMods_ = e.mods;
+    if (chanceLane_ || (panel.details() && panel.details()->variationsAvailable)) repaint();
     updateCursor();
 }
 void NoteEditor::mouseExit(const juce::MouseEvent &) {
     hover_.reset();
+    repaint();
     updateCursor();
 }
 void NoteEditor::modifierKeysChanged(const juce::ModifierKeys &mods) {
@@ -2271,6 +2424,8 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     dragKeys_ = 0;
     typedVelocity_.clear();
     from_ = to_ = e.getPosition();
+    chanceFocus_ = chanceArea().contains(from_);
+    laneMenu_ = false;
     const auto area = notesArea();
     dragLeft_ = time.left;
     dragScale_ = time.scale;
@@ -2280,6 +2435,12 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     dragAutoRepeat_ = false;
     const auto *clip = panel.details();
     if (clip != nullptr && e.mods.isPopupMenu()) {
+        if (const auto* marker = markerAt(from_,true)) {
+            selected_.set({marker->id});
+            std::vector<std::uint64_t> ids;
+            for (const auto* member : chanceTargets()) ids.push_back(member->id);
+            selected_.set(std::move(ids));
+        }
         if (keysArea().contains(from_)) {
             // The piano ruler's own menu: how the notes are spelled.
             juce::Component::SafePointer<NoteEditor> piano(this);
@@ -2400,8 +2561,31 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     if (laneDivider().contains(from_)) {
-        laneFrom_ = velocityArea().getHeight();
+        laneFrom_ = velocityArea().isEmpty() ? chanceArea().getHeight() : velocityArea().getHeight();
         drag_ = Drag::LaneSize;
+        return;
+    }
+    if (!velocityArea().isEmpty() && !chanceArea().isEmpty() && std::abs(from_.y-chanceArea().getY()) < 3) {
+        laneFrom_ = chanceArea().getHeight();
+        drag_ = Drag::ChanceSize;
+        return;
+    }
+    if (chanceFocus_) {
+        if (const auto* marker = markerAt(from_,true)) {
+            const bool remove = isSelected(marker->id) && e.mods.isShiftDown();
+            if (!isSelected(marker->id) && !e.mods.isShiftDown()) selected_.clear();
+            for (const auto& n : clip->notes)
+                if (n.id == marker->id || (marker->variation.group && marker->variation.group == n.variation.group)) {
+                    if (remove) selected_.erase(n.id);
+                    else selected_.add(n.id);
+                }
+            if (!remove) {
+                anchor_ = marker->id;
+                drag_ = Drag::Chance;
+                shapePreview_.clear();
+            }
+        }
+        repaint();
         return;
     }
     if (const auto lane = velocityArea(); lane.contains(from_)) {
@@ -2421,6 +2605,16 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             laneDrawStroke(e.mods);
             repaint();
             return;
+        }
+        if (e.mods.isCommandDown() && clip->variationsAvailable) {
+            if (const auto* marker = markerAt(from_,false)) {
+                if (!isSelected(marker->id)) selected_.set({marker->id});
+                anchor_ = marker->id;
+                drag_ = Drag::Deviation;
+                shapePreview_.clear();
+                repaint();
+                return;
+            }
         }
         if (const auto handle = handleAt(from_); handle != LaneHandle::None) {
             handle_ = handle;
@@ -2633,6 +2827,23 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
         if (anchor != nullptr && (keyDelta != dragKeys_ || previousTicks != dragTicks_))
             audition(clip->trackId, anchor->key + keyDelta, anchor->velocity);
         dragKeys_ = keyDelta;
+    } else if (drag_ == Drag::Chance || drag_ == Drag::Deviation) {
+        shapePreview_.clear();
+        if (const auto* held = note_edits_detail::find(*clip,anchor_)) {
+            if (drag_ == Drag::Chance) {
+                const int delta = chanceAt(to_.y)*100-held->probability;
+                for (const auto* n : chanceTargets())
+                    shapePreview_.emplace_back(n->id,std::clamp(n->probability+delta,0,10000));
+            } else {
+                const auto lane = velocityArea().withTrimmedTop(1);
+                const int delta = velocityAt(to_.y,lane.getY()+5,lane.getHeight()-10)-held->velocity;
+                for (const auto& n : clip->notes)
+                    if (isSelected(n.id)) shapePreview_.emplace_back(n.id,std::clamp(delta,1-n.velocity,127-n.velocity));
+            }
+        }
+    } else if (drag_ == Drag::ChanceSize) {
+        chanceHeight_ = std::max(kLaneFloor,laneFrom_ + from_.y-to_.y);
+        keys.clampScroll(notesArea().getHeight());
     } else if (drag_ == Drag::Velocity) {
         velocityDrag();
     } else if (drag_ == Drag::LaneDraw) {
@@ -2745,6 +2956,8 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
         commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return trimNotes(of, ids, ticks); }));
     else if (kind == Drag::End)
         commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return resizeNotes(of, ids, ticks); }));
+    else if (kind == Drag::Chance || kind == Drag::Deviation)
+        applyVariation(std::exchange(shapePreview_,{}),kind == Drag::Chance);
     else if (kind == Drag::Velocity) {
         const auto values = std::exchange(shapePreview_, {});
         commit(drawVelocities(*clip, values, "Change Velocity"));
@@ -2811,6 +3024,10 @@ void NoteEditor::mouseDoubleClick(const juce::MouseEvent &e) {
     if (clip == nullptr || e.mods.isPopupMenu())
         return;
     drag_ = Drag::None;
+    if (const auto* n = markerAt(e.getPosition(),false); n && n->variation.deviation) {
+        applyVariation({{n->id,0}},false);
+        return;
+    }
     if (rulerArea().contains(e.getPosition()) || keysArea().contains(e.getPosition())) {
         zoomToNotes();
         return;
@@ -2846,6 +3063,13 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         return false;
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
+    if ((code == 'G' || code == 'g') && mods.isCommandDown() && !mods.isAltDown() && clip->variationsAvailable)
+        return groupNotes(mods.isShiftDown() ? kUngroupNotes : lastPlayOne_ ? kPlayOne : kPlayAll);
+    if (chanceFocus_ && !selected_.empty() && !mods.isCommandDown() && !mods.isAltDown() &&
+        (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
+        changeChance((code == juce::KeyPress::upKey ? 1 : -1) * (mods.isShiftDown() ? 1 : 10), true);
+        return true;
+    }
     if (rulerKey(k))
         return true;
     {
@@ -2854,7 +3078,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         const int digit = code >= '0' && code <= '9'                                              ? code - '0'
                           : code >= juce::KeyPress::numberPad0 && code <= juce::KeyPress::numberPad9 ? code - juce::KeyPress::numberPad0
                                                                                                      : -1;
-        if (digit >= 0 && !mods.isAnyModifierKeyDown() && !selected_.empty() && (digit != 0 || typedVelocity_.isNotEmpty())) {
+        if (digit >= 0 && !mods.isAnyModifierKeyDown() && !selected_.empty() && (chanceFocus_ || digit != 0 || typedVelocity_.isNotEmpty())) {
             if (typedVelocity_.length() < 3)
                 typedVelocity_ << digit;
             repaint();
@@ -2864,6 +3088,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             const auto typed = std::exchange(typedVelocity_, {});
             repaint();
             if (code == juce::KeyPress::returnKey) {
+                if (chanceFocus_) { changeChance(typed.getIntValue(),false); return true; }
                 std::vector<std::pair<std::uint64_t, int>> values;
                 for (const auto id : selected())
                     values.emplace_back(id, typed.getIntValue());
@@ -3180,7 +3405,23 @@ void NoteEditor::resized() {
     keys.clampScroll(area.getHeight());
     updateCursor();
 }
+bool NoteEditor::resizeNoteLane(const juce::MouseEvent& e, float factor) {
+    if (!e.mods.isAltDown() || e.y < notesArea().getBottom() || e.y >= getHeight()) return false;
+    const bool chance = !chanceArea().isEmpty() && e.y >= chanceArea().getY();
+    const int height = (chance ? chanceArea() : velocityArea()).getHeight();
+    const int next = juce::roundToInt(static_cast<float>(height)*std::clamp(factor,0.25f,4.f));
+    if (chance && velocityLane_) {
+        chanceHeight_ = std::clamp(next,kLaneFloor,std::max(kLaneFloor,getHeight()));
+        keys.clampScroll(notesArea().getHeight());
+        repaint();
+    } else {
+        setLaneHeight(std::max(kLaneFloor,next));
+        panel.keepSettings();
+    }
+    return true;
+}
 void NoteEditor::mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) {
+    if (resizeNoteLane(e,1.f+w.deltaY)) return;
     const auto area = notesArea();
     if (e.mods.isAltDown())
         // Alt/Option and the wheel zoom the key tracks (manual 10.2).
@@ -3203,6 +3444,7 @@ std::optional<std::int64_t> NoteEditor::wheelZoomAnchor() const {
     return insert_;
 }
 void NoteEditor::mouseMagnify(const juce::MouseEvent &e, float factor) {
+    if (resizeNoteLane(e,factor)) return;
     if (timeMagnify(time, factor, static_cast<double>(e.position.x) - notesArea().getX())) {
         panel.root.arrangement.followPaused = true;
         panel.repaint(panel.gridBox());
@@ -3219,6 +3461,11 @@ std::vector<juce::Rectangle<int>> NoteEditor::textAreas() const {
 void NoteEditor::paint(juce::Graphics &g) {
     labels_.clear();
     g.fillAll(look::lane);
+    const auto* hovered = hover_ ? noteAt(*hover_) : nullptr;
+    if (!hovered && hover_) hovered = markerAt(*hover_,true);
+    const auto highlights = [hovered](const engine::ClipNote& note) {
+        return hovered && (hovered->id == note.id || (hovered->variation.group && hovered->variation.group == note.variation.group));
+    };
     const auto ruler = rulerArea(), area = notesArea(), keyboard = keysArea(), velocity = velocityArea();
     g.setColour(look::band);
     g.fillRect(0, 0, kKeysWidth, area.getY());
@@ -3337,8 +3584,15 @@ void NoteEditor::paint(juce::Graphics &g) {
             g.fillRect(r);
             g.setColour(look::outline);
             g.drawRect(r, 1.f);
+            if ((note.probability < 10000 || note.variation.group) && r.getWidth() >= 7.f && r.getHeight() >= 7.f) {
+                juce::Path flag;
+                const float x = r.getX()+1.f, y = r.getY()+1.f;
+                flag.addTriangle(x,y,x+5.f,y,x,y+5.f);
+                g.setColour(fill.contrasting());
+                g.fillPath(flag);
+            }
             // A selected note: a light line inside its edge.
-            if (isSelected(note.id) && r.getWidth() > 4.f && r.getHeight() > 4.f) {
+            if ((isSelected(note.id) || (note.variation.group && highlights(note))) && r.getWidth() > 4.f && r.getHeight() > 4.f) {
                 g.setColour(look::textBright);
                 g.drawRect(r.reduced(1.f), 1.f);
             }
@@ -3467,6 +3721,40 @@ void NoteEditor::paint(juce::Graphics &g) {
         g.setColour(look::outline);
         g.fillRect(keyboard.getRight() - 1, keyboard.getY(), 1, keyboard.getHeight());
     }
+    if (const auto chance = chanceArea(); !chance.isEmpty()) {
+        juce::Graphics::ScopedSaveState state(g);
+        g.setColour(look::band);
+        g.fillRect(0,chance.getY(),getWidth(),1);
+        g.setColour(look::panel);
+        g.fillRect(0,chance.getY()+1,kKeysWidth,chance.getHeight()-1);
+        const juce::Rectangle<int> name(2,chance.getY()+4,kKeysWidth-4,12);
+        g.setFont(look::font(look::fontSmall));
+        g.setColour(look::text);
+        g.drawText("Chance",name,juce::Justification::centredLeft);
+        g.setFont(look::font(look::fontTiny));
+        g.drawFittedText(chanceReadout(),name.translated(0,17),juce::Justification::centredLeft,1);
+        const auto lane = chance.withTrimmedTop(1);
+        g.reduceClipRegion(lane);
+        g.setColour(look::lane.darker(0.08f));
+        g.fillRect(lane);
+        paintGrid(g,lane,time,meters);
+        std::unordered_set<std::int64_t> groups;
+        for (const auto& stored : clip->notes) {
+            const auto n = shown(stored);
+            if (n.variation.group && !groups.insert(n.variation.group).second) continue;
+            const float x = static_cast<float>(lane.getX()+time.x(window.toArrangement(n.startTicks)));
+            const float y = static_cast<float>(lane.getBottom()-5) - static_cast<float>(lane.getHeight()-10)*n.probability/10000.f;
+            juce::Path handle;
+            if (!n.variation.group) handle.addEllipse(x-3.f,y-3.f,6.f,6.f);
+            else if (n.variation.playOne) handle.addTriangle(x-4.f,y+3.f,x+4.f,y+3.f,x,y-4.f);
+            else handle.addQuadrilateral(x,y-4.f,x+4.f,y,x,y+4.f,x-4.f,y);
+            g.setColour(highlights(n) || isSelected(n.id) ? look::textBright : look::text);
+            g.fillRect(x,y,1.f,static_cast<float>(lane.getBottom())-y);
+            g.strokePath(handle,juce::PathStrokeType(2.f));
+            g.setColour(highlights(n) ? look::textBright : panel.colour());
+            g.fillPath(handle);
+        }
+    }
     if (!velocity.isEmpty()) {
         // The Velocity lane (manual 10.6): a marker for each note, as high as its velocity.
         juce::Graphics::ScopedSaveState state(g);
@@ -3486,12 +3774,22 @@ void NoteEditor::paint(juce::Graphics &g) {
             if (x < static_cast<float>(lane.getX()) - 4.f || x > static_cast<float>(lane.getRight()) + 4.f)
                 continue;
             const float y = static_cast<float>(velocityY(note.velocity, top, height));
+            if (note.variation.deviation) {
+                const int limit = std::clamp(note.velocity + note.variation.deviation,1,127);
+                const float end = static_cast<float>(velocityY(limit,top,height));
+                g.setColour(panel.colour().withAlpha(0.48f));
+                g.fillRect(x-3.f,std::min(y,end),7.f,std::abs(end-y));
+            }
             g.setColour(note.active ? look::text : look::noteOff);
             g.fillRect(x, y, 1.f, static_cast<float>(lane.getBottom()) - y);
             g.setColour(note.active ? panel.colour() : look::mutedClip);
             g.fillEllipse(x - 2.5f, y - 2.5f, 6.f, 6.f);
             g.setColour(isSelected(note.id) ? look::textBright : look::outline);
             g.drawEllipse(x - 2.5f, y - 2.5f, 6.f, 6.f, 1.f);
+            if (note.variation.deviation) {
+                g.setColour(look::ink);
+                g.fillEllipse(x-1.f,y-1.f,2.5f,2.5f);
+            }
         }
     }
     if (!velocity.isEmpty()) {
@@ -5076,11 +5374,37 @@ bool ClipViewPanel::showQuantizeSettings(std::function<bool()> apply) {
 }
 juce::Rectangle<int> ClipViewPanel::velocityStripArea() const noexcept {
     const auto area = editorArea();
-    return midi() && area.getHeight() >= 140 ? area.withTop(area.getBottom() - kStripHeight) : juce::Rectangle<int>();
+    return midi() && area.getHeight() >= 140 ? area.withTop(area.getBottom() - (notes.chanceLane_ ? 2 : 1)*kStripHeight) : juce::Rectangle<int>();
 }
 juce::Rectangle<int> ClipViewPanel::randomizeBox() const noexcept {
     const auto strip = velocityStripArea();
-    return strip.isEmpty() ? strip : juce::Rectangle<int>(strip.getX() + 6, strip.getY() + 3, 62, 13);
+    return strip.isEmpty() ? strip : juce::Rectangle<int>(strip.getX() + 40, strip.getY() + 3, 62, 13);
+}
+juce::Rectangle<int> ClipViewPanel::laneSelectorBox() const noexcept {
+    const auto strip = velocityStripArea();
+    return strip.isEmpty() ? strip : juce::Rectangle<int>(strip.getX()+21,strip.getY()+3,15,13);
+}
+juce::Rectangle<int> ClipViewPanel::chanceControl(int item) const noexcept {
+    const auto button = randomizeBox().translated(0,kStripHeight);
+    if (!notes.chanceLane_ || button.isEmpty()) return {};
+    if (!item) return button;
+    if (!details_ || !details_->variationsAvailable) return {};
+    const auto box = button.translated(112+66*(item-NoteEditor::kPlayAll),0);
+    return velocityStripArea().contains(box) ? box : juce::Rectangle<int>();
+}
+bool ClipViewPanel::randomizeChance() {
+    NoteEditor::VariationValues values;
+    std::map<std::int64_t,int> shared;
+    for (const auto* n : notes.chanceTargets(true)) {
+        const auto group = n->variation.group;
+        if (!group || !shared.contains(group)) {
+            const int delta = randomOffset ? randomOffset(chanceAmount) :
+                              std::uniform_int_distribution<int>(-chanceAmount,chanceAmount)(random_);
+            shared[group] = n->probability + 100*delta;
+        }
+        values.emplace_back(n->id,shared.at(group));
+    }
+    return notes.applyVariation(values,true);
 }
 bool ClipViewPanel::randomize() {
     if (!details_ || !midi())
@@ -5098,7 +5422,13 @@ bool ClipViewPanel::ramp() {
     return notes.apply(rampVelocities(*details_, notes.selected(), rampStart, rampEnd));
 }
 void ClipViewPanel::numberChanged(Field field, bool typed) {
-    if (field == Field::RampStart || field == Field::RampEnd)
+    if (field == Field::Deviation && details_) {
+        NoteEditor::VariationValues values;
+        for (const auto id : notes.selected()) values.emplace_back(id,deviation);
+        notes.applyVariation(values,false);
+    } else if (field == Field::ChanceAmount && (typed || !notes.selected().empty()))
+        randomizeChance();
+    else if (field == Field::RampStart || field == Field::RampEnd)
         ramp();
     else if (field == Field::RandomAmount && typed)
         randomize();
@@ -5703,6 +6033,16 @@ juce::Rectangle<int> ClipViewPanel::fieldBox(Field field) const noexcept {
         const auto above = field == Field::QuantizeAmount ? quantizeStartBox() : quantizeEndBox();
         return above.isEmpty() ? above : above.withY(above.getY() + kToolRow);
     }
+    if (field == Field::ChanceAmount || field == Field::Deviation) {
+        if (field == Field::ChanceAmount) {
+            const auto button = chanceControl(0);
+            return button.isEmpty() ? button : juce::Rectangle<int>(button.getRight()+4,button.getY(),40,button.getHeight());
+        }
+        if (!details_ || !details_->variationsAvailable) return {};
+        const auto end = fieldBox(Field::RampEnd);
+        const juce::Rectangle<int> box(end.getRight()+64,end.getY(),56,end.getHeight());
+        return velocityStripArea().contains(box) ? box : juce::Rectangle<int>();
+    }
     if (field == Field::RandomAmount || field == Field::RampStart || field == Field::RampEnd) {
         // In the strip under the lanes: the amount beside Randomize, then the Ramp's two values.
         const auto button = randomizeBox();
@@ -5993,6 +6333,12 @@ int *ClipViewPanel::plainField(Field field, int *low, int *high) noexcept {
     case Field::QuantizeSwing:
         range(0, 100);
         return &quantizeSwing;
+    case Field::ChanceAmount:
+        range(0,100);
+        return &chanceAmount;
+    case Field::Deviation:
+        range(-126,126);
+        return &deviation;
     case Field::RandomAmount:
         range(0, 127);
         return &randomAmount;
@@ -6453,7 +6799,7 @@ std::int64_t ClipViewPanel::fieldMilliseconds(Field field) const noexcept {
 ClipViewPanel::Field ClipViewPanel::fieldAt(juce::Point<int> at) const noexcept {
     for (const auto field : {Field::Start, Field::End, Field::Position, Field::Length, Field::Signature,
                              Field::Transpose, Field::VelocityAmount, Field::VelocityPercent, Field::VelocityLow,
-                             Field::VelocityHigh, Field::Voices, Field::RandomAmount, Field::RampStart, Field::RampEnd,
+                             Field::VelocityHigh, Field::Voices, Field::RandomAmount, Field::RampStart, Field::RampEnd, Field::ChanceAmount, Field::Deviation,
                              Field::FilterA, Field::FilterB, Field::FilterC, Field::QuantizeAmount, Field::QuantizeSwing,
                              Field::Interval, Field::Stretch, Field::Gain, Field::SourceTempo, Field::WarpValue, Field::WarpFlux,
                              Field::Pitch, Field::Detune})
@@ -6602,7 +6948,7 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
         int low = 0, high = 0;
         if (auto *value = plainField(field, &low, &high)) {
             auto trimmed = typed.trim().upToFirstOccurrenceOf(" ", false, false);
-            if (field == Field::VelocityPercent || field == Field::QuantizeAmount || field == Field::QuantizeSwing)
+            if (field == Field::ChanceAmount || field == Field::VelocityPercent || field == Field::QuantizeAmount || field == Field::QuantizeSwing)
                 trimmed = trimmed.trimCharactersAtEnd("%");
             if (trimmed.isEmpty() || !trimmed.containsOnly("+-0123456789") || trimmed.lastIndexOfAnyOf("+-") > 0 ||
                 trimmed.length() > 5 || !trimmed.containsAnyOf("0123456789")) {
@@ -7008,6 +7354,35 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
             setToolsTab(tab);
             return;
         }
+    const auto selector = laneSelectorBox();
+    if (selector.contains(at)) {
+        juce::PopupMenu menu;
+        menu.addItem(1,"Velocity",true,notes.velocityLane_);
+        menu.addItem(2,"Chance",true,notes.chanceLane_);
+        juce::Component::SafePointer<ClipViewPanel> safe(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(localAreaToGlobal(selector)), [safe](int item) {
+            if (safe && item) {
+                auto& editor = safe->notes;
+                editor.showNoteLanes(editor.velocityLane_ != (item == 1),editor.chanceLane_ != (item == 2));
+            }
+        });
+        return;
+    }
+    if (!selector.isEmpty() && selector.translated(-17,0).contains(at)) {
+        notes.setLaneHeight(notes.laneHeight() ? 0 : NoteEditor::kVelocityHeight);
+        if (!notes.velocityLane_ && !notes.chanceLane_) notes.showNoteLanes(true,false);
+        repaint();
+        return;
+    }
+    if (chanceControl(0).contains(at)) {
+        randomizeChance();
+        return;
+    }
+    for (int item : {NoteEditor::kPlayAll,NoteEditor::kPlayOne,NoteEditor::kUngroupNotes})
+        if (chanceControl(item).contains(at)) {
+            notes.groupNotes(item);
+            return;
+        }
     if (randomizeBox().contains(at)) {
         randomize();
         return;
@@ -7252,6 +7627,8 @@ bool ClipViewPanel::resetField(Field field) {
         case Field::VelocityHigh: initial = 127; break;
         case Field::Voices: initial = 4; break;
         case Field::Interval: initial = 7; break;
+        case Field::Deviation: initial = 0; break;
+        case Field::ChanceAmount:
         case Field::RandomAmount: initial = 20; break;
         case Field::RampStart:
         case Field::RampEnd:
@@ -7602,6 +7979,16 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         g.fillRect(strip);
         g.setColour(look::band);
         g.fillRect(strip.withHeight(1));
+        const auto selector = laneSelectorBox();
+        const auto toggle = selector.translated(-17,0);
+        controls::button(g,toggle.toFloat(),notes.laneHeight() ? controls::ButtonState::On : controls::ButtonState::Rest,"",look::fontSmall);
+        g.setColour(look::text);
+        for (int dy : {-2,2}) g.fillRect(toggle.getX()+3,toggle.getCentreY()+dy,9,1);
+        juce::Path triangle;
+        triangle.addTriangle(static_cast<float>(selector.getX()+2),static_cast<float>(selector.getY()+4),
+                             static_cast<float>(selector.getRight()-2),static_cast<float>(selector.getY()+4),
+                             static_cast<float>(selector.getCentreX()),static_cast<float>(selector.getBottom()-3));
+        g.fillPath(triangle);
         const auto button = randomizeBox();
         controls::button(g, button.toFloat(), controls::ButtonState::Rest, "Randomize", look::fontSmall);
         labels_.push_back(button);
@@ -7617,6 +8004,36 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         text("Ramp", {start.getX() - 34, start.getY(), 30, start.getHeight()}, juce::Justification::centredRight, look::text, look::fontSmall);
         number(Field::RampStart);
         number(Field::RampEnd);
+        if (const auto box = fieldBox(Field::Deviation); !box.isEmpty()) {
+            int low = 127, high = -127;
+            for (const auto& n : d.notes)
+                if (notes.isSelected(n.id)) {
+                    const auto value = dragged_ && pressed_ == Field::Deviation ?
+                        std::clamp(deviation+dragSteps_,1-n.velocity,127-n.velocity) : notes.shown(n).variation.deviation;
+                    low = std::min(low,value);
+                    high = std::max(high,value);
+                }
+            if (low > high) low = high = 0;
+            if (!dragged_) deviation = low;
+            text("Deviation",{box.getX()-60,box.getY(),56,box.getHeight()},juce::Justification::centredRight,look::text,look::fontSmall);
+            const auto signedText = [](int v){ return (v > 0 ? "+" : "") + juce::String(v); };
+            controls::valueBox(g,box.toFloat(),low == high ? signedText(low) : signedText(low)+" / "+signedText(high),std::nullopt,look::fontTiny);
+            labels_.push_back(box);
+        }
+        if (const auto chance = chanceControl(0); !chance.isEmpty()) {
+            controls::button(g,chance.toFloat(),controls::ButtonState::Rest,"Randomize",look::fontSmall);
+            labels_.push_back(chance);
+            const auto amount = fieldBox(Field::ChanceAmount);
+            const int value = std::clamp(chanceAmount + (dragged_ && pressed_ == Field::ChanceAmount ? dragSteps_ : 0),0,100);
+            controls::valueBox(g,amount.toFloat(),juce::String(value)+"%",std::nullopt,look::fontCaption);
+            labels_.push_back(amount);
+            for (int item : {NoteEditor::kPlayAll,NoteEditor::kPlayOne,NoteEditor::kUngroupNotes})
+                if (const auto box = chanceControl(item); !box.isEmpty()) {
+                    const char* name = item == NoteEditor::kPlayAll ? "Play All" : item == NoteEditor::kPlayOne ? "Play One" : "Ungroup";
+                    controls::button(g,box.toFloat(),controls::ButtonState::Rest,name,look::fontSmall);
+                    labels_.push_back(box);
+                }
+        }
     }
     // The editor's header: its tab, and the editing grid at its right (manual 10.2.1).
     if (const auto fold = foldBox(); !envelopesShown() && !fold.isEmpty()) {

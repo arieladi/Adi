@@ -25,6 +25,7 @@
 // into node indices. They stop here.
 
 #pragma once
+#include "adi/note_variation.hpp"
 
 #include "adi/midi_program.hpp"
 #include <array>
@@ -258,6 +259,7 @@ struct Note {
     std::uint16_t flags = 0;
     // Persisted ANOT identity, independent of vector order or prepared clock.
     std::uint64_t noteId = 0;
+    NoteVariation variation{};
 };
 
 // --- Layer 1: the rest ------------------------------------------------------

@@ -176,3 +176,6 @@
 29103 Speak Menu Commands: 
 29104 Speak Minimum and Maximum Slider Values: 
 29105 Speak Time in Seconds: 
+29106 Group Notes (Play All): 
+29107 Group Notes (Play One): 
+29108 Ungroup Notes: 

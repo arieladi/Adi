@@ -1596,6 +1596,7 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         struct CapturedClip {
             std::vector<PositionedNote> notes;
             Payload expression;
+            Payload variations;
         };
         std::vector<CapturedClip> sources;
         std::set<std::uint64_t> reservedNoteIds;
@@ -1684,6 +1685,10 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
                 if (!sourceIds.contains(notes::detail::expressionNoteId(detail::signedInteger(expression.at("note_id")))))
                     throw std::runtime_error("Consolidate found expression without its source note.");
             captured.expression = std::move(sourceChildren.at("note_expression"));
+            captured.variations = sourceChildren.value("note_variations", Payload::array());
+            for (const auto& rowValue : captured.variations)
+                if (!sourceIds.contains(notes::detail::expressionNoteId(detail::signedInteger(rowValue.at("note_id")))))
+                    throw std::runtime_error("Consolidate found a variation without its source note.");
         }
         if (sources.size() < 2 || (!picked.empty() && sources.size() != picked.size()))
             throw std::runtime_error("Select at least two whole MIDI clips on the same track.");
@@ -1696,6 +1701,7 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         // Reserve every source ID before assigning any replacement. A note in
         // a later clip keeps its ID even if it is an early allocation candidate.
         std::set<std::uint64_t> seenNoteIds;
+        std::int64_t nextGroup = 1;
         std::uint64_t nextNoteId = 1;
         for (auto& source : sources) {
             std::map<std::uint64_t, std::uint64_t> remapped;
@@ -1722,6 +1728,21 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
                 expression["id"] = ids.next("note_expression");
                 expression["clip_id"] = output;
                 expressions.push_back(std::move(expression));
+            }
+            // Group numbers are local to one source, even for literal copies.
+            std::map<std::int64_t,std::int64_t> groups;
+            for (auto& variation : source.variations) {
+                const auto original = notes::detail::expressionNoteId(detail::signedInteger(variation.at("note_id")));
+                if (const auto found = remapped.find(original); found != remapped.end())
+                    variation["note_id"] = notes::detail::expressionSqlId(found->second);
+                if (!variation.at("group_id").is_null()) {
+                    const auto [it, inserted] = groups.emplace(detail::signedInteger(variation.at("group_id")),nextGroup);
+                    if (inserted) ++nextGroup;
+                    variation["group_id"] = it->second;
+                }
+                variation["id"] = ids.next("note_variations");
+                variation["clip_id"] = output;
+                children["note_variations"].push_back(std::move(variation));
             }
         }
         if (!expressions.empty())

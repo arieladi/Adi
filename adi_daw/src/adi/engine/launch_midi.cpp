@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/launch_midi.hpp"
+#include <map>
 #include "adi/engine/midi_expression_clock.hpp"
 
 #include "adi/engine/clip_details.hpp"
@@ -114,6 +115,7 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     clip.id_ = clipId;
     clip.selectors_ = selectors;
     clip.notes_.reserve(input.size());
+    std::map<std::int64_t,std::size_t> sizes;
     for (const auto& row : input) {
         if (row.clipId != clipId || row.durTicks <= 0 || row.durTicks > tickLimit ||
             row.startTicks < -tickLimit || row.startTicks > tickLimit ||
@@ -134,6 +136,9 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
         off.value = static_cast<double>(row.velOff) / 127.0;
         const auto end = row.startTicks + row.durTicks;
         clip.notes_.push_back({row.startTicks, end, end, row.noteId, on, off, row.tuningCents});
+        auto& chance = clip.notes_.back().chance;
+        chance = {row.variation, row.probability};
+        if (chance.variation.playOne) chance.rank = sizes[chance.variation.group]++;
     }
 
     std::stable_sort(clip.notes_.begin(), clip.notes_.end(), [](const Note& a, const Note& b) {
@@ -144,6 +149,7 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     clip.byId_.reserve(clip.notes_.size());
     for (std::size_t i = 0; i < clip.notes_.size(); ++i) {
         auto& note = clip.notes_[i];
+        if (note.chance.variation.playOne) note.chance.members = sizes.at(note.chance.variation.group);
         longest = note.longestEnd = std::max(longest, note.end);
         clip.boundaries_.push_back({note.start, i, true});
         clip.boundaries_.push_back({note.end, i, false});
@@ -242,7 +248,7 @@ bool LaunchMidiClip::Note::sameAuthored(const Note& other) const noexcept {
     return id == other.id && start == other.start && end == other.end &&
         on.channel == other.on.channel && on.dim == other.on.dim &&
         on.value == other.on.value && off.value == other.off.value && tuning == other.tuning &&
-        expressionIdentity == other.expressionIdentity;
+        expressionIdentity == other.expressionIdentity && chance == other.chance;
 }
 
 const std::size_t* LaunchMidiClip::stableIndex(std::uint64_t id) const noexcept {
@@ -298,7 +304,7 @@ void LaunchMidiTrack::emitOn(const Voice& item, float velocity, EventList& out, 
     auto event = item.note.on;
     event.noteId = item.runtimeId;
     event.frame = offset;
-    event.value *= velocity;
+    event.value = item.attack * velocity;
     (void)out.push(event);
     if (item.note.tuning != 0.0 && !item.note.expression[0].count) {
         event.type = EventType::NoteExpression;
@@ -323,6 +329,8 @@ void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, float
             empty = &item;
     }
     const auto& note = clip.notes_[index];
+    double attack = note.on.value;
+    if (!note.chance.attack(draw_, note.id ? note.id : static_cast<std::uint64_t>(index), attack)) return;
     // In addition to the onset and optional tuning expression, leave room
     // for its own release and each release still owed in this block.
     const auto required = owed + (note.tuning == 0.0 ? 2 : 3);
@@ -336,6 +344,7 @@ void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, float
         return;
     }
     *empty = {note, id, index, clip.id(), revision_};
+    empty->attack = attack;
     empty->expressionFresh = note.expressionIdentity != 0;
     emitOn(*empty, velocity, out, offset);
 }
@@ -501,6 +510,7 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     const bool controlsAtFirst = chaseControls && controls.send && !clip->controls_.empty();
     if (controlsAtFirst) emitControllers(first,firstOffset);
     clip_ = section.clip;
+    if (restart) draw_ = NoteChance::mix(++pass_) ^ NoteChance::mix(static_cast<std::uint64_t>(section.clip));
     run_ = section.run;
     nextTick_ = section.endSourceTick;
     nextFrame_ = section.framesSinceStart + section.frames;

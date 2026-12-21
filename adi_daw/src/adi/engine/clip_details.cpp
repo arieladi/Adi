@@ -61,6 +61,7 @@ void readNotes(ClipDetails& clip, SQLite::Database& db) {
     std::set<std::uint64_t> identities;
     bool ambiguous = false;
     clip.notes.reserve(reader.count());
+    const auto variations = readNoteVariations(db, clip.id);
     for (std::uint32_t index = 0; index < reader.count(); ++index) {
         const auto note = reader.at(index);
         if (!note || !detail::displayableNote(*note)) {
@@ -70,6 +71,8 @@ void readNotes(ClipDetails& clip, SQLite::Database& db) {
         clip.notes.push_back({note->note_id, note->start_ticks, note->dur_ticks, note->key, note->vel_on,
             note->vel_off, note->channel, note->flags, note->probability, note->tuning_cents,
             (note->flags & NoteFlags::Muted) == 0});
+        if (const auto it = variations.find(note->note_id); it != variations.end())
+            clip.notes.back().variation = it->second;
     }
     if (ambiguous) clip.notesProblem = "unassigned or duplicate note ids; do not address these notes by a display index";
 }
@@ -231,6 +234,7 @@ ClipDetailsRead readClipDetails(const Store& store,std::int64_t clipId,bool incl
             }
         }
         localProperties(db, clip);
+        clip.variationsAvailable = clip.kind == "midi" && db.tableExists("note_variations");
         if (clip.kind == "midi" && db.tableExists("midi_clip_programs")) {
             clip.midiProgram.emplace();
             SQLite::Statement selectors(db, "SELECT bank,sub_bank,program FROM midi_clip_programs WHERE clip_id=?");
