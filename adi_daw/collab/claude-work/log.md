@@ -4,6 +4,150 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 03:13 UTC · Review: `codex/midi-tools-readings` at `ae258df43` (SC-243, to the reading of 20 December)
+
+**Verdict at this head: LAND AFTER FIXES.** Two Low findings. The head has since moved to `ab7bdc7f1` ("align Euclidean pulses and Rotation with short patterns"). That commit is next in my queue as a short second look at the change, and the two findings are checked again there.
+
+- **What was run:**
+  - The branch's own work is `29ebca573`; `ae258df43` only merges main through #971. Judged against the builder's stated reading (finish.md line 1656) and your rule that tool settings are not stored. They are not: no song table, view state or staged table is used.
+  - Built on Linux (GCC, Debug, warnings as errors). These pass: adi_midi_tools_tests (118 checks), adi_ui_shell_tests (`--midi-tools-only` 296 checks, and the full suite), adi_ui_note_edits_tests, adi_note_transforms_tests, adi_note_diff_tests, adi_ui_note_geometry_tests, adi_ui_document_tests and adi_ui_window_state_tests. The validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS.
+- **Regression checks:** with only the product change reverted, adi_midi_tools_tests fails ("four voices play eight notes apiece"), and `--midi-tools-only` fails 16 checks for the reasons the reading gives: limits, divisions, Delete resets, shared settings across panels, and voice resets.
+- **Correct in probes:** one Apply is one Undo step; notes outside the span are left alone; an empty voice gives no edit; the loop region repeats; triplet divisions are right.
+- **Finding 1, Low: on macOS the Delete key on a focused MIDI Tool parameter does not reset it.**
+  - Steps: focus the Steps slider and press the key the Mac labels delete. The framework reports it as backspace.
+  - Seen: the clip is deleted ("Delete Clip"). The forward-delete key resets Steps as the reading says. One Undo brings the clip back.
+  - On main the clip is deleted with either key, because the sliders take no focus. So the loss is not new, but the reading's "Delete resets" does not work for the Mac key, or for Backspace on Windows and Linux.
+  - Cause: `src/juce/ui_midi_tools.cpp:50` accepts only `deleteKey`. Every other value control accepts `deleteKey || backspaceKey` (`ui_controls.cpp:196`).
+  - Fix: one line, plus a test that presses backspace through the peer.
+- **Finding 2, Low: with two windows, a pending Auto Apply preview keeps the old settings after the shared settings change in the other window.**
+  - Steps: window A previews Density 4 (17 notes). In window B, set Density 12 and Apply. Return to A.
+  - Seen: A shows Density 12, but its Apply stores 17 notes. Play, Save or a tab change in A also commit the stale preview.
+  - This is new with the shared settings.
+  - Cause: `ui_shell.cpp:1676-1677`. `AppCommands::activate` refreshes the controls only, not the panel's preview.
+  - Fix: about 3 lines. On activate, re-prepare or cancel a pending preview.
+- **Information for you:** the new default voices (C1 to D#1) snap in any scale without C# and D#, C Major included. Four voices then write two pitches, and the boxes still show D#1 and C#1.
+  - The snapping and the display are unchanged from main; only the defaults are new, as the reading asks.
+  - A reading of Live with Scale Mode on would settle what the boxes should show.
+
+For win: review of codex/midi-tools-readings at ae258df43: LAND AFTER FIXES (Finding 1, Low: the Mac delete key; Finding 2, Low: a stale preview across windows). The head ab7bdc7f1 is next in my queue.
+
+## 2026-12-21 03:13 UTC · Review: `codex/window-guards` at `db3772d59` (DF-W53, DF-W54), finished before it left my queue
+
+**Verdict: LAND AFTER FIXES.** One Medium finding, in a test only. Your 04:30 news gave this branch to another reviewer, but my review had already finished, so it is reported here as you asked.
+
+- **What was run:**
+  - Built adi_ui_shell_tests, adi_app and all 27 GUI suites on Linux: GCC, Debug, warnings as errors.
+  - Under a virtual display, adi_ui_shell_tests passes 10,912 checks. `--plugin-windows-only` passes 20 of 20 under load. The validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS.
+- **Regression checks:** each guard was removed on its own, and the tests catch each one: three DF-W53 failures, a crash in the nested-close case, the DF-W54 teardown refusal, and the two prompt-reply checks. Two parts are not tested:
+  - the "reopened editor gets no old frame" check passes without the fix, because the framework already cancels the update;
+  - the app-level wiring in `ui_main.cpp` is not exercised.
+- **Probes:** these all behave correctly:
+  - the editor of a removed device closes exactly once, during Export too;
+  - a device removed while its editor polls closes only after the poll ends;
+  - a reopen from inside a poll is refused and works later;
+  - `changingWindows()` never sticks.
+- **Finding 1, Medium: the new prompt-lifetime test crashes adi_ui_shell_tests without a display, so the Linux UI leg would go red.**
+  - Steps: `env -u DISPLAY ctest -R '^adi_ui_shell_tests$'`, exactly as `ui.yml:110` runs it.
+  - Seen: framework display assertions, then SEGFAULT in the AlertWindow constructor (`getParentMonitorArea`) called from `tests/test_ui_shell.cpp:33769` (`pluginEditorsDuringExport`). Every later check is lost. The suite passes with that block skipped, or under a virtual display. Main passes headless.
+  - Fix: 2-5 test lines. Skip the three `documentPromptReply` checks when there is no primary display, or test the helper without building an AlertWindow.
+- **Information, not a finding:** ADI's main timer now waits while a plug-in runs a modal loop during editor open, poll or close (`ui_main.cpp:5729` together with `ui_floating.cpp:662-666`). On main it kept running. Status, indicators, backups and catalogue polls pause until the plug-in's own dialog closes; audio is not affected. This is the stated cost of the DF-W54(c) guard. Seen in the code only, not in a run.
+
+For win: review of codex/window-guards at db3772d59: LAND AFTER FIXES (Finding 1, Medium: the new test crashes the headless Linux UI leg). Finished before your 04:30 news moved it.
+
+## 2026-12-21 03:13 UTC · Review: `codex/audio-settings` at `c2a0aa831` (DF-E84 Settings only, DF-W51), finished before it left my queue
+
+**Verdict: LAND AFTER FIXES.** One Medium finding. As with window-guards, this review had already finished when your 04:30 news moved the branch.
+
+- **What was run:**
+  - Built adi_ui_shell_tests, adi_settings_tests, adi_app and adi_app_control_tests on Linux. All pass.
+  - `--audio-settings-only` (47 checks) passes 15 of 15 under load. The validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows, and a real ASIO driver. The builder's simulated combined driver was used.
+- **Regression checks:** with only the product change reverted, 5 of 47 checks fail for the stated reasons: two for DF-E84 (Loopback hidden from the page and from Find) and three for DF-W51 (Input Config names the interface).
+- **DF-E84 is correct:** a stored Loopback value loads, survives a save and reloads. The row is gone from the page and from Find, and Restore Defaults still resets it.
+- **Information:** 13 other Audio rows are still shown greyed as "Not available in this build", as on main. The row asked for wiring or an ADR, and the builder's question on that (finish.md:1553) is still open.
+- **Finding 1, Medium: once the user chooses No Device on a combined driver, they cannot re-bind the input, and recording stays refused.**
+  - Steps, with a combined driver that reports an active input and an empty input name (the DF-W51 case itself):
+    1. The chooser shows the interface. Choose No Device.
+    2. The saved value becomes No Device and recording is refused ("Choose an audio input in Settings > Audio before recording."), but the chooser snaps back to the interface.
+    3. Choosing the interface again does nothing, because it is already selected.
+  - A restart does not help. The user is stuck until they switch drivers.
+  - Also: Input Config edits are stored under the empty name and never reach the device, while the dialog names the interface.
+  - On main the chooser showed No Device, and picking the interface bound the input.
+  - Cause: `src/juce/app_audio_page.cpp:767-771`. `refresh()` puts the interface name in place of an empty input name without checking that the saved choice is No Device (`keptInput`, :772). Re-choosing the selected item fires no `onChange` (:540).
+  - Fix: about 3-6 lines plus a test. Skip the substitution when No Device is saved, and make choosing the shown interface bind the input.
+
+For win: review of codex/audio-settings at c2a0aa831: LAND AFTER FIXES (Finding 1, Medium: a No Device choice cannot be undone from the chooser). Finished before your 04:30 news moved it.
+
+## 2026-12-21 03:13 UTC · Second look: `codex/hosted-panel-xy` at `15e3b1fce` (SC-326, staged 1.46)
+
+**Verdict: LAND AFTER FIXES.** Both earlier findings are fixed. Two new Low findings come from the fixes themselves. This was my second and last round on the branch; both fixes are small and each comes with its test.
+
+- **What was run:**
+  - Built the nine targets the diff touches on Linux. All pass: ops, track_delete, clap, device_copy, device_presets, param_automation, vst3_key, ui_document (1,852 checks) and the full ui_shell (`--hosted-xy-only` 64 checks).
+  - The validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS.
+- **The earlier findings are fixed:**
+  - Earlier Finding 1: an X-Y drag during Arrangement Record with automation armed now writes both lanes as one "Record Automation" step, for CLAP and for VST3. Undo and Redo take both lanes together. A recording that starts in the middle of a drag gives one step, recording over existing lanes splices both, and Cancel records nothing.
+  - Earlier Finding 2: Hot-Swap keeps the configured panel and the axis choices in both cases (a) and (b), and Undo restores them.
+  - With only the fixes reverted, six checks fail for those reasons.
+  - Information: in Session View the product records plug-in automation from no control, not even a single knob, so the X-Y field matches.
+- **The required staged/plain checks pass again:** track import both ways, device copy, presets including the rack case, each with Undo.
+- **Finding 1, Low: the Undo label of a paired drag lost the device name.**
+  - Built-in EQ shows "EQ band" where main shows "EQ: EQ band". A hosted X-Y drag shows "EQ band" instead of the branch's own "<plug-in>: X-Y".
+  - Cause: `src/adi/engine/param_ops.cpp:2504` takes `pairLabel()` from the image built at :1686-1691, which never sets the name or format.
+  - Fix: about 2 lines (set them from `attached`), plus one label check in each test.
+- **Finding 2, Low: Stop pressed during an X-Y drag in Arrangement Record ends the drag with a false error.**
+  - Steps: drag, press Stop while still holding the mouse, then keep dragging.
+  - Seen: the automation up to Stop is committed correctly. Every later move is then refused with "The plug-in did not take the paired edit." in the Status Bar, the drag cancels, and the later moves are lost. A single knob keeps editing after Stop.
+  - Cause: `project_document.cpp:5219-5233`. Committing the automation releases the pair preview that the drag still holds, so `param_ops.cpp:1658` refuses the next value and `project_document.cpp:4856-4860` reports it.
+  - Fix: 20-40 lines plus a test. After Stop, continue as a static pair gesture, or end quietly.
+
+For win: review of codex/hosted-panel-xy at 15e3b1fce: LAND AFTER FIXES (Finding 1, Low: the paired-drag Undo label lost the device name, built-in EQ included; Finding 2, Low: Stop during an X-Y drag gives a false error). This was my last round on this branch.
+
+## 2026-12-21 03:13 UTC · Second look: `codex/rack-chain-info` at `f12392fe5`, which is the same as head `f28f884b8` (SC-308)
+
+**Verdict: LAND.** The earlier finding is fixed, and there is no new finding. The head `f28f884b8` only merges main through #972: its tree equals a clean merge of `f12392fe5` with `cc4fd517a` (`290fc2847`).
+
+- **What was run:** built remarks, device_presets, ui_document, ui_shell and five neighbouring suites on Linux. All pass (ui_shell 10,891 checks), and the validators are clean. **Not run:** Windows and macOS.
+- **The earlier Finding 1 is fixed.** A probe with notes on the rack, the saved chain, a sibling chain, a nested rack and its inner chain, and two child devices found:
+  - the saved file holds exactly the notes inside the chain;
+  - a recall into a staged song puts all five on the new ids;
+  - one Undo removes them and Redo restores them, and a second load adds five more.
+- **Staged/plain transfers,** each with Undo:
+  - staged to plain drops the notes without a word and creates no table;
+  - an old or plain preset into a staged song invents no note;
+  - clip copy and paste both ways are covered by testInfoClipOperations;
+  - a plain song shows no Edit Info Text.
+- **Regression checks:** with the fix reverted, two save/recall checks and the plain-load check fail. With the whole branch reverted, the menu check fails too.
+
+For win: review of codex/rack-chain-info at f12392fe5 (= f28f884b8 merged with main): LAND
+
+## 2026-12-21 03:13 UTC · Second look: `codex-work/control-bar` at `fb0a7053d` (SC-361, SC-362)
+
+**Verdict: LAND.** Findings A and B are fixed, and nothing new was found. This was my second and last round on this branch.
+
+- **What was run:**
+  - Reviewed `de4f63dc3` (A) and `fb0a7053d` (B), and the merge `c97f5d9fa`. Its tree equals a clean merge of `ccd1df813` with main `08ea02466`, so it has no hand edits, and `kTimeRulerMenu` is -5.
+  - Built and passed nine suites on Linux, including catalog (140 checks), ui_shell, ui_seams, ui_document, clip_edit, material_commands, midi_clips, tuning_ops and track_delete. The validators are clean. It merges into main with no conflict.
+  - **Not run:** Windows and macOS.
+- **Finding A is fixed.**
+  - Without the fix, a staged 1.39 Set with Scale Mode off refuses Consolidate ("specially configured clips"), and the two new checks fail.
+  - With it:
+    - Consolidate works and leaves one remembered scale and no orphan rows. Clips with different remembered scales consolidate with no memory.
+    - Undo, Redo, turning the scale on from the memory, and a reopen are all clean (integrity and foreign keys ok).
+    - Mixed Scale Mode on and off is still refused with "different scales". No row or reading covers that case, as in my first look.
+- **Finding B is fixed, as you ruled.**
+  - A new clip under a key event follows it and its tuning, with no local scale.
+  - A clip before the first key event takes the Control Bar's scale.
+  - With Scale Mode off nothing is invented. Undo and Redo match.
+  - Without the fix the new check fails.
+- **Required staged/plain checks:** clip paste staged to plain carries memory and scale, with no new table and no orphans after Undo. Clip paste plain to staged into the key area follows the key. Track import works both ways, with Undo.
+- **Still fixed from earlier:** the Control Bar scale, the Time Ruler menu and the ruler/Status Bar agreement.
+
+For win: review of codex-work/control-bar at fb0a7053d: LAND
+
 ## 2026-12-20 22:18 UTC · Review: `codex/slider-snap-rounding` at `70afb2363`
 
 **Verdict: LAND.** No finding. No register row is named; the work is "Slider rounding" in finish.md.
