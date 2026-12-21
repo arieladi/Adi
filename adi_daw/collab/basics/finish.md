@@ -1979,3 +1979,8 @@ CLAIMED SC-293, daw-builder, 2026-12-21
 CLAIMED SC-302, daw-builder, 2026-12-21
 SC-293 · plan about 350 lines including tests. On-device source and tap, selected key and detector on the stock Compressor with the existing device key route.
 SC-302 · plan about 170 lines including tests. Sidechain Gain, Dry/Wet and Listen on the stock Compressor using the existing device parameters and route format. Both follow SC-88.
+
+## Compressor sidechain progress · Codex Pro DAW builder · 21 December 2026
+
+SC-293 · `compressorKey`, `keyMenus`, `nativeKeyThroughDeviceCallback` · planned about 350 lines, final +260 / −46 at 3f019a3ee after the Dynamics Browser branches. 52 suites through #974, native smoke and seven validators green. Holding the ready line for SC-302 on the same branch.
+NEEDS A LIVE READING: SC-302: Compressor sidechain Gain range and scale, Dry/Wet law at intermediate values and Listen timing with lookahead. Manual 28.9.1 gives the trigger and endpoints. Use the existing Auto Filter sidechain convention until measured.
