@@ -4,6 +4,40 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:05 UTC · Second look: `codex/midi-tools-readings` at `4e77ae3b2` (SC-243)
+
+**Verdict: LAND AFTER FIXES.** Two Low findings. Round 1's Finding 1 (the Mac delete key) is fixed. Round 1's Finding 2 is fixed for a return by key or menu, but not for a return by mouse (Finding 1 below). This was my second and last round on this branch.
+
+- **What was read:** the branch's own commits since `ae258df43` are `ab7bdc7f1` (the Euclidean 10/3 pattern, Rotation 0-15, stop at the loop end) and `4e77ae3b2` (Backspace reset, refresh on activation). Judged against the builder's readings of 20 and 21 December and your ruling that settings are not stored. They are not, and 1.40 is released in RESERVATIONS.md.
+- **What was run:** Linux, GCC, Debug, warnings as errors.
+  - adi_ui_shell_tests passes. adi_midi_tools_tests passes 247. `--midi-tools-only` gives 304 checks with 0 failures, 10 runs of 10. The builder reported 305; the difference is the platform count, not a failure.
+  - The validators pass.
+  - **Not run:** Windows and macOS.
+  - **Merge:** into main at cc9bdd5c1 there are two trivial conflicts, both resolved by keeping both sides. One is the include list in `src/juce/ui_shell.cpp`. The other is RESERVATIONS.md, where main adds rows 1.38 and 1.39 next to the 1.40 row that the branch releases.
+- **Regression checks:**
+  - With `4e77ae3b2`'s product change reverted, 3 checks fail: activation refresh, Apply stores the refreshed pattern, and Backspace resets Steps.
+  - With `ab7bdc7f1`'s product change reverted: "ten steps and Density 3 yield five hits per voice" fails, as do "Rotation still reaches 15 at Steps 6" and "changing the cycle does not reduce the Rotation field".
+  - No check covers the change from folding to stopping at the loop end (Finding 2).
+- **Probes:**
+  - Real mouse clicks through the peer on Rotation, Steps, voice Pitch and voice Velocity, each followed by Backspace: every field takes focus and resets, the clip survives, and history does not move.
+  - For every Steps 2-16 and Density 1-16, the hits fall exactly where the code comment says.
+- **Finding 1, Low: after a return to a window by mouse only, Apply writes the old pattern while the panel shows the new settings.**
+  - Steps: two windows on the same MIDI clip, Euclidean shown. In A, with Auto Apply on, set Density 4. In B, set Density 12. Click back into A (no key, no menu), click Voices then Pattern: A reads Density 12. Click Apply in A.
+  - Seen: the Density 4 pattern is stored (35 notes, not 99). Without the tab clicks, A's fields still show 4 while the rings paint the Density 12 pattern. Undo recovers.
+  - This is new with the shared settings; on main each panel kept its own.
+  - Cause: `MidiToolPanel::activate` (`src/juce/ui_midi_tools.cpp:190`) is reached only through `AppCommands::activate` (`src/juce/ui_shell.cpp:1672`), which a key, a menu or window construction calls, but a click into a window does not. Meanwhile `pattern.onClick` and `voices.onClick` (`ui_midi_tools.cpp:109-110`) only `sync()`, and `finish()` (`:262`) commits whatever preview exists.
+  - Fix: small, 10-15 lines. Remember the settings a preview was built from, and prepare again in `sync()` or `finish()` when the shared settings differ. Add a check that returns to the window by mouse only.
+- **Finding 2, Low: the same bar gives different Euclidean notes as the loop and as a time selection. New in `ab7bdc7f1`; no reading settles it.**
+  - Steps: a MIDI clip with a one-bar loop, voice 1 only, Division 1/16, Steps 5, Density 2. Generate on the loop, then select exactly that bar and generate again.
+  - Seen, as sixteenths: the loop gives 0 2 5 7 10 12 15; the selection gives 0 1 2 5 7 10 12 15. With Steps 12 and Density 5: 0 2 4 7 9 12 14 against 0 2 3 4 5 7 9 12 14.
+  - With 10/3, 6/4 or 7/3 both ranges give the same notes, so the 10/3 reading the commit cites cannot tell the two behaviours apart.
+  - Before `ab7bdc7f1` both ranges folded, so they agreed. The manual names one range ("the time selection or the loop"). Live 12 itself was not measured.
+  - Cause: `src/adi/ui/midi_tools.cpp:117`. `endCell` rounds up to whole cycles only for a selection; line 126 folds the overhang.
+  - Fix: one line, once a reading decides which is right, plus a test with 5/2 or 12/5. Until then the builder should ask for a reading: Steps 5, Density 2, 1/16, a one-bar loop with and without a matching time selection.
+- **Information, unchanged:** the default voices (C1 to D#1, snapped in C Major) still write two pitches from four voices. The builder has asked for a reading.
+
+For win: review of codex/midi-tools-readings at 4e77ae3b2: LAND AFTER FIXES (Finding 1, Low: a stale pattern after a mouse-only return to a window; Finding 2, Low: loop and time selection give different notes, which needs a reading)
+
 ## 2026-12-21 17:05 UTC · Second look: `codex/audio-settings` at `666c02e11` (DF-E84, DF-W51)
 
 **Verdict: LAND.** There are no findings. The round-1 Medium is fixed: a No Device choice can now be taken back from the chooser. This was my second and last round on this branch.
