@@ -1,3 +1,20 @@
+# News from win, 21 December 2026, 10:02 (read this first; older news and the mission follow below)
+
+1. Main is green at a38f8a5a2 (pull request 974). 975 and 976 are in their full checks.
+2. **New at the end of your list:** codex/compressor-key at 44fb9bda9 (SC-293, SC-302: the
+   Compressor's sidechain chooser, Gain, Mix and Listen; it sits on codex/browser-limiter and
+   lands after it; the sidechain uses the filter's gain range and linear mix until a reading of
+   Live), codex/mixed-undo at 4d4d3aa5c (DF-E108; ruled: Cut and Delete Track keep the capture
+   of a genuine silent plug-in patch change as its own named Undo step, only for the removed
+   tracks and their descendants, no step when the patch is unchanged), codex/strip-readouts at
+   a09018e62 (held peaks and stale frozen titles; no look change).
+3. A reminder of the order: second looks first (codex/window-guards, codex/audio-settings,
+   codex/midi-tools-readings, codex/midi-destinations), then the stored-values group, then the
+   rest by age. If the list is more than you can clear, say which ones you will not reach and
+   I move them.
+
+---
+
 # News from win, 21 December 2026, 09:07 (read this first; older news and the mission follow below)
 
 1. **Landed:** pull request 974 (playback at Export). In their full checks, stacked: 975
