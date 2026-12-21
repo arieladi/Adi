@@ -4,6 +4,56 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-21 17:25 UTC · Review: `codex/rack-auto-select` at `749b5b243` (SC-305 Auto Select, staged 1.50)
+
+**Verdict: LAND AFTER FIXES.** Two Medium and two Low findings. All four come from the switch living in memory until Take Snapshot. One Medium fails the mandatory staged check.
+
+- **What was read:** the one commit on top of cc4fd517a, the SC-305 row, RESERVATIONS.md (1.50 reserved by you), the builder's finish.md lines (reading item 9: "per-rack storage on a changed Set"; Drum Racks on and other racks off by default; "toggling alone does not dirty the song"), your item 5 (Auto Select IS saved with the Set at 1.50) and ADR-0203 (Ctrl+S is Take Snapshot, and every op is committed as it happens).
+- **What was run:** Linux, GCC, Debug, warnings as errors, DISPLAY unset.
+  - These pass: ui_shell, ui_document, store, project_files, track_delete, history, snapshots, textproj_store, ui_window_state, library, ui_seams and device_presets.
+  - `--rack-navigation-only` passes 39/39, and `--drum-kit-only` 62/62.
+  - The six validators pass.
+  - **Not run:** Windows and macOS.
+- **Merge, needed before landing:** against main (baa801cc1, #979) there are content conflicts in RESERVATIONS.md, `store.cpp`, `store.hpp` and `track_image.cpp`.
+- **Regression checks:** with the product change reverted, 6 of 39 rack-navigation checks and 1 of 62 drum-kit checks fail, each for its stated reason. The tests are frame-driven and have no deadlines.
+- **Probe:** a temporary target driving ProjectDocument the way the button does, on real ops. The following are correct:
+  - Delete then Undo, for both device and track, restores the row.
+  - Plain to staged import gives the default, and Undo works.
+  - A plain song never grows the table.
+  - Clip copy and paste does not touch it.
+  - The switch does not change the sound.
+- **Finding 1, Medium: Auto Select is lost when the song is closed without Ctrl+S, while the song edits from the same session are kept.**
+  - Steps: in a 1.50 song, insert an Instrument Rack, turn Auto Select on, rename the track, then close and reopen without Take Snapshot.
+  - Seen: the track is renamed, there is no rack_auto_select row, and Auto Select is Off. With Ctrl+S before closing, it is On.
+  - Worse than main: there, the click wrote the switch into the song's view table at once, so it survived close and reopen.
+  - Against your ruling and ADR-0203: a changed Set needs no save in ADI, so the switch is the only part of it that is dropped.
+  - Cause: the only writers are `ProjectDocument::takeSnapshot` (`src/adi/ui/project_document.cpp:1205-1210`) and Save As / Save a Copy (`:1260-1263`). Automatic snapshots are excluded (`history.cpp`, `if (rackAutoSelect && !automatic)`). No close path writes it.
+  - Fix: small, about 20-40 lines. Write changed switches in the transaction of the next committed song op, or at close if the head has moved since opening. Neither adds an Undo step.
+- **Finding 2, Medium: importing a track from a staged song into a plain song is refused once its rack has a saved Auto Select row. This fails the mandatory staged check.**
+  - Steps: in a 1.50 song, turn Auto Select on, make an edit, then Ctrl+S. Import that track from the Browser into a plain 1.24 song.
+  - Seen: "missing captured table rack_auto_select", and nothing is placed. The same track with an unsaved switch imports fine.
+  - The class of fault is older: main refuses the same way for a staged 1.42 chain-colour row. This branch adds a trigger that any ordinary rack hits.
+  - Cause: `src/adi/track_image.cpp:437`. `TrackCopyImage` throws for a captured table the destination lacks. `captureLibraryRows` (`:608`) captures the row as a cascade child. The branch's exclusion at `:141-143` applies only when `sourceRead` is set, which library capture does not set.
+  - Fix: small, a few lines. Drop rack_auto_select rows when the destination lacks the table, or leave them out of the capture. Main's newer `track_image.cpp`, which skips rows a destination cannot hold, may cover it after the merge; I did not build the merged tree.
+- **Finding 3, Low: a duplicated or imported rack shows Auto Select Off while the song is open, but On after reopening.**
+  - Steps: rack 1 with Auto Select on and saved by Ctrl+S. Transfer the track within the same song.
+  - Seen: the new rack 2 has a row with the switch on but shows Off. After an edit, Ctrl+S and reopening, it shows On. A switch changed since the last Ctrl+S is not carried, or its stale saved value is.
+  - Cause: the in-memory map is read only when the document opens (`src/adi/ui/window_state.cpp:24`, `rack_auto_select.hpp:16-19`). Rows that later ops insert are never merged in.
+  - Fix: small. Merge in the rows for ids the map lacks after a refresh or sync.
+- **Finding 4, Low: Undo then Redo of a rack's creation erases its saved Auto Select, and a later Ctrl+S does not write it back.**
+  - Steps: insert an Instrument Rack, turn Auto Select on, make an edit, then Ctrl+S. Undo twice, then Redo twice. The button shows On. Press Ctrl+S, then close and reopen.
+  - Seen: Off.
+  - The same cause keeps an Off made after delete+Undo saved as On.
+  - Cause: the insert's inverse does not capture the cascade-deleted row. `project_document.cpp:1207-1208` skips the write because the head is back at the saved point.
+  - Fix: small. On Ctrl+S, write whenever the switches differ from the table.
+- **Information for you, not findings:**
+  - **Presets:** your check says rack presets carry the switch. No preset carries it here: a chain preset drops the switch of a nested rack, and a whole rack cannot be saved as a preset ("This device has no portable preset identity"). That was already so on main, where the switch was window state. A preset field is separate new work, of medium size.
+  - **Device ids are reused:** delete a rack with Auto Select on and insert a new one, and the new rack shows On. Main has the same fault; the branch now also writes it into the song on Ctrl+S.
+  - **Upgrade:** switches saved under main as per-window ids are no longer read, so they fall back to the defaults.
+  - **Signal-based choice:** Auto Select still picks a chain by its output signal (`mixer.hpp:376`, unchanged from main), so a release tail could keep a chain selected. Suspected, not reproduced.
+
+For win: review of codex/rack-auto-select at 749b5b243: LAND AFTER FIXES (Finding 1, Medium: switch lost on close without Ctrl+S; Finding 2, Medium: staged→plain track import refused; Findings 3-4, Low: stale display after a copy, lost after Undo/Redo of the creation; four files conflict with main)
+
 ## 2026-12-21 17:20 UTC · Review: `codex/rack-zone-levels` at `75ec96a91` (SC-305 fade law, SC-303 pan pin)
 
 **Verdict: LAND AFTER FIXES.** One Medium finding: a click at the last step of a selector fade.
