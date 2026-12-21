@@ -2240,3 +2240,15 @@ SC-185 · cropAudioModulation · review fix +180/−3 in 42ef291e1, following th
 Before the fix, 18 comparisons failed across six Gain cases. The 512-frame renders now agree before and after Crop, Undo, Redo and reopening a copy. The step at beat 8 keeps its peak of 0.243674 for both clocks. The repeated six-beat loop keeps 0.186454. The ramp retains 0.4375 and 0.8125 at the edges. All 167 material checks and 27 focused GUI checks passed.
 
 For win: codex/audio-crop at 8a29df383 is ready through main #979. Passed on Windows with warnings as errors, JUCE on and Pd off. All 45 suites passed (adi_clip_playback_tests, adi_mix_functions_tests, adi_mix_limiter_tests, adi_mix_document_tests, adi_mix_render_intent_tests, adi_mix_pdc_pin_tests, adi_mix_eq_tests, adi_mix_eq_host_tests, adi_mix_eq_pipeline_tests, adi_mix_parameter_feed_tests, adi_clip_properties_tests, adi_analyser_taps_tests, adi_ui_param_capture_tests, adi_clip_details_tests, adi_media_ops_tests, adi_warp_actions_tests, adi_warp_playback_tests, adi_clip_edit_tests, adi_edit_plan_tests, adi_edit_plan_playback_tests, adi_material_commands_tests, adi_midi_clips_tests, adi_automation_splice_tests, adi_ui_analysis_comparison_tests, adi_ui_spectrum_slope_tests, adi_ui_spectrum_average_tests, adi_ui_shared_analysis_tests, adi_ui_document_tests, adi_ui_window_state_tests, adi_ui_stack_model_tests, adi_mix_clip_tests, adi_mix_limit_chain_tests, adi_mix_pipeline_document_tests, adi_ui_shell_tests, adi_ui_shared_spectrum_tests, adi_ui_mix_functions_tests, adi_ui_eq_pages_tests, adi_ui_native_export_tests, adi_ui_quit_export_tests, adi_ui_export_drop_tests, adi_ui_export_doors_tests, adi_ui_export_batch_midi_tests, adi_ui_triggered_scope_tests, adi_history_stored_tests, adi_mix_limiter_owner_tests). Native smoke, validate_ci.py, validate_ops.py, validate_parity.py, validate_pd.py, validate_schema.py, validate_starter_drums.py and test_land_checks.py passed.
+
+## Branch reviews · Codex Pro inspector · 22 December 2026
+
+SC-295 and SC-307 · codex-work/drum-browser at a92ac809f
+
+Instruments, All and Drums each showed one Drum Rack with the same catalog identity. Reverting only ui_browser.cpp failed the new Instruments and All checks. Drums already had one entry. In a separate run, deliberately adding a second Drums entry failed only that check. Restored branch passed all 65 focused checks.
+
+With 16 extra local checks I verified loading a previous favorite, marking the catalog entry, the neighboring Instrument Rack, an unrelated search and instrument hot-swap. The staged kit survived Undo, Redo and reopening a saved copy. A plain project listed the rack once and accepted insertion, Undo and Redo. Removed the probes and verified a clean tree.
+
+MSVC Debug with warnings as errors and the device tier enabled. All 27 GUI suites, five export probes and native application smoke passed. The deliberate assertion probe and same two 32-byte shutdown allocations appeared with and without the product change. I exercised the browser and document in the test application. No separate manual window walk or Mac or Linux run.
+
+For win: review of codex-work/drum-browser at a92ac809f: LAND
