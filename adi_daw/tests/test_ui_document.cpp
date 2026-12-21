@@ -9093,7 +9093,8 @@ void largeSongResponse(const std::filesystem::path &dir) {
             clip.bind(1, id);
             clip.bind(2, firstTrack + i % trackCount);
             clip.bind(3, (i / trackCount) * clipLength);
-            clip.bind(4, clipLength);
+            // Leave room for the three one-tick moves below without covering the next clip.
+            clip.bind(4, id == firstClip ? clipLength - 3 : clipLength);
             clip.exec();
             clip.reset();
             if (!doc->store().putEventStream(id, "notes", bytes)) {
