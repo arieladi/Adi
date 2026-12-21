@@ -457,12 +457,23 @@ struct RackInserter {
             throw std::runtime_error("A plug-in in the preset is unavailable: " + value.deviceName);
         return *installed;
     }
+    void addInfo(const char *kind, std::int64_t id, const std::optional<std::string> &text) {
+        if (!text || !db.tableExists("object_info")) return;
+        auto &note = result.insert.requests.emplace_back();
+        note.opType = "info.setText";
+        note.targetKind = kind;
+        note.targetId = id;
+        note.payload = {{"kind", kind}, {"id", id}, {"text", *text}};
+    }
     void settings(Preset &value, std::int64_t id, unsigned depth) {
         const auto *info = value.device.format == "internal" ? findBrowserDevice(value.device.uid) : nullptr;
-        if (info && !info->rackKind.empty())
+        if (info && !info->rackKind.empty()) {
+            // Ordinary children take their notes through appendDevicePreset.
+            addInfo("device", id, value.infoText);
             append(value, id, 0, depth);
-        else
+        } else {
             result.settings.emplace_back(id, std::move(value));
+        }
     }
     void append(Preset &rack, std::int64_t parent, std::int64_t ordinal, unsigned depth) {
         const auto *info = findBrowserDevice(rack.device.uid);
@@ -483,6 +494,7 @@ struct RackInserter {
             if (row.velZone) request.payload["velZone"] = *row.velZone;
             if (row.chainZone) request.payload["chainZone"] = *row.chainZone;
             result.insert.requests.push_back(std::move(request));
+            addInfo("chain", chain, row.infoText);
             std::vector<detail::TrackDeviceSpec> specs;
             for (const auto &item : row.devices)
                 specs.push_back({reference(item.preset, midi), item.name, item.enabled, item.route, item.presetName});
