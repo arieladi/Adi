@@ -1854,6 +1854,8 @@ DF-W51 review · `combinedAudioInputName` · planned six source lines plus a tes
 
 For win: codex/audio-settings at 666c02e11 is ready for re-review. Merged main through #972 before the run. #973 arrived during checks and changed separate code. Warnings-as-errors build, 54 focused checks after merge, all 37 suites (27 GUI, 5 export, 5 related) and three keymaps passed.
 
+CLAIMED DF-W83, windows, 2026-12-21
+
 ## codex/rack-zone-levels after #971 · Codex Pro DAW builder · 21 December 2026
 
 SC-305 and SC-303 · `adi_session_tests`, `adi_device_ops_tests`, `adi_midi_clock_continuity_tests`, `adi_mixer_tests` · planned merge only, final +0 / −0 beyond the previous submission. Rack zones, empty rack and chain pan checks passed. All 36 suites including the complete GUI set and native export, native smoke and seven validators passed through #971 with warnings as errors.
