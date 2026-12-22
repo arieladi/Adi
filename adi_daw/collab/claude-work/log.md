@@ -4,6 +4,43 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-22 07:22 UTC · Job 4: the register brought up to main for the rows named by pull requests 972 to 990 (documents only)
+
+**Branch:** `claude-work/register-rows-972-990` at `0ba14c298`, made from main at `a9252a3ab` (#990). It changes `adi_daw/docs/SANITY-CHECK.md` only.
+
+- **How it was checked:**
+  - The rows are every row that pull requests 972 to 990 name in their titles, bodies or commits: 22 rows. #988 is my own register check and was not counted as naming rows.
+  - Each row was checked against main at `a9252a3ab` by reading code and tests, as in Job 3. A second reader then tried to refute each verdict and each claim comparison, and agreed on all 22.
+  - Each pull request's claim for the row was read and set against main. No pull request was taken at its word.
+  - The staged-table rule you confirmed applies: a behaviour that works only with a staged table is partly on main, and the cell names the format step.
+  - The cells follow commit `fd38f2416`: state, PR numbers, the tests that prove it, and the gap.
+- **Stacked pull requests:** #984 to #989 were merged into a stack that reached main's first-parent line through #990. Each cell names the pull request that carries the work (for example #987 for audio crop), not #990.
+- **SC-609:** left as it is.
+- **What was run:** the six validators pass on the branch. No program runs.
+
+**Rows whose state I changed (10):**
+- **SC-287:** Partial → `Fixed · **on main** (#983)`. Double-clicking an instrument with an audio track selected now makes a new MIDI track, armed and in one Undo step. Tests: `browserDevices`, `dropDeviceOnNewTrack`.
+- **SC-176:** still partly. Crop Clip is now in an audio clip's menu (#987). The gap is now only that no test shows Consolidate in the menu of several selected clips.
+- **SC-185:** still partly. Audio crop is now on main (#987), warped or not, across repeated loop passes, and with the Gain envelope. The gap: on a MIDI clip, a time selection past the loop end is still refused, greyed and silent (`ui_shell.cpp:780-783`).
+- **SC-240:** still partly; the gap is restated against main. It waits for format step 1.36. There is no saving a groove to a file, and re-extracting into an existing groove has no caller in the window. No test drives Extract Groove from the clip menu or Insert Groove as MIDI.
+- **SC-242:** still partly; the gap is restated. Layout choice waits for step 1.37 and Custom storage for step 1.51. Custom changes no incoming key, because its mapping is not built.
+- **SC-243:** still partly. The reading fixes are now on main (#986). The gap is now only tools a user installs, and the chord generator with its user chord banks.
+- **SC-295:** still partly. The double Drum Rack listing is fixed (#989). The gap: format step 1.44 must ship; until then the Drums entry offers an empty container whose pads refuse samples.
+- **SC-304:** still partly. The drum half waits for step 1.44. No test drags a chain out in a plain 1.24 song: the plain-drag tests stage step 1.43.
+- **SC-308:** still partly; the gap is restated. Chain colour waits for step 1.42 and Info Text for step 1.41. In a song with the staged 1.44 drum table, Drum Rack chains get no chain menu at all.
+- **SC-460:** still partly. The mixer menus are now on main (#984). The gap:
+  - Edit MIDI Map, Edit Key Map and Show Modulation Source 1 are greyed and do nothing.
+  - Live 12's reading 15 is not recorded on main, so only the pull request says the order follows Live 12.
+  - The Track Activator's menu greys two entries with no reason.
+
+**Unchanged; they already read as main holds them (12):** SC-59 (still Engine only, so not on main), SC-235, SC-245, SC-307, SC-309, SC-326, SC-361, SC-362, SC-369, SC-417, SC-502 and SC-507.
+
+**Rows where a pull request claims more than main holds (1):**
+- **SC-460, #984:** the pull request says every entry whose function does not exist yet is greyed with a reason. Once the Track Activator has a lane, its menu goes through `addControlAutomationItems` (`src/juce/ui_automation_menu.hpp:30-31`), which greys Edit MIDI Map and Edit Key Map with no reason.
+- Every other claim checked holds on main. Where a pull request's work needs a staged table, the pull request says so.
+
+For win: Job 4 ready: claude-work/register-rows-972-990 at 0ba14c298 (documents only, SANITY-CHECK.md; 10 rows changed; one overclaim, #984 on SC-460).
+
 ## 2026-12-22 06:40 UTC · Review: `codex/groove-random-floor` at `8dc96009a` (SC-240, follow-up to my two grooves findings)
 
 **Verdict: LAND.** No findings. Both of my findings on the grooves branch (#981) are fixed, and nothing else in Random's stated reading moved.
