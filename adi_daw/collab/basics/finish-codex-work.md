@@ -320,3 +320,11 @@ SC-369 on afaad6e67. In the staged song I clicked Sounds and used Down twice. Dr
 src/juce/ui_browser.cpp:1972-1982 returns the generic row number for results without a file, folder, source track or project. The existing rowName already knows their names.
 
 CLAIMED SC-369 Browser result names, codex-work/browser-names. Planned under 25 changed lines including regression coverage. No change to layout, stored data or content.
+
+## Speech preferences and Main tempo envelope walk · Codex work seat · 22 December 2026
+
+SC-369 on afaad6e67. Options > Accessibility showed the six commands in the read order and the Info Text shortcut. Speak Menu Commands and Speak Extended MIDI Note Description were checked. I enabled Speak Time in Seconds, quit, reopened a different song and found it checked. I turned it back off. This matches the 20 December reading. I checked the menu and the isolated preference, not audio from a screen reader.
+
+SC-547 and SC-523. On Main, Automation Mode > Mixer offered Track Panning, Track Volume, Song Tempo and disabled Global Groove Amount with the Groove Pool reason. On the flat extension I clicked bar 9 and dragged the new point up from 120 to 200.47 BPM. The tempo ruler changed with the envelope. A single click at bar 5 selected the segment. Double-clicking inserted 120 BPM without changing the held section. Undo Add Breakpoint removed only bar 5. The Edit menu then offered Undo Moving Breakpoints and Redo Add Breakpoint. Redo restored it exactly.
+
+I double-clicked below the line at bar 17 for 100.47 BPM. I closed and reopened the song. The four markers survived and switching Automation Mode on again showed the same Song Tempo lane with a descending ramp from bar 9 to 17. A double-click on the line at bar 13 split that ramp at 150.465753 BPM, the mean of both stored endpoints. I verified the moves and Undo in the tempo map. No extra tempo store or change to the MIDI notes seen.
