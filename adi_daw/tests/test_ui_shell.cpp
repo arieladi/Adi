@@ -44690,6 +44690,19 @@ void controlBarScale(const std::filesystem::path &dir) {
     check(read.clip && read.clip->scale.local && read.clip->scale.root == 3 && read.clip->scale.id == "dorian" &&
               bar.scaleRoot.text == "D#/Eb" && bar.scaleName.text == "Dorian" && root.clipView.notes.highlightScale,
           "SC-362: the selection follows the bar and Highlight Scale starts on");
+    root.showClipView();
+    root.resizeClipView(360);
+    root.frame();
+    auto &editor = root.clipView.notes;
+    const auto piano = editor.keysArea();
+    const int top = piano.getY() + editor.keys.y(63).value_or(-editor.keys.keyHeight);
+    const auto picture = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+    int readable = 0;
+    for (int y = top + 1; y < top + editor.keys.keyHeight - 1; ++y)
+        for (int x = piano.getRight() - 12; x < piano.getRight() - 2; ++x)
+            if (piano.contains(x, y) && std::abs(picture.getPixelAt(x, y).getBrightness() - look::pianoWhite.getBrightness()) > .32f)
+                ++readable;
+    check(readable >= 3, "SC-362: the D sharp octave number contrasts with the pale end of the key");
     allocations = 0;
     audit = true;
     for (int i = 0; i < 100; ++i)
