@@ -300,3 +300,13 @@ Reviewed f1d42828a, including the ready change 87f022ef3. The diff contains only
 I tried CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded and -DEBUG:FULL -INCREMENTAL:NO for the three Debug linker settings as local overrides. This restored all four names and lines with the same frame offsets and the same 389 registrations. I recommend these settings and updating the preset description and build instructions. That variant was checked for the failing stack and registration only. I removed the extra target before running the unmodified preset. Review tree clean.
 
 For win: review of codex/compact-debug-preset at f1d42828a: LAND AFTER FIXES (1. The Windows failure stack lacks names and source lines)
+
+## Dorian key labels and folding in the real window Â· Codex work seat Â· 22 December 2026
+
+SC-362. I reopened the staged one-bar MIDI clip on 410b14153. On the D sharp 3 row the part of the octave label over the pale end of the key now has dark lettering. The number is readable in the real window.
+
+SC-477. In the same D sharp Dorian clip with the default spelling, turn Highlight Scale off. The row tint disappears and the purple marks remain, as in the 21 December reading. The label stays on D#3. The reading puts it on the C3 key and spells it B#2. With Highlight on, ADI emphasises just a stripe on the root key where the reading colours the whole key.
+
+Double-click E3 on beat two and turn on Scale above the grid with Highlight still off. The editor keeps E3, leaves its key unmarked and labels each visible row as expected. It shows F3 and C4 where the reading shows E#3 and B#3.
+
+In src/juce/ui_clipview.cpp:3293,3507 octaveRoot is independent of Highlight. At :3498-3500 the root gets a six-pixel mark. At :1886-1890 naming uses the selected spelling, initially Sharps in ui_clipview.hpp:130. I recommend separating the unhighlighted octave anchor from pitch spelling and testing explicit spelling overrides before changing defaults. Reporting under the inventory-only row.
