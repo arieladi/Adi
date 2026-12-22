@@ -336,3 +336,13 @@ SC-246 and SC-496, main afaad6e67. Open the arrow on Metronome and click the num
 The popup row handles keys while the editor is visible in src/juce/ui_controlbar.cpp:123-131. A slider that still has focus instead calls openValueEntry in src/juce/ui_controls.cpp:226-231 on each digit and Return, starting the field again. I will check the slider path explicitly and route keys to the existing editor while open.
 
 CLAIMED SC-496 level entry from the focused slider, codex-work/level-entry. Planned under 30 changed lines including tests for both rows. One build at a time, after the Browser work.
+
+## Playback at Export and names on the four rendered formats · Codex work seat · 22 December 2026
+
+SC-507 on afaad6e67. Press Play, then File > Export Audio/Video. The question about stopping audio came first. Cancel went back to the song. Export again asked the same question. OK opened the options. Cancel there returned to the song, and Export then opened without asking again. This checks the sequence with the audio device off. The separate native export test drove the transport through the stop, position and restart checks. No difference from the 20 and 21 December readings in those checks.
+
+SC-396, SC-398. On the staged one-bar song, Simple offered WAV, AIFF, FLAC and MP3. Suffixes followed the selection, FLAC dimmed 32 float and MP3 dimmed depth and dither. Triangular on the initial 24-bit WAV agrees with the later SC-535 ruling. I could open Save as new in Advanced, but the separate dialog did not take the simulated text. No manual preset recall result yet.
+
+SC-398 difference. In Advanced leave Main and Whole song selected. Add a format three times, choosing AIFF, FLAC and MP3. Leave each suggested name untouched. All four titles say WAV 24 bit. Add Format to the naming pattern. The preview now includes WAV 24 bit before every extension. Export 4 files did exactly that. All four headers match the actual extensions. The wrong label reaches real filenames, including the MP3. In src/juce/ui_export_advanced.cpp:439 the new card starts with a WAV label. At :642-647 the encoder and depth change without updating the default name.
+
+CLAIMED SC-398 default format labels, codex-work/format-label. Planned under 40 changed lines including tests. Match the existing initial label rule when changing type or depth on a default card. Preserve custom names. No change to encoders or the saved format.
