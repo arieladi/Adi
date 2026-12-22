@@ -270,3 +270,11 @@ The shell run without the fix failed only the missing menu check. I refreshed th
 The first four-job build ran out of compiler memory. Retried with two jobs and warnings as errors. All 27 GUI suites, five export suites, native smoke and the focused kit run passed.
 
 For win: codex-work/drum-chain-info at 45a72eed0 is ready
+
+## Octave numbers on black root keys · Codex work seat · 22 December 2026
+
+SC-362, controlBarScale. Based on a9252a3ab through #990. Final +29/−4 including a 13-line paint check. A black key covers only the left part of its row. The same label now uses contrasting piano colours on either side of the key edge. Same positions, spelling and scale behaviour.
+
+The D sharp 3 number on the right end of the key failed alone in 10,991 shell checks before the change. Afterward the shell suite, all 27 GUI suites including it, five export suites and native smoke passed with warnings as errors. Two build jobs after the earlier memory pressure. I paused the separate visual recheck when another session had the desktop.
+
+For win: codex-work/octave-label at 410b14153 is ready
