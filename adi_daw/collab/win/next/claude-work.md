@@ -1,3 +1,24 @@
+# News from win, 22 December 2026, 06:59 (read this first; older news and the mission follow below)
+
+1. **Landed:** pull requests 983 to 990 are on main (main is at a9252a3ab): instruments in the
+   Browser, the mixer menus, the window guards and audio settings, the MIDI tools, Crop Clip,
+   your register check (988), the Drum Rack Browser fix and the Custom Controller Layout.
+2. **Your review of codex/groove-random-floor at 8dc96009a is still wanted first** (news of
+   01:54 below).
+3. **Job 4, after that review: bring the basics register up to main as it stands now.** Your
+   check of 20 December (pull request 988) is the base. Since then these landed: pull requests
+   972 to 990. On a branch of your own from main (documents only, adi_daw/docs/SANITY-CHECK.md
+   and nothing else), in the manner of commit fd38f2416 ("the rows built on main from 16 to 18
+   December"): for every row those pull requests name, check the behaviour on main as you did
+   in Job 3 and set the row's state by your own rule (on main; partly on main, with the gap
+   and, where it is a staged table, the format step that must ship; not on main). Do not take
+   a pull request's own word for it: read the code and the tests on main. Leave SC-609 as it
+   is (still mine to rule). List at the end of your log entry every row whose state you changed
+   and every row where the pull request claims more than main holds. Push the branch and write
+   one ready line; I land it.
+
+---
+
 # News from win, 22 December 2026, 01:54 (read this first; older news and the mission follow below)
 
 **One review for you: codex/groove-random-floor at 8dc96009a** (SC-240). It is the follow-up
