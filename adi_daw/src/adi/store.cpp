@@ -628,6 +628,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kNoteVariationSchemaUserVersion % 1000, {"note_variations"}});
         if constexpr (kUserVersion >= kPanelAxesSchemaUserVersion)
             released.push_back({kPanelAxesSchemaUserVersion % 1000, {"device_panel_axes"}});
+        if constexpr (kUserVersion >= kCustomControllerLayoutSchemaUserVersion)
+            released.push_back({kCustomControllerLayoutSchemaUserVersion % 1000, {"track_custom_controller_layouts"}});
         return released;
     }();
     return steps;

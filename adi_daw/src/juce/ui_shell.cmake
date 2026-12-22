@@ -154,6 +154,7 @@ if(ADI_WITH_JUCE)
         ADI_CLIP_BEAT_ORIGIN_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/clip-beat-origin-1.30.sql"
         ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
         ADI_NOTE_VARIATION_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/note-variations-1.45.sql"
+        ADI_CUSTOM_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-custom-controller-layouts-1.51.sql"
         ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"
         ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
     # The suite's fixtures keep whole root windows on the stack. Windows gives a program 1 MB of stack

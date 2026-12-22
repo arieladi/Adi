@@ -183,6 +183,8 @@ struct TrackNode {
     std::string kind;
     TrackRecordingOptions recording;
     std::optional<ControllerLayout> controllerLayout; // selector available for tuned MIDI tracks
+    int layoutEdo = 0; // measured custom-layout controls, 0 when unavailable
+    std::optional<CustomControllerLayout> customLayout;
     std::optional<std::string> role; // nullable native tracks.role; absent on older schemas
     std::optional<std::int64_t> color; // absent is distinct from explicit zero
     std::string name;            // owned; the audio thread only reads it
