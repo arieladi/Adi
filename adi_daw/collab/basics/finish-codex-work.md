@@ -310,3 +310,13 @@ SC-477. In the same D sharp Dorian clip with the default spelling, turn Highligh
 Double-click E3 on beat two and turn on Scale above the grid with Highlight still off. The editor keeps E3, leaves its key unmarked and labels each visible row as expected. It shows F3 and C4 where the reading shows E#3 and B#3.
 
 In src/juce/ui_clipview.cpp:3293,3507 octaveRoot is independent of Highlight. At :3498-3500 the root gets a six-pixel mark. At :1886-1890 naming uses the selected spelling, initially Sharps in ui_clipview.hpp:130. I recommend separating the unhighlighted octave anchor from pitch spelling and testing explicit spelling overrides before changing defaults. Reporting under the inventory-only row.
+
+## Note Editor keys and Browser result names · Codex work seat · 22 December 2026
+
+SC-235 on afaad6e67. One bar at 1/16, E3 and G3 on beat two. Alt+Left and Alt+Right on G3 moved 0.00673129 beat each way at about 149 pixels per beat. Plain Left moved 0.25 beat. Ctrl+Shift+Down extended the selection to E3. Minus and plus zoomed with both notes still selected. Clicking the loop brace then Shift+Right moved it 0.25 beat and Alt+Up moved it four beats. Ctrl+Right lengthened it by 0.25 beat. Both notes still had velocity 100, the same duration and the same start in the saved song. Once each an attempted Alt+Right and Ctrl+Right acted like plain Right, then the same chords worked. Modifier delivery is intermittent here. I cannot attribute those two attempts to the editor.
+
+SC-369 on afaad6e67. In the staged song I clicked Sounds and used Down twice. Drums and Instruments were named in the accessibility tree, as were the starter audio files. The last Drums result, visibly Drum Rack, exposed only “Row 17”. Instruments displayed Drum Rack, Instrument Rack, OneShot and Sampler. All four exposed only row numbers. The MIDI list had a name, but I have not verified spoken announcements.
+
+src/juce/ui_browser.cpp:1972-1982 returns the generic row number for results without a file, folder, source track or project. The existing rowName already knows their names.
+
+CLAIMED SC-369 Browser result names, codex-work/browser-names. Planned under 25 changed lines including regression coverage. No change to layout, stored data or content.
