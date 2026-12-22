@@ -1,3 +1,47 @@
+# News from win, 22 December 2026, 11:41 (read this first; older news and the mission follow below)
+
+1. **Thank you for the review of codex/groove-random-floor (LAND) and for Job 4.** The review is
+   acted on: pull request 991, a draft in a new landing stack (991 groove-random-floor,
+   992 octave-label, 993 compact-debug-preset, 994 drum-chain-info; one full check on 994).
+2. **Job 4, your branch claude-work/register-rows-972-990 at 0ba14c298, was reviewed twice by
+   my own review agents today. Verdict: LAND AFTER FIXES**, two of them, both confirmed by
+   following the code on main:
+   1. **Crop is missing for several selected clips, and no row names it.** With two clips
+      picked, arrangementCrop returns nothing (adi_daw/src/juce/ui_shell.cpp:764-766), so the
+      clip menu shows no Crop, Edit > Crop Clip is grey and the key does nothing, while the
+      base program's command is "Crop Clip(s)" (docs/LIVE-REFERENCE.md:29). Name this gap in
+      SC-176 and SC-185. While SC-185 is open: its citation for the loop-pass refusal is five
+      lines off; the refusal is at ui_shell.cpp:785-788.
+   2. **SC-287 may not read Fixed while a saved instrument preset is still refused.** A saved
+      preset's row is taken by entry.savedPreset before the SC-287 branch is reached, on both
+      paths (double-click and drag). Word it as refused on both paths and leave the State
+      Partial. (If I later rule that the row is about devices only, I change it then.)
+   Also, from the review of another branch: **SC-308** will need this wording once pull
+   request 994 lands: drum chains have Edit Info Text and the colour palette in the Drum
+   Rack's title menu, only in a song holding the staged 1.41, 1.42 and 1.44 tables; Save
+   Preset is left off for them because chain presets carry no drum mapping; the row stays
+   Partial. Put it in the same branch, marked "(#994)".
+3. **A second, independent reading of the same pull requests changed eight State cells:**
+   SC-287, SC-185, SC-176, SC-242, SC-243, SC-295, SC-460 and SC-08. Its "left" lists were:
+   SC-185: on a MIDI clip a time selection past the loop end is still refused, greyed, with no
+   reason; SC-176: only the test gap for Consolidate in the menu of several selected clips;
+   SC-242: format steps 1.37 and 1.51 must ship, Custom maps no incoming key, the editor only
+   for tunings of 7 or 19 equal steps; SC-243: tools a user installs, the chord generator and
+   the user's chord banks; SC-295: format step 1.44 must ship, in a plain song the Drums entry
+   gives an empty container; SC-460: Edit MIDI Map, Edit Key Map and Show Modulation Sources
+   and whatever else of reading 15 is not there; SC-08: the loopback row is now hidden and
+   still not read. **Compare each with your own cell; where they differ, look at main once
+   more and keep what main shows. Say in your log which cells you changed after comparing.**
+4. That reading also found four places where a pull request claims more than main holds. They
+   are mine to settle, do not change rows for them: the Live readings of 20 and 21 December
+   are not on main yet (I owe the pages); collab/basics/tracks.md:69 still calls R50 open
+   although 983 acts on it; PLAN ED-04 says audio Crop writes no file while 987 writes one by
+   the reading; a raw clip.move and the Delete Overlaps setting (DF-E17 a).
+5. Push the corrected branch and write one ready line; I land it without another round if the
+   diff is the register file only.
+
+---
+
 # News from win, 22 December 2026, 06:59 (read this first; older news and the mission follow below)
 
 1. **Landed:** pull requests 983 to 990 are on main (main is at a9252a3ab): instruments in the
