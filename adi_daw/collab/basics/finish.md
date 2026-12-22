@@ -2265,6 +2265,16 @@ Windows MSVC Debug with warnings as errors. All 27 GUI suites, five export tests
 
 For win: review of codex-work/drum-chain-info at 45a72eed0: LAND
 
+SC-362 · codex-work/octave-label at 410b14153
+
+No findings on the contrast change. One label crosses the key edge, with each part painted against its own background. Scale behaviour, spelling and storage are unchanged.
+
+With only the product change removed, the D sharp 3 contrast check was the sole failure in 11,182 shell checks. The clean head passed all 11,182. My temporary controlBarScale run passed 333 checks including all four themes, five spelling options, folded and unfolded rows, idle and sounding D sharp, and heights of 9, 12 and 24 pixels. I inspected the offscreen renders of folded keys at double resolution. The combined sharp and flat spelling still uses an ellipsis in the existing width, so that option’s pixel count measures visible ink and cannot establish that an octave digit is present. I removed the temporary checks before the suite run.
+
+Windows MSVC Debug with warnings as errors. All 27 GUI suites, five export tests and native smoke passed. The shell assertion is deliberate. The full shell printed 1,068 debug allocation records at shutdown both with and without the change. No separate desktop walk, Mac or Linux run.
+
+For win: review of codex-work/octave-label at 410b14153: LAND
+
 ## Groove review fixes · Codex Pro recorder · 22 December 2026
 
 SC-240 · Both findings from the second review of #981. Planned two small fixes with playback, Commit and Browser checks. Final +76/−13 in four files. `grooveRandomShortNotes` checks 64 short notes in playback, stored durations on Commit and playback afterward. Random keeps the two edges at least 1/480 beat apart. `grooveFileImport` checks that a plain song hides .agr files in a Place and search while keeping a same-name MIDI file. Import and Undo remain covered in songs with grooves.
