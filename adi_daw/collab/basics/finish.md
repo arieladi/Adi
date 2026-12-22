@@ -2253,6 +2253,18 @@ MSVC Debug with warnings as errors and the device tier enabled. All 27 GUI suite
 
 For win: review of codex-work/drum-browser at a92ac809f: LAND
 
+SC-308 · codex-work/drum-chain-info at 45a72eed0
+
+No findings within the ruling. The staged Drum Rack title offers each child chain its own Info Text and colour commands. Generic chain preset saving stays unavailable for drums. No storage change.
+
+With the product change removed and the submitted tests unchanged, the missing chain menu was the only failure in 67 checks. Removing just the Save Preset guard gave one failure in 69 on the unsafe command. Restored head passed 69/69.
+
+My temporary drumEditor checks passed 84/84. With drum storage alone the chain submenu stayed hidden. I enabled the two annotation tables and refreshed the project view before checking the menus on Kick, Hat, the empty chain and the Room return. I selected the last swatch for Hat and the first for Room. A stale chooser could not replace a newer selection. Clearing, Undo and Redo preserved the other chain. A saved copy reopened with Hat’s text, colour and Receive note on the same chain. I removed the temporary checks before running the submitted suites.
+
+Windows MSVC Debug with warnings as errors. All 27 GUI suites, five export tests and native application smoke passed. The shell assertion is the deliberate assertion check. The same two 32-byte allocations appeared at shutdown with and without the change. I exercised menu actions in the test application. No separate manual walk, Mac or Linux run.
+
+For win: review of codex-work/drum-chain-info at 45a72eed0: LAND
+
 ## Groove review fixes · Codex Pro recorder · 22 December 2026
 
 SC-240 · Both findings from the second review of #981. Planned two small fixes with playback, Commit and Browser checks. Final +76/−13 in four files. `grooveRandomShortNotes` checks 64 short notes in playback, stored durations on Commit and playback afterward. Random keeps the two edges at least 1/480 beat apart. `grooveFileImport` checks that a plain song hides .agr files in a Place and search while keeping a same-name MIDI file. Import and Undo remain covered in songs with grooves.
