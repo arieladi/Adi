@@ -280,6 +280,41 @@ void grooveRandomCommit() {
     check(history.undo().ok && history.redo().ok && f.store->getEventStream(1,"notes")==first &&
           history.undo().ok && commit()!=first,"SC-240: Redo replays the draw, another Commit draws again");
 }
+void grooveRandomShortNotes() {
+    constexpr auto beat = textproj::kPPQ;
+    constexpr auto step = beat/4;
+    constexpr std::size_t count = 64;
+    Fixture f;
+    // Leave space for either edge to move without crossing a clip boundary.
+    f.clip(1,step,beat/50,17*beat);
+    std::vector<NoteRecord> stream;
+    for (std::uint64_t i=1; i<=count; ++i)
+        stream.push_back({static_cast<std::int64_t>(i)*step,i%2==0 ? beat/50 : beat/16,i,60,91,64,0,0,10000,0,0});
+    if (!f.store->putEventStream(1,"notes",writeStream<NoteRecord>(FourCC::Notes,stream)))
+        throw std::runtime_error("write short groove notes");
+    assignRandomGroove(f);
+    const auto heard = [&] {
+        while (f.clock<17*24000) f.render();
+        std::size_t starts=0;
+        for (std::size_t i=0; i<f.instrument->count; ++i)
+            if (f.instrument->heard[i].e.type==EventType::NoteOn) ++starts;
+        return starts==count && f.instrument->balance()==0;
+    };
+    f.load();
+    check(heard(),"SC-240: Random plays every short note and release");
+    const auto edit = clip_edit::prepareCommitGroove(*f.store,1,48000);
+    if (!edit.ok || !clip_edit::commitPrepared(*f.store,edit).ok)
+        throw std::runtime_error("commit short groove notes");
+    const auto notes = rows::readModel(*f.store).notes;
+    check(notes.size()==count && std::ranges::all_of(notes,[](const auto& n) {
+        return n.durTicks>=textproj::kPPQ/480;
+    }),"SC-240: Commit Groove keeps short notes at least one sample long even at 8 kHz and 999 BPM");
+    f.refresh();
+    f.session.transport().locate(0);
+    f.clock=0;
+    f.instrument->count=0;
+    check(heard(),"SC-240: every short note still plays after Commit Groove");
+}
 void grooveRandomLoop() {
     const auto render = [] {
         Fixture f;
@@ -3331,7 +3366,7 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "program") clipPrograms(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomLoop(); } }
+    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomShortNotes(); grooveRandomLoop(); } }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "meter") armedMidiMeter();
           if (only == "all" || only == "effect") monitoredNoteEffect(); }
