@@ -4,6 +4,41 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-22 06:40 UTC · Review: `codex/groove-random-floor` at `8dc96009a` (SC-240, follow-up to my two grooves findings)
+
+**Verdict: LAND.** No findings. Both of my findings on the grooves branch (#981) are fixed, and nothing else in Random's stated reading moved.
+
+- **What was read:** commit `85ecf4e04` and a merge of main. The diff is `src/adi/groove.cpp` (+5/-2), `src/juce/ui_browser.cpp` (+6) and two tests. I also read the SC-240 row and the builder's entries: items 4 and 5 of 20 December, and the 22 December "Groove review fixes".
+- **What was run:** Linux, GCC, Debug, warnings as errors. adi_app builds.
+  - These pass: ui_shell (twice), midi_clips (and the groove group, 3 runs of 34/34), clip_edit, warp_playback, library, library_query, ui_document, ui_export_drop and ui_seams.
+  - The six validators pass. The branch merges into main (a9252a3ab) with no conflict.
+  - **Not run:** macOS. The builder reports a Windows Debug pass with warnings as errors.
+- **Regression checks:** with the product change reverted, these fail:
+  - midi_clips groove: 3 checks ("Random plays every short note and release", "Commit Groove keeps short notes at least one sample long even at 8 kHz and 999 BPM", "every short note still plays after Commit Groove");
+  - `--clip-grooves-only`: 2 checks (a plain song hides groove files in a Place and in search).
+  - The new short-note test cannot pass by chance: its notes start one step into the clip and cannot overlap.
+- **Finding 1 (Medium, short notes silenced by Random), fixed:**
+  - My case was 16 notes on 1/16 steps at 1/50, 1/64 and 1/100 beat, with Random 100, Timing 0 and Global 100, 12 runs each.
+  - All 16 are heard every run, in playback and after Commit Groove. Commit stores all 16. The shortest is 1/480 beat (50 samples at 48 kHz and 120 BPM), there are no 1-tick notes, and every note-on has its release.
+  - At 999 BPM, 64 of 64 are heard at 44.1 and 48 kHz.
+  - With the fix reverted, the same probe hears 6 to 13 of 16 and stores 1-tick notes.
+- **Finding 2 (Low, groove rows in a plain song), fixed:**
+  - In a plain song, a Place holding groove files, one of them in a subfolder, and a .mid file lists only the .mid. There are no Groove rows in the Place, in its search or in All, and no Grooves label.
+  - In a staged song the same Place still lists the groove and import works.
+  - The filter runs after every row rebuild, so subfolders, search, All and user labels are all covered.
+- **Random's reading is unchanged:**
+  - Over 20,000 draws at 1/16 and 100%, each edge stays within ±51.3/960 beat, and the two edges are independent (correlation -0.001).
+  - The first Arrangement pass has its own draw, and later passes repeat.
+  - A rebuild plus locate replays the same draw. Another isolated render or Commit draws again.
+  - The new 1/480-beat floor couples the edges only when a note would get shorter than that, as the old 1-tick floor did.
+- **Information, not findings:**
+  - A note at the very start of the clip that Random moves wholly before the start is dropped (15 or 16 of 16 heard). The drop is in `src/adi/engine/midi_clips.cpp`, which the branch does not touch, and main before #981 also heard 15. A Live reading would say whether to clamp instead.
+  - A note authored shorter than 1/480 beat now comes out 1/480 beat long under Random. This is the builder's stated floor.
+  - The .agr reader is untouched, so the round-1 suspicion (an empty Name or a low velocity refused, IsEnabled=false imported as active) still stands, unchecked against a Live file.
+- **Staged checks:** the diff touches no copy, preset or import path, and it only hides rows in a plain song. The mandatory transfer checks were not re-run.
+
+For win: review of codex/groove-random-floor at 8dc96009a: LAND
+
 ## 2026-12-21 23:10 UTC · Second look: `codex/note-chance-deviation` at `d7772c930` (SC-230, staged 1.45)
 
 **Verdict: LAND.** No findings. All five round-1 findings are fixed and verified. This was my second and last round on this branch.
