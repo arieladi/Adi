@@ -77,8 +77,11 @@ void Pattern::apply(Tick clip, std::uint64_t voice, Tick& start, Tick& level, do
             return std::llround(delta + (2. * static_cast<double>(rng()) / std::minstd_rand::max() - 1.) * radius);
         };
         const auto on = edge();
-        if (duration && *duration>0 && *duration<=maxLength)
-            *duration = std::max<Tick>(1,*duration + (edge()-on));
+        if (duration && *duration>0 && *duration<=maxLength) {
+            // Keep the two edges at least one sample apart even at 8 kHz and 999 BPM.
+            constexpr Tick minimumDuration = textproj::kPPQ / 480;
+            *duration = std::max(minimumDuration, *duration + (edge()-on));
+        }
         start += on;
         return;
     }
