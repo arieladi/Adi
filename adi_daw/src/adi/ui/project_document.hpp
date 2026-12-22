@@ -382,7 +382,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // A drop below the tracks passes track 0 and creates and selects the appropriate track.
     // The catalogue's refusals (an unavailable device, a missing track) come back in `error()`.
     bool insertBuiltin(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
-                       const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false);
+                       const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false, bool newInstrumentTrack = false);
     bool insertPlugin(const rows::PluginRef &, std::int64_t track,
                       std::optional<std::int64_t> before = {}, const PluginInsertOptions& = {});
     // A plug-in the user loads from the Browser or the Stack's menu, as Live loads one (walk-A A26,
@@ -390,7 +390,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // silence any other track) and takes the place of the track's instrument, in the same undo step.
     // An effect loads as `insertPlugin` places it.
     bool loadPlugin(const rows::PluginRef &, std::int64_t track, std::optional<std::int64_t> before = {},
-                    const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false);
+                    const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false, bool newInstrumentTrack = false);
     bool saveDevicePreset(const DevicePanelData &, const std::filesystem::path &library,
                           const std::string &name, std::filesystem::path &saved);
     bool saveChainPreset(const DevicePanelData &rack, std::int64_t chain, const std::filesystem::path &library,

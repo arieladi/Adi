@@ -3016,7 +3016,8 @@ namespace {
 // Capture the new sibling order and the device batch's expected head from
 // the same read transaction. Preparation does not publish a temporary track.
 template <class Prepare>
-PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const RecordingDefaults *defaults, Prepare prepare) {
+PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const RecordingDefaults *defaults,
+                                         bool newInstrumentTrack, Prepare prepare) {
     try {
         auto &db = store.db();
         std::optional<SQLite::Transaction> read;
@@ -3028,7 +3029,11 @@ PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const Recording
         if (defaults != nullptr)
             forSong = recordingDefaultsFor(store, *defaults);
         auto edit = insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, track);
-        return prepare(track, edit.ops);
+        auto prepared = prepare(track, edit.ops);
+        if (newInstrumentTrack)
+            for (auto &request : prepared.requests)
+                request.label = "Insert Device and Track";
+        return prepared;
     } catch (const std::exception &error) {
         PreparedBuiltinInsert refused;
         refused.error = error.what();
@@ -3037,14 +3042,14 @@ PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const Recording
 }
 } // namespace
 bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
-                                    const RecordingDefaults *defaults, bool exclusiveArm) {
+                                    const RecordingDefaults *defaults, bool exclusiveArm, bool newInstrumentTrack) {
     const preset::Identity identity{"internal", uid, {}};
     if (track != 0)
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
     const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid);
     const bool midi = info && (info->instrument || info->category == "MIDI Effects");
-    return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
+    return finishInsert(prepareDeviceDrop(*store_, midi, defaults, newInstrumentTrack,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
             return prepareBuiltinInsert(*store_, uid, id, before, retainedDeviceId(), newTrack, exclusiveArm);
         }), identity);
@@ -3055,13 +3060,13 @@ bool ProjectDocument::insertPlugin(const rows::PluginRef &ref, std::int64_t trac
                         {ref.format, ref.uid, ref.shellId});
 }
 bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track, std::optional<std::int64_t> before,
-                                 const RecordingDefaults *defaults, bool exclusiveArm) {
+                                 const RecordingDefaults *defaults, bool exclusiveArm, bool newInstrumentTrack) {
     PluginInsertOptions options;
     options.exclusiveArm = exclusiveArm;
     if (pluginRouteDefault)
         options.expressionRoute = pluginRouteDefault(ref.format, ref.uid);
     if (track == 0)
-        return finishInsert(prepareDeviceDrop(*store_, ref.subtype == "instrument" || ref.subtype == "midi_effect", defaults,
+        return finishInsert(prepareDeviceDrop(*store_, ref.subtype == "instrument" || ref.subtype == "midi_effect", defaults, newInstrumentTrack,
             [&](std::int64_t id, std::span<const OpRequest> newTrack) {
                 return preparePluginInsert(*store_, ref, id, before, options, retainedDeviceId(), newTrack);
             }), {ref.format, ref.uid, ref.shellId});
