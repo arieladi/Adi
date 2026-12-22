@@ -501,6 +501,54 @@ void controllerLayouts() {
     audition("white", 61, 59, 60, 62);
     audition("black", 60, 58, 61, 63);
     audition("closest", 61, 55, 60, 63);
+
+    const auto custom = [&](int id, const Payload& values) {
+        OpRequest op;
+        op.opType = "track.setControllerLayout";
+        op.payload = {{"id", id}, {"layout", "custom"}, {"custom", values}};
+        return OpJournal(*f.store).commit(std::vector<OpRequest>{op}).ok;
+    };
+    const Payload saved{{"key", 64}, {"octave", 2}, {"pitchClass", 5}, {"mapTo", "white"},
+                        {"skipEvery", 3}, {"octaveEvery", 17}, {"unfilled", "following"}};
+    check(!custom(1, saved) && !db.tableExists("track_custom_controller_layouts"),
+          "SC-242: fixed layouts do not enable custom storage before 1.51");
+    std::ifstream customDdl(ADI_CUSTOM_CONTROLLER_LAYOUT_SCHEMA);
+    if (!customDdl) throw std::runtime_error("missing custom layout DDL");
+    db.exec(std::string{std::istreambuf_iterator<char>(customDdl), std::istreambuf_iterator<char>()});
+    const auto hasSaved = [&] {
+        return db.execAndGet("SELECT count(*) FROM track_custom_controller_layouts WHERE track_id=1 AND pinned_key=64 "
+                             "AND play_octave=2 AND pitch_class=5 AND map_to='white' AND skip_every=3 "
+                             "AND octave_every=17 AND unfilled='following'").getInt() == 1;
+    };
+    check(custom(1, saved) && hasSaved() && count() == 1,
+          "SC-242: save all seven custom values on one track and keep the fixed layout on the other");
+    auto bad = saved;
+    bad["skipEvery"] = 0;
+    check(!custom(1, bad) && !custom(3, saved) && !set(*f.store, 1, "custom") && hasSaved(),
+          "SC-242: incomplete or invalid layouts and non-MIDI tracks leave the saved choice alone");
+    check(set(*f.store, 1, "black") && !hasSaved() && count() == 2 &&
+              History(*f.store).undo().ok && hasSaved() && count() == 1 &&
+              History(*f.store).redo().ok && !hasSaved() && count() == 2,
+          "SC-242: undo and redo restore the layout choice together with the seven values");
+
+    check(History(*f.store).undo().ok && hasSaved(), "SC-242: return to Custom before closing");
+    const auto path = f.store->path();
+    f.store.reset();
+    StoreError error{};
+    f.store = Store::open(path, error);
+    if (!f.store) throw std::runtime_error("reopen custom MIDI layout: " + std::string(toString(error)));
+    const auto reopened = rows::readCustomControllerLayouts(*f.store);
+    const auto fixed = rows::readControllerLayouts(*f.store);
+    const CustomControllerLayout example{64, 2, 5, ControllerLayout::White, 3, 17, true};
+    check(reopened.size() == 1 && reopened.at(1) == example && fixed.size() == 1 &&
+              fixed.at(2) == ControllerLayout::Closest,
+          "SC-242: closing and reopening restores Custom and the separate fixed layout on the other track");
+    auto belowZero = saved;
+    belowZero["octave"] = -7;
+    belowZero["octaveEvery"] = 7;
+    check(custom(1, belowZero) && rows::readCustomControllerLayouts(*f.store).at(1).octave == -7 &&
+              History(*f.store).undo().ok && rows::readCustomControllerLayouts(*f.store).at(1) == example,
+          "SC-242: signed 7-EDO octave round trip and Undo");
 }
 
 void armedMidiMeter() {

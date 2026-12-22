@@ -2,6 +2,7 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "ui_midi_tools.hpp"
 #include "adi/ui/time_ruler.hpp"
 #include "adi/drum_pad.hpp"
 #include "adi/mix_functions.hpp"
@@ -752,7 +753,7 @@ int noteEditorItem(int id, const NoteEditor &notes) {
         return 0;
     }
 }
-// ED-04 is per clip. Only the Note Editor's MIDI crop is defined so far (DF-E38).
+// ED-04 crops one Arrangement clip. Only audio has a measured repeated-pass crop.
 struct ArrangementCrop {
     std::int64_t clip = 0;
     std::optional<std::pair<std::int64_t, std::int64_t>> range;
@@ -765,13 +766,14 @@ ArrangementCrop arrangementCrop(AdiRootComponent &root) {
         return {};
     const auto snapshot = root.current();
     const auto *track = snapshot ? snapshot->findTrack(sel.track) : nullptr;
-    if (!track || !isMidiTrack(*track) || !lanes.geometry.shown(sel.track))
+    if (!track || !lanes.geometry.shown(sel.track) ||
+        (!isMidiTrack(*track) && (track->kind != "audio" || track->frozen || track->frozenByGroup != 0)))
         return {};
     ArrangementCrop result;
     const auto [start, end] = std::minmax(sel.start, sel.end);
     for (const auto &clip : track->clips) {
         if (sel.clip) {
-            if (clip->id == sel.clip && !clip->audio)
+            if (clip->id == sel.clip && (clip->audio || isMidiTrack(*track)))
                 return {clip->id, std::nullopt};
             continue;
         }
@@ -779,8 +781,9 @@ ArrangementCrop arrangementCrop(AdiRootComponent &root) {
         const auto to = std::min(end, clip->posTicks + clip->lengthTicks);
         if (to <= from)
             continue;
-        // A repeated pass cannot be mapped to a single linear source interval.
-        if (result.clip || clip->audio || (clip->loopEnabled && clip->loopLengthTicks &&
+        // MIDI note crop still requires a single linear source interval.
+        if (result.clip || (!clip->audio && track->kind == "audio") ||
+            (!clip->audio && clip->loopEnabled && clip->loopLengthTicks &&
             clip->contentOffsetTicks + (to - clip->posTicks) > clip->loopStartTicks + *clip->loopLengthTicks))
             return {};
         result = {clip->id, std::pair{from, to}};
@@ -1685,6 +1688,8 @@ void AppCommands::activate(AdiRootComponent &root) {
     if (active_ == &root)
         return; // Rebuilding a native menu already queries this root's command state.
     active_ = &root;
+    if (auto *tools = root.clipView.midiTools())
+        tools->activate();
     manager.commandStatusChanged();
 }
 void AppCommands::detach(AdiRootComponent &root) {
@@ -7484,17 +7489,28 @@ bool AdiRootComponent::deleteAutomationLanes(const std::vector<std::int64_t> &id
     return submitEdits(std::move(requests));
 }
 
-void AdiRootComponent::addAutomationDeleteItem(juce::PopupMenu &menu, const AutomationTarget &target) {
+void AdiRootComponent::deleteControlAutomation(const AutomationTarget &target) {
+    const auto snapshot = view_.current();
+    if (!snapshot || submitter_.store().readOnly())
+        return;
+    const auto ids = matchingAutomation(*snapshot, target.ownerKind, target.ownerId, target.paramRef);
+    if (!ids.empty())
+        deleteAutomationLanes(ids, "Delete Automation");
+}
+
+void AdiRootComponent::addAutomationDeleteItem(juce::PopupMenu &menu, const AutomationTarget &target,
+                                                juce::String shortcut) {
     const auto current = view_.current();
     if (!current || submitter_.store().readOnly() ||
         matchingAutomation(*current, target.ownerKind, target.ownerId, target.paramRef).empty())
         return;
-    menu.addItem("Delete Automation", [safe = SafePointer<AdiRootComponent>(this), target] {
+    juce::PopupMenu::Item entry("Delete Automation");
+    entry.shortcutKeyDescription = std::move(shortcut);
+    entry.action = [safe = SafePointer<AdiRootComponent>(this), target] {
         if (safe)
-            if (const auto snapshot = safe->view_.current())
-                safe->deleteAutomationLanes(matchingAutomation(*snapshot, target.ownerKind, target.ownerId,
-                                                                target.paramRef), "Delete Automation");
-    });
+            safe->deleteControlAutomation(target);
+    };
+    menu.addItem(std::move(entry));
 }
 
 std::vector<std::int64_t> AdiRootComponent::trackAutomationLanes(std::int64_t track) {
@@ -8430,6 +8446,31 @@ bool AdiRootComponent::command(int id) {
         if (!read.clip)
             return fail(read.error);
         const auto &clip = *read.clip;
+        if (clip.kind == "audio") {
+            if (capturing_ || importing_)
+                return fail("Finish reading the current sample first.");
+            const auto finish = [this, id = target.clip](clip_edit::MaterialEdit &material) {
+                capturing_ = false;
+                if (!material.edit.ok)
+                    return fail(material.edit.error);
+                material.edit.requests.front().selBefore = session_.advisory();
+                if (!edited(submitter_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
+                        return clip_edit::commitMaterial(store, material, actor);
+                    })))
+                    return false;
+                selectClip(id);
+                return true;
+            };
+            if (captureCrop) {
+                if (!captureCrop(target.clip, target.range, finish))
+                    return fail("Finish reading the current sample first.");
+                capturing_ = true;
+                say("Cropping the sample. Press Esc to cancel.");
+                return true;
+            }
+            auto material = clip_edit::prepareAudioCrop(editStore(), target.clip, target.range);
+            return finish(material);
+        }
         const auto window = ClipWindow::of(clip);
         const auto from = target.range ? window.toSource(target.range->first)
                                        : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
