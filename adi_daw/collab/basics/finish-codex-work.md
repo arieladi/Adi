@@ -328,3 +328,11 @@ SC-369 on afaad6e67. Options > Accessibility showed the six commands in the read
 SC-547 and SC-523. On Main, Automation Mode > Mixer offered Track Panning, Track Volume, Song Tempo and disabled Global Groove Amount with the Groove Pool reason. On the flat extension I clicked bar 9 and dragged the new point up from 120 to 200.47 BPM. The tempo ruler changed with the envelope. A single click at bar 5 selected the segment. Double-clicking inserted 120 BPM without changing the held section. Undo Add Breakpoint removed only bar 5. The Edit menu then offered Undo Moving Breakpoints and Redo Add Breakpoint. Redo restored it exactly.
 
 I double-clicked below the line at bar 17 for 100.47 BPM. I closed and reopened the song. The four markers survived and switching Automation Mode on again showed the same Song Tempo lane with a descending ramp from bar 9 to 17. A double-click on the line at bar 13 split that ramp at 150.465753 BPM, the mean of both stored endpoints. I verified the moves and Undo in the tempo map. No extra tempo store or change to the MIDI notes seen.
+
+## Metronome and Cue Volume typing after one click · Codex work seat · 22 December 2026
+
+SC-246 and SC-496, main afaad6e67. Open the arrow on Metronome and click the number beside Cue Volume once. With the pointer still over the number type minus, 1, 2. The field shows only the latest character each time. Enter puts 0.0 dB back in the open field. Escape leaves the old level. On Metronome the same thing happened typing -3.4. A second click inside the open editor allowed multiple characters. With that extra click -3.456 committed as -3.46, displayed as -3.5 dB. The slider step works once the input gets there.
+
+The popup row handles keys while the editor is visible in src/juce/ui_controlbar.cpp:123-131. A slider that still has focus instead calls openValueEntry in src/juce/ui_controls.cpp:226-231 on each digit and Return, starting the field again. I will check the slider path explicitly and route keys to the existing editor while open.
+
+CLAIMED SC-496 level entry from the focused slider, codex-work/level-entry. Planned under 30 changed lines including tests for both rows. One build at a time, after the Browser work.
