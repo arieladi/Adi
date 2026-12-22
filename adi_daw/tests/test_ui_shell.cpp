@@ -6457,6 +6457,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     if (!document) return;
     auto &store = document->store();
     check(test::installDrumChains(store), "SC-295: install pad assignments");
+    for (const auto *step : {"info-text-1.41.sql", "device-chain-color-1.42.sql"}) {
+        std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending" / step);
+        store.db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    }
     auto &db = store.db();
     db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Kit',1,'drum');"
@@ -6514,6 +6518,37 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     auto *pads = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
     check(pads && pads->isVisible() && !pads->getBounds().isEmpty(), "SC-295: Drum Rack presents a Pad View");
     if (!pads) return;
+    root.attachTrackRendering(*document);
+    root.devices.saveChainPreset = [](const DevicePanelData &, const rows::DeviceChain &) {};
+    {
+        const auto menu = root.devices.panels.front()->commands();
+        std::function<void()> info;
+        bool palette = false, save = false;
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text != "Hat" || !item.subMenu) continue;
+            for (juce::PopupMenu::MenuItemIterator sub(*item.subMenu); sub.next();) {
+                const auto &action = sub.getItem();
+                if (action.text == "Edit Info Text" && action.isEnabled) info = action.action;
+                if (action.customComponent) palette = true;
+                if (action.text.startsWith("Save Preset") && action.isEnabled) save = true;
+            }
+        }
+        check(info && palette, "SC-308: a staged drum chain has its own Info Text and colour commands");
+        check(!save, "SC-308: no generic preset that would discard the drum mapping");
+        if (info) {
+            info();
+            auto *editor = dynamic_cast<juce::TextEditor *>(root.findChildWithID("objectInfo"));
+            check(editor && editor->isVisible(), "SC-308: the drum chain opens Info View");
+            if (editor && editor->isVisible()) {
+                editor->setText("Open hat");
+                editor->onFocusLost();
+                check(db.execAndGet("SELECT count(*) FROM object_info WHERE chain_id=73 AND text='Open hat'").getInt()==1,
+                      "SC-308: the note belongs to the chosen drum chain");
+                refresh();
+            }
+        }
+    }
     auto *kick = child(*pads, "C1");
     auto *hat = child(*pads, "F#1");
     auto *last = child(*pads, "D#2");
