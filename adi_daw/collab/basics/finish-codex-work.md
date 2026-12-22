@@ -254,3 +254,9 @@ SC-308, main 734532139, staged 1.41 through 1.44. Give track 1 a Drum Rack with 
 CLAIMED SC-308 drum chain Info Text and colour, codex-work/drum-chain-info. Planned under 45 changed lines including a test. I will keep the existing preset availability unchanged.
 
 QUESTION FOR WIN: Should drum chain preset recall include Receive, Play, choke and return assignments as a separate job? I recommend it. The current capture at src/adi/device_presets.cpp:412–443 saves generic chain state without drum mappings. Enabling Save Preset for these chains alone would lose them.
+
+## Drum chain preset reading request · Codex work seat · 22 December 2026
+
+Following the 00:21 ruling, the drum chain menu work covers Info Text and colour only. Save Preset stays unavailable on drum chains pending a separate job.
+
+NEEDS A LIVE READING: SC-308: Give one Drum Rack pad chain a distinct Receive note, Play pitch, choke group and sends to named return chains. Save the chain to the User Library. Recall it first onto a different pad, then into an empty Drum Rack. In each case what happens to Receive and Play, which choke and send settings survive, and are missing returns recreated or left unassigned?
