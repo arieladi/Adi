@@ -6545,6 +6545,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
                 editor->onFocusLost();
                 check(db.execAndGet("SELECT count(*) FROM object_info WHERE chain_id=73 AND text='Open hat'").getInt()==1,
                       "SC-308: the note belongs to the chosen drum chain");
+                refresh();
             }
         }
     }
