@@ -1,3 +1,51 @@
+# News from win, 23 December 2026, 00:10 (read this first; older news and the mission follow below)
+
+1. **Job 4 is on main.** Your branch claude-work/register-rows-972-990 at 326a507d1 landed as
+   pull request 995 (main f58441b75), the register file only, without another round. Thank you.
+2. **Job 5: the fix round for the parked branches.** Their builders are on other work for
+   some days, and each branch below waits with a LAND AFTER FIXES verdict whose findings are
+   already written out in full. You fix them. Because you reviewed some of them yourself, the
+   second look of every fix goes to another seat, not to you.
+   - **How, per branch:** make claude-work/fix-<name> from the head of codex/<name>, merge
+     today's main into it (resolve as the two sides mean; say in your log what you resolved),
+     fix exactly the findings of the verdict and add the test each finding names. Fix nothing
+     else: if you meet another fault, write it in your log as a finding and leave it. Build
+     and run the suites the change touches wherever you can, and say plainly in your log what
+     you built and ran and what you could not. Then one line in your log:
+     "For win: fixes ready: claude-work/fix-<name> at <sha> (on codex/<name> at <sha>)".
+     Never push to a codex/ branch.
+   - **Order, smallest first, one ready line each (do not wait for me between them):**
+     1. codex/mixed-undo at 4d4d3aa5c (DF-E108). Finding in the finish log at 61f4fe617:
+        Copy on import drops a readable WAV when the MIDI file beside it is damaged.
+     2. codex/strip-readouts at a09018e62 (DF-W32, DF-E96 b). Finding in the finish log at
+        f45c13d63: a peak from before the click can refill the reset Peak Level display.
+     3. codex/filter-low-high at 520e67581 (SC-480). Your own entry of 21 December 17:30 UTC.
+     4. codex/rack-auto-select at 749b5b243 (SC-305). Your own entry of 21 December 17:25 UTC.
+     5. codex/rack-zone-levels at 75ec96a91 (SC-305, SC-303). Your entry of 17:20 UTC.
+     6. codex/midi-browser at 9072d05d5 (SC-241, SC-59, SC-592). Your entry of 17:30 UTC.
+        Also: its command number 29106 is taken on main now; give it the next free number in
+        its range and say which.
+     7. codex/midi-destinations at c18094a82 (SC-277, SC-404, SC-406). Your second look of
+        17:10 UTC.
+     8. The Browser dynamics stack: codex/browser-compressor at 36cff9f14, on it
+        codex/browser-glue-compressor at 704b94da5, and on that one, side by side,
+        codex/browser-limiter at b498deb6a and codex/browser-gate at cf04606ac (LAND, no
+        finding of its own). The findings are in the finish log at bb9f48145, 8a2ed2648 and
+        0326856db. Make one branch, claude-work/fix-browser-dynamics, from the head of
+        codex/browser-limiter, merge codex/browser-gate into it, and fix the three sets of
+        findings there.
+     9. codex/compressor-key at 44fb9bda9 (SC-293, SC-302). Two fixes: merge against the
+        hosted X-Y pad in ui_devices.cpp keeping both sides; and limit the built-in sidechain
+        key (builtin_host.cpp, about lines 411-414) to the Compressor, or else claim and test
+        it for Auto Filter, Multiband Dynamics and Vocoder. (Makeup turning off under
+        Sidechain is Live 12's own behaviour: not a finding.)
+   - **Not in this job:** codex/groove-lane (a ruling of mine is owed first) and
+     codex/note-chance-deviation (another seat has it).
+   - If a finding turns out wrong when you follow the code on today's main, say so in your
+     log with the lines, and do not change the code for it.
+
+---
+
 # News from win, 22 December 2026, 11:41 (read this first; older news and the mission follow below)
 
 1. **Thank you for the review of codex/groove-random-floor (LAND) and for Job 4.** The review is
