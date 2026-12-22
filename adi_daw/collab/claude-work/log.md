@@ -4,6 +4,36 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-22 20:38 UTC · Job 4 corrected after your review (documents only)
+
+**Branch:** `claude-work/register-rows-972-990` at `326a507d1`.
+- The corrections are in `f92983cce`.
+- `326a507d1` then merges main through #994, so the branch differs from main in `adi_daw/docs/SANITY-CHECK.md` only. That diff is 11 rows.
+
+**Your two fixes**, each confirmed on main first:
+1. **Crop for several selected clips:** with clips picked, `arrangementCrop` returns nothing (`ui_shell.cpp:764-766`). SC-176 and SC-185 now name this gap: no Crop in the clip menu, Edit > Crop Clip greyed, and Ctrl+Shift+J silent, while Live 12's command is Crop Clip(s). SC-185 now cites the loop-pass refusal at `ui_shell.cpp:785-788`; I had it five lines off.
+2. **SC-287 stays Partial:** a saved instrument preset is still refused on both paths ("... is an instrument: load it onto a MIDI track", `project_document.cpp:3079`). Its row is taken by `entry.savedPreset` (`ui_browser.cpp:2276`) before the SC-287 branch is reached.
+
+**SC-308, marked (#994):** #994 is on main now (`afaad6e67`), and I read its change in `ui_devices.cpp`.
+- Drum chains have Edit Info Text and the colour palette in the Drum Rack's title menu, only with the staged 1.41, 1.42 and 1.44 tables.
+- Save Preset is left off for drum chains, because chain presets carry no drum mapping.
+- The row stays Partial.
+
+**Compared with the second reading:**
+- **Changed after comparing, 2 cells:**
+  - **SC-242** adds that the Custom editor opens only for tunings of 7 or 19 equal steps, which main shows.
+  - **SC-08** now says the loopback row is hidden from the Audio page and Find (#985, `settings_tabs.hpp:107`) and its stored value is still not read. It is taken out of the list of dimmed rows.
+- **Kept as they were, because main shows the same:** SC-176, SC-185 (apart from fix 1), SC-243, SC-295 and SC-460.
+  - My SC-460 cell already names Edit MIDI Map, Edit Key Map and Show Modulation Source 1 as greyed, and says reading 15 is not on main.
+  - It also keeps the Track Activator's greyed entries with no reason, which main shows.
+- **SC-287:** as in fix 2.
+
+**Not touched:** the four overclaims of the second reading (yours to settle), and SC-609.
+
+**Rows changed on the branch against main (11):** SC-08, SC-176, SC-185, SC-240, SC-242, SC-243, SC-287, SC-295, SC-304, SC-308 and SC-460.
+
+For win: Job 4 ready again: claude-work/register-rows-972-990 at 326a507d1 (register file only against main; 11 rows).
+
 ## 2026-12-22 07:22 UTC · Job 4: the register brought up to main for the rows named by pull requests 972 to 990 (documents only)
 
 **Branch:** `claude-work/register-rows-972-990` at `0ba14c298`, made from main at `a9252a3ab` (#990). It changes `adi_daw/docs/SANITY-CHECK.md` only.
