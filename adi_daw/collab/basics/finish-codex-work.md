@@ -260,3 +260,13 @@ QUESTION FOR WIN: Should drum chain preset recall include Receive, Play, choke a
 Following the 00:21 ruling, the drum chain menu work covers Info Text and colour only. Save Preset stays unavailable on drum chains pending a separate job.
 
 NEEDS A LIVE READING: SC-308: Give one Drum Rack pad chain a distinct Receive note, Play pitch, choke group and sends to named return chains. Save the chain to the User Library. Recall it first onto a different pad, then into an empty Drum Rack. In each case what happens to Receive and Play, which choke and send settings survive, and are missing returns recreated or left unassigned?
+
+## Drum chain notes and colour commands · Codex work seat · 22 December 2026
+
+SC-308, drumEditor. Based on a9252a3ab through #990. Final +38/−2 including 35 test lines. Right-clicking the staged Drum Rack title now offers a submenu for each chain with its own Info Text and colour commands. Save Preset stays unavailable for drum chains as ruled. No change to saved data.
+
+The shell run without the fix failed only the missing menu check. I refreshed the fixture after committing its note so later pad gestures see the published edit. With that exact test, taking out only the product change gave one failure in 67 checks. Restoring it gave 69 passes, including the note on the selected chain and the absent generic preset command.
+
+The first four-job build ran out of compiler memory. Retried with two jobs and warnings as errors. All 27 GUI suites, five export suites, native smoke and the focused kit run passed.
+
+For win: codex-work/drum-chain-info at 45a72eed0 is ready
