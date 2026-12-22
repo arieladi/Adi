@@ -6457,6 +6457,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     if (!document) return;
     auto &store = document->store();
     check(test::installDrumChains(store), "SC-295: install pad assignments");
+    for (const auto *step : {"info-text-1.41.sql", "device-chain-color-1.42.sql"}) {
+        std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending" / step);
+        store.db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
+    }
     auto &db = store.db();
     db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Kit',1,'drum');"
@@ -6514,6 +6518,37 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     auto *pads = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
     check(pads && pads->isVisible() && !pads->getBounds().isEmpty(), "SC-295: Drum Rack presents a Pad View");
     if (!pads) return;
+    root.attachTrackRendering(*document);
+    root.devices.saveChainPreset = [](const DevicePanelData &, const rows::DeviceChain &) {};
+    {
+        const auto menu = root.devices.panels.front()->commands();
+        std::function<void()> info;
+        bool palette = false, save = false;
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text != "Hat" || !item.subMenu) continue;
+            for (juce::PopupMenu::MenuItemIterator sub(*item.subMenu); sub.next();) {
+                const auto &action = sub.getItem();
+                if (action.text == "Edit Info Text" && action.isEnabled) info = action.action;
+                if (action.customComponent) palette = true;
+                if (action.text.startsWith("Save Preset") && action.isEnabled) save = true;
+            }
+        }
+        check(info && palette, "SC-308: a staged drum chain has its own Info Text and colour commands");
+        check(!save, "SC-308: no generic preset that would discard the drum mapping");
+        if (info) {
+            info();
+            auto *editor = dynamic_cast<juce::TextEditor *>(root.findChildWithID("objectInfo"));
+            check(editor && editor->isVisible(), "SC-308: the drum chain opens Info View");
+            if (editor && editor->isVisible()) {
+                editor->setText("Open hat");
+                editor->onFocusLost();
+                check(db.execAndGet("SELECT count(*) FROM object_info WHERE chain_id=73 AND text='Open hat'").getInt()==1,
+                      "SC-308: the note belongs to the chosen drum chain");
+                refresh();
+            }
+        }
+    }
     auto *kick = child(*pads, "C1");
     auto *hat = child(*pads, "F#1");
     auto *last = child(*pads, "D#2");
@@ -27789,27 +27824,46 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
         stream.write(static_cast<const char *>(bytes.getData()), static_cast<std::streamsize>(bytes.getDataSize()));
     };
     writeFile("Pocket.AGR", 4);
+    std::ofstream(place / "Pocket.mid", std::ios::binary) << "MThd";
     writeFile("Bad grid.agr", 6);
     std::ofstream(place / "Broken.agr", std::ios::binary) << "bad header";
     std::string error;
     auto document = ProjectDocument::open(dir / "load-groove.adi", true, {}, error);
     if (!document) return check(false, "SC-240: open groove import song");
+    const auto showPlace = [&](BrowserPanel &panel) {
+        LibraryListing listing;
+        listing.places.push_back({"Rhythms", place, "rhythms"});
+        listing.files = readUnindexedPlace(listing.places.back(), {});
+        panel.setListing(std::move(listing));
+        for (int i = 0; i < static_cast<int>(panel.sidebar().size()); ++i)
+            if (panel.sidebar()[static_cast<std::size_t>(i)].place == "rhythms") {
+                panel.choose(i);
+                break;
+            }
+    };
+    {
+        AdiRootComponent plain(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                               document->sessionState(), "groove-plain");
+        plain.frame();
+        auto &panel = plain.browser;
+        showPlace(panel);
+        const auto onlyMidi = [&] {
+            return panel.rows().size() == 1 && panel.shown().size() == 1 &&
+                   panel.rows().front().file == panel.shown().front() && panel.shown().front()->name == "Pocket.mid";
+        };
+        check(!plain.grooves.available && onlyMidi(), "SC-240: plain song hides Groove files in a Place and keeps MIDI");
+        panel.search.setText("pocket", false);
+        panel.search.onTextChange();
+        check(onlyMidi(), "SC-240: plain song also hides Groove files in search results");
+    }
     test::applyGrooves(document->store().db());
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "groove-import");
     root.afterEdit = [&] { document->synchronise(); };
     root.frame();
     check(root.grooves.setAmount(63.), "SC-240: set the song amount before importing");
-    LibraryListing listing;
-    listing.places.push_back({"Rhythms", place, "rhythms"});
-    listing.files = readUnindexedPlace(listing.places.back(), {});
     auto &browser = root.browser;
-    browser.setListing(std::move(listing));
-    for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i)
-        if (browser.sidebar()[static_cast<std::size_t>(i)].place == "rhythms") {
-            browser.choose(i);
-            break;
-        }
+    showPlace(browser);
     const auto load = [&](const char *file) {
         const auto &items = browser.rows();
         const auto hit = std::find_if(items.begin(), items.end(), [&](const auto &row) {
@@ -27819,7 +27873,7 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     };
     const auto pool = [&] { return groove::read(document->store().db()); };
     const auto before = OpJournal(document->store()).headSeq();
-    check(browser.rows().size() == 3 && !load("Bad grid.agr") && !load("Broken.agr") &&
+    check(browser.rows().size() == 4 && !load("Bad grid.agr") && !load("Broken.agr") &&
               OpJournal(document->store()).headSeq() == before, "SC-240: reject corrupt and out-of-range grooves");
     const bool loaded = load("Pocket.AGR");
     const auto result = pool();
@@ -44671,6 +44725,19 @@ void controlBarScale(const std::filesystem::path &dir) {
     check(read.clip && read.clip->scale.local && read.clip->scale.root == 3 && read.clip->scale.id == "dorian" &&
               bar.scaleRoot.text == "D#/Eb" && bar.scaleName.text == "Dorian" && root.clipView.notes.highlightScale,
           "SC-362: the selection follows the bar and Highlight Scale starts on");
+    root.showClipView();
+    root.resizeClipView(360);
+    root.frame();
+    auto &editor = root.clipView.notes;
+    const auto piano = editor.keysArea();
+    const int top = piano.getY() + editor.keys.y(63).value_or(-editor.keys.keyHeight);
+    const auto picture = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+    int readable = 0;
+    for (int y = top + 1; y < top + editor.keys.keyHeight - 1; ++y)
+        for (int x = piano.getRight() - 12; x < piano.getRight() - 2; ++x)
+            if (piano.contains(x, y) && std::abs(picture.getPixelAt(x, y).getBrightness() - look::pianoWhite.getBrightness()) > .32f)
+                ++readable;
+    check(readable >= 3, "SC-362: the D sharp octave number contrasts with the pale end of the key");
     allocations = 0;
     audit = true;
     for (int i = 0; i < 100; ++i)

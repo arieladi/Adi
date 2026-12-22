@@ -3461,6 +3461,7 @@ void NoteEditor::paint(juce::Graphics &g) {
         // The note ruler: Live's piano, the Cs named (C3 is middle C).
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(keyboard);
+        const int blackWidth = keyboard.getWidth() * 3 / 5;
         g.setColour(look::pianoWhite);
         g.fillRect(keyboard);
         g.setFont(look::font(std::min(look::fontSmall, static_cast<float>(keys.keyHeight)), false));
@@ -3485,7 +3486,7 @@ void NoteEditor::paint(juce::Graphics &g) {
             }
             if (blackKey(key)) {
                 g.setColour(look::pianoBlack);
-                g.fillRect(keyboard.getX(), y, keyboard.getWidth() * 3 / 5, keys.keyHeight);
+                g.fillRect(keyboard.getX(), y, blackWidth, keys.keyHeight);
             } else if (keys.isFolded() || key % 12 == 0 || key % 12 == 5) {
                 // The lines between E and F, and between B and C, where two white keys meet.
                 g.setColour(look::pianoLine);
@@ -3500,14 +3501,25 @@ void NoteEditor::paint(juce::Graphics &g) {
             }
             if (sounding) {
                 g.setColour(look::accent);
-                g.fillRect(keyboard.getX(), y + 1, blackKey(key) ? keyboard.getWidth() * 3 / 5 : keyboard.getWidth() - 1,
+                g.fillRect(keyboard.getX(), y + 1, blackKey(key) ? blackWidth : keyboard.getWidth() - 1,
                            std::max(1, keys.keyHeight - 2));
             }
             if ((key % 12 == octaveRoot || keys.isFolded()) && keys.keyHeight >= 9) {
                 const juce::Rectangle<int> name(keyboard.getRight() - 26, y, 24, keys.keyHeight);
                 labels_.push_back(name);
-                g.setColour(blackKey(key) ? look::textBright : look::ink);
-                g.drawText(named(key), name, juce::Justification::centredRight);
+                // A black key ends partway through its right-aligned octave label.
+                const juce::String label(named(key));
+                const auto drawLabel = [&](juce::Rectangle<int> part, juce::Colour colour) {
+                    juce::Graphics::ScopedSaveState saved(g);
+                    if (g.reduceClipRegion(part)) {
+                        g.setColour(colour);
+                        g.drawText(label, name, juce::Justification::centredRight);
+                    }
+                };
+                auto white = keyboard;
+                if (blackKey(key))
+                    drawLabel(white.removeFromLeft(blackWidth), sounding ? look::ink : look::pianoWhite);
+                drawLabel(white, sounding && !blackKey(key) ? look::ink : look::pianoBlack);
             }
         }
         g.setColour(look::outline);

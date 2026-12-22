@@ -471,6 +471,33 @@ in a subshell that exits immediately, so `cl.exe` is still missing afterwards.
 CMake and Ninja also live inside the Visual Studio install rather than on
 `PATH`.
 
+### Compact Debug checks on Windows and Linux
+
+Full Debug is the default for stepping through code. For a smaller local
+check build, use Ninja and CMake 3.25+ on `PATH`. From `adi_daw`, run the
+three commands for your host after fetching the dependencies above.
+
+```bat
+:: Windows, in an x64 Visual Studio developer command prompt
+cmake --preset compact-debug-windows
+cmake --build build-compact-debug-windows --parallel 4
+ctest --test-dir build-compact-debug-windows --parallel 4 --output-on-failure
+```
+
+```bash
+# Linux
+cmake --preset compact-debug-linux
+cmake --build build-compact-debug-linux --parallel 4
+ctest --test-dir build-compact-debug-linux --parallel 4 --output-on-failure
+```
+
+Both presets enable warnings as errors and the acceptance suite. They use
+the hosted CI debug flags. MSVC keeps `/Od /Ob0 /MDd /RTC1` and omits
+symbols and incremental linking. Linux uses `-g1` for C and C++ backtraces.
+Keep these caches separate from full Debug, release and sanitizer builds.
+To put the build elsewhere, pass `-B <dir>` at configure time and use that
+directory for both `--build` and `--test-dir`.
+
 ### Windows, and MSVC with warnings as errors
 
 No CI leg builds MSVC with `/WX`, so win builds it after every merge, and code

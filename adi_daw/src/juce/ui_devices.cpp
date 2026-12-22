@@ -3212,7 +3212,7 @@ juce::PopupMenu DevicePanelView::commands() {
         m.addSeparator();
         m.addItem(std::move(item));
     }
-    if (data && !mixCard_ && data->uid.empty()) {
+    if (data && !mixCard_ && (data->uid.empty() || data->uid == kDrumRackUid)) {
         const auto rack = strip.root.rackMenu(id);
         if (!rack.chains.empty()) m.addSeparator();
         enum class ChainCommand { Save, Info, Color };
@@ -3233,7 +3233,8 @@ juce::PopupMenu DevicePanelView::commands() {
                 }
             };
             juce::PopupMenu menu;
-            if (strip.saveChainPreset)
+            // Chain presets do not yet carry drum mappings.
+            if (strip.saveChainPreset && data->uid != kDrumRackUid)
                 menu.addItem(juce::String::fromUTF8("Save Preset\xe2\x80\xa6"), [apply] { apply(ChainCommand::Save); });
             if (strip.root.hasObjectInfo())
                 menu.addItem("Edit Info Text", [apply] { apply(ChainCommand::Info); });
