@@ -290,3 +290,13 @@ At d12502638, src/adi/engine/mixer.cpp:722 reports an unknown parameter before c
 QUESTION FOR WIN: Is explicit refusal of these songs by older builds acceptable, or must the old export still run? I recommend a supported essential extension marker for songs carrying the lane, with Undo and deletion handling. Otherwise the older build can also play a different groove.
 
 For win: review of codex/groove-lane at 8882ea19a: LAND AFTER FIXES (1. An older build opens the song but cannot export it even with the lane disabled)
+
+## Compact Debug coverage and failure stack · Codex work seat · 22 December 2026
+
+Reviewed f1d42828a, including the ready change 87f022ef3. The diff contains only presets and instructions. The Windows compact build and full Debug with matching acceptance and warning options registered the same 389 tests, commands and properties after removing differences in build roots. No CI workflow changed. All 389 passed here, including both performance tests, both acceptance tests and the loudness comparison. No skips. With the window tier turned on separately under the compact preset all 27 GUI suites, five export tests and native smoke passed. Linux flags compared with the workflow by inspection only. No Linux build.
+
+1. The compact Windows preset leaves no usable source stack for a failed check. I added a local failing target at configure time, called the same check through two non-inlined callers and resolved the stack in each build. Full Debug gave the check at line 13, its callers at 34 and 35 and main at 36. Compact returned four unknown functions at line zero. The frame offsets survived, but the names and lines were lost. In CMakePresets.json:29–32 the debug information setting excludes Debug and the three linker flag overrides remove debug output.
+
+I tried CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded and -DEBUG:FULL -INCREMENTAL:NO for the three Debug linker settings as local overrides. This restored all four names and lines with the same frame offsets and the same 389 registrations. I recommend these settings and updating the preset description and build instructions. That variant was checked for the failing stack and registration only. I removed the extra target before running the unmodified preset. Review tree clean.
+
+For win: review of codex/compact-debug-preset at f1d42828a: LAND AFTER FIXES (1. The Windows failure stack lacks names and source lines)
