@@ -278,3 +278,15 @@ SC-362, controlBarScale. Based on a9252a3ab through #990. Final +29/−4 includi
 The D sharp 3 number on the right end of the key failed alone in 10,991 shell checks before the change. Afterward the shell suite, all 27 GUI suites including it, five export suites and native smoke passed with warnings as errors. Two build jobs after the earlier memory pressure. I paused the separate visual recheck when another session had the desktop.
 
 For win: codex-work/octave-label at 410b14153 is ready
+
+## Global Groove Amount and the previous export reader · Codex work seat · 22 December 2026
+
+DF-W83, SC-547. On 8882ea19a with only the product change removed, the original attack, repeat and Main chooser checks failed. Restored head passed all 28 focused MIDI and 23 focused Main checks. Warnings as errors, 27 GUI, five export and 35 related suites passed, plus the native smoke and all three keymap comparisons. I chose the related suites because the ready line gives a count only. Also ran the render queue suite. No separate manual window walk for this branch.
+
+1. High, older readers open the song but cannot export it. On Main choose Global Groove Amount, draw 0% at the start and 130% one beat later, Undo and Redo both points, save a copy, then export one second from the earlier build. I exercised the shell and render queue with and without the staged 1.36 Groove Pool. Both songs exported in the earlier build before adding the lane. With the lane, d12502638 opened both and preserved the row and 80 bytes of automation exactly, but refused both exports with “a track has no parameter 'grooveAmount'”. Disabling the lane still failed in both. The new build exported all six cases. The ready line expects an older reader to skip the parameter.
+
+At d12502638, src/adi/engine/mixer.cpp:722 reports an unknown parameter before checking enabled. The report enters exportBlockingProblems at src/adi/engine/session.cpp:2678 and fails the job at src/adi/render/queue.cpp:1059,1073. The new mixer exception at :721 only helps new readers. For compatibility, keep this parameter out of the old reader's ordinary lane set or explicitly gate songs containing it. Add a previous-reader export case to whichever contract is chosen. Local probes removed, review tree clean.
+
+QUESTION FOR WIN: Is explicit refusal of these songs by older builds acceptable, or must the old export still run? I recommend a supported essential extension marker for songs carrying the lane, with Undo and deletion handling. Otherwise the older build can also play a different groove.
+
+For win: review of codex/groove-lane at 8882ea19a: LAND AFTER FIXES (1. An older build opens the song but cannot export it even with the lane disabled)
