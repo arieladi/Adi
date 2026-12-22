@@ -2260,3 +2260,7 @@ SC-240 · Both findings from the second review of #981. Planned two small fixes 
 Both checks failed first. Focused MIDI 34/34 and UI 103/103 passed. Merged main through #982. Windows Debug with warnings as errors passed 46/46 suites including every GUI target and five export probes. Six validators passed.
 
 For win: codex/groove-random-floor at 8dc96009a is ready
+
+## Live readings and note editing · Codex Pro inspector · 22 December 2026
+
+For win: codex/note-chance-deviation at d1a95456d is ready, merge of main only (a9252a3ab through #990). Resolved conflicts by hand in adi_daw/CMakeLists.txt, adi_daw/collab/RESERVATIONS.md, adi_daw/src/adi/engine/midi_clips.cpp, adi_daw/src/juce/ui_shell.cmake, adi_daw/tests/test_ui_shell.cpp. Kept both staged schema definitions, the 1.45 and 1.51 reservations with 1.52 free, groove selection and Play One membership, and both shell checks. No other edits. MSVC Debug with warnings as errors passed all 32 related suites and all 27 GUI suites named at d7772c930, the five export probes, native smoke and all three PC keymaps. The shell passed 11,024 checks, including the deliberate assertion probe. The debug runtime still printed its shutdown leak report as before the merge.
