@@ -1249,7 +1249,9 @@ juce::String NoteEditor::reading() const {
     const auto window = ClipWindow::of(*clip);
     const auto begin = window.toArrangement(note->startTicks);
     const auto end = window.toArrangement(note->startTicks + note->durationTicks);
-    auto words = juce::String(named(note->key)) + ", " + position(begin) + " to " + position(end) +
+    auto words = juce::String(named(note->key));
+    if (panel.root.commands().speaks(AppCommands::SpeakExtendedMidiNotes))
+        words += ", " + position(begin) + " to " + position(end) +
                  ", velocity " + juce::String(static_cast<int>(note->velocity));
     if (!note->active) words += ", muted";
     if (selected().size() > 1) words += ", " + juce::String(static_cast<int>(selected().size())) + " selected";
@@ -1299,6 +1301,11 @@ bool NoteEditor::walk(bool sideways, bool forward, bool extend) {
     const auto before = [](const engine::ClipNote &a, const engine::ClipNote &b) {
         return a.startTicks != b.startTicks ? a.startTicks < b.startTicks : a.key != b.key ? a.key < b.key : a.id < b.id;
     };
+    // Growing in the opposite direction starts from the other end of the selection.
+    if (extend && !sideways)
+        for (const auto &n : clip->notes)
+            if (isSelected(n.id) && (forward ? before(*from, n) : before(n, *from)))
+                from = &n;
     const engine::ClipNote *next = nullptr;
     for (const auto &n : clip->notes) {
         if (n.id == from->id || (sideways && n.key != from->key))
@@ -1416,9 +1423,7 @@ bool NoteEditor::rulerKey(const juce::KeyPress &k) {
         return false;
     const auto window = ClipWindow::of(*clip);
     if (picked_ == RulerPart::Loop) {
-        if (mods.isShiftDown() || mods.isAltDown())
-            return true;
-        // As the Arrangement's brace (manual 8.9), on the song's grid.
+        // SC-235: Alt and Shift leave the brace's arrow steps unchanged.
         const auto key = code == juce::KeyPress::leftKey    ? BraceKey::Left
                          : code == juce::KeyPress::rightKey ? BraceKey::Right
                          : code == juce::KeyPress::upKey    ? BraceKey::Up
@@ -2876,10 +2881,12 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             if (code == juce::KeyPress::escapeKey)
                 return true;
         }
-        // Ctrl/Cmd and up or down: the selected notes' velocity by 10; with Shift, by 1.
+        // SC-235: Ctrl/Cmd changes velocity. Adding Shift extends the selection instead.
         if (mods.isCommandDown() && !mods.isAltDown() && anySelected() &&
             (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
-            const int by = (code == juce::KeyPress::upKey ? 1 : -1) * (mods.isShiftDown() ? 1 : 10);
+            if (mods.isShiftDown())
+                return walk(false, code == juce::KeyPress::upKey, true);
+            const int by = code == juce::KeyPress::upKey ? 10 : -10;
             commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return changeVelocities(of, ids, by); }));
             return true;
         }
@@ -3090,8 +3097,45 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             placeMarker(code == juce::KeyPress::homeKey ? window.pos : window.end(), false);
             return true;
         }
-        // Alt and the arrows walk the notes and their edges. The manual's shortcut table gives Alt on
-        // Windows and Option on the Mac; its text says Ctrl on Windows, which the table gives to velocity.
+        // At the measured 69 pixels per beat, a nudge is 1/69 beat. Round the distance once
+        // so a step back restores the original tick, even when the start was off grid.
+        if (sideways && mods.isAltDown() && !mods.isCommandDown() && !mods.isShiftDown()) {
+            const auto pixel = std::max<std::int64_t>(1, std::llround(static_cast<double>(textproj::kPPQ) / time.scale));
+            const auto by = forward ? pixel : -pixel;
+            if (anySelected()) {
+                auto edit = across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                    return moveNotes(of, ids, by, 0);
+                });
+                for (auto &op : edit.ops)
+                    op.label = "Move Notes";
+                if (commit(std::move(edit)))
+                    auditionSelected();
+            } else if (const auto span = timeSelection()) {
+                placeMarker(forward ? span->second : span->first, false);
+            } else {
+                placeMarker(std::clamp<std::int64_t>(insert_.value_or(window.pos) + by, window.pos, window.end()), false);
+            }
+            return true;
+        }
+        if (code == juce::KeyPress::upKey && !anySelected() && !mods.isCommandDown()) {
+            if (mods.isAltDown() && !mods.isShiftDown() && timeSelection())
+                return true;
+            if (mods.isShiftDown() && !mods.isAltDown()) {
+                const auto from = head_.value_or(insert_.value_or(window.pos));
+                std::optional<std::int64_t> next;
+                for (const auto &n : clip->notes) {
+                    const auto start = window.toArrangement(n.startTicks);
+                    if (start > from && start <= window.end() && (!next || start < *next))
+                        next = start;
+                }
+                if (next) {
+                    if (!insert_)
+                        insert_ = window.pos;
+                    placeMarker(*next, true);
+                }
+                return true;
+            }
+        }
         if (mods.isAltDown() && !mods.isCommandDown() && (sideways || upDown))
             return walk(sideways, forward, mods.isShiftDown());
         // With no note selected, left and right move the insert marker by the grid; with Shift they
@@ -3417,6 +3461,7 @@ void NoteEditor::paint(juce::Graphics &g) {
         // The note ruler: Live's piano, the Cs named (C3 is middle C).
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(keyboard);
+        const int blackWidth = keyboard.getWidth() * 3 / 5;
         g.setColour(look::pianoWhite);
         g.fillRect(keyboard);
         g.setFont(look::font(std::min(look::fontSmall, static_cast<float>(keys.keyHeight)), false));
@@ -3441,7 +3486,7 @@ void NoteEditor::paint(juce::Graphics &g) {
             }
             if (blackKey(key)) {
                 g.setColour(look::pianoBlack);
-                g.fillRect(keyboard.getX(), y, keyboard.getWidth() * 3 / 5, keys.keyHeight);
+                g.fillRect(keyboard.getX(), y, blackWidth, keys.keyHeight);
             } else if (keys.isFolded() || key % 12 == 0 || key % 12 == 5) {
                 // The lines between E and F, and between B and C, where two white keys meet.
                 g.setColour(look::pianoLine);
@@ -3456,14 +3501,25 @@ void NoteEditor::paint(juce::Graphics &g) {
             }
             if (sounding) {
                 g.setColour(look::accent);
-                g.fillRect(keyboard.getX(), y + 1, blackKey(key) ? keyboard.getWidth() * 3 / 5 : keyboard.getWidth() - 1,
+                g.fillRect(keyboard.getX(), y + 1, blackKey(key) ? blackWidth : keyboard.getWidth() - 1,
                            std::max(1, keys.keyHeight - 2));
             }
             if ((key % 12 == octaveRoot || keys.isFolded()) && keys.keyHeight >= 9) {
                 const juce::Rectangle<int> name(keyboard.getRight() - 26, y, 24, keys.keyHeight);
                 labels_.push_back(name);
-                g.setColour(blackKey(key) ? look::textBright : look::ink);
-                g.drawText(named(key), name, juce::Justification::centredRight);
+                // A black key ends partway through its right-aligned octave label.
+                const juce::String label(named(key));
+                const auto drawLabel = [&](juce::Rectangle<int> part, juce::Colour colour) {
+                    juce::Graphics::ScopedSaveState saved(g);
+                    if (g.reduceClipRegion(part)) {
+                        g.setColour(colour);
+                        g.drawText(label, name, juce::Justification::centredRight);
+                    }
+                };
+                auto white = keyboard;
+                if (blackKey(key))
+                    drawLabel(white.removeFromLeft(blackWidth), sounding ? look::ink : look::pianoWhite);
+                drawLabel(white, sounding && !blackKey(key) ? look::ink : look::pianoBlack);
             }
         }
         g.setColour(look::outline);

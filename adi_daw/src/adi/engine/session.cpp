@@ -49,8 +49,6 @@
 namespace adi::engine {
 namespace {
 
-// Preserve playback with Monitor Off until the overlap behavior is measured (R45).
-constexpr bool kMonitorOffMutesPreviousTake = false;
 constexpr std::size_t kMaximumStoredLaunchTracks = 1024;
 constexpr double kMetronomeNominalAmplitude = 0.8;
 constexpr double kMetronomeCeilingKnee = 0.95;
@@ -309,7 +307,7 @@ struct Session::RackNodes {
     struct Branch {
         std::shared_ptr<RackActivity> activity = std::make_shared<RackActivity>();
         RackGate gate{*activity};
-        StripNode strip{EventFlow::Stop, activity.get(), &gate.choke};
+        StripNode strip{EventFlow::Stop, activity.get()};
     };
     // Instrument chains receive the note stream, without a hybrid track's clip audio.
     struct NotesOnly final : Node {
@@ -759,8 +757,16 @@ std::optional<RackPlacement> Session::rackPlacement(const Node& stage, const Dev
             branch.drumReturn = chain->drum->isReturn;
             branch.sends = chain->drumSends;
         }
+        bool needsChoke = row->rackKind == "drum" && chain->drum && chain->drum->choke && !branch.drumReturn;
         for (const auto* device : layout.devices(chain->id)) {
-            if (auto* node = deviceStage(*device, layout)) branch.devices.push_back(node);
+            if (auto* node = deviceStage(*device, layout)) {
+                branch.devices.push_back(node);
+                // The first note consumer is the voice, including an instrument rack.
+                if (needsChoke && node->eventFlowAfterBypass(false) == EventFlow::Consume) {
+                    branch.devices.push_back(&nodes.gate.choke);
+                    needsChoke = false;
+                }
+            }
             if (!device->isRack) {
                 const auto* entry = entryFor(device->id);
                 if (!entry || entry->retired || entry->placeholder || !devices_.deviceAt(entry->hostIndex).loaded())
@@ -1786,7 +1792,9 @@ void Session::prepareInputMonitors(TimingView& timing, const rows::Model& model,
         const bool armed = recordArmed(track);
         const bool armedAuto = track.monitorMode == 2 && armed;
         const bool armedOff = track.monitorMode == 0 && armed;
-        if (armedAuto || (armedOff && kMonitorOffMutesPreviousTake))
+        // SC-245: suppress the old clip only over the captured samples.
+        // Monitor Off never adds the live input, even inside the punch.
+        if (armedAuto || armedOff)
             clips.muteWhileRecording(track.id, recordingAudioTracks_);
         if (!inputOnly && !armedAuto) continue;
         const auto binding = monitorInputs_.find(track.id);
@@ -2500,7 +2508,7 @@ bool Session::rebuild() {
                 return false;
             }
         } else {
-            primeWhilePlaying(*nextClips, *timing);
+            primeWhilePlaying(nextClips, *timing);
         }
     }
     timing->protectExternalSessionAudio = primeExternalAt_.has_value() && !timing->preparedScene;
@@ -2572,7 +2580,7 @@ bool Session::rebuild() {
         const auto eventPath = eventPathFor(model_, *timing);
         auto nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
                                               eventPath, clipNoteExpressions(*clipProject_),
-                                              spec_.performanceState && !spec_.exporting);
+                                              spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_));
         if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
         midi_ = std::move(nextMidi);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
@@ -2874,7 +2882,6 @@ bool Session::readPlayback(const Store &store) {
         });
         playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
         clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
-        projectMidiGrooves(*clipProject_, playbackModel_);
         if (read) read->commit();
         return true;
     } catch (const std::exception &e) {
@@ -3425,7 +3432,8 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
             authoredNotes = candidate.notes;
         }
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
-            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected);
+            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected,
+            &clipGrooves(*clipProject_));
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.
@@ -4538,6 +4546,7 @@ bool Session::overrideDeviceAutomation(std::int64_t deviceId, const std::string&
 }
 
 bool Session::tick(std::int64_t nowMs) {
+    retryReaderSwap();
     if(presentationPending_ && cueMonitor_.publish(cueSettings_,spec_.sampleRate,spec_.maxFrames,spec_.channels,spec_.performanceState,graph_.currentGraph())) {
         presentationPending_=false;error_.clear();
     }
@@ -4849,6 +4858,7 @@ void Session::TimingView::collectRetiredSources() const noexcept {
 bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const noexcept {
     const auto* previous = dynamic_cast<const TimingView*>(before);
     if (!previous || previous->session != session) return true;
+    if (readerSwap && readerSwap->awaitingPrime()) return false;
     const auto playing = session->transport_.playing();
     const auto position = session->transport_.position();
     const auto protectExternal = playing && protectExternalSessionAudio;
@@ -4863,6 +4873,13 @@ bool Session::TimingView::readyToAdopt(const GraphTransportState* before) const 
         driver->dropsRunningProtectedAudio(*previous->launchAudio,launchAudio.get(),
             position,protectExternal,protectPinned);
     if (dropped && (playing || preparedPinnedRestart || samePausedTempo(*previous))) return false;
+    // The playhead may have moved since the owner's last prime. Ask the
+    // worker for the actual next block before relinquishing the old graph.
+    if (playing && checkReplacement && compatibleFormat && previous->spec.precision == spec.precision) {
+        auto requested = session->transport_;
+        (void)projectLoop(requested);
+        if (!sourceReadiness(requested, spec.maxFrames, true)) return false;
+    }
     if (playing && delayedSourceReadiness && previous->authoredPerformanceTempo &&
         previous->tempoRevision != tempoRevision && compatibleFormat &&
         previous->spec.precision == spec.precision && previous->spec.delayCompensation == spec.delayCompensation) {
@@ -4928,29 +4945,61 @@ bool Session::readDriverClock(DriverClock& result) const noexcept {
 // Live: an edit committed during playback never interrupts it (walk-A A21). Every new
 // generation's readers start cold, so while the driver plays, read the pages at its
 // playhead (and the loop head) before the graph is published; priming waits for the
-// two pages of look-ahead too. A timeout publishes anyway: the readers catch up.
+// two pages of look-ahead too. On timeout the driver keeps the previous
+// generation while the owner retries the latest replacement on tick.
 // Stopped, the pages at the playhead are read too, where Play starts (walk-B B12): Space
 // commits `transport.play` before it posts Play, and the generation that commit builds
 // while stopped could be published just after the driver started, cold, so the second
 // block of playback was silent. Only while a driver runs: with no device nothing plays.
-// An unfinished Warp render must not hold the owner here. Prime the other
-// sources and post the Warp page requests so its worker can join when ready.
-void Session::primeWhilePlaying(ClipPlayback& clips, const TimingView& timing) {
+// An unfinished Warp render must not hold the owner here. Start its worker
+// and prime ordinary sources as before, then check the complete replacement.
+void Session::primeWhilePlaying(const std::shared_ptr<ClipPlayback>& clips, TimingView& timing) {
+    using namespace std::chrono_literals;
+    if (driverClockSequence_.load() == 0) return;
+    const auto* previous = dynamic_cast<const TimingView*>(graph_.adoptedTransportState());
+    timing.checkReplacement = previous && previous->session == this && previous->sampleRate == timing.sampleRate &&
+        previous->spec.channels == timing.spec.channels && previous->spec.maxFrames == timing.spec.maxFrames &&
+        previous->spec.precision == timing.spec.precision && !timing.spec.offline && !timing.spec.exporting &&
+        !timing.spec.synchronousClipReads;
     DriverClock clock;
-    if (driverClockSequence_.load() == 0 || !readDriverClock(clock)) return;
+    if (readDriverClock(clock)) {
+        const bool primed = primePlayingPages(*clips, timing, clock, 100ms, false);
+        if (!clock.playing || !timing.checkReplacement ||
+            (primed && primePlayingPages(*clips, timing, clock, 0ms, true))) return;
+    }
+    if (timing.checkReplacement) {
+        timing.readerSwap = clips;
+        clips->setAwaitingPrime(true);
+    }
+}
+
+bool Session::primePlayingPages(ClipPlayback& clips, const TimingView& timing, const DriverClock& clock,
+                                std::chrono::milliseconds timeout, bool includeWarp) {
     Transport requested;
     requested.locate(clock.sample);
     if (timing.settings.hasLoop && !clock.selectionPlayback)
         requested.loop(timing.loopBegin, timing.loopEnd, timing.settings.loopEnabled);
     requested.play();
-    constexpr auto timeout = std::chrono::milliseconds(100);
-    if (!requested.looping()) {
-        (void)clips.primeAt(requested, timeout, false);
-        return;
-    }
+    if (!requested.looping()) return clips.primeAt(requested, timeout, includeWarp);
     Transport loopHead = requested;
     loopHead.locate(timing.loopBegin);
-    (void)clips.primeAt(requested, loopHead, timeout, false);
+    return clips.primeAt(requested, loopHead, timeout, includeWarp);
+}
+
+void Session::retryReaderSwap() {
+    // The retry belongs to the current publication only. A newer edit or
+    // Undo supersedes it without a queued callback for the obsolete graph.
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    if (!timing || !timing->readerSwap) return;
+    auto& swap = *timing->readerSwap;
+    if (!swap.awaitingPrime()) return;
+    DriverClock clock;
+    if (!readDriverClock(clock)) return;
+    // Terminal errors are reported through the session's normal diagnostics.
+    // They must not leave the entire song playing an obsolete edit forever.
+    if (!clock.playing || swap.readErrors() != 0 ||
+        primePlayingPages(swap, *timing, clock, std::chrono::milliseconds(0), true))
+        swap.setAwaitingPrime(false);
 }
 
 Session::RenderBlock::RenderBlock(Session& session) noexcept

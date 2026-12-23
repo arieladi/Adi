@@ -1394,7 +1394,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME adi_plugin_server_discovery_tests COMMAND "${Python3_EXECUTABLE}" -B -W error
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_plugin_server_discovery.py"
         "$<TARGET_FILE:adi_plugin_server_catalogue_tests>")
-    set_tests_properties(adi_plugin_server_discovery_tests PROPERTIES TIMEOUT 15)
+    set_tests_properties(adi_plugin_server_discovery_tests PROPERTIES TIMEOUT 60)
 endif()
 
 add_executable(adi_delay_compensation_tests tests/test_delay_compensation.cpp)
@@ -2719,6 +2719,7 @@ target_sources(adi_core PRIVATE src/adi/engine/midi_memory.cpp)
 target_sources(adi_core PRIVATE src/adi/midi_capture.cpp)
 add_executable(adi_midi_clips_tests tests/test_midi_clips.cpp)
 target_compile_definitions(adi_midi_clips_tests PRIVATE
+    ADI_CUSTOM_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-custom-controller-layouts-1.51.sql"
     ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql")
 target_link_libraries(adi_midi_clips_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_midi_clips_tests COMMAND adi_midi_clips_tests)

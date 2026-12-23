@@ -180,6 +180,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // Stopped export holds the owner gate while awaiting Stop. Wait for the
     // driver's acknowledgement before capturing the device state and pinning.
     bool beginExport();
+    bool exportTransportStopped() const noexcept;
     bool exportReady() const noexcept;
     [[nodiscard]] std::shared_ptr<render::HeavyJobLease> exportLease() const noexcept { return exportLease_; }
     bool captureExportState();
@@ -384,7 +385,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // A drop below the tracks passes track 0 and creates and selects the appropriate track.
     // The catalogue's refusals (an unavailable device, a missing track) come back in `error()`.
     bool insertBuiltin(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
-                       const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false);
+                       const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false, bool newInstrumentTrack = false);
     bool insertPlugin(const rows::PluginRef &, std::int64_t track,
                       std::optional<std::int64_t> before = {}, const PluginInsertOptions& = {});
     // A plug-in the user loads from the Browser or the Stack's menu, as Live loads one (walk-A A26,
@@ -392,7 +393,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     // silence any other track) and takes the place of the track's instrument, in the same undo step.
     // An effect loads as `insertPlugin` places it.
     bool loadPlugin(const rows::PluginRef &, std::int64_t track, std::optional<std::int64_t> before = {},
-                    const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false);
+                    const RecordingDefaults *defaults = nullptr, bool exclusiveArm = false, bool newInstrumentTrack = false);
     bool saveDevicePreset(const DevicePanelData &, const std::filesystem::path &library,
                           const std::string &name, std::filesystem::path &saved);
     bool saveChainPreset(const DevicePanelData &rack, std::int64_t chain, const std::filesystem::path &library,
@@ -613,7 +614,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool closeAutomationWrites(std::optional<std::int64_t> deviceId = {});
     bool commitAutomation(std::vector<AutomationPass>,std::vector<OpRequest> requests={});
     std::optional<AutomationPass> prepareParameterAutomation(std::int64_t,const device::ParamDescriptor&,
-                                                            double before,double after);
+                                                            double before,std::optional<double> after);
     void suspendParameterAutomation(AutomationPass&);
     bool observeNativeAutomation(std::int64_t,const device::ParamDescriptor&,engine::ParamEventKind,double before,double after,
                                  const std::shared_ptr<const gesture::OwnerToken>&);
@@ -622,6 +623,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool commitParameterAutomation(std::int64_t,const std::string&);
     std::vector<AutomationPass> mixerWrites_, nativeWrites_;
     std::map<std::pair<std::int64_t,std::string>,AutomationPass> parameterWrites_;
+    struct StoppedPair {
+        std::weak_ptr<const gesture::OwnerToken> owner;
+        engine::DeviceRuntimeToken device;
+        std::int64_t id;
+        std::string first, second;
+    };
+    std::vector<StoppedPair> stoppedPairs_;
     [[nodiscard]] device::DeviceInstance* limiterReductionTarget(
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     void refreshLimiterReductionSources();
