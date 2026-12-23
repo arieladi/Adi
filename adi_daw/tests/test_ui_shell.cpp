@@ -7147,11 +7147,16 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
         sibling.frame();
         check(other && other->getToggleState(), "SC-305: the open second window follows the switch change");
     }
+    // The switch is off at the song edit and turned on after the session follows it,
+    // so only Take Snapshot can write it.
+    toggle->setToggleState(false, juce::dontSendNotification);
+    toggle->onClick();
     OpRequest mute;
     mute.opType = "chain.setMute";
     mute.payload = {{"id",79},{"muted",true}};
-    // Not yet followed by the session, so Take Snapshot writes the switch itself.
-    const bool edited = document->ops().submit(std::move(mute)).ok;
+    const bool edited = document->ops().submit(std::move(mute)).ok && document->synchronise();
+    toggle->setToggleState(true, juce::dontSendNotification);
+    toggle->onClick();
     const auto after = History(document->store()).head();
     const auto digest = digestProject(document->store()).text;
     const auto saved = [&] {
@@ -7268,6 +7273,21 @@ void rackAutoSelectFollowsSong(const std::filesystem::path &dir) {
     check(document && document->store().db().execAndGet("SELECT name FROM tracks WHERE id=2").getString() ==
                           "Reopened" && document->views().rackAutoSelect().enabled(91, false),
           "SC-305: reopening without Take Snapshot keeps both the edit and Auto Select");
+    if (!document) return;
+
+    // An edit the session has followed, then a toggle, then Take Snapshot.
+    check(edit("track.rename", {{"id", 2}, {"name", "Toggled after"}}) && document->synchronise() &&
+              saved(91) == true,
+          "SC-305: an edit before turning Auto Select off");
+    document->views().rackAutoSelect().set(91, false);
+    check(document->synchronise() && document->takeSnapshot("Toggled after", 1'700'000'200'000'000, 0).ok &&
+              document->synchronise() && saved(91) == false,
+          "SC-305: Take Snapshot saves a switch changed after the last song edit");
+    document->flushDailyHistory();
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document && !document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: reopening keeps a switch saved by Take Snapshot after the last song edit");
 }
 
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {

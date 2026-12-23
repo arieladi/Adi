@@ -738,7 +738,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
-    if (!store_->readOnly()) rackSettingsHead_ = History(*store_).head();
+    if (!store_->readOnly()) rackSettingsHead_ = rackFollowHead_ = History(*store_).head();
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -1329,7 +1329,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
     std::string refreshError;
     try {
-        rackSettingsHead_ = History(*store_).head();
+        rackSettingsHead_ = rackFollowHead_ = History(*store_).head();
         watchProjectWrites();
         view_.refresh(*store_, session_.overriddenLanes());
         if (!synchronise()) refreshError = error_;
@@ -1678,14 +1678,14 @@ void ProjectDocument::followRackAutoSelect() {
         auto &switches = views_.rackAutoSelect();
         switches.merge(store_->db());
         const auto head = History(*store_).head();
-        if (head == rackSettingsHead_)
+        if (head == rackFollowHead_)
             return;
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         const auto before = sqlite3_total_changes64(database);
         SQLite::Transaction transaction(store_->db());
         switches.write(store_->db());
         transaction.commit();
-        rackSettingsHead_ = head;
+        rackFollowHead_ = head;
         const auto written = sqlite3_total_changes64(database) - before;
         if (viewWasCurrent && written > 0)
             view_.acknowledgeAdvisoryWrite(*store_, written);

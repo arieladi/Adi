@@ -667,7 +667,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     void watchProjectWrites();
     void pollProjectWrites();
     ViewStateStore views_;
-    std::optional<std::int64_t> rackSettingsHead_;
+    // Take Snapshot and the song-edit follow each keep their own head, so a
+    // switch changed after the last edit still reaches the next Take Snapshot.
+    std::optional<std::int64_t> rackSettingsHead_, rackFollowHead_;
     std::optional<std::uint64_t> rackSettingsGeneration_;
     SessionState sessionState_;
     engine::Session session_;
