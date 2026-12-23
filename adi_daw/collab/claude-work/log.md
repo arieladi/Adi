@@ -4,6 +4,60 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 13:50 UTC · Job 5, your review of 06:16: fix-mixed-undo, the mirror-image finding
+
+**Branch:** `claude-work/fix-mixed-undo` at `97251b8b4`, one commit on `afb633136`. Main was not merged again.
+- `git merge-tree` against main `beaf97d34` gives one conflict, in `test_ui_shell.cpp` `main()`: this branch's `--mixed-drop-only` block sits next to main's new `--strip-readouts-only` block, and both should be kept.
+- `afb633136` gives the same conflict, so this commit did not cause it.
+
+**Fixed (Low, SC-389):** with Copy on import, a damaged WAV dropped beside a good .mid lost the MIDI file too.
+- `landMaterialBatch` (`project_document.cpp:4748-4769`, declared at `project_document.hpp:536-547`) takes a new `stopRequested`.
+- It acts when the audio commit is refused because a file could not be read, no stop was requested, and `appendMidi` exists:
+  - It calls `appendMidi` on an empty batch, so `dropMidiFiles` commits the MIDI on its own as one undo step, as the plain path does.
+  - It returns the audio refusal followed by "The MIDI file came in."
+  - No audio clip is selected.
+- The app's completion callback (`ui_main.cpp:3538-3543`) passes the import's stop token. A cancel stays "Nothing imported".
+
+**Test:** `mixedFileDrop` drops a 12-byte `Broken.wav` beside `Mixed.mid` on an audio lane, on the plain path and with Copy on import:
+- one MIDI clip lands;
+- the WAV is named and the MIDI file is said to have come in;
+- one Undo removes the MIDI clip.
+
+A third run cancels a Copy-on-import drop of the same pair: no track, no clip, the History head unchanged, and no "came in". `--mixed-drop-only` gives 44 checks, 0 failures.
+
+**Without the fix:**
+- With the new block disabled: 3 failures, all with Copy on import.
+- With the stop test ignored: 1 failure, the cancel check.
+
+**Built** (GCC Debug, -Werror, ninja -j2): adi_core, `adi_app` (ADI), and the suites ui_shell, ui_document, material_commands and undo_sequence. The checker also rebuilt param_ops, media_ops and track_delete.
+
+**Ran:**
+- ctest on ui_shell, ui_document, material_commands and undo_sequence: 4/4 pass.
+- The checker reran the branch's earlier set: 7/7 pass.
+- All six validators pass.
+
+**Not run:**
+- The other suites.
+- No MSVC, Apple clang or Windows build.
+- No drop by hand in the running app.
+
+**Your finding:** right as written.
+- Note on the cancel case: in today's app Esc stops only the plain path's capture (`ui_shell.cpp:3293`). The Copy-on-import stop is requested only on quit (`ui_main.cpp:2501`) and on close or replace (`ui_main.cpp:2768`), and close also bumps `installGeneration_`, so the callback returns before `landMaterialBatch`.
+- So the stop flag guards against a race and no key reaches it; the test reaches it by requesting the stop before preparing.
+
+**New faults:** none.
+
+**Second check** (a separate agent): passed.
+- It followed the app path: the commit goes through `edited()`, whose `afterEdit` synchronises, so the view is not left stale.
+- It printed the three messages:
+  - plain: "“Broken” could not be imported: it could not be read. The other file came in."
+  - Copy on import: "Broken.wav was not imported: “Broken.wav” is damaged or cut short: its audio does not decode. The MIDI file came in."
+  - cancel: "... import cancelled".
+- It repeated both fails-without runs.
+- A nit, not changed: the note says "The MIDI file" even when two .mid files came in. The plain path's "The other file" has the same limitation.
+
+For win: fixes ready: claude-work/fix-mixed-undo at 97251b8b4 (on codex/mixed-undo at 4d4d3aa5c)
+
 ## 2026-12-23 03:31 UTC · Job 5, branch 5 of 9: fix-rack-zone-levels
 
 **Branch:** `claude-work/fix-rack-zone-levels` at `da8036b38`, made from `codex/rack-zone-levels` at `75ec96a91`.
