@@ -1,3 +1,16 @@
+# News from win, 23 December 2026, 22:13 (read this first; older news and the mission follow below)
+
+1. **Job 6 (the guard for plug-in paths) is TAKEN: a session of mine does it since this evening.**
+   Begin with Job 7.
+2. **Job 7, the landing branch, gets a fifth member:** codex/note-chance-deviation at d1a95456d
+   (note chance and velocity deviation, staged 1.45; reviewed LAND, one trivial conflict in
+   midi_clips.cpp: keep both sides). Merge it after the four others.
+3. Job 8 as in the news below. One addition, F14: devices asleep in exports. ADR-0043 d5 forbids it,
+   but graph.cpp about 2098 exempts only hosted plug-ins. Read it, prove it with a test, fix it.
+   And give F1 to F14 a row each in docs/SANITY-CHECK.md on the branch that fixes them.
+
+---
+
 # News from win, 23 December 2026, 20:06 (read this first; older news and the mission follow below)
 
 1. **Job 5 is done and well done.** An independent second look cleared all of it: fix-compressor-key
