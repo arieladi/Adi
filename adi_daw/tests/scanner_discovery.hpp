@@ -448,7 +448,16 @@ inline void strangersHints() {
     else {
         expect(opens("clap",clap,text(song/"alias"/"inside.clap"),true,error),"a link that ends inside the user's folder loads");
         expect(!opens("clap",clap,text(plugins/"way-out"/"stranger.clap"),true,error) && untouched(stranger),"a link that leads out is refused");
-        fs::remove(song/"alias");fs::remove(plugins/"way-out");
+        // A VST3 is scanned as the real path the guard gave, under the name the song saved.
+        const auto aliasVst3=song/"alias"/fixture.filename();
+        expect(opens("vst3",uidOf(aliasVst3),text(aliasVst3),true,error) && probed(insideVst3),
+            "a VST3 by a link that ends inside the user's folder loads");
+        const auto disguised=plugins/"disguised.vst3";
+        if(fs::is_directory(inside))fs::create_directory_symlink(inside,disguised,link);else fs::create_symlink(inside,disguised,link);
+        const auto before=pids(inside);
+        expect(!link && !opens("vst3",uidOf(disguised),text(disguised),true,error) && pids(inside).child==before.child &&
+            pids(inside).parent==before.parent,"a link named like a VST3 to a module that is none is not scanned as one");
+        fs::remove(song/"alias");fs::remove(plugins/"way-out");fs::remove(disguised);
     }
 #if defined(_WIN32)
     auto upper=text(inside);for(char& ch:upper)if(ch>='a' && ch<='z')ch=static_cast<char>(ch-'a'+'A');

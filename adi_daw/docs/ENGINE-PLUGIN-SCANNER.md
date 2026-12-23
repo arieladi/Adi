@@ -12,9 +12,14 @@ and probing or loading what it names runs it. `scan::usablePluginHint`
 (`adi/plugin_hint.hpp`) is the only way from such a path to the scanner or a
 host: the real path, links and junctions resolved, must lie inside a plug-in
 folder the user configured or a standard one, by whole path parts. A share, a
-device path or a mapped drive is refused before it is touched, unless it is
-written inside a folder the user configured. A refused path is an ordinary
-missing plug-in, and the project's row is kept as it is.
+device path or a mapped drive, or a link that leads to one, is refused before
+it is touched, unless it is written without dots inside a share the user
+configured. The guard walks the path as the system will, link by link, and
+judges each step by its text before reading it: dots, relative links, the
+automounter's folders in any letter case, a Windows link to a device path and a
+substituted drive's whole folder. A link inside a plug-in folder on this
+computer is walked like any other. A refused path is an ordinary missing
+plug-in, and the project's row is kept as it is.
 
 `scan::Scanner::open(Config,error)` opens the shared version-3 PluginRegistry.
 Config defaults to appdata's registry and an `adi_plugin_scanner[.exe]` beside

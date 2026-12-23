@@ -507,28 +507,33 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceR
     // path (a symlink or dots): the identity stays the project's, the plug-in loads from the real bundle.
     std::unique_ptr<juce::PluginDescription> module;
     const auto hint = juce::String::fromUTF8(ref.pathHint.c_str());
-    const bool absoluteHint = juce::File::isAbsolutePath(hint);
-    bool knownHint = !found && absoluteHint &&
-        known_->getTypeForFile(juce::File(hint).getFullPathName()) != nullptr;
-    // Asked about the exact spelling the scanner is given below, and before anything touches the path.
+    // The guard reads the saved text before anything else does. juce::File reads a path its own way (a user's
+    // home, the current drive, dots), so it is given only a path the guard took.
     std::optional<std::filesystem::path> installedHint;
-    if(!found && absoluteHint) {
-        const auto original=juce::File(hint).getFullPathName();
-        installedHint=usableHint(original.toStdString());
-        if(installedHint) {
-            const auto path=installedHint->u8string();const auto canonicalText=juce::String::fromUTF8(
-                reinterpret_cast<const char*>(path.c_str()));
-            for(const auto& description:known_->getTypes())if(description.fileOrIdentifier==canonicalText) {
-                knownHint=true;
-                auto projected=description;projected.fileOrIdentifier=original;
-                if(projected.createIdentifierString()==uid) {
-                    found=std::make_unique<juce::PluginDescription>(std::move(projected));
-                    module=std::make_unique<juce::PluginDescription>(description);
-                    break;
-                }
+    if(!found)installedHint=usableHint(ref.pathHint);
+    const auto original=installedHint ? juce::File(hint).getFullPathName() : hint;
+    juce::String canonicalText;
+    if(installedHint) {
+        const auto path=installedHint->u8string();
+        canonicalText=juce::String::fromUTF8(reinterpret_cast<const char*>(path.c_str()));
+    }
+    bool knownHint = !found && juce::File::isAbsolutePath(hint) && known_->getTypeForFile(original) != nullptr;
+    // A catalogue's plug-in, or one scanned below, by its real path is the song's under the name the song saved.
+    // True when `catalog` has the real path at all.
+    const auto projectOntoSaved=[&](const juce::KnownPluginList& catalog) {
+        bool listed=false;
+        for(const auto& description:catalog.getTypes())if(description.fileOrIdentifier==canonicalText) {
+            listed=true;
+            auto projected=description;projected.fileOrIdentifier=original;
+            if(projected.createIdentifierString()==uid) {
+                found=std::make_unique<juce::PluginDescription>(std::move(projected));
+                module=std::make_unique<juce::PluginDescription>(description);
+                break;
             }
         }
-    }
+        return listed;
+    };
+    if(installedHint && projectOntoSaved(*known_))knownHint=true;
     // SC-324: JUCE's identifier string carries a hash of the module's full path, so a project saved on
     // another computer, or before the plug-in moved to another folder, names a path this catalogue does
     // not have. As Live finds a plug-in by its own ID wherever it is installed, the catalogue's plug-in of
@@ -546,9 +551,9 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceR
     // A completed discovery job owns the Browser catalogue. A project's
     // explicit path can still discover exactly one installed module when the
     // job has finished, using the same isolated helper and registry checks.
-    if (!found && !cacheOnly_ && !discoveryJob_ && installedHint && juce::File(hint).hasFileExtension("vst3")) {
+    if (!found && !cacheOnly_ && !discoveryJob_ && installedHint && juce::File(canonicalText).hasFileExtension("vst3")) {
         juce::KnownPluginList types;
-        const auto report=vst3_.scanFile(hint,types,scanConfig_);
+        const auto report=vst3_.scanFile(canonicalText,types,scanConfig_);
         if(!report.complete || !report.failures.empty()) {
             err=report.failures.empty()?"VST3 path-hint scan incomplete":report.failures.front().error;
             if(!report.complete && publishedCatalogue_) {
@@ -563,6 +568,7 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceR
         }
         for (const auto& description : types.getTypes()) known_->addType(description);
         found = find(types);
+        if(!found)projectOntoSaved(types);
     }
     if (!found && !knownHint && !cacheOnly_ && !managedDiscovery_ && !scanned_ && !publishedCatalogue_) {
         scan();
