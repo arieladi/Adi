@@ -4,6 +4,52 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 17:09 UTC · Job 5, branch 9 of 9: fix-compressor-key
+
+**Branch:** `claude-work/fix-compressor-key` at `0d0376a80`, made from `codex/compressor-key` at `44fb9bda9`. It sits on the browser dynamics stack: `codex/browser-limiter` is inside it.
+
+**Merged:**
+1. **Main at `f58441b75`** (merge `477ad62b9`). The one conflict is the one you named, in `ui_devices.cpp`, against the hosted X-Y pad. Its four hunks each keep both sides:
+   - `present()` runs `presentCompressorKey`, then main's X-Y sync, finish and resize.
+   - `widthFor()` adds both the key width and the X-Y width.
+   - `resized()` places the key buttons, then lays out the X-Y pad.
+   - Each parameter column starts after the rail, the key space and the X-Y width.
+   - The two never show together: the key needs the built-in Compressor, and the pad needs a hosted plug-in with axes (`parameter_feed.cpp:171`).
+2. **`claude-work/fix-browser-dynamics` at `9db7a248f`** (merge `0d0376a80`, done by me after both branches were ready). The two branches conflicted in the Compressor's detector (`live_compressor.cpp`), so landing them in order would have stopped there.
+   - In the resolution, the key's trigger feeds the detector, and the RMS power and Lin level run in every mode, as the dynamics fix asks.
+   - With the key branch's side of the hunk alone, the dynamics mode-switch checks fail (47 checks, 4 failures). With the resolution: 47 checks, 0 failures.
+   - **So this branch now carries the dynamics fixes; land it after, or instead of, `fix-browser-dynamics`.**
+   - `git merge-tree` against main `d4fdc8404` is clean.
+
+**Fixed: the built-in sidechain key** (`builtin_host.cpp:411-415`) was offered to every four-input built-in.
+- I chose to limit it to the Compressor. Main gives no built-in a sidechain key: `builtin_host.cpp` on main has no `sidechainInputChannels` override. So Auto Filter, Multiband Dynamics and Vocoder have no key on main.
+- `sidechainInputChannels()` now returns 2 only for `org.adidaw.builtin.compressor`.
+- **Test:** `compressorKey` in `test_builtin_devices.cpp` loads Auto Filter, Multiband Dynamics and Vocoder. For each it checks "SC-293: other four-input built-ins offer no device key" (no key channels, and `configureSidechain(true)` is refused).
+- **Without the fix:** 664 checks, 3 failures, one per device. With it: 664 checks, 0 failures.
+
+**Built** (GCC Debug, -Werror, ninja -j2):
+- On the fix: a full build of every target (459/459, ending with the ADI link).
+- On the dynamics merge: `adi_app` (ADI) and the suites live_compressor, glue_compressor, live_limiter, builtin_devices, device_key_routes, pd_native_devices and dsp.
+
+**Ran:**
+- On the fix: builtin_devices, device_key_routes, live_compressor, pd_native_devices, ui_mix_functions, ui_shell and ui_appearance_settings pass.
+- On the merge: the 7 DSP and device suites pass (builtin_devices 686/0, live_compressor 47/0).
+- All six validators pass.
+
+**Not run:**
+- The full ctest set.
+- The UI suites on the dynamics merge; that merge changes only DSP cores and their tests.
+- No MSVC, Apple clang or Windows build.
+
+**Wrong findings:** none. **New faults:** none. Makeup turning off under Sidechain is Live 12's own behaviour, as your note says.
+
+**Second check** (a separate agent, on `668393c1b` before the dynamics merge): passed.
+- It repeated the 3 failures.
+- It confirmed the `ui_devices.cpp` merge with `--remerge-diff`, and that `info_.uid` is a `string_view`, so the uid is compared as text.
+- I did the dynamics merge myself afterwards, and its proof is the revert run above.
+
+For win: fixes ready: claude-work/fix-compressor-key at 0d0376a80 (on codex/compressor-key at 44fb9bda9; includes claude-work/fix-browser-dynamics at 9db7a248f)
+
 ## 2026-12-23 17:01 UTC · Job 5, branch 8 of 9: fix-browser-dynamics (Compressor, Glue Compressor, Limiter, Gate)
 
 **Branch:** `claude-work/fix-browser-dynamics` at `9db7a248f`, made from `codex/browser-limiter` at `b498deb6a`. It carries the whole SC-88 stack: browser-compressor, browser-glue-compressor, browser-gate and browser-limiter.
