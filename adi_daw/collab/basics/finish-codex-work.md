@@ -390,3 +390,13 @@ SC-161, real window on main beaf97d34 in a fresh test profile. I opened a plain 
 File > New Project opened Untitled with Piano and Voice at 104 BPM. Double-clicking Quartet under Templates opened Untitled(2) with the same tracks and tempo. After closing and launching without a project argument I got a new Untitled with the same tracks and tempo again. I checked both copies and the saved templates on disk. This covers the gap manually. The register's missing automated check remains.
 
 SC-245 follow-up to the punch switches. The playback checks on beaf97d34 crossed both edges within a single audio block. Auto had input only inside the punch and the old clip either side. Off gave silence inside and the old clip either side. That agrees with the December reading for Off. No live recording device was used.
+
+## Separate clip and device notes, two hats and a folded effects message · Codex work seat · 23 December 2026
+
+SC-367 on main beaf97d34 with the staged Info Text table. Right-clicked the MIDI clip at bar 1, chose Edit Info Text, typed f and opened the Drum Rack title menu. The clip note committed. Edit Info Text on the rack started empty. Typed p, then clicked its title. The clip and device both have id 1 in this song. Undo Edit Info Text removed only the device note. Redo brought it back. Both notes still had the right owner after the pad edits and closing.
+
+SC-309 on the same song staged for drum chains. Filter Drums to hat, select Hat Closed, extend to Hat Open with Shift+Down and drag both highlighted files to C1. Closed and Open went to 36 and 37 with Play 60. Undo Load Drum Samples removed both, Redo brought both back. Dragging the overview up one bank took the bottom left from C1 to E2. Alt+Down moved to C2, Alt+Up to E2, Down to C1. The wheel alone did not move the bank. The wheel is an observation only. Utility dropped on the closed hat followed OneShot in that chain. One Undo removed Utility alone, Redo restored it, and after close the open hat still had just OneShot. I did not perform a held-Alt drag in the window.
+
+SC-147 difference. Click Audio Effects when all seven folders are folded. The status says this build leaves out the built-in device tier despite the tier being enabled. Open Utilities, drag Utility to a pad and it works. In src/juce/ui_browser.cpp:3107-3111 the availability check only sees headings, so no visible device qualifies. This affects the entry point before a user knows to open a folder.
+
+CLAIMED SC-147 incorrect device availability message, codex-work/effect-folders. Planned under 20 lines including a check on the closed-folder entry. No change to folder layout or loading.
