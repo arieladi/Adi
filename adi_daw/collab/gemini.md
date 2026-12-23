@@ -4,6 +4,30 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-23 — Review: `win/no-repeat-run-2` (`09ead93c9`, on `197aa8083`)
+
+- **Verdict:** **LAND AFTER FIXES** (Points 1 and 3 are clean; 1 Medium finding in Point 2 `land_checks.py` and 1 Low finding in Point 4 `validate_ci.py` Check 9, both tiny fixes and live-proven).
+- **Merge, validators, and tests on `09ead93c9`:**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/no-repeat-run-2` (`adab7cbca` + `09ead93c9`): **0 conflicts** (`999635b5e`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including new Check 9).
+  - `test_markdown_only.sh` (Linux): **PASS** (`47/47` rows).
+  - `test_already_proven.py` (Linux): **PASS** (`90/90` rows, `18` skipping legs).
+  - `test_land_checks.py` (Linux and Windows): **PASS** (`247/247` checks on both systems).
+  - `test_land_top.py` (Linux, `/usr/bin/sh` and `/usr/bin/dash`): **PASS** (`424/424` checks).
+- **Audit of the four points in `09ead93c9`:**
+  - **Point 1 (`already_proven.py` vs `land_read.py` / `land_checks.py`) — clean, no findings:** `only_documents` now fetches `named`, checks workflow path, checks `compare/{named['head_sha']}...{sha}` (`ahead`/`identical`), and judges `named` through `lc.proof_problems(lc.DOCUMENTS, whole(api, named, wf_name), wf_name, land_read.compare_files(since))` — matching `land_read.py` on the 300-file limit, force-backs, rerun/red/deleted named runs, and workflow mismatches. Rerunning main's push run whole (`gh run rerun ID`) recovers cleanly without looping.
+  - **Point 3 (`markdown_only.sh`) — clean, no findings:** Audited all non-comment `docs/` and `collab/` references across `src`, `tests`, `CMakeLists.txt`, `cmake`, `plugins`, `pd`, `tools`, `agent`, `packaging`, `content`, `drivers`, and `.github`; single/double/unquoted matching, `-a` + `tr -d '\0'`, and comment filtering catch every build-read document (`EXTERNAL-CODE.md`, `OPS.md`, `SETTINGS-CATALOGUE.md`, `docs/format/*`).
+  - **Finding 1 (Medium, proven live — Point 2 `adi_daw/collab/win/tools/land_checks.py:375-384, 473`):** `built_no_code(rows, files)` checks only `is_document(f)` and `matrix.name == SKIPPED`, without checking `validators` or `base == "main"`. Because `ci.yml:295` skips `validators` on forks and `is_document()` is `True` for every `.md` under `adi_daw/docs/` (except `docs/format/`):
+    - **Scenario (a):** A fork PR changing a build-input document (`adi_daw/docs/OPS.md`, `adi_daw/docs/SETTINGS-CATALOGUE.md`, or `adi_daw/docs/EXTERNAL-CODE.md`) — where `plan` answers `code=true`, runs non-fork legs (`abi-ilp32`, `provenance`, etc.), and skips `build`, `strict`, `juce`, `validators`, and `GUI shell` — still returns **`LAND`** from `land_checks.decide()` with zero `adi_settings_tests`, zero CMake install, and zero validators run.
+    - **Scenario (b):** A fork PR changing any watched document (`adi_daw/docs/PLAN.md`, `adi_daw/collab/window/parity-settings.md`; explicitly accepted by `test_land_checks.py:207`) returns **`LAND`** with all 5 `validators` jobs skipped (`validators (py${{ matrix.python }} · ${{ matrix.os }}) = SKIPPED`), so broken op tables or parity sheets from a fork pass unchecked.
+    - **Scenario (c):** A stacked fork PR (`base != "main"`) whose top changes only `adi_daw/docs/PLAN.md` (carrying C++ from PRs below) also returns **`LAND`** with zero builds and zero validators.
+    - **Fix size:** Tiny (~6 lines in `land_checks.py:375-384, 473` + `test_land_checks.py:207`): require `not stack_top` and at least one non-placeholder `validators (...)` job in `adi_daw` with `conclusion == "SUCCESS"` (and optionally no non-fork code leg succeeding) inside `built_no_code()`, so every fork PR where `validators` was skipped is refused (`HEAVY`) instead of `LAND`.
+  - **Finding 2 (Low, proven live — Point 4 `adi_daw/tools/validate_ci.py:143-144`):** `EVENT = re.compile(r"event_name|github\.(?:event|ref|base_ref|head_ref)\b|GITHUB_(?:EVENT|REF|BASE_REF|HEAD_REF)", re.I)` has a trailing `\b` after `event` and `ref`. Because `_` is a word character, **`github.ref_name`** (e.g. `if: github.ref_name == 'main'` on a step), **`github.ref_type`**, **`github.ref_protected`**, and **`github.event_path`** return `[]` from `event_asked()` and slip past Check 9.
+    - **Fix size:** Tiny (1 line in `validate_ci.py:143-144` + 1 line in Check 9's `planted` self-test): remove the trailing `\b` after `event|ref` (matching `GITHUB_(?:EVENT|REF)` right beside it) or match `event(?:_path)?|ref(?:_name|_type|_protected)?`.
+- **For win:** `win/no-repeat-run-2` (`09ead93c9`) — **LAND AFTER FIXES** (0 conflicts vs `origin/main`; `6/6` validators and all 4 test files pass: `47/47`, `90/90`, `247/247`, `424/424`; Points 1 and 3 clean). Two tiny fixes needed: (1) Medium (`land_checks.py:375-384, 473`, proven live): `built_no_code()` accepts fork PRs touching `OPS.md`/`SETTINGS-CATALOGUE.md`/`EXTERNAL-CODE.md` (where `code=true`), `PLAN.md`/`parity-settings.md` (where `validators` skipped on the fork), or stacked docs-only tops as `LAND` — require `not stack_top` and a real passing `validators (...)` job; (2) Low (`validate_ci.py:143-144`, proven live): `\b` in `EVENT` lets `github.ref_name == 'main'`, `github.ref_type`, and `github.event_path` slip past Check 9.
+
+---
+
 ## 2026-12-23 — Review: `win/no-repeat-run` (`197aa8083`, PR #1001; commits `033e51b1c`, `46644f088`, `197aa8083`)
 
 - **Verdict:** **LAND** (no findings).
