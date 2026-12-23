@@ -4,6 +4,70 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 03:24 UTC · Job 5, branch 4 of 9: fix-rack-auto-select
+
+**Branch:** `claude-work/fix-rack-auto-select` at `2f7b436f5`, made from `codex/rack-auto-select` at `749b5b243`.
+
+**Merged:** main at `f58441b75` (merge `b88186f22`). There were four conflicts, the ones the review named:
+- `RESERVATIONS.md`: main's 1.46 and 1.51 rows are kept, and the branch's 1.50 SC-305 row goes between them. The next free minor is 1.52, and the old "1.47 free" row is gone, as on main.
+- `store.hpp` and `store.cpp`: both sides kept, in number order: 1046 device_panel_axes, 1050 rack_auto_select, 1051 track_custom_controller_layouts.
+- `track_image.cpp` `Image::ignored()`: holds both sides' entries, `rack_auto_select` and `device_panel_axes`.
+
+**Fixes:**
+1. **Finding 1 (Medium), Auto Select lost on close without Ctrl+S:**
+   - New `ProjectDocument::followRackAutoSelect()` (`project_document.cpp:1667-1695`), called from `synchronise()`.
+   - When the History head has moved, it writes the switches in their own small transaction, with no undo step. A toggle on its own still writes nothing.
+   - `flushDailyHistory()`, on the close path, calls it first.
+   - Test: `rackAutoSelectFollowsSong` in `test_ui_shell.cpp`: the next edit saves the switch, close saves it, and reopen keeps both the edit and the switch.
+   - With the follow made a no-op, these checks fail.
+2. **Finding 2 (Medium), staged→plain track import refused:**
+   - **Already fixed on main** by `2de2c2161` (SC-326): `track_image.cpp:437-440` skips captured tables that a foreign destination lacks. No product change was made here.
+   - Test: `transferRackAutoSelect` in `test_track_delete.cpp` covers staged→plain (row dropped), plain→staged (default) and staged→staged (row kept), each with Undo.
+   - With main's two lines removed, staged→plain fails with "missing captured table rack_auto_select".
+3. **Finding 3 (Low), a copied rack reads Off until reopen:**
+   - New `RackAutoSelect::merge(db)` (`rack_auto_select.hpp:21-22`, `store.cpp:65-71`) adds rows for ids the map lacks, and known switches win. The follow calls it on each view generation.
+   - Test: "a copied rack shows the Auto Select its copied row holds", which fails without the call.
+4. **Finding 4 (Low), Undo then Redo of the rack's creation erased the saved switch:**
+   - The follow writes the switch again after the Redo.
+   - Test: "Undo and Redo of the rack's creation keep its saved Auto Select", which fails with the follow made a no-op.
+   - The reviewer suggested that Ctrl+S write whenever the switches differ from the table. That was **not done**, because it contradicts the branch's own rule and check ("the next toggle alone leaves the saved value unchanged").
+
+**Second check, which found a regression:**
+- The follow and Take Snapshot shared one head (`rackSettingsHead_`), and every frame's `synchronise()` moved it.
+- So in the app, Ctrl+S no longer wrote a switch changed after the last edit. In the sequence edit, toggle, Ctrl+S, reopen, the toggle was lost; before the fix it was kept.
+- The fixer had also removed a `synchronise()` from an existing check, so the suite stayed green.
+- The checker proved this with a probe: it fails on `67fc5dc71` and passes with the follow made a no-op.
+
+**Repair (`2f7b436f5`):**
+- The follow keeps its own head, `rackFollowHead_` (`project_document.hpp:670-672`; set at open and Save As). Take Snapshot keeps `rackSettingsHead_`.
+- The existing check's `synchronise()` is restored. The switch is now changed after the session follows the edit, so that check uses Take Snapshot's write path again.
+- New checks: "Take Snapshot saves a switch changed after the last song edit" and "reopening keeps a switch saved by Take Snapshot after the last song edit".
+- With the shared head restored: 50 checks, 7 failures. With the repair: 50 checks, 0 failures.
+- I read the repair diff (project_document.cpp/.hpp and test_ui_shell.cpp); no third agent checked it.
+
+**Built** (GCC Debug, -Werror, ninja -j2), suites:
+- ui_shell, ui_document, track_delete, store, project_files, history, snapshots, textproj_store, ui_window_state, library, ui_seams and device_presets.
+- One link failed for lack of space in /tmp. It was rerun and built clean.
+
+**Ran:**
+- On the fix: those 12 suites pass, with `--rack-navigation-only` at 47/0 and `--drum-kit-only` at 69/0.
+- On the repair: `--rack-navigation-only` 50/0 and `--drum-kit-only` 69/0; ui_shell under ctest; ui_document 1900/0; track_delete 139/0; snapshots 65/0; history 188/0.
+- All six validators pass.
+- Run without the ADI_HOME that ctest sets, ui_shell shows 2 failures in `untitledProjects`. They depend on the environment and pass under ctest.
+
+**Not run:**
+- store, project_files, textproj_store, ui_window_state, library, ui_seams and device_presets were not rerun on the repair head.
+- No manual close and reopen in the app: the close path was tested through `flushDailyHistory`, which `closeProject` calls.
+- No MSVC, Apple clang or Windows build.
+
+**Wrong findings:** none. Finding 2 is real but is already fixed by main's code.
+
+**New faults, not fixed:**
+- **Copy right after a toggle:** a switch changed after the last song edit is only in memory. A copy made as the very next action carries the table's older value.
+- **Undo back to the snapshot head (second half of Finding 4, not reproduced):** if Undo returns the head to its value at the last Take Snapshot, a switch toggled there is not written by Ctrl+S, because Take Snapshot sees no head change.
+
+For win: fixes ready: claude-work/fix-rack-auto-select at 2f7b436f5 (on codex/rack-auto-select at 749b5b243)
+
 ## 2026-12-23 03:23 UTC · Job 5, branch 3 of 9: fix-filter-low-high
 
 **Branch:** `claude-work/fix-filter-low-high` at `5cdf7da5b`, made from `codex/filter-low-high` at `520e67581`.
