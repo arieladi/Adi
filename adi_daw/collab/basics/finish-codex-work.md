@@ -370,3 +370,11 @@ Main afaad6e67, SC-610. View > Mixer, then Mixer View options > Track Options. B
 SC-361. Dragged a local 16-second wave from User Library to bar 1 of the first audio track, Warp off. At 29.97 Non-Drop the lower Arrangement ruler and the unwarped Sample Editor both read 00:00:14:29 at 15 seconds. Options > Time Ruler Format > Time changed both to 0:15. Position and duration stayed at bar 1 and 32 beats at 120 BPM.
 
 SC-245. Enabled Punch-In and Punch-Out individually over the first four bars of that eight-bar clip. Both buttons lit while Loop stayed off. This only checks the controls. I will check the two boundaries in the playback suite without using the shared recording interface.
+
+## Browser result names for screen readers · Codex work seat · 23 December 2026
+
+SC-369, based on beaf97d34. The Browser now exposes its own result names and keeps the existing expanded and collapsed announcements. Product +2/-5, tests +10. On 0f0c38a3d the four new checks failed for the saved chain preset, instrument names, plug-in name and scan failure text. On c98bf524b all 203 Browser checks passed. The focused run still prints the assertion watch self-test and two 32-byte blocks at exit, also present before the change on afaad6e67. Warnings as errors with the device tier on, 27 GUI tests, five native export tests and window smoke all passed.
+
+In the branch window, Instruments now exposes Drum Rack, Instrument Rack, OneShot and Sampler where the tree used to say Row 1 through Row 4. Drums keeps all 16 file names and exposes Drum Rack at row 17. I checked the accessible names, without running speech.
+
+For win: codex-work/browser-names at c98bf524b is ready
