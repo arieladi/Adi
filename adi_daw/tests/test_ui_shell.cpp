@@ -41091,6 +41091,25 @@ void mixerHeldPeaks(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     check(column->peakHold.held == 0.f && row->peak(0) < .01f && column->peak(1) < .01f,
           "DF-W32: silence never replays an old peak after reset and decay");
+    publish(1.f, 1.f);
+    publish(0.f, 0.f);
+    now += .025;
+    root.frame();
+    now += 10.;
+    root.frame();
+    check(column->peakHold.held == 1.f && row->peak(0) < .01f, "DF-W32: a full-scale peak stays on the display");
+    publish(.875f, .875f);
+    publish(0.f, 0.f);
+    column->peakHold.onClick();
+    now += .025;
+    root.frame();
+    check(column->peakHold.held == 0.f && row->peak(0) == .875f && column->peak(1) == .875f,
+          "DF-W32: a burst before the click does not refill the reset display but still reaches both meters");
+    publish(.25f, .25f);
+    publish(0.f, 0.f);
+    now += .025;
+    root.frame();
+    check(column->peakHold.held == .25f, "DF-W32: the reset display holds the next lower peak");
     auto spoken = row->createAccessibilityHandler();
     check(root.submitEdit("track.rename", {{"id", 4}, {"name", "Double bass"}}, "Rename Track"),
           "DF-W32: rename a track metered by both views");

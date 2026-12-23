@@ -371,6 +371,10 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
         // A click resets the track's hold, not only this strip's.
         peakHold.onClick = [this] {
             peakHold.held = 0;
+            // An unread peak from before the click must not refill the display.
+            // The channel peaks stay for the moving meters.
+            if (meter_)
+                (void)meter_->takePeak();
             if (const auto at = panel_.peakLevels.find(track_); at != panel_.peakLevels.end())
                 at->second = 0;
             panel_.root.arrangement.geometry.selection.clearMaterial();
