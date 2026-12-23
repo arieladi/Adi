@@ -27826,6 +27826,20 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     writeFile("Pocket.AGR", 4);
     std::ofstream(place / "Pocket.mid", std::ios::binary) << "MThd";
     writeFile("Bad grid.agr", 6);
+    // A stranger's file nested so deep that a reader calling itself for each level would end the program.
+    {
+        constexpr int levels = 1000000;
+        std::string deep;
+        for (int i = 0; i < levels; ++i) deep += "<a>";
+        deep = "<Ableton><Groove>" + deep;
+        juce::MemoryOutputStream bytes;
+        {
+            juce::GZIPCompressorOutputStream gzip(bytes, 6, juce::GZIPCompressorOutputStream::windowBitsGZIP);
+            check(gzip.write(deep.data(), deep.size()), "SC-240: compress the deep groove");
+        }
+        std::ofstream(place / "Deep.agr", std::ios::binary)
+            .write(static_cast<const char *>(bytes.getData()), static_cast<std::streamsize>(bytes.getDataSize()));
+    }
     std::ofstream(place / "Broken.agr", std::ios::binary) << "bad header";
     std::string error;
     auto document = ProjectDocument::open(dir / "load-groove.adi", true, {}, error);
@@ -27873,7 +27887,7 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     };
     const auto pool = [&] { return groove::read(document->store().db()); };
     const auto before = OpJournal(document->store()).headSeq();
-    check(browser.rows().size() == 4 && !load("Bad grid.agr") && !load("Broken.agr") &&
+    check(browser.rows().size() == 5 && !load("Bad grid.agr") && !load("Broken.agr") && !load("Deep.agr") &&
               OpJournal(document->store()).headSeq() == before, "SC-240: reject corrupt and out-of-range grooves");
     const bool loaded = load("Pocket.AGR");
     const auto result = pool();
