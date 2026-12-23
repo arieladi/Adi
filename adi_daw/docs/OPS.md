@@ -1933,6 +1933,13 @@ alongside the previous stored `hash` and `hint`. A null stored `hash` clears
 the stored row and still allows delivery of `liveHash` to the live instance.
 Redo uses the forward `hash`. Existing packets can omit the optional field.
 
+For SC-326, staged with schema 1.46, `device.setPanel` and `device.insert`
+accept `axes`, an array of two distinct parameter IDs in X then Y order.
+A null entry leaves one axis free. A null field clears both. Without
+the field a panel edit retains the assignments except for controls
+removed from its list. Undo restores the previous choices. A drag
+writes both parameter values in one history step.
+
 Device clipboard (N18): readDeviceCopy(Store&,id), in device_copy.hpp,
 returns the device's stored root as a device.insert payload, plus the referenced
 plug-in metadata. The clipboard excludes the removal's identity-bound contents.

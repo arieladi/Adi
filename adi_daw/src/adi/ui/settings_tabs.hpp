@@ -103,6 +103,9 @@ inline std::vector<SettingsTab> build() {
     for (const char *name : kLiveTabs)
         tabs.push_back({name, true, {}});
     auto add = [](SettingsTab &tab, const std::string &heading, const settings::Setting *s) {
+        // DF-E84: keep the stored key and catalogue entry, but Audio and Find share this list.
+        if (s->key == "audio.loopbackSource")
+            return;
         auto group = std::find_if(tab.groups.begin(), tab.groups.end(),
                                   [&heading](const SettingsGroup &g) { return g.heading == heading; });
         if (group == tab.groups.end()) {

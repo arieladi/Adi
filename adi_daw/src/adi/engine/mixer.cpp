@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/mixer.hpp"
-#include "adi/engine/rack_choke.hpp"
 #include <stdexcept>
 
 #include <algorithm>
@@ -285,20 +284,17 @@ void StripNode::process(const NodeIo& io) noexcept {
     if (io.wide()) {
         writeTap<double>(preFaderTap_, io, io.in64);
         processGains<double>(io, io.in64, io.out64);
-        if (choke_) choke_->apply(io, io.out64);
         writeTap<double>(tap_, io, io.out64);
         writeMeter<double>(io, io.out64);
         return;
     }
     writeTap<float>(preFaderTap_, io, io.in);
     processGains<float>(io, io.in, io.out);
-    if (choke_) choke_->apply(io, io.out);
     writeTap<float>(tap_, io, io.out);
     writeMeter<float>(io, io.out);
 }
 
 void StripNode::silenceTaps(const NodeIo& io) noexcept {
-    if (choke_) choke_->apply<float>(io, nullptr);
     writeMeter<float>(io, nullptr);
     writeTap<float>(preFaderTap_, io, nullptr);
     writeTap<float>(tap_, io, nullptr);
