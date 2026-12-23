@@ -21,7 +21,18 @@ std::int64_t integerOr(const nlohmann::json &j, std::int64_t fallback) {
 }
 }
 
-ViewStateStore::ViewStateStore(Store &s) : store_(s), rackAutoSelect_(s.db()) {}
+ViewStateStore::ViewStateStore(Store &s) : store_(s), rackAutoSelect_(s.db()) {
+    if (rackAutoSelect_.stored()) return;
+    // SC-305. Without the staged table, a rack is on when a window of the song saved it on.
+    try {
+        SQLite::Statement windows(store_.db(), "SELECT substr(key,7) FROM ui_view WHERE scope_kind='project' "
+                                               "AND scope_id IS NULL AND substr(key,1,6)='shell.'");
+        while (windows.executeStep())
+            for (const auto id : load(windows.getColumn(0).getString()).rackAutoSelect)
+                rackAutoSelect_.set(id, true);
+    } catch (const std::exception &) {
+    }
+}
 
 const ViewStateStore::StackPins &ViewStateStore::stackPins() const {
     if (stackPins_) return *stackPins_;
@@ -234,6 +245,9 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
         if (j.contains("rackMixerChains"))
             for (const auto &id : j.at("rackMixerChains"))
                 state.rackMixerChains.insert(id.get<std::int64_t>());
+        if (j.contains("rackAutoSelect"))
+            for (const auto &id : j.at("rackAutoSelect"))
+                state.rackAutoSelect.insert(id.get<std::int64_t>());
         if (j.contains("foldedGroups"))
             for (const auto &id : j.at("foldedGroups"))
                 state.foldedGroups.insert(id.get<std::int64_t>());
@@ -372,6 +386,8 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
         j["folded"] = state.foldedDevices;
         j["rackMixerTracks"] = state.rackMixerTracks;
         j["rackMixerChains"] = state.rackMixerChains;
+        // The song's windows share the switches, so each writes the whole set.
+        if (!rackAutoSelect_.stored()) j["rackAutoSelect"] = rackAutoSelect_.enabledIds();
         j["foldedGroups"] = state.foldedGroups;
         j["foldedTracks"] = state.foldedTracks;
         j["laneHeights"] = nlohmann::json::array();

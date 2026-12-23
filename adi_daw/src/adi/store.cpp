@@ -65,9 +65,17 @@ namespace adi {
 RackAutoSelect::RackAutoSelect(SQLite::Database& db) { merge(db); }
 
 void RackAutoSelect::merge(SQLite::Database& db) {
-    if (!db.tableExists("rack_auto_select")) return;
+    stored_ = db.tableExists("rack_auto_select");
+    if (!stored_) return;
     SQLite::Statement rows(db, "SELECT device_id,enabled FROM rack_auto_select");
     while (rows.executeStep()) switches_.try_emplace(rows.getColumn(0).getInt64(), rows.getColumn(1).getInt() != 0);
+}
+
+std::set<std::int64_t> RackAutoSelect::enabledIds() const {
+    std::set<std::int64_t> ids;
+    for (const auto& [device, on] : switches_)
+        if (on) ids.insert(device);
+    return ids;
 }
 
 void RackAutoSelect::write(SQLite::Database& db) const {

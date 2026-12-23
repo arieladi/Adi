@@ -1564,8 +1564,12 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         follow.setToggleState(autoSelectEnabled(), juce::dontSendNotification);
         follow.onClick = [this] {
             if (!owner.validTarget()) return;
-            owner.strip.root.viewStateStore().rackAutoSelect().set(owner.id, follow.getToggleState());
+            auto &root = owner.strip.root;
+            auto &switches = root.viewStateStore().rackAutoSelect();
+            switches.set(owner.id, follow.getToggleState());
             snapshot();
+            // A song without the staged table keeps the switch in its window state, as main does.
+            if (!switches.stored()) root.persist();
         };
         owner.addAndMakeVisible(follow);
         if (owner.data && owner.data->uid == kDrumRackUid) {

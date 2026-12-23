@@ -738,7 +738,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
-    if (!store_->readOnly()) rackSettingsHead_ = rackFollowHead_ = History(*store_).head();
+    if (!store_->readOnly()) rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -1329,7 +1329,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
     std::string refreshError;
     try {
-        rackSettingsHead_ = rackFollowHead_ = History(*store_).head();
+        rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
         watchProjectWrites();
         view_.refresh(*store_, session_.overriddenLanes());
         if (!synchronise()) refreshError = error_;
@@ -1667,18 +1667,21 @@ bool ProjectDocument::synchronise() {
 // SC-305. Auto Select alone is not a song edit. Once the song changes, the
 // switches go into it too, so a changed song keeps them without Take Snapshot.
 // Rows that ops bring in, from a copied or restored rack, are read here.
-void ProjectDocument::followRackAutoSelect() {
-    if (store_->readOnly() || exporting() || rackSettingsGeneration_ == view_.generation())
+// Closing writes them whenever the song changed since it was opened or saved as,
+// so a switch changed after the last song edit is kept too.
+void ProjectDocument::followRackAutoSelect(bool closing) {
+    if (store_->readOnly() || exporting() || (!closing && rackSettingsGeneration_ == view_.generation()))
         return;
     auto *database = store_->db().getHandle();
     if (!sqlite3_get_autocommit(database))
         return;
-    rackSettingsGeneration_ = view_.generation();
+    if (!closing)
+        rackSettingsGeneration_ = view_.generation();
     try {
         auto &switches = views_.rackAutoSelect();
         switches.merge(store_->db());
         const auto head = History(*store_).head();
-        if (head == rackFollowHead_)
+        if (head == (closing ? rackOpenHead_ : rackFollowHead_))
             return;
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         const auto before = sqlite3_total_changes64(database);
