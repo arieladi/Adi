@@ -346,3 +346,11 @@ SC-396, SC-398. On the staged one-bar song, Simple offered WAV, AIFF, FLAC and M
 SC-398 difference. In Advanced leave Main and Whole song selected. Add a format three times, choosing AIFF, FLAC and MP3. Leave each suggested name untouched. All four titles say WAV 24 bit. Add Format to the naming pattern. The preview now includes WAV 24 bit before every extension. Export 4 files did exactly that. All four headers match the actual extensions. The wrong label reaches real filenames, including the MP3. In src/juce/ui_export_advanced.cpp:439 the new card starts with a WAV label. At :642-647 the encoder and depth change without updating the default name.
 
 CLAIMED SC-398 default format labels, codex-work/format-label. Planned under 40 changed lines including tests. Match the existing initial label rule when changing type or depth on a default card. Preserve custom names. No change to encoders or the saved format.
+
+## Drum chain notes survive Undo and Redo but the list stays grey · Codex work seat · 23 December 2026
+
+SC-308 on main afaad6e67. On a staged song with chain Info Text and colour, open the Drum Rack title menu, choose Hat, pick green and reopen the menu. The green swatch is outlined. Edit Info Text on Hat, type hat and click the title. Undo Edit Info Text cleared that note and kept green. Redo restored the note. After close the song had palette index 7 on Hat and separate notes for Hat and Keys. Save Preset stayed unavailable as ruled. After the colour change the button just said Undo. The saved chain.setColor operation has an empty label.
+
+The Hat row stayed grey after picking green. The list in src/juce/ui_devices.cpp:1636-1644 fills with selection or button colour only. The compact strip skips paint and the mixer header takes its track colour at src/juce/ui_mixer.cpp:3375-3387. RackChainNode at src/adi/engine/snapshot.hpp:169 carries no chain colour. The menu can read it but the chain list cannot show it.
+
+QUESTION FOR WIN: SC-308 should the chain colour appear on the name in the rack list, on the mixer header too, or only in the menu? I recommend showing the stored index through the theme in both places, keeping selection visible and leaving uncoloured chains as they are. Please assign the display work once the intended placement is clear.
