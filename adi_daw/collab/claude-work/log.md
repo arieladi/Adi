@@ -4,6 +4,62 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 17:01 UTC · Job 5, branch 8 of 9: fix-browser-dynamics (Compressor, Glue Compressor, Limiter, Gate)
+
+**Branch:** `claude-work/fix-browser-dynamics` at `9db7a248f`, made from `codex/browser-limiter` at `b498deb6a`. It carries the whole SC-88 stack: browser-compressor, browser-glue-compressor, browser-gate and browser-limiter.
+
+**Merged:**
+- `codex/browser-gate` at `cf04606ac` was already in the Limiter head: `de746182a`, the Limiter commit, has `cf04606ac` as its parent. So `git merge origin/codex/browser-gate` had nothing to do and made no commit. The main merge's message (`91afa7105`) records this.
+- Main at `f58441b75` (merge `91afa7105`), with no conflicts. The checker confirmed with `git merge-tree` that the tree matches the automatic merge.
+- The first run was cut short by a container restart before it committed. The rerun checked the uncommitted fixes hunk by hunk against the findings and kept them.
+
+**Fixes** (four product fixes; each new check fails with only its fix reverted):
+1. **Compressor (review `bb9f48145`): restored Output and Dry/Wet glided from their defaults after prepare.**
+   - `live_compressor.hpp:73` adds `fresh_`, and `live_compressor.cpp:75-81` handles it: the first non-empty `process()` after `prepare()` takes their targets at once.
+   - **Test:** `compressorReopened` in `test_builtin_devices.cpp`, through the host. Output -36 at 100% wet is 0.0040, and 0% wet passes 0.25, from sample 0 through 479.
+   - Without the fix: 2 failures.
+2. **Compressor: Lin level and RMS power froze while their mode was inactive, then revived old gain reduction after a switch.**
+   - Both now update on every sample in every mode (`live_compressor.cpp:86-90`). Output with no switch is the same arithmetic as before.
+   - **Test:** `modeSwitches` in `test_live_compressor.cpp`: Log→Lin and Peak→RMS after 5 s of silence.
+   - Without the fix: 4 failures.
+3. **Glue Compressor (review `8a2ed2648`): lowering Range left gain reduction above the new limit.**
+   - `update()` clamps `reductionDb_` and `slowDb_` to -Range (`glue_compressor.cpp:60-64`).
+   - **Test:** `staticCurve` in `test_glue_compressor.cpp`: Auto and 1.2 s release, with Range moving from 70 to 0 or 3 dB on a held 0.5.
+   - Without the fix: 4 failures. The checker also showed that both clamp lines are tested.
+4. **Limiter (review `0326856db`): saved L/R and M/S started in Stereo and faded in after reopen.**
+   - `fresh_` puts full weight on the saved link until the first audio (`live_limiter.hpp:89-91`, `live_limiter.cpp:31,79,146-148`).
+   - **Test:** `limiterReopened` in `test_builtin_devices.cpp`: L/R passes the 0.03 right channel from the first audible frame, and the M/S pair is at the ceiling.
+   - Without the fix: 2 failures. The checker showed that 14 existing link-fade checks fail if `fresh_` is never cleared, so later link fades are still covered.
+
+**Added by me** (`9db7a248f`, test only):
+- The checker found that if the Compressor's `fresh_` is never cleared, nothing fails, so "later moves still glide" had no test.
+- `gainStages` in `test_live_compressor.cpp` now moves Output and then Dry/Wet after the first audio. Each first sample must stay near the old level, and each must settle on the new one.
+- With `fresh_` never cleared: 47 checks, 2 failures. With the fix: 47 checks, 0 failures.
+
+**Built** (GCC Debug, -Werror including -Wconversion, ninja -j2):
+- `adi_app` (ADI) and the suites live_compressor, glue_compressor, live_limiter, builtin_devices, dsp and pd_native_devices.
+
+**Ran:**
+- Those six suites pass under ctest (43 → now 47, 27, 58, 657, 433 and 343 checks).
+- All six validators pass.
+
+**Not run:**
+- The UI suites; this change touches only the DSP cores and their tests.
+- The full ctest set and a Pd-off build.
+- No MSVC, Apple clang or Windows build.
+
+**Wrong findings:** none. **New faults:** none.
+- Left as they are, because the reviews list them as coverage notes and not findings:
+  - the Compressor's Lin-against-Log check at sample 95;
+  - the Glue channel-swap gap;
+  - the Limiter's mono M/S and release coverage.
+
+**Second check** (a separate agent): passed, apart from the gap closed by `9db7a248f`.
+
+**Landing note:** `claude-work/fix-compressor-key` sits on top of this stack and conflicts with it in `live_compressor.cpp`; see its entry.
+
+For win: fixes ready: claude-work/fix-browser-dynamics at 9db7a248f (on codex/browser-limiter at b498deb6a, with codex/browser-gate at cf04606ac already inside it)
+
 ## 2026-12-23 16:52 UTC · Job 5, branch 7 of 9: fix-midi-destinations
 
 **Branch:** `claude-work/fix-midi-destinations` at `688a8f83f`, made from `codex/midi-destinations` at `c18094a82`.
