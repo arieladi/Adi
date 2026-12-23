@@ -202,6 +202,12 @@ void compressorKey() {
     const auto compressor = load("org.adidaw.builtin.compressor");
     check(compressor->sidechainInputChannels() == 2 && compressor->configureSidechain(true),
           "SC-293: Compressor accepts a stereo device key");
+    for (const char* uid : {"org.adidaw.builtin.auto-filter", "org.adidaw.builtin.multiband-dynamics",
+                            "org.adidaw.builtin.vocoder"}) {
+        const auto other = load(uid);
+        check(other->sidechainInputChannels() == 0 && !other->configureSidechain(true),
+              "SC-293: other four-input built-ins offer no device key");
+    }
     check(compressor->setParam("12", ParamValue::fromNormalized(1.)),
           "SC-293: switch the detector to the external sidechain");
     compressor->prepare(48000, 64);

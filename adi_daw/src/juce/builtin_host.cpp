@@ -409,8 +409,9 @@ public:
     }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
     std::int32_t sidechainInputChannels() const noexcept override {
-        // Four-input canonical canvases take a stereo program and a stereo key.
-        return info_.inputs == 4 ? 2 : 0;
+        // Only the Compressor's canvas reads a stereo key after its stereo program.
+        // Auto Filter, Multiband Dynamics and Vocoder also have four inputs but no key yet.
+        return info_.inputs == 4 && info_.uid == "org.adidaw.builtin.compressor" ? 2 : 0;
     }
     bool loaded()const noexcept override{return native_!=nullptr;}
     std::int32_t paramCount()const noexcept override{return static_cast<std::int32_t>(descriptors_.size());}
