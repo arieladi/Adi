@@ -4,6 +4,61 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 16:52 UTC · Job 5, branch 7 of 9: fix-midi-destinations
+
+**Branch:** `claude-work/fix-midi-destinations` at `688a8f83f`, made from `codex/midi-destinations` at `c18094a82`.
+
+**Merged:** main at `f58441b75` (merge `89e5b560f`). Not 11 conflicts but 12: the review's list plus `store_rows.hpp`. Each keeps both sides:
+- `collab/RESERVATIONS.md`: rows 1.46, 1.47, 1.48 and 1.51, then "1.52 free". Main's free row replaces the branch's "1.49 free".
+- `device_presets.hpp`: `Preset` keeps both `mpeZone` (branch) and `axes` (main).
+- `gesture_preview.cpp` (3 hunks): each table list holds both sides' tables.
+- `ops_catalog.cpp`: `deviceInsertApply` calls both `writeDeviceZone` and `writeAxes`.
+- `store.cpp` and `store.hpp`: released steps and constants 1046, 1047, 1048 and 1051, in order.
+- `store_rows.hpp` and `store_rows.cpp`: both readers. `readModel` reads `device_mpe_zones`, then `device_panel_axes`.
+- `track_image.cpp`: both skips, the branch's for its staged tables, then main's for any table a foreign destination lacks.
+- `project_document.cpp`: the branch's MPE-zone preset block, then main's axes-aware `device.setPanel`.
+- `test_device_copy.cpp` and `test_track_delete.cpp`: both sides' tests are kept and called.
+
+**Fixed (Medium):** moving an instrument onto a MIDI track kept that track's MIDI To, track or hardware. The moved instrument was silent and the route could no longer be changed.
+- `prepareDeviceMove` (`builtin_insert.cpp:808-828`) handles an instrument, instrument rack or drum rack moving from another track.
+- First it queues `routing.setMidiTrackOutput` with no destination, when the staged table has a row for the track.
+- Then it queues a `routing.disconnect` for each hardware MIDI output route of that track.
+- These are found the same way the insertion path finds them (`ops_catalog.cpp` `instrumentOutputs`/`clearInstrumentOutputs`). They go in the same batch as `chain.create` and `device.move`, so one Undo restores everything.
+
+**Test:** `instrumentMoveClearsMidiTo` in `test_track_delete.cpp` covers both kinds: a staged track MIDI To (Keys→Synth ch 3), and a hardware route with port, channel 7 and an upper zone of 3. It checks:
+- the move removes the MIDI To;
+- one Undo restores the exact route (the project digest is the same as before);
+- one Redo clears it again.
+
+**Without the fix:** 173 checks, 4 failures (the move and Redo checks for each kind). With the fix: 173 checks, 0 failures.
+
+**Built** (GCC Debug, -Werror, ninja -j2):
+- On the merge: all 1739 object files compile with -Werror. A full link of every target stopped at step 389/1008 because the shared disk filled.
+- With the fix: libadi_core and 21 suites, linked one at a time.
+
+**Ran** (ctest):
+- 21/21 pass: track_delete, device_copy, device_presets, builtin_devices, freeze_commands, track_bounce, midi_clips, mpe, gesture_playback, device_model, device_ops, freeze_fingerprint, history, ops, plan, replay, session, store, panel, ui_document and ui_shell.
+- `ui_document --swap-zone-only`: 26/0.
+- All six validators pass.
+
+**Not run:**
+- `ui_shell --routing-choosers-only` on its own; the full ui_shell suite passed under ctest.
+- Suites outside the 21.
+- No MSVC, Apple clang or Windows build.
+
+**Wrong findings:** none. **New faults:** none.
+
+**Second check** (a separate agent): passed.
+- It repeated the 4 failures with only the product hunk reverted.
+- It read the merge with `--remerge-diff`: only the 12 files, each keeping both sides.
+- A probe it later removed (181 checks, 0 failures) showed:
+  - moving an audio effect keeps the MIDI To, so the fix clears no more than it should;
+  - moving a drum rack or an instrument rack clears it;
+  - a later `setMidiTrackOutput` is refused with the instrument message;
+  - Undo restores the row.
+
+For win: fixes ready: claude-work/fix-midi-destinations at 688a8f83f (on codex/midi-destinations at c18094a82)
+
 ## 2026-12-23 14:04 UTC · Job 5, your review of 06:16: fix-rack-auto-select, two fixes
 
 **Branch:** `claude-work/fix-rack-auto-select` at `a686c1790`. On `2f7b436f5` it adds the fix commit `f76743da5` and a test-only commit `a686c1790`. Main was not merged again.
