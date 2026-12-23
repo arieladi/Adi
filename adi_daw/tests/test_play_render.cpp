@@ -28,6 +28,7 @@ bool catalogueContracts() {
 
     adi::device::JuceDeviceLoader loader;
     loader.setScanConfig(config);
+    loader.addSearchPath(juce::File(ADI_CATALOGUE_FIXTURE).getParentDirectory());
     juce::KnownPluginList fixtureTypes;
     const auto discovery = loader.vst3().scanFile(ADI_CATALOGUE_FIXTURE, fixtureTypes, config);
     const auto descriptions = fixtureTypes.getTypes();
@@ -227,6 +228,7 @@ bool legacyCatalogueContracts() {
         }
         const auto before=read(config.registry);
         adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        loader.addSearchPath(juce::File(ADI_CATALOGUE_FIXTURE).getParentDirectory());
         // Same explicit owner boundary called by GUI and CLI before project open.
         if(explicitHydration && !check(loader.hydrateCatalogue(error) && error.empty() &&
             read(config.registry)==before && loader.knownPlugins().empty(),"project-open hydration recognizes genuine legacy schema without migration"))return false;

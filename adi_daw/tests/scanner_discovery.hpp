@@ -346,6 +346,7 @@ inline void clapHintAndMove() {
     rows::PluginRef ref;ref.format="clap";ref.uid="org.adi.catalogue.runtime";ref.pathHint=text(oldPath);
     engine::DeviceRequest request;request.ref=&ref;request.sampleRate=48000;request.maxFrames=64;
     const auto load=[&](device::JuceDeviceLoader& loader) {
+        loader.addSearchPath(juce::File(juce::String::fromUTF8(text(scratch.path()).c_str())));
         const auto instance=loader.fn()(request,error);return instance && instance->loaded();
     };
     {
@@ -386,6 +387,86 @@ inline void clapHintAndMove() {
         stored->modules.size()==1 && pids(currentPath).child==1,
         "a complete owner walk retires the stale row and reuses the live module");
 }
+// A song from a stranger names its plug-in by a full path. That path is probed or loaded only when it really
+// lies inside a folder the user keeps plug-ins in; anywhere else the plug-in is an ordinary missing one.
+inline void strangersHints() {
+    TempDirectory scratch("discovery_operation","strangers_hints");
+    const auto root=fs::canonical(scratch.path());
+    const auto plugins=root/"Plug-ins",sibling=root/"Plug-ins Extra",song=root/"song";
+    for(const auto& folder:{plugins/"Sub",sibling,song})fs::create_directories(folder);
+    const auto inside=plugins/"inside.clap",beside=sibling/"beside.clap",stranger=song/"stranger.clap";
+    for(const auto& module:{inside,beside,stranger})copyClap(module);
+    const auto fixture=media::pathFromUtf8(ADI_CATALOGUE_FIXTURE);
+    const auto insideVst3=plugins/fixture.filename(),strangerVst3=song/fixture.filename();
+    for(const auto& module:{insideVst3,strangerVst3})fs::copy(fixture,module,fs::copy_options::recursive);
+    const auto file=[](const fs::path& path){return juce::File(juce::String::fromUTF8(text(path).c_str()));};
+    const auto uidOf=[&](const fs::path& module) {
+        device::Vst3Host host;juce::KnownPluginList types;scan::Config reference;
+        reference.executable=media::pathFromUtf8(ADI_CATALOGUE_SCANNER);reference.registry=root/"identities.sqlite";
+        const auto report=host.scanFile(juce::String::fromUTF8(text(fixture).c_str()),types,reference);
+        require(report.complete && report.failures.empty() && types.getNumTypes()==3,"derive the VST3 identity");
+        auto description=types.getTypes().getReference(0);
+        description.fileOrIdentifier=file(module).getFullPathName();
+        return description.createIdentifierString().toStdString();
+    };
+    unsigned run=0;fs::path registryFile;
+    // Every open has a registry of its own, so no case is served from another's catalogue.
+    const auto opens=[&](const char* format,const std::string& uid,const std::string& hint,bool emptyRegistry,std::string& error) {
+        scan::Config config;config.registry=registryFile=root/("registry-"+std::to_string(run++)+".sqlite");
+        config.executable=media::pathFromUtf8(ADI_CATALOGUE_SCANNER);
+        if(emptyRegistry){const auto registry=PluginRegistry::open(config.registry,error);require(static_cast<bool>(registry),"create an empty registry");}
+        device::JuceDeviceLoader loader(false);loader.setScanConfig(config);loader.addSearchPath(file(plugins));
+        rows::PluginRef ref;ref.format=format;ref.uid=uid;ref.pathHint=hint;
+        engine::DeviceRequest request;request.ref=&ref;request.sampleRate=48000;request.maxFrames=64;
+        error.clear();const auto instance=loader.fn()(request,error);
+        const bool loaded=instance && instance->loaded();
+        require(!loaded || loader.stats().scans==0,"a usable saved path loads without walking the folders");
+        require(loaded || loader.stats().notFound==1,"a refused saved path is counted as a missing plug-in");
+        return loaded;
+    };
+    std::string error;bool passed=true;
+    const auto expect=[&](bool ok,const char* what) {
+        if(!ok){passed=false;std::printf("STRANGERS_HINT FAIL -- %s (%s)\n",what,error.c_str());}
+    };
+    const std::string clap="org.adi.catalogue.runtime";
+    const auto untouched=[&](const fs::path& module){const auto seen=pids(module);return seen.child==0 && seen.parent==0;};
+    expect(opens("clap",clap,text(inside),true,error) && pids(inside).child==1,"a CLAP inside the user's folder is probed and loads");
+    expect(!opens("clap",clap,text(stranger),true,error) && untouched(stranger) && error.find("NeedsDiscovery")!=error.npos,
+        "a CLAP outside every plug-in folder is never probed or loaded");
+    expect(!opens("clap",clap,text(beside),true,error) && untouched(beside),"a sibling folder whose name begins like the user's is outside it");
+    expect(opens("clap",clap,text(plugins/"Sub"/".."/"inside.clap"),true,error),"a saved path with dots that ends inside loads");
+    expect(!opens("clap",clap,text(plugins/".."/"song"/"stranger.clap"),true,error) && untouched(stranger),"dots that lead out are refused");
+    // A probed VST3 stands in the registry, whatever became of it.
+    const auto probed=[&](const fs::path& module) {
+        std::string ignored;const auto stored=scan::readCatalogue(registryFile,ignored);
+        return stored && stored->find("vst3",text(fs::canonical(module)))!=nullptr;
+    };
+    std::error_code link;
+    fs::create_directory_symlink(plugins,song/"alias",link);
+    if(!link)fs::create_directory_symlink(song,plugins/"way-out",link);
+    if(link)std::printf("STRANGERS_HINT links not made on this account: %s\n",link.message().c_str());
+    else {
+        expect(opens("clap",clap,text(song/"alias"/"inside.clap"),true,error),"a link that ends inside the user's folder loads");
+        expect(!opens("clap",clap,text(plugins/"way-out"/"stranger.clap"),true,error) && untouched(stranger),"a link that leads out is refused");
+        fs::remove(song/"alias");fs::remove(plugins/"way-out");
+    }
+#if defined(_WIN32)
+    auto upper=text(inside);for(char& ch:upper)if(ch>='a' && ch<='z')ch=static_cast<char>(ch-'a'+'A');
+    expect(opens("clap",clap,upper,true,error),"another letter case is the same folder on Windows");
+    // The same files by this computer's own administrative share: a network path, whatever it holds.
+    const auto share=[](const fs::path& path){auto bytes=text(path);bytes[1]='$';return "\\\\localhost\\"+bytes;};
+    expect(!opens("clap",clap,share(stranger),true,error) && untouched(stranger),"a network path to a CLAP is refused");
+    expect(!opens("vst3",uidOf(media::pathFromUtf8(share(strangerVst3))),share(strangerVst3),true,error),"a network path to a VST3 is refused");
+#endif
+    expect(opens("vst3",uidOf(insideVst3),text(insideVst3),true,error) && probed(insideVst3),"a VST3 inside the user's folder is probed and loads");
+    expect(!opens("vst3",uidOf(strangerVst3),text(strangerVst3),true,error) && !probed(strangerVst3),"a VST3 outside every plug-in folder is never probed or loaded");
+    // The first song opens before ADI has ever scanned: no registry, so the user's own folders are walked instead.
+    expect(!opens("clap","org.stranger.effect",text(stranger),false,error) && untouched(stranger) &&
+        error.find("NeedsDiscovery")!=error.npos,"before any scan too, the stranger's CLAP is only missing");
+    expect(!opens("vst3",uidOf(strangerVst3)+"0",text(strangerVst3),false,error) && !probed(strangerVst3),
+        "before any scan too, the stranger's VST3 is only missing");
+    require(passed,"a saved path outside the user's plug-in folders was used");
+}
 struct DiscoveryGate {
     std::atomic<bool> entered{false}, arrived{false}, released{false}, ranOnCaller{false};
     std::thread::id caller=std::this_thread::get_id();
@@ -414,18 +495,17 @@ inline void savedPathAfterDiscovery(const juce::PluginDescription& instrument) {
     using device::DiscoveryMode;using device::DiscoveryOutcome;using device::DiscoveryPhase;
     TempDirectory scratch("discovery_operation","saved_path");
     const auto root=fs::canonical(scratch.path());
-    const auto empty=root/"empty";fs::create_directory(empty);
-    const auto clap=root/"outside.clap";copyClap(clap);
+    const auto folder=root/"plug-ins";fs::create_directory(folder);
+    const auto clap=folder/"installed.clap";
     const auto source=media::pathFromUtf8(ADI_CATALOGUE_FIXTURE);
-    const auto vst3=root/source.filename();
-    fs::copy(source,vst3,fs::copy_options::recursive);
+    const auto vst3=folder/source.filename();
     scan::Config config;
     config.registry=root/"registry.sqlite";
     config.executable=root/"saved-path-scanner.exe";
     fs::copy_file(media::pathFromUtf8(ADI_CATALOGUE_SCANNER),config.executable);
     device::JuceDeviceLoader loader(false);
     loader.setScanConfig(config);
-    loader.addSearchPath(juce::File(juce::String::fromUTF8(text(empty).c_str())));
+    loader.addSearchPath(juce::File(juce::String::fromUTF8(text(folder).c_str())));
     const auto job=loader.startDiscovery(DiscoveryMode::Incremental,1);
     const auto deadline=std::chrono::steady_clock::now()+15s;
     while(loader.discoveryProgress().phase!=DiscoveryPhase::Ready && std::chrono::steady_clock::now()<deadline)
@@ -435,6 +515,8 @@ inline void savedPathAfterDiscovery(const juce::PluginDescription& instrument) {
     require(initial && initial->outcome==DiscoveryOutcome::Published && initial->catalogue &&
             initial->catalogue->clap.empty() && initial->catalogue->vst3.empty() && loader.hydrateCatalogue(error),
             "an adopted empty Browser catalogue starts the saved-path fixture");
+    copyClap(clap); // both installed after that scan
+    fs::copy(source,vst3,fs::copy_options::recursive);
     rows::PluginRef ref;
     ref.format="clap";ref.uid="org.adi.catalogue.runtime";ref.pathHint=text(clap);
     engine::DeviceRequest request;request.ref=&ref;request.sampleRate=48000;request.maxFrames=64;
@@ -448,12 +530,12 @@ inline void savedPathAfterDiscovery(const juce::PluginDescription& instrument) {
     }
     const auto nativeClap=loader.fn()(request,error);
     require(nativeClap && nativeClap->loaded() && pids(clap).child==1 && pids(clap).parent==1,
-            "a saved CLAP outside the search roots is probed in a child before loading");
+            "a saved CLAP installed since the scan is probed in a child before loading");
     auto description=instrument;
     description.fileOrIdentifier=juce::File(juce::String::fromUTF8(text(vst3).c_str())).getFullPathName();
     ref.format="vst3";ref.uid=description.createIdentifierString().toStdString();ref.pathHint=text(vst3);
     const auto nativeVst3=loader.fn()(request,error);
-    require(nativeVst3 && nativeVst3->loaded(),"a saved VST3 outside the search roots loads after discovery");
+    require(nativeVst3 && nativeVst3->loaded(),"a saved VST3 installed since the scan loads after discovery");
     ref.uid="unknown identity";ref.pathHint.clear();
     require(!loader.fn()(request,error) && error.find("NeedsDiscovery")!=error.npos &&
             loader.stats().scans==1 && loader.catalogue()==initial->catalogue &&
@@ -610,7 +692,7 @@ inline bool scannerDiscoveryContracts() {
         discovery_test_detail::unreadableSearchDirectory();
         auto receipt=discovery_test_detail::modes();discovery_test_detail::refreshModes();discovery_test_detail::parallelDiscovery();
         discovery_test_detail::cacheStates();discovery_test_detail::command();
-        discovery_test_detail::clapHintAndMove();discovery_test_detail::asynchronousDiscovery();
+        discovery_test_detail::strangersHints();discovery_test_detail::clapHintAndMove();discovery_test_detail::asynchronousDiscovery();
         receipt["passed"]=true;receipt["typed_cache_states"]=true;receipt["actual_cli_modes"]=true;
         receipt["serial_parallel_catalogue_equal"]=true;
         std::printf("DISCOVERY_OPERATION %s\n",receipt.dump().c_str());return true;

@@ -7,6 +7,15 @@ discovery switch or fallback. Runtime instantiation/audio remain in process as
 D-03 requires. This branch depends on both independent foundations,
 `engine/plugin-scanner-process` and `engine/plugin-scan-quarantine`.
 
+A project's saved plug-in path (`plugin_refs.path_hint`) is a stranger's text,
+and probing or loading what it names runs it. `scan::usablePluginHint`
+(`adi/plugin_hint.hpp`) is the only way from such a path to the scanner or a
+host: the real path, links and junctions resolved, must lie inside a plug-in
+folder the user configured or a standard one, by whole path parts. A share, a
+device path or a mapped drive is refused before it is touched, unless it is
+written inside a folder the user configured. A refused path is an ordinary
+missing plug-in, and the project's row is kept as it is.
+
 `scan::Scanner::open(Config,error)` opens the shared version-3 PluginRegistry.
 Config defaults to appdata's registry and an `adi_plugin_scanner[.exe]` beside
 the current executable. Explicit paths must be absolute. Process bounds and

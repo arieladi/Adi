@@ -9,6 +9,7 @@
 #include "adi/appdata.hpp"
 #include "adi/engine/remote_devices.hpp"
 #include "juce/net_plugin_admission.hpp"
+#include "adi/plugin_hint.hpp"
 #include "adi/scan_catalogue.hpp"
 #include "adi/scan_prune.hpp"
 #include "adi/media/media_ops.hpp"
@@ -63,7 +64,7 @@ struct JuceDeviceLoader::DiscoveryJob {
     ~DiscoveryJob(){cancelled.store(true,std::memory_order_relaxed);}
 };
 
-JuceDeviceLoader::JuceDeviceLoader(bool includeDefaultSearchPaths) {
+JuceDeviceLoader::JuceDeviceLoader(bool includeDefaultSearchPaths) : standardFolders_(includeDefaultSearchPaths) {
     if(includeDefaultSearchPaths)setSearchPaths(defaultSearchPaths());
 }
 
@@ -472,6 +473,19 @@ std::optional<juce::PluginDescription> movedVst3(const juce::KnownPluginList& ca
 }
 } // namespace
 
+std::optional<std::filesystem::path> JuceDeviceLoader::usableHint(const std::string& hint) const {
+    if(hint.empty())return std::nullopt;
+    std::vector<std::string> folders;
+    const auto add=[&](const PluginSearchPaths& paths) {
+        for(int i=0;i<paths.vst3.getNumPaths();++i)folders.push_back(paths.vst3[i].getFullPathName().toStdString());
+        folders.insert(folders.end(),paths.clap.begin(),paths.clap.end());
+    };
+    add(*searchPaths_);
+    // The user can leave the standard folders out of a scan; a song's plug-in installed there still loads.
+    if(standardFolders_)add(defaultSearchPaths());
+    return scan::usablePluginHint(hint,folders);
+}
+
 std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceRequest& rq,
                                                            std::string& err, const Vst3ClassLookup& localVst3) {
     const rows::PluginRef& ref = *rq.ref;
@@ -496,12 +510,13 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceR
     const bool absoluteHint = juce::File::isAbsolutePath(hint);
     bool knownHint = !found && absoluteHint &&
         known_->getTypeForFile(juce::File(hint).getFullPathName()) != nullptr;
+    // Asked about the exact spelling the scanner is given below, and before anything touches the path.
+    std::optional<std::filesystem::path> installedHint;
     if(!found && absoluteHint) {
-        const auto original=juce::File(hint).getFullPathName();const auto bytes=original.toStdString();
-        std::error_code ec;const auto canonical=std::filesystem::canonical(
-            std::filesystem::path(std::u8string(bytes.begin(),bytes.end())),ec);
-        if(!ec) {
-            const auto path=canonical.u8string();const auto canonicalText=juce::String::fromUTF8(
+        const auto original=juce::File(hint).getFullPathName();
+        installedHint=usableHint(original.toStdString());
+        if(installedHint) {
+            const auto path=installedHint->u8string();const auto canonicalText=juce::String::fromUTF8(
                 reinterpret_cast<const char*>(path.c_str()));
             for(const auto& description:known_->getTypes())if(description.fileOrIdentifier==canonicalText) {
                 knownHint=true;
@@ -531,8 +546,7 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeVst3(const engine::DeviceR
     // A completed discovery job owns the Browser catalogue. A project's
     // explicit path can still discover exactly one installed module when the
     // job has finished, using the same isolated helper and registry checks.
-    if (!found && !cacheOnly_ && !discoveryJob_ && absoluteHint &&
-        juce::File(hint).hasFileExtension("vst3") && juce::File(hint).exists()) {
+    if (!found && !cacheOnly_ && !discoveryJob_ && installedHint && juce::File(hint).hasFileExtension("vst3")) {
         juce::KnownPluginList types;
         const auto report=vst3_.scanFile(hint,types,scanConfig_);
         if(!report.complete || !report.failures.empty()) {
@@ -603,19 +617,11 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeClap(const engine::DeviceR
     // Discovery/quarantine resolves aliases. Preserve an older project's
     // preferred installed copy when its saved hint used a symlink or dots.
     std::string preferred=ref.pathHint;
-    std::filesystem::path installedHint;
-    if(!preferred.empty()) {
-        const auto path=media::pathFromUtf8(preferred);
-        std::error_code error;
-        if(path.is_absolute()) {
-            const auto canonical=std::filesystem::canonical(path,error);
-            if(!error) {
-                const auto bytes=canonical.u8string();
-                preferred.assign(bytes.begin(),bytes.end());
-                if(juce::File(juce::String::fromUTF8(preferred.c_str())).hasFileExtension("clap"))
-                    installedHint=canonical;
-            }
-        }
+    auto installedHint=usableHint(preferred);
+    if(installedHint) {
+        const auto bytes=installedHint->u8string();
+        preferred.assign(bytes.begin(),bytes.end());
+        if(!juce::File(juce::String::fromUTF8(preferred.c_str())).hasFileExtension("clap"))installedHint.reset();
     }
     const auto find=[&]() -> const ClapPluginRef* {
         const ClapPluginRef* first=nullptr;
@@ -629,13 +635,13 @@ std::unique_ptr<DeviceInstance> JuceDeviceLoader::makeClap(const engine::DeviceR
         return first;
     };
     auto* pick=find();
-    if(pick==nullptr && !cacheOnly_ && !discoveryJob_ && !installedHint.empty()) {
+    if(pick==nullptr && !cacheOnly_ && !discoveryJob_ && installedHint) {
         auto scanner=scan::Scanner::open(scanConfig_,err);
         if(!scanner) {
             ++stats_.notFound;++stats_.needsDiscovery;err="NeedsDiscovery: "+err;
             return nullptr;
         }
-        const auto result=scanner->probe("clap",installedHint);
+        const auto result=scanner->probe("clap",*installedHint);
         if(result.state!=scan::State::Ready) {
             ++stats_.failed;err=result.error.empty()?"CLAP path-hint scan incomplete":result.error;
             return nullptr;

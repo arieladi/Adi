@@ -330,6 +330,7 @@ add_library(adi_core STATIC
     src/adi/plugin_registry.cpp
     src/adi/scan_process.cpp
     src/adi/plugin_scanner.cpp
+    src/adi/plugin_hint.cpp
     src/adi/scan_catalogue.cpp
     src/adi/scan_prune.cpp
     src/adi/scan_stamp.cpp
@@ -1173,6 +1174,10 @@ target_compile_definitions(adi_plugin_scanner_tests PRIVATE
     ADI_SCAN_STATIC_FIXTURE="$<TARGET_FILE:adi_scan_clap_static_fixture>")
 add_dependencies(adi_plugin_scanner_tests adi_plugin_scanner adi_scan_clap_fixture adi_scan_clap_static_fixture)
 add_test(NAME adi_plugin_scanner_tests COMMAND adi_plugin_scanner_tests)
+
+add_executable(adi_plugin_hint_tests tests/test_plugin_hint.cpp)
+target_link_libraries(adi_plugin_hint_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_plugin_hint_tests COMMAND adi_plugin_hint_tests)
 
 add_executable(adi_scan_self_test_tests tests/test_scan_self_test.cpp)
 target_link_libraries(adi_scan_self_test_tests PRIVATE adi_core adi_warnings)
