@@ -18,6 +18,8 @@ defaults:
 
 # The Stream Deck app runs only on Windows and macOS, so the native helper is
 # compiled on exactly those two. (teVirtualMIDI on Windows; CoreMIDI on macOS.)
+# Windows is built by hand: its virtual MIDI library may not be passed on, so it is
+# not in this repository (README.md says where to get it).
 jobs:
   build:
     name: build (${{ matrix.os }})
@@ -25,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [macos-latest]
     steps:
       - uses: actions/checkout@v4
 
