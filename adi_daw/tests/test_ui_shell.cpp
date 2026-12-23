@@ -7353,6 +7353,10 @@ void rackAutoSelectPlainSong(AppCommands &commands, const std::filesystem::path 
     document = ProjectDocument::open(path, false, {}, error);
     check(document && document->views().rackAutoSelect().enabled(78, false) && shown(*document, false) == true,
           "SC-305: a plain song keeps Auto Select on through close and reopen");
+    // Main keeps only the racks that are on, so a Drum Rack with no saved switch is off,
+    // and a Drum Rack switched off stays off after reopening.
+    check(document && !document->views().rackAutoSelect().enabled(90, true),
+          "SC-305: a Drum Rack a plain song holds no switch for shows Auto Select off, as on main");
 
     // Main keeps the racks that are on in the window's state, as an id array.
     const auto mainPath = dir / "rack-auto-main.adi";
