@@ -144,6 +144,7 @@ inline Json formatCase(const std::string& format) {
         const auto original=media::pathFromUtf8(ADI_CATALOGUE_FIXTURE);module=scratch.path()/"modules"/original.filename();
         fs::copy(original,module,fs::copy_options::recursive);
     }
+    const juce::File modules(juce::String::fromUTF8(text(module.parent_path()).c_str()));
     rows::PluginRef ref;ref.format=format;std::string error;
     if(format=="clap") {
         auto scanner=scan::Scanner::open(config,error);require(static_cast<bool>(scanner),error);
@@ -164,7 +165,7 @@ inline Json formatCase(const std::string& format) {
     engine::SessionSpec spec;spec.channels=2;spec.sampleRate=48000;spec.maxFrames=64;spec.performanceState=false;
     std::vector<std::uint8_t> saved;std::string stateHash;double savedDrive=0,savedPatch=0;
     {
-        device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        device::JuceDeviceLoader loader;loader.setScanConfig(config);loader.addSearchPath(modules);
         require(loader.hydrateCatalogue(error),"initial hydration: "+error);
         engine::Session session;session.graph().setFadeFrames(0);
         require(session.load(*store,loader.fn(),spec),"initial Session: "+session.error());
@@ -201,7 +202,7 @@ inline Json formatCase(const std::string& format) {
     require(!fs::exists(config.executable),"helper unexpectedly present");
     store=Store::open(project,storeError);require(static_cast<bool>(store) && !store->readOnly(),"reopen persisted project");
     {
-        device::JuceDeviceLoader fresh;fresh.setScanConfig(config);require(fresh.hydrateCatalogue(error),"fresh cached hydration: "+error);
+        device::JuceDeviceLoader fresh;fresh.setScanConfig(config);fresh.addSearchPath(modules);require(fresh.hydrateCatalogue(error),"fresh cached hydration: "+error);
         require(fresh.stats().requests==0 && fresh.stats().scans==0 && fresh.clap().libraryCount()==0,"hydration performed runtime work");
         engine::Session session;session.graph().setFadeFrames(0);
         require(session.load(*store,fresh.fn(),spec),"reopened Session: "+session.error());

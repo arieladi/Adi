@@ -436,6 +436,12 @@ inline void strangersHints() {
     expect(!opens("clap",clap,text(beside),true,error) && untouched(beside),"a sibling folder whose name begins like the user's is outside it");
     expect(opens("clap",clap,text(plugins/"Sub"/".."/"inside.clap"),true,error),"a saved path with dots that ends inside loads");
     expect(!opens("clap",clap,text(plugins/".."/"song"/"stranger.clap"),true,error) && untouched(stranger),"dots that lead out are refused");
+    // The guard judges the saved text itself, not what JUCE would make of it.
+    expect(!opens("vst3",uidOf(insideVst3),"~"+text(insideVst3),true,error),"a path that begins at a user's home is refused");
+#if defined(_WIN32)
+    expect(!opens("vst3",uidOf(insideVst3),text(insideVst3).substr(2),true,error),"a path without its drive is refused, not read on the present one");
+    expect(!opens("vst3",uidOf(insideVst3),"//"+text(insideVst3).substr(2),true,error),"a path with three leading slashes is refused");
+#endif
     // A probed VST3 stands in the registry, whatever became of it.
     const auto probed=[&](const fs::path& module) {
         std::string ignored;const auto stored=scan::readCatalogue(registryFile,ignored);
@@ -448,6 +454,14 @@ inline void strangersHints() {
     else {
         expect(opens("clap",clap,text(song/"alias"/"inside.clap"),true,error),"a link that ends inside the user's folder loads");
         expect(!opens("clap",clap,text(plugins/"way-out"/"stranger.clap"),true,error) && untouched(stranger),"a link that leads out is refused");
+        // Both formats go by the name of what is there, not by that of a link to it.
+        const auto plain=plugins/"not-a-plug-in.bin",named=plugins/"named.vst3";
+        fs::copy(fixture,plain,fs::copy_options::recursive);
+        if(fs::is_directory(plain))fs::create_directory_symlink(plain,named);else fs::create_symlink(plain,named);
+        const bool opened=opens("vst3",uidOf(named),text(named),true,error);
+        std::string ignored;const auto stored=scan::readCatalogue(registryFile,ignored);
+        expect(!opened && stored && stored->modules.empty(),"a VST3 name on a link to another kind of file is not probed");
+        fs::remove(named);fs::remove_all(plain);
         fs::remove(song/"alias");fs::remove(plugins/"way-out");
     }
 #if defined(_WIN32)
@@ -466,6 +480,78 @@ inline void strangersHints() {
     expect(!opens("vst3",uidOf(strangerVst3)+"0",text(strangerVst3),false,error) && !probed(strangerVst3),
         "before any scan too, the stranger's VST3 is only missing");
     require(passed,"a saved path outside the user's plug-in folders was used");
+}
+// An older ADI scanned whatever a song named, so the user's catalogue can hold a stranger's module. Its ID opens
+// it no more than its path does. A folder the user has taken off the list is, for its plug-ins, the same case.
+inline void cataloguedOutside() {
+    TempDirectory scratch("discovery_operation","catalogued_outside");
+    const auto root=fs::canonical(scratch.path());
+    const auto plugins=root/"Plug-ins",song=root/"a-song";
+    for(const auto& folder:{plugins,song})fs::create_directories(folder);
+    const auto fixture=media::pathFromUtf8(ADI_CATALOGUE_FIXTURE);
+    const auto strangerClap=song/"stranger.clap",strangerVst3=song/fixture.filename();
+    copyClap(strangerClap);fs::copy(fixture,strangerVst3,fs::copy_options::recursive);
+    const auto file=[](const fs::path& path){return juce::File(juce::String::fromUTF8(text(path).c_str()));};
+    scan::Config config;config.registry=root/"registry.sqlite";config.executable=media::pathFromUtf8(ADI_CATALOGUE_SCANNER);
+    std::string error;
+    {const auto scanner=scan::Scanner::open(config,error);
+        require(scanner && scanner->probe("clap",strangerClap).state==scan::State::Ready,"the older ADI's CLAP row");}
+    juce::KnownPluginList types;device::Vst3Host host;
+    const auto report=host.scanFile(juce::String::fromUTF8(text(strangerVst3).c_str()),types,config);
+    require(report.complete && report.failures.empty() && types.getNumTypes()==3,"the older ADI's VST3 row");
+    const auto vst3=types.getTypes().getReference(0).createIdentifierString().toStdString();
+    const std::string clap="org.adi.catalogue.runtime";
+    bool passed=true;
+    const auto expect=[&](bool ok,const char* what) {
+        if(!ok){passed=false;std::printf("CATALOGUED_OUTSIDE FAIL -- %s (%s)\n",what,error.c_str());}
+    };
+    const auto opens=[&](device::JuceDeviceLoader& loader,const char* format,const std::string& uid,const std::string& hint) {
+        rows::PluginRef ref;ref.format=format;ref.uid=uid;ref.pathHint=hint;
+        engine::DeviceRequest request;request.ref=&ref;request.sampleRate=48000;request.maxFrames=64;
+        error.clear();const auto instance=loader.fn()(request,error);return instance && instance->loaded();
+    };
+    const auto rowsKept=[&]{std::string ignored;const auto stored=scan::readCatalogue(config.registry,ignored);return stored && stored->modules.size()==2;};
+    const auto missing=[&](device::JuceDeviceLoader& loader,const char* format,const std::string& uid,const std::string& hint) {
+        const auto before=loader.stats();
+        return !opens(loader,format,uid,hint) && loader.stats().notFound==before.notFound+1 && loader.stats().failed==before.failed &&
+            loader.stats().scans==before.scans && error.find("NeedsDiscovery")!=error.npos;
+    };
+    {
+        device::JuceDeviceLoader loader(false);loader.setScanConfig(config);loader.addSearchPath(file(plugins));
+        for(const bool withPath:{false,true}) {
+            expect(missing(loader,"clap",clap,withPath?text(strangerClap):""),"a catalogued CLAP outside the folders is an ordinary missing one");
+            expect(missing(loader,"vst3",vst3,withPath?text(strangerVst3):""),"a catalogued VST3 outside the folders is an ordinary missing one");
+        }
+        expect(pids(strangerClap).parent==0 && rowsKept(),"it is not loaded, and its row stays for when the folder comes back");
+        // The user configures that folder, and later takes it off the list again.
+        loader.addSearchPath(file(song));
+        expect(opens(loader,"clap",clap,"") && opens(loader,"vst3",vst3,""),"in a folder of the user's both load by their ID");
+        device::PluginSearchPaths without;without.vst3.add(file(plugins));without.clap.push_back(text(plugins));
+        loader.setSearchPaths(without);
+        expect(missing(loader,"clap",clap,text(strangerClap)) && missing(loader,"vst3",vst3,text(strangerVst3)),"off the list both are missing again");
+    }
+    std::error_code link;
+    fs::create_directory_symlink(song,plugins/"elsewhere",link);
+    if(link)std::printf("CATALOGUED_OUTSIDE links not made on this account: %s\n",link.message().c_str());
+    else {
+        // Plug-ins kept on another disk behind a link in the user's folder: the scan goes there, so they load.
+        device::JuceDeviceLoader loader(false);loader.setScanConfig(config);loader.addSearchPath(file(plugins));
+        expect(opens(loader,"clap",clap,"") && opens(loader,"vst3",vst3,"") && loader.stats().scans==0,"a module behind a link in the user's folder loads before the scan");
+        const auto scanned=loader.discover(device::DiscoveryMode::Incremental);
+        expect(scanned && scanned->outcome==device::DiscoveryOutcome::Published && opens(loader,"clap",clap,"") && opens(loader,"vst3",vst3,""),"and after it");
+        fs::remove(plugins/"elsewhere");
+    }
+    // The same plug-in installed properly: the stranger's copy, first in the catalogue, does not stand in its way.
+    copyClap(plugins/"own.clap");fs::copy(fixture,plugins/fixture.filename(),fs::copy_options::recursive);
+    const auto parents=pids(strangerClap).parent;
+    device::JuceDeviceLoader loader(false);loader.setScanConfig(config);loader.addSearchPath(file(plugins));
+    expect(opens(loader,"clap",clap,text(plugins/"own.clap")) && pids(plugins/"own.clap").parent==1 && pids(strangerClap).parent==parents,"the user's own CLAP loads");
+    {const auto scanner=scan::Scanner::open(config,error);juce::KnownPluginList own;
+        require(scanner && host.scanFile(juce::String::fromUTF8(text(plugins/fixture.filename()).c_str()),own,config).complete,"catalogue the user's own VST3");}
+    device::JuceDeviceLoader reopened(false);reopened.setScanConfig(config);reopened.addSearchPath(file(plugins));
+    expect(opens(reopened,"clap",clap,"") && opens(reopened,"vst3",vst3,"") && reopened.stats().moved==1 && pids(strangerClap).parent==parents,
+        "both load by their ID from the user's folder");
+    require(passed,"a module outside the user's plug-in folders was loaded from the catalogue");
 }
 struct DiscoveryGate {
     std::atomic<bool> entered{false}, arrived{false}, released{false}, ranOnCaller{false};
@@ -692,7 +778,7 @@ inline bool scannerDiscoveryContracts() {
         discovery_test_detail::unreadableSearchDirectory();
         auto receipt=discovery_test_detail::modes();discovery_test_detail::refreshModes();discovery_test_detail::parallelDiscovery();
         discovery_test_detail::cacheStates();discovery_test_detail::command();
-        discovery_test_detail::strangersHints();discovery_test_detail::clapHintAndMove();discovery_test_detail::asynchronousDiscovery();
+        discovery_test_detail::strangersHints();discovery_test_detail::cataloguedOutside();discovery_test_detail::clapHintAndMove();discovery_test_detail::asynchronousDiscovery();
         receipt["passed"]=true;receipt["typed_cache_states"]=true;receipt["actual_cli_modes"]=true;
         receipt["serial_parallel_catalogue_equal"]=true;
         std::printf("DISCOVERY_OPERATION %s\n",receipt.dump().c_str());return true;

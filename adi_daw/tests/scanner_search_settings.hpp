@@ -77,8 +77,13 @@ inline bool scannerSearchSettingsContracts() {
             loader.stats().catalogueReads==prior.catalogueReads && warm->catalogue->clap.size()==2,
             "root replacement preserves loaded instance and immutable accepted catalogue without reads/probes");
         verify(adi::test::removeFinishedFile(config.executable),"remove private helper after discovery");
+        // SC-324's catalogue answers only for the folders on the list: off it, an ordinary missing plug-in.
         auto second=loader.fn()(request,error);
-        verify(second && second->loaded() && loader.stats().scans==prior.scans,"known project instance still loads without helper after root change");
+        verify(!second && error.find("NeedsDiscovery")!=error.npos && loader.stats().notFound==prior.notFound+1 && loader.stats().scans==prior.scans,
+            "a plug-in whose folder left the list is missing, with no probe");
+        loader.setSearchPaths(*paths);second=loader.fn()(request,error);
+        verify(second && second->loaded() && loader.stats().scans==prior.scans,"and loads again without helper once the folder is back");
+        loader.setSearchPaths(empty);
         const auto cached=loader.discover(DiscoveryMode::CacheOnly);
         verify(cached && cached->outcome==DiscoveryOutcome::Published && cached->catalogue->vst3.size()==3 &&
             cached->catalogue->clap.size()==2,"CacheOnly does not reinterpret configured roots as deletion or hide cached metadata");

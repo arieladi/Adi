@@ -31,6 +31,7 @@
 #include "juce/juce_device_loader.hpp"
 #include "juce/play_edits.hpp"
 #include "juce/play_diagnostics.hpp"
+#include "juce/plugin_search_settings.hpp"
 #include "juce/vst3_host.hpp"
 
 #include <juce_audio_devices/juce_audio_devices.h>
@@ -534,6 +535,12 @@ int main(int argc, char** argv) {
     std::printf("adi_play -- %s\n\n", juce::SystemStats::getJUCEVersion().toRawUTF8());
 
     adi::device::JuceDeviceLoader loader(!o.searchOnly);
+    if (!o.list && !o.searchOnly) {
+        // A song's plug-ins load only from the user's folders, which are the application's settings.
+        std::string settingsError;
+        if (!adi::device::configurePluginSearchPaths(loader, adi::settings::AppSettings::forApp(adi::appdata::App::Daw), settingsError))
+            std::printf("  plug-in folders from the settings not used: %s\n", settingsError.c_str());
+    }
     for (const std::string& d : o.searchDirs) {
         const juce::String s(d);
         loader.addSearchPath(juce::File::isAbsolutePath(s)
