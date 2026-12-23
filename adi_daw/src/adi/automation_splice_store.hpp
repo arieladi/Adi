@@ -16,6 +16,11 @@ struct NativeSpliceKnot {
     AutomationPoint point{};
     std::optional<engine::CurveSlice> slice;
 };
+// Menu input and clipboard data use the source's scale. A stored ten-choice
+// destination is promoted only by a point on the eleventh choice.
+void mapFilterKnots(std::span<NativeSpliceKnot>, double (*convert)(double));
+void stageFilterKnots(Store&, edit::RowEdits&, clip_edit::CopyIds&, std::int64_t,
+                      std::span<NativeSpliceKnot>);
 /// The floor an `automation_lanes` row is played from (engine::automationFloor,
 /// SPEC §6.3.3): what an edit evaluates at a cut, so the cut plays as before.
 [[nodiscard]] double laneFloor(const Payload &lane);
@@ -55,7 +60,7 @@ prepareEnvelopeSplice(Store &, std::int64_t laneId, std::int64_t begin, std::int
                       std::span<const NativeSpliceKnot> replacement, double sampleRate,
                       std::size_t pointBudget = kSplicePointBudget,
                       std::string_view label = "Replace Automation", std::optional<Payload> selection = {},
-                      std::optional<std::int64_t> endsAt = {});
+                      std::optional<std::int64_t> endsAt = {}, bool menuInput = false);
 /// One breakpoint cut into the segment of the lane's stream that holds `at` (native clock), strictly
 /// between two points, at the value the engine plays there, as one sealed edit (SC-518). Both pieces
 /// keep their part of the segment's curve in a retained range, so the lane plays as before; every

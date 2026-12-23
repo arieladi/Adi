@@ -3845,6 +3845,217 @@ void songFolderDevicePresets(const std::filesystem::path &dir) {
     }
 }
 
+void lowHighPreset(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.auto-filter";
+    const auto *info = findBuiltin(uid);
+    if (!info || !info->available) return;
+    std::string error;
+    const auto loader = device::withBuiltinDevices(test::knobsLoader("cutoff", "clap"));
+    const auto path = dir / "low-high.adi";
+    auto song = ui::ProjectDocument::open(path, true, loader, error);
+    check(song != nullptr, "SC-480: open an Auto Filter song");
+    if (!song) return;
+    const auto marked = [&] {
+        return song->store().db().execAndGet("SELECT count(*) FROM extensions WHERE key='low_high'").getInt() == 1;
+    };
+    preset::Preset old;
+    old.device = {"internal", uid, {}};
+    old.deviceName = "Auto Filter";
+    old.parameters = {{"1", 1.}};
+    const auto id = song->loadDevicePreset(old, 4, {});
+    const auto matches = [&](double type) {
+        const auto *runtime = song->session().instanceFor(id);
+        return runtime && std::abs(runtime->getParam("1").normalized - type) < 1.e-6;
+    };
+    check(id && matches(.9) && !marked(), "SC-480: a parameter-only old Vowel preset stays on Vowel");
+    if (!id) return;
+    using engine::ParamEventKind;
+    const auto move = [&](const char *param, double position) {
+        const auto *runtime = song->session().instanceFor(id);
+        const bool moved = runtime && song->parameterGesture(id, param, ParamEventKind::Begin, runtime->getParam(param).normalized) &&
+            song->parameterGesture(id, param, ParamEventKind::Value, position) &&
+            song->parameterGesture(id, param, ParamEventKind::End, position);
+        song->tick(0);
+        return moved;
+    };
+    check(move("1", 1.) && matches(1.) && marked(), "SC-480: choosing Low + High marks the song");
+    check(move("3", .8) && move("43", .25), "SC-480: independently move the high and low cutoffs");
+    const bool captured = song->capturePluginState(id);
+    check(captured, ("SC-480: capture both cutoffs. " + song->error()).c_str());
+    song->setParameterDemand(song.get(), {id});
+    song->tick(0);
+    const auto feed = song->parameterFeed().current();
+    std::filesystem::path file;
+    bool saved = false;
+    if (feed)
+        for (const auto &panel : *feed)
+            if (panel.id == id) saved = song->saveDevicePreset(panel, dir / "filter-library", "Both", file);
+    check(saved, ("SC-480: save the combined preset. " + song->error()).c_str());
+    song.reset();
+    song = ui::ProjectDocument::open(path, false, loader, error);
+    check(song && matches(1.) && marked(), "SC-480: both cuts reopen on the same device");
+    if (!song || !saved) return;
+    const auto other = song->loadDevicePreset(preset::read(file), 4, {});
+    const auto *loaded = song->session().instanceFor(other);
+    check(loaded && loaded->getParam("1").normalized == 1. &&
+              std::abs(loaded->getParam("3").normalized - .8) < 1.e-6 &&
+              std::abs(loaded->getParam("43").normalized - .25) < 1.e-6,
+          "SC-480: the combined preset restores both cutoffs and the new Type");
+    check(move("1", .9), "SC-480: start recording from Vowel");
+    song->prepare(48000, 64);
+    if (!song->startRecording(0, 0, false)) {
+        check(false, "SC-480: start Arrangement Record");
+        return;
+    }
+    std::array<float,64> left{}, right{};
+    float* outputs[]{left.data(),right.data()};
+    engine::AudioIo io;
+    io.out = outputs; io.numOut = 2; io.frames = 64;
+    const auto record = [&](const char* param, double value) {
+        song->process(io);
+        const auto* instance = song->session().instanceFor(id);
+        if (!instance || !song->parameterGesture(id, param, ParamEventKind::Begin, instance->getParam(param).normalized) ||
+            !song->parameterGesture(id, param, ParamEventKind::Value, value)) return false;
+        song->process(io);
+        return song->parameterGesture(id, param, ParamEventKind::End, value);
+    };
+    const auto wrote = [&](const char* param, double expected, bool expanded = false) {
+        SQLite::Statement lane(song->store().db(), "SELECT id FROM automation_lanes WHERE owner_kind='device' "
+                                                  "AND owner_id=? AND param_ref=?");
+        lane.bind(1,id); lane.bind(2,param);
+        if (!lane.executeStep()) return false;
+        const auto laneId = lane.getColumn(0).getInt64();
+        SQLite::Statement scale(song->store().db(), "SELECT 1 FROM extensions WHERE scope_kind='automation_lane' "
+                                                   "AND scope_id=? AND key='type_11'");
+        scale.bind(1,laneId);
+        if (scale.executeStep() != expanded) return false;
+        const auto bytes = song->store().getAutomationData(laneId,{});
+        if (!bytes) return false;
+        const StreamReader<AutomationPoint> points(*bytes,FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto point = points.at(i); point && std::abs(point->value - expected) < 1.e-6) return true;
+        return false;
+    };
+    check(record("1",.6) && wrote("1",6./9), "SC-480: record Comb in a ten-choice lane");
+    check(record("1",1.) && wrote("1",1.,true) && wrote("1",.6,true),
+          "SC-480: recording Low + High promotes the earlier Comb point");
+    check(record("3",.7) && record("43",.3) && wrote("3",.7) && wrote("43",.3),
+          "SC-480: record the two cutoffs in separate lanes");
+    song->stopRecording();
+}
+
+void chainFilterTypes(const std::filesystem::path &dir) {
+    if (const auto *info = findBuiltin("org.adidaw.builtin.auto-filter"); !info || !info->available) return;
+    const auto path = dir / "rack-filters.adi";
+    std::string error;
+    auto song = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    if (!song) { check(false, "SC-480: open the rack source"); return; }
+    song->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
+        "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(80,70,'FX',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(71,80,'Filters');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype,version) VALUES"
+        "(90,'internal','org.adidaw.builtin.auto-filter','Auto Filter','effect','2');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name) VALUES"
+        "(81,71,90,0,'Both'),(82,71,90,1,'Old'),(83,71,90,2,'New');"
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value,real_value) VALUES"
+        "(81,'1',1,10),(82,'1',1,NULL),(82,'43',.4,NULL),(83,'1',.9,9);"
+        "INSERT INTO extensions(ns,key,criticality) VALUES('org.adidaw.builtin.auto-filter','low_high','essential');");
+    song.reset();
+    song = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    if (!song) { check(false, "SC-480: reopen the rack source"); return; }
+    auto snapshot = preset::captureChain(song->store(), song->session().model(), 80, 71);
+    snapshot.name = "Dormant";
+    const auto file = preset::write(dir / "filter-racks", snapshot);
+    song.reset();
+    auto target = ui::ProjectDocument::open(dir / "filter-recall.adi", true, device::withBuiltinDevices(), error);
+    if (!target) { check(false, "SC-480: open the rack destination"); return; }
+    const auto rack = target->loadDevicePreset(preset::read(file), 4, {});
+    SQLite::Statement choices(target->store().db(),
+        "SELECT p.real_value FROM devices d JOIN plugin_params p ON p.device_id=d.id "
+        "JOIN device_chains c ON c.id=d.chain_id WHERE c.parent_device_id=? AND p.param_id='1' ORDER BY d.ord");
+    choices.bind(1,rack);
+    check(rack && choices.executeStep() && choices.getColumn(0).getInt()==10 &&
+          choices.executeStep() && choices.getColumn(0).getInt()==9 &&
+          choices.executeStep() && choices.getColumn(0).getInt()==9,
+          ("SC-480: dormant rack presets distinguish Low + High and both Vowel encodings. " + target->error()).c_str());
+}
+
+// SC-480. Compare keeps the Type of each side, Low + High included.
+void compareFilterTypes(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.auto-filter";
+    if (const auto *info = findBuiltin(uid); !info || !info->available) return;
+    using ui::DeviceCompare;
+    const auto path = dir / "compare-filter.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    const bool ready = doc && doc->insertBuiltin(uid, 4, {});
+    check(ready, "SC-480: one Auto Filter to compare");
+    if (!ready) return;
+    const auto panel = [&] {
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed)
+            if (data.track == 4 && data.uid == uid) return data;
+        return ui::DevicePanelData{};
+    };
+    auto id = panel().id;
+    const auto type = [&] {
+        const auto *runtime = doc->session().instanceFor(id);
+        return runtime ? runtime->getParam("1").normalized : -1.;
+    };
+    const auto choose = [&](double value) {
+        using engine::ParamEventKind;
+        return doc->parameterGesture(id, "1", ParamEventKind::Begin, type()) &&
+               doc->parameterGesture(id, "1", ParamEventKind::Value, value) &&
+               doc->parameterGesture(id, "1", ParamEventKind::End, value);
+    };
+    const auto at = [&](bool b, double value) {
+        const auto shown = panel();
+        return shown.id == id && shown.bankB == b && std::abs(type() - value) < 1.e-6;
+    };
+    const auto saved = [&](double real) {
+        SQLite::Statement row(doc->store().db(), "SELECT real_value FROM plugin_params WHERE device_id=? AND param_id='1'");
+        row.bind(1, id);
+        return row.executeStep() && !row.isColumnNull(0) && std::abs(row.getColumn(0).getDouble() - real) < 1.e-6;
+    };
+    const auto marked = [&] {
+        return doc->store().db().execAndGet("SELECT count(*) FROM extensions WHERE key='low_high'").getInt() == 1;
+    };
+    const auto change = [&] { return doc->compareDevice(panel(), DeviceCompare::Switch); };
+    check(choose(.9) && at(false, .9) && change() && choose(.6) && at(true, .6),
+          "SC-480: Vowel in A and Comb in B");
+    check(change() && at(false, .9) && saved(9), "SC-480: switching to A restores Vowel, not NotchLP");
+    check(change() && at(true, .6) && saved(6), "SC-480: switching to B restores Comb, not DJ");
+    check(choose(1.) && at(true, 1.) && marked(), "SC-480: Low + High in B marks the song");
+    check(change() && at(false, .9) && change() && at(true, 1.) && saved(10) && marked(),
+          "SC-480: Low + High comes back in B with its mark");
+    doc.reset();
+    doc = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(doc && at(false, 1.) && marked(), "SC-480: the compared Low + High reopens as saved");
+    if (!doc) return;
+    // An older song stores Vowel as normalized 1 with no real value.
+    doc.reset();
+    const auto older = dir / "compare-filter-older.adi";
+    doc = ui::ProjectDocument::open(older, true, device::withBuiltinDevices(), error);
+    check(doc && doc->insertBuiltin(uid, 4, {}), "SC-480: one Auto Filter in an older song");
+    if (!doc) return;
+    id = panel().id;
+    check(choose(.9) && saved(9), "SC-480: Vowel in the older song");
+    {
+        SQLite::Statement old(doc->store().db(),
+            "UPDATE plugin_params SET normalized_value=1,real_value=NULL WHERE device_id=? AND param_id='1'");
+        old.bind(1, id);
+        check(old.exec() == 1, "SC-480: store the Type as an older song does");
+    }
+    doc.reset();
+    doc = ui::ProjectDocument::open(older, false, device::withBuiltinDevices(), error);
+    check(doc && at(false, .9), "SC-480: the older Vowel opens as Vowel");
+    if (!doc) return;
+    check(change() && choose(.6) && at(true, .6) && change() && at(false, .9) && saved(9),
+          "SC-480: Compare keeps the older Vowel, not Low + High");
+}
+
 void chainUtilityChannels(const std::filesystem::path &dir) {
     constexpr auto uid = "org.adidaw.builtin.utility";
     if (const auto *info = findBuiltin(uid); !info || !info->available) return;
@@ -11435,6 +11646,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--rack-defaults-only") {
         test::TempDirectory dir("ui_document", "rack-defaults");
+        lowHighPreset(dir.path());
+        chainFilterTypes(dir.path());
+        compareFilterTypes(dir.path());
         chainUtilityChannels(dir.path());
         rackChainPresets(dir.path());
         trackDefaults(dir.path());
@@ -12805,6 +13019,9 @@ int main(int argc, char **argv) {
     trackDefaults(temp.path());
     trackRackDefaults(temp.path());
     rackChainPresets(temp.path());
+    lowHighPreset(temp.path());
+    chainFilterTypes(temp.path());
+    compareFilterTypes(temp.path());
     chainUtilityChannels(temp.path());
     deviceDefaultPresets(temp.path());
     songFolderDevicePresets(temp.path());

@@ -13,6 +13,7 @@
 #include "adi/history_content.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/track_image.hpp"
 #include "adi/track_colours.hpp"
 
@@ -772,7 +773,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
             }
 
             std::string err;
-            if (!d->apply(ctx, payload, err)) {
+            if (!filter_scale::apply(*d, ctx, payload, err)) {
                 r.error = q.opType + ": " + err;
                 return r;
             }

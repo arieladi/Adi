@@ -360,6 +360,14 @@ fs::path defaultPath(const fs::path &library, const std::string &key) {
 }
 } // namespace
 
+bool hasFilterLowCut(const Preset &preset) {
+    if (preset.parameters.contains("43")) return true;
+    const auto state = preset.state.find("state");
+    if (state == preset.state.end()) return false;
+    const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
+    return Json::from_cbor(data, data + state->second.size()).at("params").contains("43");
+}
+
 Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::optional<std::int64_t> chain,
                     const ReadChild &readChild) {
     const bool hasInfo = store.db().tableExists("object_info");
@@ -387,6 +395,19 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
                     if (!bytes || stateDigest(*bytes) != stream.hash)
                         throw std::runtime_error("A chain device's state is missing or damaged.");
                     result.state.emplace(stream.role, std::move(*bytes));
+                }
+                // A dormant device can have just a Type mirror row. Encode its
+                // ordinal on the scale the receiving preset reader will see.
+                if (ref->format == "internal" && ref->uid == "org.adidaw.builtin.auto-filter") {
+                    const auto type = std::ranges::find_if(model.pluginParams, [&](const auto &param) {
+                        return param.deviceId == device.id && param.paramId == "1";
+                    });
+                    if (type != model.pluginParams.end()) {
+                        const double choice = std::round(type->real.value_or(type->normalized * 9));
+                        const bool extended = hasFilterLowCut(result);
+                        if (!extended && choice == 10) result.parameters["43"] = std::log(120./20) / std::log(20000./20);
+                        result.parameters["1"] = choice / (extended || choice == 10 ? 10 : 9);
+                    }
                 }
                 // A parameter-only Utility otherwise looks like v1 to the
                 // Channel migrator. Preserve an existing state byte for byte.

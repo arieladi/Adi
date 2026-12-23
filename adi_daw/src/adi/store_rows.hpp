@@ -446,6 +446,7 @@ struct AutomationLane {
     std::optional<double> minValue;
     std::optional<double> maxValue;
     bool enabled = true;
+    bool filterType11 = false; // SC-480, from the lane-scoped essential extension
 };
 
 /// `automation_data`: one AAUT stream per lane, or per lane and clip for a

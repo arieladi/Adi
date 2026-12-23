@@ -302,6 +302,7 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
                 if(images.at(placed.id)==image)continue;
                 retain(rows,image);
             } else clip_edit::createImage(rows,image);
+            if (image.contains("filterScales")) edit::stageFilterClip(store,rows,ids,image,false);
             effect.after.push_back(state(image,base,time));description.effects.push_back(std::move(effect));
         }
         if(options.policy.automationFollowsClips && has(scope.domains,Domains::Automation)) {
@@ -354,6 +355,10 @@ clip_edit::PreparedEdit detail::prepareCaptured(Store& store,const EditScope& sc
             for(const auto& [envelope,edge]:moves)
                 edit::placeAutomationMaterial(store,rows,ids,time,envelope.track,envelope.begin,
                                                envelope.end,envelope.envelopes,options.referenceRate,edge);
+        }
+        for (const auto& placed : resolved.incoming) {
+            const auto& image = incoming.at(placed.id);
+            if (image.contains("filterScales")) edit::stageFilterClip(store,rows,ids,image,true);
         }
         const auto changes=rows.changes();std::string error;
         if(!changes.empty() && !edit::validateRows(context,{{"changes",changes}},error))throw std::runtime_error(error);

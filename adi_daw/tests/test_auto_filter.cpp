@@ -58,6 +58,47 @@ double bin(const std::vector<float> &x, double hz) {
     }
     return 2 * std::abs(sum) / 48000;
 }
+// SC-480: the original Frequency is the high cut. The low cut is appended
+// after all existing declarations, including sidechain controls.
+void lowHigh() {
+    constexpr auto lowCut = C::LowCut;
+    const auto signal = tone(1000, .2);
+    const auto side = tone(125, .45);
+    const auto run = [&](int type, int circuit, double hz, double low, const std::vector<float> &input,
+                         double amount, double envelope, std::size_t block) {
+        C f;
+        f.set(C::Type, type);
+        f.set(C::Circuit, circuit);
+        f.set(C::Frequency, hz);
+        f.set(lowCut, low);
+        f.set(C::LfoAmount, amount);
+        f.set(C::External, 1);
+        f.set(C::Envelope, envelope);
+        f.prepare(48000);
+        std::vector<float> out(input.size()), other(input.size());
+        for (std::size_t i = 0; i < input.size(); i += block)
+            f.process(input.data() + i, input.data() + i, out.data() + i, other.data() + i,
+                      std::min(block, input.size() - i), side.data() + i, side.data() + i);
+        return out;
+    };
+    const auto gain = [&](double low, double high) {
+        return bin(run(C::LowHigh, 0, high, low, signal, 0, 0, 64), 1000);
+    };
+    const auto pass = gain(100, 10000);
+    check(pass > .15 && gain(6000, 10000) < pass * .01 && gain(100, 150) < pass * .01,
+          "SC-480: each cutoff independently removes the same midrange tone");
+    for (int circuit = 0; circuit < 4; ++circuit) {
+        const auto pair = run(C::LowHigh, circuit, 2100, 470, signal, 18, 22, 97);
+        const auto hp = run(C::HP, circuit, 470, 20, signal, 18, 22, 64);
+        const auto lp = run(C::LP, circuit, 2100, 20, hp, 18, 22, 64);
+        double error = 0;
+        for (std::size_t i = 0; i < lp.size(); ++i)
+            error = std::max(error, std::abs(static_cast<double>(pair[i]) - lp[i]));
+        check(error < 1.e-5, "SC-480: both cuts share the envelope and LFO across all circuits");
+        check(pair == run(C::LowHigh, circuit, 2100, 470, signal, 18, 22, 4096),
+              "SC-480: Low + High is independent of host block size");
+    }
+}
 void liveControls() {
     const auto x = tone(1000,.2);
     for (const auto type : {C::DJ, C::Vowel}) {
@@ -413,11 +454,17 @@ int main() {
         if (p == C::Circuit || p == C::Clip) d.set(C::Drive, 80);
         if (p == C::Pitch || p == C::Formant) d.set(C::Type, C::Vowel);
         if (p == C::Morph) d.set(C::Type, C::MorphFilter);
+        if (p == C::LowCut) {
+            d.set(C::Frequency, 10000);
+            d.set(C::Type, C::LowHigh);
+            return;
+        }
         if (p >= C::SCMix) d.set(C::External, 1);
         if (p >= C::SCFilter) d.set(C::SCListen, 1);
         if (p >= C::SCType) d.set(C::SCFilter, 1);
         if (p >= C::LfoRate && p <= C::LfoSH) d.set(C::LfoAmount, 20);
     }, check);
+    lowHigh();
     liveControls();
     measurements();
     liveDefaultParity();

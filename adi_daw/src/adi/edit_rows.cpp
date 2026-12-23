@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/edit_rows.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_property_ops.hpp"
 #include "adi/clip_volume.hpp"
@@ -99,14 +100,14 @@ std::vector<Change> decode(SQLite::Database& db,const Payload& changes) {
         }
         if(table=="extensions") {
             const auto allowed = [](const Payload& row) {
-                return clip_properties::isScaleMemoryRow(row) || arranger_loop::parseLoopData(row).has_value();
+                return filter_scale::isMarker(row) || clip_properties::isScaleMemoryRow(row) || arranger_loop::parseLoopData(row).has_value();
             };
             if((!before.is_null() && !allowed(before)) ||
                (!after.is_null() && !allowed(after)) ||
                (before.is_object() && after.is_object() &&
                 (clip_properties::isScaleMemoryRow(before) != clip_properties::isScaleMemoryRow(after) ||
                  before.at("scope_id") != after.at("scope_id"))))
-                throw std::runtime_error("captured edits may only address remembered clip scales or the arrangement loop");
+                throw std::runtime_error("captured edits may only address remembered clip scales, Auto Filter Type scales or the arrangement loop");
         }
         const auto current=rowKey(db,spec.table,key);
         if((!current && !before.is_null()) || (current && *current!=before))
@@ -125,6 +126,14 @@ std::vector<Change> decode(SQLite::Database& db,const Payload& changes) {
 void guardReferences(SQLite::Database& db,const std::vector<Change>& changes) {
     std::map<Key,const Change*> byKey;
     for(const auto& change:changes)byKey[{change.spec->table,change.key.dump()}]=&change;
+    for (const auto& change : changes) {
+        if (std::string_view(change.spec->table) != "extensions" || !filter_scale::isMarker(change.after)) continue;
+        const auto key = Payload{{"id", change.after.at("scope_id")}};
+        const auto staged = byKey.find({"automation_lanes",key.dump()});
+        const auto lane = staged == byKey.end() ? detail::captureRowKey(db,"automation_lanes",key)
+                                                 : std::optional<Payload>{staged->second->after};
+        if (!lane || !filter_scale::isType(db,*lane)) throw std::runtime_error("Missing Auto Filter Type lane.");
+    }
     for(const auto& change:changes) {
         if(std::string_view(change.spec->table)!="extensions" || change.after.is_null() ||
            !clip_properties::isScaleMemoryRow(change.after))continue;

@@ -34962,6 +34962,20 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         data.records.push_back({.id="2", .name="Slope", .text={}, .stepCount=4});
         check(filterCard->resolve("legacy", data, {}) == "2" && filterCard->resolve("2", data, {}).empty(),
               "a v1 Auto Filter keeps the four-position slope menu");
+        data.records.front().stepCount = 11;
+        data.records.push_back({.id="43", .name="Low Cut", .playing=.24, .text={}});
+        std::array<builtin_card::Handle,2> cuts{};
+        check(filterCard->handles(data, {}, cuts) == 2 && cuts[0].xParameter == "43" &&
+              cuts[1].xParameter == "3" && cuts[0].x == .24f && cuts[1].x == .55f,
+              "SC-480: Low + High exposes two cutoff handles on the same graph");
+        filterCard->curveSamples(data, {}, 48000., response);
+        check(response[1] < response[65] && response[150] < response[65],
+              "SC-480: the response loses both ends");
+        for (int page : {0,1}) {
+            const builtin_card::Selection s{{page,0,0}};
+            check(cardLayout(*filterCard, data, s, 43) > 20 && filterCard->resolve("43", data, s) == "43",
+                  "SC-480: two frequency controls fit on either modulation page");
+        }
     }
     check(filterCard && filterCard->enabled, "Auto Filter has mode-sensitive controls");
     if (filterCard && filterCard->enabled) {
@@ -51419,6 +51433,11 @@ int main(int argc, char **argv) {
         exportPage(commands, temp.path());
         exportAdvanced(temp.path());
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--builtin-panel-only") {
+        builtinPanelWithoutConfigure(commands, temp.path());
+        std::printf("%d checks, %d failures (built-in panel)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--export-plugin-editors-only") {
