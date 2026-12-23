@@ -139,7 +139,8 @@ public:
       : db(database), catalog(schema), sourceRead(source), inverseLimit_(inverseLimit), remaining_(inverseLimit) {}
   bool ignored(const std::string &name) const {
       return sourceRead && (name == "frozen_renders" || name == "frozen_groups" || name == "device_panels" ||
-                            name == "object_info" || name == "device_panel_params" || name == "controller_maps" ||
+                            name == "object_info" || name == "device_panel_params" || name == "device_panel_axes" ||
+                            name == "controller_maps" ||
                             name == "clip_slots" || name == "clip_launch" || name == "auto_fade_settings");
   }
     std::map<Identity,Row> rows;
@@ -436,6 +437,10 @@ class TrackCopyImage {
                 continue;
             const auto name = entry.at("table").get<std::string>();
             if ((name == "midi_track_outputs" || name == "device_mpe_zones") && !catalog.tables.contains(name))
+                continue;
+            // Imported tracks can carry staged children absent from an older song.
+            // A local duplicate still requires the original schema.
+            if (foreignProject_ && !catalog.tables.contains(lower(name)))
                 continue;
             const auto &source = entry.at("before");
             const auto &table = catalog.get(name);

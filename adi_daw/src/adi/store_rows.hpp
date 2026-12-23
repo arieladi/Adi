@@ -497,6 +497,8 @@ struct Model {
     std::vector<DeviceRoute> deviceRoutes;
     std::map<std::int64_t, engine::MpeOutputZone> deviceMpeZones{};
     std::vector<DevicePanel> devicePanels;
+    bool hasPanelAxesTable = false;
+    std::map<std::int64_t, std::array<std::string, 2>> panelAxes;
     std::vector<GroupSumming> summing;       ///< ADR-0174
     std::vector<Remark> remarks;
     std::vector<AutomationLane> automationLanes;   ///< by id
@@ -524,6 +526,7 @@ void readClipNotes(Model&, const Store&, std::int64_t clipId);
 /// appends to `problems`.
 [[nodiscard]] std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store&);
 [[nodiscard]] std::map<std::int64_t, MidiTrackOutput> readMidiTrackOutputs(const Store&);
+[[nodiscard]] std::map<std::int64_t, CustomControllerLayout> readCustomControllerLayouts(const Store&);
 [[nodiscard]] Model readModel(const Store&);
 
 struct PitchExtractionRows {

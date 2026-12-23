@@ -3,6 +3,7 @@
 // See vst3_host.hpp, in particular for what JUCE's host path cannot carry.
 
 #include "juce/vst3_host.hpp"
+#include "juce/hosted_pair.hpp"
 #include <charconv>
 #include <string_view>
 #include "juce/vst3_scan_host.hpp"
@@ -573,6 +574,7 @@ void Vst3Device::readParameters() {
     // names a VST3 parameter by its id in decimal, as the automation lanes do).
     pending_ = std::make_unique<PendingParam[]>(params_.size());
     pendingSent_.assign(params_.size(), 0);
+    posted_.resize(params_.size());
     wireIds_.assign(params_.size(), 0);
     wireValid_.assign(params_.size(), 0);
     for (std::size_t i = 0; i < params_.size(); ++i) {
@@ -637,7 +639,7 @@ void Vst3Device::pumpMainThread() {
 
 void Vst3Device::postToProcessor(std::size_t i, double normalized) noexcept {
     if (pending_ == nullptr || i >= params_.size() || wireValid_[i] == 0) return;
-    pending_[i].value.store(normalized, std::memory_order_relaxed);
+    pending_[i].value.store(normalized, std::memory_order_release);
     pending_[i].sequence.fetch_add(1, std::memory_order_release);
     pendingEpoch_.fetch_add(1, std::memory_order_release);
 }
@@ -647,13 +649,20 @@ void Vst3Device::drainPosted() noexcept {
     if (epoch == pendingSeen_ || pending_ == nullptr) return;
     // A value posted after this scan bumps the epoch again, so the next call scans again. A slot whose
     // value finds the pool full stays unsent and is retried in the next call.
-    bool all = true;
+    const auto revision = pairRevision_.load(std::memory_order_acquire);
+    if (revision & 1u) return;
+    std::size_t count = 0;
     for (std::size_t i = 0; i < pendingSent_.size(); ++i) {
         const auto sequence = pending_[i].sequence.load(std::memory_order_acquire);
         if (sequence == pendingSent_[i]) continue;
-        if (paramChanges_.set(static_cast<SV::ParamID>(wireIds_[i]),
-                              pending_[i].value.load(std::memory_order_relaxed), 0))
-            pendingSent_[i] = sequence;
+        posted_[count++] = {i, sequence, pending_[i].value.load(std::memory_order_acquire)};
+    }
+    if (revision != pairRevision_.load(std::memory_order_acquire)) return;
+    bool all = true;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& change = posted_[i];
+        if (paramChanges_.set(static_cast<SV::ParamID>(wireIds_[change.index]), change.value, 0))
+            pendingSent_[change.index] = change.sequence;
         else
             all = false;
     }
@@ -705,6 +714,33 @@ bool Vst3Device::setParam(const std::string& paramId, const ParamValue& v) {
         return true;
     }
     return false;
+}
+
+bool Vst3Device::supportsParameterPair(const ParameterPair& values) const noexcept {
+    const auto slots = hostedPairIndices(params_, values);
+    return slots && handles_[(*slots)[0]] && handles_[(*slots)[1]] &&
+           wireValid_[(*slots)[0]] && wireValid_[(*slots)[1]];
+}
+
+bool Vst3Device::setParameterPair(const ParameterPair& values) {
+    const auto slots = hostedPairIndices(params_, values);
+    if (!slots) return false;
+    for (const auto index : *slots)
+        if (!handles_[index] || !wireValid_[index]) return false;
+    HostMutationScope mute(*this);
+    if (!mute.admitted) return false;
+    for (const auto index : *slots) handles_[index]->beginChangeGesture();
+    for (std::size_t i = 0; i < values.size(); ++i)
+        handles_[(*slots)[i]]->setValueNotifyingHost(static_cast<float>(values[i].second));
+    for (const auto index : *slots) handles_[index]->endChangeGesture();
+
+    // A block overlapping publication retries the whole edit on the next
+    // block. The audio callback never spins or waits on the controller.
+    pairRevision_.fetch_add(1, std::memory_order_acq_rel);
+    for (std::size_t i = 0; i < values.size(); ++i)
+        postToProcessor((*slots)[i], values[i].second);
+    pairRevision_.fetch_add(1, std::memory_order_release);
+    return true;
 }
 
 void Vst3Device::audioProcessorParameterChanged(juce::AudioProcessor*, int index, float value) {

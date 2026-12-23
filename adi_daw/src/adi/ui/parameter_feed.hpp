@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <array>
 #include <optional>
 #include <set>
 #include <string>
@@ -91,6 +92,7 @@ struct DevicePanelData {
     std::string route;
     std::optional<engine::MpeOutputZone> mpeZone{};
     panel::Resolved resolved;
+    std::optional<std::array<std::string, 2>> axes; // present on hosted devices in the staged format
     std::vector<panel::Declared> declared;
     std::vector<panel::Record> records;
     // Each parameter's default, normalised, as the plug-in declares it (`ParamDescriptor::

@@ -1,0 +1,47 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "debug",
+      "displayName": "Debug (full symbols)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "compact-debug",
+      "hidden": true,
+      "inherits": "debug",
+      "cacheVariables": {
+        "ADI_ACCEPTANCE": "ON",
+        "ADI_WERROR": "ON"
+      }
+    },
+    {
+      "name": "compact-debug-windows",
+      "displayName": "Compact Debug checks (MSVC)",
+      "description": "Run cmake --preset compact-debug-windows from adi_daw in an x64 developer prompt. Matches hosted CI without Debug symbols or incremental linking. Keeps /Od /Ob0 /MDd /RTC1.",
+      "inherits": "compact-debug",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "$<$<CONFIG:RelWithDebInfo>:ProgramDatabase>",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-INCREMENTAL:NO",
+        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-INCREMENTAL:NO",
+        "CMAKE_MODULE_LINKER_FLAGS_DEBUG": "-INCREMENTAL:NO"
+      }
+    },
+    {
+      "name": "compact-debug-linux",
+      "displayName": "Compact Debug checks (Linux)",
+      "description": "Run cmake --preset compact-debug-linux from adi_daw. Matches hosted CI with line tables for backtraces in C and C++.",
+      "inherits": "compact-debug",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_C_FLAGS_DEBUG": "-g1",
+        "CMAKE_CXX_FLAGS_DEBUG": "-g1"
+      }
+    }
+  ]
+}

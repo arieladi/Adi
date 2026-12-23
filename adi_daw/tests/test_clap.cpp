@@ -529,6 +529,70 @@ struct Fake {
     }
 };
 
+void hostedPairGesture() {
+    section("SC-326: hosted X-Y changes arrive together, including at queue boundaries");
+    Fake fake;
+    fake.params.count = [](const clap_plugin_t*) -> std::uint32_t { return 2; };
+    fake.params.get_info = [](const clap_plugin_t*, std::uint32_t index, clap_param_info_t* out) {
+        if (index > 1) return false;
+        *out = {};
+        out->id = 0x1234abcd + index;
+        out->flags = CLAP_PARAM_IS_AUTOMATABLE;
+        std::snprintf(out->name, sizeof out->name, "%s", index == 0 ? "Cutoff" : "Gain");
+        out->min_value = index == 0 ? 20.0 : -12.0;
+        out->max_value = index == 0 ? 20000.0 : 12.0;
+        out->default_value = index == 0 ? 900.0 : 0.0;
+        return true;
+    };
+    DeviceIdentity identity;
+    identity.format = "clap";
+    ClapDevice device(&fake.plugin, identity);
+    using Pair = DeviceInstance::ParameterPair;
+    const Pair axes{{{"1234abcd", 0.5}, {"1234abce", 0.25}}};
+    const Pair duplicate{{axes[0], axes[0]}};
+    const Pair missing{{axes[0], {"gone", 0.7}}};
+    const Pair outside{{axes[0], {"1234abce", -0.1}}};
+    check(!device.setParameterPair(missing) && !device.setParameterPair(duplicate) &&
+              !device.setParameterPair(outside) && fake.flushes == 0, "invalid axes change neither value");
+    check(device.supportsParameterPair(axes) && device.setParameterPair(axes) && fake.flushes == 1 &&
+              fake.paramValue == -6.0, "inactive X-Y uses a single plain-value flush");
+
+    device.prepare(48000, 64);
+    std::array<float, 64> inL{}, inR{}, outL{}, outR{};
+    const float* input[]{inL.data(), inR.data()};
+    float* output[]{outL.data(), outR.data()};
+    engine::NodeIo io;
+    io.in = input; io.out = output; io.channels = 2; io.frames = 64;
+    bool filled = true;
+    for (int i = 0; i < 255; ++i)
+        filled &= device.setParam("1234abcd", ParamValue::fromNormalized(0.1));
+    check(filled && !device.setParameterPair(axes) &&
+              std::abs(device.getParam("1234abcd").normalized - 0.1) < 1e-8,
+          "a single free slot refuses the whole pair");
+    for (int i = 0; i < 255 && device.hasPendingParamChanges(); ++i) device.process(io);
+    check(device.setParameterPair(axes) && device.getParam("1234abcd").normalized == 0.5 &&
+              device.getParam("1234abce").normalized == 0.25, "queued X-Y is visible immediately");
+    device.process(io);
+    check(fake.seenParams.size() == 2 && fake.seenParams[0].param_id == 0x1234abcd &&
+              fake.seenParams[0].value == 10010.0 && fake.seenParams[1].param_id == 0x1234abce &&
+              fake.seenParams[1].value == -6.0 && !device.hasPendingParamChanges(),
+          "both plain values arrive in one block");
+    engine::Event event;
+    event.type = engine::EventType::ParamValue;
+    event.paramId = 0x1234abcd;
+    event.value = 0.1;
+    bool queued = true;
+    for (int i = 0; i < 255; ++i) queued &= device.pushEvent(event);
+    check(queued && device.setParameterPair(axes), "X-Y accepted behind other events");
+    device.process(io);
+    check(fake.seenParams.size() == 255 && device.hasPendingParamChanges(),
+          "a block with room for only one axis defers both");
+    device.process(io);
+    check(fake.seenParams.size() == 2 && fake.seenParams[0].value == 10010.0 &&
+              fake.seenParams[1].value == -6.0, "both deferred axes reach the next block");
+    device.release();
+}
+
 void testUiParameterQueue() {
     section("N7 -- accepted UI values, backpressure, stop and recall");
     Fake fake;fake.paramValue=10010;fake.applyParamValues=true;
@@ -4186,6 +4250,7 @@ int main() {
     testParamIdRoundTrip();
     testHostGlueReportsAndReturns();
     testClapDeviceWithNoPluginIsSafe();
+    hostedPairGesture();
     testUiParameterQueue();
     testConcurrentUiParameterQueue();
     testAgainstAFakePlugin();

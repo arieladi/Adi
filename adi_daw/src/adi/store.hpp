@@ -58,6 +58,8 @@ inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02, staged: the 
 inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
 inline constexpr int kClipBeatOriginSchemaUserVersion = 1030; // SC-210, staged
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
+inline constexpr int kScaleModeSchemaUserVersion = 1039; // SC-362, staged
+inline constexpr int kTimeRulerSchemaUserVersion = 1038; // SC-361, staged
 inline constexpr int kRecordQuantizeSchemaUserVersion = 1032; // SC-562, staged
 inline constexpr int kClipProgramSchemaUserVersion = 1033; // SC-56, staged
 inline constexpr int kClipModulationSchemaUserVersion = 1035; // SC-217, staged
@@ -67,6 +69,8 @@ inline constexpr int kInfoTextSchemaUserVersion = 1041; // SC-367, staged
 inline constexpr int kChainColorSchemaUserVersion = 1042; // SC-308, staged
 inline constexpr int kRackChainMixSchemaUserVersion = 1043; // SC-303, staged
 inline constexpr int kDrumRackSchemaUserVersion = 1044; // DEV-04, staged
+inline constexpr int kPanelAxesSchemaUserVersion = 1046; // SC-326, staged
+inline constexpr int kCustomControllerLayoutSchemaUserVersion = 1051; // SC-242, staged
 inline constexpr int kMidiTrackOutputSchemaUserVersion = 1047; // SC-277, staged
 inline constexpr int kDeviceMpeZoneSchemaUserVersion = 1048; // SC-406, staged
 // Playback understands staged Session and routing tables when a test installs their DDL.

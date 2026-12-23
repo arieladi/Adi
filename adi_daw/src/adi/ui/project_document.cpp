@@ -5,6 +5,7 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
+#include "adi/panel_axes.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/drum_pad.hpp"
@@ -1911,9 +1912,11 @@ bool ProjectDocument::beginExport() {
     error_.clear();
     return true;
 }
+bool ProjectDocument::exportTransportStopped() const noexcept {
+    return deviceStopped_.load(std::memory_order_acquire) || (mailbox_.settled() && !mailbox_.playing());
+}
 bool ProjectDocument::exportReady() const noexcept {
-    return exporting() && exportLease_ && exportLease_->readyForRender() &&
-           (deviceStopped_.load(std::memory_order_acquire) || (mailbox_.settled() && !mailbox_.playing()));
+    return exporting() && exportLease_ && exportLease_->readyForRender() && exportTransportStopped();
 }
 bool ProjectDocument::captureExportState() {
     if (!exportReady() || store_->exportCaptureActive_) {
@@ -3017,7 +3020,8 @@ namespace {
 // Capture the new sibling order and the device batch's expected head from
 // the same read transaction. Preparation does not publish a temporary track.
 template <class Prepare>
-PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const RecordingDefaults *defaults, Prepare prepare) {
+PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const RecordingDefaults *defaults,
+                                         bool newInstrumentTrack, Prepare prepare) {
     try {
         auto &db = store.db();
         std::optional<SQLite::Transaction> read;
@@ -3029,7 +3033,11 @@ PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const Recording
         if (defaults != nullptr)
             forSong = recordingDefaultsFor(store, *defaults);
         auto edit = insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, track);
-        return prepare(track, edit.ops);
+        auto prepared = prepare(track, edit.ops);
+        if (newInstrumentTrack)
+            for (auto &request : prepared.requests)
+                request.label = "Insert Device and Track";
+        return prepared;
     } catch (const std::exception &error) {
         PreparedBuiltinInsert refused;
         refused.error = error.what();
@@ -3038,14 +3046,14 @@ PreparedBuiltinInsert prepareDeviceDrop(Store &store, bool midi, const Recording
 }
 } // namespace
 bool ProjectDocument::insertBuiltin(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
-                                    const RecordingDefaults *defaults, bool exclusiveArm) {
+                                    const RecordingDefaults *defaults, bool exclusiveArm, bool newInstrumentTrack) {
     const preset::Identity identity{"internal", uid, {}};
     if (track != 0)
         return finishInsert(prepareBuiltinInsert(*store_, uid, track, before, retainedDeviceId(), {}, exclusiveArm),
                             identity);
     const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid);
     const bool midi = info && (info->instrument || info->category == "MIDI Effects");
-    return finishInsert(prepareDeviceDrop(*store_, midi, defaults,
+    return finishInsert(prepareDeviceDrop(*store_, midi, defaults, newInstrumentTrack,
         [&](std::int64_t id, std::span<const OpRequest> newTrack) {
             return prepareBuiltinInsert(*store_, uid, id, before, retainedDeviceId(), newTrack, exclusiveArm);
         }), identity);
@@ -3056,13 +3064,13 @@ bool ProjectDocument::insertPlugin(const rows::PluginRef &ref, std::int64_t trac
                         {ref.format, ref.uid, ref.shellId});
 }
 bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track, std::optional<std::int64_t> before,
-                                 const RecordingDefaults *defaults, bool exclusiveArm) {
+                                 const RecordingDefaults *defaults, bool exclusiveArm, bool newInstrumentTrack) {
     PluginInsertOptions options;
     options.exclusiveArm = exclusiveArm;
     if (pluginRouteDefault)
         options.expressionRoute = pluginRouteDefault(ref.format, ref.uid);
     if (track == 0)
-        return finishInsert(prepareDeviceDrop(*store_, ref.subtype == "instrument" || ref.subtype == "midi_effect", defaults,
+        return finishInsert(prepareDeviceDrop(*store_, ref.subtype == "instrument" || ref.subtype == "midi_effect", defaults, newInstrumentTrack,
             [&](std::int64_t id, std::span<const OpRequest> newTrack) {
                 return preparePluginInsert(*store_, ref, id, before, options, retainedDeviceId(), newTrack);
             }), {ref.format, ref.uid, ref.shellId});
@@ -3126,6 +3134,8 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
         const auto panel = std::find_if(panels.begin(), panels.end(), [&](const auto &row) { return row.deviceId == target.id; });
         if (panel != panels.end())
             values.panel = panel->params;
+        const auto& axes = session_.model().panelAxes;
+        if (const auto found = axes.find(target.id); found != axes.end()) values.axes = found->second;
         return values;
     } catch (const std::exception &e) {
         error_ = e.what();
@@ -3422,10 +3432,14 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
                 const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
                 fromLegacy = Payload::from_cbor(data, data + state->second.size()).value("parameterVersion", 1) == 1;
             }
-            SQLite::Statement ref(store_->db(), "SELECT 1 FROM plugin_refs WHERE format='internal' "
+            SQLite::Statement ref(store_->db(), "SELECT id FROM plugin_refs WHERE format='internal' "
                                                 "AND uid='org.adidaw.builtin.utility' AND shell_id IS NULL "
                                                 "AND version IN ('','1')");
-            const bool toLegacy = ref.executeStep();
+            // The ref can be upgraded in this very edit, before the preset's
+            // explicit Channel is written. SQLite still shows the old order.
+            const bool toLegacy = ref.executeStep() && !std::ranges::any_of(prepared.requests, [&](const auto &request) {
+                return request.opType == "pluginRef.register" && request.targetId == ref.getColumn(0).getInt64();
+            });
             if (fromLegacy != toLegacy)
                 channel->second = device::builtin_values::convertUtilityChannel(channel->second, toLegacy);
         }
@@ -3446,8 +3460,28 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         if (zone.executeStep())
             add("device.setMpeZone", {{"dev", device}});
     }
-    if (presetValue.panel)
-        add("device.setPanel", {{"dev", device}, {"params", *presetValue.panel}});
+    const bool supportsAxes = store_->db().tableExists("device_panel_axes");
+    const bool hasAxes = supportsAxes && presetValue.axes != panel::Axes{};
+    if (presetValue.panel || hasAxes) {
+        // setPanel requires the full control list. A preset with only axes
+        // must respect the panel already configured on the target.
+        Payload panelEdit{{"dev", device}, {"params", nullptr}};
+        if (presetValue.panel) panelEdit["params"] = *presetValue.panel;
+        else if (inPlace) {
+            const auto &panels = session_.model().devicePanels;
+            const auto current = std::find_if(panels.begin(), panels.end(), [&](const auto &row) {
+                return row.deviceId == device;
+            });
+            if (current != panels.end()) {
+                panelEdit["params"] = current->params;
+                for (auto &axis : presetValue.axes)
+                    if (std::ranges::find(current->params, axis) == current->params.end()) axis.clear();
+            }
+        }
+        // Omitting axes lets the op prune existing choices against the new panel.
+        if (hasAxes) panelEdit["axes"] = panel::encodeAxes(presetValue.axes);
+        add("device.setPanel", std::move(panelEdit));
+    }
     add("device.setPreset", {{"dev", device}, {"preset", presetValue.name}});
 }
 
@@ -3718,6 +3752,10 @@ namespace {
 template<class Append>
 void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std::int64_t chain,
                        std::int64_t destination, const Payload &mapping, Append &&append) {
+    // All Notes represents no specific pad. Move the branch alone and
+    // leave both Arrangement and Session clips on the original track.
+    const auto &receive = mapping.at("receive_note");
+    if (receive.is_null()) return;
     auto &db = store.db();
     std::array<bool, 128> shared{};
     SQLite::Statement siblings(db, "SELECT m.receive_note FROM device_chains c LEFT JOIN rack_drum_chains m "
@@ -3732,7 +3770,6 @@ void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std:
     clip_edit::CopyIds ids(db);
     SQLite::Statement clips(db, "SELECT id FROM clips WHERE track_id=? AND kind='midi' AND lane_id IS NULL ORDER BY id");
     clips.bind(1, track);
-    const auto &receive = mapping.at("receive_note");
     while (clips.executeStep()) {
         const auto clip = clips.getColumn(0).getInt64();
         const auto snapshot = notes::captureNotes(store, clip);
@@ -3746,7 +3783,7 @@ void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std:
         for (const auto &record : snapshot.records()) {
             const auto value = notes::values(record, error);
             if (!value) throw std::runtime_error(error);
-            if (!receive.is_null() && receive != value->key) continue;
+            if (receive != value->key) continue;
             moved.insert(value->id);
             selected.records.push_back(record);
             if (!shared.at(static_cast<std::size_t>(value->key))) diff.removed.push_back(record);
@@ -3850,7 +3887,7 @@ std::int64_t ProjectDocument::extractRackChain(std::int64_t track, std::int64_t 
                                       : insertTrack(snapshot->tracks, 0, midi, forSong ? &*forSong : nullptr, destination);
             if (insertion.ops.empty()) throw std::runtime_error(insertion.refusal);
             requests = std::move(insertion.ops);
-            constexpr auto label = "Extract Chain";
+            const auto label = fromMixer && mapping && !isReturn ? "Insert Device and Track" : "Extract Chain";
             for (auto &op : requests) op.label = label;
             requests.front().selBefore = sessionState_.advisory();
             if (!branch->name.empty()) requests.front().payload["name"] = branch->name;
@@ -4050,7 +4087,7 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
                     Payload mapping{{"id", id}, {"receive", picked ? to : from}};
                     if (!rows.getColumn(2).isNull()) mapping["play"] = rows.getColumn(2).getInt();
                     if (!rows.getColumn(3).isNull()) mapping["choke"] = rows.getColumn(3).getInt();
-                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Swap Drum Pads"));
+                    requests.push_back(track_edits_detail::op("chain.setDrum", std::move(mapping), "Paste Into Drum Pad"));
                     inputs.rowGuards.push_back({"rack_drum_chains", {{"chain_id",id}},
                         adi::detail::captureRow(db, "rack_drum_chains", "chain_id", id)});
                 }
@@ -4804,15 +4841,26 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
     using Event = engine::ParameterPairEvent;
     std::vector<OpRequest> requests;
     const auto now = captureNowMs();
+    const auto owns = [&](const AutomationPass &pass) {
+        return owner && pass.owner && owner->sameOwner(*pass.owner);
+    };
     const auto cancel = [&] {
-        return !owner || parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
+        if (!owner) return true;
+        // Cancel can clear the token. Discard only the passes opened by this drag.
+        std::erase_if(parameterWrites_, [&](const auto &entry) {
+            if (!owns(entry.second)) return false;
+            if (const auto lane = entry.second.suspendedLane)
+                session_.finishAutomationWrite(*lane, false);
+            return true;
+        });
+        return parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
     };
     if (event == Event::Cancel) {
         const bool cancelled = cancel();
         if (cancelled) {
             feed_.publish(session_, realisedGeneration_);
             error_.clear();
-        } else error_ = "The paired EQ edit is waiting to restore its values.";
+        } else error_ = "The paired edit is waiting to restore its values.";
         return cancelled;
     }
     const auto published = feed_.current();
@@ -4823,16 +4871,77 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         error_ = "That device changed while it was being edited. Start a new edit.";
         return false;
     }
-    const bool taken = parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
+    // Stop has already committed this drag's automation and released its preview.
+    // Only a further move needs a new preview and a separate Undo step.
+    bool resume = false;
+    if (owner && event != Event::Begin) {
+        const auto held = std::ranges::find_if(stoppedPairs_, [&](const StoppedPair &pair) {
+            return pair.owner.lock() == owner && pair.id == id && pair.device.sameInstance(expected) &&
+                   pair.first == values[0].first && pair.second == values[1].first;
+        });
+        if (held != stoppedPairs_.end()) {
+            stoppedPairs_.erase(held);
+            owner.reset();
+            if (event == Event::End) {
+                error_.clear();
+                return true;
+            }
+            resume = true;
+        }
+    }
+    // Read both defaults before the preview changes either knob. Recording can
+    // also start in the middle of a gesture, so retry on the first armed Value.
+    engine::Session::DriverClock clock;
+    const bool writing = (event == Event::Begin || event == Event::Value) && recording_ &&
+                         session_.automationArmed() && session_.readDriverClock(clock) && clock.playing;
+    std::array<std::optional<AutomationPass>, 2> opening;
+    if (writing) {
+        const auto *instance = session_.instanceFor(id);
+        for (std::size_t axis = 0; instance && axis < values.size(); ++axis) {
+            const auto &param = values[axis].first;
+            if (parameterWrites_.contains({id, param})) continue;
+            for (std::int32_t index = 0; index < instance->paramCount(); ++index) {
+                const auto *desc = instance->paramAt(index);
+                if (!desc || desc->id != param) continue;
+                opening[axis] = prepareParameterAutomation(id, *desc, instance->getParam(param).normalized, std::nullopt);
+                break;
+            }
+        }
+    }
+    const bool taken = (!resume || parameterOps_.uiParameterPairEvent(id, values, Event::Begin, now, owner, requests)) &&
+                       parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
     const bool committed = commitCaptured(requests);
     followOverrides();
     if (!committed || !taken) {
         (void)cancel();
         feed_.publish(session_, realisedGeneration_);
-        if (committed) error_ = "The plug-in did not take the paired EQ edit.";
+        if (committed) error_ = "The plug-in did not take the paired edit.";
         return false;
     }
+    if (writing) {
+        for (std::size_t axis = 0; axis < values.size(); ++axis) {
+            const auto &[param, normalized] = values[axis];
+            const auto key = std::make_pair(id, param);
+            if (opening[axis]) {
+                opening[axis]->owner = owner;
+                parameterWrites_.try_emplace(key, std::move(*opening[axis]));
+            }
+            const auto found = parameterWrites_.find(key);
+            if (event != Event::Value || found == parameterWrites_.end() || !owns(found->second)) continue;
+            auto &pass = found->second;
+            suspendParameterAutomation(pass);
+            pass.value(clock, normalized);
+            pass.touched = true;
+        }
+    }
     if (event == Event::End) {
+        for (const auto &axis : values) {
+            const auto found = parameterWrites_.find({id, axis.first});
+            if (found == parameterWrites_.end() || !owns(found->second)) continue;
+            if (!commitParameterAutomation(id, axis.first)) return false;
+            owner.reset();
+            return true;
+        }
         const auto result = ops_.commitPrepared([&](Store &, Actor) -> CommitResult {
             auto outcome = parameterOps_.commitPending(*owner, now);
             if (outcome.durable) return std::move(*outcome.durable);
@@ -5066,10 +5175,10 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
 }
 
 std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameterAutomation(std::int64_t id,
-        const device::ParamDescriptor &descriptor,double before,double after) {
+        const device::ParamDescriptor &descriptor,double before,std::optional<double> after) {
     const auto *instance=session_.instanceFor(id);
-    if(!instance || !descriptor.automatable || descriptor.missing ||
-       !std::isfinite(before) || !std::isfinite(after) || before==std::clamp(after,0.0,1.0))return std::nullopt;
+    if(!instance || !descriptor.automatable || descriptor.missing || !std::isfinite(before) ||
+       (after && (!std::isfinite(*after) || before==std::clamp(*after,0.0,1.0))))return std::nullopt;
     const auto ref=engine::automationParamRef(instance->identity().format,descriptor.id);
     std::uint32_t numeric=0;
     if(!ref || !parseDeviceParamRef(*ref,numeric))return std::nullopt;
@@ -5168,7 +5277,19 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
     const auto found=parameterWrites_.find({id,param});
     if(found==parameterWrites_.end() || !releaseParameterPreview(found->second.owner))return false;
     std::vector<AutomationPass> passes;
-    passes.push_back(std::move(found->second));parameterWrites_.erase(found);
+    // A paired gesture has one preview and one history step, including when
+    // Stop closes the writes before the pointer is released.
+    const auto owner = found->second.owner;
+    passes.push_back(std::move(found->second));
+    parameterWrites_.erase(found);
+    if (owner) {
+        for (auto it = parameterWrites_.begin(); it != parameterWrites_.end();) {
+            if (it->second.owner && owner->sameOwner(*it->second.owner)) {
+                passes.push_back(std::move(it->second));
+                it = parameterWrites_.erase(it);
+            } else ++it;
+        }
+    }
     return commitAutomation(std::move(passes));
 }
 
@@ -5513,7 +5634,20 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
 void ProjectDocument::stopRecording() {
     if (!recording_)
         return;
-    closeAutomationWrites();
+    std::erase_if(stoppedPairs_, [](const StoppedPair &pair) { return pair.owner.expired(); });
+    const auto previous = stoppedPairs_.size();
+    if (!parameterWrites_.empty()) {
+        for (const auto &pending : parameterOps_.pendingGestures()) {
+            if (!pending.owner || pending.pairedParameterId.empty()) continue;
+            const auto pass = std::ranges::find_if(parameterWrites_, [&](const auto &entry) {
+                return entry.second.owner == pending.owner;
+            });
+            if (pass != parameterWrites_.end() && pass->second.device)
+                stoppedPairs_.push_back({pending.owner, *pass->second.device, pending.deviceId,
+                                         pending.parameterId, pending.pairedParameterId});
+        }
+    }
+    if (!closeAutomationWrites()) stoppedPairs_.resize(previous);
     if (recordingAudio_)
         session_.recording().stop();
     if (midiRecording_)

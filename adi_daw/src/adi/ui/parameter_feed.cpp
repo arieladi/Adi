@@ -22,7 +22,7 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
                         d.name, d.enabled, d.activatorAvailable, d.playingEnabled,
                         d.instrument, d.plugin, d.uid, d.route, d.mpeZone, d.sidechainChannels,
                         d.processingIssue, d.loadIssue,
-                        d.pluginTouch, d.recentPluginTouches,
+                        d.pluginTouch, d.recentPluginTouches, d.axes,
                         d.metadata, d.cachedRecords, d.defaults, d.parameterGroups,
                         d.resolved.configured, d.resolved.showsConfigureHint, d.resolved.modifiableCount);
     };
@@ -171,6 +171,11 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                         data.uid = ref.uid; data.format = ref.format; data.plugin = ref.format != "internal";
                         break;
                     }
+            if (data.plugin && model.hasPanelAxesTable) {
+                data.axes.emplace();
+                if (const auto axes = model.panelAxes.find(row.id); axes != model.panelAxes.end())
+                    data.axes = axes->second;
+            }
             for (const auto &route : model.deviceRoutes)
                 if (route.deviceId == row.id) {
                     data.route = route.route;

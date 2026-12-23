@@ -14,6 +14,7 @@
 #include "adi/track_image.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/library_transfer.hpp"
+#include "adi/rack_presets.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/blob.hpp"
@@ -214,6 +215,70 @@ void legacyAndReplay() {
     // Old logs captured the four descriptive track fields, without contents.
     {SQLite::Transaction transaction(first->db());check(OpRegistry::instance().find("track.create")->apply(context,{{"id",3},{"kind","audio"},{"name","Legacy"},{"parent",nullptr},{"index",4}},why),"old four-field captured inverse remains playable");transaction.commit();}
 }
+void transferPanelAxes() {
+    test::TempDirectory dir{"track_delete", "panel-axes"};
+    StoreError error{};
+    auto plain = Store::createEmpty(dir.path() / "plain.adi", error);
+    auto staged = Store::createEmpty(dir.path() / "axes.adi", error);
+    check(plain && staged, "SC-326: open plain and staged songs");
+    if (!plain || !staged) return;
+    for (auto* store : {plain.get(), staged.get()})
+        store->db().exec("INSERT INTO plugin_refs(id,format,uid) VALUES(1,'clap','test.xy');"
+                         "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source'),(9,'master','Main');"
+                         "INSERT INTO device_chains(id,track_id) VALUES(10,1);"
+                         "INSERT INTO devices(id,chain_id,plugin_ref_id) VALUES(20,10,1);"
+                         "INSERT INTO device_panels(device_id) VALUES(20);"
+                         "INSERT INTO device_panel_params(device_id,ord,param_id) VALUES(20,0,'gain'),(20,1,'freq')");
+    std::ifstream ddl(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                      "docs/format/pending/device-panel-axes-1.46.sql");
+    staged->db().exec(std::string{std::istreambuf_iterator<char>{ddl}, {}});
+    staged->db().exec("INSERT INTO device_panel_axes VALUES(20,'freq','gain')");
+    const auto copy = [&](Store& from, Store& to, bool expectAxes) {
+        try {
+            const auto transfer = library::prepare(to, library::capture(from, 1, std::nullopt));
+            const auto result = library::commit(to, transfer, Actor::User);
+            if (!result.ok) throw std::runtime_error(result.error);
+            const auto device = to.db().execAndGet("SELECT max(device_id) FROM device_panels").getInt64();
+            const bool controls = device != 20 && to.db().execAndGet(
+                "SELECT count(*) FROM device_panel_params WHERE device_id<>20").getInt() == 2;
+            const bool assigned = to.db().tableExists("device_panel_axes") && to.db().execAndGet(
+                "SELECT count(*) FROM device_panel_axes WHERE device_id<>20 AND x_param_id='freq' AND y_param_id='gain'").getInt() == 1;
+            return controls && assigned == expectAxes && History(to).undo().ok;
+        } catch (const std::exception& e) {
+            std::printf("Panel transfer: %s\n", e.what());
+            return false;
+        }
+    };
+    check(copy(*staged, *plain, false), "SC-326: a plain track destination keeps controls and omits optional axes");
+    check(copy(*plain, *staged, false), "SC-326: a plain track source invents no axis choices in a staged song");
+    check(copy(*staged, *staged, true), "SC-326: importing a track remaps the axis row to the copied device");
+
+    std::ifstream info(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "docs/format/pending/info-text-1.41.sql");
+    staged->db().exec(std::string{std::istreambuf_iterator<char>{info}, {}});
+    staged->db().exec("INSERT INTO object_info(kind,device_id,text) VALUES('device',20,'Try the X-Y field')");
+    check(copy(*staged, *plain, false), "SC-326: tracks with Info Text and axes import into a plain song");
+    check(copy(*plain, *staged, false), "SC-326: an older song imports without inventing assignments or notes");
+    const auto captured = detail::captureTrackForCopy(staged->db(), 1);
+    const auto contents = detail::copyTrackContents(staged->db(), captured, 0, 1);
+    check(OpJournal(*staged).commit(op("track.create", {{"id", contents.at("root")}, {"kind", "audio"},
+                                                         {"contents", contents}})).ok &&
+              staged->db().execAndGet("SELECT count(*) FROM device_panel_axes a JOIN object_info i "
+                                      "ON i.device_id=a.device_id WHERE a.device_id<>20 AND a.x_param_id='freq' "
+                                      "AND a.y_param_id='gain' AND i.text='Try the X-Y field'").getInt() == 1 &&
+              History(*staged).undo().ok, "SC-326: duplicating a track keeps its panel choices and note together");
+
+    staged->db().exec("UPDATE plugin_refs SET name='Test' WHERE id=1;"
+                      "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(30,10,'FX',1,'audio_effect');"
+                      "INSERT INTO device_chains(id,parent_device_id,name) VALUES(31,30,'Inner');"
+                      "UPDATE devices SET chain_id=31 WHERE id=20");
+    const auto rack = preset::captureChain(*staged, rows::readModel(*staged), 30, 31);
+    const auto restored = preset::read(preset::write(dir.path(), rack));
+    const auto& child = restored.chains.at(0).devices.at(0).preset;
+    check(child.panel && child.panel->size() == 2 && child.axes[0] == "freq" && child.axes[1] == "gain",
+          "SC-326: a rack preset keeps an inactive hosted child's panel and both axis choices");
+}
+
 void outputModeFollowsTrackLifecycle() {
     test::TempDirectory directory{"track_delete", "output-mode"};
     const auto path = directory.path() / "song.adi";
@@ -864,4 +929,4 @@ void libraryClipTransfer() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

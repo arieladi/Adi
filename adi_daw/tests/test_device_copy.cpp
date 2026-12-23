@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 namespace {
@@ -101,6 +102,60 @@ void pluginMpeZone() {
           reopened.execAndGet("SELECT count(*) FROM device_mpe_zones WHERE zone='upper' AND members=3").getInt() == 2,
           "SC-406: the source and its copy reopen independently and Undo restores the exact prior zone");
 }
+
+void hostedAxes() {
+    Fixture f;
+    auto& db = f.store->db();
+    const Payload axes = Payload::array({"tone", "gain"});
+    const auto set = [&](Payload params, Payload choices) {
+        OpRequest op;
+        op.opType = "device.setPanel";
+        op.payload = {{"dev", 51}, {"params", std::move(params)}, {"axes", std::move(choices)}};
+        return OpJournal(*f.store).commit(op).ok;
+    };
+    check(!set(nullptr, axes), "SC-326: an older format cannot silently accept a choice it will lose");
+    const auto ddl = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                     "docs/format/pending/device-panel-axes-1.46.sql";
+    std::ifstream sql(ddl);
+    const std::string migration{std::istreambuf_iterator<char>{sql}, {}};
+    if (migration.empty()) { check(false, "SC-326: missing staged axis migration"); return; }
+    db.exec(migration);
+    const auto read = [&](int id) {
+        return readDeviceCopy(*f.store, id).insert.value("axes", Payload(nullptr));
+    };
+    db.exec("INSERT INTO plugin_refs(id,format,uid) VALUES(31,'internal','org.adidaw.builtin.utility');"
+            "UPDATE devices SET plugin_ref_id=31 WHERE id=51");
+    check(!set(nullptr, axes) && read(51).is_null(), "SC-326: only hosted devices can own axis choices");
+    db.exec("UPDATE devices SET plugin_ref_id=30 WHERE id=51");
+    check(!set(nullptr, {"gain", "gain"}) && !set(nullptr, {"gain", ""}) && !set(nullptr, {"gain"}),
+          "SC-326: axes are two distinct valid IDs or unassigned");
+    check(set(nullptr, {nullptr, "gain"}) && read(51) == Payload::array({nullptr, "gain"}),
+          "SC-326: Y may be assigned first");
+    check(set(nullptr, axes) && read(51) == axes && !readDeviceCopy(*f.store, 51).insert.contains("panel"),
+          "SC-326: assigning both axes leaves a default panel at its default");
+    History history(*f.store);
+    check(history.undo().ok && read(51) == Payload::array({nullptr, "gain"}) && history.redo().ok &&
+              read(51) == axes, "SC-326: Undo and Redo restore the previous chooser values");
+    const auto copy = readDeviceCopy(*f.store, 51);
+    const auto paste = prepareDevicePaste(*f.store, copy, 70, 20, 52);
+    check(paste.ok && commitDevicePaste(*f.store, paste).ok && read(70) == axes,
+          "SC-326: duplicate copies both axis choices to the new device");
+    OpRequest remove;
+    remove.opType = "device.remove";
+    remove.payload = {{"id", 51}};
+    check(OpJournal(*f.store).commit(remove).ok &&
+              db.execAndGet("SELECT count(*) FROM device_panel_axes WHERE device_id=51").getInt() == 0 &&
+              history.undo().ok && read(51) == axes && read(70) == axes,
+          "SC-326: device deletion and its Undo leave the duplicate independent");
+    OpRequest configure;
+    configure.opType = "device.setPanel";
+    configure.payload = {{"dev", 51}, {"params", Payload::array({"gain"})}};
+    check(OpJournal(*f.store).commit(configure).ok && read(51) == Payload::array({nullptr, "gain"}) &&
+              history.undo().ok && read(51) == axes, "SC-326: removing a control clears only its axis, reversibly");
+    check(set(nullptr, nullptr) && read(51).is_null() && read(70) == axes,
+          "SC-326: clearing axes leaves no stored choice");
+}
+
 void pasteAndUndo() {
     Fixture f;auto& db=f.store->db();const auto copy=readDeviceCopy(*f.store,40);
     const auto prepared=prepareDevicePaste(*f.store,copy,70,20,52);
@@ -566,6 +621,7 @@ int main() {
     try {
         reads();
         pluginMpeZone();
+        hostedAxes();
         pasteAndUndo();
         deviceRolePlacement();
         refusals();

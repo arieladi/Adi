@@ -208,6 +208,8 @@ public:
                                         double normalized) const override;
     [[nodiscard]] ParameterTextValue paramValueFromText(const std::string&, const std::string&) const override;
     bool setParam(const std::string& paramId, const ParamValue& v) override;
+    bool supportsParameterPair(const ParameterPair& values) const noexcept override;
+    bool setParameterPair(const ParameterPair& values) override;
 
     // --- state (ADR-0038) ---------------------------------------------------
 
@@ -433,6 +435,9 @@ private:
     std::vector<std::uint32_t> wireIds_;      ///< the VST3 ParamID of each of `params_`
     std::vector<std::uint8_t> wireValid_;     ///< 1 when that id is numeric (a VST3 ParamID)
     std::vector<std::uint32_t> pendingSent_;  ///< audio thread: the sequence last sent, per slot
+    struct Posted { std::size_t index; std::uint32_t sequence; double value; };
+    std::vector<Posted> posted_; // audio-thread snapshot, sized once alongside pending_
+    std::atomic<std::uint32_t> pairRevision_{0};
     std::atomic<std::uint32_t> pendingEpoch_{0};
     std::uint32_t pendingSeen_ = 0;           ///< audio thread: the epoch last drained in full
     /// Message thread: post parameter `i`'s value for the processor.
