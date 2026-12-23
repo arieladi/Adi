@@ -15,4 +15,24 @@ inline std::optional<ControllerLayout> controllerLayout(std::string_view key) no
         if (key == kControllerLayouts[i]) return static_cast<ControllerLayout>(i);
     return {};
 }
+
+// SC-242. Keep the pinned source key separate from the destination tuning degree.
+struct CustomControllerLayout {
+    std::int64_t key = 60, octave = 2, pitchClass = 0;
+    ControllerLayout mapTo = ControllerLayout::All;
+    std::int64_t skipEvery = 1, octaveEvery = 12;
+    bool following = false;
+    bool operator==(const CustomControllerLayout&) const = default;
+
+    // The octave list was measured separately for each tuning.
+    static int firstOctave(int edo) noexcept { return edo == 7 ? -7 : 0; }
+    static int lastOctave(int edo) noexcept { return edo == 7 ? 12 : 6; }
+    static int maxInterval(int edo) noexcept { return edo < 12 ? 12 : edo; }
+    bool fits(int edo) const noexcept {
+        return (edo == 7 || edo == 19) && key >= 0 && key <= 127 &&
+               octave >= firstOctave(edo) && octave <= lastOctave(edo) && pitchClass >= 0 && pitchClass < edo &&
+               (mapTo == ControllerLayout::All || mapTo == ControllerLayout::Black || mapTo == ControllerLayout::White) &&
+               skipEvery >= 1 && skipEvery < edo && octaveEvery >= 1 && octaveEvery <= maxInterval(edo);
+    }
+};
 } // namespace adi

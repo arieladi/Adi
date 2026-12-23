@@ -2,6 +2,7 @@
 #include "adi/rack_presets.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include "adi/panel_axes.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/media/blake3.hpp"
@@ -128,6 +129,14 @@ std::vector<std::byte> decode(std::string_view text) {
 }
 void checkContainer(const Preset &preset, unsigned depth) {
     if (depth > 32) throw std::runtime_error("Too many nested racks in a preset");
+    if (preset.axes != panel::Axes{}) {
+        if (preset.device.format == "internal")
+            throw std::runtime_error("Only hosted plug-ins can have X-Y assignments");
+        if (preset.panel)
+            for (const auto &id : preset.axes)
+                if (!id.empty() && std::ranges::find(*preset.panel, id) == preset.panel->end())
+                    throw std::runtime_error("An X-Y parameter is missing from the preset panel");
+    }
     const auto *info = preset.device.format == "internal" ? findBrowserDevice(preset.device.uid) : nullptr;
     if (info && !info->rackKind.empty()) {
         if (preset.device.shellId || !preset.state.empty() || !preset.parameters.empty() || preset.panel)
@@ -164,6 +173,10 @@ Json encodePreset(const Preset &preset, const std::string &key, unsigned depth =
                   {"parameters", std::move(parameters)}, {"state", std::move(state)}};
     if (preset.infoText)
         document["infoText"] = *preset.infoText;
+    if (const auto encoded = panel::encodeAxes(preset.axes); !encoded.is_null()) {
+        (void)panel::readAxes(encoded);
+        document["axes"] = encoded;
+    }
     if (preset.panel) {
         checkPanel(*preset.panel);
         document["panel"] = *preset.panel;
@@ -171,6 +184,7 @@ Json encodePreset(const Preset &preset, const std::string &key, unsigned depth =
     for (const auto &chain : preset.chains) {
         Json row{{"name", chain.name}, {"muted", chain.muted}, {"soloed", chain.soloed}, {"devices", Json::array()}};
         if (chain.color) row["color"] = *chain.color;
+        if (chain.infoText) row["infoText"] = *chain.infoText;
         if (chain.keyZone) row["keyZone"] = *chain.keyZone;
         if (chain.velZone) row["velZone"] = *chain.velZone;
         if (chain.chainZone) row["chainZone"] = *chain.chainZone;
@@ -237,6 +251,7 @@ Preset decodePreset(const Json &json, const fs::path &file, unsigned depth = 0) 
         throw std::runtime_error("Invalid parameter or state list in device preset");
     if (const auto note = json.find("infoText"); note != json.end())
         preset.infoText = note->get<std::string>();
+    if (json.contains("axes")) preset.axes = panel::readAxes(json.at("axes"));
     if (const auto panel = json.find("panel"); panel != json.end() && !panel->is_null()) {
         if (!panel->is_array())
             throw std::runtime_error("Invalid panel control list in device preset");
@@ -268,6 +283,8 @@ Preset decodePreset(const Json &json, const fs::path &file, unsigned depth = 0) 
         for (const auto &row : *chains) {
             auto &chain = preset.chains.emplace_back();
             chain.name = row.at("name").get<std::string>();
+            if (const auto note = row.find("infoText"); note != row.end())
+                chain.infoText = note->get<std::string>();
             chain.muted = row.at("muted").get<bool>();
             chain.soloed = row.at("soloed").get<bool>();
             if (const auto color = row.find("color"); color != row.end()) {
@@ -345,6 +362,14 @@ fs::path defaultPath(const fs::path &library, const std::string &key) {
 
 Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::optional<std::int64_t> chain,
                     const ReadChild &readChild) {
+    const bool hasInfo = store.db().tableExists("object_info");
+    const auto note = [&](const char *query, std::int64_t id) -> std::optional<std::string> {
+        if (!hasInfo) return {};
+        SQLite::Statement text(store.db(), query);
+        text.bind(1, id);
+        if (!text.executeStep()) return {};
+        return text.getColumn(0).getString();
+    };
     const auto capture = [&](const auto &self, const rows::Device &device, unsigned depth) -> Preset {
         if (depth > 32) throw std::runtime_error("Too many nested racks to save a preset.");
         Preset result;
@@ -375,6 +400,8 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
             }
             for (const auto &panel : model.devicePanels)
                 if (panel.deviceId == device.id) result.panel = panel.params;
+            if (const auto axes = model.panelAxes.find(device.id); axes != model.panelAxes.end())
+                result.axes = axes->second;
         } else {
             const auto entries = browserCatalog();
             const auto info = std::ranges::find(entries, device.rackKind.value_or(""), &BuiltinInfo::rackKind);
@@ -387,6 +414,7 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
                 auto &saved = result.chains.emplace_back();
                 saved.name = row.name;
                 saved.color = row.color;
+                saved.infoText = note("SELECT text FROM object_info WHERE chain_id=?", row.id);
                 saved.muted = row.muted;
                 saved.soloed = row.soloed;
                 SQLite::Statement zones(store.db(), "SELECT key_zone,vel_zone,chain_zone FROM device_chains WHERE id=?");
@@ -416,6 +444,9 @@ Preset captureChain(const Store &store, const rows::Model &model, std::int64_t r
                 }
             }
         }
+        // The enclosing rack is only a container when saving a single chain.
+        if (depth != 0 || !chain)
+            result.infoText = note("SELECT text FROM object_info WHERE device_id=?", device.id);
         result.name = device.name.empty() ? result.deviceName : device.name;
         return result;
     };

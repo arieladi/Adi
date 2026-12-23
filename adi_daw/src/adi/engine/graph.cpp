@@ -1996,8 +1996,8 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
     // Physical maximum path latency remains cached for diagnostics.
     // One coherent audio-owned physical callback plan, shared by every slice.
     const auto slotIndex = static_cast<std::size_t>(&s - slots_.data());
-    const std::int32_t arrival =
-        delayCompensation_ && slotIndex < pdcActiveArrival_.size() ? pdcActiveArrival_[slotIndex] : 0;
+    const auto physicalArrival = slotIndex < pdcActiveArrival_.size() ? pdcActiveArrival_[slotIndex] : 0;
+    const std::int32_t arrival = delayCompensation_ ? physicalArrival : 0;
     const auto configuredLatency = slotIndex < pdcActiveLatency_.size() ? pdcActiveLatency_[slotIndex] : 0;
     if (bypass && s.bypassTransitionBlock != renderBlock_) {
         s.bypassTransitionBlock = renderBlock_;
@@ -2132,6 +2132,8 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         silence.transport = transport;
         silence.renderBlock = renderBlock_;
         silence.configuredLatency = configuredLatency;
+        silence.sampleRate = sampleRate_;
+        silence.inputArrival = physicalArrival;
         silence.exporting = exporting_;
         s.node->silenceTaps(silence);
         ++r.stats.nodesSuspended;
@@ -2234,6 +2236,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         nio.renderBlock = renderBlock_;
         nio.pluginOutputs = s.pluginOutputs;
         nio.configuredLatency = configuredLatency;
+        nio.inputArrival = physicalArrival;
         nio.exporting = exporting_;
         nio.deviceTransport = deviceTiming ? &devicePosition : nullptr;
 

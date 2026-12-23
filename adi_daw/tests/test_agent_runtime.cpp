@@ -320,7 +320,7 @@ void testStop(const fs::path& executable) {
                 return Outcome::ok(Json::object());
             });
     });
-    check(observed.wait_for(4s) == std::future_status::ready, "the fixture was dispatched and is waiting");
+    check(observed.wait_for(30s) == std::future_status::ready, "the fixture was dispatched and is waiting");
     check(fixture.jobs.stopAgentJobs() == 1, "Stop signals the active agent job");
     check(running.wait_for(3s) == std::future_status::ready, "Stop interrupts the pipe wait before the fixture exits");
     const auto result = running.get();

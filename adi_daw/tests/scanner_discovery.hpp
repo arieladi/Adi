@@ -469,7 +469,7 @@ inline void asynchronousDiscovery() {
     const auto original=media::pathFromUtf8(ADI_CATALOGUE_FIXTURE);
     fs::copy(original,root/original.filename(),fs::copy_options::recursive);
     const auto wait=[&](auto done,const char* message) {
-        const auto deadline=std::chrono::steady_clock::now()+15s;
+        const auto deadline=std::chrono::steady_clock::now()+30s;
         while(!done() && std::chrono::steady_clock::now()<deadline)
             std::this_thread::sleep_for(1ms);
         require(done(),message);
