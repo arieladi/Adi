@@ -917,7 +917,7 @@ juce::PopupMenu StackTab::rowAddMenu(stack::RowRef row) {
         if (item.isEnabled) {
             item.action = [safe, row, chooseCurrent, ref, guessed] {
                 if (chooseCurrent() && safe->root.loadPlugin)
-                    safe->root.loadPlugin(ref, row.track, std::nullopt, guessed);
+                    safe->root.loadPlugin(ref, {row.track, std::nullopt}, guessed);
             };
         }
         menu.addItem(std::move(item));

@@ -776,6 +776,50 @@ void parameterMarkers() {
           "DF-E130: a range upgrade alone has no parameter version marker");
 #endif
 }
+void unusedUtilityReference() {
+#if ADI_WITH_PD
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    for (const std::string version : {"1", ""}) {
+        Project project;
+        auto &store = *project.store;
+        auto &db = store.db();
+        db.exec("INSERT INTO plugin_refs(id,format,uid,name,version,subtype,vendor) "
+                "VALUES(91,'internal','org.adidaw.builtin.utility','Utility','" + version + "','effect','Legacy');"
+                "INSERT INTO device_chains(id,track_id) VALUES(72,1);"
+                "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name) VALUES(85,72,91,0,'Old Utility')");
+        const auto original = [&] {
+            return db.execAndGet("SELECT version FROM plugin_refs WHERE id=91").getString() == version &&
+                   db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.builtin.utility' "
+                                 "AND key='parameter_version'").getInt() == 0;
+        };
+        const auto upgraded = [&] {
+            return db.execAndGet("SELECT count(*) FROM plugin_refs WHERE id=91 AND version='2' AND vendor='Legacy'").getInt() == 1 &&
+                   db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.builtin.utility' "
+                                 "AND key='parameter_version' AND criticality='essential'").getInt() == 1 &&
+                   db.execAndGet("SELECT count(*) FROM devices WHERE plugin_ref_id=91").getInt() == 1;
+        };
+        History history(store);
+        auto beside = prepareBuiltinInsert(store, uid, 1);
+        check(beside.ok && commitBuiltinInsert(store, beside).ok && original() && history.undo().ok,
+              "DF-E129: an existing Utility keeps its order and an insertion beside it uses that order");
+        OpRequest remove;
+        remove.opType = "device.remove";
+        remove.payload = {{"id", 85}};
+        check(OpJournal(store).commit(remove).ok && original(), "DF-E129: removal alone leaves the old ref");
+        const auto next = prepareBuiltinInsert(store, uid, 1);
+        check(next.ok && next.referenceId == 91 && original() && commitBuiltinInsert(store, next).ok && upgraded(),
+              "DF-E129: next insertion upgrades the unused ref in place and registers the essential marker");
+        check(history.undo().ok && original() && db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
+              "DF-E129: one Undo restores the exact unused legacy version without the marker");
+        check(history.undo().ok && original() &&
+                  db.execAndGet("SELECT count(*) FROM devices WHERE id=85 AND plugin_ref_id=91").getInt() == 1,
+              "DF-E129: Undo of removal then restores the old device on its original ref");
+        check(history.redo().ok && original() && history.redo().ok && upgraded(),
+              "DF-E129: Redo upgrades only with the new insertion");
+    }
+#endif
+}
+
 void insertionAndHistory() {
     {
         Project project;auto& store=*project.store;auto& db=store.db();
@@ -1769,4 +1813,4 @@ void builtinInstrumentPlacement() {
           "SC-282: one Undo restores the original effect order");
 #endif
 }
-int main(){try{catalogueAndHost();paramsAndState();utilityVersions();parameterMarkers();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{catalogueAndHost();paramsAndState();utilityVersions();parameterMarkers();unusedUtilityReference();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

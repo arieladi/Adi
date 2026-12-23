@@ -638,8 +638,8 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
         constexpr auto newRefusal = "Fixture device cannot be loaded.";
         constexpr auto uid = "fixture.builtin";
         bool allow = false;
-        root.loadBuiltin = [&](const std::string &device, std::int64_t track, std::optional<std::int64_t> before) {
-            if (device != uid || track != 2 || before != ordinary->id) return false;
+        root.loadBuiltin = [&](const std::string &device, DeviceLoadTarget to) {
+            if (device != uid || to.track != 2 || to.before != ordinary->id || to.newInstrumentTrack) return false;
             if (!allow) root.say(newRefusal);
             return allow;
         };
@@ -652,8 +652,8 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
         // A load that succeeds with a word of its own (a plug-in that did not load stays in the chain,
         // bypassed, and the Status Bar says why) keeps that word; only an older one is cleared.
         constexpr auto placeholder = "Fixture did not load; it stays in the chain, bypassed. Undo removes it.";
-        root.loadBuiltin = [&](const std::string &device, std::int64_t track, std::optional<std::int64_t> before) {
-            if (device != uid || track != 2 || before != ordinary->id) return false;
+        root.loadBuiltin = [&](const std::string &device, DeviceLoadTarget to) {
+            if (device != uid || to.track != 2 || to.before != ordinary->id || to.newInstrumentTrack) return false;
             root.say(placeholder);
             return true;
         };
@@ -737,9 +737,9 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
         scan.listing.plugins = {reference, reference};
         root.browser.setPluginScan(scan);
         int plugIns = 0;
-        root.loadPlugin = [&](const auto& picked, std::int64_t track, std::optional<std::int64_t> before, bool guessed) {
+        root.loadPlugin = [&](const auto& picked, DeviceLoadTarget to, bool guessed) {
             if (picked.uid == reference.uid && picked.subtype == "midi_effect" &&
-                track == 2 && !before && !guessed)
+                to.track == 2 && !to.before && !to.newInstrumentTrack && !guessed)
                 ++plugIns;
             return true;
         };

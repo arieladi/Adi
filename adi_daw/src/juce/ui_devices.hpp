@@ -326,6 +326,8 @@ class DevicePanelView final : public juce::Component,
 
   private:
     friend class ParameterControl;
+    struct HostedXY;
+    std::unique_ptr<HostedXY> hostedXY_;
     SampleTile *samplerTile() const noexcept { return data && data->instrument ? sample.get() : nullptr; }
     bool allowsConfigure() const noexcept;
     void endRename(bool commit);

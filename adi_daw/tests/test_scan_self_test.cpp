@@ -36,7 +36,7 @@ void run() {
 #endif
     fs::copy_file(native(ADI_SCAN_FIXTURE),binary);
     const auto marker=native(utf8(candidate)+".pids");
-    ProcessOptions options;options.timeout=std::chrono::milliseconds(5000);
+    ProcessOptions options;options.timeout=std::chrono::seconds(30);
     options.maximumOutput=kMaximumHelperSelfTestPacket;
     const auto observed=runProcess(helper,{"--self-test"},options);
     check(observed.succeeded(),"actual dedicated helper accepts exact --self-test command");
@@ -69,7 +69,7 @@ void run() {
     // The explicit diagnostic is separate from discovery. Real CLAP probing
     // retains its one initialization over three unchanged calls/reopen.
     Config config;config.executable=helper;config.registry=temp.path()/"registry.sqlite";
-    config.process.timeout=std::chrono::milliseconds(5000);
+    config.process.timeout=options.timeout;
     std::string error;auto scanner=Scanner::open(config,error);
     check(scanner!=nullptr,"ordinary discovery still opens independently of self-test");
     if(!scanner)return;

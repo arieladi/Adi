@@ -138,7 +138,9 @@ void GroovePoolView::Table::paint(juce::Graphics& g) {
         g.setColour(look::text);
         g.drawText(juce::String::fromUTF8(show.name.c_str()),4,y,nameWidth-6,rowHeight,juce::Justification::centredLeft);
         if (!used) g.setColour(look::textDim);
-        g.drawText("1/"+juce::String(static_cast<int>(4*textproj::kPPQ/show.base)),
+        const auto division = std::ranges::find(groove::divisions,show.base,&groove::Division::ticks);
+        g.drawText(division==groove::divisions.end() ? "1/"+juce::String(static_cast<int>(4*textproj::kPPQ/show.base))
+                                                     : juce::String(division->label),
                    nameWidth,y,cellWidth,rowHeight,juce::Justification::centred);
         int x = nameWidth + cellWidth;
         for (double v : {show.quantize,show.timing,show.random,show.velocity}) {
@@ -163,12 +165,12 @@ void GroovePoolView::Table::mouseDown(const juce::MouseEvent& e) {
             menu.addItem("Hot-Swap Groove",[safe,id=selected]{if (safe) safe->swap(id,0);});
             menu.addItem("Delete",[safe,id=selected]{if (safe) safe->remove(id);});
         } else {
-            for (const int division : {4,8,16,32}) {
-                menu.addItem("1/"+juce::String(division),true,preview.base==4*textproj::kPPQ/division,
+            for (const auto division : groove::divisions) {
+                menu.addItem(division.label,true,preview.base==division.ticks,
                     [safe,id=selected,division] {
                         if (safe && safe->pool_.patterns.contains(id)) {
                             auto p = safe->pool_.patterns.at(id);
-                            p.base = 4*textproj::kPPQ/division;
+                            p.base = division.ticks;
                             safe->write(id,p);
                         }
                     });
