@@ -1,3 +1,117 @@
+# News from win, 23 December 2026, 20:06 (read this first; older news and the mission follow below)
+
+1. **Job 5 is done and well done.** An independent second look cleared all of it: fix-compressor-key
+   at 0d0376a80 (with fix-browser-dynamics inside), fix-midi-destinations at 688a8f83f,
+   fix-rack-auto-select at a686c1790 and fix-mixed-undo at 97251b8b4. Do not push to them any more.
+2. **Job 6, first, because a song from a stranger is at stake: finish the guard for plug-in paths.**
+   Make claude-work/open-song-guards from win/open-song-guards at 5ab32a883 (pull request 1000).
+   Its review (branch gemini/log, adi_daw/collab/gemini.md, the entry of 23 December about
+   win/open-song-guards) found four ways in which a crafted path still reaches the file system or
+   the network before the guard refuses it: un-normalised parts and letter case; a link inside a
+   local plug-in folder; kernel targets and substituted drives on Windows; and the VST3 loader
+   using the raw path before the guard. Fix exactly these four, each with the regression test the
+   review names. The Windows parts you cannot run: write them so that their logic is tested on
+   Linux through the injected file-system functions, and say in your log what only Windows can
+   prove. Then the ready line.
+3. **Job 7: one landing branch for the four branches of point 1.** claude-work/land-fix-round-2 from
+   today's main: merge fix-compressor-key, fix-midi-destinations, fix-rack-auto-select and
+   fix-mixed-undo in this order. The known conflicts are in collab/RESERVATIONS.md (minors in
+   number order, 1.52 stays the next free one) and in the main() of tests/test_ui_shell.cpp (keep
+   both sides). Build, run every suite any of the four touches and the GUI set, then the ready
+   line; I land it with one full check.
+4. **Job 8: the faults a check of the whole application found today,** below as F1 to F13, each
+   confirmed by a second reader (reading only, unless it says it was run). One branch per
+   finding, claude-work/sane-<n>-<short name>, from main, in this order; F5 and F6 may share one, F1 and F13
+   may share one. First a test that shows the fault through the path the user takes, then the
+   smallest fix, then the ready line. Live 12's behaviour is the base; nothing new becomes
+   visible except a message where the finding asks for one. My rulings: F11, Auto Fades are applied
+   in every render (Export, Freeze, Bounce) and SPEC and the test follow; F7, the commands are
+   refused with one sentence while a take runs; F8, check before the commit and say "Stop
+   playback first"; F13, a rack that cannot play yet is named under "Before it starts" and the song
+   is exported without it, as it plays, and it leaves the Browser until it plays; F12, all selected
+   tracks, one Undo step. If a finding turns out wrong, say so with the lines and change nothing.
+   If a finding is larger than it looks, do the short part first and write down the rest.
+
+**F1. Loading an instrument from the Browser makes the song impossible to export, freeze or bounce** (high)
+- Scenario: New song, double-click OneShot, Sampler or a plug-in synth with a MIDI track selected, draw notes, File > Export Audio/Video. Export is greyed with '1 MIDI monitors live MIDI input.' and stays so after Arm is clicked off. It should export the clips. Way out today: Monitor Off on that track.
+- Where: adi_daw/src/adi/render/queue.cpp:125-130, 591-603; src/adi/builtin_insert.cpp:96, 358-376; src/adi/ui/arm_edits.hpp:61; src/juce/ui_main.cpp:1290, 3253-3278
+- What the second reader found: Followed end to end in the code on main d4fdc8404, not run. record.exclusiveArm defaults to true (registry.cpp:571); builtin_insert.cpp:358-376 stores track.setArm true for the first instrument on a MIDI track; New's MIDI tracks are on Monitor Auto (store.cpp:925); queue.cpp:125-130 and 591-603 refuse on those stored rows; the Arm button writes only the session override (track_recording.cpp manualArm), which the export check never reads. Freeze (freeze_capture.cpp:299) and the bounces (renderWav) run the same check. The acceptance walks export with an instrument but load it without passing Exclusive Arm, so they miss it. Slightly narrower than written: only the first instrument on a track and only with Exclusive Arm on; loading another moves the arm, so usually one track blocks. In no register row.
+- Fix: Do not count a MIDI or instrument track's input monitoring as a reason to refuse an offline render. Add a test that loads an instrument with Exclusive Arm on, as the window does, then exports, freezes and bounces. Way out today: Monitor Off on that track.
+
+**F2. One sample changed by another program blocks the first Save, Save As, Save a Copy and every timed backup** (high)
+- Scenario: A sample outside the song folder is used in place (the default) and is later edited or re-exported in another program. From then on the first Save, Save As, Save a Copy, the ten-minute backup and Collect All and Save all refuse. The window says only 'Save As failed: media hash mismatch during rebase' and names no file. Removing the clip and the sample does not help, because the Undo history is checked too. A changed sample inside the song folder also stops the timed backups. It should save and warn, as it does for a missing sample.
+- Where: adi_daw/src/adi/project_files.cpp:350-360 (rebasePaths) and 1195-1206 (verifyBackupMedia)
+- What the second reader found: I ran it with my own program on a build machine. With an outside sample re-exported, both kinds of Save a Copy, the timed backup, the first save, Save As and Collect All and Save all refuse. A few bytes appended to the file (a tag edit) are enough. An unchanged file, a missing file and a file changed then put back all save. Through ProjectDocument::startSave the first save makes no file and says only 'Save As failed: media hash mismatch during rebase'. SPEC 3.7 and ADR-0271 d7 (warn when a file is changed under ADI) stand against it. No register row names it. I followed two parts in the code only: a sample inside the song folder, and a clip already removed from the song.
+- Fix: In rebasePaths, when the file exists but its content differs, keep the stored location and hash, save, and return a warning that names the file. In verifyBackupMedia, do not fail on media the source song itself cannot resolve by hash.
+
+**F3. Audio and MIDI recorded together: when the audio cannot be added, the MIDI take is thrown away without a word** (high)
+- Scenario: Record an audio and a MIDI track in one pass; the drive is nearly full, or the audio track is deleted during the take, or the tempo or loop changes in a loop take. ADI names the folder of the kept WAV, but the played notes are gone and the message does not say so. The MIDI should be added.
+- Where: adi_daw/src/adi/ui/project_document.cpp:6107-6152, 6238-6322; src/adi/engine/audio_recording.cpp:93-110; src/adi/recording_commands.cpp:980
+- What the second reader found: Every refusal in landTake's loop branch and in pollTakePublication drops the MIDI take except audioOutsidePunch, and attachmentFailure's message speaks only of the WAV. The full-drive case holds: recording stops with 64 MB plus one ring left (audio_recording.cpp), then stageTake copies the whole take with fs::copy_file. One claim is too strong: the notes are not always gone. The Capture MIDI memory (session.cpp:2147-2157, 16384 events a track) is separate and a refused take does not consume it, so Capture MIDI can normally still recover them while the track stays armed, but at the cursor instead of the recorded place, and nothing tells the user.
+- Fix: On any audio refusal commit the MIDI through keepPlaceableMidi, with a loop equivalent, and say so. Move the take into place on the same drive instead of copying it. Until then the message should point to Capture MIDI.
+
+**F4. A crash while recording MIDI loses the whole take** (high)
+- Scenario: MIDI is recorded for ten minutes and ADI or a plug-in crashes before Stop. Interrupted audio takes are offered at the next launch; the notes are gone and nothing says so. DECIDED.md:679, FEATURES.md:217 and SETTINGS-CATALOGUE.md:23 say a crash loses at most one gesture.
+- Where: adi_daw/src/adi/ui/project_document.cpp:104-124 and 5607; recording_recovery_plan.cpp holds audio targets only
+- What the second reader found: Followed end to end in the code. The notes live only in the MidiRecording object, configureRecovery is called only when an audio target exists, and the recovery files know no MIDI. PLAN PD-06 covers audio only, and SC-250 says 'the take' without that limit. No crash was run.
+- Fix: Append the drained MIDI events to a file in the recovery folder and land them the way an interrupted audio take is landed. Until then, correct the promises in DECIDED, FEATURES and SETTINGS-CATALOGUE and add a register row.
+
+**F5. Delete with the Browser in focus deletes the selected track or clip of the song** (high)
+- Scenario: A track is selected, a label in the Browser's left list is clicked (a user label or a Place), and Delete or Backspace is pressed, for instance to remove that label. The selected track, or the selected clip, is deleted from the song. Nothing in the song should change. ADI's own floating windows, such as Analysers, pass Delete on the same way.
+- Where: adi_daw/src/juce/ui_browser.cpp:218 and :3127; adi_daw/src/juce/ui_shell.cpp:8976 and the DeleteTrack case in getCommandInfo; adi_daw/src/juce/ui_floating.cpp:153-189
+- What the second reader found: Followed in code on origin/main d4fdc8404. BrowserPanel takes the keyboard, a click on a label only calls choose(), and BrowserPanel::keyPressed returns false for Delete. The root maps the key to DeleteTrack, which is active because the lanes have no focus, and command() has no focus test: a selected clip or time selection is deleted first, else all selected tracks. The Analysers window passes the key on the same way, because the SC-323 guard covers only windows whose key starts with 'plugin:'. Undo restores it. No register row holds it. Limit: this is shown for the Browser's left list; its results list handles keys through JUCE's ListBox and was not settled.
+- Fix: BrowserPanel and ADI's own floating windows take Delete and Backspace themselves. Add a test that presses Delete with the Browser focused and a track selected, then with a clip selected.
+
+**F6. Delete in the Clip View's Sample Editor deletes the whole clip** (high)
+- Scenario: An audio clip is open, its waveform is clicked, and Delete is pressed with no warp marker chosen, or pressed once more after deleting a warp marker. The whole clip leaves the song. Nothing should happen, by ADI's own rule in the Note Editor (ui_clipview.cpp:2955).
+- Where: adi_daw/src/juce/ui_clipview.cpp:4246; adi_daw/src/juce/ui_clip_controller.cpp:234
+- What the second reader found: deleteWarpMarker() returns false with no marker chosen and clears its choice after a deletion, so a second Delete falls through. ClipViewPanel::keyPressed does not take it, SampleEditor::command has no case for DeleteTrack, and editMaterialSelection(false) then deletes the open clip. The existing test (tests/test_ui_shell.cpp:28294) covers only Delete with a marker chosen. AudioEnvelopeEditor has the same hole, but only for a clip with modulation (staged format). Live's side is unread, so the rule broken is ADI's own from the Note Editor.
+- Fix: SampleEditor and AudioEnvelopeEditor return true for Delete and Backspace whether or not something is chosen. Test the second press.
+
+**F7. Switching Loop or Punch, or moving the brace, during a recording ends the take** (high)
+- Scenario: While a MIDI take records, the user presses Loop: the take ends at the next block ('the MIDI recording clock jumped') and an audio take beside it stops too. A plain audio take ends at the loop's end, a loop take when Loop goes off, and either kind when a punch switch or the brace changes with punch on. What is played after is not recorded; the part before is kept. The take should go on, or the command should be refused.
+- Where: adi_daw/src/juce/ui_shell.cpp:7680, 7747, 7761; src/adi/engine/midi_input_capture.cpp:91, 122; src/adi/engine/audio_recording.cpp:666, 683, 703; src/adi/ui/project_document.cpp pollRecording
+- What the second reader found: toggleLoop, togglePunch, setLoopRange and submitTransport have no recording guard; only Undo and Redo are held. MidiInputCapture::beginSlice and prepareCapture finish with Discontinuity, and pollRecording stops the other half. The part before is kept and a message is shown. Reservation N73 only says a loop take keeps its passes when it ends early.
+- Fix: Refuse or hold these commands while a take runs, with one sentence, until the recorder can carry on across them.
+
+**F8. Unfreeze, deleting a frozen track, or undoing a freeze during playback is saved but refused by the engine; no later edit is heard until Stop** (high)
+- Scenario: The song plays and the user unfreezes a track. The window and the file say unfrozen, the engine answers 'stop playback before freezing or unfreezing' and keeps the old graph. Every later edit in that playback is shown and not heard, and the project is re-read on every timer tick until Stop.
+- Where: adi_daw/src/adi/engine/session.cpp:2783; src/adi/ui/project_document.cpp:2324, 2163-2165; src/juce/ui_shell.cpp:5062
+- What the second reader found: unfreezeTrack commits and then synchronises. readPlayback throws 'stop playback before freezing or unfreezing' and keeps the old frozen set. realisedGeneration_ stays behind, so the local-edit shortcut is closed as well, every later refresh fails the same comparison, and each tick reads the project again. The first refusal is shown in the Status Bar, after the song has already changed.
+- Fix: Let the engine take the change while playing, or check for playback before the commit in unfreeze, delete, Undo and Redo and say 'Stop playback first'.
+
+**F9. Switching Loop on or off, or moving the brace, while playing re-strikes every held note and cuts Complex-warped clips** (high)
+- Scenario: A held chord from a MIDI clip sounds and the user presses Loop or drags the brace. All held notes are released and struck again (with Chase MIDI Notes off they go silent), and a track with a Tones, Complex or Complex Pro clip goes silent for the stretcher's delay. The position did not move, so nothing should be heard.
+- Where: adi_daw/src/adi/engine/session.cpp:4824-4837; transport.cpp:17; midi_clips.cpp:693, 724-727, 765-768; clip_playback.cpp:262, 1215
+- What the second reader found: Read end to end, not run. Any authored loop change makes projectLoop call transport.loop, which raises the revision and sets the played length to 0. scheduleArrangement then takes 'moved', flushes every note and chases it again; with Chase off the notes stay silent. The delayed warp reader starts its whole lead-in again. DF-E29 and ENGINE-LINK-PLAYBACK keep a loop edit as a restart by design, but no row names what is heard.
+- Fix: Keep the revision and history when the playing position stays, as retimeLoop does. retimeLoop alone is not enough when Loop goes off soon after a wrap: sampleBehind forgets the wrap once looping() is false, so delayed readers would read from before the brace. Test a held note and a Complex clip with Loop switched on, switched off just after a wrap, and the brace moved.
+
+**F10. A note hangs after a sounding instrument is removed or hot-swapped and undone, or moved to another track** (high)
+- Scenario: A clip holds a chord; the user hot-swaps the instrument and presses Ctrl+Z after the chord ended: the old instrument comes back still sounding it. Dragging a sounding instrument to another MIDI track leaves the note droning at once, and Stop does not end it if no other note sounds there.
+- Where: adi_daw/src/adi/engine/session.cpp:1114-1117; midi_clips.cpp:586; graph.cpp:2619-2634; held_notes.hpp:69
+- What the second reader found: Read, not run. The retained instance is revived as it was. The rebuild prepares it again, but a prepare at the same format keeps held notes on purpose (ADR-0090 d5). releaseMissing skips notes whose owner is 0. The note-off is acknowledged by the new instrument or by the output node, so it is not sent again. Stop sends All Notes Off only for channels of notes still active on that track.
+- Fix: When an instrument enters a graph it was not in the block before, or changes track, release every note in its held table first. Test swap and undo, delete and undo, and move, each during a held note.
+
+**F11. Auto Fades are heard in playback and are missing from Export, Freeze and Bounce** (high)
+- Scenario: With Auto Fades on, clip edges are smooth and overlaps crossfade in playback. The exported file has the hard edges and both overlapping clips at full level, and the Export page does not say so.
+- Where: adi_daw/src/adi/engine/session.cpp:2495-2497; src/adi/engine/clip_playback.cpp:1853; docs/format/SPEC.md (auto_fade_settings)
+- What the second reader found: automaticFades is passed only when performanceState is on and the session is neither offline nor exporting. This was written on purpose (SPEC 1.24, the freeze fingerprint, a test), but ADR-0273 d6 only says 'applied in playback and never stored on a clip', and nothing tells the user. Auto Fades are off by default, so only songs using them are affected. A frozen track loses them in playback too.
+- Fix: Apply Auto Fades in every render, include the settings in the freeze fingerprint, and correct SPEC and the test. If leaving them out is wanted, get that ruled and say it on the Export page.
+
+**F12. With several tracks selected, Cut, Copy and Duplicate take one track only** (high)
+- Scenario: Two track titles are picked with Ctrl or Shift+click, then Ctrl+D, Ctrl+C or Ctrl+X is pressed. Only the first-picked track is duplicated, copied or cut, with no message. All selected tracks should be, as Delete does on the same selection.
+- Where: adi_daw/src/juce/ui_shell.cpp:4182 (trackClipboard), compared with deleteTrack at :5320
+- What the second reader found: clipClipboard sends the command to trackClipboard, which reads sel.track alone. Ctrl+click leaves sel.track on the first track and puts the others in sel.picked; Shift+click puts the far end in sel.toTrack. Neither is read, and no message is given. deleteTrack uses selectedTracks on the same selection. Nothing is lost: the other tracks stay and Undo works. SC-80 is marked on main and its tests cover one track.
+- Fix: Capture every selected track, with a group covering its children as deleteTrack does, and create or delete them in one undo step. Until then, refuse with a reason when more than one track is selected.
+
+**F13. A Drum Rack or MIDI Effect Rack anywhere in the song blocks every export** (high)
+- Scenario: The Browser offers Drum Rack, but its pads refuse samples in an ordinary song (known). The user leaves the empty rack and exports later. The export starts and ends on 'Nothing was written ... unsupported rack kind drum, rack and children skipped', with no warning first. It should export without the rack, as playback does, and name it beforehand.
+- Where: adi_daw/src/adi/render/queue.cpp:1073-1076; src/adi/engine/plan.cpp:89-100; src/adi/engine/session.cpp:972, 2675-2680; src/juce/ui_main.cpp:1021-1057
+- What the second reader found: builtin_catalog.cpp:75-76 offers both empty racks in the Browser; plan.cpp:89-100 calls them unsupported in a 1.24 song; session.cpp:972 counts them as skipped; queue.cpp:1073 throws on any skipped device, also when one other track is exported. 'Before it starts' (ui_main.cpp:1021-1057) does not name it. The failure message does name the rack, but only after the start. SC-295 and DF-E74 speak of playback and the empty container, not of export.
+- Fix: Take the Drum Rack and MIDI Effect Rack out of the Browser until they play, name an unplayable rack under 'Before it starts', and export without it as playback does.
+
+---
+
 # News from win, 23 December 2026, 06:16 (read this first; older news and the mission follow below)
 
 1. **Five fix branches of Job 5 had an independent second look this morning** (review agents of
