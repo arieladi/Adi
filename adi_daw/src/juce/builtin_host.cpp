@@ -772,6 +772,14 @@ public:
             std::vector<std::pair<std::size_t,float>> pending;
             // A v1 preset imported into a new instance stores menu ordinals
             // as both positions and real values. Rebase both representations.
+            // SC-480. A preset without the new declaration uses the ten-choice
+            // Type scale. A real menu ordinal, when present, still takes priority.
+            if (info_.uid == "org.adidaw.builtin.auto-filter" && !value.at("params").contains("43") &&
+                value.at("params").contains("1")) {
+                const double old = value.at("params").at("1").get<double>();
+                if (!(old >= 0 && old <= 1)) return false;
+                value["params"]["1"] = std::round(old * 9) / 10;
+            }
             if (info_.uid == "org.adidaw.builtin.auto-filter" && !legacyAutoFilter_ &&
                 value.value("parameterVersion",1) == 1 && value.at("params").contains("2")) {
                 const double old = value.at("params").at("2").get<double>();

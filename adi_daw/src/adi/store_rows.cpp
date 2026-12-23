@@ -846,7 +846,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
     // accessor, the one place that knows how a lane's blob is addressed.
     query(m, db, "automation_lanes",
           "SELECT id, owner_kind, owner_id, param_ref, param_name, time_base, value_domain, "
-          "       unit, default_value, min_value, max_value, enabled "
+          "       unit, default_value, min_value, max_value, enabled, "
+          "       EXISTS(SELECT 1 FROM extensions e WHERE e.ns='org.adidaw.builtin.auto-filter' "
+          "         AND e.key='type_11' AND e.scope_kind='automation_lane' AND e.scope_id=automation_lanes.id) "
           "FROM automation_lanes ORDER BY id",
           [&](const SQLite::Statement& st) {
               AutomationLane l;
@@ -862,6 +864,7 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               if (!st.getColumn(9).isNull()) l.minValue = st.getColumn(9).getDouble();
               if (!st.getColumn(10).isNull()) l.maxValue = st.getColumn(10).getDouble();
               l.enabled = flag(st, 11);
+              l.filterType11 = flag(st, 12);
               m.automationLanes.push_back(std::move(l));
           });
     std::vector<AutomationData> keys;

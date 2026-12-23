@@ -163,7 +163,7 @@ void run() {
     for (int i = 0; i < 500; ++i)
         block();
     check(std::abs(ol[63] - .125f) < 1e-6f, "actual Pd adc channels 3/4 receive sidechain only");
-    for (int id = 1; id <= 42; ++id)
+    for (int id = 1; id <= 43; ++id)
         check(engine.sendParameter(id, 0), "all controls route");
     block();
     const auto console = engine.consoleLines();

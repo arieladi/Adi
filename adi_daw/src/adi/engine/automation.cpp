@@ -142,6 +142,7 @@ AutomationProgram::AutomationProgram(const rows::Model& model, double sessionRat
         lane.ownerId = row.ownerId;
         lane.paramRef = row.paramRef;
         lane.valueDomain = row.valueDomain;
+        lane.filterType11 = row.filterType11;
         lane.enabled = row.enabled;
         lane.defaultValue = row.defaultValue;
         if (row.timeBase == 0)

@@ -31,6 +31,7 @@
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
 #include "adi/automation_splice_store.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/automation_lanes.hpp"
 #include "adi/clip_image.hpp"
 #include "adi/note_stream_detail.hpp"
@@ -670,11 +671,22 @@ struct ProjectDocument::DeviceBanks final : AppliedObserver {
     std::map<std::int64_t, Switch> switches;
     AppliedSubscription subscription;
 
+    static bool isFilter(const device::DeviceInstance &instance) {
+        return instance.identity().format == "internal" &&
+               instance.identity().uid == "org.adidaw.builtin.auto-filter";
+    }
     static std::shared_ptr<const Values> settings(const rows::Model &model, std::int64_t id,
                                                    const device::DeviceInstance &instance) {
         auto result = std::make_shared<Values>();
-        for (const auto &param : model.pluginParams)
-            if (param.deviceId == id) result->params.emplace(param.paramId, param.normalized);
+        const bool filter = isFilter(instance);
+        for (const auto &param : model.pluginParams) {
+            if (param.deviceId != id) continue;
+            // SC-480. Keep the Type as the device's eleven-choice position.
+            // A row without a real value is on the older ten-choice scale.
+            const auto value = filter && param.paramId == "1" ?
+                std::round(param.real.value_or(param.normalized * 9)) / 10 : param.normalized;
+            result->params.emplace(param.paramId, value);
+        }
         for (const auto &row : model.pluginState)
             if (row.deviceId == id) result->streams.emplace(row.role, Stream{row.hash, row.formatHint, {}});
         // Removing a plugin_state row alone does not unload the playing sample.
@@ -2660,6 +2672,8 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
         OpRequest request;
         request.opType = "device.setParam";
         request.payload = {{"dev", id}, {"param", param->id}, {"norm", next}};
+        if (param->id == "1" && DeviceBanks::isFilter(*instance))
+            request.payload["real"] = std::round(next * 10);
         request.label = label;
         edits.push_back(std::move(request));
     }
@@ -3360,8 +3374,13 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         if (std::ranges::none_of(inputs.stateBlobs, [&](const auto &blob) { return blob.hash == hash.hex; }))
             inputs.stateBlobs.push_back({hash.hex, std::move(bytes)});
     };
+    const bool filter = presetValue.device.format == "internal" &&
+                        presetValue.device.uid == "org.adidaw.builtin.auto-filter";
     const auto addParam = [&](const std::string &id, Payload value) {
-        add("device.setParam", {{"dev", device}, {"param", id}, {"norm", std::move(value)}});
+        Payload payload{{"dev", device}, {"param", id}, {"norm", std::move(value)}};
+        if (filter && id == "1" && !payload.at("norm").is_null())
+            payload["real"] = std::round(payload.at("norm").get<double>() * 10);
+        add("device.setParam", std::move(payload));
     };
     if (inPlace) {
         auto baseline = parameterOps_.readDevicePresetState(device, error_);
@@ -3436,6 +3455,12 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
             if (fromLegacy != toLegacy)
                 channel->second = device::builtin_values::convertUtilityChannel(channel->second, toLegacy);
         }
+    }
+    // SC-480. An old preset can carry normalized values without a state
+    // stream. The new declaration is present in a full eleven-choice preset.
+    if (filter && presetValue.parameters.contains("1") && !preset::hasFilterLowCut(presetValue)) {
+        auto& choice = presetValue.parameters.at("1");
+        choice = std::round(choice * 9) / 10;
     }
     for (auto &[role, bytes] : presetValue.state)
         addState(role, std::move(bytes));
@@ -5104,7 +5129,25 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                      {"param_ref",target.paramRef},{"param_name",target.paramName},{"value_domain",target.valueDomain},
                      {"unit",target.unit},{"default_value",target.defaultValue},{"min_value",low},{"max_value",high}}));
             }
-            const auto lane=rows.current("automation_lanes",laneId);
+            auto lane=rows.current("automation_lanes",laneId);
+            if (pass.device && filter_scale::isType(store_->db(), *lane) &&
+                !filter_scale::expanded(store_->db(), laneId, &rows)) {
+                // Decide once for the whole take, including earlier loop passes.
+                const bool dual = std::ranges::any_of(pass.spans, [](const auto& span) {
+                    return std::ranges::any_of(span, [](const auto& point) { return point.value >= .95; });
+                });
+                if (dual || (!previous && pass.target.defaultValue >= .95)) {
+                    if (previous) filter_scale::promote(store_->db(), rows, laneId, ids.next("extensions"));
+                    else filter_scale::markNew(store_->db(), rows, laneId, ids.next("extensions"));
+                } else {
+                    if (!previous) {
+                        (*lane)["default_value"] = filter_scale::previous(pass.target.defaultValue);
+                        rows.set("automation_lanes", laneId, *lane);
+                    }
+                    for (auto& span : pass.spans)
+                        for (auto& point : span) point.value = filter_scale::previous(point.value);
+                }
+            }
             const int base=lane->at("time_base");
             auto native=[&](std::int64_t sample) {
                 const auto nanos=edit::nanosFromSeconds(static_cast<double>(sample)/engineRate_);

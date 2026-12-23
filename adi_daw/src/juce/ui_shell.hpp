@@ -1006,6 +1006,7 @@ class AdiRootComponent final : public juce::Component,
     ClipViewPanel clipView{*this};
     ClipViewResizer clipResizer{*this};
     static constexpr int kClipViewFloor = 150;
+    MixerPeakFrame mixerPeaks;
     MixerPanel mixer;
     MixerPanel mixerView{*this, true};
     // The Mix View (ADR-0209): docked in place of the arrangement and its track controls.

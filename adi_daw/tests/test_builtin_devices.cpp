@@ -7,6 +7,17 @@
 #include "adi/pd_builtins/native_devices.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/blob.hpp"
+#include "adi/automation_edits.hpp"
+#include "adi/automation_lanes.hpp"
+#include "adi/auto_filter_scale.hpp"
+#include "adi/track_image.hpp"
+#include "adi/library_transfer.hpp"
+#include <fstream>
+#include "adi/automation_clipboard.hpp"
+#include "adi/edit_plan.hpp"
+#include "adi/edit_time.hpp"
+#include "adi/clip_image.hpp"
+#include "adi/edit_rows.hpp"
 #include <cstring>
 #include "temp_directory.hpp"
 #include "replace_operator_new.hpp"
@@ -498,6 +509,16 @@ void paramsAndState() {
         check(old->setParam("2",ParamValue::fromNormalized(1./3)) && live &&
               live->loadState("state",old->saveState("state")) && live->getParam("2").normalized == 0.,
               "a v1 12 dB preset stays at 12 dB");
+        check(live && live->findParam("1")->stepCount == 11 && live->paramText("1", 1.) == "Low + High" &&
+              live->findParam("43") && live->findParam("43")->unit == "Hz",
+              "SC-480: append Low + High to Type and a second cutoff to the parameter list");
+        for (int ordinal = 0; ordinal < 10; ++ordinal) {
+            Payload preset{{"uid", ref.uid}, {"version", 1}, {"parameterVersion", 2},
+                           {"params", {{"1", ordinal / 9.}}}};
+            check(live && live->loadState("state", Payload::to_cbor(preset)) &&
+                  std::abs(live->getParam("1").normalized - ordinal / 10.) < 1.e-6,
+                  "SC-480: a normalized-only preset decodes through the original ten choices");
+        }
     }
     auto restored=load("org.adidaw.builtin.utility");
     check(restored->loadState("state",saved) && restored->getParam("11").normalized==instance->getParam("11").normalized,"stored state restores parameter intent exactly");
@@ -556,6 +577,36 @@ void utilityVersions() {
                   "v2 saves the converted real value and loads back into the old order");
         }
     }
+#endif
+}
+void lowHighMarker() {
+#if ADI_WITH_PD
+    Project project;
+    auto& store = *project.store;
+    const auto added = prepareBuiltinInsert(store, "org.adidaw.builtin.auto-filter", 1);
+    const auto marked = [&] {
+        return store.db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.builtin.auto-filter' "
+            "AND key='low_high' AND criticality='essential' AND scope_kind='project' AND scope_id IS NULL").getInt() == 1;
+    };
+    const auto edit = [&](const char* param, double norm, double real) {
+        OpRequest op;
+        op.opType = "device.setParam";
+        op.payload = {{"dev",added.deviceId},{"param",param},{"norm",norm},{"real",real}};
+        return OpJournal(store).commit(op).ok;
+    };
+    check(commitBuiltinInsert(store, added).ok && !marked() && edit("1", 1., 9.) && !marked(),
+          "SC-480: an ordinary Auto Filter and the old last Type need no extra marker");
+    check(edit("1", 1., 10.) && marked() && store.essentialExtensionProblem().empty(),
+          "SC-480: Low + High sets its own essential marker and this reader recognises it");
+    check(History(store).undo().ok && !marked() && History(store).redo().ok && marked(),
+          "SC-480: undo and redo follow the new Type choice");
+    check(edit("1", 0., 0.) && !marked() && edit("43", .5, 632.4555) && marked(),
+          "SC-480: the second cutoff also needs the marker independently");
+    OpRequest remove;
+    remove.opType = "device.remove";
+    remove.payload = {{"id", added.deviceId}};
+    check(OpJournal(store).commit(remove).ok && !marked() && History(store).undo().ok && marked(),
+          "SC-480: deleting and restoring the last user releases and restores the marker");
 #endif
 }
 void parameterMarkers() {
@@ -1038,9 +1089,184 @@ std::vector<std::byte> constantLane(double normalized) {
 }
 #endif
 #if ADI_WITH_PD
+void filterClipCopy() {
+    for (bool forward : {false,true}) {
+        Project source, target;
+        for (auto* project : {&source,&target}) {
+            auto& store = *project->store;
+            const auto filter = prepareBuiltinInsert(store, "org.adidaw.builtin.auto-filter", 1);
+            check(commitBuiltinInsert(store,filter).ok, "SC-480: filter for clip paste");
+            store.db().exec("UPDATE tracks SET kind='midi' WHERE id=1");
+            automation::LaneSpec spec;
+            spec.id=33; spec.timeBase=1; spec.ownerKind="device"; spec.ownerId=filter.deviceId; spec.paramRef="1";
+            check(OpJournal(store).commit(automation::createLane(spec)).ok, "SC-480: Type for clip paste");
+            if ((project == &source) == forward)
+                store.db().exec("INSERT INTO extensions(ns,key,scope_kind,scope_id,criticality) VALUES"
+                                "('org.adidaw.builtin.auto-filter','type_11','automation_lane',33,'essential')");
+        }
+        source.store->db().exec("INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(7,1,'midi',0,5765760)");
+        check(source.store->putAutomationData(33,7,constantLane(1.)) &&
+              target.store->putAutomationData(33,{},constantLane(forward ? 1. : .9)),
+              "SC-480: source clip and target Vowel");
+        const auto original = target.store->getAutomationData(33,{});
+        edit_plan::Options options;
+        options.policy.automationFollowsClips = false;
+        const auto copy = clip_edit::copyClip(*source.store,7,options);
+        const auto paste = clip_edit::preparePaste(*target.store,copy,8,1,{0,0},options);
+        const auto result = clip_edit::commitPrepared(*target.store,paste);
+        const auto read = [&](std::optional<std::int64_t> clipId, double value) {
+            const auto data = target.store->getAutomationData(33,clipId);
+            if (!data) return false;
+            const StreamReader<AutomationPoint> points(*data,FourCC::Automation);
+            return points.count() && points.at(0) && points.at(0)->value==value;
+        };
+        check(result.ok && filter_scale::expanded(target.store->db(),33) &&
+              read(8,forward ? 1. : .9) && read({},.9),
+              ("SC-480: paste a Type clip across songs and preserve Vowel and Low + High. " + paste.error).c_str());
+        if (result.ok) check(History(*target.store).undo().ok && original == target.store->getAutomationData(33,{}) &&
+            filter_scale::expanded(target.store->db(),33) != forward, "SC-480: undo a cross-song Type clip paste");
+    }
+}
+void filterTypeLane() {
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    const auto device = prepareBuiltinInsert(store, "org.adidaw.builtin.auto-filter", 1);
+    check(commitBuiltinInsert(store, device).ok, "SC-480: insert a filter for Type edits");
+    db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(17,1,'audio',1,0,1000000000)");
+    automation::LaneSpec spec;
+    spec.id = 33;
+    spec.ownerKind = "device";
+    spec.ownerId = device.deviceId;
+    spec.paramRef = "1";
+    spec.paramName = "Type";
+    spec.timeBase = 1;
+    spec.defaultValue = 5./9;
+    check(OpJournal(store).commit(automation::createLane(spec)).ok &&
+              store.putAutomationData(33, {}, constantLane(1.)) &&
+              store.putAutomationData(33, 17, constantLane(8./9)), "SC-480: old Type lane and clip envelope");
+    const auto before = store.getAutomationData(33, {});
+    const auto clip = store.getAutomationData(33, 17);
+    const auto id = db.execAndGet("SELECT id FROM automation_data WHERE lane_id=33 AND clip_id IS NULL").getInt64();
+    const auto marked = [&] {
+        return db.execAndGet("SELECT count(*) FROM extensions WHERE scope_kind='automation_lane' AND scope_id=33 "
+            "AND ns='org.adidaw.builtin.auto-filter' AND key='type_11' AND criticality='essential'").getInt() == 1;
+    };
+    const auto author = [&](double position) {
+        std::vector<OpRequest> edits{automation::writePoints(id, 33, nullptr,
+            Payload::array({Payload{{"id",91},{"time",500},{"value",position},{"curve",0},{"tension",0.}}}))};
+        filter_scale::prepare(store, edits);
+        return OpJournal(store).commit(edits).ok;
+    };
+    const auto reads = [&](std::optional<std::int64_t> clipId, std::uint32_t index, double expected) {
+        const auto bytes = store.getAutomationData(33, clipId);
+        if (!bytes) return false;
+        StreamReader<AutomationPoint> points(*bytes, FourCC::Automation);
+        const auto point = points.at(index);
+        return point && std::abs(point->value - expected) < 1.e-9;
+    };
+    const edit::TimeMap timeline(db);
+    const auto copiedTime = edit::copyAutomationTime(store,timeline,0,960,0,500000000,48000);
+    check(author(.6) && !marked() && reads({},1,6./9), "SC-480: Comb stays on the ten-step wire");
+    std::vector<OpRequest> drag{
+        automation::deletePoints(id,33,nullptr,Payload::array({1})),
+        automation::movePoints(id,33,nullptr,Payload::array({Payload{{"id",91},{"time",0},{"value",1.}}}))};
+    filter_scale::prepare(store,drag);
+    const auto moved = OpJournal(store).commit(drag);
+    check(moved.ok && marked() && reads({},0,1.) && reads(17,0,.8),
+          ("SC-480: promote before a drag overwrites another Type point. " + moved.error).c_str());
+    if (moved.ok) check(History(store).undo().ok && !marked() && reads({},1,6./9) &&
+                         clip == store.getAutomationData(33,17), "SC-480: undo a promoting drag");
+    check(History(store).undo().ok && before == store.getAutomationData(33, {}), "SC-480: undo ordinary point");
+    check(author(1.) && marked() && store.essentialExtensionProblem().empty() && reads({},0,.9) &&
+              reads({},1,1.) && reads(17,0,.8) && db.execAndGet("SELECT default_value FROM automation_lanes WHERE id=33").getDouble() == .5,
+          "SC-480: first Low + High point rescales existing points, default and clip envelope together");
+    try {
+        edit::RowEdits rows(db);
+        clip_edit::CopyIds ids(db);
+        edit::pasteAutomationTime(store,rows,ids,copiedTime,1920,960,1000000000,500000000,48000);
+        OpRequest timePaste;
+        timePaste.opType="arranger.splice";
+        timePaste.payload={{"id",0},{"changes",rows.changes()}};
+        const auto result = OpJournal(store).commit(timePaste);
+        check(result.ok && reads({},2,.9), "SC-480: Paste Time converts an old Vowel copied before promotion");
+        if (result.ok) check(History(store).undo().ok && marked(), "SC-480: Undo Paste Time keeps the new scale");
+    } catch (const std::exception& exception) {
+        check(false, (std::string("SC-480: Paste Time after promotion. ") + exception.what()).c_str());
+    }
+    check(History(store).undo().ok && !marked() && before == store.getAutomationData(33, {}) &&
+              clip == store.getAutomationData(33, 17) &&
+              db.execAndGet("SELECT default_value FROM automation_lanes WHERE id=33").getDouble() == 5./9,
+          "SC-480: Undo of first Low + High point restores the original bytes");
+    check(History(store).redo().ok && marked() && author(.9) && reads({},1,.9) && marked(),
+          "SC-480: replacing the final Low + High point keeps the eleven-step scale");
+    check(OpJournal(store).commit(automation::deleteLane(33)).ok && !marked() &&
+              History(store).undo().ok && marked() && reads(17,0,.8),
+          "SC-480: Type scale goes away with a deleted lane and returns on Undo");
+    const auto source = adi::detail::captureTrackForCopy(db, 1);
+    const auto copied = adi::detail::copyTrackContents(db, source, 0, 2);
+    OpRequest duplicate;
+    duplicate.opType = "track.create";
+    duplicate.payload = {{"id",copied.at("root")},{"kind","audio"},{"contents",copied}};
+    const auto doubled = OpJournal(store).commit(duplicate);
+    check(doubled.ok && db.execAndGet("SELECT count(*) FROM extensions e JOIN automation_lanes l "
+          "ON l.id=e.scope_id WHERE e.key='type_11' AND e.scope_kind='automation_lane'").getInt() == 2,
+          "SC-480: a track duplicate carries the scale to its own Type lane");
+    if (doubled.ok) check(History(store).undo().ok && marked(), "SC-480: undo duplicate leaves source scale");
+    const auto second = prepareBuiltinInsert(store, "org.adidaw.builtin.auto-filter", 1);
+    check(commitBuiltinInsert(store, second).ok && author(1.), "SC-480: a second Auto Filter for range paste");
+    const std::array from{spec};
+    auto destination = spec;
+    destination.id = 0;
+    destination.ownerId = second.deviceId;
+    destination.defaultValue = 0;
+    const std::array to{destination};
+    auto fresh = destination;
+    fresh.id = 91;
+    std::vector<OpRequest> initial{automation::createLane(fresh),
+        automation::writePoints(94,91,nullptr,Payload::array({Payload{{"id",1},{"time",0},{"value",1.},
+                                                                      {"curve",0},{"tension",0.}}}))};
+    filter_scale::prepare(store,initial);
+    const auto created = OpJournal(store).commit(initial);
+    check(created.ok && filter_scale::expanded(db,91) && History(store).undo().ok &&
+              !filter_scale::expanded(db,91), "SC-480: create and undo a lane starting with Low + High");
+    const auto range = edit::copyAutomationRange(store, from, 0, 960, 48000);
+    const auto paste = edit::preparePasteAutomationRange(store, range, to, 1920, 48000);
+    const bool pasted = range.ok && paste.ok && !paste.requests.empty() && OpJournal(store).commit(paste.requests).ok;
+    check(pasted && db.execAndGet("SELECT count(*) FROM extensions WHERE key='type_11'").getInt() == 2,
+          "SC-480: pasting the Low + High part into a new Type lane marks its scale");
+    if (pasted) check(History(store).undo().ok && marked() &&
+              db.execAndGet("SELECT count(*) FROM extensions WHERE key='type_11'").getInt() == 1,
+          "SC-480: undo a range paste leaves just the source marker");
+    for (bool staged : {false,true}) {
+        Project target;
+        auto& into = *target.store;
+        auto& dest = into.db();
+        if (staged) {
+            const auto folder = std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending";
+            std::ifstream schema(folder / "device-chain-color-1.42.sql");
+            if (!schema) throw std::runtime_error("missing staged chain schema");
+            dest.exec(std::string(std::istreambuf_iterator<char>(schema), {}));
+        }
+        const auto transfer = library::prepare(into, library::capture(store, 1, std::nullopt));
+        const auto imported = library::commit(into, transfer, Actor::User);
+        SQLite::Statement data(dest, "SELECT l.id,d.clip_id FROM automation_lanes l JOIN extensions e ON e.scope_id=l.id "
+                                     "JOIN automation_data d ON d.lane_id=l.id WHERE e.key='type_11' "
+                                     "AND e.scope_kind='automation_lane' AND d.clip_id IS NOT NULL");
+        bool exact = false;
+        if (imported.ok && data.executeStep()) {
+            const auto laneId = data.getColumn(0).getInt64();
+            exact = into.getAutomationData(laneId,{}) == store.getAutomationData(33,{}) &&
+                    into.getAutomationData(laneId,data.getColumn(1).getInt64()) == store.getAutomationData(33,17);
+        }
+        check(exact, ("SC-480: import both Type streams and scale into a " +
+              std::string(staged ? "staged" : "plain") + " song. " + imported.error).c_str());
+    }
+}
 // Reopen a pre-change session with its original normalized lanes still on disk.
 std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lanes, const std::vector<float>& mono,
-                               bool legacy = true, std::vector<float>* rightChannel = nullptr, bool preMarker = false) {
+                               bool legacy = true, std::vector<float>* rightChannel = nullptr, bool preMarker = false,
+                               bool extended = false) {
     Project project;
     {
         auto& store = *project.store;
@@ -1069,6 +1295,19 @@ std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lane
             lane.bind(1,id); lane.bind(2,prepared.deviceId); lane.bind(3,std::to_string(id)); lane.exec();
             check(store.putAutomationData(id,std::nullopt,constantLane(position)),"write old normalized lane");
         }
+        if (extended) {
+            db.exec("INSERT INTO extensions(ns,key,criticality,scope_kind,scope_id) VALUES"
+                    "('org.adidaw.builtin.auto-filter','type_11','essential','automation_lane',1)");
+            // Exercise the same refusal path as a reader without this key.
+            if (legacy) {
+                db.exec("UPDATE extensions SET min_reader=99999 WHERE key='type_11'");
+                Session older;
+                check(!older.load(store,withBuiltinDevices(),SessionSpec{2,48000,512}) &&
+                          older.error().find("org.adidaw.builtin.auto-filter/type_11") != std::string::npos,
+                      "SC-480: an unsupported Type scale refuses playback by name");
+                db.exec("UPDATE extensions SET min_reader=0 WHERE key='type_11'");
+            }
+        }
     }
     project.store.reset();
     StoreError error{};
@@ -1094,9 +1333,22 @@ std::vector<float> reopenLanes(const char *uid, const std::map<int,double>& lane
     return left;
 }
 void preMarkerPlayback() {
+    filterTypeLane();
+    filterClipCopy();
     std::vector<float> impulse(4096);
     impulse[256] = 1;
     constexpr auto filter = "org.adidaw.builtin.auto-filter";
+    for (bool legacy : {false, true}) {
+        const auto centre = reopenLanes(filter, {{1, 5./9}}, impulse, legacy);
+        check(centre == impulse, "SC-480: a stored ten-choice DJ lane keeps its exact centre bypass");
+        const auto marked = [&](double choice, double low, double high) {
+            return reopenLanes(filter, {{1,choice},{43,low},{3,high}}, impulse, legacy, nullptr, false, true);
+        };
+        const auto dual = marked(1.,.3,.7);
+        const auto vowel = reopenLanes(filter, {{1,1.},{3,.7}}, impulse, legacy);
+        check(dual != vowel && marked(.9,.3,.7) == vowel && dual != marked(1.,.4,.7) && dual != marked(1.,.3,.8),
+              "SC-480: reopened Low + High follows both lanes and the previous step still plays Vowel");
+    }
     const auto slope = reopenLanes(filter, {{1, 4./9}, {2, 0}, {3, .5}}, impulse, false, nullptr, true);
     check(slope == reopenLanes(filter, {{1, 4./9}, {2, 1./3}, {3, .5}}, impulse) &&
           slope != reopenLanes(filter, {{1, 4./9}, {2, 0}, {3, .5}}, impulse),
@@ -1622,4 +1874,4 @@ void builtinInstrumentPlacement() {
           "SC-282: one Undo restores the original effect order");
 #endif
 }
-int main(){try{catalogueAndHost();paramsAndState();utilityVersions();parameterMarkers();unusedUtilityReference();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{catalogueAndHost();paramsAndState();utilityVersions();lowHighMarker();parameterMarkers();unusedUtilityReference();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

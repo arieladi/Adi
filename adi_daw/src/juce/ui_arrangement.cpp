@@ -1125,7 +1125,7 @@ juce::String ArrangementCanvas::describe(std::int64_t trackId, std::int64_t clip
                 const auto end = tempo->ticksToSeconds(c->posTicks + c->lengthTicks);
                 timing = " at " + juce::String(start, 3) + " seconds, " + juce::String(end - start, 3) + " seconds";
             }
-            return juce::String::fromUTF8(displayName(t->name, rows[i].number()).c_str()) + ", " + clip + timing +
+            return juce::String::fromUTF8(trackHeaderName(*t, rows[i].number()).c_str()) + ", " + clip + timing +
                    (c->muted ? ", muted" : "") + (hasPlaybackProblem(clipId) ? ", playback problem" : "") +
                    (c->volumeCurve ? ", edited volume curve" : "");
         }
@@ -5245,8 +5245,9 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             const int badgeSpace = t->frozen ? 14 : 0;
             g.setColour(look::ink);
             g.setFont(look::font(look::fontBody, true));
-            g.drawText(juce::String::fromUTF8(displayName(t->name, row.number()).c_str()), x + 23, y + 2,
-                       std::max(0, titleEnd - x - 25 - badgeSpace), 15, juce::Justification::centredLeft);
+            controls::drawTrackTitle(g, {x + 23, y + 2, std::max(0, titleEnd - x - 25 - badgeSpace), 15},
+                                     juce::String::fromUTF8(trackHeaderName(*t, row.number()).c_str()),
+                                     t->frozen && t->freezeStale);
             if (t->frozen)
                 controls::frozenTrackBadge(g, {static_cast<float>(titleEnd - 14), static_cast<float>(y + 3), 11, 11});
         }

@@ -21,6 +21,7 @@
 #include "adi/row_ids.hpp"
 #include "adi/interchange/midi_clip_file.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include "adi/ui/clip_edits.hpp"
 #include "adi/ui/cue_edits.hpp"
 #include "adi/ui/fade_edits.hpp"
@@ -2674,12 +2675,14 @@ void AdiRootComponent::frame() noexcept {
         windowFollower_.triggerAsyncUpdate(); // not inside JUCE's vblank listener walk (A28)
     else
         followPluginWindows();
-    mixer.frame((lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0);
+    const bool mixerChanged = (lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0;
+    mixerPeaks.begin();
+    mixer.frame(mixerChanged, &mixerPeaks);
     if (mixerView.isVisible()) {
         if (const auto track = std::exchange(revealInMixer_, 0); track != 0 && track == selectedTrack &&
             arrangement.geometry.inView(track))
             mixerView.reveal(arrangement.geometry.rows(reader()).find(track));
-        mixerView.frame((lastDrain_ & (DirtySet::Layout | DirtySet::Content)) != 0);
+        mixerView.frame(mixerChanged, &mixerPeaks);
     }
     refreshMixerStatus();
     transport.refreshFollow();
@@ -3714,6 +3717,11 @@ bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const 
 bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops) {
     if (ops.empty())
         return true;
+    try {
+        filter_scale::prepare(submitter_.store(), ops);
+    } catch (const std::exception& e) {
+        return fail(e.what());
+    }
     ops.front().selBefore = session_.advisory();
     return edited(submitter_.submit(std::move(ops)));
 }
@@ -7180,6 +7188,7 @@ bool AdiRootComponent::submitAutomationMove(std::vector<OpRequest> requests,
                 auto ranges = adi::detail::captureGuardRows(store, "automation_segment_ranges", rangesKey);
                 inputs.rowSetGuards.push_back({"automation_segment_ranges", rangesKey, std::move(ranges)});
             }
+            filter_scale::prepare(store, requests);
             requests.front().selBefore = session_.advisory();
             const auto captured = CapturedTransactionAccess::seal(appliedSource(store), head, requests,
                                                                    std::move(inputs));
@@ -7221,7 +7230,7 @@ bool AdiRootComponent::replaceAutomationRange(std::int64_t lane, std::int64_t be
         return editSongTempo(std::move(points), std::move(remove), label);
     }
     auto edit = automation::prepareEnvelopeSplice(submitter_.store(), lane, begin, end, knots, editRate(),
-                                                  automation::kSplicePointBudget, label, session_.advisory());
+                                                  automation::kSplicePointBudget, label, session_.advisory(), {}, true);
     if (!edit.ok)
         return fail(std::move(edit.error));
     return edited(submitter_.submit(std::move(edit.requests)));

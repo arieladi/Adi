@@ -5,6 +5,9 @@
 #include <functional>
 
 namespace adi::preset {
+// SC-480. The presence of Low Cut distinguishes a full eleven-choice preset.
+[[nodiscard]] bool hasFilterLowCut(const Preset &);
+
 // SC-308. Attached children supply their current parameters and state. A
 // false return means dormant, not a failed live capture (which must throw).
 using ReadChild = std::function<bool(std::int64_t, Preset &)>;

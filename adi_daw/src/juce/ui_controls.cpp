@@ -588,6 +588,17 @@ void groupCell(juce::Graphics &g, juce::Rectangle<float> r, juce::Colour fill) {
     g.setColour(fill);
     g.fillRoundedRectangle(r.reduced(2.f), std::min(look::radiusPanel, r.getHeight() / 2 - 2.f));
 }
+void drawTrackTitle(juce::Graphics &g, juce::Rectangle<int> bounds, const juce::String &title, bool stale) {
+    // For a long name, elide the name before the status beside the snowflake.
+    if (stale && juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), title) > bounds.getWidth()) {
+        const juce::String suffix(" stale");
+        const auto width = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), suffix);
+        g.drawText(suffix, bounds.removeFromRight(width), juce::Justification::centredLeft);
+        g.drawText(title.dropLastCharacters(suffix.length()), bounds, juce::Justification::centredLeft);
+        return;
+    }
+    g.drawText(title, bounds, juce::Justification::centredLeft);
+}
 void frozenTrackBadge(juce::Graphics &g, juce::Rectangle<float> bounds) {
     g.setColour(look::value);
     g.fillEllipse(bounds);

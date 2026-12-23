@@ -1,18 +1,231 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/automation_lanes.hpp"
+#include "adi/auto_filter_scale.hpp"
+#include "adi/edit_rows.hpp"
+#include "adi/row_ids.hpp"
+#include "adi/store.hpp"
 #include "adi/blob.hpp"
 #include "adi/automation_range_rows.hpp"
 #include "adi/device_param_ref.hpp"
 #include "adi/row_capture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <climits>
+#include <iterator>
 #include <cstring>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <vector>
+
+namespace adi::filter_scale {
+namespace {
+constexpr double lowCutDefault = 0.2593837501278812; // log(120 / 20) / log(20000 / 20)
+bool needsModeMarker(SQLite::Database& db) {
+    // Mirror rows supersede the last state stream, as in Session::restoreState.
+    SQLite::Statement filters(db, R"sql(
+        SELECT t.real_value, f.normalized_value, b.data, t.param_id,
+               EXISTS(SELECT 1 FROM automation_lanes WHERE owner_kind='device'
+                      AND owner_id=d.id AND param_ref='43'),
+               EXISTS(SELECT 1 FROM macro_mappings WHERE target_device_id=d.id AND target_param_ref='43')
+        FROM plugin_refs r JOIN devices d ON d.plugin_ref_id=r.id
+        LEFT JOIN plugin_params t ON t.device_id=d.id AND t.param_id='1'
+        LEFT JOIN plugin_params f ON f.device_id=d.id AND f.param_id='43'
+        LEFT JOIN plugin_state s ON s.device_id=d.id AND s.stream_role='state'
+        LEFT JOIN state_blobs b ON b.hash_blake3=s.state_hash
+        WHERE r.format='internal' AND r.uid='org.adidaw.builtin.auto-filter'
+    )sql");
+    while (filters.executeStep()) {
+        const bool type = !filters.isColumnNull(3), low = !filters.isColumnNull(1);
+        if (filters.getColumn(0).getDouble() == 10. ||
+            (low && std::abs(filters.getColumn(1).getDouble() - lowCutDefault) > 1.e-6) ||
+            filters.getColumn(4).getInt() || filters.getColumn(5).getInt()) return true;
+        if ((type && low) || filters.isColumnNull(2)) continue;
+        const auto data = filters.getColumn(2);
+        const auto* begin = static_cast<const std::uint8_t*>(data.getBlob());
+        if (!begin || !data.getBytes()) continue;
+        try {
+            const auto state = Payload::from_cbor(begin, begin + data.getBytes());
+            const auto& params = state.at("params");
+            if (!params.contains("43")) continue;
+            if ((!type && params.value("1", 0.) >= .95) ||
+                (!low && std::abs(params.at("43").get<double>() - lowCutDefault) > 1.e-6)) return true;
+        } catch (const Payload::exception&) {
+            // The host cannot load an invalid preset.
+        }
+    }
+    return false;
+}
+} // namespace
+
+bool apply(const OpDescriptor& op, OpContext& context, const Payload& payload, std::string& error) {
+    if (!op.apply(context, payload, error)) return false;
+    const auto name = op.name;
+    if (name != "arranger.splice" && !name.starts_with("device.") && !name.starts_with("chain.") &&
+        !name.starts_with("rack.") && name != "track.create" && name != "track.delete" &&
+        name != "automation.createLane" && name != "automation.deleteLane" && name != "automation.restoreLane")
+        return true;
+    if (name == "device.setParam" && payload.at("param") != "1" && payload.at("param") != "43") return true;
+    try {
+        auto& db = context.db;
+        if (!db.execAndGet("SELECT EXISTS(SELECT 1 FROM plugin_refs WHERE format='internal' "
+                           "AND uid='org.adidaw.builtin.auto-filter')").getInt()) return true;
+        if (name == "automation.deleteLane" || name == "automation.restoreLane" || name == "arranger.splice")
+            db.exec("DELETE FROM extensions WHERE ns='org.adidaw.builtin.auto-filter' AND key='type_11' "
+                    "AND scope_kind='automation_lane' AND NOT EXISTS(SELECT 1 FROM automation_lanes WHERE id=extensions.scope_id)");
+        if (needsModeMarker(db))
+            db.exec("INSERT OR IGNORE INTO extensions(ns,key,criticality) "
+                    "VALUES('org.adidaw.builtin.auto-filter','low_high','essential')");
+        else
+            db.exec("DELETE FROM extensions WHERE ns='org.adidaw.builtin.auto-filter' AND key='low_high' "
+                    "AND scope_kind='project' AND scope_id IS NULL");
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+
+bool isType(SQLite::Database& db, const Payload& lane) {
+    if (lane.is_null() || lane.at("owner_kind") != "device" || lane.at("param_ref") != "1") return false;
+    SQLite::Statement query(db, "SELECT 1 FROM devices d JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+                                "WHERE d.id=? AND r.format='internal' AND r.uid='org.adidaw.builtin.auto-filter'");
+    query.bind(1, detail::signedInteger(lane.at("owner_id")));
+    return query.executeStep();
+}
+bool isMarker(const Payload& row) {
+    return row.is_object() && row.at("ns") == "org.adidaw.builtin.auto-filter" && row.at("key") == "type_11" &&
+           row.at("scope_kind") == "automation_lane" && row.at("scope_id").is_number_integer() &&
+           row.at("criticality") == "essential" && row.at("min_reader") == 0 && row.at("data").is_null();
+}
+std::optional<Payload> marker(SQLite::Database& db, std::int64_t lane) {
+    SQLite::Statement query(db, "SELECT * FROM extensions WHERE ns='org.adidaw.builtin.auto-filter' AND key='type_11' "
+                                "AND scope_kind='automation_lane' AND scope_id=?");
+    query.bind(1, lane);
+    if (!query.executeStep()) return {};
+    return detail::captureQueryRow(query);
+}
+bool expanded(SQLite::Database& db, std::int64_t lane, const edit::RowEdits* plan) {
+    if (plan) {
+        const auto changes = plan->changes();
+        for (const auto& change : changes) {
+            if (change.at("table") != "extensions") continue;
+            const auto& next = change.at("after");
+            if (isMarker(next) && next.at("scope_id") == lane) return true;
+        }
+    }
+    return marker(db, lane).has_value();
+}
+double previous(double position) { return std::round(position * 10) / 9; }
+double current(double position) { return std::round(position * 9) / 10; }
+
+void promote(SQLite::Database& db, edit::RowEdits& rows, std::int64_t id, std::int64_t extension) {
+    auto lane = rows.current("automation_lanes", id);
+    if (!lane || !isType(db, *lane)) throw std::runtime_error("The Auto Filter Type lane is missing.");
+    if (expanded(db, id, &rows)) return;
+    (*lane)["default_value"] = current(lane->at("default_value").get<double>());
+    rows.set("automation_lanes", id, *lane);
+    // Keep point identities, curve bytes, record tails and the stream header.
+    SQLite::Statement streams(db, "SELECT id FROM automation_data WHERE lane_id=?");
+    streams.bind(1, id);
+    while (streams.executeStep()) {
+        const auto dataId = streams.getColumn(0).getInt64();
+        auto data = rows.current("automation_data", dataId);
+        if (!data) continue;
+        auto& bytes = data->at("data").get_binary();
+        const StreamReader<AutomationPoint> reader(std::as_bytes(std::span(bytes)), FourCC::Automation);
+        if (!reader.ok() || reader.header().rec_size < sizeof(AutomationPoint))
+            throw std::runtime_error("The Auto Filter Type envelope is unreadable.");
+        for (std::uint32_t i = 0; i < reader.count(); ++i) {
+            const auto point = reader.at(i);
+            if (!point || !std::isfinite(point->value)) throw std::runtime_error("Invalid Auto Filter Type point.");
+            const double next = current(point->value);
+            const auto offset = sizeof(StreamHeader) + static_cast<std::size_t>(i) * reader.header().rec_size;
+            std::memcpy(bytes.data() + offset + offsetof(AutomationPoint, value), &next, sizeof next);
+        }
+        rows.set("automation_data", dataId, *data);
+        for (const auto& range : automation::range_rows::capture(db, dataId)) {
+            const auto rangeId = detail::signedInteger(range.at("id"));
+            auto slice = rows.current("automation_segment_ranges", rangeId);
+            if (!slice) continue;
+            for (const auto* edge : {"source_first", "source_last"})
+                (*slice)[edge] = current(slice->at(edge).get<double>());
+            rows.set("automation_segment_ranges", rangeId, *slice);
+        }
+    }
+    markNew(db, rows, id, extension);
+}
+
+void markNew(SQLite::Database& db, edit::RowEdits& rows, std::int64_t id, std::int64_t extension) {
+    rows.set("extensions", extension, edit::defaultRow(db, "extensions",
+        {{"id",extension},{"ns","org.adidaw.builtin.auto-filter"},{"key","type_11"},
+         {"scope_kind","automation_lane"},{"scope_id",id},{"criticality","essential"}}));
+}
+
+// Prepare authored menu edits before journalling. Replays always contain
+// storage values and the captured promotion in the very same undo step.
+void prepare(Store& store, std::vector<OpRequest>& requests) {
+    auto& db = store.db();
+    std::map<std::int64_t, std::vector<Payload*>> positions;
+    std::map<std::int64_t, Payload*> created;
+    for (auto& r : requests) {
+        auto& p = r.payload;
+        if (r.opType == "automation.createLane") {
+            auto& row = p.at("row");
+            if (isType(db, row)) {
+                const auto lane = detail::signedInteger(row.at("id"));
+                created[lane] = &row;
+                positions.try_emplace(lane);
+            }
+        } else if (r.opType == "automation.setDefaultValue") {
+            positions[detail::signedInteger(p.at("id"))].push_back(&p.at("value"));
+        } else if (r.opType == "automation.writePoints" || r.opType == "automation.movePoints") {
+            const auto lane = detail::signedInteger(p.at("lane"));
+            for (auto& point : p.at("points")) {
+                if (!point.contains("value")) continue;
+                auto& value = point.at("value");
+                if (value.is_number()) positions[lane].push_back(&value);
+            }
+        }
+    }
+    if (positions.empty()) return;
+    RowIds ids(db);
+    std::vector<OpRequest> promotions, newMarkers;
+    for (const auto& [id, values] : positions) {
+        const auto found = created.find(id);
+        const bool fresh = found != created.end();
+        if (!fresh) {
+            const auto lane = detail::captureRow(db, "automation_lanes", "id", id);
+            if (!lane || !isType(db, *lane) || expanded(db, id)) continue;
+        }
+        const auto needsEleven = [](const Payload* value) { return value->get<double>() >= .95; };
+        if (!std::any_of(values.begin(), values.end(), needsEleven) &&
+            !(fresh && found->second->at("default_value").get<double>() >= .95)) {
+            for (auto* value : values) *value = previous(value->get<double>());
+            continue;
+        }
+        edit::RowEdits rows(db);
+        const auto extension = ids.next("extensions");
+        if (fresh) {
+            markNew(db, rows, id, extension);
+        } else {
+            promote(db, rows, id, extension);
+        }
+        OpRequest change;
+        change.opType = "arranger.splice";
+        change.payload = {{"id",0},{"changes",rows.changes()}};
+        change.label = requests.front().label;
+        (fresh ? newMarkers : promotions).push_back(std::move(change));
+        if (fresh) created.erase(id);
+    }
+    for (const auto& [id, lane] : created)
+        (*lane)["default_value"] = previous(lane->at("default_value").get<double>());
+    // A drag may delete points before moving the survivors. Promotion
+    // captured the original bytes, so apply it before either operation.
+    // New lanes must exist before their markers can be validated.
+    requests.insert(requests.begin(), std::make_move_iterator(promotions.begin()), std::make_move_iterator(promotions.end()));
+    requests.insert(requests.end(), std::make_move_iterator(newMarkers.begin()), std::make_move_iterator(newMarkers.end()));
+}
+} // namespace adi::filter_scale
 
 namespace adi::automation {
 namespace {
@@ -92,6 +305,7 @@ bool capture(OpContext& c,const Payload& p,Payload& inv,std::string& err) {
         const auto id=number(p.at("id"));
         if (id<=0) throw std::runtime_error("automation: positive lane ID required");
         inv={{"id",id},{"state",{{"row",rowAt(c,id)},{"data",Payload::array()}}}};
+        if (const auto marker = filter_scale::marker(c.db, id)) inv["state"]["typeScale"] = *marker;
         SQLite::Statement q(c.db,"SELECT id,clip_id,data FROM automation_data WHERE lane_id=? ORDER BY id"); q.bind(1,id);
         while (q.executeStep()) {
             const auto col=q.getColumn(2); std::vector<std::uint8_t> b(static_cast<std::size_t>(col.getBytes()));
@@ -169,6 +383,12 @@ bool restore(OpContext& c,const Payload& p,std::string& err) {
         for (const auto* column : columns) known[column] = row.at(column);
         detail::restoreRow(c.db, "automation_lanes", known, rowAt(c,id).is_null() ? "" : "id");
         restoreStreams(c, id, state.at("data"));
+        if (state.contains("typeScale")) {
+            const auto& scale = state.at("typeScale");
+            if (!filter_scale::isMarker(scale) || scale.at("scope_id") != id || !filter_scale::isType(c.db, row))
+                throw std::runtime_error("Invalid Auto Filter Type lane scale.");
+            if (!filter_scale::expanded(c.db, id)) detail::restoreRow(c.db, "extensions", scale);
+        }
         return true;
     } catch (const std::exception& e) { err=e.what(); return false; }
 }

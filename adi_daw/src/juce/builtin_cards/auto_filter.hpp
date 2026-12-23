@@ -40,6 +40,9 @@ inline constexpr Control controls[]{
     {"legacy", {399, 22, 134, 102}, Style::Menu, "Slope"},
     {"9", {536, 22, 114, 102}, Style::Menu, "Circuit"},
     {"3", {266, 560, 121, 303}, Style::Main, "Frequency"},
+    {"high", {266, 560, 121, 303}, Style::Main, "High Cut"},
+    {"43", {387, 560, 91, 303}, Style::Knob, "Low Cut"},
+    {"dualRes", {478, 560, 87, 303}, Style::Knob, "Res"},
     {"6", {266, 560, 121, 303}, Style::Main, "Control"},
     {"7", {266, 560, 121, 303}, Style::Main, "Pitch"},
     {"res", {387, 560, 178, 303}, Style::Knob, "Resonance"},
@@ -65,7 +68,10 @@ inline constexpr Control controls[]{
     {"22", {883, 634, 106, 305}, Style::Mod, "Steps"},
     {"23", {883, 634, 106, 305}, Style::Mod, "S&H"},
 };
-inline int type(const DevicePanelData &d) noexcept { return juce::roundToInt(value(d,"1") * 9); }
+inline int type(const DevicePanelData &d) noexcept {
+    const auto *menu = record(d,"1");
+    return juce::roundToInt(value(d,"1") * (menu && menu->stepCount == 11 ? 10 : 9));
+}
 inline bool legacy(const DevicePanelData &d) noexcept {
     const auto *slope = record(d,"2");
     return slope && slope->stepCount == 4;
@@ -79,6 +85,11 @@ inline std::string_view horizontal(int t) noexcept {
     return t == Filter::DJ ? "6" : t == Filter::Vowel ? "7" : "3";
 }
 inline std::string_view resolve(std::string_view id, const DevicePanelData &d, const Selection &s) noexcept {
+    const bool dual = type(d) == Filter::LowHigh;
+    if (id == "43") return dual ? "43" : "";
+    if (id == "high") return dual ? "3" : "";
+    if (id == "dualRes") return dual ? "4" : "";
+    if (dual && (id == "3" || id == "res")) return {};
     if (id.size() == 2 && id >= "33" && s.index[0] == 0) return {};
     if (id.size() == 2 && id >= "24" && id <= "29" && s.index[0] != 0) return {};
     const int t = type(d);
@@ -96,9 +107,9 @@ inline std::string_view resolve(std::string_view id, const DevicePanelData &d, c
     return id;
 }
 inline bool enabled(std::string_view id, const DevicePanelData &d, const Selection &) noexcept {
-    if (id == "2" || id == "legacy") return type(d) <= Filter::MorphFilter || type(d) == Filter::NotchLP;
+    if (id == "2" || id == "legacy") return type(d) <= Filter::MorphFilter || type(d) == Filter::NotchLP || type(d) == Filter::LowHigh;
     if (id == "4" || id == "res") return type(d) != Filter::Resampling;
-    if (id == "9" || id == "10") return type(d) <= Filter::MorphFilter;
+    if (id == "9" || id == "10") return type(d) <= Filter::MorphFilter || type(d) == Filter::LowHigh;
     if (id == "16" || id == "19") {
         const int wave = juce::roundToInt(value(d,"15") * 7);
         // S&H uses Shape for smoothing. Neither random waveform uses Spin.
@@ -115,6 +126,12 @@ inline bool enabled(std::string_view id, const DevicePanelData &d, const Selecti
 inline std::size_t handles(const DevicePanelData &d, const Selection &, std::span<Handle> out) noexcept {
     if (out.empty()) return 0;
     const int t = type(d);
+    if (t == Filter::LowHigh && out.size() >= 2) {
+        const auto resonance = static_cast<float>(value(d,"4"));
+        out[0] = {static_cast<float>(value(d,"43")), resonance, "43", "4"};
+        out[1] = {static_cast<float>(value(d,"3")), resonance, "3", "4"};
+        return 2;
+    }
     const auto x = horizontal(t);
     const std::string_view y = t == Filter::Vowel ? "8" : t == Filter::Resampling ? "" : "4";
     out[0] = {static_cast<float>(value(d,x)), static_cast<float>(value(d,y,.5)), x, y};
@@ -129,15 +146,16 @@ inline void response(const DevicePanelData &d, const Selection &, double rate, s
     const double slope = legacy(d) ? oldSlopes[static_cast<std::size_t>(std::round(3 * value(d,"2")))] : value(d,"2");
     const std::array settings{static_cast<double>(type(d)), slope, 20 * std::pow(1000.,value(d,"3")),
         100 * value(d,"4"), 100 * value(d,"5"), 200 * value(d,"6",.5)-100, 48 * value(d,"7",.5)-24,
-        4 * value(d,"8"), 3 * value(d,"9"), 100 * value(d,"10"), rate};
+        4 * value(d,"8"), 3 * value(d,"9"), 100 * value(d,"10"), 20 * std::pow(1000.,value(d,"43")), rate};
     constexpr int n = 4096;
-    static thread_local std::array<double,11> previous{};
+    static thread_local std::array<double,12> previous{};
     static thread_local std::array<float,n/2+1> bins{};
     if (previous != settings) {
         static thread_local dsp::Spectrum fft(n, dsp::Window::Rectangular);
         Filter probe;
         for (int i = 0; i <= Filter::Drive; ++i)
             probe.set(static_cast<Filter::Param>(i), settings[static_cast<std::size_t>(i)]);
+        probe.set(Filter::LowCut, settings[10]);
         probe.prepare(rate);
         std::array<float,n> input{1.f}, left{}, right{};
         probe.process(input.data(), input.data(), left.data(), right.data(), input.size());

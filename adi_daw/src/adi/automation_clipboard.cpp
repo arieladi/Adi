@@ -7,6 +7,7 @@
 #include "adi/engine/session.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/auto_filter_scale.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -142,7 +143,9 @@ Payload copyLane(SQLite::Database& db,const Payload& lane,const TimeMap& time,
     if(!includeEmpty && original.points.empty())return {};
     const auto copied = cutEnvelope(db,lane,time,begin,end,rate,original,row ? row->at("id") : Payload{});
     Payload ranges=Payload::array();for(const auto& [index,range]:copied.ranges){(void)index;ranges.push_back(range);}
-    return {{"lane",lane},{"row",row.value_or(Payload{})},{"data",encoded(copied)},{"ranges",std::move(ranges)}};
+    Payload result{{"lane",lane},{"row",row.value_or(Payload{})},{"data",encoded(copied)},{"ranges",std::move(ranges)}};
+    if (filter_scale::isType(db, lane)) result["filterSteps"] = filter_scale::expanded(db,laneId) ? 11 : 10;
+    return result;
 }
 
 struct AutomationOwner {
@@ -228,6 +231,10 @@ double destinationDefault(SQLite::Database& db,const AutomationOwner& owner,cons
             if(parameter!=ref)continue;
             const auto column=parameters.getColumn(lane.at("value_domain")=="real"?2:1);
             if(!column.isNull())value=column.getDouble();
+            if (filter_scale::isType(db,lane)) {
+                const auto ordinal = parameters.getColumn(2);
+                value = ordinal.isNull() ? filter_scale::current(value) : ordinal.getDouble() / 10;
+            }
             break;
         }
     }
@@ -306,6 +313,14 @@ bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap
         AutomationPoint guard{};guard.value=lane.at("default_value");guard.time=begin;
         incoming.push_back({guard,{}});
         guard.time=end;incoming.push_back({guard,{}});
+    }
+    if (source && filter_scale::isType(store.db(),lane)) {
+        const int steps = source->value("filterSteps", 11);
+        const bool marked = filter_scale::expanded(store.db(),laneId,&rows);
+        if (steps == 10 && marked)
+            automation::mapFilterKnots(incoming, filter_scale::current);
+        if (steps == 11 && !marked)
+            automation::stageFilterKnots(store,rows,ids,laneId,incoming);
     }
     automation::stageEnvelopeSplice(store,rows,ids,time,laneId,begin,end,incoming,rate,nullptr,
                                     automation::kSplicePointBudget,move);
@@ -411,6 +426,15 @@ Payload newRangeLane(SQLite::Database& db,const automation::LaneSpec& target,std
          {"param_name",target.paramName},{"time_base",target.timeBase},{"value_domain",target.valueDomain},
          {"unit",target.unit},{"default_value",target.defaultValue},{"min_value",low},{"max_value",high}});
 }
+void stageNewLane(SQLite::Database& db, RowEdits& rows, clip_edit::CopyIds& ids, Payload& lane) {
+    const auto id = detail::signedInteger(lane.at("id"));
+    if (filter_scale::isType(db,lane)) {
+        const double value = lane.at("default_value");
+        if (value >= .95) filter_scale::markNew(db,rows,id,ids.next("extensions"));
+        else lane["default_value"] = filter_scale::previous(value);
+    }
+    rows.set("automation_lanes",id,lane);
+}
 Payload flatEnvelope(Payload lane,std::int64_t length) {
     Envelope copied;copied.header={static_cast<std::uint32_t>(FourCC::Automation),
         1,sizeof(AutomationPoint),0,StreamFlags::SortedByTime};
@@ -441,7 +465,7 @@ clip_edit::PreparedEdit prepareLaneRange(Store& store,std::span<const automation
             else {
                 const auto id=ids.next("automation_lanes");
                 lane=newRangeLane(db,targets[i],id);
-                rows.set("automation_lanes",id,lane);
+                stageNewLane(db,rows,ids,*lane);
                 if(!placeLane(store,rows,ids,time,Payload::array(),*lane,source,{0,begin},{0,end},rate,true))
                     rows.set("automation_lanes",id,std::nullopt);
             }
@@ -528,6 +552,9 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
         if(copy.is_null())return {true,{},{}};
         auto envelope=decode({{"data",copy.at("data")}},0);
         for(const auto& range:copy.at("ranges"))addRange(envelope,range);
+        const bool typeMenu = transformValues && copy.value("filterSteps",0) == 10;
+        if (typeMenu)
+            for (auto& point : envelope.points) point.value = filter_scale::current(point.value);
         const auto length=sourceEnd-sourceBegin;
         if(envelope.points.size()<2 || envelope.points.front().time!=0 || envelope.points.back().time!=length)
             throw std::runtime_error("automation transform does not cover the selected span");
@@ -713,6 +740,12 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
             auto after=decode({{"data",tail.at("data")}},0);
             for(const auto& range:tail.at("ranges"))addRange(after,range);
             after.points.pop_back();
+            if (typeMenu) {
+                for (auto& point : after.points) point.value = filter_scale::current(point.value);
+                for (auto& entry : after.ranges)
+                    for (const auto* side : {"source_first","source_last"})
+                        entry.second[side] = filter_scale::current(entry.second.at(side).get<double>());
+            }
             // The tail's first knot carries its outgoing curve, so it takes
             // the place of the span's last knot unless the two make a step.
             const auto joined=incoming.back().point.value;
@@ -743,7 +776,7 @@ automation::PreparedEnvelopeSplice prepareAutomationTransform(Store& store,std::
             incoming.push_back({hold,{}});
         }
         return automation::prepareEnvelopeSplice(store,laneId,begin,end,incoming,rate,
-            automation::kSplicePointBudget,label,std::move(selection),endsAt);
+            automation::kSplicePointBudget,label,std::move(selection),endsAt,typeMenu);
     } catch(const std::exception& error) {
         return {false,error.what(),{}};
     }
@@ -784,6 +817,8 @@ void captureClipTargets(Store& store,Payload& image) {
         const auto id=detail::signedInteger(data.at("lane_id"));
         if(auto lane=detail::captureRow(store.db(),"automation_lanes","id",id)) {
             if(lane->at("owner_kind")=="clip" && lane->at("owner_id")!=image.at("id"))continue;
+            if (filter_scale::isType(store.db(), *lane))
+                image["filterScales"][std::to_string(id)] = filter_scale::expanded(store.db(),id);
             lanes.push_back(*lane);
         }
     }
@@ -833,6 +868,9 @@ bool remapClipTargets(Store& store,Payload& image,Payload& envelopes,clip_edit::
                 continue;
             }
             lane["owner_id"]=owner->id;
+            if (image.contains("filterScales") && image.at("filterScales").contains(std::to_string(key)) &&
+                !image.at("filterScales").at(std::to_string(key)).get<bool>())
+                lane["default_value"] = filter_scale::current(lane.at("default_value"));
             lane["default_value"]=destinationDefault(store.db(),*owner,lane);
         }
         lane["id"]=lanes[key]=ids.next("automation_lanes");
@@ -840,6 +878,15 @@ bool remapClipTargets(Store& store,Payload& image,Payload& envelopes,clip_edit::
             image["owned_lanes"]={{"automation_lanes",Payload::array()},{"automation_data",Payload::array()},
                                   {"automation_segment_ranges",Payload::array()}};
         image["owned_lanes"]["automation_lanes"].push_back(std::move(lane));
+    }
+    if (image.contains("filterScales")) {
+        Payload mapped = Payload::object();
+        for (const auto& [key,id] : lanes) {
+            const auto name = std::to_string(key);
+            if (image.at("filterScales").contains(name))
+                mapped[std::to_string(id)] = image.at("filterScales").at(name);
+        }
+        image["filterScales"] = std::move(mapped);
     }
     auto& children=image.at("children");
     auto& streams=children.at("automation_data");
@@ -857,6 +904,44 @@ bool remapClipTargets(Store& store,Payload& image,Payload& envelopes,clip_edit::
         if(dropped.contains(detail::signedInteger(it->at("data_id"))))it=ranges.erase(it);
         else ++it;
     return omitted || !dropped.empty();
+}
+
+// Clip envelopes arrive independently of the Arrangement automation lock.
+// Promote before placing global envelopes. Convert the copied bytes once
+// the global edit has also had its chance to introduce the eleventh choice.
+void stageFilterClip(Store& store, RowEdits& rows, clip_edit::CopyIds& ids, const Payload& image, bool finish) {
+    const auto& scales = image.at("filterScales");
+    if (!finish && image.contains("owned_lanes"))
+        for (auto lane : image.at("owned_lanes").at("automation_lanes"))
+            if (scales.contains(std::to_string(detail::signedInteger(lane.at("id")))))
+                stageNewLane(store.db(),rows,ids,lane);
+    const auto& children = image.at("children");
+    for (const auto& data : children.at("automation_data")) {
+        const auto id = detail::signedInteger(data.at("lane_id"));
+        const auto key = std::to_string(id);
+        if (!scales.contains(key)) continue;
+        const auto lane = rows.current("automation_lanes",id);
+        if (!lane || !filter_scale::isType(store.db(), *lane)) throw std::runtime_error("The copied Type lane changed.");
+        const bool source = scales.at(key), target = filter_scale::expanded(store.db(),id,&rows);
+        if (source == target || (!finish && !source)) continue;
+        auto stream = decode(data,lane->at("time_base").get<int>());
+        if (!finish) {
+            if (std::any_of(stream.points.begin(),stream.points.end(),[](const auto& point) { return point.value >= .95; }))
+                filter_scale::promote(store.db(),rows,id,ids.next("extensions"));
+            continue;
+        }
+        const auto convert = source ? filter_scale::previous : filter_scale::current;
+        for (auto& point : stream.points) point.value = convert(point.value);
+        auto copy = data;
+        copy["data"] = encoded(stream);
+        rows.set("automation_data",detail::signedInteger(data.at("id")),copy);
+        for (auto range : children.at("automation_segment_ranges")) {
+            if (range.at("data_id") != data.at("id")) continue;
+            for (const auto* side : {"source_first","source_last"})
+                range[side] = convert(range.at(side).get<double>());
+            rows.set("automation_segment_ranges",detail::signedInteger(range.at("id")),range);
+        }
+    }
 }
 
 Payload copyAutomationMaterial(Store& store,const TimeMap& time,std::int64_t track,
@@ -914,8 +999,10 @@ void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids
             }))continue;
             const auto id=ids.next("automation_lanes");
             lane["id"]=id;lane["owner_id"]=owner.id;lane["visible"]=0;
+            if (envelope->value("filterSteps",0) == 10)
+                lane["default_value"] = filter_scale::current(lane.at("default_value"));
             lane["default_value"]=destinationDefault(store.db(),owner,lane);
-            rows.set("automation_lanes",id,lane);
+            stageNewLane(store.db(),rows,ids,lane);
             if(placeLane(store,rows,ids,time,staged,lane,envelope,first,last,rate))
                 lanes.push_back(std::move(lane));
             else rows.set("automation_lanes",id,std::nullopt);
@@ -929,8 +1016,16 @@ void pasteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,con
     (void)rate;auto& db=store.db();
     for(const auto& item:clipboard) {
         const auto& capturedLane=item.at("lane");const auto laneId=detail::signedInteger(capturedLane.at("id"));
-        const auto lane=detail::captureRow(db,"automation_lanes","id",laneId);
-        if(!lane || *lane!=capturedLane)throw std::runtime_error("automation clipboard lane changed its owner or contract");
+        auto lane=plan.current("automation_lanes",laneId);
+        auto contract = capturedLane;
+        const int steps = item.value("filterSteps",0);
+        const bool changed = steps != 0 && lane && filter_scale::isType(db,*lane) &&
+                             (steps == 11) != filter_scale::expanded(db,laneId,&plan);
+        if (changed) {
+            const auto convert = steps == 10 ? filter_scale::current : filter_scale::previous;
+            contract["default_value"] = convert(contract.at("default_value").get<double>());
+        }
+        if(!lane || *lane!=contract)throw std::runtime_error("automation clipboard lane changed its owner or contract");
         const int base=static_cast<int>(detail::signedInteger(lane->at("time_base")));
         if(base!=0 && base!=1)throw std::runtime_error("automation clipboard has an unknown clock");
         const auto at=base==0?atTicks:atNanos,span=base==0?ticks:nanos,end=addTime(at,span);
@@ -938,6 +1033,19 @@ void pasteAutomationTime(Store& store,RowEdits& plan,clip_edit::CopyIds& ids,con
         if(copied.points.empty() || copied.points.front().time!=0 || copied.points.back().time!=span)
             throw std::runtime_error("automation clipboard does not cover its full time span");
         for(const auto& range:item.at("ranges"))addRange(copied,range);
+        if (changed) {
+            if (steps == 11 && std::any_of(copied.points.begin(),copied.points.end(),
+                                          [](const auto& point) { return point.value >= .95; })) {
+                filter_scale::promote(db,plan,laneId,ids.next("extensions"));
+                lane = plan.current("automation_lanes",laneId);
+            } else {
+                const auto convert = steps == 10 ? filter_scale::current : filter_scale::previous;
+                for (auto& point : copied.points) point.value = convert(point.value);
+                for (auto& entry : copied.ranges)
+                    for (const auto* side : {"source_first","source_last"})
+                        entry.second[side] = convert(entry.second.at(side).get<double>());
+            }
+        }
         std::optional<Payload> current;std::int64_t dataId=0;
         SQLite::Statement stored(db,"SELECT id FROM automation_data WHERE lane_id=? AND clip_id IS NULL");stored.bind(1,laneId);
         if(stored.executeStep()){dataId=stored.getColumn(0).getInt64();current=plan.current("automation_data",dataId);}

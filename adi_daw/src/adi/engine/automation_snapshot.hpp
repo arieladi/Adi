@@ -50,6 +50,7 @@ struct AutomationLaneNode {
     double defaultValue = 0.0;
     std::optional<double> minValue, maxValue;
     bool enabled = true, visible = false, overridden = false;
+    bool tenChoiceFilter = false;
     std::vector<std::shared_ptr<const AutomationEnvelopeNode>> envelopes; // by data id
     friend bool operator==(const AutomationLaneNode&, const AutomationLaneNode&) = default;
 };

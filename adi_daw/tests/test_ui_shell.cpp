@@ -34962,6 +34962,20 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         data.records.push_back({.id="2", .name="Slope", .text={}, .stepCount=4});
         check(filterCard->resolve("legacy", data, {}) == "2" && filterCard->resolve("2", data, {}).empty(),
               "a v1 Auto Filter keeps the four-position slope menu");
+        data.records.front().stepCount = 11;
+        data.records.push_back({.id="43", .name="Low Cut", .playing=.24, .text={}});
+        std::array<builtin_card::Handle,2> cuts{};
+        check(filterCard->handles(data, {}, cuts) == 2 && cuts[0].xParameter == "43" &&
+              cuts[1].xParameter == "3" && cuts[0].x == .24f && cuts[1].x == .55f,
+              "SC-480: Low + High exposes two cutoff handles on the same graph");
+        filterCard->curveSamples(data, {}, 48000., response);
+        check(response[1] < response[65] && response[150] < response[65],
+              "SC-480: the response loses both ends");
+        for (int page : {0,1}) {
+            const builtin_card::Selection s{{page,0,0}};
+            check(cardLayout(*filterCard, data, s, 43) > 20 && filterCard->resolve("43", data, s) == "43",
+                  "SC-480: two frequency controls fit on either modulation page");
+        }
     }
     check(filterCard && filterCard->enabled, "Auto Filter has mode-sensitive controls");
     if (filterCard && filterCard->enabled) {
@@ -41029,6 +41043,98 @@ void arrangementTabOrder(AppCommands &commands, const std::filesystem::path &dir
     check(commands.setWrapTabNavigation(previousWrap, error) && commands.setTabMovesFocus(previousTab, error),
           "SC-590: restore the two navigation settings");
 }
+void mixerHeldPeaks(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "mixer-peak.adi", error);
+    check(document != nullptr, "DF-W32: open the two-view meter fixture");
+    if (!document)
+        return;
+    engine::StripNode source;
+    source.prepare(48000, 8);
+    std::array<float, 8> left{}, right{}, outLeft{}, outRight{};
+    const float *in[]{left.data(), right.data()};
+    float *out[]{outLeft.data(), outRight.data()};
+    engine::NodeIo io;
+    io.in = in;
+    io.out = out;
+    io.channels = 2;
+    io.frames = 8;
+    const auto publish = [&](float l, float r) {
+        left.fill(l);
+        right.fill(r);
+        source.process(io);
+    };
+    double now = 0.;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "meter-views");
+    root.mixer.meter = root.mixerView.meter = [&](std::int64_t track) {
+        return track == 4 ? &source.meter() : nullptr;
+    };
+    root.mixer.clock = root.mixerView.clock = [&] { return now; };
+    root.setSize(1920, 1440);
+    root.frame();
+    if (!root.state().mixerView)
+        root.command(AppCommands::ToggleMixerView);
+    root.mark(DirtySet::All);
+    root.frame();
+    root.mixerView.reveal(0);
+    root.mixer.resolveMeters();
+    root.mixerView.resolveMeters();
+    const auto strip = [](MixerPanel &panel) -> MixerStrip * {
+        for (const auto &s : panel.strips())
+            if (s->track() == 4 && s->isVisible()) return s.get();
+        return nullptr;
+    };
+    auto *row = strip(root.mixer);
+    auto *column = strip(root.mixerView);
+    check(row && row->hasMeter(), "DF-W32: Arrangement binds the audio track meter");
+    check(column && column->hasMeter(), "DF-W32: Mixer View binds the same audio track meter");
+    if (!row || !column)
+        return;
+    publish(1.25f, 0.f);
+    publish(0.f, .5f);
+    publish(0.f, 0.f);
+    now += .025;
+    root.frame();
+    check(source.meter().peak.load() == 0.f && column->peakHold.held == 1.25f && source.meter().takePeak() == 0.f,
+          "DF-W32: the peak display catches and consumes the transient between two frames");
+    check(row->peak(0) == 1.25f && column->peak(0) == 1.25f && row->peak(1) == .5f && column->peak(1) == .5f,
+          "DF-W32: each view sees both channel peaks without stealing one or copying the louder side");
+    column->peakHold.onClick();
+    now += 10.;
+    root.frame();
+    check(column->peakHold.held == 0.f && row->peak(0) < .01f && column->peak(1) < .01f,
+          "DF-W32: silence never replays an old peak after reset and decay");
+    publish(1.f, 1.f);
+    publish(0.f, 0.f);
+    now += .025;
+    root.frame();
+    now += 10.;
+    root.frame();
+    check(column->peakHold.held == 1.f && row->peak(0) < .01f, "DF-W32: a full-scale peak stays on the display");
+    publish(.875f, .875f);
+    publish(0.f, 0.f);
+    column->peakHold.onClick();
+    now += .025;
+    root.frame();
+    check(column->peakHold.held == 0.f && row->peak(0) == .875f && column->peak(1) == .875f,
+          "DF-W32: a burst before the click does not refill the reset display but still reaches both meters");
+    publish(.25f, .25f);
+    publish(0.f, 0.f);
+    now += .025;
+    root.frame();
+    check(column->peakHold.held == .25f, "DF-W32: the reset display holds the next lower peak");
+    auto spoken = row->createAccessibilityHandler();
+    check(root.submitEdit("track.rename", {{"id", 4}, {"name", "Double bass"}}, "Rename Track"),
+          "DF-W32: rename a track metered by both views");
+    allocations = 0;
+    audit = true;
+    root.frame();
+    audit = false;
+    check(allocations == 0, "DF-W32: no allocation on a changed frame with a live meter in two views");
+    check(spoken->getTitle() == "Double bass", "DF-E96(b): the spoken mixer title follows the track");
+}
+
 void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = openProjectWithReturns(dir / "mixer-automation-menus.adi", error);
@@ -51329,6 +51435,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (audio export UI)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--builtin-panel-only") {
+        builtinPanelWithoutConfigure(commands, temp.path());
+        std::printf("%d checks, %d failures (built-in panel)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--export-plugin-editors-only") {
         pluginEditorsDuringExport(commands, temp.path());
         std::printf("%d checks, %d failures (Export plug-in editors)\n", checks, failures);
@@ -51413,6 +51524,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--send-arrows-only") {
         sendArrowKeys(commands, temp.path());
         std::printf("%d checks, %d failures (send arrows)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--strip-readouts-only") {
+        mixerHeldPeaks(commands, temp.path());
+        groupTracks(commands, temp.path());
+        undoRedoControlBar(temp.path());
+        std::printf("%d checks, %d failures (Strip readouts)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixer-menus-only") {
@@ -55949,6 +56067,7 @@ int main(int argc, char **argv) {
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
     trace("readerNavigation", [&] { readerNavigation(commands, temp.path()); });
     trace("arrangementTabOrder", [&] { arrangementTabOrder(commands, temp.path()); });
+    trace("mixerHeldPeaks", [&] { mixerHeldPeaks(commands, temp.path()); });
     trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
     trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
     trace("firstSendDragHeard", [&] { firstSendDragHeard(commands, temp.path()); });

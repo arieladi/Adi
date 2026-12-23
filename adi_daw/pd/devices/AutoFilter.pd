@@ -2,7 +2,7 @@
 #X obj 20 20 adc~ 1 2 3 4;
 #X obj 20 100 adi.auto_filter~;
 #X obj 20 180 dac~ 1 2;
-#X obj 300 20 adi.param \$0 1 0 9 0 - menu Type LP HP BP Notch Morph DJ Comb Resampling NotchLP Vowel;
+#X obj 300 20 adi.param \$0 1 0 10 0 - menu Type LP HP BP Notch Morph DJ Comb Resampling NotchLP Vowel Low_+_High;
 #X msg 300 55 p 0 \$1;
 #X obj 300 100 adi.param \$0 2 0 1 1 - menu Slope 12 24;
 #X msg 300 135 p 1 \$1;
@@ -91,6 +91,10 @@
 #X obj 20 340 s \$0-report_latency;
 #X obj 20 370 adi.transport \$0;
 #X msg 20 405 tempo \$1;
+#X obj 1300 180 adi.param \$0 43 20 20000 120 Hz log Low_Cut;
+#X msg 1300 215 p 42 \$1;
+#X connect 92 0 93 0;
+#X connect 93 0 1 0;
 #X connect 0 0 1 0;
 #X connect 0 1 1 1;
 #X connect 0 2 1 2;
