@@ -4,6 +4,86 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 20:27 UTC · Job 5, branch 6 of 9: fix-midi-browser
+
+**Branch:** `claude-work/fix-midi-browser` at `431be37c5`, made from `codex/midi-browser` at `9072d05d5`. It took three rounds, each checked by a separate agent.
+
+**Command number:** MIDI Map Mode was 29106. It is now **29112** (`MidiMap = SpeakExtendedMidiNotes + 4`).
+- Main took 29106-29108 for the speech switches (`SpeakInfoText`, `SpeakParameterStates`, `SpeakExtendedMidiNotes`).
+- `codex/note-chance-deviation` holds 29109-29111 (`GroupNotesAll`, `GroupNotesOne`, `UngroupNotes`).
+- No `land/*`, `codex/*` or `claude-work/*` branch claims 29112.
+- The three held ids are marked by a new `AppCommands::held(id)`: they name no command and are skipped by `getAllCommands`, user keys, the keyboard reference and `getCommandInfo`.
+
+**Merged:** main at `f58441b75` (merge `71c113050`). There were 8 conflicts, each keeping both sides:
+- `library_listing.hpp`: the kinds are {Audio, Midi, Project, Tuning, Groove}.
+- `ui_browser.cpp`: both the Tuning and the Groove column text are kept.
+- `ui_shell.hpp/.cpp`: the command ids as above. The name table gets three empty placeholders and main's spelling "Speak Minimum and Maximum Sliders Values".
+- `test_ui_shell.cpp`: the command-tail check now checks 29112.
+- The three keymap fixtures (live, cubase, bitwig): main's 29106-29108 lines, then "29112 Edit MIDI Map: Cmd+M".
+
+**Fix 1 (High): Learn chose the encoder mode from one message.**
+- An absolute knob first heard at 1, 65 or 127 was stored as Relative.
+- `detectControllerMode` (`controller_maps.cpp:89-99`) now needs at least two moves of one cluster to call a control relative. One message, or a press and its release, is Absolute.
+- Learn binds from the first message, then keeps judging the mode for up to 8 messages from the same source in the same Learn step (`relearn()` in `ui_midi_map.cpp`). It stops on any other edit, Undo, arm or leaving Map Mode.
+- **Tests:** in `midiLearnModes`, for each of 1, 65 and 127, "one message stores an absolute control" and "a sweep of the knob drives pan to where it points". Also "two moves of an encoder in the same Learn step store a relative control", "a knob turned on in Learn stays absolute", and a `test_controller_maps` check.
+- **Without the fix:** 6 failures, plus the `controller_maps` check. Without `relearn` alone: 1 failure.
+
+**Fix 2 (Medium): two mapped targets turned together flooded Undo and restarted the gesture on every message.**
+- **Round 1:** one turn per binding.
+  - The checker found that the second mixer target got no live drag. So it was not heard while it turned, and its recorded automation was lost: only the pan lane was written.
+- **Round 2 (`b995e070f`):** `ProjectDocument` holds one mixer drag per binding (`mixerDrags_`), each with its own gesture session and its own automation write passes.
+  - New bound-drag hooks, `beginBoundDrag`, `boundDrag`, `endBoundDrag` and `cancelBoundDrag` (`ui_shell.hpp`, wired in `ui_main.cpp`).
+  - Every place that ended the single drag now ends them all: export, device state, `closeAutomationWrites` (so Stop and disarm), track render and `followOverrides`.
+  - The mixer's own mouse drag still ends every open drag when it begins.
+- **Recheck of round 2:** no High or Medium problem, and no session or coordinator lease leaks. It found two Low problems in the repair:
+  1. The recording test passed even with wrong lanes.
+  2. Ending one recorded drag dropped the other open drag's live value for up to one UI tick.
+- **Round 3 (`431be37c5`):**
+  1. The recording test now reads every lane point: each lane holds only its own knob's values and ends where its knob ended.
+  2. A new `republishMixerDrags()` re-publishes the remaining drags after a recorded drag ends. It records nothing and adds no Undo step.
+- **Tests:**
+  - "one CC on two parameters is heard on both while it turns, one gesture each";
+  - "... gives one Undo step for each";
+  - "two knobs turned together are both heard while they turn" / "keep one live gesture each" / "give one Undo step for each parameter";
+  - "two mapped knobs turned together while recording write both lanes";
+  - "each recorded lane holds its own knob's turn, ending where the knob ended";
+  - "a recorded drag that ends leaves the other open drag heard where it is";
+  - "two recorded bound drags give one Undo step each".
+- **Without the fix:**
+  - With `ui_midi_map.cpp` at round 1: 6 failures.
+  - With the document at round 1 and the test hooks shimmed to one drag: 5 failures.
+  - With round 3's document change alone reverted: 1 failure.
+
+**Built** (GCC Debug, -Werror, ninja -j2):
+- `adi_app` (ADI), and the suites ui_shell, ui_document, controller_maps, metronome_clicks, undo_declared_reads and the acceptance walk wts01.
+- Also, in round 1: library, library_query, ui_window_state, midi_capture_input, tuning_ops and scala_import.
+- Full builds of every target stopped twice at link because the shared disk filled; no compile error came before that.
+
+**Ran:**
+- At `431be37c5`: `--midi-map-only` 73/0 (3 runs).
+- ctest ui_shell, ui_document, controller_maps, metronome_clicks, wts01 and undo_declared_reads_drag_metronome: 6/6.
+- All six validators pass.
+- In round 1: library, library_query, ui_window_state, ui_appearance_settings, midi_capture_input, tuning_ops and scala_import (8/8 with controller_maps), and `--browser-tunings-only` 24/0.
+
+**Not run:**
+- The other suites.
+- No MSVC, Apple clang or Windows build.
+- No real MIDI hardware.
+
+**Wrong findings:** none.
+
+**New faults, for you to rule; not fixed:**
+1. **Message lost after the document ends a drag** (Low, older than the repair, now easier to reach). When the document ends a bound drag itself, the panel's turn is left stale and the next MIDI value for that knob is dropped. An absolute knob lands one message late; a relative encoder loses that detent.
+   - This happens on Stop or disarm, plug-in state capture or Save, export, or a mouse drag on a control that is not a strip, such as a rack chain's volume or pan.
+   - A mouse drag on a strip settles remote turns first, so it is not affected. Nothing leaks.
+2. **Two bindings on the same mixer target at once** (two ports or message types): the second is refused by the gesture coordinator while the first turn is open.
+3. **Learn heuristics:**
+   - A relative encoder learned from a single detent stays Absolute until learned again.
+   - A momentary button pressed twice in Map Mode (127, 0, 127), or an absolute knob jittering 65/64/65 at centre during Learn, reads as Relative.
+4. **A refinement to Relative is a second "MIDI Learn" Undo step,** because the journal cannot amend a committed step.
+
+For win: fixes ready: claude-work/fix-midi-browser at 431be37c5 (on codex/midi-browser at 9072d05d5; MIDI Map Mode is command 29112)
+
 ## 2026-12-23 17:09 UTC · Job 5, branch 9 of 9: fix-compressor-key
 
 **Branch:** `claude-work/fix-compressor-key` at `0d0376a80`, made from `codex/compressor-key` at `44fb9bda9`. It sits on the browser dynamics stack: `codex/browser-limiter` is inside it.
