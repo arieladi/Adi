@@ -5,7 +5,9 @@ private research.
 Each line was either measured in Live 12 or read in its manual, and says which at its end.
 Where ADI decided to differ from Live, the decision is in docs/DECIDED.md and it wins over this file.
 Dated readings with their steps and full tables are in their own pages: docs/LIVE-READINGS-14-December-2026.md
-(Live 12.4: seventeen SANITY-CHECK rows, the red automation mark and Multiband Dynamics' ratios).
+(Live 12.4: seventeen SANITY-CHECK rows, the red automation mark and Multiband Dynamics' ratios),
+docs/LIVE-READINGS-18-December-2026.md (seven rows), docs/LIVE-READINGS-20-December-2026.md (nineteen rows)
+and docs/LIVE-READINGS-21-December-2026.md (seven rows).
 
 ## Undo and history
 

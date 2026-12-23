@@ -76,8 +76,8 @@ Next free: **ADR-0317** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 
 |---|---|---|---|---|
 | DF-C | Control | the control seat, through win | DF-C14 | DF-C15 |
 | DF-M | Mix View | the Mix View seat, through win | DF-M82 | DF-M83 |
-| DF-W | Window | the window lane and win | DF-W84 | DF-W85 |
-| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E151 | DF-E152 |
+| DF-W | Window | the window lane and win | DF-W86 | DF-W87 |
+| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E154 | DF-E155 |
 | DF-R | Repository | win | DF-R16 | DF-R17 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
