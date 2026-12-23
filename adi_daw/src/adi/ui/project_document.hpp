@@ -533,6 +533,16 @@ class ProjectDocument final : public engine::BlockProcessor {
                                       const RecordingDefaults &, std::int64_t nowUtc) const;
     static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
+    // DF-E108: the batch with the MIDI half of its drop, as one undo step. When the MIDI half fails,
+    // `midiError` names it and the readable audio still lands, as on the plain path (SC-389).
+    struct MaterialLanding {
+        bool committed = false;
+        std::int64_t clip = 0, track = 0;
+        std::string why;
+    };
+    MaterialLanding landMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &,
+                                      const std::function<bool(std::vector<OpRequest> &)> &appendMidi,
+                                      const std::function<std::string()> &midiError);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
     WaveformCache &waveforms() noexcept { return waveforms_; }

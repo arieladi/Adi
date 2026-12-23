@@ -4745,6 +4745,20 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
     error_.clear();
     return true;
 }
+ProjectDocument::MaterialLanding ProjectDocument::landMaterialBatch(
+    clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+    const std::function<bool(std::vector<OpRequest> &)> &appendMidi, const std::function<std::string()> &midiError) {
+    std::string midiWarning;
+    if (material.edit.ok && appendMidi && !appendMidi(material.edit.requests))
+        midiWarning = midiError();
+    MaterialLanding landed;
+    landed.committed = commitMaterialBatch(material, job);
+    const auto &first = job.batch.imports.front();
+    landed.clip = landed.committed ? first.clipId : 0;
+    landed.track = first.track;
+    landed.why = landed.committed ? std::move(midiWarning) : error_;
+    return landed;
+}
 bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceRuntimeToken &expected,
                                           std::uint64_t stamp) {
     const bool pending = realisedGeneration_ != view_.generation();

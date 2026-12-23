@@ -3538,15 +3538,11 @@ class AdiApplication final : public juce::JUCEApplication,
                     if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
                         asker == nullptr || asker.getComponent() != root_ || !document_)
                         return;
-                    if (prepared->edit.ok && appendMidi && !appendMidi(prepared->edit.requests)) {
-                        finished(0, 0, asker->error());
-                        return;
-                    }
-                    const bool committed = document_->commitMaterialBatch(*prepared, job);
-                    if (committed && !document_->synchronise())
+                    const auto landed = document_->landMaterialBatch(*prepared, job, appendMidi,
+                                                                     [&asker] { return asker->error(); });
+                    if (landed.committed && !document_->synchronise())
                         report(document_->error());
-                    const auto &first = job.batch.imports.front();
-                    finished(committed ? first.clipId : 0, first.track, committed ? std::string{} : document_->error());
+                    finished(landed.clip, landed.track, landed.why);
                 });
             });
             return true;

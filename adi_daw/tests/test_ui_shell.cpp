@@ -36,6 +36,7 @@
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/interchange/smf.hpp"
+#include "adi/interchange/midi_clip_file.hpp"
 #include "adi/warp_commands.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/curves.hpp"
@@ -11871,14 +11872,9 @@ void installMaterialImport(AdiRootComponent &root, ProjectDocument &document, Ap
         const auto job = document.materialBatchJob(files, track, pos, separate, choices,
                                                      commands.recordingDefaults(), 1'700'000'000'000'000);
         auto prepared = ProjectDocument::prepareMaterialBatch(job);
-        if (prepared.edit.ok && appendMidi && !appendMidi(prepared.edit.requests)) {
-            done(0, 0, root.error());
-            return true;
-        }
-        const bool committed = document.commitMaterialBatch(prepared, job);
+        const auto landed = document.landMaterialBatch(prepared, job, appendMidi, [&root] { return root.error(); });
         document.synchronise();
-        const auto &first = job.batch.imports.front();
-        done(committed ? first.clipId : 0, first.track, committed ? std::string{} : document.error());
+        done(landed.clip, landed.track, landed.why);
         return true;
     };
 }
@@ -12669,6 +12665,61 @@ void mixedFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
         check(both(), "DF-E108: one mixed drop places both files on compatible tracks");
         check(root.command(AppCommands::Undo) && empty(), "DF-E108: one Undo removes both clips and the new track");
         check(root.command(AppCommands::Redo) && both(), "DF-E108: one Redo restores the complete mixed drop");
+    }
+    // SC-389: a damaged MIDI file beside a readable WAV is named, and the WAV still lands as one undo
+    // step, on the plain path and with Copy on import alike.
+    const auto damaged = dir / "Damaged.mid";
+    {
+        std::ofstream out(damaged, std::ios::binary);
+        out.write("MThd\0\0\0", 7);
+    }
+    const auto midiError = interchange::readMidiClipFile(damaged).error;
+    check(!midiError.empty(), "DF-E108: a seven-byte MIDI file does not read");
+    const juce::StringArray withDamaged{juce::String(media::pathUtf8(wav)), juce::String(media::pathUtf8(damaged))};
+    for (const bool copied : {false, true}) {
+        std::string error;
+        auto doc = ProjectDocument::open(dir / (copied ? "damaged-copied.adi" : "damaged-plain.adi"), true, {}, error);
+        check(doc != nullptr, "DF-E108: open a project for the damaged MIDI file");
+        if (!doc) continue;
+        AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "damaged");
+        root.setSize(1400, 900);
+        root.mark(DirtySet::All);
+        root.frame();
+        auto &db = doc->store().db();
+        const auto count = [&](const std::string &sql) { return db.execAndGet(sql).getInt(); };
+        const auto tracks = count("SELECT count(*) FROM tracks");
+        const auto audioOnly = [&] {
+            return count("SELECT count(*) FROM clips") == 1 &&
+                   count("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                         "WHERE c.kind='audio' AND t.kind='audio'") == 1;
+        };
+        const auto empty = [&] {
+            return count("SELECT count(*) FROM tracks") == tracks && count("SELECT count(*) FROM clips") == 0;
+        };
+        std::vector<ImportChoices> asked;
+        if (copied) {
+            settings.set("editing.importOptions", std::string("ask"), {}, why);
+            keepImportChoices(settings, ImportChoices{}, why);
+            installMaterialImport(root, *doc, commands, asked);
+        } else
+            root.importAudio = [&](const std::string &name, AudioImport &out, std::string &) {
+                return doc->prepareImport(name, 1, out);
+            };
+        root.arrangement.canvas.filesDropped(withDamaged, static_cast<int>(root.arrangement.geometry.x(textproj::kPPQ)),
+                                             laneTop(root, 4) + 10);
+        if (copied) {
+            if (auto *prompt = root.importPrompt()) {
+                prompt->copy.setToggleState(true, juce::dontSendNotification);
+                prompt->answer(true);
+            }
+            check(asked.size() == 1 && asked.front().copyIn, "DF-E108: the damaged drop is copied on import");
+        }
+        root.frame();
+        const auto where = std::string(copied ? " with Copy on import" : " on the plain path");
+        check(audioOnly(), ("DF-E108: the readable WAV lands beside a damaged MIDI file" + where).c_str());
+        check(root.error() == midiError, ("DF-E108: the damaged MIDI file is named" + where).c_str());
+        check(root.command(AppCommands::Undo) && empty(), ("DF-E108: one Undo removes the WAV" + where).c_str());
+        check(root.command(AppCommands::Redo) && audioOnly(), ("DF-E108: one Redo restores the WAV" + where).c_str());
     }
     keepImportChoices(settings, savedChoices, why);
     settings.set("files.copyImportedMedia", savedCopy, {}, why);
