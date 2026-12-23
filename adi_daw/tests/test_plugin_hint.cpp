@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <sstream>
 
 namespace {
 namespace fs = std::filesystem;
@@ -265,7 +266,7 @@ void hostilePaths() {
     const auto above = disk.open(text(song / "deep" / ".." / "x.vst3"), allowed);
     check(above && *above == maker / "x.vst3", "dots after a link");
 #endif
-#if defined(__linux__)
+#if defined(__linuxTable_)
     check(!usablePluginHint("/proc/self/root/net/adi-test.invalid/share/x.vst3", allowed, {{}, [](const fs::path& path) {
               check(false, "nothing is opened through /proc: " + text(path));
               return std::optional<fs::path>{};
@@ -294,6 +295,51 @@ void hostilePaths() {
     disk.links = {};
     check(opens(local / "x.vst3", local / "x.vst3") && std::ranges::count(disk.resolved, server) == 0,
           "a plug-in on this computer does not ask the server");
+}
+
+/// The mount tables of Linux and macOS, made up, so every computer tests them.
+void mountTables() {
+    using adi::scan::PathRules;
+    std::istringstream table(
+        "22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/disk rw\n"
+        "31 22 0:44 / /home/user/plain rw,nosuid - fuse remote:/files rw,user_id=1000\n"
+        "32 22 0:45 / /home/user/typed rw,nosuid shared:7 master:2 - fuse.sshfs remote:/files rw\n"
+        "33 22 8:17 / /media/user/own rw,nosuid shared:8 - fuseblk /dev/other rw\n"
+        "34 22 0:46 / /media/user/two\\040words rw - cifs //server/share rw\n"
+        "35 22 0:47 / /srv/auto rw - autofs systemd-1 rw\n"
+        "36 31 8:18 / /home/user/plain/disk rw - ext4 /dev/third rw\n"
+        "37 22 8:19 / /srv/covered rw - ext4 /dev/fourth rw\n"
+        "38 37 0:48 / /srv/covered rw - nfs4 server:/share rw\n"
+        "39 22 0:49 / /sys/fs/fuse/connections rw - fusectl fusectl rw\n"
+        "a line that is no mount\n");
+    const auto linuxTable = adi::scan::linuxMounts(table);
+    check(linuxTable.size() == 10, "every mount of the table is read");
+    const auto onLinux = [&](const char* path) { return adi::scan::onOtherComputer(path, linuxTable, PathRules::Linux); };
+    for (const auto* path : {"/home/user/plain", "/home/user/plain/x.vst3", "/home/user/typed/x.vst3", "/media/user/two words/x.vst3",
+                             "/srv/auto/x.vst3", "/srv/covered/x.vst3", "/net/server/x.vst3"})
+        check(onLinux(path), std::string("Linux, on another computer: ") + path);
+    for (const auto* path : {"/", "/home/user/x.vst3", "/home/user/plainer/x.vst3", "/home/user/PLAIN/x.vst3", "/media/user/own/x.vst3",
+                             "/home/user/plain/disk/x.vst3", "/sys/fs/fuse/connections"})
+        check(!onLinux(path), std::string("Linux, on this computer: ") + path);
+
+    const std::vector<adi::scan::Mount> mac{{"/", false},
+                                            {"/System/Volumes/Data", false},
+                                            {"/System/Volumes/Data/home", true},
+                                            {"/Volumes/Share", true},
+                                            {"/Users/user/mnt/share", true},
+                                            {"/System/Volumes/Data/Users/user/other", true},
+                                            {"/Volumes/Own", false}};
+    const auto onMac = [&](const char* path) { return adi::scan::onOtherComputer(path, mac, PathRules::Mac); };
+    for (const auto* path : {"/Volumes/Share", "/Volumes/Share/x.vst3", "/volumes/SHARE/x.vst3", "/System/Volumes/Data/Volumes/Share/x.vst3",
+                             "/system/volumes/DATA/Volumes/share/x.vst3", "/System/Volumes/Data/System/Volumes/Data/Volumes/Share/x.vst3",
+                             "/Users/user/mnt/share/x.vst3", "/System/Volumes/Data/Users/user/mnt/share/x.vst3",
+                             "/Users/user/other/x.vst3", "/System/Volumes/Data/Users/user/other/x.vst3", "/home/x.vst3",
+                             "/System/Volumes/Data/home/x.vst3", "/System/Volumes/Data/net/server/x.vst3", "/Network/Servers/x.vst3",
+                             "/.vol/1/2/x.vst3"})
+        check(onMac(path), std::string("macOS, on another computer: ") + path);
+    for (const auto* path : {"/", "/System/Volumes/Data", "/Library/Audio/Plug-Ins/VST3/x.vst3", "/System/Volumes/Data/Library/x.vst3",
+                             "/Users/user/mnt/shared/x.vst3", "/Volumes/Own/x.vst3", "/System/Volumes/Data/Volumes/Own/x.vst3"})
+        check(!onMac(path), std::string("macOS, on this computer: ") + path);
 }
 
 void networkPaths() {
@@ -452,6 +498,7 @@ int main() {
         folders();
         hostilePaths();
         networkPaths();
+        mountTables();
 #if defined(_WIN32)
         drives();
         junctions();

@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <initializer_list>
+#include <istream>
 #include <iterator>
+#include <sstream>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -23,9 +26,7 @@
 #include <sys/param.h>
 #include <sys/mount.h>
 #elif defined(__linux__)
-#include <cstdlib>
 #include <fstream>
-#include <sstream>
 #endif
 
 namespace adi::scan {
@@ -88,89 +89,54 @@ Drive driveAt(wchar_t letter) {
     return {};
 }
 #else
-/// The folders where other computers' files stand, from this computer's own table, which contacts nobody.
-class Mounts {
-public:
-    Mounts() {
+/// This computer's own table of mounts, which contacts nobody to answer.
+std::vector<Mount> mountsHere() {
+    std::vector<Mount> mounts;
 #if defined(__APPLE__)
-        const int expected = getfsstat(nullptr, 0, MNT_NOWAIT);
-        if (expected <= 0) return;
-        std::vector<struct statfs> table(static_cast<std::size_t>(expected) + 8);
-        const int written = getfsstat(table.data(), static_cast<int>(table.size() * sizeof(struct statfs)), MNT_NOWAIT);
-        for (int i = 0; i < written; ++i) {
-            const struct statfs& entry = table[static_cast<std::size_t>(i)];
-            const bool local = (static_cast<unsigned long>(entry.f_flags) & static_cast<unsigned long>(MNT_LOCAL)) != 0;
-            add(entry.f_mntonname, !local || std::string_view(entry.f_fstypename) == "autofs");
-        }
+    const int expected = getfsstat(nullptr, 0, MNT_NOWAIT);
+    if (expected <= 0) return mounts;
+    std::vector<struct statfs> table(static_cast<std::size_t>(expected) + 8);
+    const int written = getfsstat(table.data(), static_cast<int>(table.size() * sizeof(struct statfs)), MNT_NOWAIT);
+    for (int i = 0; i < written; ++i) {
+        const struct statfs& entry = table[static_cast<std::size_t>(i)];
+        const bool local = (static_cast<unsigned long>(entry.f_flags) & static_cast<unsigned long>(MNT_LOCAL)) != 0;
+        mounts.push_back({entry.f_mntonname, !local || std::string_view(entry.f_fstypename) == "autofs"});
+    }
 #elif defined(__linux__)
-        // "36 35 98:0 /root /mounted/on rw,noatime master:1 - type source rw", spaces written as \040.
-        std::ifstream table("/proc/self/mountinfo");
-        for (std::string line; std::getline(table, line);) {
-            const auto dash = line.find(" - ");
-            if (dash == line.npos) continue;
-            std::istringstream before(line), after(line.substr(dash + 3));
-            std::string skipped, folder, type;
-            before >> skipped >> skipped >> skipped >> skipped >> folder;
-            after >> type;
-            const bool away =
-                type.starts_with("fuse.") ||
-                std::ranges::any_of(std::initializer_list<std::string_view>{"autofs", "nfs", "nfs4", "cifs", "smb3", "smbfs",
-                                                                            "ncpfs", "9p", "afs", "ceph", "coda", "davfs",
-                                                                            "glusterfs", "lustre", "ocfs2", "gfs2"},
-                                    [&](std::string_view name) { return type == name; });
-            add(unescaped(folder), away);
-        }
+    std::ifstream table("/proc/self/mountinfo");
+    mounts = linuxMounts(table);
 #endif
-    }
+    return mounts;
+}
+#endif
 
-    [[nodiscard]] bool remote(const std::string& path) const {
-        std::size_t longest = 0;
-        bool result = false;
-        for (const auto& [folder, away] : mounts_) { // of two on one folder the later stands on top
-            const bool within = folder == "/" || path == folder ||
-                                (path.size() > folder.size() && path.starts_with(folder) && path[folder.size()] == '/');
-            if (!within || folder.size() < longest) continue;
-            longest = folder.size();
-            result = away;
-        }
-        return result;
-    }
+/// The spelling of a path that is compared with a mount's.
+std::string mountSpelling(std::string text, PathRules rules) {
+    if (rules != PathRules::Mac) return text;
+    // On a Mac's own disk another letter case is the same name; these two letters outside ASCII count as an ASCII one.
+    using Letter = std::pair<std::string_view, const char*>;
+    for (const auto& [wide, plain] : {Letter{"\xE2\x84\xAA", "k"}, Letter{"\xC5\xBF", "s"}})
+        for (auto at = text.find(wide); at != text.npos; at = text.find(wide, at)) text.replace(at, wide.size(), plain);
+    for (char& c : text)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    // Everything on the data volume has this second name, and a mount can stand in the table under either.
+    constexpr std::string_view data = "/system/volumes/data/";
+    while (text.starts_with(data)) text.erase(0, data.size() - 1);
+    return text;
+}
 
-    /// The spelling that is compared: on a Mac's own disk another letter case is the same name.
-    static std::string folded(std::string text) {
-#if defined(__APPLE__)
-        // The two letters outside ASCII that such a disk takes for an ASCII one.
-        using Letter = std::pair<std::string_view, const char*>;
-        for (const auto& [wide, plain] : {Letter{"\xE2\x84\xAA", "k"}, Letter{"\xC5\xBF", "s"}})
-            for (auto at = text.find(wide); at != text.npos; at = text.find(wide, at)) text.replace(at, wide.size(), plain);
-        for (char& c : text)
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-#endif
-        return text;
-    }
-
-private:
-    void add(const std::string& folder, bool away) {
-        // The disk the system itself runs from is this computer's, whatever carries it.
-        if (!folder.empty()) mounts_.emplace_back(folded(folder), away && folder != "/");
-    }
-#if defined(__linux__)
-    static std::string unescaped(const std::string& text) {
-        std::string out;
-        for (std::size_t i = 0; i < text.size(); ++i) {
-            if (text[i] == '\\' && i + 3 < text.size()) {
-                out += static_cast<char>(std::strtol(text.substr(i + 1, 3).c_str(), nullptr, 8));
-                i += 3;
-            } else {
-                out += text[i];
-            }
+std::string unescaped(const std::string& text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 3 < text.size()) {
+            out += static_cast<char>(std::strtol(text.substr(i + 1, 3).c_str(), nullptr, 8));
+            i += 3;
+        } else {
+            out += text[i];
         }
-        return out;
     }
-#endif
-    std::vector<std::pair<std::string, bool>> mounts_;
-};
-#endif
+    return out;
+}
 
 bool samePart(const fs::path& a, const fs::path& b) {
 #if defined(_WIN32)
@@ -329,13 +295,11 @@ public:
         if (text.size() < 2 || text[1] != L':') return false;
         return driveAt(text[0]).kind == Drive::Kind::Remote;
 #else
-        auto name = Mounts::folded(text);
 #if defined(__APPLE__)
-        if (constexpr std::string_view data = "/system/volumes/data/"; name.starts_with(data)) name.erase(0, data.size() - 1);
-        // "/.vol/", "/.nofollow/" and "/.resolve/" name any file by a second route.
-        if (name.starts_with("/.") || name.starts_with("/network/")) return true;
+        return onOtherComputer(text, mounts_, PathRules::Mac);
+#else
+        return onOtherComputer(text, mounts_, PathRules::Linux);
 #endif
-        return name.starts_with("/net/") || name.starts_with("/Network/") || mounts_.remote(Mounts::folded(text));
 #endif
     }
 
@@ -427,10 +391,48 @@ private:
     std::vector<fs::path> roots_, shares_;
     bool linksRead_ = false;
 #if !defined(_WIN32)
-    Mounts mounts_;
+    std::vector<Mount> mounts_ = mountsHere();
 #endif
 };
 } // namespace
+
+std::vector<Mount> linuxMounts(std::istream& table) {
+    // "36 35 98:0 /root /mounted/on rw,noatime master:1 - type source rw", spaces written as \040.
+    std::vector<Mount> mounts;
+    for (std::string line; std::getline(table, line);) {
+        const auto dash = line.find(" - ");
+        if (dash == line.npos) continue;
+        std::istringstream before(line), after(line.substr(dash + 3));
+        std::string skipped, folder, type;
+        before >> skipped >> skipped >> skipped >> skipped >> folder;
+        after >> type;
+        // "fuse" alone does not say whose files it shows; "fuseblk" is a disk of this computer.
+        const std::initializer_list<std::string_view> network{"autofs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "ncpfs", "9p", "afs",
+                                                              "ceph", "coda", "davfs", "glusterfs", "lustre", "ocfs2", "gfs2", "fuse"};
+        const bool away = type.starts_with("fuse.") || std::find(network.begin(), network.end(), type) != network.end();
+        if (!folder.empty()) mounts.push_back({unescaped(folder), away});
+    }
+    return mounts;
+}
+
+bool onOtherComputer(const std::string& path, const std::vector<Mount>& mounts, PathRules rules) {
+    const auto name = mountSpelling(path, rules);
+    if (name.starts_with("/net/") || name.starts_with("/Network/")) return true;
+    // "/.vol/", "/.nofollow/" and "/.resolve/" name any file by a second route.
+    if (rules == PathRules::Mac && (name.starts_with("/.") || name.starts_with("/network/"))) return true;
+    std::size_t longest = 0;
+    bool result = false;
+    for (const auto& mount : mounts) { // of two on one folder the later stands on top
+        const auto folder = mountSpelling(mount.folder, rules);
+        const bool within = folder == "/" || name == folder ||
+                            (name.size() > folder.size() && name.starts_with(folder) && name[folder.size()] == '/');
+        if (folder.empty() || !within || folder.size() < longest) continue;
+        longest = folder.size();
+        // The disk the system itself runs from is this computer's, whatever carries it.
+        result = mount.away && folder != "/";
+    }
+    return result;
+}
 
 bool isNetworkPath(const fs::path& path) { return Guard({}, {}).remote(path); }
 

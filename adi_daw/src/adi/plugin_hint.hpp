@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +25,23 @@ struct Disk {
     /// Where a path really ends, in the spelling on disk; nothing when it does not exist.
     Look real;
 };
+
+/// A folder where another disk stands, or files that are not this computer's.
+struct Mount {
+    std::string folder;
+    bool away = false;
+};
+
+/// The mounts in a table written as Linux's /proc/self/mountinfo.
+[[nodiscard]] std::vector<Mount> linuxMounts(std::istream& table);
+
+/// How a system other than Windows reads names. A Mac's disk takes another letter case for the same name and
+/// has a second name for its data volume.
+enum class PathRules { Linux, Mac };
+
+/// Whether an absolute path lies on another computer, by these mounts and the names such a system keeps for the
+/// network. It asks no system, so any computer can test it for any other.
+[[nodiscard]] bool onOtherComputer(const std::string& path, const std::vector<Mount>& mounts, PathRules rules);
 
 /// True for a path on another computer, or one that may be: two leading slashes of either kind (a share or a
 /// device path), on Windows any leading slash and a drive letter that stands for a share, elsewhere an
