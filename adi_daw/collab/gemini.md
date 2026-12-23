@@ -4,6 +4,52 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-23 — Review: `win/open-song-guards` (`5ab32a883`, PR #1000; commits `c809e9f6d`, `5ab32a883`)
+
+- **Verdict:** **LAND AFTER FIXES** (commit `5ab32a883` JSON/CBOR nesting limit is clean with no findings; commit `c809e9f6d` plug-in path guard enforces canonical containment inside configured plug-in folders, but 4 Medium bypasses let a crafted song reach `fs::canonical` / `lstat` / `juce::File` on network or kernel paths before the guard refuses them).
+- **Build, validators, merge, and tests on `5ab32a883` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/open-song-guards` (`adab7cbca` + `5ab32a883`): **0 conflicts** (`beab59a45`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit GCC `-Wshadow -Werror` clean (`0` warnings) on all `7/7` touched `.cpp` files (`plugin_hint.cpp`, `ops.cpp`, `device_presets.cpp`, `jsonrpc.cpp`, `test_plugin_hint.cpp`, `test_json_reader.cpp`, `juce_device_loader.cpp`).
+  - `7/7` full Linux `ctest` suites PASS under Xvfb:
+    - `adi_ops_tests` (`2.02 s`)
+    - `adi_settings_tests` (`1.50 s`)
+    - `adi_plugin_hint_tests` (`0.65 s`)
+    - `adi_json_reader_tests` (`0.86 s`)
+    - `adi_device_presets_tests` (`1.51 s`)
+    - `adi_builtin_devices_tests` (`11.73 s`)
+    - `adi_play_render_tests` (`1149.10 s`, including `strangersHints` and `scanner_session_reopen`)
+- **Commit `5ab32a883` (`json_reader.hpp` JSON/CBOR nesting limit) — clean, no findings:**
+  - Verified `textDepth` and `cborDepth` against `nlohmann/json`'s `binary_reader.hpp` (`from_cbor` uses `cbor_tag_handler_t::error` matching `major == 6` refusal; `0xF9..0xFB` floats match `size 25..27`; indefinite `0x5F`/`0x7F`/`0x9F`/`0xBF` push `untilBreak`; map item count clamped to `bytes.size() * 2` cannot overflow).
+  - Audited every remaining direct JSON/CBOR/MessagePack parse call in `adi_daw/src/`: every one already enforces its own depth bound (`LibraryJsonGuard` <= 16, `parseStemManifest` <= 32, `plugin_scanner.cpp` <= 8, `audiogridder_transport.cpp`, `pitch_edit_store.cpp`, `consent.cpp` <= 4, `session_discovery.cpp` <= 1, `recording_recovery_plan.cpp` <= 8, `agent_runtime.cpp`/`jsonrpc.cpp` via `textDepth`).
+  - Presets, racks, and templates: `.adipreset` does not store `path_hint` (resolves via `resolvePresetPlugin` from the user's Browser catalogue) and parses JSON/CBOR via `json_reader`; `.adi` templates and library clip transfers flow through `JuceDeviceLoader::make` -> `usableHint`; `deepestPreset()` (32 nested racks = 167 levels < 256) passes.
+- **Findings in commit `c809e9f6d` (`plugin_hint.{hpp,cpp}` and `juce_device_loader.cpp`):**
+  1. **Medium (proven live on Linux) — Relative parts (`.` / `..`), relative symlinks, and macOS letter case bypass `isNetworkPath` / `leadsToNetwork` (`adi_daw/src/adi/plugin_hint.cpp:91-108, 124, 143`):**
+     - **Scenario:** `usablePluginHint` passes the raw un-normalized `path` to `leadsToNetwork(path)` (`:143`), `leadsToNetwork` recurses with un-normalized `walked.parent_path() / linkTarget(target)` (`:105`), and `isNetworkPath` uses case-sensitive `starts_with("/net/") || starts_with("/Network/")` (`:124`). Live probe compiled against `plugin_hint.cpp` confirmed `touched=1` (calls `realPath` / `fs::canonical`, triggering autofs/automounter contact before refusing) for all five forms:
+       - `/./net/adi-test.invalid/share/x.vst3` -> `returned=0 touched=1`
+       - `/tmp/../net/adi-test.invalid/share/x.vst3` -> `returned=0 touched=1`
+       - `/./Network/Servers/adi-test.invalid/x.vst3` -> `returned=0 touched=1`
+       - `/NET/adi-test.invalid/share/x.vst3` and `/network/Servers/adi-test.invalid/x.vst3` -> `returned=0 touched=1` (case-insensitive on macOS APFS/HFS+)
+       - `<song-dir>/rel_away/x.vst3` where `rel_away` is a relative symlink to `../../net/adi-test.invalid/share` -> `returned=0 touched=1`
+     - **Fix size:** Small (~15 lines in `plugin_hint.cpp`): normalize (`lexically_normal()`) `path`, every `walked` prefix, and every recursive `walked.parent_path() / linkTarget(target)` before `isNetworkPath` and `symlink_status`; compare `/net/` and `/Network/` case-insensitively under `__APPLE__`; add regression checks to `test_plugin_hint.cpp`.
+  2. **Medium (proven live on Linux) — `writtenInside && !dots` skips `leadsToNetwork` even for a local plug-in folder containing a symlink/junction to a network share (`adi_daw/src/adi/plugin_hint.cpp:139-143`):**
+     - **Scenario:** Line 143 checks `if ((!writtenInside || dots) && leadsToNetwork(path)) return std::nullopt;`. When `hint` spells a path inside a configured **local** plug-in folder without `..` — e.g. `<local-plugin-folder>/sub/away/x.vst3` where `away` is a symlink/junction to `/net/adi-test.invalid/share` or `\\attacker\share` — `writtenInside` is `true` and `dots` is `false`, so `leadsToNetwork` is skipped completely and `resolve(path)` (`fs::canonical`) contacts the remote share before `isInside(*real, *realRoot)` refuses it. Live probe confirmed `[symlink-inside-local-root-to-net] -> returned=0 touched=1`.
+     - **Fix size:** Small (~8 lines in `plugin_hint.cpp`): only exempt a path from `leadsToNetwork` when `written` lies inside a configured **network** root (`isNetworkPath(root) && isInside(written, root)`) with no `..` (and ideally still reject any link leaving that configured network root); never skip `leadsToNetwork` for a local root; add a symlink-inside-local-folder test asserting `touched == 0`.
+  3. **Medium (proven by reading `plugin_hint.cpp` for Windows) — Kernel reparse targets (`\??\GLOBALROOT\Device\Mup\...`) and `subst` drives pointing at a folder with a network junction bypass `leadsToNetwork` (`adi_daw/src/adi/plugin_hint.cpp:44-51, 78-85`):**
+     - **Scenario (a):** `linkTarget()` (`:78-85`) strips `\??\` or `\\?\` from `\??\GLOBALROOT\Device\Mup\attacker\share` (or `\??\GLOBALROOT\Device\LanmanRedirector\...`), returning a relative path `GLOBALROOT\Device\Mup\...`. `leadsToNetwork` joins that onto `walked.parent_path()`, finds no local symlink there, returns `false`, and lets `fs::canonical` follow the kernel reparse point to the remote share.
+     - **Scenario (b):** `isMappedDrive()` (`:44-51`) follows a `subst` drive target `\??\C:\dir\link` by copying only the drive letter `C` and discarding `\dir\link`. If `C:\dir\link` is a junction/symlink to `\\attacker\share`, `leadsToNetwork("X:\\x.vst3")` sees local drive `C:` and returns `false`, letting `fs::canonical` contact the share.
+     - **Fix size:** Small (~15 lines in `plugin_hint.cpp`): in `linkTarget()`, after stripping `\??\` / `\\?\`, treat only a local drive path (`iswalpha(text[0]) && text[1] == L':'`) or `Volume{` as local and return a `\\`-prefixed network path for everything else (`UNC\`, `GLOBALROOT\`, `Device\`, etc.); in `isMappedDrive()`/`leadsToNetwork()`, expand the full substituted prefix `\??\<drive>:\<subpath>` and walk it through `leadsToNetwork` rather than only checking the drive letter.
+  4. **Medium (proven by reading `juce_device_loader.cpp` + JUCE `juce_File.cpp`) — `JuceDeviceLoader::makeVst3` builds `juce::File(hint).getFullPathName()` before `usableHint()` and checks/scans raw `hint` (`adi_daw/src/juce/juce_device_loader.cpp:509-517, 549-551`):**
+     - **Scenario:** `makeVst3` calls `juce::File::isAbsolutePath(hint)` and `juce::File(hint).getFullPathName()` (`:510-516`) before `usableHint(original.toStdString())` (`:517`):
+       - On Windows, `juce::File::isAbsolutePath` accepts single-slash `\foo\x.vst3`, `/foo/x.vst3`, and triple-slash `///server/share/x.vst3`, after which `juce::File(hint)` triggers `jassertfalse` in `File::parseAbsolutePath` (aborting Debug builds) and in Release resolves against the current drive.
+       - On Windows with a configured UNC root `\\server\plug-ins`, `juce::File(R"(\\server\plug-ins\sub\..\..\other\x.vst3)").getFullPathName()` strips `..` via `removeEllipsisFromNormalisedPath` **before** `usableHint(original)` runs, defeating `plugin_hint.cpp:142-143`'s `dots` guard.
+       - On POSIX, `~user/...` passes `juce::File::isAbsolutePath` and calls `getpwnam` inside `File::parseAbsolutePath` before `usableHint`.
+       - Cross-platform, line 549 checks `juce::File(hint).hasFileExtension("vst3")` on the raw `hint` rather than `*installedHint` (unlike `makeClap` at `:623`) and passes raw `hint` to `vst3_.scanFile` (`:551`).
+     - **Fix size:** Small (~15 lines in `juce_device_loader.cpp:509-551`): run `usableHint(ref.pathHint)` first on the raw UTF-8 `ref.pathHint` before constructing any `juce::File(hint)`, check `hasFileExtension("vst3")` on `*installedHint`, and pass `*installedHint` to `vst3_.scanFile` (projecting `fileOrIdentifier` onto the saved spelling for UID matching afterwards if needed).
+- **For win:** `win/open-song-guards` (`5ab32a883`, PR #1000) — **LAND AFTER FIXES**. Commit `5ab32a883` (JSON/CBOR nesting limit) is clean, `merge-tree` vs `origin/main` is 0 conflicts, and `6/6` validators + `7/7` `-Wshadow` + `7/7` `ctest` suites pass. Four Medium pre-touch bypasses in `c809e9f6d` need small fixes before landing: (1) normalize `.`/`..`/relative symlink targets in `leadsToNetwork` and compare `/net/`/`/Network/` case-insensitively on macOS (`plugin_hint.cpp:91-108, 124, 143`, proven live `touched=1`); (2) do not skip `leadsToNetwork` when `writtenInside` only matched a local root, so a symlink/junction inside a local plug-in folder cannot reach a network share (`plugin_hint.cpp:139-143`, proven live `touched=1`); (3) in Windows `linkTarget()` treat non-drive `\??\` targets like `\??\GLOBALROOT\Device\Mup\...` as network paths, and walk full `subst` targets `\??\C:\dir\link` instead of only drive letter `C` (`plugin_hint.cpp:44-51, 78-85`); (4) call `usableHint(ref.pathHint)` in `JuceDeviceLoader::makeVst3` before `juce::File(hint).getFullPathName()` and check/scan `*installedHint` (`juce_device_loader.cpp:509-517, 549-551`).
+
+---
+
 ## 2026-12-23 — Second looks: five `claude-work/fix-*` branches (all LAND)
 
 - **`claude-work/fix-mixed-undo` (`97251b8b4`; on `codex/mixed-undo` `4d4d3aa5c`, merge `4e5ff8df6`):** **LAND**
