@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-23 — Review: `win/no-repeat-run` (`197aa8083`, PR #1001; commits `033e51b1c`, `46644f088`, `197aa8083`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge, validators, and tests on `197aa8083`:**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/no-repeat-run` (`adab7cbca` + `197aa8083`): **0 conflicts** (`ba9e6997e`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems; `validate_ci.py` verified all `15` jobs in `ci.yml`, `gate` needing all `14` other jobs, `423` registered tests).
+  - `test_markdown_only.sh` (Linux): **PASS** (`29/29` rows).
+  - `test_already_proven.py` (Linux): **PASS** (`76/76` rows, `11` skipping legs).
+  - `test_land_checks.py` (Linux and Windows): **PASS** (`241/241` checks on both systems).
+  - `test_land_top.py` (Linux, `/usr/bin/sh` and `/usr/bin/dash`): **PASS** (`414/414` checks).
+- **What was audited and live-verified:**
+  - **`markdown_only.sh` (`033e51b1c`):** Audited every `.md` reference across `adi_daw/src`, `tests`, `CMakeLists.txt`, `cmake`, `plugins`, `pd`, `tools`, `agent`, and `.github`, and ran `markdown_only.sh --files HEAD` live against real repo documents: `adi_daw/docs/EXTERNAL-CODE.md` (`code=true` via CMake install), `OPS.md` and `SETTINGS-CATALOGUE.md` (`code=true` via `test_settings.cpp`), `docs/format/SPEC.md` (`code=true` via `docs/format/*`), `collab/README.md` (`code=true`), `plugins/README.md` (`code=true` outside `docs`/`collab`), while `docs/LANES.md` and `collab/window/parity-settings.md` return `code=false` (validators still run).
+  - **`already_proven.py` (`46644f088`):** Verified fail-closed behavior on every branch (`one_merge`, `same_tree`, `only_documents`, `main`). Confirmed `git fetch --depth=2` on a merge commit retains both parents and their trees locally, confirmed live against PR #1001's own `plan` and `changes` check runs that `::notice title=tested tree::$tree` appears in `check-runs/{id}/annotations` with `ba9e6997e53a77748fe81f2cca4fb42e7b723d95`, and confirmed against a real multi-attempt PR run (`51025133809`, `run_attempt=3`) that rerun attempts drop annotations on reused jobs — validating `tested_trees()` iterating attempts `1..run_attempt`.
+  - **`ci.yml` and `ui.yml`:** Verified `permissions` (`contents`, `actions`, `checks: read`), `outputs.code` ternary evaluation across `same-tree` / `documents` / empty / `pull_request` / `workflow_dispatch`, `pd-double` running on `same-tree` and skipping only on `documents`, `validators` running on `documents` and skipping only on `same-tree`, and `gate` failing if `mode` is non-empty without `already-proven` succeeding and warning clearly when build or heavy macOS legs did not run.
+  - **`land_checks.py`, `land_read.py`, `land_top.sh`:** Verified `read_proof` re-reads the named run and GitHub `compare/{proof.headSha}...{run.headSha}`, `proof_problems` enforces `not_everything` plus empty diff (`same-tree`) or watched documents-only (`documents`), and `main_run_state` requires `MAIN_ONLY_LEGS` (`pd-double`) to succeed on main itself for `same-tree` and refuses any skipped main run without a verified proof job.
+- **For win:** `win/no-repeat-run` (`197aa8083`, PR #1001) — **LAND** (no findings; 0 conflicts vs `origin/main`; `6/6` validators, `29/29` `test_markdown_only.sh`, `76/76` `test_already_proven.py`, `241/241` `test_land_checks.py` on Linux and Windows, and `414/414` `test_land_top.py` all pass; live-verified `tested tree` notices on PR #1001, multi-attempt annotation behavior on rerun `51025133809`, `fetch-depth: 2` merge-parent trees, and `markdown_only.sh --files` on real repo docs).
+
+---
+
 ## 2026-12-23 — Review: `win/open-song-guards` (`5ab32a883`, PR #1000; commits `c809e9f6d`, `5ab32a883`)
 
 - **Verdict:** **LAND AFTER FIXES** (commit `5ab32a883` JSON/CBOR nesting limit is clean with no findings; commit `c809e9f6d` plug-in path guard enforces canonical containment inside configured plug-in folders, but 4 Medium bypasses let a crafted song reach `fs::canonical` / `lstat` / `juce::File` on network or kernel paths before the guard refuses them).
