@@ -54,6 +54,7 @@
 #include "adi/ui/project_document.hpp"
 #include "adi/ui/settings_availability.hpp"
 #include "adi/controller_lanes.hpp"
+#include "adi/controller_maps.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/send_edits.hpp"
@@ -15060,10 +15061,118 @@ void midiDeviceLearn(const std::filesystem::path &dir) {
           "SC-59: with its view closed a device still receives one turn on the correct native parameter");
 }
 #endif
+// SC-59 review findings: an absolute knob's first message can be 1, 65 or 127, and one
+// controller can move two mapped parameters at once.
+void midiLearnModes(const std::filesystem::path &dir) {
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "midi-learn-modes.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error), "SC-59: jump takeover for the Learn modes");
+    AppCommands commands(prefs);
+    auto document = ProjectDocument::open(dir / "midi-learn-modes.adi", true, {}, error);
+    check(document != nullptr, "SC-59: open a project for the Learn modes");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "midi-learn-modes");
+    commands.activate(root);
+    root.setSize(1480, 920);
+    root.frame();
+    check(root.submitEdit("track.create", {{"id", 40}, {"kind", "audio"}, {"name", "Lead"}}, "Create Track"),
+          "SC-59: a track to map");
+    root.frame();
+    auto &store = document->store();
+    const auto pan = [&] { return root.current()->findTrack(40)->pan; };
+    const auto volume = [&] { return root.current()->findTrack(40)->volumeDb; };
+    const auto input = [&](int cc, int raw) {
+        root.remoteMidi("Keys", 2, cc, raw, false, juce::Time::getMillisecondCounterHiRes());
+    };
+    const auto mode = [&](int cc) {
+        return store.db().execAndGet("SELECT COALESCE((SELECT mode FROM controller_maps WHERE msg_num=" +
+                                     std::to_string(cc) + "), -1)").getInt();
+    };
+    for (const auto &[first, cc] : {std::pair{1, 21}, std::pair{65, 22}, std::pair{127, 23}}) {
+        const auto label = [&](const char *what) { return "SC-59: learned at " + std::to_string(first) + ", " + what; };
+        check(root.armMidiMap(panTarget(40)), label("arm track pan").c_str());
+        input(cc, first);
+        check(mode(cc) == static_cast<int>(ControllerMode::Absolute), label("one message stores an absolute control").c_str());
+        root.toggleMidiMap();
+        input(cc, 2);
+        const double low = pan();
+        input(cc, 100);
+        check(std::abs(low - (2. / 127. * 2. - 1.)) < .01 && std::abs(pan() - (100. / 127. * 2. - 1.)) < .01,
+              label("a sweep of the knob drives pan to where it points").c_str());
+    }
+    check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for an encoder");
+    input(30, 1);
+    input(30, 1);
+    check(mode(30) == static_cast<int>(ControllerMode::Relative),
+          "SC-59: two moves of an encoder in the same Learn step store a relative control");
+    check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for a knob turned up from 0");
+    input(31, 1);
+    input(31, 2);
+    input(31, 3);
+    check(mode(31) == static_cast<int>(ControllerMode::Absolute), "SC-59: a knob turned on in Learn stays absolute");
+    // One CC on pan and volume, then two CCs turned together: one gesture and one Undo step per parameter.
+    check(root.armMidiMap(volumeTarget(40)), "SC-59: arm volume");
+    input(31, 64);
+    root.toggleMidiMap();
+    check(store.db().execAndGet("SELECT count(*) FROM controller_maps WHERE msg_num=31").getInt() == 2,
+          "SC-59: one CC is mapped to pan and to volume");
+    check(document->synchronise(), "SC-59: synchronize for live gestures");
+    document->prepare(48000, 64);
+    int begins = 0, ends = 0;
+    root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> value,
+                              const std::string &name) {
+        ++begins;
+        return document->beginMixerDrag(selection, value, name);
+    };
+    root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
+    root.endMixerDrag = [&] { ++ends; return document->endMixerDrag(); };
+    root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    const auto steps = [&](std::optional<std::int64_t> mark) {
+        int count = 0;
+        while (History(store).head() != mark && count < 20 && document->ops().undo().ok)
+            ++count;
+        return count;
+    };
+    auto mark = History(store).head();
+    double panBefore = pan(), volumeBefore = volume();
+    for (const int raw : {40, 50, 60, 70, 80})
+        input(31, raw);
+    root.settleRemoteMidi();
+    check(begins == 1 && ends == 1 && std::abs(pan() - (80. / 127. * 2. - 1.)) < .01 &&
+              std::abs(volume() - volumeBefore) > .01,
+          "SC-59: one CC on two parameters is one turn with one gesture");
+    check(steps(mark) == 2 && std::abs(pan() - panBefore) < 1e-9 && std::abs(volume() - volumeBefore) < 1e-9,
+          "SC-59: one CC on two parameters gives one Undo step for each");
+    check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for a second knob");
+    input(32, 64);
+    root.toggleMidiMap();
+    begins = ends = 0;
+    mark = History(store).head();
+    panBefore = pan();
+    volumeBefore = volume();
+    for (const int raw : {30, 40, 50, 60, 70}) {
+        input(32, raw);
+        input(31, 127 - raw);
+    }
+    root.settleRemoteMidi();
+    check(begins == 1 && ends == 1 && std::abs(pan() - (70. / 127. * 2. - 1.)) < .01 &&
+              std::abs(volume() - volumeBefore) > .01,
+          "SC-59: two knobs turned together keep one live gesture and one waiting value");
+    check(steps(mark) == 2 && std::abs(pan() - panBefore) < 1e-9 && std::abs(volume() - volumeBefore) < 1e-9,
+          "SC-59: two knobs turned together give one Undo step for each parameter");
+    root.beginMixerDrag = {};
+    root.mixerDrag = {};
+    root.endMixerDrag = {};
+    root.cancelMixerDrag = {};
+    document->release();
+}
 void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     midiDeviceLearn(dir);
 #endif
+    midiLearnModes(dir);
     std::string error;
     settings::AppSettings prefs(appdata::App::Daw, dir / "midi-map-settings.json");
     check(prefs.set("midi.takeoverMode", "none", {}, error) && prefs.set("midi.focusDialPort", "Keys", {}, error) &&

@@ -42,6 +42,9 @@ void run() {
     check(detectControllerMode(std::array{64,64})==ControllerMode::Absolute,"neutral alone ambiguous");
     check(detectControllerMode(absolute)==ControllerMode::Absolute,"absolute sweep");
     check(detectControllerMode(std::array{1,65,127})==ControllerMode::Absolute,"mixed clusters not relative");
+    check(detectControllerMode(std::array{1})==ControllerMode::Absolute && detectControllerMode(std::array{65})==ControllerMode::Absolute &&
+        detectControllerMode(std::array{127})==ControllerMode::Absolute && detectControllerMode(std::array{127,0})==ControllerMode::Absolute,
+        "one message, or one press and its release, is an absolute control");
     auto learned=learnController(*s,5,2,cc,absolute,policy,error);
     check(learned.has_value(),"resolved op built"); if(!learned) return;
     check(learned->payload.at("binding").at("target_param")=="volume","target is param_ref not display name");

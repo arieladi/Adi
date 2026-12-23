@@ -52,17 +52,28 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         std::vector<OpRequest> requests;
         CommitOptions options;
     };
+    // One per moving binding, settled when it rests. A mixer target that cannot
+    // hold the one live mixer drag keeps its value and commits it when it rests.
     struct Turn {
-        std::int64_t binding;
         AutomationTarget target;
         double value, moved;
+        bool live;
     };
+    // The control that was just learned: its next messages refine the mode.
+    struct Learning {
+        std::int64_t binding;
+        ControllerCc source;
+        AutomationTarget target;
+        std::vector<int> values;
+    };
+    static constexpr std::size_t learnMessages = 8;
     AdiRootComponent &root;
     std::vector<Area> areas;
     std::vector<ControllerBinding> bindings;
     std::vector<std::int64_t> demanded;
     std::optional<Arm> armed;
-    std::optional<Turn> turn;
+    std::map<std::int64_t, Turn> turns;
+    std::optional<Learning> learning;
     std::map<std::int64_t, ControllerMove> moves;
     std::optional<std::int64_t> head;
     std::optional<std::uint64_t> loaded;
@@ -85,6 +96,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         const auto currentHead = OpJournal(root.editStore()).headSeq();
         if (currentHead != head) {
             armed.reset();
+            learning.reset();
             field.setVisible(false);
         }
         head = currentHead;
@@ -163,7 +175,28 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             const auto bound = std::ranges::find(bindings, id, &ControllerBinding::id);
             if (bound != bindings.end())
                 rows.selectRow(static_cast<int>(bound - bindings.begin()));
+            if (!source.note && target.stepCount != 2)
+                learning = Learning{id, source, target, {raw}};
         }
+        repaint();
+    }
+
+    // The same Learn step: the mode is judged again from every message heard so far.
+    void relearn(int raw, const ControllerPolicy &policy) {
+        learning->values.push_back(raw);
+        const auto stored = std::ranges::find(bindings, learning->binding, &ControllerBinding::id);
+        std::string error;
+        auto op = stored == bindings.end()
+                      ? std::nullopt
+                      : learnControllerTarget(learning->binding, learning->target.ownerKind, learning->target.ownerId,
+                                              learning->target.paramRef, learning->source, learning->values, policy, error);
+        if (!op || learning->values.size() >= learnMessages)
+            learning.reset();
+        if (!op || op->payload["binding"]["mode"] == stored->binding.at("mode"))
+            return;
+        const auto id = stored->id;
+        if (commit(std::move(*op), head))
+            moves.erase(id);
         repaint();
     }
 
@@ -204,8 +237,12 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (!resolved || root.editStore().readOnly())
             return;
         const auto &target = *resolved;
-        if (turn && (turn->binding != binding.id || turn->target != target))
-            settle();
+        auto found = turns.find(binding.id);
+        if (found != turns.end() && found->second.target != target) {
+            settle(binding.id);
+            found = turns.end();
+        }
+        Turn *turn = found != turns.end() ? &found->second : nullptr;
         const auto range = automationRange(target);
         const double before = turn ? turn->value : root.automationCurrent(target);
         const auto value = moves[binding.id].update(raw, static_cast<Mode>(b.at("mode").get<int>()),
@@ -233,10 +270,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             if (!turn) {
                 if (!root.devices.gesture(id, target.nativeParamId, Message::Begin, before))
                     return;
-                turn = Turn{binding.id, target, before, now};
+                turn = &turns.insert_or_assign(binding.id, Turn{target, before, now, true}).first->second;
             }
             if (!root.devices.gesture(id, target.nativeParamId, Message::Value, next)) {
-                settle();
+                settle(binding.id);
                 return;
             }
         } else if (target.paramRef == "mute") {
@@ -252,28 +289,71 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                 return;
             }
             if (!turn) {
-                for (const auto *panel : {&root.mixer, &root.mixerView})
-                    for (const auto &strip : panel->strips())
-                        if (strip->dragging())
-                            return;
-                using Kind = gesture::ScalarKind;
-                const auto kind = pan ? Kind::TrackPan : send ? Kind::RoutingGain : Kind::TrackVolume;
-                gesture::ScalarControlDomain domain{target.minimum, target.maximum, std::nullopt};
-                if (target.footIsSilence)
-                    domain.silence = kAutomationSilenceDb;
-                if (!root.beginMixerDrag({kind, id, {}, domain}, std::nullopt, label))
-                    return;
-                turn = Turn{binding.id, target, before, now};
+                // Another binding's turn holds the live mixer drag: this one waits.
+                const bool held = mixerHeld();
+                if (!held) {
+                    for (const auto *panel : {&root.mixer, &root.mixerView})
+                        for (const auto &strip : panel->strips())
+                            if (strip->dragging())
+                                return;
+                    using Kind = gesture::ScalarKind;
+                    const auto kind = pan ? Kind::TrackPan : send ? Kind::RoutingGain : Kind::TrackVolume;
+                    gesture::ScalarControlDomain domain{target.minimum, target.maximum, std::nullopt};
+                    if (target.footIsSilence)
+                        domain.silence = kAutomationSilenceDb;
+                    if (!root.beginMixerDrag({kind, id, {}, domain}, std::nullopt, label))
+                        return;
+                }
+                turn = &turns.insert_or_assign(binding.id, Turn{target, before, now, !held}).first->second;
             }
-            if (!root.mixerDrag(next)) {
+            if (turn->live && !root.mixerDrag(next)) {
                 if (root.cancelMixerDrag)
                     root.cancelMixerDrag();
-                turn.reset();
+                turns.erase(binding.id);
                 return;
             }
         }
         turn->moved = now;
         turn->value = next;
+    }
+
+    bool mixerHeld() const {
+        return std::ranges::any_of(turns, [](const auto &item) {
+            return item.second.live && item.second.target.ownerKind != "device";
+        });
+    }
+    void settle(std::int64_t binding) {
+        const auto found = turns.find(binding);
+        if (found == turns.end())
+            return;
+        const auto last = std::move(found->second);
+        turns.erase(found);
+        const auto &target = last.target;
+        if (target.ownerKind == "device") {
+            if (root.devices.gesture)
+                root.devices.gesture(target.ownerId, target.nativeParamId, Message::End, last.value);
+        } else if (last.live) {
+            if (root.endMixerDrag)
+                root.endMixerDrag();
+        } else if (writtenAutomationValue(target, last.value) !=
+                   writtenAutomationValue(target, root.automationCurrent(target))) {
+            const bool pan = target.paramRef == "pan", send = target.ownerKind == "routing";
+            root.submitEdit(pan ? "mixer.setPan" : send ? "routing.setGain" : "mixer.setVolume",
+                            {{"id", target.ownerId}, {pan ? "pan" : "db", writtenAutomationValue(target, last.value)}},
+                            pan ? "Change Track Panning" : send ? "Change Send Level" : "Change Track Volume");
+        }
+    }
+    // Live turns first: a waiting mixer value commits once the live drag has ended.
+    void settleWhere(const std::function<bool(const Turn &)> &rested) {
+        std::vector<std::int64_t> live, waiting;
+        for (const auto &[id, item] : turns)
+            if (rested(item))
+                (item.live ? live : waiting).push_back(id);
+        for (const auto id : live)
+            settle(id);
+        if (!mixerHeld())
+            for (const auto id : waiting)
+                settle(id);
     }
 
     void collectAreas() {
@@ -463,18 +543,11 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             root.devices.parameterDemand(this, {});
     }
     void settle() {
-        if (auto last = std::exchange(turn, std::nullopt)) {
-            if (last->target.ownerKind == "device") {
-                if (root.devices.gesture)
-                    root.devices.gesture(last->target.ownerId, last->target.nativeParamId, Message::End, last->value);
-            } else if (root.endMixerDrag) {
-                root.endMixerDrag();
-            }
-        }
+        settleWhere([](const Turn &) { return true; });
     }
     void sync() {
-        if (turn && juce::Time::getMillisecondCounterHiRes() - turn->moved >= 250.)
-            settle();
+        const auto now = juce::Time::getMillisecondCounterHiRes();
+        settleWhere([now](const Turn &item) { return now - item.moved >= 250.; });
         if (!isVisible() && demanded.empty()) return;
         refresh();
         if (!isVisible()) return;
@@ -491,6 +564,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
     void toggle() {
         settle();
         armed.reset();
+        learning.reset();
         field.setVisible(false);
         setVisible(!isVisible());
         if (isVisible()) {
@@ -507,6 +581,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             return root.fail("MIDI mappings require a writable project.");
         if (!isVisible()) toggle();
         refresh();
+        learning.reset();
         if (armed && armed->target == target)
             armed.reset();
         else
@@ -534,7 +609,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         const auto policy = policyFor(root.commandSettings());
         refresh();
         if (isVisible()) {
-            bind(source, value, policy, timeMs);
+            if (!armed && learning && learning->source == source)
+                relearn(value, policy);
+            else
+                bind(source, value, policy, timeMs);
             return;
         }
         // A Focus Dial reservation always wins, including a conflicting

@@ -33,10 +33,10 @@ struct ControllerBinding {
 [[nodiscard]] std::optional<OpRequest> learnControllerTarget(std::int64_t bindingId,
     const std::string& kind,std::int64_t target,const std::string& param,const ControllerCc&,
     std::span<const int> values,const ControllerPolicy&,std::string& error);
-// Pure heuristic: a nonempty cluster of 1/127 (with zero neutral), or 63..65
-// (64 neutral), is relative. A neutral-only or mixed/other trace is absolute.
-// A single distinctive CC can bind immediately; an absolute knob parked at a
-// relative code is inherently ambiguous. Additional observed values refine it.
+// Pure heuristic: at least two moves of one cluster, 1/127 (with zero neutral)
+// or 63..65 (64 neutral), is relative. A single message, a neutral-only or a
+// mixed/other trace is absolute: an absolute knob sends 1, 65 or 127 too.
+// Learn binds from the first message and refines the mode from the next ones.
 [[nodiscard]] ControllerMode detectControllerMode(std::span<const int> values) noexcept;
 // Reads the lane's actual owner/param_ref, not its display name. Returns one
 // resolved controller.bind request; rejects non-Remote and reserved controls.

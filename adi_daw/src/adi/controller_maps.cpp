@@ -88,12 +88,14 @@ bool validateBinding(OpContext& c,const Payload& b,std::string& error) {
 
 ControllerMode detectControllerMode(std::span<const int> values) noexcept {
     if(values.empty()) return ControllerMode::Absolute;
-    bool twos=true,offset=true,movedTwos=false,movedOffset=false;
+    bool twos=true,offset=true;
+    int movedTwos=0,movedOffset=0;
     for(int v:values) {
-        twos=twos && (v==0 || v==1 || v==127); movedTwos=movedTwos || v==1 || v==127;
-        offset=offset && v>=63 && v<=65; movedOffset=movedOffset || v==63 || v==65;
+        twos=twos && (v==0 || v==1 || v==127); movedTwos+=v==1 || v==127;
+        offset=offset && v>=63 && v<=65; movedOffset+=v==63 || v==65;
     }
-    return (twos && movedTwos) || (offset && movedOffset) ? ControllerMode::Relative : ControllerMode::Absolute;
+    // One move is no evidence: an absolute knob turned from 0, centre or the top sends 1, 65 or 127.
+    return (twos && movedTwos>=2) || (offset && movedOffset>=2) ? ControllerMode::Relative : ControllerMode::Absolute;
 }
 std::optional<OpRequest> learnControllerTarget(std::int64_t id,const std::string& kind,
     std::int64_t targetId,const std::string& param,const ControllerCc& source,
