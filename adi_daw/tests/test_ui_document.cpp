@@ -3981,6 +3981,60 @@ void chainFilterTypes(const std::filesystem::path &dir) {
           ("SC-480: dormant rack presets distinguish Low + High and both Vowel encodings. " + target->error()).c_str());
 }
 
+// SC-480. Compare keeps the Type of each side, Low + High included.
+void compareFilterTypes(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.auto-filter";
+    if (const auto *info = findBuiltin(uid); !info || !info->available) return;
+    using ui::DeviceCompare;
+    const auto path = dir / "compare-filter.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    const bool ready = doc && doc->insertBuiltin(uid, 4, {});
+    check(ready, "SC-480: one Auto Filter to compare");
+    if (!ready) return;
+    const auto panel = [&] {
+        doc->tick(0);
+        const auto feed = doc->parameterFeed().current();
+        for (const auto &data : *feed)
+            if (data.track == 4 && data.uid == uid) return data;
+        return ui::DevicePanelData{};
+    };
+    const auto id = panel().id;
+    const auto type = [&] {
+        const auto *runtime = doc->session().instanceFor(id);
+        return runtime ? runtime->getParam("1").normalized : -1.;
+    };
+    const auto choose = [&](double value) {
+        using engine::ParamEventKind;
+        return doc->parameterGesture(id, "1", ParamEventKind::Begin, type()) &&
+               doc->parameterGesture(id, "1", ParamEventKind::Value, value) &&
+               doc->parameterGesture(id, "1", ParamEventKind::End, value);
+    };
+    const auto at = [&](bool b, double value) {
+        const auto shown = panel();
+        return shown.id == id && shown.bankB == b && std::abs(type() - value) < 1.e-6;
+    };
+    const auto saved = [&](double real) {
+        SQLite::Statement row(doc->store().db(), "SELECT real_value FROM plugin_params WHERE device_id=? AND param_id='1'");
+        row.bind(1, id);
+        return row.executeStep() && !row.isColumnNull(0) && std::abs(row.getColumn(0).getDouble() - real) < 1.e-6;
+    };
+    const auto marked = [&] {
+        return doc->store().db().execAndGet("SELECT count(*) FROM extensions WHERE key='low_high'").getInt() == 1;
+    };
+    const auto change = [&] { return doc->compareDevice(panel(), DeviceCompare::Switch); };
+    check(choose(.9) && at(false, .9) && change() && choose(.6) && at(true, .6),
+          "SC-480: Vowel in A and Comb in B");
+    check(change() && at(false, .9) && saved(9), "SC-480: switching to A restores Vowel, not NotchLP");
+    check(change() && at(true, .6) && saved(6), "SC-480: switching to B restores Comb, not DJ");
+    check(choose(1.) && at(true, 1.) && marked(), "SC-480: Low + High in B marks the song");
+    check(change() && at(false, .9) && change() && at(true, 1.) && saved(10) && marked(),
+          "SC-480: Low + High comes back in B with its mark");
+    doc.reset();
+    doc = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(doc && at(false, 1.) && marked(), "SC-480: the compared Low + High reopens as saved");
+}
+
 void chainUtilityChannels(const std::filesystem::path &dir) {
     constexpr auto uid = "org.adidaw.builtin.utility";
     if (const auto *info = findBuiltin(uid); !info || !info->available) return;
@@ -11573,6 +11627,7 @@ int main(int argc, char **argv) {
         test::TempDirectory dir("ui_document", "rack-defaults");
         lowHighPreset(dir.path());
         chainFilterTypes(dir.path());
+        compareFilterTypes(dir.path());
         chainUtilityChannels(dir.path());
         rackChainPresets(dir.path());
         trackDefaults(dir.path());
@@ -12945,6 +13000,7 @@ int main(int argc, char **argv) {
     rackChainPresets(temp.path());
     lowHighPreset(temp.path());
     chainFilterTypes(temp.path());
+    compareFilterTypes(temp.path());
     chainUtilityChannels(temp.path());
     deviceDefaultPresets(temp.path());
     songFolderDevicePresets(temp.path());

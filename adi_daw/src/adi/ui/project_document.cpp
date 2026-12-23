@@ -671,11 +671,22 @@ struct ProjectDocument::DeviceBanks final : AppliedObserver {
     std::map<std::int64_t, Switch> switches;
     AppliedSubscription subscription;
 
+    static bool isFilter(const device::DeviceInstance &instance) {
+        return instance.identity().format == "internal" &&
+               instance.identity().uid == "org.adidaw.builtin.auto-filter";
+    }
     static std::shared_ptr<const Values> settings(const rows::Model &model, std::int64_t id,
                                                    const device::DeviceInstance &instance) {
         auto result = std::make_shared<Values>();
-        for (const auto &param : model.pluginParams)
-            if (param.deviceId == id) result->params.emplace(param.paramId, param.normalized);
+        const bool filter = isFilter(instance);
+        for (const auto &param : model.pluginParams) {
+            if (param.deviceId != id) continue;
+            // SC-480. Keep the Type as the device's eleven-choice position.
+            // A row without a real value is on the older ten-choice scale.
+            const auto value = filter && param.paramId == "1" ?
+                std::round(param.real.value_or(param.normalized * 9)) / 10 : param.normalized;
+            result->params.emplace(param.paramId, value);
+        }
         for (const auto &row : model.pluginState)
             if (row.deviceId == id) result->streams.emplace(row.role, Stream{row.hash, row.formatHint, {}});
         // Removing a plugin_state row alone does not unload the playing sample.
@@ -2661,6 +2672,8 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
         OpRequest request;
         request.opType = "device.setParam";
         request.payload = {{"dev", id}, {"param", param->id}, {"norm", next}};
+        if (param->id == "1" && DeviceBanks::isFilter(*instance))
+            request.payload["real"] = std::round(next * 10);
         request.label = label;
         edits.push_back(std::move(request));
     }
