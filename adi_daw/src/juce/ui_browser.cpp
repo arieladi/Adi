@@ -1972,12 +1972,9 @@ int BrowserPanel::getNumRows() { return static_cast<int>(rows_.size()); }
 juce::String BrowserPanel::getNameForRow(int row) {
     if (row >= 0 && row < getNumRows()) {
         const auto &item = rows_[static_cast<std::size_t>(row)];
-        if (item.sourceTrack || item.project)
-            return rowName(item);
-        if (item.folds())
+        if (item.folds() && !item.project && !item.sourceTrack)
             return rowName(item) + (item.folderOpen ? ", expanded" : ", collapsed");
-        if (item.file != nullptr)
-            return juce::String::fromUTF8(item.file->name.c_str());
+        return rowName(item);
     }
     return juce::ListBoxModel::getNameForRow(row);
 }
