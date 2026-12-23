@@ -246,10 +246,30 @@ void liveInputMonitoring() {
         check(off[0]==0 && off[16]==0 && off[17]==f.media[0] && off[48]==f.media[62] &&
               off[49]==0 && off[63]==0, "Off keeps Arrangement PCM and discards hardware even when armed");
         startCapture();
-        check(render(true) == off, "Monitor Off keeps the old clip audible during capture pending R45");
+        const auto capturedOff = render(true);
+        check(std::all_of(capturedOff.begin(), capturedOff.end(), [](double sample) { return sample == 0.; }),
+              "SC-245: Monitor Off silences the old clip and the live input throughout an unpunched take");
         recorder.stop();
-        (void)render(false);
+        check(render(true) == off, "SC-245: stopping the take restores the old clip with Monitor Off");
         checkCapture(64, 0);
+
+        // The old clip spans [17,49). Cross both punch edges inside one callback.
+        change("transport.setPunch", {{"in",true},{"out",true}});
+        startCapture();
+        const auto punchedOff = render(true);
+        bool offExact = true;
+        for (std::size_t channel = 0; channel < 2; ++channel)
+            for (std::size_t frame = 0; frame < 64; ++frame) {
+                const auto i = channel * 64 + frame;
+                const double wanted = frame >= 23 && frame < 39 ? 0. : off[i];
+                offExact = offExact && punchedOff[i] == wanted;
+            }
+        check(offExact && transport.playing() && transport.position() == 64,
+              "SC-245: Monitor Off plays the old clip up to Punch-In and again from Punch-Out, with exact silence between");
+        (void)recorder.poll();
+        (void)renderBlock();
+        checkCapture(16, 23);
+        change("transport.setPunch", {{"in",false},{"out",false}});
         check(f.session.setAudioMonitorInputs({}), "disconnect all runtime inputs");
     }
 }

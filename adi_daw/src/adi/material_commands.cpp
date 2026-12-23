@@ -3,6 +3,10 @@
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/version.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/audio/wav_file.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/clip_modulation.hpp"
+#include <ctime>
 #include <mutex>
 #include "adi/render/admitted_render.hpp"
 #include "adi/sample_defaults.hpp"
@@ -797,6 +801,338 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
     return result;
 }
 
+namespace {
+// SC-185. Keep placement in the clip's native clock. The sample and Warp map
+// always use forward file coordinates, even when playback is reversed.
+using CropTick = std::int64_t;
+struct CropWindow {
+    CropTick first = 0, last = 0, elapsed = 0, offset = 0, span = 0, phase = 0, phaseNs = 0, endNs = 0;
+    CropTick sourceBegin = 0, sourceEnd = 0, sourceTicks = 0;
+    Payload markers = nullptr;
+};
+CropTick cropFrame(std::span<const WarpMarker> map, CropTick tick) {
+    const auto right = std::ranges::lower_bound(map, tick, {}, &WarpMarker::tick);
+    if (right == map.end() || tick < 0) throw std::runtime_error("Crop extends beyond the Warp map.");
+    if (right->tick == tick) return right->sourceFrame;
+    const auto& left = right[-1];
+    const auto fraction = static_cast<double>(tick - left.tick) / static_cast<double>(right->tick - left.tick);
+    return std::llround(std::lerp(static_cast<double>(left.sourceFrame), static_cast<double>(right->sourceFrame), fraction));
+}
+CropWindow cropWindow(const rows::Clip& clip, const rows::AudioClip& audioClip, const edit::TimeMap& time,
+                      std::optional<std::pair<CropTick, CropTick>> range, double rate) {
+    const bool musical = clip.timeBase == 0;
+    const auto pos = musical ? clip.posTicks.value() : clip.posNs.value();
+    const auto end = edit::addTime(pos, musical ? clip.lengthTicks.value() : clip.lengthNs.value());
+    const auto native = [&](CropTick ticks) { return musical ? ticks : time.nanos(ticks); };
+    const auto ticksAt = [&](CropTick point) { return musical ? point : time.ticks(point); };
+    const auto nanosAt = [&](CropTick point) { return musical ? time.nanos(point) : point; };
+    CropWindow w;
+    w.first = range ? std::max(pos, native(range->first)) : pos;
+    w.last = range ? std::min(end, native(range->second)) : end;
+    if (w.first >= w.last || clip.contentOffsetTicks < 0)
+        throw std::runtime_error("Select a playing range inside the clip.");
+    const auto start = ticksAt(w.first);
+    w.span = ticksAt(w.last) - start;
+    w.elapsed = start - ticksAt(pos);
+    w.offset = edit::addTime(clip.contentOffsetTicks, w.elapsed);
+    w.sourceTicks = w.span;
+    if (clip.loopEnabled) {
+        const auto length = clip.loopLenTicks.value_or(0);
+        if (length <= 0 || w.offset < clip.loopStartTicks)
+            throw std::runtime_error("Select a range starting inside the loop.");
+        w.phase = (w.offset - clip.loopStartTicks) % length;
+        w.offset = clip.loopStartTicks;
+        w.sourceTicks = length;
+    }
+    if (audioClip.warpEnabled) {
+        if (!audioClip.warpMarkers) throw std::runtime_error("Crop needs a Warp map.");
+        const auto read = audio::readWarpMap(*audioClip.warpMarkers, static_cast<std::uint64_t>(audioClip.srcLenFrames));
+        if (!read || read.futureLayout) throw std::runtime_error("Cannot crop this Warp map.");
+        const auto limit = read.markers.back().tick;
+        const auto stop = edit::addTime(w.offset, w.sourceTicks);
+        if (stop > limit || (!clip.loopEnabled && stop > clip.endMarkerTicks.value_or(limit)))
+            throw std::runtime_error("Crop extends past the clip's End marker.");
+        const auto from = audioClip.reverse ? limit - stop : w.offset;
+        const auto to = audioClip.reverse ? limit - w.offset : stop;
+        w.sourceBegin = cropFrame(read.markers, from);
+        w.sourceEnd = cropFrame(read.markers, to);
+        std::vector<WarpMarker> markers{{0, 0}};
+        for (const auto& m : read.markers)
+            if (m.tick > from && m.tick < to)
+                markers.push_back({m.sourceFrame - w.sourceBegin, m.tick - from});
+        const auto count = w.sourceEnd - w.sourceBegin;
+        markers.push_back({count, w.sourceTicks});
+        const auto map = audio::writeWarpMap(markers, static_cast<std::uint64_t>(count));
+        if (!map) throw std::runtime_error("The crop would collapse a Warp marker.");
+        const auto* data = reinterpret_cast<const std::uint8_t*>(map.bytes.data());
+        w.markers = Payload::binary(std::vector<std::uint8_t>(data, data + map.bytes.size()));
+    } else {
+        const auto physical = [&](CropTick tick) { return time.duration(ticksAt(pos), tick); };
+        const auto offset = clip.contentOffsetNs ? *clip.contentOffsetNs : physical(clip.contentOffsetTicks);
+        auto from = edit::addTime(offset, nanosAt(w.first) - nanosAt(pos));
+        auto to = edit::addTime(offset, nanosAt(w.last) - nanosAt(pos));
+        if (clip.loopEnabled) {
+            const auto begin = clip.loopBeginNs ? *clip.loopBeginNs : physical(w.offset);
+            const auto finish = clip.loopEndNs ? *clip.loopEndNs : physical(edit::addTime(w.offset, w.sourceTicks));
+            if (finish <= begin || from < begin) throw std::runtime_error("Invalid source loop.");
+            w.phaseNs = (from - begin) % (finish - begin);
+            from = begin;
+            to = finish;
+        }
+        const double speed = audio::pitchedSampleRate(rate, audioClip.transposeSemis);
+        const auto frame = [&](CropTick ns) -> CropTick {
+            const auto value = static_cast<double>(ns) * 1e-9 * speed;
+            if (!std::isfinite(value) || value < 0 || value > 0x1p50)
+                throw std::runtime_error("Invalid source clock.");
+            return std::llround(value);
+        };
+        if (!clip.loopEnabled && clip.sourceEndNs && frame(to) > frame(*clip.sourceEndNs))
+            throw std::runtime_error("Crop extends past the clip's End marker.");
+        w.sourceBegin = audioClip.reverse ? audioClip.srcLenFrames - frame(to) : frame(from);
+        w.sourceEnd = audioClip.reverse ? audioClip.srcLenFrames - frame(from) : frame(to);
+        w.endNs = to - from;
+    }
+    if (w.sourceBegin < 0 || w.sourceEnd <= w.sourceBegin || w.sourceEnd > audioClip.srcLenFrames)
+        throw std::runtime_error("Crop needs a nonempty range inside the sample.");
+    return w;
+}
+fs::path cropDestination(const fs::path& project, const fs::path& source, std::time_t when) {
+    auto folder = project;
+    for (const auto* part : {"Samples", "Processed", "Crop"}) {
+        folder /= part;
+        if (fs::is_symlink(fs::symlink_status(folder)))
+            throw std::runtime_error("The project crop directory is a link.");
+        fs::create_directory(folder);
+        if (fs::canonical(folder) != fs::canonical(project) / folder.lexically_relative(project))
+            throw std::runtime_error("The crop directory is outside the project.");
+    }
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &when) != 0) throw std::runtime_error("Cannot date the cropped sample.");
+#else
+    if (!localtime_r(&when, &local)) throw std::runtime_error("Cannot date the cropped sample.");
+#endif
+    char date[32]{};
+    if (!std::strftime(date, sizeof(date), " [%Y-%m-%d %H%M%S]", &local))
+        throw std::runtime_error("Cannot date the cropped sample.");
+    const auto stem = media::pathUtf8(source.stem()) + date;
+    for (int index = 0; index < 1000; ++index) {
+        const auto name = stem + (index ? " " + std::to_string(index + 1) : "") + ".wav";
+        const auto path = folder / media::pathFromUtf8(name);
+        if (fs::symlink_status(path).type() == fs::file_type::not_found) return path;
+    }
+    throw std::runtime_error("Cannot find a free name for the cropped sample.");
+}
+void writeCrop(audio::WavReader& reader, const fs::path& dest, CropTick from, CropTick count, CropTick stamp, std::stop_token stop) {
+    if (from < 0 || static_cast<std::uint64_t>(edit::addTime(from, count)) > reader.frames())
+        throw std::runtime_error("The selected audio extends beyond its file.");
+    reader.seek(static_cast<std::uint64_t>(from));
+    // Date the derivative so a second crop of identical frames has its own media identity.
+    audio::WavMetadata metadata;
+    metadata.description = "Crop Clip " + std::to_string(stamp);
+    audio::WavWriter writer(dest, reader.sampleRate(), reader.channels(), reader.format(), &metadata);
+    constexpr std::uint32_t block = 8192;
+    std::vector<float> buffer(block * reader.channels());
+    while (count > 0) {
+        if (stop.stop_requested()) throw std::runtime_error("Crop cancelled.");
+        const auto n = static_cast<std::uint32_t>(std::min<CropTick>(count, block));
+        if (reader.read(buffer.data(), n) != n) throw std::runtime_error("The source ended during Crop.");
+        writer.write(buffer.data(), n);
+        count -= n;
+    }
+    writer.close();
+}
+// Linked points use source ticks. Keep the adjacent knots for ramps cut by
+// either edge, sampling the original curve before changing its coordinates.
+void cropLinkedPoints(clip_mod::Envelope& lane, CropTick begin, CropTick length) {
+    const auto end = edit::addTime(begin, length);
+    const auto& points = lane.points;
+    auto first = std::ranges::lower_bound(points, begin, {}, &AutomationPoint::time);
+    auto last = std::ranges::upper_bound(points, end, {}, &AutomationPoint::time);
+    if (first != points.begin() && (first == points.end() || first->time > begin)) --first;
+    if (last != points.end() && (last == points.begin() || last[-1].time < end)) ++last;
+    std::vector<AutomationPoint> kept(first, last);
+    for (auto& point : kept) {
+        const auto tick = std::clamp(point.time, begin, end);
+        if (point.time != tick) point.value = lane.at(static_cast<double>(tick));
+        point.time = tick - begin;
+    }
+    lane.points = std::move(kept);
+}
+void cropModulation(SQLite::Database& db, edit::RowEdits& changes, CropTick id, const CropWindow& w) {
+    auto lanes = clip_mod::read(db, id);
+    if (lanes.empty()) return;
+    if (w.offset < 0 || w.elapsed < 0 || w.sourceTicks <= 0)
+        throw std::runtime_error("Cannot preserve the clip envelopes over this selection.");
+    for (auto& lane : lanes.at(id)) {
+        if (lane.points.empty()) continue;
+        auto row = changes.current("clip_modulation", lane.id).value();
+        if (lane.linked) {
+            cropLinkedPoints(lane, w.offset, w.sourceTicks);
+        } else {
+            // Unlinked lanes advance in song time, even on later audio laps.
+            const auto start = edit::addTime(lane.start, w.elapsed);
+            if (lane.loop) {
+                const auto stop = edit::addTime(lane.loopStart, lane.length);
+                lane.start = start < stop ? start : lane.loopStart + (start - lane.loopStart) % lane.length;
+                lane.end = std::max(lane.end, lane.start + 1);
+            } else if (start < lane.end) {
+                lane.start = start;
+            } else {
+                // The player holds the end value. A stored region must still
+                // have positive duration, even after its last tick has passed.
+                const auto held = lane.at(static_cast<double>(lane.end));
+                lane.start = lane.end - 1;
+                lane.points = {{lane.start, held, 0, 0, 0, 0, lane.points.back().point_id}};
+            }
+            row["start_ticks"] = lane.start;
+            row["end_ticks"] = lane.end;
+        }
+        const auto bytes = writeStream<AutomationPoint>(FourCC::Automation, lane.points);
+        const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
+        row["data"] = Payload::binary(std::vector<std::uint8_t>(data, data + bytes.size()));
+        changes.set("clip_modulation", lane.id, std::move(row));
+    }
+}
+void cropRows(Store& store, MaterialEdit& result, const rows::Clip& clip, const rows::AudioClip& source,
+              const CropWindow& w, CropTick mediaId, CropTick firstFrame) {
+    auto& db = store.db();
+    const auto id = clip.id;
+    const auto frames = w.sourceEnd - w.sourceBegin;
+    edit::RowEdits changes(db);
+    auto core = changes.current("clips", id).value();
+    core[clip.timeBase == 0 ? "pos_ticks" : "pos_ns"] = w.first;
+    core[clip.timeBase == 0 ? "length_ticks" : "length_ns"] = w.last - w.first;
+    core.update({{"content_offset_ticks", w.phase}, {"loop_start_ticks", 0},
+                 {"loop_len_ticks", w.sourceTicks > 0 ? Payload(w.sourceTicks) : Payload(nullptr)}});
+    const bool cutLeft = w.first != (clip.timeBase == 0 ? *clip.posTicks : *clip.posNs);
+    const bool cutRight = w.last != (clip.timeBase == 0 ? edit::addTime(*clip.posTicks, *clip.lengthTicks)
+                                                        : edit::addTime(*clip.posNs, *clip.lengthNs));
+    if (cutLeft) core["fade_in_ticks"] = 0;
+    if (cutRight) core["fade_out_ticks"] = 0;
+    changes.set("clips", id, std::move(core));
+    auto settings = changes.current("audio_clips", id).value();
+    settings.update({{"media_id", mediaId}, {"src_start_frames", 0}, {"src_len_frames", frames},
+                     {"warp_markers", w.markers}});
+    changes.set("audio_clips", id, std::move(settings));
+    auto clocks = changes.current("clip_playback_details", id);
+    if (!clocks && !source.warpEnabled) clocks = edit::defaultRow(db, "clip_playback_details", {{"clip_id", id}});
+    if (clocks) {
+        clocks->update({{"content_offset_ns", nullptr}, {"source_end_ns", nullptr}, {"loop_begin_ns", nullptr},
+                        {"loop_end_ns", nullptr}, {"in_begin_ns", nullptr}, {"in_end_ns", nullptr},
+                        {"out_begin_ns", nullptr}, {"out_end_ns", nullptr}});
+        if (!source.warpEnabled) {
+            clocks->update({{"content_offset_ns", w.phaseNs}, {"source_end_ns", w.endNs}});
+            if (clip.loopEnabled) clocks->update({{"loop_begin_ns", 0}, {"loop_end_ns", w.endNs}});
+        }
+        changes.set("clip_playback_details", id, std::move(*clocks));
+    }
+    if (auto props = changes.current("clip_properties", id)) {
+        (*props)["end_marker_ticks"] = w.sourceTicks;
+        changes.set("clip_properties", id, std::move(*props));
+    }
+    if (changes.current("clip_warp_fade_domains", id))
+        changes.set("clip_warp_fade_domains", id, std::nullopt);
+    if (db.tableExists("clip_beat_origins")) {
+        if (auto origin = changes.current("clip_beat_origins", id)) {
+            const auto at = origin->at("origin_ticks").get<CropTick>();
+            (*origin)["origin_ticks"] = std::clamp<CropTick>(at - w.offset, 0, w.sourceTicks);
+            changes.set("clip_beat_origins", id, std::move(*origin));
+        }
+    }
+    cropModulation(db, changes, id, w);
+    OpRequest crop;
+    crop.opType = "arranger.splice";
+    crop.targetKind = "clip";
+    crop.targetId = id;
+    crop.payload = {{"id", id}, {"changes", changes.changes()}};
+    result.edit.requests.push_back(std::move(crop));
+    if (db.tableExists(clip_volume::kTable)) {
+        const auto envelope = clip_volume::read(store, id);
+        if (!envelope.empty()) {
+            const auto original = static_cast<double>(firstFrame);
+            const auto length = static_cast<double>(frames);
+            const auto copied = clip_volume::copy(envelope, {original, original + length, 1}, {0, length, 1},
+                                                  clip_volume::CopyMode::FromStart);
+            result.edit.requests.push_back(clip_volume::set(id, copied.points));
+        }
+    }
+}
+} // namespace
+MaterialEdit prepareAudioCrop(Store& store, std::int64_t clipId,
+                              std::optional<std::pair<std::int64_t, std::int64_t>> range, std::stop_token stop) {
+    if (audio::onAudioThread) return {};
+    MaterialEdit result;
+    try {
+        if (stop.stop_requested()) throw std::runtime_error("Crop cancelled.");
+        auto& db = store.db();
+        std::optional<SQLite::Transaction> read;
+        if (sqlite3_get_autocommit(db.getHandle()) != 0) read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
+        const auto* name = sqlite3_db_filename(db.getHandle(), "main");
+        if (!name || !*name) throw std::runtime_error("Save the project before cropping.");
+        result.edit.sourceFile = name;
+        result.edit.options.expectHead.emplace(OpJournal(store).headSeq());
+        const auto model = rows::readModel(store);
+        const auto clip = std::ranges::find(model.clips, clipId, &rows::Clip::id);
+        const auto source = std::ranges::find(model.audioClips, clipId, &rows::AudioClip::clipId);
+        const auto aliases = [clipId](const auto& list) {
+            return std::ranges::find(list, std::optional{clipId}, &rows::Clip::aliasOf) != list.end();
+        };
+        if (clip == model.clips.end() || clip->kind != "audio" || clip->aliasOf || source == model.audioClips.end() ||
+            source->srcLenFrames <= 0 || source->srcStartFrames < 0 || aliases(model.clips) || aliases(model.slotClips))
+            throw std::runtime_error("Choose one independent audio clip with its own sample.");
+        const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
+        if (track == model.tracks.end() || track->frozen) throw std::runtime_error("Unfreeze the track before cropping.");
+        for (const auto& [group, members] : freeze::groups(db))
+            if (group == clip->trackId || std::ranges::find(members, clip->trackId, &freeze::GroupMember::id) != members.end())
+                throw std::runtime_error("Unfreeze the group before cropping.");
+        const auto original = media::mediaRow(db, source->mediaId);
+        const auto hash = original.at("hash_blake3").get<std::string>();
+        const auto pitch = readClipPitchEdits(store, clipId);
+        if (pitch.blocksSource(hash) || (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty()))
+            throw std::runtime_error("Finish or remove the clip's pitch edits before cropping.");
+        std::string error;
+        const auto folder = media::projectFolder(store);
+        const auto resolved = media::resolveMedia(folder, original, error, stop);
+        if (resolved.empty()) throw std::runtime_error(error.empty() ? "The original audio is unavailable." : error);
+        const auto input = fs::canonical(resolved);
+        std::error_code ec;
+        const auto revision = media::readFileRevision(input, ec);
+        if (!revision) throw std::runtime_error("Cannot verify the source audio.");
+        audio::WavReader reader(audio::playableFile(input));
+        const auto w = cropWindow(*clip, *source, edit::TimeMap(db), range, reader.sampleRate());
+        const auto from = edit::addTime(source->srcStartFrames, w.sourceBegin);
+        const auto count = w.sourceEnd - w.sourceBegin;
+        const auto now = std::chrono::system_clock::now();
+        const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        auto files = stage(folder);
+        files->target = cropDestination(folder, resolved, std::chrono::system_clock::to_time_t(now));
+        files->staged = files->directory / files->target.filename();
+        files->stop = stop;
+        writeCrop(reader, files->staged, from, count, stamp, stop);
+        OpRequest add;
+        const auto imported = media::prepareImport(store, files->staged, RowIds(db).next("media_files"), stamp, add, nullptr, stop);
+        if (!imported.ok || imported.existing || !imported.audio || imported.audio->frames != count || add.opType != "media.import")
+            throw std::runtime_error(imported.error.empty() ? "Cannot import the cropped sample." : imported.error);
+        files->hash = add.payload.at("row").at("hash_blake3").get<std::string>();
+        paths(add, store, files->target);
+        result.files.push_back(files);
+        result.edit.requests.push_back(std::move(add));
+        cropRows(store, result, *clip, *source, w, imported.mediaId, from);
+        for (auto& request : result.edit.requests) request.label = "Crop Clip";
+        result.edit.options.beforeCommit = [original, resolved, input, hash, captured = *revision, id = source->mediaId, stop]
+            (SQLite::Database& target, std::int64_t, std::string& why) {
+                if (media::mediaRow(target, id) == original && matchesFadeInput(resolved, input, captured, hash, stop)) return true;
+                why = "The original sample changed during Crop.";
+                return false;
+            };
+        result.edit.ok = true;
+    } catch (const std::exception& ex) {
+        result = {};
+        result.edit.error = ex.what();
+    }
+    return result;
+}
 MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::int64_t mediaId,
                                        std::int64_t importedUtc, std::stop_token stop) {
     return prepareWriteFadesIntoAudio(store, {clipId, mediaId, importedUtc, std::nullopt, stop});

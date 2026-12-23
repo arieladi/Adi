@@ -303,20 +303,18 @@ inline TrackEdit enableSend(const engine::Snapshot &snapshot, std::int64_t sourc
     }
     return silentSend(snapshot, source, destination, on, label);
 }
-// Live's Enable All Sends (§18.4: "right-click on a Return track's Send knob and select Enable Send or
-// Enable All Sends"): every send of the return `source` switched on, to each return, itself included,
-// as one batch; a new row for each that has none, fully down, the rows' ids consecutive from the
-// snapshot's highest. Refused, with the reason, when the new rows do not all fit below INT64_MAX.
-inline TrackEdit enableAllSends(const engine::Snapshot &snapshot, std::int64_t source, const std::vector<std::int64_t> &returns) {
+// Enable or disable all sends as one edit. Allocate missing silent routes only
+// when their implicit state must change, reserving every ID before the first op.
+inline TrackEdit enableAllSends(const engine::Snapshot &snapshot, std::int64_t source,
+                                const std::vector<std::int64_t> &returns, bool on = true) {
     using namespace send_edits_detail;
-    constexpr const char *label = "Enable All Sends";
+    const char *label = on ? "Enable All Sends" : "Disable All Sends";
     TrackEdit edit;
     const auto &sends = snapshot.sends;
-    // A send needs a new row only when it reads off without one, as a return's does; a track's reads on.
     const bool missingOn = readsOn(snapshot, source, nullptr);
     std::int64_t rows = 0;
     for (const auto destination : returns)
-        if (!missingOn && findSend(sends, source, destination) == nullptr)
+        if (missingOn != on && findSend(sends, source, destination) == nullptr)
             ++rows;
     auto id = rows > 0 ? newIds(snapshot, rows) : 0;
     if (rows > 0 && id == 0) {
@@ -326,21 +324,23 @@ inline TrackEdit enableAllSends(const engine::Snapshot &snapshot, std::int64_t s
     for (const auto destination : returns) {
         const auto *s = findSend(sends, source, destination);
         if (s != nullptr) {
-            if (!s->enabled)
-                edit.ops.push_back(track_edits_detail::op("routing.setEnabled", {{"id", s->id}, {"enabled", true}}, label));
+            if (s->enabled != on)
+                edit.ops.push_back(track_edits_detail::op("routing.setEnabled", {{"id", s->id}, {"enabled", on}}, label));
             continue;
         }
-        if (missingOn)
+        if (missingOn == on)
             continue;
         edit.ops.push_back(connect(id, source, destination, label));
         follow(edit, snapshot.findTrack(destination), id, label);
         edit.ops.push_back(track_edits_detail::op("routing.setGain", {{"id", id}, {"db", kSendSilenceDb}}, label));
+        if (!on)
+            edit.ops.push_back(track_edits_detail::op("routing.setEnabled", {{"id", id}, {"enabled", false}}, label));
         // The next row's id; none past the last row, whose id may be INT64_MAX itself (DF-W35 (b)).
         if (--rows > 0)
             ++id;
     }
     if (edit.ops.empty())
-        edit.refusal = "Every send of this return is on already.";
+        edit.refusal = on ? "Every send of this return is on already." : "Every send is off already.";
     return edit;
 }
 // Live's sends to a new return (manual 18.4; ADR-0203 d3: a knob per return on every track, fully down
