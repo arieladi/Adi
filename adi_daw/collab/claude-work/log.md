@@ -4,6 +4,45 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 03:31 UTC · Job 5, branch 5 of 9: fix-rack-zone-levels
+
+**Branch:** `claude-work/fix-rack-zone-levels` at `da8036b38`, made from `codex/rack-zone-levels` at `75ec96a91`.
+
+**Merged:** main at `f58441b75` (merge `2be5d99e8`). There were no conflicts. The checker confirmed with `git merge-tree` that the merge tree is the automatic one, with no hand changes.
+
+**Fixed (Medium):** in an Audio Effect Rack, stepping the chain selector one value out of a fade edge cut the chain at once instead of ramping it over 5 ms, which is a click.
+- `rack_gate.hpp:46-48,53,153`: the gate keeps a separate `audioOpen_`. It is set to "open, or enabled with the selector beyond a fade side".
+  - Audio is nulled only when `audioOpen_` is false, so the strip's 5 ms ramp silences the chain.
+  - Notes are still admitted on `open_`, so no new note starts outside the zone.
+- `rack_zones.hpp:58-63`: a new `rack::beyondFade(zone, value)`. `session.cpp:854` now calls it in place of the same inline test, so the gate and the strip's `audible=false` share one rule.
+- **Test:** `testRackSelectorLeavesFade` in `test_session.cpp`.
+  - Setup: zone 40/41 to 80/100, a steady source, 256-frame blocks. The selector steps 41 → 40 → 39, with a refresh after each step.
+  - It checks unity inside the zone, the first quarter-sine step at the edge, and a ramp out over 240 samples instead of a cut.
+- **Without the fix** (`audioOpen_ = open_`): 421 checks, 1 failure ("leaving the fade edge ramps the chain out ... instead of cutting it"). A temporary print showed 0 at samples 0 and 100. With the fix: 0.176 then 0.102.
+
+**Second check:** passed, no problem.
+- It repeated the failure without the fix.
+- With a probe it also tried leaving the high fade (100 → 101), jumping from unity straight out (60 → 39) and coming back in (0 → 60). All three ramp: 426 checks, 0 failures. The probe was removed.
+
+**Built** (GCC Debug, -Werror, ninja -j2), on the final tree:
+- adi_core, plus the suites session, device_ops, mixer, gesture_playback, midi_clock_continuity, render_queue, ui_document, ui_shell and track_delete.
+
+**Ran:**
+- Those 9 suites, 9/9 pass. adi_session_tests run 4 more times: 421/0 each time.
+- All six validators pass.
+
+**Not run:**
+- A full build of every target stopped at 35/789 because the shared disk filled, so the other `adi_session_*` suites were not rebuilt or run.
+- No MSVC, Apple clang or Windows build.
+
+**Wrong findings:** none.
+
+**New fault, not fixed and older than this branch:**
+- `session.cpp:854` also sets `audible=false` for a stored zone that cannot be read, while the gate closes its audio at the same moment.
+- So a chain whose stored zone bytes are corrupt cuts rather than ramps. This only happens with damaged saved data.
+
+For win: fixes ready: claude-work/fix-rack-zone-levels at da8036b38 (on codex/rack-zone-levels at 75ec96a91)
+
 ## 2026-12-23 03:24 UTC · Job 5, branch 4 of 9: fix-rack-auto-select
 
 **Branch:** `claude-work/fix-rack-auto-select` at `2f7b436f5`, made from `codex/rack-auto-select` at `749b5b243`.
