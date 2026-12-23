@@ -4,6 +4,48 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 03:23 UTC · Job 5, branch 3 of 9: fix-filter-low-high
+
+**Branch:** `claude-work/fix-filter-low-high` at `5cdf7da5b`, made from `codex/filter-low-high` at `520e67581`.
+
+**Merged:** main at `f58441b75` (merge `ee11c54a7`). One conflict, on the `main()` line of `test_builtin_devices.cpp`:
+- The branch's `lowHighMarker()` and main's `unusedUtilityReference()` (DF-E129) are both kept, in source order.
+- Every other file merged without conflicts.
+
+**Fixed (High):** Device Compare (A/B) moved the Auto Filter Type one step and saved the wrong Type: Vowel came back as NotchLP, Comb as DJ, and Low + High as Vowel. Commit `1e03215c3`.
+- `DeviceBanks::settings` (`project_document.cpp:674-689`) now keeps the Type at its eleven-choice position, round(real) / 10.
+  - A row with no real value falls back to the older ten-choice reading, round(norm × 9) / 10, as `session.cpp` does on reload.
+- `compareDevice` (`project_document.cpp:2675-2676`) now also sends `real` for the Type, as `appendDevicePreset` does.
+- **Test:** `compareFilterTypes` in `test_ui_document.cpp`, run in `--rack-defaults-only` and the full run. It checks:
+  - Vowel and Comb come back in A and B;
+  - Low + High comes back with its mark;
+  - the compared Low + High reopens as saved.
+- **Without the fix:** with the `compareDevice` change removed, 4 of 49 checks fail. A probe printed Type 0.8 where 0.9 was wanted, which is the one-step shift.
+
+**Second check:** it confirmed the 4 failures, then found that the `settings` change had no test. A Type row from an older song (norm 1.0, no real value) is Vowel, and without that change it came back from Compare as Low + High; no test exercised this.
+
+**Repair (`5cdf7da5b`, test only):** `compareFilterTypes` now also stores Vowel as an older song does, reopens, compares and checks that Vowel is kept. With the `settings` change removed: 54 checks, 1 failure. With it: 54 checks, 0 failures. I read the repair diff (one test file, +22/−1); no third agent checked it.
+
+**Built** (GCC Debug, -Werror, ninja -j2):
+- Every object file in the build graph on the merge, with no failures.
+- On the fix: `adi_app` (ADI), `adi_tool`, and 12 suites: auto_filter, auto_filter_pd, builtin_devices, ui_document, ui_shell, store, device_presets, automation_lanes, param_automation, automation_snapshot, edit_rows and automation_splice_store.
+
+**Ran:**
+- On the fix: those 12 suites, 12/12 pass.
+- On the repair: ui_document (1925 checks, 0 failures), ui_shell and auto_filter pass.
+- All six validators pass.
+
+**Not run:**
+- The other test executables, which were not linked for lack of disk space.
+- The 9 other suites on the repair head, where only the test file changed.
+- The merge state on its own, which was only compiled and linked.
+- No MSVC, Apple clang or Windows build.
+- The preset-in-an-older-build item is still yours to rule on; its code is unchanged.
+
+**Wrong findings:** none. **New faults:** none.
+
+For win: fixes ready: claude-work/fix-filter-low-high at 5cdf7da5b (on codex/filter-low-high at 520e67581)
+
 ## 2026-12-23 01:21 UTC · Job 5, branch 2 of 9: fix-strip-readouts
 
 **Branch:** `claude-work/fix-strip-readouts` at `1eef625b7`, made from `codex/strip-readouts` at `a09018e62`.
