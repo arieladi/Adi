@@ -4,6 +4,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <future>
 #include "adi/groove.hpp"
+#include "ui_groove_file.hpp"
 #include "ui_browser_tag_groups.hpp"
 #include "adi/engine/scala_import.hpp"
 #include "adi/row_ids.hpp"
@@ -1530,6 +1531,12 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
         }
     }
     refillRows();
+    if (!root_.grooves.available) {
+        // Places and searches share the library snapshot with songs that can import grooves.
+        const auto isGroove = [](const LibraryFile *file) { return file && file->kind == LibraryFile::Kind::Groove; };
+        std::erase_if(rows_, [&](const Row &row) { return isGroove(row.file); });
+        std::erase_if(shown_, isGroove);
+    }
     filterRows();
     sortRows();
     expandProjects();
@@ -1612,6 +1619,17 @@ void BrowserPanel::refillRows() {
         append(groove::swings());
         try { append(groove::read(root_.editStore().db()).patterns); }
         catch (const std::exception& ex) { root_.say(ex.what()); }
+        if (library_ && !root_.grooves.swapping()) {
+            std::vector<const LibraryFile *> files;
+            library_->appendFiles(LibraryQuery{search.getText().toStdString()}, nullptr, files);
+            for (const auto *file : files) {
+                if (file->kind != LibraryFile::Kind::Groove) continue;
+                Row row;
+                row.file = file;
+                rows_.push_back(std::move(row));
+                shown_.push_back(file);
+            }
+        }
         return;
     }
     const bool swappingDevices = hotSwap_ && !hotSwap_->samples;
@@ -1704,8 +1722,7 @@ void BrowserPanel::refillRows() {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
         if (swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role))
             return false;
-        const bool ownMatch = all && &d != &kDrumRackInfo
-                            ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
+        const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
         if (!ownMatch && presets.empty())
             return false;
@@ -1754,8 +1771,6 @@ void BrowserPanel::refillRows() {
     for (const auto &[glyph, category] : {std::pair{Instruments, "Instruments"}, std::pair{MidiFx, "MIDI Effects"}}) {
         if (!swappingDevices && !all && chosen.glyph != glyph) continue;
         std::vector<const BuiltinInfo *> in;
-        if (drumRackAvailable_ && !hotSwap_ && glyph == Instruments)
-            in.push_back(&kDrumRackInfo);
         for (const auto &d : browserCatalog())
             if (d.category == category)
                 in.push_back(&d);
@@ -2030,6 +2045,8 @@ juce::String BrowserPanel::columnText(const Row &row, Column column) const {
             return {};
         if (file->kind == LibraryFile::Kind::Tuning)
             return "Tuning";
+        if (file->kind == LibraryFile::Kind::Groove)
+            return "Groove";
         if (file->kind == LibraryFile::Kind::Midi)
             return kKindMidi;
         if (file->kind == LibraryFile::Kind::Project)
@@ -2182,6 +2199,8 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
         glyph = Tunings;
     else if (r.file->kind == LibraryFile::Kind::Midi)
         glyph = Sounds;
+    else if (r.file->kind == LibraryFile::Kind::Groove)
+        glyph = Grooves;
     icon(g, glyph,
          juce::Rectangle<float>(6.f + static_cast<float>(indent), (static_cast<float>(height) - 13.f) / 2.f, 13.f, 13.f));
     // An entry this build cannot load is dimmed (its reason is said when it is chosen).
@@ -2275,7 +2294,7 @@ bool BrowserPanel::loadDroppedDevice(const juce::DragAndDropTarget::SourceDetail
     if (const auto uid = droppedDevice(details.description); !uid.empty())
         return root_.insertDevice(uid, track, before);
     if (const auto *plugin = draggedPlugin(details))
-        return loadPluginEntry(*plugin, track, before);
+        return loadPluginEntry(*plugin, {track, before});
     return false;
 }
 std::string BrowserPanel::pluginWaits(const PluginEntry &p) {
@@ -2323,7 +2342,8 @@ void BrowserPanel::setPluginScan(const PluginScan &scan) {
     if (!hotSwap_ && (began || ended))
         root_.say(pluginScanStatusLine(pluginScan_));
 }
-bool BrowserPanel::loadPluginEntry(const PluginEntry &p, std::int64_t track, std::optional<std::int64_t> before) {
+bool BrowserPanel::loadPluginEntry(const PluginEntry &p, DeviceLoadTarget destination) {
+    const auto track = destination.track;
     if (!root_.loadPlugin) {
         root_.say(pluginWaits(p));
         return false;
@@ -2339,7 +2359,7 @@ bool BrowserPanel::loadPluginEntry(const PluginEntry &p, std::int64_t track, std
     const bool midi = target && (target->kind == "midi" || target->kind == "instrument");
     const auto ref = pluginReference(p, midi);
     const bool guessed = p.kind == PluginEntry::Kind::Unknown;
-    return root_.loadDeviceWithStatus(p.name, [&] { return root_.loadPlugin(ref, track, before, guessed); });
+    return root_.loadDeviceWithStatus(p.name, [&] { return root_.loadPlugin(ref, destination, guessed); });
 }
 bool BrowserPanel::loadHotSwap(const Row &row) {
     if (!row.heading.isEmpty())
@@ -2399,6 +2419,20 @@ bool BrowserPanel::load(int row) {
             open(file);
             return true;
         }
+        if (entry.file->kind == LibraryFile::Kind::Groove) {
+            if (!root_.grooves.available) {
+                root_.say("This project version cannot store grooves.");
+                return false;
+            }
+            try {
+                const auto pattern = readGrooveFile(entry.file->path);
+                const auto key = groove::read(root_.editStore().db()).nextId();
+                return root_.submitEdit("groove.set", groove::edit(key, pattern), "Import Groove");
+            } catch (const std::exception &error) {
+                root_.say(error.what());
+                return false;
+            }
+        }
         if (entry.file->kind == LibraryFile::Kind::Midi) {
             const auto path = media::pathUtf8(entry.file->path);
             const auto name = media::pathUtf8(entry.file->path.stem());
@@ -2419,19 +2453,23 @@ bool BrowserPanel::load(int row) {
     }
     const bool instrument = entry.plugin ? entry.plugin->kind == PluginEntry::Kind::Instrument
                                          : entry.device && entry.device->instrument;
-    // R50 decides whether a double-click on a known instrument with an audio track chosen creates a MIDI track.
-    constexpr bool kNewMidiTrackWhenAudioSelected = false;
-    if constexpr (kNewMidiTrackWhenAudioSelected) {
-        if (const auto *target = root_.reader().findTrack(track); instrument && target && target->kind == "audio")
-            track = 0;
-    }
+    // SC-287: a known instrument activated with audio selected goes after the last regular track.
+    const auto *selected = root_.reader().findTrack(track);
+    const bool newInstrumentTrack = instrument && selected && selected->kind == "audio";
+    if (newInstrumentTrack)
+        track = 0;
     const auto before = track != 0 ? root_.devices.insertPoint() : std::nullopt;
+    const auto finish = [safe = juce::Component::SafePointer<AdiRootComponent>(&root_), newInstrumentTrack](bool ok) {
+        if (ok && newInstrumentTrack && safe)
+            safe->showDeviceView();
+        return ok;
+    };
     if (const auto *p = entry.plugin) {
         if (track == 0 && !instrument && root_.loadPlugin) {
             root_.say("Select a track to load " + p->name + " onto.");
             return false;
         }
-        return loadPluginEntry(*p, track, before);
+        return finish(loadPluginEntry(*p, {track, before, newInstrumentTrack}));
     }
     if (entry.device == nullptr)
         return false;
@@ -2445,7 +2483,7 @@ bool BrowserPanel::load(int row) {
         root_.say("Select a track to load " + std::string(d.name) + " onto.");
         return false;
     }
-    return root_.insertDevice(std::string(d.uid), track, before);
+    return finish(root_.insertDevice(std::string(d.uid), track, before, newInstrumentTrack));
 }
 bool BrowserPanel::toggleFolder(int row) {
     const auto &entry = rows_[static_cast<std::size_t>(row)];

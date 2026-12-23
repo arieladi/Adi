@@ -446,7 +446,7 @@ StackTab::StackTab(AdiRootComponent &r) : root(r), state_(std::make_unique<State
     rowSize.setTooltip("Set the resting channel height and how many rows fit on screen.");
     rowSize.setSliderStyle(juce::Slider::LinearHorizontal);
     rowSize.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    rowSize.setRange(model().constants().baseMin, model().constants().baseMax, 1);
+    setSliderRange(rowSize, model().constants().baseMin, model().constants().baseMax, 1);
     rowSize.enableValueEdits(model().constants().baseDefault);
     rowSize.setInputSettingsSource([this]() -> const settings::AppSettings & { return root.commandSettings(); });
     rowSize.setValue(model().windowView().baseHeight, juce::dontSendNotification);
@@ -620,7 +620,7 @@ void StackTab::frameAt(const SnapshotReader &reader, stack::TimeMs time) {
         state_->appliedDensity = density;
         effects(model().setChannelDensity(density, root.state().mixStackBaseHeight, time), false);
         if (!alive) return;
-        rowSize.setRange(model().constants().baseMin, model().constants().baseMax, 1);
+        setSliderRange(rowSize, model().constants().baseMin, model().constants().baseMax, 1);
         rowSize.setValue(model().windowView().baseHeight, juce::dontSendNotification);
         resized();
         if (!alive) return;
@@ -917,7 +917,7 @@ juce::PopupMenu StackTab::rowAddMenu(stack::RowRef row) {
         if (item.isEnabled) {
             item.action = [safe, row, chooseCurrent, ref, guessed] {
                 if (chooseCurrent() && safe->root.loadPlugin)
-                    safe->root.loadPlugin(ref, row.track, std::nullopt, guessed);
+                    safe->root.loadPlugin(ref, {row.track, std::nullopt}, guessed);
             };
         }
         menu.addItem(std::move(item));

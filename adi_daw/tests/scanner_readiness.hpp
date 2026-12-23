@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace adi::test {
@@ -62,7 +63,8 @@ inline bool scannerReadinessContracts() {
                  {{"metadata_plugins",found.plugins.size()},{"parent_libraries",loader.clap().libraryCount()},
                   {"loader_requests",loader.stats().requests},{"child_module_inits",discovered.child},{"parent_module_inits",discovered.parent}}))return finish(false);
         // Subsequent runtime work must succeed without consulting discovery.
-        if(!fs::remove(config.executable)){receipt["error"]="cannot remove owned scanner";return finish(false);}
+        std::error_code removal;
+        if(!removeFinishedFile(config.executable,removal)){receipt["error"]="cannot remove owned scanner: "+removal.message();return finish(false);}
         rows::PluginRef ref;ref.format="clap";ref.uid="org.adi.catalogue.runtime";ref.pathHint=canonical;
         engine::DeviceRequest request;request.ref=&ref;request.sampleRate=48000;request.maxFrames=64;request.channels=2;
         auto instance=loader.fn()(request,error);

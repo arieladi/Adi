@@ -1225,6 +1225,13 @@ configured the panel, and it shows exactly its `device_panel_params` rows in
 longer declares, shows it as missing, and does not drop the row. A file older
 than 1.5 has no panels: every device shows the default.
 
+**Hosted X-Y assignments (SC-326, staged for 1.46).** The optional
+`device_panel_axes` row belongs to the device. Its `x_param_id` and
+`y_param_id` name different plug-in parameters by ID. NULL leaves that
+axis unassigned. With neither axis assigned there is no row. Assigning
+an axis on the default panel leaves that panel at its default. Choosing
+a temporary parameter adds it to the configured list in the same edit.
+
 ---
 
 ## 8. Layer 3 — session state, and the op log

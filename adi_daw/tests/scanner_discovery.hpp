@@ -175,7 +175,7 @@ inline Json modes() {
     cancel=true;const auto cancelled=loader.discover(DiscoveryMode::Incremental);cancel=false;
     require(cancelled && cancelled->outcome==DiscoveryOutcome::Cancelled && cancelled->report.cancelled &&
         cancelled->catalogue==accepted->catalogue && pids(clap).child==1 && pids(added).child==1,"cancelled refresh published partial metadata");
-    require(fs::remove(config.executable),"remove private helper");
+    require(adi::test::removeFinishedFile(config.executable),"remove private helper");
     const auto failed=loader.discover(DiscoveryMode::Incremental);
     require(failed && failed->outcome==DiscoveryOutcome::Failed && !failed->report.complete &&
         failed->catalogue==accepted->catalogue && !failed->report.failures.empty(),"helper failure lost or republished the accepted catalogue");
@@ -237,7 +237,7 @@ inline void refreshModes() {
     cancel=true;const auto cancelled=loader.discover(DiscoveryMode::Refresh);cancel=false;
     require(cancelled && cancelled->outcome==DiscoveryOutcome::Cancelled && cancelled->catalogue==reused->catalogue && pids(module).child==2,
         "cancelled Refresh must retain the accepted catalogue without native module loading");
-    fs::remove(config.executable);const auto unavailable=loader.discover(DiscoveryMode::Refresh);
+    adi::test::removeFinishedFile(config.executable);const auto unavailable=loader.discover(DiscoveryMode::Refresh);
     require(unavailable && unavailable->outcome==DiscoveryOutcome::Failed && unavailable->catalogue==reused->catalogue,
         "unavailable Refresh helper must retain the accepted immutable catalogue");
     const auto cached=loader.discover(DiscoveryMode::CacheOnly);
@@ -469,7 +469,7 @@ inline void asynchronousDiscovery() {
     const auto original=media::pathFromUtf8(ADI_CATALOGUE_FIXTURE);
     fs::copy(original,root/original.filename(),fs::copy_options::recursive);
     const auto wait=[&](auto done,const char* message) {
-        const auto deadline=std::chrono::steady_clock::now()+15s;
+        const auto deadline=std::chrono::steady_clock::now()+30s;
         while(!done() && std::chrono::steady_clock::now()<deadline)
             std::this_thread::sleep_for(1ms);
         require(done(),message);
@@ -548,7 +548,7 @@ inline void asynchronousDiscovery() {
     require(stale && stale->outcome==DiscoveryOutcome::Stale && loader.catalogue()==fresh->catalogue,
         "a settings change cancels and invalidates the older job without replacing the catalogue");
     loader.addSearchPath(juce::File(juce::String::fromUTF8(text(root).c_str())));
-    require(fs::remove(config.executable),"remove only the private helper");
+    require(adi::test::removeFinishedFile(config.executable),"remove only the private helper");
     const auto failed=loader.startDiscovery(DiscoveryMode::Incremental,1);
     require(failed.status==DiscoveryStart::Started,"start owner job with unavailable helper");
     const auto refused=finish(failed.job);

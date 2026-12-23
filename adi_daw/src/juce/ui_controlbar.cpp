@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_controlbar.hpp"
 #include "adi/ui/cue_edits.hpp"
+#include "adi/ui/clip_edits.hpp"
+#include "adi/ui/scales.hpp"
 #include "ui_look.hpp"
 #include "ui_shell.hpp"
 #include "ui_value_entry.hpp"
@@ -68,7 +70,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
         slider_.setTitle(title);
         slider_.setSliderStyle(juce::Slider::LinearHorizontal);
         slider_.setTextBoxStyle(juce::Slider::TextBoxRight, true, 60, 22);
-        slider_.setRange(floor_, ceiling_, .01);
+        setSliderRange(slider_, floor_, ceiling_, .01);
         slider_.setSkewFactor(2.27);
         slider_.setSliderSnapsToMousePosition(false);
         slider_.enableValueEdits(0., 1.);
@@ -181,7 +183,7 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
             entry_.selectAll();
             return;
         }
-        const double value = std::clamp(*db, floor_, ceiling_);
+        const double value = slider_.getNormalisableRange().snapToLegalValue(*db);
         if (!write_(value, true)) {
             entry_.selectAll();
             return;
@@ -206,6 +208,10 @@ void paintGlyph(juce::Graphics &g, G kind, juce::Rectangle<float> r, juce::Colou
     const float s = std::min(r.getWidth(), r.getHeight());
     juce::Path p;
     switch (kind) {
+    case G::Scale:
+        for (int i = 0; i < 3; ++i)
+            g.fillRect(cx - 6.f + static_cast<float>(i) * 4.f, cy + 2.f - static_cast<float>(i) * 4.f, 5.f, 3.f);
+        break;
     case G::Play:
         p.addTriangle(cx - s * 0.32f, cy - s * 0.4f, cx + s * 0.4f, cy, cx - s * 0.32f,
                       cy + s * 0.4f);
@@ -363,7 +369,7 @@ void BarItem::mouseUp(const juce::MouseEvent &event) {
 void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
     auto r = getLocalBounds().toFloat();
     if (boxed) {
-        auto fill = getToggleState() ? look::accent : look::field;
+        auto fill = getToggleState() ? (glyph == Glyph::Scale ? look::scaleColour() : look::accent) : look::field;
         if (pausedFollow && getToggleState())
             fill = fill.darker(.3f);
         if (down)
@@ -429,7 +435,7 @@ BarValue::BarValue(const juce::String &value, char separator, int parts, bool wh
     setSliderStyle(juce::Slider::RotaryVerticalDrag);
     setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     // A tempo drag steps by one BPM every three pixels, including over the decimals.
-    setRange(-2048., 2048., wholeBpmDrag ? 1. : .001);
+    setSliderRange(*this, -2048., 2048., wholeBpmDrag ? 1. : .001);
     setMouseDragSensitivity(wholeBpmDrag ? 3 * 4096 : 16384);
     setSliderSnapsToMousePosition(false);
     setScrollWheelEnabled(false);
@@ -624,6 +630,9 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
                                        "at the play location. Click to type a signature such as 3/4."},
         {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In, Metronome level and Cue Volume."},
         {&quantize, "Quantization Menu", "Unavailable until Session View can launch clips.", false},
+        {&scaleMode, "Scale Mode", "Show or set the scale of selected MIDI clips and the scale for new clips."},
+        {&scaleRoot, "Scale Root", "Choose the root note of the scale."},
+        {&scaleName, "Scale Name", "Choose the scale for selected and new MIDI clips."},
         {&undo, "Undo", "Nothing to Undo"},
         {&redo, "Redo", "Nothing to Redo"},
         {&follow, "Follow", "The arrangement follows the playhead while it plays. An edit, a "
@@ -702,6 +711,9 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     redo.onClick = [this] { root_.command(AppCommands::Redo); };
     play.onClick = [this] { root_.command(AppCommands::PlayStop); };
     stop.onClick = [this] { root_.command(AppCommands::Stop); };
+    scaleMode.onClick = [this] { changeScale(!scaleMode.getToggleState(), shownRoot_, shownScale_); };
+    scaleRoot.onClick = [this] { scaleMenu(true).showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&scaleRoot)); };
+    scaleName.onClick = [this] { scaleMenu(false).showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&scaleName)); };
     follow.onClick = [this] { root_.command(AppCommands::Follow); };
     arrangementPage.workspaceSegment = mix.workspaceSegment = true;
     arrangementPage.onClick = [this] { if (root_.state().mixView) root_.command(AppCommands::ToggleMixView); };
@@ -840,6 +852,9 @@ void TransportBar::resized() {
         Slot{tempo, 41, 4, Overflow::Fields}, Slot{nudgeDown, 17, 2, Overflow::Placeholders},
         Slot{nudgeUp, 16, 2, Overflow::Placeholders}, Slot{signature, 40, 2, Overflow::Fields},
         Slot{metronome, 40, 2, Overflow::Fields}, Slot{quantize, 45, 2, Overflow::Placeholders},
+        Slot{scaleMode, scaleAvailable_ ? 19 : 0, 2, Overflow::Secondary},
+        Slot{scaleRoot, scaleAvailable_ ? 52 : 0, 2, Overflow::Secondary},
+        Slot{scaleName, scaleAvailable_ ? 91 : 0, 2, Overflow::Secondary},
         Slot{grooveAmount, hasGroove ? 61 : 0, 2, Overflow::Fields},
     };
     std::array middle{
@@ -973,6 +988,85 @@ juce::PopupMenu TransportBar::metronomeMenu() const {
     }
     return menu;
 }
+void TransportBar::refreshScale() {
+    const auto *snapshot = root_.reader().get();
+    const bool available = snapshot && snapshot->scaleMode.has_value();
+    if (scaleAvailable_ != available) {
+        scaleAvailable_ = available;
+        resized();
+    }
+    if (!available)
+        return;
+    const auto &song = *snapshot->scaleMode;
+    bool enabled = song.enabled;
+    int tonic = song.root;
+    const auto *scale = findScale(song.scale);
+    if (const auto *clip = root_.clipView.details(); clip && clip->kind == "midi" &&
+        clip->id == root_.arrangement.geometry.selection.clip) {
+        const auto &choice = clipScaleChoice(*clip);
+        tonic = static_cast<int>(choice.root);
+        scale = findScale(choice.id);
+        enabled = clip->scale.local;
+    }
+    const int nextRoot = std::clamp(tonic, 0, 11);
+    const int nextScale = scale ? static_cast<int>(scale - kScales.data()) : 0;
+    scaleMode.setToggleState(enabled, juce::dontSendNotification);
+    // Avoid constructing two temporary JUCE strings on every frame.
+    if (nextRoot != shownRoot_) {
+        shownRoot_ = nextRoot;
+        scaleRoot.setText(kScaleRoots[static_cast<std::size_t>(shownRoot_)]);
+    }
+    if (nextScale != shownScale_) {
+        shownScale_ = nextScale;
+        scaleName.setText(kScales[static_cast<std::size_t>(shownScale_)].name);
+    }
+    for (auto *item : {&scaleRoot, &scaleName}) {
+        item->setEnabled(enabled);
+        item->setAlpha(enabled ? 1.f : .45f);
+    }
+}
+
+juce::PopupMenu TransportBar::scaleMenu(bool roots) {
+    juce::PopupMenu menu;
+    const int count = static_cast<int>(roots ? kScaleRoots.size() : kScales.size());
+    for (int i = 0; i < count; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        menu.addItem(roots ? kScaleRoots[index] : kScales[index].name, scaleMode.getToggleState(),
+                     i == (roots ? shownRoot_ : shownScale_), [safe = SafePointer<TransportBar>(this), roots, i] {
+            if (safe && safe->scaleMode.getToggleState())
+                safe->changeScale(true, roots ? i : safe->shownRoot_, roots ? safe->shownScale_ : i);
+        });
+    }
+    return menu;
+}
+
+bool TransportBar::changeScale(bool enabled, int rootKey, int scaleIndex) {
+    if (!scaleAvailable_ || rootKey < 0 || rootKey >= 12 ||
+        scaleIndex < 0 || scaleIndex >= static_cast<int>(kScales.size()))
+        return false;
+    const auto &scale = kScales[static_cast<std::size_t>(scaleIndex)];
+    constexpr auto label = "Change Scale Mode";
+    std::vector<OpRequest> ops;
+    const auto &song = *root_.reader().get()->scaleMode;
+    if (song.enabled != enabled || song.root != rootKey || song.scale != scale.id)
+        ops.push_back(track_edits_detail::op("project.setScaleMode",
+            {{"enabled", enabled}, {"root", rootKey}, {"scale", scale.id}}, label));
+    for (auto id : root_.arrangement.geometry.selectedClips()) {
+        const auto read = engine::readClipDetails(root_.editStore(), id, false);
+        if (!read.clip)
+            return false;
+        if (read.clip->kind != "midi")
+            continue;
+        auto edit = enabled ? setClipScale(*read.clip, rootKey, scale.id, scale.mask)
+                            : setClipScaleMode(*read.clip, false);
+        for (auto &op : edit.ops) {
+            op.label = label;
+            ops.push_back(std::move(op));
+        }
+    }
+    return root_.submitEdits(std::move(ops));
+}
+
 void TransportBar::refreshFollow() {
     follow.setToggleState(root_.state().follow, juce::dontSendNotification);
     const bool paused = root_.state().follow && root_.playing() && root_.arrangement.followPaused;

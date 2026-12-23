@@ -92,11 +92,12 @@ struct Zoomed final : juce::Component {
 std::string zoomKey(const std::string &key) { return "floating:" + key; }
 constexpr auto kPluginWindowPrefix = "plugin:";
 } // namespace
-struct FloatingHost::Entry {
+struct FloatingHost::Entry final : juce::AsyncUpdater {
     std::string key;
     std::int64_t device = 0;
     bool closing = false, scaled = true, hidden = false, onTop = false, userResizable = false;
-    bool installing = false, finalizing = false;
+    bool installing = false, finalizing = false, polling = false;
+    bool inUse() const noexcept { return installing || polling; }
     // WIN-03: an owned window (a plug-in's editor, a device's view) goes with the main window: no task
     // bar button, minimised and back with it, above it. The Mix View's window is a normal one.
     bool ownedKind = false, byOwner = false;
@@ -119,7 +120,8 @@ struct FloatingHost::Entry {
             : DocumentWindow(entry.title.empty() ? entry.key : entry.title, look::ink, buttonsFor(entry), false),
               h(host),
               e(entry), clock(this, [this](double) {
-                  followTooltips(*this, h.commands_, tips, tipDelayMs);
+                  if (!e.pluginOpenOrder)
+                      followTooltips(*this, h.commands_, tips, tipDelayMs);
                   h.frame(e.key);
               }) {
             // On the desktop here, not in the base's constructor, so the kind's style flags are this
@@ -257,6 +259,15 @@ struct FloatingHost::Entry {
         bool restoreMinimised = false;
     };
     std::unique_ptr<Window> window;
+    void handleAsyncUpdate() override {
+        if (!window || closing || inUse() || !window->h.root_.isEnabled())
+            return;
+        // Native editors may pump messages when polled. Hold this entry until the call returns.
+        const juce::ScopedValueSetter<bool> active(polling, true);
+        followTooltips(*window, window->h.commands_, window->tips, window->tipDelayMs);
+        if (!closing)
+            window->h.drainFrame(*this);
+    }
 };
 FloatingHost::FloatingHost(AdiRootComponent &r, AppCommands &c, ViewStateStore &s,
                            engine::ProjectView &p, std::function<bool(std::int64_t)> alive,
@@ -269,7 +280,7 @@ FloatingHost::~FloatingHost() {
     closeAll(true);
 }
 bool FloatingHost::install(std::unique_ptr<Entry> e) {
-    if ((e->key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()) || entries_.contains(e->key) ||
+    if (closingAll_ || (e->key.starts_with(kPluginWindowPrefix) && !root_.isEnabled()) || entries_.contains(e->key) ||
         !e->component || !alive_(e->device)) {
         auto onClose = std::move(e->onClose);
         e.reset();
@@ -525,14 +536,26 @@ void FloatingHost::frame(const std::string &key) {
     if (it == entries_.end())
         return;
     auto &e = *it->second;
-    if (e.closing || e.installing)
+    if (e.closing || e.inUse())
         return;
-    if (!alive_(e.device)) {
-        requestClose(key);
+    if (e.pluginOpenOrder) {
+        // DF-W53: an editor can resize across displays and change its vblank listener.
+        // Coalesce ticks on the entry itself so a reopened editor cannot inherit them.
+        if (root_.isEnabled())
+            e.triggerAsyncUpdate();
         return;
     }
-    if (key.starts_with(kPluginWindowPrefix) && !root_.isEnabled())
+    drainFrame(e);
+}
+void FloatingHost::settleEditorFrame(const std::string &key) {
+    if (auto it = entries_.find(key); it != entries_.end())
+        it->second->handleUpdateNowIfNeeded();
+}
+void FloatingHost::drainFrame(Entry &e) {
+    if (!alive_(e.device)) {
+        requestClose(e.key);
         return;
+    }
     SnapshotReader reader(project_.current());
     ++e.drains;
     if (e.onFrame)
@@ -594,7 +617,7 @@ void FloatingHost::closeEntry(const std::string &key, bool remember) {
     if (it == entries_.end() || it->second->finalizing)
         return;
     auto &e = *it->second;
-    if (e.installing) {
+    if (e.inUse()) {
         requestClose(key);
         return;
     }
@@ -602,6 +625,9 @@ void FloatingHost::closeEntry(const std::string &key, bool remember) {
     // Hold the entry until it finishes so no reentrant close or open can reuse its key.
     e.closing = true;
     e.finalizing = true;
+    // DF-W54: hiding or destroying native content can pump messages. Disconnect both clocks first.
+    e.window->clock = juce::VBlankAttachment{};
+    e.cancelPendingUpdate();
     e.onFrame = nullptr;
     auto onClose = std::move(e.onClose);
     e.window->place.save = nullptr; // closed: its last place is the one saved now
@@ -633,11 +659,18 @@ void FloatingHost::requestClose(const std::string &key) {
     if (it->second->window)
         it->second->window->setVisible(false);
 }
+bool FloatingHost::changingWindows() const noexcept {
+    return closingAll_ || std::any_of(entries_.begin(), entries_.end(), [](const auto &item) {
+        return item.second->inUse() || item.second->finalizing;
+    });
+}
 void FloatingHost::collect() {
+    if (changingWindows())
+        return;
     for (;;) {
         const auto it = std::find_if(entries_.begin(), entries_.end(), [this](const auto &item) {
             const auto &e = *item.second;
-            return !e.installing && !e.finalizing && (e.closing || !alive_(e.device));
+            return !e.inUse() && !e.finalizing && (e.closing || !alive_(e.device));
         });
         if (it == entries_.end())
             return;
@@ -645,9 +678,12 @@ void FloatingHost::collect() {
     }
 }
 void FloatingHost::closeAll(bool remember) {
+    if (closingAll_)
+        return;
+    const juce::ScopedValueSetter<bool> closing(closingAll_, true);
     for (;;) {
         const auto it = std::find_if(entries_.begin(), entries_.end(), [](const auto &item) {
-            return !item.second->installing && !item.second->finalizing;
+            return !item.second->inUse() && !item.second->finalizing;
         });
         if (it == entries_.end())
             return;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/ui/midi_ports.hpp"
+#include "adi/ui/midi_tools.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/settings/store.hpp"
@@ -49,6 +50,7 @@
 #include <variant>
 namespace adi { struct DrumTarget; }
 namespace adi::library { struct Item; }
+namespace adi::clip_edit { struct MaterialEdit; }
 namespace adi::automation {
 struct NativeSpliceKnot;
 }
@@ -245,9 +247,15 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         SpeakCommands,
         SpeakLimits,
         SpeakSeconds,
-        MidiMap,
+        SpeakInfoText,
+        SpeakParameterStates,
+        SpeakExtendedMidiNotes,
+        // 29109 to 29111 are held for the note grouping commands of another change; MIDI Map Mode
+        // takes 29112. A held id names no command: it is not listed, has no stable id and is inactive.
+        MidiMap = SpeakExtendedMidiNotes + 4,
         LastId = MidiMap
     };
+    static constexpr bool held(int id) noexcept { return id > SpeakExtendedMidiNotes && id < MidiMap; }
     explicit AppCommands(settings::AppSettings &);
     void reload();
     // WIN-04: each command's stable text id ("view.browser", "edit.redo"), never renumbered, the list
@@ -292,6 +300,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool envelopesLocked() const noexcept { return envelopesLocked_; }
     bool setEnvelopesLocked(bool locked, std::string &why);
     std::function<void()> onEnvelopeLockChanged;
+    // SC-243. These parameters live for one run of the app, across windows and songs.
+    midi_tools::Shaper velocityShaper;
+    midi_tools::Euclidean euclidean;
     // Live's Options > Chase MIDI Notes (SC-232; `midi.chaseNotes`, on by default): a note already
     // sounding where playback starts, a Locate lands or the loop wraps to is played from there.
     bool chaseMidiNotes() const noexcept { return chaseMidiNotes_; }
@@ -728,6 +739,8 @@ class AdiRootComponent final : public juce::Component,
     };
     using CaptureDone = std::function<void(std::vector<CapturedFile> captured, const std::string &why)>;
     std::function<bool(std::vector<std::string> utf8Paths, CaptureDone done)> captureAudio;
+    using CropDone = std::function<bool(clip_edit::MaterialEdit &)>;
+    std::function<bool(std::int64_t, std::optional<std::pair<std::int64_t, std::int64_t>>, CropDone)> captureCrop;
     std::function<void()> cancelCapture;
     // Whether a plain drop's files are still being read (Esc cancels).
     bool capturing() const noexcept { return capturing_; }
@@ -809,7 +822,8 @@ class AdiRootComponent final : public juce::Component,
     // The item in a control's context menu while the control has a lane (`lane`, null for none):
     // available while that lane is overridden, as Live's.
     void addReenableAutomation(juce::PopupMenu &menu, const engine::AutomationLaneNode *lane);
-    void addAutomationDeleteItem(juce::PopupMenu &, const AutomationTarget &);
+    void addAutomationDeleteItem(juce::PopupMenu &, const AutomationTarget &, juce::String shortcut = {});
+    void deleteControlAutomation(const AutomationTarget &);
     std::vector<std::int64_t> trackAutomationLanes(std::int64_t track);
     void addTrackAutomationDeleteItem(juce::PopupMenu &, std::int64_t track);
     void addDeviceAutomationDeleteItem(juce::PopupMenu &, std::int64_t device);
@@ -979,7 +993,7 @@ class AdiRootComponent final : public juce::Component,
     bool pluginWindowsShown() const noexcept { return pluginWindowsShown_; }
     // A built-in device loaded from the browser (D4): the app wires the load (`insertBuiltin`, one
     // undo step); `insertDevice` checks there is a track and says why it cannot.
-    std::function<bool(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before)> loadBuiltin;
+    std::function<bool(const std::string &uid, DeviceLoadTarget)> loadBuiltin;
     std::function<bool(std::int64_t track, const std::filesystem::path &, std::string &error)> loadSampleInstrument;
     std::function<bool(std::int64_t, std::int64_t, int, std::span<const std::filesystem::path>, bool)> loadDrumSamples;
     std::function<bool(std::int64_t, std::int64_t, int, int, bool)> swapDrumPads;
@@ -988,9 +1002,10 @@ class AdiRootComponent final : public juce::Component,
     // kind (N57, `ProjectDocument::insertPlugin`): one undo step, and the Status Bar says how it went in.
     // `kindGuessed`: the reference's subtype is the Browser's guess (a VST3 before N58), which a kind the
     // project already holds for the plug-in overrides. Unset outside the application.
-    std::function<bool(rows::PluginRef, std::int64_t track, std::optional<std::int64_t> before, bool kindGuessed)> loadPlugin;
+    std::function<bool(rows::PluginRef, DeviceLoadTarget, bool kindGuessed)> loadPlugin;
     bool loadDeviceWithStatus(std::string factoryName, const std::function<bool()> &load);
-    bool insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before);
+    bool insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
+                      bool newInstrumentTrack = false);
     DeviceChainStrip devices;
     DockResizer dockResizer;
     // Live's Clip View, above the Device View in the detail row (STEP-7-PLAN 7.7).

@@ -22,6 +22,13 @@ namespace adi { struct DrumTarget; }
 namespace adi::settings { class AppSettings; }
 namespace adi::ui {
 class AdiRootComponent;
+// A zero track also denotes a drop below the lanes. Only Browser activation
+// from an audio track uses the combined instrument insertion command.
+struct DeviceLoadTarget {
+    std::int64_t track;
+    std::optional<std::int64_t> before;
+    bool newInstrumentTrack = false;
+};
 // The browser's content list (Live 12 manual 4.1): its rows take up and down, and left goes back to
 // the sidebar (41.22).
 class BrowserList final : public juce::ListBox {
@@ -324,7 +331,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     } searchClear_;
     const juce::BorderSize<int> searchBorder_ = search.getBorder();
     const PluginEntry *draggedPlugin(const juce::DragAndDropTarget::SourceDetails &) const;
-    bool loadPluginEntry(const PluginEntry &, std::int64_t track, std::optional<std::int64_t> before);
+    bool loadPluginEntry(const PluginEntry &, DeviceLoadTarget);
     bool cancelHotSwap();
     bool loadHotSwap(const Row &);
     std::string labelKey(int) const;

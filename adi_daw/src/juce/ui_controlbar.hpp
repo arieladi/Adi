@@ -34,7 +34,8 @@ class BarItem : public juce::Button {
         Loop,
         PunchOut,
         Draw,
-        Keyboard
+        Keyboard,
+        Scale
     };
     BarItem(const juce::String &text, Glyph glyph = Glyph::None, bool boxed = true,
             bool dropdown = false);
@@ -107,6 +108,9 @@ class TransportBar final : public juce::Component {
     void resized() override;
     // Refreshes the live fields: the tempo, the position, the transport's state.
     void refresh();
+    void refreshScale();
+    juce::PopupMenu scaleMenu(bool roots);
+    bool changeScale(bool enabled, int rootKey, int scaleIndex);
     void refreshFollow();
     juce::PopupMenu metronomeMenu() const;
     struct CpuLoad {
@@ -166,7 +170,8 @@ class TransportBar final : public juce::Component {
         nudgeDown{{}, BarItem::Glyph::NudgeDown}, nudgeUp{{}, BarItem::Glyph::NudgeUp},
         metronome{{}, BarItem::Glyph::Metronome, true, true},
         quantize{juce::String::charToString(0x2014), BarItem::Glyph::None, true, true},
-        follow{{}, BarItem::Glyph::Follow},
+        scaleMode{{}, BarItem::Glyph::Scale}, scaleRoot{"C", BarItem::Glyph::None, true, true},
+        scaleName{"Major", BarItem::Glyph::None, true, true}, follow{{}, BarItem::Glyph::Follow},
         undo{{}, BarItem::Glyph::Undo}, redo{{}, BarItem::Glyph::Redo},
         play{{}, BarItem::Glyph::Play, false}, stop{{}, BarItem::Glyph::Stop, false},
         record{{}, BarItem::Glyph::Record, false}, overdub{{}, BarItem::Glyph::Overdub},
@@ -186,6 +191,8 @@ class TransportBar final : public juce::Component {
     int rightCornerRoom() const noexcept { return rightRoom_; }
 
   private:
+    bool scaleAvailable_ = false;
+    int shownRoot_ = 0, shownScale_ = 0;
     int leftRoom_ = 0, rightRoom_ = 0;
     AdiRootComponent &root_;
     juce::Component *lastFocused_ = nullptr;

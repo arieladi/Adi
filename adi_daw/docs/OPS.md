@@ -397,6 +397,8 @@ silent truncation in JSON, a non-issue in CBOR.
 | Op | S | E | Inv | P |
 |---|---|---|---|---|
 | `project.setName` | e | N | sym | P0 |
+| `project.setScaleMode` | e | S | sym | P1 |
+| `project.setTimeRulerFormat` | e | S | sym | P1 |
 | `project.setTempo` | e | S | sym | P0 |
 | `project.insertTempoEvent` | e | S | pair `removeTempoEvent` | P0 |
 | `project.removeTempoEvent` | e | S | cap | P0 |
@@ -412,6 +414,10 @@ silent truncation in JSON, a non-issue in CBOR.
 | `project.setSampleRate` | e | **P** | sym | P0 |
 | `project.setTimecodeOrigin` | e | N | sym | P3 |
 | `project.setFrameRate` | e | N | sym | P3 |
+
+`project.setTimeRulerFormat {format}` (SC-361, staged 1.38) accepts the six
+display formats numbered 0 to 5. `project.setScaleMode {enabled,root,scale}`
+(SC-362, staged 1.39) stores the switch, root pitch class and scale id.
 
 `project.insertTempoEvent` accepts `{pos,bpm,curve?,id?,tension?}`. The
 optional literal `id` and `tension` preserve an existing canonical tempo event
@@ -1926,6 +1932,13 @@ the same transaction. Undo records that hash as `liveHash` in the inverse,
 alongside the previous stored `hash` and `hint`. A null stored `hash` clears
 the stored row and still allows delivery of `liveHash` to the live instance.
 Redo uses the forward `hash`. Existing packets can omit the optional field.
+
+For SC-326, staged with schema 1.46, `device.setPanel` and `device.insert`
+accept `axes`, an array of two distinct parameter IDs in X then Y order.
+A null entry leaves one axis free. A null field clears both. Without
+the field a panel edit retains the assignments except for controls
+removed from its list. Undo restores the previous choices. A drag
+writes both parameter values in one history step.
 
 Device clipboard (N18): readDeviceCopy(Store&,id), in device_copy.hpp,
 returns the device's stored root as a device.insert payload, plus the referenced

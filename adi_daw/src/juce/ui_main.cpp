@@ -923,6 +923,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // The options remain editable until a destination is confirmed. During
     // the export this window owns input, and its Cancel remains available.
     void openExport(const ExportChoices &initial) {
+        if (exportStopPrompt_ || exportAfterStop_) return;
         if (exportWindow_) {
             // A visible or rendering page keeps its state. Reopen a hidden page with the current range.
             if (exportWindow_->isVisible() || audioExport_) {
@@ -937,6 +938,44 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         if (!document_ || !root_ || projectOpen_ || projectSave_ || installingDocument_)
             return;
+        const auto &transport = document_->mailbox();
+        if (transport.playing() || transport.desiredPlaying()) {
+            auto *prompt = new juce::AlertWindow("Export Audio/Video", "This action will stop audio. Proceed?",
+                                                 juce::MessageBoxIconType::QuestionIcon, window_.get());
+            prompt->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
+            prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+            exportStopPrompt_ = prompt;
+            prompt->enterModalState(true, juce::ModalCallbackFunction::create(
+                [this, generation = installGeneration_, initial](int answer) {
+                    if (answer != 1 || juce::JUCEApplicationBase::getInstance() != this ||
+                        generation != installGeneration_ || !document_ || !root_ || projectOpen_ || projectSave_)
+                        return;
+                    // A second Stop would rewind if playback ended during the question.
+                    if (document_->mailbox().desiredPlaying() && !root_->command(AppCommands::Stop)) return;
+                    exportAfterStop_ = initial;
+                    exportStopDeadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                }), true);
+            return;
+        }
+        showExportOptions(initial);
+    }
+    void pollExportStop() {
+        if (!exportAfterStop_) return;
+        if (!root_ || projectOpen_ || projectSave_ || installingDocument_ || quitAfterExport_) {
+            exportAfterStop_.reset();
+            return;
+        }
+        if (document_->mailbox().desiredPlaying() || !document_->exportTransportStopped()) {
+            if (std::chrono::steady_clock::now() < exportStopDeadline_) return;
+            exportAfterStop_.reset();
+            root_->say("Playback did not stop. Try exporting again.");
+            return;
+        }
+        const auto initial = std::move(*exportAfterStop_);
+        exportAfterStop_.reset();
+        showExportOptions(initial);
+    }
+    void showExportOptions(const ExportChoices &initial) {
         // Rendered Track: the tracks in the lanes' order, as the Arrangement shows them.
         std::vector<ExportTrack> tracks;
         std::vector<textproj::Meter> meters;
@@ -1072,6 +1111,8 @@ class AdiApplication final : public juce::JUCEApplication,
         exportWindow_->setVisible(true);
     }
     void closeExport() {
+        exportAfterStop_.reset();
+        if (exportStopPrompt_) delete exportStopPrompt_.getComponent();
         exportReplacementPrompt_.reset();
         if (exportPage_) {
             exportPreferences_.remember(exportPage_->choices());
@@ -1967,7 +2008,9 @@ class AdiApplication final : public juce::JUCEApplication,
             prompt->addButton("Choose File...", 2);
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         const auto generation = installGeneration_;
-        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, prompt, backups, project, generation](int chosen) {
+        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, dialog = backupPrompt_, backups, project, generation](int chosen) {
+            if (!dialog || generation != installGeneration_ || installingDocument_)
+                return;
             if (chosen == 2) {
                 juce::MessageManager::callAsync([this, generation] {
                     if (juce::JUCEApplicationBase::getInstance() == this && generation == installGeneration_)
@@ -1979,8 +2022,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 quitAfterFailedOpen();
                 return;
             }
-            const auto index = prompt->getComboBoxComponent("backup")->getSelectedItemIndex();
-            if (generation != installGeneration_ || index < 0 || static_cast<std::size_t>(index) >= backups.size()) {
+            const auto index = dialog->getComboBoxComponent("backup")->getSelectedItemIndex();
+            if (index < 0 || static_cast<std::size_t>(index) >= backups.size()) {
                 quitAfterFailedOpen();
                 return;
             }
@@ -2188,10 +2231,10 @@ class AdiApplication final : public juce::JUCEApplication,
         prompt->getComboBoxComponent("take")->setSelectedItemIndex(0);
         prompt->addButton("Recover and Open", 1, juce::KeyPress(juce::KeyPress::returnKey));
         prompt->addButton("Not Now", 0, juce::KeyPress(juce::KeyPress::escapeKey));
-        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, prompt, takes = std::move(takes)](int answer) mutable {
-            if (document_ || projectOpen_ || quitAfterExport_)
+        prompt->enterModalState(true, juce::ModalCallbackFunction::create([this, dialog = recordingRecoveryPrompt_, takes = std::move(takes)](int answer) mutable {
+            if (!dialog || installingDocument_ || document_ || projectOpen_ || quitAfterExport_)
                 return;
-            const auto index = prompt->getComboBoxComponent("take")->getSelectedItemIndex();
+            const auto index = dialog->getComboBoxComponent("take")->getSelectedItemIndex();
             if (answer != 1 || index < 0 || static_cast<std::size_t>(index) >= takes.size()) {
                 openStartupProject(startupProject_);
                 return;
@@ -2213,6 +2256,15 @@ class AdiApplication final : public juce::JUCEApplication,
         if (projectSave_) {
             if (root_)
                 root_->say("The project is still being saved.");
+            return;
+        }
+        if (floating_ && floating_->changingWindows()) {
+            // New may install synchronously. Retry on the next ordinary timer turn.
+            if (!deferredOpen_)
+                deferredOpen_ = [this, file, create, generation = installGeneration_] {
+                    if (generation == installGeneration_)
+                        openProject(file, create);
+                };
             return;
         }
         if (projectOpen_ || installingDocument_) {
@@ -2428,6 +2480,8 @@ class AdiApplication final : public juce::JUCEApplication,
             libraryThread_.join();
     }
     void shutdown() override {
+        installingDocument_ = true;
+        ++installGeneration_; // invalidate outstanding document callbacks before any window can pump
         // A cancelled open or a normal Quit during discovery is not an interrupted launch.
         if (getApplicationReturnValue() == 0) projectPlugins_.guard->started(true);
         stopTimer();
@@ -2459,6 +2513,7 @@ class AdiApplication final : public juce::JUCEApplication,
         chooser_.reset();
         replaceProjectPrompt_.reset();
         settingsWindow_.reset();
+        if (exportStopPrompt_) delete exportStopPrompt_.getComponent();
         if (snapshotPrompt_ != nullptr)
             delete snapshotPrompt_.getComponent();
         if (presetPrompt_ != nullptr)
@@ -3199,8 +3254,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 root->say(std::move(*line));
         }
         // A built-in device from the browser (D4): one undo step, its reason in the Status Bar.
-        root->loadBuiltin = [this](const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
-            const bool ok = document_->insertBuiltin(uid, track, before, &commands_->recordingDefaults(), commands_->exclusiveArm());
+        root->loadBuiltin = [this](const std::string &uid, DeviceLoadTarget destination) {
+            const bool ok = document_->insertBuiltin(uid, destination.track, destination.before, &commands_->recordingDefaults(),
+                                                     commands_->exclusiveArm(), destination.newInstrumentTrack);
             if (!ok && root_)
                 root_->say(document_->error());
             return ok;
@@ -3209,8 +3265,7 @@ class AdiApplication final : public juce::JUCEApplication,
         // loader's catalogue (N58), so the session makes it from a catalogue hit, which the loader serves
         // while a discovery runs too. Every listed plug-in carries its kind; `kindGuessed` is the
         // fallback for one that does not.
-        root->loadPlugin = [this](rows::PluginRef ref, std::int64_t track, std::optional<std::int64_t> before,
-                                  bool kindGuessed) {
+        root->loadPlugin = [this](rows::PluginRef ref, DeviceLoadTarget destination, bool kindGuessed) {
             // A plug-in the project already holds keeps the kind its reference stores.
             std::optional<std::string> stored;
             if (kindGuessed)
@@ -3222,7 +3277,8 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto before_ = newest();
             // As Live loads one: an instrument onto a MIDI track only, in place of the track's instrument
             // (walk-A A26).
-            if (!document_->loadPlugin(ref, track, before, &commands_->recordingDefaults(), commands_->exclusiveArm())) {
+            if (!document_->loadPlugin(ref, destination.track, destination.before, &commands_->recordingDefaults(),
+                                       commands_->exclusiveArm(), destination.newInstrumentTrack)) {
                 if (root_)
                     root_->say(document_->error());
                 return false;
@@ -3397,12 +3453,13 @@ class AdiApplication final : public juce::JUCEApplication,
             prompt->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
             prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
             prompt->enterModalState(
-                true, juce::ModalCallbackFunction::create([prompt, reply = std::move(reply)](int chosen) {
-                    if (chosen == 1)
-                        reply(prompt->getTextEditorContents("length").toStdString());
-                    else
-                        reply(std::nullopt);
-                }),
+                true, juce::ModalCallbackFunction::create(documentPromptReply(owner, prompt,
+                    [reply = std::move(reply)](juce::AlertWindow &dialog, int chosen) {
+                        if (chosen == 1)
+                            reply(dialog.getTextEditorContents("length").toStdString());
+                        else
+                            reply(std::nullopt);
+                    })),
                 true);
         };
         // A mixer drag heard while it moves (MX-23, SRF-02): the document's live gesture.
@@ -3548,6 +3605,41 @@ class AdiApplication final : public juce::JUCEApplication,
             });
             return true;
         };
+        // The selected interval belongs to the song revision at the key press.
+        root->captureCrop = [this](std::int64_t clip, auto range, AdiRootComponent::CropDone done) {
+            if ((importing_ && importing_->load()) || document_->store().readOnly())
+                return false;
+            const auto project = document_->projectPath();
+            const auto head = OpJournal(document_->store()).headSeq();
+            const auto installed = installGeneration_;
+            const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
+            if (import_.joinable())
+                import_.join();
+            importing_ = std::make_shared<std::atomic<bool>>(true);
+            importStop_ = std::stop_source{};
+            import_ = std::thread([this, project, clip, range, head, installed, asker, finished = std::move(done),
+                                   running = importing_, stop = importStop_.get_token()] {
+                auto prepared = std::make_shared<clip_edit::MaterialEdit>();
+                StoreError openError{};
+                if (auto store = Store::open(project, openError, true))
+                    *prepared = clip_edit::prepareAudioCrop(*store, clip, range, stop);
+                else
+                    prepared->edit.error = "Cannot read the project for Crop.";
+                running->store(false);
+                juce::MessageManager::callAsync([this, installed, asker, finished, prepared, stop, head] {
+                    if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
+                        asker == nullptr || asker.getComponent() != root_ || !document_)
+                        return;
+                    const auto &expected = prepared->edit.options.expectHead;
+                    if (stop.stop_requested() || (prepared->edit.ok && (!expected || *expected != head))) {
+                        prepared->edit.ok = false;
+                        prepared->edit.error = stop.stop_requested() ? "Crop cancelled." : "The project changed during Crop.";
+                    }
+                    finished(*prepared);
+                });
+            });
+            return true;
+        };
         root->cancelCapture = [this] { importStop_.request_stop(); };
         root->chooseAudioFile = [this](AdiRootComponent::ChosenAudioFile chosen) {
             if (chooser_)
@@ -3557,12 +3649,13 @@ class AdiApplication final : public juce::JUCEApplication,
             // The same decoder as the drop path recognises files by content.
             chooser_ = std::make_unique<juce::FileChooser>("Import Audio File", folder, "*");
             chooser_->launchAsync(juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::openMode,
-                                  [this, chosen = std::move(chosen)](const juce::FileChooser &chooser) {
+                                  [this, chosen = std::move(chosen), generation = installGeneration_](const juce::FileChooser &chooser) {
                                       juce::MessageManager::callAsync([this] {
                                           if (juce::JUCEApplicationBase::getInstance() == this)
                                               chooser_.reset();
                                       });
-                                      chosen(chooser.getResult());
+                                      if (generation == installGeneration_ && !installingDocument_)
+                                          chosen(chooser.getResult());
                                   });
             return true;
         };
@@ -3975,9 +4068,11 @@ class AdiApplication final : public juce::JUCEApplication,
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         snapshotPrompt_ = prompt;
         prompt->enterModalState(
-            true, juce::ModalCallbackFunction::create([this, prompt, micros, offset](int chosen) {
-                const auto name = prompt->getTextEditorContents("name").toStdString();
-                if (chosen == 1 && document_) {
+            true, juce::ModalCallbackFunction::create(documentPromptReply(
+                root_, prompt, [this, micros, offset, generation = installGeneration_](juce::AlertWindow &dialog, int chosen) {
+                    if (chosen != 1 || generation != installGeneration_ || installingDocument_ || !document_)
+                        return;
+                    const auto name = dialog.getTextEditorContents("name").toStdString();
                     const auto taken = document_->takeSnapshot(name, micros, offset);
                     if (taken.ok) {
                         const auto snapshots = History(document_->store()).listSnapshots();
@@ -3992,8 +4087,7 @@ class AdiApplication final : public juce::JUCEApplication,
                         root_->say(taken.ok
                             ? withWarning("Snapshot taken: " + taken.name, document_->pluginStateWarning())
                             : taken.error);
-                }
-            }),
+                })),
             true);
     }
     void promptDevicePreset(const DevicePanelData &target, std::optional<rows::DeviceChain> chain = {}) {
@@ -4016,24 +4110,25 @@ class AdiApplication final : public juce::JUCEApplication,
         prompt->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         presetPrompt_ = prompt;
         prompt->enterModalState(
-            true, juce::ModalCallbackFunction::create([this, prompt, target, source, library, chain](int chosen) {
-                if (chosen != 1 || !root_ || !document_)
-                    return;
-                if (!source.sameConnection(appliedSource(document_->store())) || library != userLibraryPath()) {
-                    root_->say("The project or User Library changed. Open Save Preset again.");
-                    return;
-                }
-                std::filesystem::path saved;
-                const auto name = prompt->getTextEditorContents("name").trim().toStdString();
-                const auto ok = chain ? document_->saveChainPreset(target, chain->id, library, name, saved)
-                                      : document_->saveDevicePreset(target, library, name, saved);
-                if (!ok) {
-                    root_->say(document_->error());
-                    return;
-                }
-                root_->say("Saved preset " + media::pathUtf8(saved.stem()) + ".");
-                refreshDevicePresets();
-            }),
+            true, juce::ModalCallbackFunction::create(documentPromptReply(root_, prompt,
+                [this, target, source, library, chain, generation = installGeneration_](juce::AlertWindow &dialog, int chosen) {
+                    if (chosen != 1 || generation != installGeneration_ || installingDocument_ || !root_ || !document_)
+                        return;
+                    if (!source.sameConnection(appliedSource(document_->store())) || library != userLibraryPath()) {
+                        root_->say("The project or User Library changed. Open Save Preset again.");
+                        return;
+                    }
+                    std::filesystem::path saved;
+                    const auto name = dialog.getTextEditorContents("name").trim().toStdString();
+                    const auto ok = chain ? document_->saveChainPreset(target, chain->id, library, name, saved)
+                                          : document_->saveDevicePreset(target, library, name, saved);
+                    if (!ok) {
+                        root_->say(document_->error());
+                        return;
+                    }
+                    root_->say("Saved preset " + media::pathUtf8(saved.stem()) + ".");
+                    refreshDevicePresets();
+                })),
             true);
     }
     void saveDefaultPreset(const DevicePanelData &target) {
@@ -4708,11 +4803,12 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
 #if JUCE_WINDOWS
-    // SC-506. Only the isolated Windows fixture runs this walk. Exercise the
-    // actual page, file picker callback and foreground render with no driver.
-    enum class NativeStep { Start, Play, Pick, Render };
+    // SC-506, SC-507. Only the isolated Windows fixture runs this walk.
+    // Exercise the warning, options, file picker and render without a driver.
+    enum class NativeStep { Start, Play, CancelQuestion, AcceptQuestion, Options, Restart, Pick, Render };
     NativeStep nativeStep_ = NativeStep::Start;
     std::int64_t nativeStream_ = 0;
+    std::int64_t nativeStopPosition_ = 0;
     std::chrono::steady_clock::time_point nativeDeadline_;
     void advanceNativeExport() {
         const auto finish = [this](bool passed, const std::string &why) {
@@ -4759,14 +4855,67 @@ class AdiApplication final : public juce::JUCEApplication,
                 return;
             }
             if (now>=nativeDeadline_) return finish(false,chooser_ ? "native Save is still open" : "timed out awaiting playback or the render");
-            if (nativeStep_==NativeStep::Play) {
+            ExportChoices initial;
+            initial.lengthTicks = textproj::kWhole;
+            const auto question = [] {
+                return dynamic_cast<juce::AlertWindow *>(juce::Component::getCurrentlyModalComponent());
+            };
+            if (nativeStep_==NativeStep::Play || nativeStep_==NativeStep::CancelQuestion) {
+                block();
+                if (nativeStep_==NativeStep::Play && !transport.playing()) return;
+                // JUCE removes a modal from the stack before disposing of its
+                // window. Reissue Export only after Cancel has finished.
+                if (question() || exportStopPrompt_) return;
+                if (exportWindow_ || !transport.playing() || !transport.desiredPlaying())
+                    return finish(false,"Cancel in the stop question changed playback or opened Export");
+                openExport(initial);
+                auto *prompt = question();
+                if (!prompt || !prompt->getButton("OK") || !prompt->getButton("Cancel") ||
+                    exportWindow_ || !transport.playing() || !transport.desiredPlaying())
+                    return finish(false,"SC-507: Export must ask before stopping or showing its options");
+                const auto before = transport.position();
+                block();
+                if (!transport.playing() || transport.position() != before + 64)
+                    return finish(false,"playback did not advance behind the stop question");
+                nativeStopPosition_ = transport.position();
+                const bool cancel = nativeStep_==NativeStep::Play;
+                nativeStep_ = cancel ? NativeStep::CancelQuestion : NativeStep::AcceptQuestion;
+                prompt->triggerButtonClick(cancel ? "Cancel" : "OK");
+                return;
+            }
+            if (nativeStep_==NativeStep::AcceptQuestion) {
+                if (exportWindow_) return finish(false,"Export opened before Stop reached the audio thread");
+                if (question() || exportStopPrompt_ || transport.desiredPlaying()) return;
+                block();
+                if (transport.playing() || transport.position() != nativeStopPosition_)
+                    return finish(false,"OK did not stop playback in place");
+                nativeStep_ = NativeStep::Options;
+                return;
+            }
+            if (nativeStep_==NativeStep::Options) {
+                if (!exportWindow_) return;
+                if (!exportPage_ || !exportWindow_->isVisible() || !exportWindow_->getPeer() || transport.playing())
+                    return finish(false,"the Export page did not open stopped");
+                exportPage_->onCancel();
+                block();
+                if ((exportWindow_ && exportWindow_->isVisible()) || transport.playing() || transport.desiredPlaying() ||
+                    transport.position() != nativeStopPosition_)
+                    return finish(false,"Cancel on the Export page changed the stopped position or left the page open");
+                if (!root_->command(AppCommands::PlayStop)) return finish(false,"Space after Cancel was refused");
+                nativeStep_ = NativeStep::Restart;
+                return;
+            }
+            if (nativeStep_==NativeStep::Restart) {
                 block();
                 if (!transport.playing()) return;
-                ExportChoices choices;
-                choices.lengthTicks = textproj::kWhole;
-                openExport(choices);
-                if (!exportPage_ || !exportWindow_ || !exportWindow_->getPeer() || !exportPage_->choose.isEnabled())
-                    return finish(false,"no native Export page");
+                // The first block after Space starts at the fixture's insert marker (zero).
+                if (transport.position() != 64) return finish(false,"Space after Cancel did not start at the marker");
+                if (!root_->command(AppCommands::Stop)) return finish(false,"Stop after Space was refused");
+                block();
+                openExport(initial);
+                if (!exportPage_ || !exportWindow_ || !exportWindow_->getPeer() || !exportPage_->choose.isEnabled() ||
+                    question())
+                    return finish(false,"stopped playback did not open the native Export page directly");
                 exportPage_->setDefaultDestination(output,folder);
                 if (exportPage_->destinationChosen()) return finish(false,"fixture already had a destination");
                 nativeStep_ = NativeStep::Pick;
@@ -4781,8 +4930,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     !exportPage_->exportButton.isEnabled() || std::filesystem::exists(output))
                     return finish(false,"native Save did not return the chosen destination to the page");
                 exportPage_->exportButton.onClick();
-                if (!audioExport_ || !transport.playing() || transport.desiredPlaying() || document_->exportReady())
-                    return finish(false,"Export did not queue Stop before rendering");
+                if (!audioExport_ || transport.playing() || transport.desiredPlaying())
+                    return finish(false,"Export did not start the render from stopped playback");
                 block();
                 if (transport.playing() || !document_->exportReady())
                     return finish(false,"the transport did not settle before rendering");
@@ -5819,9 +5968,12 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void timerCallback() override {
-        if (ticking_)
+        // Project open and history reload may replace the host. A nested pump must not do so.
+        if (ticking_ || installingDocument_ || (floating_ && floating_->changingWindows()))
             return;
         const juce::ScopedValueSetter<bool> ticking(ticking_, true);
+        if (auto deferred = std::exchange(deferredOpen_, {}))
+            deferred();
         // The plug-in catalogue's running discovery: its progress, and its result once it has finished.
         if (catalogue_)
             catalogue_->poll();
@@ -5843,6 +5995,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         requestProjectSaveCancellation();
         document_->tick(static_cast<std::int64_t>(juce::Time::getMillisecondCounter()));
+        pollExportStop();
         pollAudioExport();
         if (appControl_) appControl_->tick(document_.get());
         if (root_) {
@@ -6011,6 +6164,7 @@ class AdiApplication final : public juce::JUCEApplication,
         std::unique_ptr<ProjectDocument::OpenJob> job;
     };
     std::optional<PendingProjectOpen> projectOpen_;
+    std::function<void()> deferredOpen_;
     std::unique_ptr<ProjectProgressWindow> openProgress_;
     bool installingDocument_ = false, ticking_ = false;
     std::optional<std::pair<std::uint64_t, HistoryRestoreTarget>> pendingHistoryReload_;
@@ -6124,6 +6278,9 @@ class AdiApplication final : public juce::JUCEApplication,
     ExportPreferences exportPreferences_;
     std::optional<AudioExport> audioExport_;
     std::weak_ptr<render::HeavyJobLease> backgroundRender_;
+    juce::Component::SafePointer<juce::AlertWindow> exportStopPrompt_;
+    std::optional<ExportChoices> exportAfterStop_;
+    std::chrono::steady_clock::time_point exportStopDeadline_{};
     std::optional<juce::ScopedMessageBox> exportReplacementPrompt_;
     ExportInterruption exportInterruption_;
     juce::ScopedMessageBox exportInterruptionPrompt_;

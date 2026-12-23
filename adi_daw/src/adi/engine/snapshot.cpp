@@ -148,7 +148,8 @@ void projectFadeHandles(ClipNode& clip,const TempoMap& tempo,std::int64_t offset
 
 bool same(const TrackNode& a, const TrackNode& b) {
     if (a.id != b.id || a.name != b.name || a.parent != b.parent || a.indexInParent != b.indexInParent ||
-        a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.controllerLayout != b.controllerLayout || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
+        a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.controllerLayout != b.controllerLayout ||
+        a.layoutEdo != b.layoutEdo || a.customLayout != b.customLayout || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
         a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.audioOutput != b.audioOutput ||
         a.midiOutput != b.midiOutput || a.audioInput != b.audioInput || a.audioOutputMode != b.audioOutputMode || a.outputRef != b.outputRef ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
@@ -237,6 +238,17 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     {
         SQLite::Statement st(db, "SELECT sample_rate FROM project WHERE id=1");
         snap->sampleRate = st.executeStep() ? st.getColumn(0).getInt() : 44100;
+        if (db.tableExists("project_scale_mode")) {
+            snap->scaleMode = Snapshot::ScaleMode{};
+            auto& choice = *snap->scaleMode;
+            SQLite::Statement scale(db, "SELECT enabled,root,scale_id FROM project_scale_mode WHERE project_id=1");
+            if (scale.executeStep())
+                choice = {scale.getColumn(0).getInt() != 0, scale.getColumn(1).getInt(), scale.getColumn(2).getString()};
+        }
+        if (db.tableExists("project_time_ruler")) {
+            SQLite::Statement format(db, "SELECT format FROM project_time_ruler WHERE project_id=1");
+            snap->timeRulerFormat = format.executeStep() ? format.getColumn(0).getInt() : 0;
+        }
     }
 
     // --- tempo -----------------------------------------------------------------
@@ -525,6 +537,19 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
     const bool showLayouts = db.tableExists("track_controller_layouts") &&
         db.execAndGet("SELECT EXISTS(SELECT 1 FROM key_map_tunings)").getInt() != 0;
     const auto layouts = rows::readControllerLayouts(store);
+    const auto customLayouts = rows::readCustomControllerLayouts(store);
+    int layoutEdo = 0;
+    if (showLayouts && db.tableExists("track_custom_controller_layouts")) {
+        // Only one distinct tuning, and verify its actual degrees rather than its name.
+        layoutEdo = db.execAndGet(
+            "WITH selected AS (SELECT DISTINCT tuning_id FROM key_map_tunings), "
+            "degrees AS (SELECT d.degree,d.cents,s.period_cents FROM selected k "
+            "JOIN tuning_degrees d USING(tuning_id) JOIN tuning_systems s ON s.id=k.tuning_id), "
+            "size AS (SELECT count(*) n FROM degrees) "
+            "SELECT CASE WHEN (SELECT count(*) FROM selected)=1 AND n IN (7,19) AND NOT EXISTS "
+            "(SELECT 1 FROM degrees WHERE period_cents<>1200 OR degree<0 OR degree>=n "
+            "OR abs(cents-1200.0*degree/n)>=0.00001) THEN n ELSE 0 END FROM size").getInt();
+    }
     // Native role format/migration belongs to win (N38); older projects have
     // no assignment. Read the column in the same statement as each track.
     bool hasRole=false;
@@ -695,6 +720,9 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
             if (showLayouts && (t.kind == "midi" || t.kind == "instrument")) {
                 const auto layout = layouts.find(t.id);
                 t.controllerLayout = layout != layouts.end() ? layout->second : ControllerLayout::All;
+                t.layoutEdo = layoutEdo;
+                if (const auto found = customLayouts.find(t.id); found != customLayouts.end())
+                    t.customLayout = found->second;
             }
             if (t.kind == "return") {
                 t.name = returnTitle(returnPlaces[t.parent]++, t.parent != 0, st.getColumn(18).getString(), t.name);

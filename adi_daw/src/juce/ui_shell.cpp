@@ -2,6 +2,8 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
+#include "ui_midi_tools.hpp"
+#include "adi/ui/time_ruler.hpp"
 #include "adi/drum_pad.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/consolidate.hpp"
@@ -271,6 +273,8 @@ settings::Value AppCommands::userKeys() const {
     auto out = settings::Value::object();
     const auto *mappings = manager.getKeyMappings();
     for (int id = PlayStop; id <= LastId; ++id) {
+        if (held(id))
+            continue;
         juce::ApplicationCommandInfo info(id);
         const_cast<AppCommands *>(this)->getCommandInfo(id, info);
         std::vector<std::string> mine, theirs;
@@ -529,11 +533,18 @@ const StableEntry *stableEntry(int id) noexcept {
         {"options.speak-menu-commands", "Options"},
         {"options.speak-slider-limits", "Options"},
         {"options.speak-time-in-seconds", "Options"},
+        {"options.speak-info-text", "Options"},
+        {"options.speak-parameter-states", "Options"},
+        {"options.speak-extended-midi-note-description", "Options"},
+        {nullptr, nullptr}, // 29109 to 29111: held (AppCommands::held)
+        {nullptr, nullptr},
+        {nullptr, nullptr},
         {"options.midi-map", "Options"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
-    return at >= 0 && at < static_cast<int>(table.size()) ? &table[static_cast<std::size_t>(at)] : nullptr;
+    return at >= 0 && at < static_cast<int>(table.size()) && !AppCommands::held(id) ? &table[static_cast<std::size_t>(at)]
+                                                                                     : nullptr;
 }
 struct NamedKey {
     int code;
@@ -683,6 +694,9 @@ const char *speechKey(int id) {
     case AppCommands::SpeakCommands: return "accessibility.menuCommands";
     case AppCommands::SpeakLimits: return "accessibility.sliderLimits";
     case AppCommands::SpeakSeconds: return "accessibility.seconds";
+    case AppCommands::SpeakInfoText: return "accessibility.infoText";
+    case AppCommands::SpeakParameterStates: return "accessibility.parameterStates";
+    case AppCommands::SpeakExtendedMidiNotes: return "accessibility.extendedMidiNotes";
     default: return nullptr;
     }
 }
@@ -746,7 +760,7 @@ int noteEditorItem(int id, const NoteEditor &notes) {
         return 0;
     }
 }
-// ED-04 is per clip. Only the Note Editor's MIDI crop is defined so far (DF-E38).
+// ED-04 crops one Arrangement clip. Only audio has a measured repeated-pass crop.
 struct ArrangementCrop {
     std::int64_t clip = 0;
     std::optional<std::pair<std::int64_t, std::int64_t>> range;
@@ -759,13 +773,14 @@ ArrangementCrop arrangementCrop(AdiRootComponent &root) {
         return {};
     const auto snapshot = root.current();
     const auto *track = snapshot ? snapshot->findTrack(sel.track) : nullptr;
-    if (!track || !isMidiTrack(*track) || !lanes.geometry.shown(sel.track))
+    if (!track || !lanes.geometry.shown(sel.track) ||
+        (!isMidiTrack(*track) && (track->kind != "audio" || track->frozen || track->frozenByGroup != 0)))
         return {};
     ArrangementCrop result;
     const auto [start, end] = std::minmax(sel.start, sel.end);
     for (const auto &clip : track->clips) {
         if (sel.clip) {
-            if (clip->id == sel.clip && !clip->audio)
+            if (clip->id == sel.clip && (clip->audio || isMidiTrack(*track)))
                 return {clip->id, std::nullopt};
             continue;
         }
@@ -773,8 +788,9 @@ ArrangementCrop arrangementCrop(AdiRootComponent &root) {
         const auto to = std::min(end, clip->posTicks + clip->lengthTicks);
         if (to <= from)
             continue;
-        // A repeated pass cannot be mapped to a single linear source interval.
-        if (result.clip || clip->audio || (clip->loopEnabled && clip->loopLengthTicks &&
+        // MIDI note crop still requires a single linear source interval.
+        if (result.clip || (!clip->audio && track->kind == "audio") ||
+            (!clip->audio && clip->loopEnabled && clip->loopLengthTicks &&
             clip->contentOffsetTicks + (to - clip->posTicks) > clip->loopStartTicks + *clip->loopLengthTicks))
             return {};
         result = {clip->id, std::pair{from, to}};
@@ -784,10 +800,11 @@ ArrangementCrop arrangementCrop(AdiRootComponent &root) {
 } // namespace
 void AppCommands::getAllCommands(juce::Array<juce::CommandID> &ids) {
     for (int id = PlayStop; id <= LastId; ++id)
-        ids.add(id);
+        if (!held(id))
+            ids.add(id);
 }
 void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInfo &info) {
-    if (id < PlayStop || id > LastId) {
+    if (id < PlayStop || id > LastId || held(id)) {
         info.setActive(false);
         return;
     }
@@ -856,8 +873,9 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Compare: Switch Device State", "Compare: Copy Device State", "Tap Tempo",
                                   "Groove Pool", "Extract Groove",
                                   "Save Live Set As Default Set...", "Save Live Set As Template...",
-                                  "Speak Menu Commands", "Speak Minimum and Maximum Slider Values",
-                                  "Speak Time in Seconds", "Edit MIDI Map"};
+                                  "Speak Menu Commands", "Speak Minimum and Maximum Sliders Values",
+                                  "Speak Time in Seconds", "Speak Info Text", "Speak Parameter States",
+                                  "Speak Extended MIDI Note Description", "", "", "", "Edit MIDI Map"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1495,9 +1513,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case DelayCompensation: // manual 18.7: the Options menu's switch, ticked from the setting (MX-04)
         info.setTicked(delayCompensation_);
         break;
+    case SpeakInfoText:
+        info.addDefaultKeypress('h', cmd | alt | shift);
+        [[fallthrough]];
     case SpeakCommands:
     case SpeakLimits:
     case SpeakSeconds:
+    case SpeakParameterStates:
+    case SpeakExtendedMidiNotes:
         info.setTicked(speaks(id));
         break;
     case MidiMap:
@@ -1678,6 +1701,8 @@ void AppCommands::activate(AdiRootComponent &root) {
     if (active_ == &root)
         return; // Rebuilding a native menu already queries this root's command state.
     active_ = &root;
+    if (auto *tools = root.clipView.midiTools())
+        tools->activate();
     manager.commandStatusChanged();
 }
 void AppCommands::detach(AdiRootComponent &root) {
@@ -2334,7 +2359,8 @@ AdiRootComponent::RackMenu AdiRootComponent::rackMenu(std::int64_t device) const
     }
     return menu;
 }
-bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before) {
+bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, std::optional<std::int64_t> before,
+                                    bool newInstrumentTrack) {
     const auto *info = uid == kDrumRackUid ? &kDrumRackInfo : findBrowserDevice(uid);
     const std::string name = info != nullptr ? std::string(info->name) : std::string("the device");
     if (!loadBuiltin)
@@ -2343,7 +2369,7 @@ bool AdiRootComponent::insertDevice(const std::string &uid, std::int64_t track, 
     if (track != 0 && (!current || current->findTrack(track) == nullptr))
         return fail("Select a track to load " + name + " onto.");
     const juce::Component::SafePointer<AdiRootComponent> alive(this);
-    if (!loadDeviceWithStatus(name, [&] { return loadBuiltin(uid, track, before); }))
+    if (!loadDeviceWithStatus(name, [&] { return loadBuiltin(uid, {track, before, newInstrumentTrack}); }))
         return false;
     if (alive) {
         // The strip updates on the next frame and the browser keeps focus.
@@ -2653,6 +2679,7 @@ void AdiRootComponent::frame() noexcept {
     {
         const auto shown = clipView.clip();
         clipView.frame(reader());
+        transport.refreshScale();
         grooves.frame();
         if (shown != clipView.clip() || (lastDrain_ & DirtySet::Content) != 0)
             status.repaint();
@@ -2735,6 +2762,8 @@ void AdiRootComponent::hover(juce::Component *c, juce::Point<int> position) {
     hovered_ = target;
     refreshMixerStatus();
     refreshHoveredInfo();
+    if (infoText_.isNotEmpty() && commands_.speaks(AppCommands::SpeakInfoText))
+        announce(infoText_);
 }
 void AdiRootComponent::refreshMixerStatus() {
     auto *target = hovered_.getComponent();
@@ -3374,9 +3403,20 @@ void AdiRootComponent::announce(const juce::String &words) {
         juce::AccessibilityHandler::postAnnouncement(words, juce::AccessibilityHandler::AnnouncementPriority::medium);
 }
 void AdiRootComponent::announceLimits(juce::Slider &slider) {
-    if (isParentOf(&slider) && commands_.speaks(AppCommands::SpeakLimits))
-        announce("Minimum " + slider.getTextFromValue(slider.getMinimum()) + ", maximum " +
-                 slider.getTextFromValue(slider.getMaximum()));
+    if (!isParentOf(&slider)) return;
+    juce::StringArray words;
+    if (commands_.speaks(AppCommands::SpeakParameterStates)) {
+        words.add(slider.getTextFromValue(slider.getValue()));
+        if (const auto *strip = slider.findParentComponentOfClass<MixerStrip>()) {
+            const auto automation = strip->automation(slider);
+            if (automation == MixerStrip::Automation::Followed) words.add("automated");
+            if (automation == MixerStrip::Automation::Overridden) words.add("automation overridden");
+        }
+    }
+    if (commands_.speaks(AppCommands::SpeakLimits))
+        words.add("Minimum " + slider.getTextFromValue(slider.getMinimum()) + ", maximum " +
+                  slider.getTextFromValue(slider.getMaximum()));
+    if (!words.isEmpty()) announce(words.joinIntoString(", "));
 }
 void AdiRootComponent::globalFocusChanged(juce::Component *focused) {
     if (auto *slider = dynamic_cast<juce::Slider *>(focused))
@@ -3755,7 +3795,9 @@ bool AdiRootComponent::placeClips(const std::vector<ClipPlace> &places, const ch
         for (const auto &place : places) {
             OpRequest op;
             op.opType = "clip.move";
-            op.payload = {{"id", place.clip}, {"to", place.position}, {"track", place.track}};
+            // Delete Overlaps is off or the planner declined the complete drag.
+            // A single move cannot infer that batch policy from the destination.
+            op.payload = {{"id", place.clip}, {"to", place.position}, {"track", place.track}, {"_keepOverlap", true}};
             op.label = label;
             ops.push_back(std::move(op));
         }
@@ -5157,7 +5199,10 @@ juce::String AdiRootComponent::selectionText() const {
     }
     const auto insert = s.marked ? s.insert : 0;
     const auto offGrid = arrangement.geometry.snap(insert, false) != insert;
-    return "Insert Mark " + where(insert) + (offGrid ? "+ (Time: " : " (Time: ") + seconds(timeAt(insert)) + ")";
+    const auto *snapshot = reader_->get();
+    const auto format = snapshot ? snapshot->timeRulerFormat.value_or(0) : 0;
+    return "Insert Mark " + where(insert) + (offGrid ? "+ (Time: " : " (Time: ") +
+           juce::String(timeRulerText(timeAt(insert), format, true)) + ")";
 }
 bool AdiRootComponent::recordingHoldsHistory() const {
     return kHoldHistoryUntilArrangementTakeLands && (isRecording() || (landingRecording && landingRecording()));
@@ -7468,17 +7513,28 @@ bool AdiRootComponent::deleteAutomationLanes(const std::vector<std::int64_t> &id
     return submitEdits(std::move(requests));
 }
 
-void AdiRootComponent::addAutomationDeleteItem(juce::PopupMenu &menu, const AutomationTarget &target) {
+void AdiRootComponent::deleteControlAutomation(const AutomationTarget &target) {
+    const auto snapshot = view_.current();
+    if (!snapshot || submitter_.store().readOnly())
+        return;
+    const auto ids = matchingAutomation(*snapshot, target.ownerKind, target.ownerId, target.paramRef);
+    if (!ids.empty())
+        deleteAutomationLanes(ids, "Delete Automation");
+}
+
+void AdiRootComponent::addAutomationDeleteItem(juce::PopupMenu &menu, const AutomationTarget &target,
+                                                juce::String shortcut) {
     const auto current = view_.current();
     if (!current || submitter_.store().readOnly() ||
         matchingAutomation(*current, target.ownerKind, target.ownerId, target.paramRef).empty())
         return;
-    menu.addItem("Delete Automation", [safe = SafePointer<AdiRootComponent>(this), target] {
+    juce::PopupMenu::Item entry("Delete Automation");
+    entry.shortcutKeyDescription = std::move(shortcut);
+    entry.action = [safe = SafePointer<AdiRootComponent>(this), target] {
         if (safe)
-            if (const auto snapshot = safe->view_.current())
-                safe->deleteAutomationLanes(matchingAutomation(*snapshot, target.ownerKind, target.ownerId,
-                                                                target.paramRef), "Delete Automation");
-    });
+            safe->deleteControlAutomation(target);
+    };
+    menu.addItem(std::move(entry));
 }
 
 std::vector<std::int64_t> AdiRootComponent::trackAutomationLanes(std::int64_t track) {
@@ -8301,6 +8357,8 @@ juce::File AdiRootComponent::writeKeyboardReference() const {
     juce::String html = "<!doctype html><meta charset=\"utf-8\"><title>ADI Keyboard Shortcuts</title>"
                         "<h1>ADI Keyboard Shortcuts</h1><table>";
     for (int id = AppCommands::PlayStop; id <= AppCommands::LastId; ++id) {
+        if (AppCommands::held(id))
+            continue;
         juce::ApplicationCommandInfo info(id);
         commands_.getCommandInfo(id, info);
         juce::StringArray keys;
@@ -8414,6 +8472,31 @@ bool AdiRootComponent::command(int id) {
         if (!read.clip)
             return fail(read.error);
         const auto &clip = *read.clip;
+        if (clip.kind == "audio") {
+            if (capturing_ || importing_)
+                return fail("Finish reading the current sample first.");
+            const auto finish = [this, id = target.clip](clip_edit::MaterialEdit &material) {
+                capturing_ = false;
+                if (!material.edit.ok)
+                    return fail(material.edit.error);
+                material.edit.requests.front().selBefore = session_.advisory();
+                if (!edited(submitter_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
+                        return clip_edit::commitMaterial(store, material, actor);
+                    })))
+                    return false;
+                selectClip(id);
+                return true;
+            };
+            if (captureCrop) {
+                if (!captureCrop(target.clip, target.range, finish))
+                    return fail("Finish reading the current sample first.");
+                capturing_ = true;
+                say("Cropping the sample. Press Esc to cancel.");
+                return true;
+            }
+            auto material = clip_edit::prepareAudioCrop(editStore(), target.clip, target.range);
+            return finish(material);
+        }
         const auto window = ClipWindow::of(clip);
         const auto from = target.range ? window.toSource(target.range->first)
                                        : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
@@ -8861,6 +8944,9 @@ bool AdiRootComponent::command(int id) {
     }
     case AppCommands::SpeakCommands:
     case AppCommands::SpeakLimits:
+    case AppCommands::SpeakInfoText:
+    case AppCommands::SpeakParameterStates:
+    case AppCommands::SpeakExtendedMidiNotes:
     case AppCommands::SpeakSeconds: {
         std::string why;
         if (!commands_.toggleSpeech(id, why)) return fail(why);
@@ -9157,7 +9243,7 @@ struct MenuEntries {
     std::vector<int> items;
 };
 // Live 12's View menu submenus, in a menu's items: Arrangement Track Controls and Mixer Controls.
-constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3, kAccessibilityMenu = -4;
+constexpr int kTrackControlsMenu = -1, kMixerControlsMenu = -2, kOpenRecentMenu = -3, kAccessibilityMenu = -4, kTimeRulerMenu = -5;
 constexpr int kFirstRecentProject = 0x4000;
 constexpr int kClearRecentProjects = kFirstRecentProject + kRecentProjectLimit;
 constexpr int kRemoveUnavailableProjects = kClearRecentProjects + 1;
@@ -9211,12 +9297,12 @@ const std::vector<MenuEntries> &menuBar() {
 #if JUCE_MAC
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
-          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
+          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu}},
 #else
         {"Options",
          {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
-          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, 0,
+          C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu, 0, C::Settings}},
 #endif
         // Focus commands follow the views in manual §41.4.1.
@@ -9254,13 +9340,33 @@ class ShellMenu final : public juce::MenuBarModel {
                         menu.addSeparator();
                     else if (id == kAccessibilityMenu) {
                         juce::PopupMenu speech;
+                        speech.addCommandItem(&commands.manager, AppCommands::SpeakInfoText);
+                        speech.addSeparator();
                         for (const int choice : {AppCommands::SpeakCommands, AppCommands::SpeakLimits,
-                                                 AppCommands::SpeakSeconds})
+                                                 AppCommands::SpeakSeconds, AppCommands::SpeakParameterStates,
+                                                 AppCommands::SpeakExtendedMidiNotes})
                             speech.addCommandItem(&commands.manager, choice);
                         menu.addSubMenu("Accessibility", std::move(speech));
                     }
                     else if (id == kTrackControlsMenu)
                         menu.addSubMenu("Arrangement Track Controls", root.trackControlsMenu());
+                    else if (id == kTimeRulerMenu) {
+                        juce::PopupMenu formats;
+                        const auto snapshot = root.current();
+                        const auto selected = snapshot ? snapshot->timeRulerFormat : std::nullopt;
+                        int format = 0;
+                        for (const auto *label : kTimeRulerFormats) {
+                            formats.addItem(label, selected.has_value(), selected.value_or(0) == format,
+                                [safe = juce::Component::SafePointer<AdiRootComponent>(&root), format] {
+                                    const auto current = safe ? safe->current() : nullptr;
+                                    if (current && current->timeRulerFormat && *current->timeRulerFormat != format)
+                                        safe->submitEdit("project.setTimeRulerFormat", {{"format", format}},
+                                                         "Change Time Ruler Format");
+                                });
+                            ++format;
+                        }
+                        menu.addSubMenu("Time Ruler Format", std::move(formats), selected.has_value());
+                    }
                     else if (id == kMixerControlsMenu)
                         menu.addSubMenu("Mixer Controls", root.mixerOptionsMenu(true));
                     else if (id == AppCommands::ToggleReferenceTrack || id == AppCommands::PlayReference)

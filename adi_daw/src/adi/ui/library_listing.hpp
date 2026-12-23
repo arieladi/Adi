@@ -21,7 +21,7 @@ inline constexpr char kStarterDrumsVolumeId[] = "factory:starter-drums";
 // The browser's Samples and Places (Live 12 manual 4.1, 4.6, 4.7; MR 3.1; worklist D1, N15's index
 // part): the folders the settings name (`library.userLibrary`, `library.contentFolders`) are
 // registered as volumes of the library index (#102) and scanned into it; what the index then holds
-// under them is listed. Places show supported audio, MIDI, tuning and project files. Samples shows their
+// under them is listed. Places show supported audio, MIDI, tuning, groove and project files. Samples shows their
 // audio only. A scan blocks for its whole walk, so the app runs this on a worker of its own.
 struct LibraryPlace {
     std::string name;
@@ -34,7 +34,7 @@ struct LibraryPlace {
     std::filesystem::path configuredRoot{}; // match the next scan without resolving links on the message thread
 };
 struct LibraryFile {
-    enum class Kind { Audio, Midi, Project, Tuning };
+    enum class Kind { Audio, Midi, Project, Tuning, Groove };
     std::string name;            // the file's name, as Live's list shows it
     std::filesystem::path path;  // absolute
     std::string volumeId;        // the place it is under
@@ -135,6 +135,8 @@ inline std::optional<LibraryFile::Kind> libraryFileKind(const std::filesystem::p
         return Kind::Tuning;
     if (ext == ".adi")
         return Kind::Project;
+    if (ext == ".agr")
+        return Kind::Groove;
     if (ext == ".mid" || ext == ".smf" || ext == ".midi")
         return Kind::Midi;
     for (const char *audio : {".wav", ".wave", ".aif", ".aiff", ".aifc", ".flac", ".mp3", ".ogg", ".m4a", ".aac"})
