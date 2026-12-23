@@ -19,13 +19,15 @@
 # SOME MARKDOWN IS A BUILD INPUT, and a rule of "*.md never builds" would let a
 # broken one through. check_spec_layout.py compares SPEC.md against the sizes
 # the compiler produced, and adi_settings_tests reads OPS.md and
-# SETTINGS-CATALOGUE.md. Those are found, not listed: a Markdown file whose
-# name ends a quoted string in the code the legs compile or the scripts they
-# run, or that a CMake file names, is treated as code. A list here would be one
-# more thing to forget the day a test starts reading another document. Two
-# things a name cannot show are kept out by place: Markdown outside docs and
-# collab (licence texts, fixtures, the plug-ins' notes) and docs/format, which
-# tests open as a folder. Both build.
+# SETTINGS-CATALOGUE.md. Those are found, not listed: a Markdown file is treated
+# as code when its name ends a quoted string, of either quote, anywhere in what
+# the legs compile or run, or stands there unquoted outside a comment line. A
+# list here would be one more thing to forget the day a test starts reading
+# another document. Two things a name cannot show are kept out by place:
+# Markdown outside docs and collab (licence texts, fixtures, the plug-ins'
+# notes) and docs/format, which tests open as a folder. Both build. A test that
+# one day opens ANOTHER folder of documents as a folder names none of them:
+# add that folder to the first case below, as docs/format is.
 #
 # ONLY A PULL REQUEST INTO MAIN CAN SKIP. A stacked pull request's base is the
 # branch of the pull request below it, so HEAD^1..HEAD is what it changes on
@@ -102,21 +104,23 @@ fi
 # Where a build leg can read a document from: what it compiles and what it runs.
 # The validators are not here on purpose -- they read Markdown and always run.
 readers=(adi_daw/src adi_daw/tests adi_daw/CMakeLists.txt adi_daw/cmake
-         adi_daw/plugins adi_daw/pd adi_daw/tools .github/scripts
+         adi_daw/plugins adi_daw/pd adi_daw/tools adi_daw/agent
+         adi_daw/packaging adi_daw/content adi_daw/drivers .github/scripts
+         .github/workflows/ci.yml .github/workflows/ui.yml
          ':(exclude)adi_daw/tools/validate_*.py')
 
 # read_by_a_leg NAME: 0 a leg names it, 1 none does, anything else an error.
 read_by_a_leg() {
   local rc=0 found
-  # As the end of a quoted string: "NAME", or a path that ends in it.
-  git grep -q -F -e "$1\"" "$at" -- "${readers[@]}" || rc=$?
-  [ "$rc" -eq 1 ] || return "$rc"
-  # Unquoted, as CMake writes a path: install(FILES docs/NAME ...). Its comment
-  # lines are left out; they name documents nobody opens.
-  rc=0
-  found=$(git grep -h -F -e "$1" "$at" -- 'adi_daw/*.cmake' 'adi_daw/*CMakeLists.txt') || rc=$?
-  [ "$rc" -le 1 ] || return "$rc"
-  found=$(sed '/^[[:space:]]*#/d' <<< "$found")
+  # Every line that has the name. -a and tr: a file git takes for binary counts.
+  found=$(git grep -h -a -F -e "$1" "$at" -- "${readers[@]}" | tr -d '\0') || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  # As the end of a quoted string: "NAME", 'NAME', or a path that ends in it.
+  if [[ "$found" == *"$1\""* || "$found" == *"$1'"* ]]; then return 0; fi
+  # Unquoted, as CMake and the shell write a path: install(FILES docs/NAME ...).
+  # Lines that are a comment from their start (#, //, /*, or the * of a block)
+  # are left out; they name documents nobody opens. A comment behind code counts.
+  found=$(LC_ALL=C sed -E '/^[[:space:]]*(#|\/\/|\/\*|\*([[:space:]]|$))/d' <<< "$found")
   [[ "$found" == *"$1"* ]] || return 1
 }
 

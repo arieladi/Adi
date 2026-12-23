@@ -46,6 +46,7 @@ GUI = ["GUI shell / windows-latest", "GUI shell / macos-latest", "GUI shell / ub
 UI_PLAN = "ui: which jobs run"
 CODE = ["adi_daw/src/adi/core/store.cpp"]          # a file both workflows watch
 COLLAB = ["adi_daw/collab/win.md"]                 # a file neither watches
+DOCS = ["adi_daw/docs/PLAN.md"] + COLLAB           # a records pull request
 _job = [1000]
 
 
@@ -92,6 +93,18 @@ def markdown_only_run(run=500, ui_run=600):
             check(UI_PLAN, "SUCCESS", UI, ui_run),
             check("GUI shell / ${{ matrix.os }}", "SKIPPED", UI, ui_run)]
     return out
+
+
+def fork_run(run=500, ui_run=600):
+    """A pull request from a fork, whatever it changes: no leg runs, and the
+    skipped matrices leave the same marks a Markdown-only run leaves."""
+    return [check(LEGS[0], "SUCCESS", ADI, run),
+            check("validators (py${{ matrix.python }} · ${{ matrix.os }})", "SKIPPED", ADI, run),
+            check("matrix.name", "SKIPPED", ADI, run),
+            check(LEGS[9], "SUCCESS", ADI, run),
+            check("gate", "SUCCESS", ADI, run, "2026-11-19T11:00:00Z"),
+            check(UI_PLAN, "SUCCESS", UI, ui_run),
+            check("GUI shell / ${{ matrix.os }}", "SKIPPED", UI, ui_run)]
 
 
 def draft_run(run=400, ui_run=450):
@@ -184,7 +197,15 @@ def heavy_cases():
     yield "a heavy leg cancelled: rerun it", full_run(gate="FAILURE", **{HEAVY[0]: "CANCELLED"}), "CANCELLED"
     yield "a heavy leg there but skipped, the gate green: not a pass", \
         full_run(**{HEAVY[0]: "SKIPPED"}), "HEAVY"
-    yield "Markdown only: no heavy leg is owed", markdown_only_run(), "LAND"
+    yield "Markdown only: no heavy leg is owed", markdown_only_run(), "LAND", {"files": DOCS}
+    # 23 December: a fork's run skips the same matrices, so the mark alone is no excuse.
+    yield "a fork's pull request that changes C++: no leg built it", fork_run(), "HEAVY", {"files": CODE}
+    yield "a fork's pull request of a document and C++", fork_run(), "HEAVY", {"files": DOCS + CODE}
+    yield "a fork's pull request that changes docs/format, which tests open", fork_run(), "HEAVY", \
+        {"files": ["adi_daw/docs/format/SPEC.md"]}
+    yield "a fork's pull request, its files unknown", fork_run(), "HEAVY", {"files": None}
+    yield "a fork's pull request of documents alone", fork_run(), "LAND", {"files": DOCS}
+    yield "the matrices skipped, and code in the change", markdown_only_run(), "HEAVY", {"files": CODE}
     r = markdown_only_run()
     yield "Markdown only whose plan has not skipped the matrices yet", \
         without(r, "matrix.name", "gate"), "WAIT"
@@ -233,7 +254,7 @@ def missing_ui_cases():
 
 def cases():
     yield "all green", full_run(), "LAND"
-    yield "Markdown only: validators and the gate", markdown_only_run(), "LAND"
+    yield "Markdown only: validators and the gate", markdown_only_run(), "LAND", {"files": DOCS}
     yield "gate still running", full_run(gate=None), "WAIT"
     yield "a leg still running", full_run(**{"windows x86_64 · msvc · ms stl": None}), "WAIT"
     yield "a GUI shell still running", full_run(**{GUI[1]: None}), "WAIT"
@@ -1114,7 +1135,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_AT_LEAST = 240
+CHECKS_AT_LEAST = 247
 # Cases whose point is that the file list is NOT known.
 NO_FILES = {
     "into main, no Step 7 UI run, files unknown: build it",

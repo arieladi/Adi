@@ -25,6 +25,12 @@ said so:
   8  the steps after a red test step still run, the landing tools' own tests
      run, and a change to those tools or to the parity sheets starts the run.
 
+Check 9 is the second look of 23 December: main skips its legs when a pull
+request's run passed every JOB (.github/scripts/already_proven.py). It cannot
+see a step inside a green job that asked for the event and skipped itself, so
+such a step would run neither there nor on main. Which event started the run may
+be asked only in a job's own `if:`, in `concurrency`, and in the first job.
+
 WHAT CHECK 6 CANNOT SEE. It reads the CMake files as text; it does not run
 CMake. So:
 
@@ -131,6 +137,30 @@ def parse_jobs(path: pathlib.Path) -> dict[str, list[tuple[str, list[str]]]]:
         if step is not None:
             step[1].append(line)
     return jobs
+
+
+# What tells a run which event, or which branch, started it.
+EVENT = re.compile(r"event_name|github\.(?:event|ref|base_ref|head_ref)\b"
+                   r"|GITHUB_(?:EVENT|REF|BASE_REF|HEAD_REF)", re.I)
+
+
+def event_asked(text: str) -> list[tuple[int, str]]:
+    """The lines (number, text) that ask for the event outside a job's own
+    `if:`, `concurrency` and the first job. Comment lines are not read."""
+    found, top, first, job, key = [], "", None, None, ""
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if m := re.match(r"([A-Za-z0-9_-]+):", line):
+            top, job, key = m.group(1), None, m.group(1)
+        elif top == "jobs" and (m := JOB.match(line)):
+            job, key = m.group(1), ""
+            first = first or job
+        elif job and (m := re.match(r"    ([A-Za-z0-9_-]+):", line)):
+            key = m.group(1)
+        if EVENT.search(line) and key not in ("if", "concurrency") and (job is None or job != first):
+            found.append((number, line.strip()))
+    return found
 
 
 def shell_commands(lines: list[str]) -> list[str]:
@@ -912,6 +942,25 @@ def main() -> int:
                             f"collab/ is otherwise outside them")
     if len(problems) == before:
         oks.append("the steps, time limits and paths of 30 November are in place")
+
+    # --- 9. no step decides by the event ------------------------------------
+    print("[9] only job conditions, concurrency and the first job ask which event started the run")
+    before = len(problems)
+    # The check must be able to fail: a step like the one it is for, and what is allowed.
+    planted = ("concurrency:\n  group: ${{ github.ref }}\njobs:\n  plan:\n    steps:\n"
+               "      - if: github.event_name == 'push'\n  build:\n    if: >-\n"
+               "      github.event_name != 'pull_request'\n    steps:\n"
+               "      - name: x\n        if: github.event_name == 'push'\n"
+               "      - run: test \"$GITHUB_EVENT_NAME\" = push\n")
+    if [n for n, _ in event_asked(planted)] != [12, 13]:
+        problems.append(f"check [9] reads its own example wrongly: {event_asked(planted)}")
+    for wf in STANDING:
+        for number, line in event_asked(wf.read_text(encoding="utf-8")):
+            problems.append(f"{wf.name}:{number}: {line!r} asks which event started the run -- a "
+                            f"step that skips itself on a pull request is not run on main either; "
+                            f"make it a job with an if: of its own, or decide it in the first job")
+    if len(problems) == before:
+        oks.append("no step of a leg asks which event started the run")
 
     for o in oks:
         print(f"  ok    {o}")

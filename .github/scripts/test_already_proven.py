@@ -29,7 +29,8 @@ REPO = "arieladi/Adi"
 CI, UI = "ci.yml", "ui.yml"
 OWN = 9000                      # the push run that asks
 SRC, DOC, READ = "adi_daw/src/a.cpp", "adi_daw/docs/NOTES.md", "adi_daw/docs/READ.md"
-FORMAT, LOG = "adi_daw/docs/format/x.md", "adi_daw/collab/win.md"
+# No name of a real document: a name quoted here makes that document a build input.
+FORMAT, LOG = "adi_daw/docs/format/x.md", "adi_daw/collab/a-log.md"
 CI_LEGS = [lc.PLAN, *lc.HEAVY_LEGS, *lc.LIGHT_LEGS, "validators (py3.13 · ubuntu-latest)",
            "dependency provenance", lc.GATE]
 UI_LEGS = [lc.GUI_PLAN, *(lc.GUI_PREFIX + s for s in ("windows-latest", "macos-latest", "ubuntu-latest"))]
@@ -87,10 +88,11 @@ class Repo:
 
 class Api:
     """The runs GitHub would list, newest last. notices: attempt -> the notices
-    on that attempt's first job."""
+    on that attempt's first job. repo: where a comparison is worked out."""
 
     def __init__(self, *runs):
         self.all = runs
+        self.repo = None
 
     def runs(self, wf_file, **query):
         if "head_sha" in query:
@@ -102,7 +104,22 @@ class Api:
             raise ap.Full("cut short")
         return [dict(j, id=(run["id"], attempt)) for j in run["_jobs"]]
 
+    def compare(self, a, b):
+        """GitHub's comparison: what b has that a has not, 300 files at most."""
+        base = self.repo("merge-base", a, b)
+        files = [f for f in self.repo("diff", "--name-only", "-z", base, b).split("\0") if f]
+        return {"status": "identical" if a == b else "ahead" if base == a else
+                "behind" if base == b else "diverged",
+                "files": [{"filename": f} for f in files[:300]]}
+
     def get(self, path):
+        if path.startswith("compare/"):
+            return self.compare(*path[len("compare/"):].split("..."))
+        if path.startswith("actions/runs/"):
+            found = [r for r in self.all if r["id"] == int(path.split("/")[2])]
+            if not found:
+                raise ap.Full("GitHub did not answer: not found")
+            return found[0]
         run_id, attempt = eval(path.split("/")[1])  # noqa: S307  the id written by jobs() above
         run = next(r for r in self.all if r["id"] == run_id)
         return [{"annotation_level": "warning", "title": "", "message": "Node.js 20 is deprecated"},
@@ -275,19 +292,55 @@ def rows(work: pathlib.Path):
     yield docs("documents after a run of main without its Pd leg", full, note, main_run(r.base, **{PD: "skipped"}))
     code = r.commit({SRC: "int a = 7;\n"}, on=r.base)
     yield docs("documents, but code came in since the last run of main", full, note, green, base=code)
+    # The pull request's run that main's run names, and an older run of main that it names.
+    first, older = a_run(r.base, r.tree(r.base)), main_run(r.base, run=500)
     yield docs("documents after a main that rested on a pull request's run", (by, 500), note,
-               skipped_main(r.base, lc.SAME_TREE, 500))
+               first, skipped_main(r.base, lc.SAME_TREE, 500))
     yield docs("documents after documents: the run named is the one that built", (by, 500), note,
-               skipped_main(r.base, lc.DOCUMENTS, 500))
+               older, skipped_main(r.base, lc.DOCUMENTS, 500))
     yield docs("documents after a main that skipped its legs and said nothing", full, note,
                skipped_main(r.base, lc.SAME_TREE, 500, record="skipped"))
     yield docs("documents after a main whose gate did not pass", full, note,
                skipped_main(r.base, lc.SAME_TREE, 500, **{lc.GATE: "skipped"}))
     yield docs("the GUI workflow: documents after a green run", (by, 700), note, main_run(r.base, wf=UI), wf=UI)
     yield docs("the GUI workflow: documents after a run that rested on another", (by, 500), note,
-               skipped_main(r.base, lc.SAME_TREE, 500, wf=UI), wf=UI)
+               a_run(r.base, r.tree(r.base), wf=UI), skipped_main(r.base, lc.SAME_TREE, 500, wf=UI), wf=UI)
     yield docs("the GUI workflow: documents after a red run", full, note,
                main_run(r.base, wf=UI, conclusion="failure"), wf=UI)
+    # --- the run named must hold for land_read.py too -----------------------------
+    # It reads the run that is NAMED again, and GitHub's comparison with it, which lists 300 files
+    # at most. A skip it refuses leaves main red, and a rerun would decide the same again.
+    def logs(n):
+        return {f"adi_daw/collab/log{i}.txt": "x\n" for i in range(n)}
+
+    yield docs("documents, 299 files since the run named", (by, 700), {**note, **logs(298)}, green)
+    yield docs("documents, 300 files since the run named: GitHub's list may be cut", full,
+               {**note, **logs(299)}, green)
+    late = r.merge(r.base, r.commit(logs(299), on=r.base))
+    yield docs("one document, and 300 files since the OLDER run that is named", full, note,
+               older, skipped_main(late, lc.DOCUMENTS, 500), base=late)
+    side = r.commit(on=r.base)
+    yield docs("main was forced back past the commit of the run named", full, note,
+               main_run(side, run=500), skipped_main(r.base, lc.DOCUMENTS, 500))
+    yield docs("the run named was run again and is red now", full, note,
+               main_run(r.base, run=500, conclusion="failure", **{lc.LIGHT_LEGS[0]: "failure"}),
+               skipped_main(r.base, lc.DOCUMENTS, 500))
+    yield docs("the run named is being run again", full, note,
+               main_run(r.base, run=500, status="in_progress", conclusion=None),
+               skipped_main(r.base, lc.DOCUMENTS, 500))
+    yield docs("the run named is gone", full, note, skipped_main(r.base, lc.DOCUMENTS, 500))
+    yield docs("the run named belongs to the other workflow", full, note,
+               main_run(r.base, run=500, wf=UI), skipped_main(r.base, lc.DOCUMENTS, 500))
+
+    # --- the second look's other cases, 23 December -------------------------------
+    for name in ("\u00e4 b.md", "-x.md", "RE AD.md"):
+        yield docs(f"a document with an odd name: {ascii(name)}", (by, 700), {f"adi_daw/docs/{name}": "x\n"}, green)
+    yield docs("an ending in capitals is no document", full, {"adi_daw/docs/a.MD": "x\n"}, green)
+    yield docs("documents after a red run of a code push, a green run behind it", full, note,
+               green, main_run(code, run=710, conclusion="failure"), base=code)
+    named = r.commit({"adi_daw/tools/x.sh": "cat adi_daw/docs/NOTES" + ".md\n"}, on=r.base)
+    yield docs("a document that a script names without quotes", full, note, main_run(named), base=named)
+
     # The pull request's run of documents alone built nothing, so only the second way is open.
     m = r.merge(r.base, r.commit(note, on=r.base))
     pr = a_run(r("rev-parse", m + "^2"), r.tree(m), drop=[*lc.HEAVY_LEGS, *lc.LIGHT_LEGS],
@@ -323,6 +376,7 @@ def main() -> int:
     fails = ran = skips = 0
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
         for label, repo, event, sha, api, wf, want in rows(pathlib.Path(work)):
+            api.repo = repo
             with contextlib.redirect_stderr(io.StringIO()):
                 mode, run, why = ap.decide(wf, REPO, OWN, event, ap.Git(repo.folder), api, sha)
             good = (mode, run) == want and bool(mode or why)
@@ -342,7 +396,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-ROWS_AT_LEAST = 75
+ROWS_AT_LEAST = 90
 
 
 if __name__ == "__main__":

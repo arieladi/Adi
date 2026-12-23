@@ -59,8 +59,18 @@ gives an empty mode, which is a full run.
                 (land_checks.is_document and markdown_only.sh, both). A run
                 replaced while it waited is cancelled, so the code it should
                 have built is built now.
+             3. the run NAMED holds by the landing tool's own rule
+                (land_checks.proof_problems, land_read.compare_files). It can be
+                many landings older than main's last run, and land_read.py
+                compares main with it through GitHub, which lists 300 files at
+                most. A skip land_read.py then refused would leave main red, and
+                a rerun would decide the same again.
 
-A full run on main can always be had by hand: gh workflow run ci.yml --ref main.
+TO BUILD MAIN IN FULL. `gh workflow run ci.yml --ref main` builds it, but it does
+not turn main green for a landing: land_read.py reads main's PUSH runs only.
+When a run that was named stopped holding (run again and red, or deleted), rerun
+main's own push run whole, `gh run rerun ID`, not its failed jobs alone: it
+decides afresh, and its legs run.
 
 test_already_proven.py beside this file is its test table.
 """
@@ -77,6 +87,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "adi_daw" / "collab" / "win" / "tools"))
 import land_checks as lc  # noqa: E402
+import land_read  # noqa: E402
 
 WORKFLOWS = {"ci.yml": (lc.GATE_WORKFLOW, lc.PLAN, lc.CI_PUSH_PATHS),
              "ui.yml": (lc.GUI_WORKFLOW, lc.GUI_PLAN, lc.UI_PUSH_PATHS)}
@@ -247,6 +258,17 @@ def only_documents(wf_file: str, own_run: int, git, api, sha: str) -> int:
                    f"{other[0]} the first")
     if not watched or not git.documents_only(watched, sha):
         raise Full(f"a document that a leg reads changed since {says[:-1]}")
+    named = run if proven == run["id"] else api.get(f"actions/runs/{proven}")
+    says = f"run {proven} on {named['head_sha'][:9]}, which this would name,"
+    if (named.get("path") or "").split("@")[0] != f".github/workflows/{wf_file}":
+        raise Full(f"{says} is a run of {named.get('path')}")
+    since = api.get(f"compare/{named['head_sha']}...{sha}")
+    if since.get("status") not in ("ahead", "identical"):
+        raise Full(f"{says} is not behind main: GitHub says {since.get('status')}")
+    against = lc.proof_problems(lc.DOCUMENTS, whole(api, named, wf_name), wf_name,
+                                land_read.compare_files(since))
+    if against:
+        raise Full(f"{says} does not hold for land_read.py: " + "; ".join(against[:4]))
     return proven
 
 

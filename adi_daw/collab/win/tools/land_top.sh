@@ -315,6 +315,9 @@ while :; do
     echo "  (git commit --allow-empty), so a run starts that sees the label. A label alone starts no"
     echo "  run, and a label given as the pull request is opened is not in its first run (#857's"
     echo "  first run had none of the two). Then run land_top.sh $n again."
+    echo "  When no leg at all was built (a skipped 'matrix.name' among its checks), the label does"
+    echo "  not help: #$n comes from a fork, or its changed files could not all be read (gh lists 100)."
+    echo "  Bring its commits in through a branch of this repository."
     ng=$(not_green_legs); [ -z "$ng" ] || { echo "  Its checks that are not green now:"; echo "$ng"; }
     exit 1 ;;
   LAND|LEGACY|UNWATCHED)

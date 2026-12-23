@@ -115,7 +115,11 @@ How the checks are read:
     main's own run then failed in both. So a run that built code must have
     both HEAVY_LEGS, SUCCESS. "Built code" is the workflow's own answer: a
     Markdown-only run leaves its build and strict matrices unexpanded, one
-    skipped check named "matrix.name", and only that excuses the heavy legs.
+    skipped check named "matrix.name". A run of a FORK's pull request leaves
+    the same mark, whatever it changes (second look of 23 December: C++ from a
+    fork read LAND, and no leg had built it). So the mark excuses the heavy
+    legs only when the changed files are known and every one ci.yml watches is
+    a document (is_document).
     The verdict HEAVY comes as soon as a light leg of the same matrices
     (LIGHT_LEGS) is there and a heavy one is not, because the matrix expands
     once: a leg absent then never arrives in that run.
@@ -368,9 +372,13 @@ def heavy_missing(rows: list[dict]) -> list[str]:
     return [n for n in HEAVY_LEGS if n not in adi or adi[n]["conclusion"] != "SUCCESS"]
 
 
-def built_no_code(rows: list[dict]) -> bool:
+def built_no_code(rows: list[dict], files: list[str] | None) -> bool:
     """Whether the adi_daw rows are a Markdown-only run's: `plan` answered
-    code=false, so the build and strict matrices were skipped unexpanded."""
+    code=false, so the build and strict matrices were skipped unexpanded, AND
+    there was no code to build. A fork's run skips the same matrices with code
+    in it, so the files must say so; not known is no."""
+    if files is None or any(watched(f, CI_PR_PATHS) and not is_document(f) for f in files):
+        return False
     return any(c["workflow"] == GATE_WORKFLOW and c["name"] == MATRIX_PLACEHOLDER
                and c["conclusion"] == "SKIPPED" for c in rows)
 
@@ -462,7 +470,7 @@ def judge(rollup: list[dict], base: str = "main", head_sha: str = "",
     else:
         verdict = "GATE"
 
-    if verdict in ("LAND", "LEGACY") and missing and not built_no_code(rows):
+    if verdict in ("LAND", "LEGACY") and missing and not built_no_code(rows, files):
         # Code was built, and not on the heavy macOS legs: main's own run
         # would be the first to try them.
         verdict = "HEAVY"
