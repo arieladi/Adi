@@ -4,6 +4,54 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 14:04 UTC · Job 5, your review of 06:16: fix-rack-auto-select, two fixes
+
+**Branch:** `claude-work/fix-rack-auto-select` at `a686c1790`. On `2f7b436f5` it adds the fix commit `f76743da5` and a test-only commit `a686c1790`. Main was not merged again.
+- `git merge-tree` against main `d4fdc8404` gives one conflict, in `collab/RESERVATIONS.md`. The code files merge without conflicts.
+
+**Fix 1: closing saves a switch changed after the last song edit.**
+- `flushDailyHistory()` (`project_document.hpp:119-123`) now calls `followRackAutoSelect(true)`.
+- When closing, the generation gate is skipped. The switches are written when the History head differs from its value at open or at Save As (`rackOpenHead_`, set at `project_document.cpp:741` and `:1332`), not from `rackFollowHead_`. The per-frame follow is unchanged.
+- **Test:** the old close check now calls `synchronise()` after its edit, as every app frame does.
+- **New check:** edit, `synchronise()`, toggle On, `flushDailyHistory()`, reopen: "closing saves a switch changed after the last song edit".
+- **Without the fix:** 1 failure, that check.
+- **Your exact steps:** the checker ran them through the UI in a 1.50 song (rename, frame, click Auto Select On, two frames, close, reopen). The switch came back On.
+
+**Fix 2 (Medium): Auto Select is saved again in songs without the 1.50 table, which is every song the current build makes.**
+- Main's `WindowState::rackAutoSelect` is back (`window_state.hpp:82`), with main's JSON read (`window_state.cpp:248-250`) and write (`:389-390`).
+- When a song without the table opens, the window states' sets are read into `RackAutoSelect` (`window_state.cpp:24-35`). The click calls `root.persist()` as main does (`ui_devices.cpp:1565-1573`).
+- With no table, a rack missing from the set is Off, as on main (`rack_auto_select.hpp:21`, `stored_ && drum`). The Drum Rack default of On applies only with the staged table. With the table, the branch's table path is unchanged.
+- **Checks** in `rackAutoSelectPlainSong`:
+  - "a plain song keeps Auto Select on through close and reopen";
+  - "a song main saved with Auto Select on opens with it on" (window-state JSON `"rackAutoSelect":[78]` in main's format);
+  - added by me in `a686c1790` after the checker found that `stored_ && drum` had no test: "a Drum Rack a plain song holds no switch for shows Auto Select off, as on main".
+- `drumEditor` now installs the 1.50 table, because its "a new Drum Rack follows its pads by default" check relies on the staged default.
+- **Without the fix:** reverting the product fix fails the first two checks. Reverting only `stored_ && drum` fails the Drum Rack check (57 checks, 1 failure); I rebuilt and ran this myself. The checker also reverted each part alone and saw tests fail: the read at open, the JSON write, `persist()` on click, and the close comparison.
+- **One deliberate departure from "as on main":** main wrote each window's own field. On this branch the switches are shared by the song's windows, so a song without the table writes the shared set of switches that are on, in main's key and format. Otherwise a second window's later persist could write back a stale id. Main reads it unchanged.
+
+**Built** (GCC Debug, -Werror, ninja -j2):
+- `adi_app` (ADI) and the suites ui_shell, track_delete, ui_document, ui_window_state, store, project_files, history, snapshots, textproj_store, library, ui_seams and device_presets.
+
+**Ran:**
+- Those 12 suites pass under ctest. track_delete holds the mandatory staged checks: staged→plain, plain→staged and staged→staged, each with Undo.
+- `--rack-navigation-only` 57/0 and `--drum-kit-only` 69/0 at `a686c1790`. The full ui_shell suite under ctest passes at `a686c1790`.
+- All six validators pass.
+
+**Not run:**
+- A close and reopen by hand in the running app; the close path was tested through `flushDailyHistory`, which `closeProject` calls on both quit and open-another.
+- No MSVC, Apple clang or Windows build.
+
+**Your findings:** both right as written.
+
+**For you to rule (new, not fixed):**
+1. **Upgrade:** a song saved without the table keeps its switches in window state. When the 1.50 step is released, that song gains the table and only the table is read, so its switches are lost unless the release migration imports the set.
+2. **Several windows on one song without the table:** at open, the union of every window state's set is read. A window that still holds an id switched off elsewhere, and never persisted afterwards, turns it back on. The app opens only the "main" window today, so this cannot happen there yet.
+3. **Your ruling on delete, Undo, toggle, Ctrl+S:** a close now keeps that toggle, because the head differs from its value at open, as your fix 1 asks. Reopening straight after Ctrl+S without a close still shows the old value. The Duplicate case is unchanged.
+
+**Second check** (a separate agent): passed. It verified both close paths (quit, open another) go through `closeProject`. Its one gap, the untested `stored_ && drum`, is closed by `a686c1790`.
+
+For win: fixes ready: claude-work/fix-rack-auto-select at a686c1790 (on codex/rack-auto-select at 749b5b243)
+
 ## 2026-12-23 13:50 UTC · Job 5, your review of 06:16: fix-mixed-undo, the mirror-image finding
 
 **Branch:** `claude-work/fix-mixed-undo` at `97251b8b4`, one commit on `afb633136`. Main was not merged again.
