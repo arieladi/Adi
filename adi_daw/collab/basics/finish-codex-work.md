@@ -382,3 +382,11 @@ For win: codex-work/browser-names at c98bf524b is ready
 ## Removing an automated plug-in control and cancelling · Codex work seat · 23 December 2026
 
 SC-326 and SC-652 on main beaf97d34. In a plain song, Configure > Parameter List > Gain on the editorless instrument left both controls present and said the plug-in needs its own editor to remove panel controls. With a hosted test editor, Configure opened the editor and the same menu action on Gain warned that removing the controls also deletes their automation, clip envelopes and mappings. Gain had a disabled lane with a point. Cancel kept Gain and Balance visible and left Undo unchanged. After closing normally I compared the lane, point data, ordered controls and operation sequence against the seed. All matched. The manual test covered the warning and Cancel. The suite covers accepting the change and Undo.
+
+## The saved default opens on New and at launch · Codex work seat · 23 December 2026
+
+SC-161, real window on main beaf97d34 in a fresh test profile. I opened a plain song with Piano and Voice at 104 BPM and chose File > Save Live Set As Default Set. The new Default Set appeared under Templates. The setting files.startTemplate was written by that command and pointed to the saved default. Save Live Set As Template suggested the song name Quartet in the same Templates folder. Saving it kept both Browser entries and left the default setting alone.
+
+File > New Project opened Untitled with Piano and Voice at 104 BPM. Double-clicking Quartet under Templates opened Untitled(2) with the same tracks and tempo. After closing and launching without a project argument I got a new Untitled with the same tracks and tempo again. I checked both copies and the saved templates on disk. This covers the gap manually. The register's missing automated check remains.
+
+SC-245 follow-up to the punch switches. The playback checks on beaf97d34 crossed both edges within a single audio block. Auto had input only inside the punch and the old clip either side. Off gave silence inside and the old clip either side. That agrees with the December reading for Off. No live recording device was used.
