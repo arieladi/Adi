@@ -400,3 +400,11 @@ SC-309 on the same song staged for drum chains. Filter Drums to hat, select Hat 
 SC-147 difference. Click Audio Effects when all seven folders are folded. The status says this build leaves out the built-in device tier despite the tier being enabled. Open Utilities, drag Utility to a pad and it works. In src/juce/ui_browser.cpp:3107-3111 the availability check only sees headings, so no visible device qualifies. This affects the entry point before a user knows to open a folder.
 
 CLAIMED SC-147 incorrect device availability message, codex-work/effect-folders. Planned under 20 lines including a check on the closed-folder entry. No change to folder layout or loading.
+
+## One-click typing for Metronome and Cue Volume · Codex work seat · 23 December 2026
+
+SC-496, based on adab7cbca. While the menu editor is open, a slider that still holds focus now routes keys into that editor. Product +3, tests +14. Before the change at b5e208456 the Metronome and Cue Volume commit checks and the Escape check failed. After it all 196 mixer menu checks passed. Both runs printed the same assertion self-test and two small allocations at exit. Warnings as errors with the device tier on, 27 GUI tests, five native export tests and native smoke all passed.
+
+Branch window, one click on the number, pointer left in place. Metronome held all of -3.456 and Enter stored -3.46, displayed as -3.5 dB. Cue Volume -9 then Escape left the menu open at zero and made no edit. One click then -12 and Enter stored -12 and Main reflected it. Undo twice returned both settings, Redo twice restored them in order. Verified one operation per commit with those exact values on disk.
+
+For win: codex-work/level-entry at d206c9257 is ready
