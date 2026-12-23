@@ -23314,3 +23314,646 @@ a format of its own or a marker, or whether a one-clip project will do (`collab/
 | SC-143 | ruled (d1 to d5) |
 | `collab/README.md` | ADR 0295 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0296 |
+
+## ADR-0296 — On the Main track, Song Tempo edits the song's tempo map; Global Groove Amount becomes a lane once the groove pool exists — `DECIDED` (2026-12-18) — **THE LEAD'S RULING OF 18 DECEMBER ON SC-547, HIS TO STRIKE; RECORDED ON 23 DECEMBER, AFTER #967 BUILT SONG TEMPO; d2 IS REPLACED BY ADR-0310 d1 OF 20 DECEMBER**
+
+**What this records.** SC-547 asks that the Main track's automation chooser hold Song Tempo and Global
+Groove Amount, as Live 12's does (manual, chapter 25), so that the tempo is drawn and edited as an envelope
+like any other control. Its builder asked on 18 December how the two are kept. The lead ruled the same day
+by note; the register row quotes the ruling in brackets, and DF-W83 carries its second half. Song Tempo was
+built on `codex-work/time-envelopes` and landed with #967 on 20 December.
+
+### Decisions
+
+1. **Song Tempo on Main's chooser edits the song's existing tempo map directly.** There is no second store
+   for it: the envelope and the tempo map are the same data.
+2. **Global Groove Amount waits for the groove pool (MI-05).** Until the pool exists it is listed in the
+   chooser greyed, with its reason. *Replaced on 20 December by ADR-0310 d1:* with the pool on main
+   (staged under 1.36, #961), the lane is built.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | SC-547 on main (#967): the Song Tempo lane on Main |
+| d2 | DF-W83, then ADR-0310 d1 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-547 | ruled (d1, d2) |
+| DF-W83 | its first state (d2), changed by ADR-0310 d1 |
+| `collab/README.md` | ADR 0296 used |
+
+## ADR-0297 — MIDI Tools: Velocity Shaper and Euclidean keep no settings in the song, as Live 12; tools a user installs and the user's own chord banks are postponed — `DECIDED` (2026-12-18) — **THE LEAD'S RULING OF 18 DECEMBER ON SC-243, COMPLETED ON 20 DECEMBER BY THE LIVE READING OF THAT DAY; RELEASES SCHEMA MINOR 1.40; HIS TO STRIKE; THE FORMAT OF A TOOL A USER INSTALLS IS LEFT TO THE DIRECTOR**
+
+**What this records.** SC-243 asks for Live 12's Velocity Shaper and Euclidean, tools a user adds, and the
+user's own chord banks for the chord generator. On 18 December the lead ruled that the two tools are built
+now, that their settings are not saved until Live 12 has been read on where it keeps them, and that tools a
+user installs and the user's chord banks are postponed. Schema minor 1.40 was reserved for the tools'
+settings. The reading of 20 December found that Live 12 keeps them in no song: a tool's settings are
+shared, and lost when Live restarts. So nothing is stored, and the lead released 1.40 the same day.
+
+### Decisions
+
+1. **Velocity Shaper and Euclidean are built now,** to the readings of Live 12.
+2. **Their settings are not saved in the song.** In Live 12 a tool's settings are shared and lost on a
+   restart (reading of 20 December); ADI does the same. Schema minor 1.40 is released and stays unused.
+3. **Tools a user installs, and the user's own chord banks, are postponed** (DF-E144). Which format an
+   installable tool has is a decision for the director, put to him later; the lead's note names the Pd tier
+   as the likely answer.
+
+### Not decided yet
+
+- The format of a tool a user installs (d3).
+- Where the user's chord banks live: the reading of 20 December saw no fixed folder for them.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | SC-243 on main (#950, #986): `src/adi/ui/midi_tools.hpp`; tests `tools`, `clipViewTools` |
+| d2 | `collab/RESERVATIONS.md`, schema minor 1.40, released 20 December |
+| d3 | DF-E144 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-243 | ruled (d1 to d3) |
+| `collab/RESERVATIONS.md` | 1.40 released (written on main on 20 December) |
+| `collab/README.md` | ADR 0297 used |
+
+## ADR-0298 — A device's A and B banks hold its whole setting, the state it has loaded included — `DECIDED` (2026-12-19) — **THE LEAD'S RULING OF 19 DECEMBER ON SC-298, ON A FINDING OF ITS FIRST REVIEW; REFINES ADR-0293 d2 TO d4; HIS TO STRIKE**
+
+**What this records.** The first review of `codex/device-navigation` (`5b2ecf783`, SC-306 and SC-298) found
+that switching A and B ignored the state a built-in device loads beside its parameters (`plugin_state`), on
+Color Cab and on the built-ins that hold a sample. The lead ruled by note the same night. The fix was made on
+the branch (`832f01f72`) and landed with #945 on 19 December.
+
+### Decisions
+
+1. **A bank holds the device's whole setting,** the state it has loaded included, not only its parameters.
+   Switching between A and B switches that state too.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | SC-298 on main (#945) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0293 d2 to d4 | a bank is the whole setting (d1) |
+| `collab/README.md` | ADR 0298 used |
+
+## ADR-0299 — Consolidate keeps the MIDI clips' bank and program only when every source holds the same — `DECIDED` (2026-12-19) — **THE LEAD'S RULING OF 19 DECEMBER ON SC-56, ON A FINDING OF ITS FIRST REVIEW; HIS TO STRIKE; STAGED WITH 1.33**
+
+**What this records.** SC-56 gives a MIDI clip an optional Bank, Sub-Bank and Program, staged under schema
+minor 1.33. The first review of `codex/editor-keys-midi` (`d3adfea42`) found that Consolidate dropped them
+(`midi_clip_programs`). The lead ruled by note the same night; the fix passed the second look and landed with
+#944 on 19 December.
+
+### Decisions
+
+1. **When every source clip holds the same values, the new clip keeps them.**
+2. **When the sources differ, Consolidate is refused,** as it is for other clips with settings of their own.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | SC-56 on main (#944), staged under 1.33 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-56 | ruled (d1, d2) |
+| `collab/README.md` | ADR 0299 used |
+
+## ADR-0300 — Keep Latency: only its greyed look while monitoring is Off; the defaults stay — `DECIDED` (2026-12-19) — **THE LEAD'S WORD OF 19 DECEMBER ON SC-610, AFTER HIS RULING OF 14 DECEMBER IN THE ROW; HIS TO STRIKE**
+
+**What this records.** The reading of 14 December (`docs/LIVE-READINGS-14-December-2026.md`) showed that
+Live 12 starts both a new audio track and a new MIDI track with Keep Latency on, as ADI already did, and
+the lead ruled that day that no fix is to be built from SC-610 and that only the button's greyed look while
+monitoring is Off remains (the row, in brackets). On 19 December he allowed that look as a fix of its own.
+It landed with #947 the same day.
+
+### Decisions
+
+1. **On a new audio track Keep Latency is greyed while monitoring is Off,** and lights when monitoring is
+   Auto or In. The saved setting is not touched.
+2. **The defaults are unchanged:** both track kinds start with Keep Latency on.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | SC-610 on main (#947) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-610 | the look it left open is built (d1) |
+| `collab/README.md` | ADR 0300 used |
+
+## ADR-0301 — A rack's Auto Select is saved with the song, as Live 12 keeps it with the Set; the chain strips' fold stays view state — `DECIDED` (2026-12-19) — **THE LEAD'S RULINGS OF 19, 20 AND 23 DECEMBER ON SC-305 AND SC-303, HIS TO STRIKE; THE AUTO SELECT HALF OF 19 DECEMBER IS REPLACED ON 20 DECEMBER, AFTER THE LIVE READING; SCHEMA MINOR 1.50**
+
+**What this records.** On 19 December the lead ruled, for the builder of SC-305 and SC-303, that a rack's
+Auto Select and the fold of a rack's chain strips in the mixer are view state: kept with the window, with no
+field in the song and no step of Undo. `codex/rack-chains` built both that way and landed with #959. The
+Live reading of 20 December then found that Live 12 keeps Auto Select per rack with the Set, and that
+switching it does not count as a change, so that saving straight afterwards loses it. The lead replaced
+the Auto Select half the same evening and gave it schema minor 1.50. On 23 December, at the second look of
+the fix branch for it, he ruled on what the branch leaves.
+
+### Decisions
+
+1. **Auto Select is saved per rack with the song,** as Live 12 keeps it with the Set (reading of
+   20 December). Its table is staged under schema minor 1.50. *This replaces the ruling of 19 December
+   that it is view state.*
+2. **The fold of a rack's chain strips stays view state:** kept with the window, no field in the song, no
+   step of Undo (19 December; stands).
+3. **A switch of Auto Select on its own is not an edit of the song,** the branch's rule, which the lead kept
+   on 23 December. So when a rack whose switch is saved is deleted and brought back by Undo, a switch changed
+   after that and followed by Ctrl+S or by closing leaves the saved switch as it was.
+4. **A rack copied by Duplicate straight after its switch was changed, before any other edit, carries the
+   switch the song last held.** That is recorded as a register row, not fixed (23 December).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d2 | SC-303 on main (#959, `codex/rack-chains`) |
+| d1, d3 | `codex/rack-auto-select` and its fix branch `claude-work/fix-rack-auto-select` (`2f7b436f5`): second look LAND AFTER FIXES on 23 December; not on main |
+| d1 | `collab/RESERVATIONS.md`, schema minor 1.50 |
+| d4 | a register row, owed when the branch lands |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-305 | ruled (d1, d3, d4); the view state built by #959 is replaced when the branch lands |
+| SC-303 | the fold ruled (d2) |
+| `collab/README.md` | ADR 0301 used |
+
+## ADR-0302 — A song from a newer ADI: a newer minor opens for writing with one notice and keeps what it does not know; a newer major opens read-only with one notice and no edit commands — `DECIDED` (2026-12-19) — **THE LEAD'S RULING OF 19 DECEMBER ON SC-168, HIS TO STRIKE; SPEC §11 STANDS**
+
+**What this records.** SC-168 asks that a project made by a newer ADI say so when an older ADI opens it.
+Today a newer major opens read-only with no word and each edit fails on its own, and a newer minor opens
+for writing with no word. Its builder asked on 19 December, and the lead ruled by note that the format's
+own compatibility rules stand. The work landed with #946 the same day.
+
+### Decisions
+
+1. **SPEC §11 stands.** A song of a newer minor opens read-write, and the tables and columns this build does
+   not know are kept.
+2. **A song of a newer major opens read-only, with one plain notice,** and the edit commands are
+   unavailable.
+3. **A song of a newer minor gets one notice,** and a test proves that the unknown tables survive an edit
+   and a save.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d3 | SC-168 on main (#946); `docs/format/SPEC.md` §11 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-168 | ruled (d1 to d3) |
+| `collab/README.md` | ADR 0302 used |
+
+## ADR-0303 — A library clip: a double-click in the Browser inserts it, File > Open opens it as a project; a Return track and Main are refused with a status line — `DECIDED` (2026-12-19) — **THE LEAD'S RULINGS OF 19 DECEMBER ON SC-143 AND SC-144, AT THEIR FIRST REVIEW; REFINES ADR-0295 d3 AND d4; HIS TO STRIKE**
+
+**What this records.** The first review of `codex/library-transfer` (`5b797f8a3`; SC-143, SC-144, SC-403)
+made six findings. Two of them needed a choice: a double-click on a library clip in the Browser opened it
+as a project, and a Return track could be saved but not brought back in. The lead ruled on both by note,
+with the findings. The branch landed with #960 and #961 on 20 December.
+
+### Decisions
+
+1. **A double-click on a library clip in the Browser inserts it,** as dropping it does (ADR-0295 d4).
+2. **File > Open opens a library clip as a project** (ADR-0295 d3).
+3. **Saving a Return track or the Main track to the library is refused, with a line in the Status Bar.**
+   The review had found that a Return track could be saved but not brought back in.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d3 | SC-143 and SC-144 on main (#960, #961) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0295 d3, d4 | the Browser's double-click inserts; File > Open opens (d1, d2) |
+| `collab/README.md` | ADR 0303 used |
+
+## ADR-0304 — A tuning loaded from the Browser goes onto the key active at the insertion point; the keyboard map waits for TU-02 — `DECIDED` (2026-12-19) — **THE LEAD'S RULING OF 19 DECEMBER ON SC-241, HIS TO STRIKE; NO SCHEMA MINOR; THE BUILDING BRANCH IS NOT ON MAIN**
+
+**What this records.** SC-241 asks that a tuning be loaded from the Browser: a Tunings label, a
+double-click or a dropped tuning file. Its builder asked on 19 December, and the lead ruled by note.
+
+### Decisions
+
+1. **A loaded tuning goes onto the key that is active at the insertion point.**
+2. **The keyboard map waits for TU-02.** No schema minor is taken for it.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | SC-241 on `codex/midi-browser` (with SC-59 and SC-592): reviewed LAND AFTER FIXES, not on main |
+| d2 | plan row TU-02 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-241 | ruled (d1, d2) |
+| `collab/README.md` | ADR 0304 used |
+
+## ADR-0305 — A note's chance and its velocity deviation, built as Live 12 has them; the deviation in a side table under schema minor 1.45 — `DECIDED` (2026-12-19) — **THE LEAD'S RULING OF 19 AND 20 DECEMBER ON SC-230, UNDER THE STANDING RULE OF ADR-0203 d1, HIS TO STRIKE; TAKES THE DECISION DF-E142 LEFT TO THE DIRECTOR; THE BUILDING BRANCH IS NOT ON MAIN**
+
+**What this records.** SC-230 asks that a note's chance and its velocity deviation be set in the window.
+Its first builder stopped on 17 December, and DF-E142 recorded that velocity deviation needs a field in
+the schema and that chance needs the op handler, a decision on the lane's look and playback, with the
+decision owed by the director. On 19 December the lead assigned the side table schema minor 1.45 (plan row
+MI-09) and ruled that it is built as Live 12 has it; on 20 December he wrote out for the builder that the
+Chance lane and the velocity range are Live 12's. Live's behaviour is the standing rule (ADR-0203 d1).
+
+### Decisions
+
+1. **A note's chance and its velocity deviation are built as Live 12 has them,** the Chance lane and the
+   velocity range included.
+2. **Velocity deviation is kept in a side table** (MI-09), staged under schema minor 1.45.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | `codex/note-chance-deviation`: second look LAND, to be joined with main before it lands; not on main |
+| d2 | `collab/RESERVATIONS.md`, schema minor 1.45 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| DF-E142 | the decision on the lane's look is taken by the lead under ADR-0203 d1 (d1); the director may strike it |
+| SC-230 | ruled (d1, d2) |
+| `collab/README.md` | ADR 0305 used |
+
+## ADR-0306 — Auto Filter's Low + High: an eleventh type at the end of the list with two cutoffs of its own, and a mark on the lanes that use it — `DECIDED` (2026-12-19) — **THE LEAD'S RULINGS OF 19, 21 AND 23 DECEMBER ON SC-480, HIS TO STRIKE; CARRIES ADR-0294 d4; NO SCHEMA MINOR**
+
+**What this records.** SC-480 is the director's wish of 28 November: one Auto Filter that cuts the lows
+and the highs at once, with two cutoffs. ADR-0294 d4 makes the same filter the Transition line's default.
+On 19 December the lead ruled how the new type joins the list; on 21 December, for its builder, how a
+Type automation lane holds the new choice; on 23 December, at the second look of its fix branch, on presets
+read by an older build. The work landed with #996 on 23 December.
+
+### Decisions
+
+1. **"Low + High" is a new type at the end of Auto Filter's list.** The existing types keep their values and
+   their meaning.
+2. **The low and the high cutoff are parameters of their own,** so that the Transition line can drive both
+   (ADR-0294 d4).
+3. **Modulation moves both cutoffs.**
+4. **A song is marked so that an older build refuses it only when the new type is in use.**
+5. **A Type lane that uses the eleventh choice carries an essential extension of its own,** for that lane
+   only: it runs on an eleven-step scale, and every other lane keeps the ten-step scale. No schema minor.
+   Five conditions hold: the lane is rescaled in the same step of Undo; in one direction only; copies carry
+   the mark or convert the lane; older readers refuse it; lanes of the first and second versions keep
+   playing (21 December).
+6. **A device preset saved by this build and read one step off by an older build is not a blocker:** only
+   an older preset read by a newer build must hold (23 December).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d6 | SC-480 on main (#996: `codex/filter-low-high` with the Device Compare fix of `claude-work/fix-filter-low-high`) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-480 | ruled (d1 to d6) |
+| ADR-0294 d4 | its two cutoffs are parameters of their own (d2) |
+| `collab/README.md` | ADR 0306 used |
+
+## ADR-0307 — Recording through a loss of input of unknown length: the take goes on in the same clip, placed by the engine's clock, the lost span silent and marked — `DECIDED` (2026-12-20) — **THE LEAD'S RULING OF 20 DECEMBER ON SC-503, HIS TO STRIKE; USES THE MARK OF ADR-0271 d13; NOTHING NEW IS DRAWN**
+
+**What this records.** SC-503: in the walk the first pass of a take stopped capturing after 2.19 s while
+playback went on, because the driver reported missing input without a reliable frame count. Its builder
+asked on 20 December about a loss of input of unknown length. The lead ruled by note the same day. The work
+landed with #970 that evening.
+
+### Decisions
+
+1. **The take goes on in the same clip.**
+2. **Audio after the loss is placed at the engine's position,** counted by the frames of the audio
+   callbacks, never appended after the frames that were received.
+3. **The span flagged as lost is silence.**
+4. **The gap is written into the take and shown with the existing mark of ADR-0271 d13.** No new look.
+5. **The take stops only when the driver reports that the device is gone or the stream has stopped.**
+6. **The behaviour that kept resampling marked inputs changes to this one.**
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d6 | SC-503 on main (#970, `codex/record-through-gaps`) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-503 | ruled (d1 to d6) |
+| ADR-0271 d13 | its gap mark also shows a loss of input (d4) |
+| `collab/README.md` | ADR 0307 used |
+
+## ADR-0308 — A new clip in Scale Mode: Live's way where no key event covers it; under a key event the key map governs — `DECIDED` (2026-12-20) — **THE LEAD'S RULING OF 20 DECEMBER ON SC-362, ON A FINDING AND A QUESTION OF ITS SECOND LOOK; HIS TO STRIKE**
+
+**What this records.** The second look of `codex-work/control-bar` (`8f8688aea`; SC-361, SC-362) found that a
+new clip made in a song with the staged 1.39 Scale Mode took a local scale and stopped following the key
+map and the tuning, and asked how the two should meet. The lead ruled by note the same day. The fixes landed
+with #973 on 21 December.
+
+### Decisions
+
+1. **Where no key event covers a new clip's position, ADI does as Live 12:** with Scale Mode on, the new clip
+   takes the Control Bar's scale.
+2. **Where a key event covers the clip's position, the key map governs:** the clip gets no local scale and
+   keeps its tuning.
+3. **Nothing visible changes.**
+
+### Not decided yet
+
+- What the Control Bar shows over a key event: DF-W84.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d3 | SC-362 on main (#973), staged under 1.39 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-362 | ruled (d1 to d3) |
+| `collab/README.md` | ADR 0308 used |
+
+## ADR-0309 — A MIDI track's MIDI To, as Live 12: one destination per track; a device's MPE zone is saved with it; staged under 1.47 and 1.48 — `DECIDED` (2026-12-20) — **THE LEAD'S RULINGS OF 20 AND 21 DECEMBER ON SC-277 AND SC-406, HIS TO STRIKE; SCHEMA MINORS 1.47 AND 1.48; THE BUILDING BRANCH IS NOT ON MAIN**
+
+**What this records.** The builder of SC-277 and SC-406 asked one question on each row on 20 December. The
+lead ruled on both by note and assigned the two minors. At the branch's review
+on 21 December he added a case to the findings and ruled on one more.
+
+### Decisions
+
+1. **SC-277 is built now as Live 12 has it: one MIDI To per MIDI track,** to a hardware port or to another
+   track, with a channel.
+2. **MIDI From's taps, and capture after MIDI effects, stay with MX-25.**
+3. **The MPE zone (lower or upper, with 1 to 15 member channels) belongs to the device** and is saved in the
+   song; presets and copies carry it.
+4. **Inserting an instrument on the track clears its MIDI To in the same step of Undo** (21 December).
+5. **The MIDI To commands are refused on a track that holds an instrument,** so that no state exists that
+   only a command can reach (21 December).
+6. **SC-277's MIDI To is staged under schema minor 1.47, and SC-406's zone under 1.48.** Schema minor 1.28
+   keeps what main already stages under it: the MPE zone and channel range sent to a hardware MIDI
+   output, as optional keys on the existing output row. The two new minors add the track's own MIDI To
+   and the zone a device holds.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d6 | `codex/midi-destinations`: reviewed LAND AFTER FIXES; a second look, a finding and a join with main open; not on main |
+| d2 | plan row MX-25 |
+| d6 | `collab/RESERVATIONS.md`, schema minors 1.47 and 1.48; 1.28 unchanged |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-277 | its MIDI half ruled (d1, d2, d4 to d6) |
+| SC-406 | ruled (d3, d6) |
+| `collab/README.md` | ADR 0309 used |
+
+## ADR-0310 — Seven deferred rows ruled on 20 December: Global Groove Amount is built as a lane, and six smaller rows — `DECIDED` (2026-12-20) — **THE LEAD'S RULINGS OF 20 DECEMBER, HIS TO STRIKE; REPLACES ADR-0296 d2; CLOSES DF-W49**
+
+**What this records.** On 20 December a builder went through `docs/DEFERRED.md` for rows whose waiting
+condition is now met, and asked about seven of them. The lead ruled on all seven by note the same evening.
+
+### Decisions
+
+1. **DF-W83: Global Groove Amount is built as a lane on the Main track,** from 0 to 130 %, read at a note's
+   original tick. It took no schema minor (21 December). *This replaces ADR-0296 d2.*
+2. **DF-W49: the Export page keeps the behaviour its sheets give.** The row closes.
+3. **DF-W6: the `tracks.role` column stays with the Mix View's work.** No schema minor is taken for it now.
+4. **DF-W32: the held peak, read through one owner per strip, is built now,** with no change to the look.
+5. **DF-E84: `audio.loopbackSource` stays an engine row.** Where Settings shows the setting, it is hidden
+   until the input is wired.
+6. **DF-E96 (b): a frozen track gone stale is marked as its sheet draws it;** where the sheet has no
+   drawing, by a word on its label.
+7. **DF-E129: an insert takes the upgrade of an unused version 1 Utility ref,** as the row describes.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | DF-W83; `codex/groove-lane` (desk review of 22 December: do not land yet); not on main |
+| d2 | DF-W49, closed |
+| d3 | DF-W6 |
+| d4, d6 | #996 (`codex/strip-readouts`) |
+| d5 | #985 (`codex/audio-settings`): the loopback row is hidden |
+| d7 | #979 (`codex/utility-reference`) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0296 d2 | replaced (d1) |
+| DF-W83, DF-W6, DF-E84, DF-E96 | ruled (d1, d3, d5, d6) |
+| DF-W49, DF-W32, DF-E129 | closed (d2, d4, d7) |
+| `collab/README.md` | ADR 0310 used |
+
+## ADR-0311 — The compact Debug build: an opt-in preset; the full Debug build stays the default, and the test programs stay as they are — `DECIDED` (2026-12-20) — **THE LEAD'S APPROVAL OF 20 DECEMBER OF A MEASURED PROPOSAL, HIS TO STRIKE; CLOSES DF-E146**
+
+**What this records.** On 19 December the hosted machines ran out of disk in the Debug build several times,
+and four workflow changes (no debug information and no incremental link on hosted Windows; `-g1` on hosted
+Linux, for the build job, the Pd leg and the strict job) let landings through. The lead noted the cause for
+later: every test program links the whole core. On 20 December a builder measured it and proposed a cure.
+The lead approved the proposal by note, and the preset landed with #993 (in #994) on 22 December.
+
+### What was measured
+
+378 test programs; a full Debug build takes 176.24 GB, and the compact build that the hosted machines use
+takes 11.27 GB. The debug databases (68.7 GB) and the incremental link files (89.4 GB) are 89.7 % of the
+full build.
+
+### Decisions
+
+1. **An opt-in compact Debug preset, with its documentation.**
+2. **The full Debug build stays the default.**
+3. **No shared core library for the tests and no merging of test programs.**
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d3 | `CMakePresets.json` on main (#993, in #994): the presets `compact-debug` and `compact-debug-windows` |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| DF-E146 | closed |
+| `collab/README.md` | ADR 0311 used |
+
+## ADR-0312 — The menus of a mixer control: Live's entries first, in Live's order, then ADI's own — `DECIDED` (2026-12-20) — **THE LEAD'S RULING OF 20 DECEMBER ON SC-460, HIS TO STRIKE**
+
+**What this records.** SC-460 asks for Live's right-click menu on a mixer control: a track's volume, its pan,
+a send. The lead ruled on its order by note for its builder on 20 December. The work landed with #984, in #990, on 22 December.
+
+### Decisions
+
+1. **Live 12's entries come first, in Live's order.**
+2. **ADI's own entries follow them:** the three choices of a send's tap and Copy Parameter Name.
+3. **An entry whose function ADI does not have yet is greyed, with its reason.**
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 to d3 | SC-460 on main (#984, in #990); test `mixerAutomationMenus` |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-460 | ruled (d1 to d3) |
+| `collab/README.md` | ADR 0312 used |
+
+## ADR-0313 — Cut and Delete Track may keep a step of Undo of their own for a plug-in's silent patch change — `DECIDED` (2026-12-21) — **THE LEAD'S RULING OF 21 DECEMBER ON DF-E108, HIS TO STRIKE; THE BUILDING BRANCH IS NOT ON MAIN**
+
+**What this records.** DF-E108 says that Cut, Copy, Duplicate and Delete Track first capture every
+plug-in's state, which can journal a step of its own before they act. The lead ruled on the row by note
+for its builder on 21 December.
+
+### Decisions
+
+1. **Cut and Delete Track may keep a separate step of Undo for a real, silent patch change of a plug-in,**
+   on these conditions:
+   - only for the tracks being removed and what they hold;
+   - no step when nothing has changed;
+   - a plain label that names the device;
+   - the two steps keep their order on Undo and on Redo;
+   - refused when the plug-in's state cannot be had.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | `codex/mixed-undo` and its fix branch `claude-work/fix-mixed-undo`: second look LAND AFTER FIXES on 23 December; not on main |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| DF-E108 | ruled (d1) |
+| `collab/README.md` | ADR 0313 used |
+
+## ADR-0314 — A drum chain's preset waits for a reading of Live 12; until then Save Preset stays off for drum chains — `DECIDED` (2026-12-22) — **THE LEAD'S RULING OF 22 DECEMBER ON SC-308, HIS TO STRIKE**
+
+**What this records.** A walk in the real window found that a Drum Rack's chains had no chain menu, and its
+builder made `codex-work/drum-chain-info` for the chain's Info Text and colour. It asked how a drum chain
+preset should be recalled, with its Receive, Play, choke and return settings. The lead ruled by note. The
+branch landed with #994 on 22 December.
+
+### Decisions
+
+1. **Recalling a drum chain's preset, with its Receive, Play, choke group and returns, is a job of its own,**
+   built to a reading of Live 12 (a saved pad chain).
+2. **Until then Save Preset stays unavailable for drum chains.** A chain preset carries no drum mapping today
+   (`preset::captureChain` reads none, the review of 22 December).
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d2 | SC-308 on main (#994) |
+| d1 | a Live reading, owed |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| SC-308 | ruled (d1, d2) |
+| `collab/README.md` | ADR 0314 used |
+
+## ADR-0315 — In the register, a behaviour that works only in a song with a staged format step is partly on main — `DECIDED` (2026-12-22) — **THE LEAD'S RULING OF 22 DECEMBER ON THE REGISTER CHECK OF 20 DECEMBER, HIS TO STRIKE**
+
+**What this records.** The register check of 20 December (#988, `docs/review/sc-register-check-2026-12-20.md`)
+marked a row partly on main where its behaviour works only in a song that holds a staged table. The lead
+confirmed that rule on 22 December. Main still writes format 1.24, and none of the staged minors 1.29 to
+1.51 is switched on.
+
+### Decisions
+
+1. **A behaviour that works only in a song holding a staged table is marked partly on main,** and its gap
+   is that the format step must ship.
+
+### Not decided yet
+
+- When the staged format steps ship. The lead plans that work after the plug-ins.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | `docs/SANITY-CHECK.md` as checked by #988 and #995 |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| `docs/SANITY-CHECK.md` | the rule for its State cells (d1) |
+| `collab/README.md` | ADR 0315 used |
+
+## ADR-0316 — A rack's zone fades follow Live 12's level law; songs saved before keep their zones and play at the new levels — `DECIDED` (2026-12-23) — **THE LEAD'S RULING OF 23 DECEMBER, AFTER THE SECOND LOOK OF THE RACK ZONE LEVELS FIX, HIS TO STRIKE**
+
+**What this records.** `codex/rack-zone-levels` brought a rack's zone fades to Live 12's level law, following
+the reading of 20 December: key and velocity zone fades are straight lines, and the chain selector's fade
+is equal power. The second look of its fix branch (23 December) noted that a song saved with zone fades then
+plays at another level when opened (a selector zone of 40/60/80/100 at 50 goes from -6.0 dB to -2.7 dB),
+which only the builder's log announced, and suggested a line in `docs/DECIDED.md`. The lead ruled that the
+law stands and is recorded. The branch landed with #996 on 23 December.
+
+### Decisions
+
+1. **A rack's zone fades follow Live 12's level law:** key and velocity fades are straight lines, and the
+   chain selector's fade is equal power, a quarter sine.
+2. **A song saved before keeps its stored zones,** and plays at the new law's levels when opened.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1, d2 | #996 (`codex/rack-zone-levels` with `claude-work/fix-rack-zone-levels`) |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| `collab/README.md` | ADR 0316 used |

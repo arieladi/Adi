@@ -127,6 +127,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - Any point of the history tree opens as a silent read-only tab to copy from. ADR-0111 d1 to d4. State: planned (HI-04, PD-15).
 - Views of the one history filtered by a track or by the mixer may be added; a second Undo with its own Ctrl+Z is not. ADR-0269 d7. State: planned (HI-06).
 - With a plug-in's own window open, Ctrl+Z inside the window is the plug-in's own, and saving writes the plug-in's present state. ADR-0269 d8. State: planned (HI-07).
+- Cut and Delete Track may keep a separate step of Undo for a plug-in's real, silent patch change: only for the removed tracks and what they hold, none when nothing changed, a plain label naming the device, the two steps keeping their order on Undo and on Redo, refused when the state cannot be had. ADR-0313 d1. State: in work (DF-E108, `claude-work/fix-mixed-undo`, not on main).
 
 ## Export and render
 
@@ -160,6 +161,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - While an export runs no edit, Save As, recording, Freeze, Bounce or second export can start; Cancel leaves no partial file and puts back a file that was moved aside; at the end the Status Bar names the file. ADR-0270 d1. State: built in part (edits refused, Cancel's rollback, the Status Bar's name, SC-470); in work (export safety chain) for the doors still open.
 - If a track changed while it was frozen or bounced in the background, nothing is applied and the user is told; a playing track switches to its frozen sound only at a point where nothing of it is heard. ADR-0270 d6. State: in work (export safety chain).
 - The export engine loads its own copies of the plug-ins, so a large sampler is in memory twice while it runs; releasing the playing engine's plug-ins is not built now. ADR-0270 d7. State: built.
+- The Export page keeps the behaviour its sheets give, and DF-W49 closes on it. ADR-0310 d2. State: decided (DF-W49 closed).
+- A frozen track gone stale is marked as its sheet draws it, or by a word on its label where the sheet has none. ADR-0310 d6. State: built (#996, DF-E96 (b)); DF-E96 (a) stays deferred.
 
 ## Fades and clip envelopes
 
@@ -250,6 +253,9 @@ backlog; ADR-0064's six rules above apply to every item.
 - Renders are at the project's rate; a take converts for playback and in renders; samples that clipped at the input are marked. ADR-0271 d5. State: planned (CT-09).
 - A take never loses audio silently. ADR-0266 d6. State: built in part (SC-254, #807); planned (CT-09).
 - ADI never silently discards committed audio, says what it could not recover, and states the longest loss after a crash as a number. ADR-0271 d14. State: planned in part (PD-06, CT-09); deferred (DF-E100) for the longest loss stated as a number.
+- On a new audio track Keep Latency is greyed while monitoring is Off and lights at Auto or In; both kinds of track start with it on, as Live 12. ADR-0300 d1, d2. State: built (#947).
+- A take goes on through a loss of input of unknown length: in the same clip, placed at the engine's position by the callbacks' frames, the lost span silent and shown with ADR-0271 d13's gap mark; it stops only when the driver reports the device gone or the stream stopped. ADR-0307 d1 to d6. State: built (#970).
+- The Loopback input's setting is hidden in Settings until it is wired, and the row stays the engine's. ADR-0310 d5. State: deferred (DF-E84); the hiding is built (#985).
 
 ## Editing and arrangement
 
@@ -311,6 +317,11 @@ backlog; ADR-0064's six rules above apply to every item.
 - Every tuning source Live accepts is accepted and re-exported byte for byte. ADR-0227. State: planned (TU-01 to TU-03).
 - No standard notation or score editor. ADR-0103 d5. State: decided (a refusal).
 - Step input exactly Live's, Humanize and Randomize as Live's two controls, and MIDI file import and export exactly Live's with no options box, all at P2; 128 held notes per track. ADR-0203 d7. State: built (the 128 held notes per track); planned (MI-03, MI-05, TM-IC-02).
+- Velocity Shaper and Euclidean are built and keep no settings in the song, as Live 12, whose tools' settings are shared and lost on a restart (schema minor 1.40 released); tools a user installs and the user's own chord banks are postponed, their format a question for the director. ADR-0297 d1 to d3. State: built (#950, #986); deferred (DF-E144) for user tools and chord banks.
+- Consolidate keeps the MIDI clips' Bank, Sub-Bank and Program when every source holds the same values, and is refused when they differ. ADR-0299 d1, d2. State: built (#944), staged under 1.33.
+- A tuning loaded from the Browser goes onto the key active at the insertion point; the keyboard map waits for TU-02, with no schema minor. ADR-0304 d1, d2. State: in work (SC-241, `codex/midi-browser`, not on main).
+- A note's chance and its velocity deviation are built as Live 12 has them, the Chance lane and the velocity range included; the deviation sits in a side table staged under 1.45. ADR-0305 d1, d2 (the lead's call under ADR-0203 d1, where DF-E142 had waited for the director). State: in work (SC-230, `codex/note-chance-deviation`, not on main).
+- With Scale Mode on, a new clip takes the Control Bar's scale where no key event covers it, as Live 12; under a key event the key map governs, and the clip gets no local scale and keeps its tuning; nothing visible changes. ADR-0308 d1 to d3. State: built (#973), staged under 1.39; what the Control Bar shows over a key event is deferred (DF-W84).
 
 ## Clip View
 
@@ -337,7 +348,7 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Browser
 
-- A library clip (a clip dragged into the Browser to keep) is an ordinary ADI project holding one track with one clip, its settings, envelopes, the track's devices and its media, named `<name>.clip.adi`; no new field, marker, format or minor; it opens as a project; dropped on a track it brings the clip and its devices as Live's Live Clip; its media travels in its own folder. ADR-0295 d1 to d5. State: in work (SC-143, on a branch).
+- A library clip (a clip dragged into the Browser to keep) is an ordinary ADI project holding one track with one clip, its settings, envelopes, the track's devices and its media, named `<name>.clip.adi`; no new field, marker, format or minor; it opens as a project; dropped on a track it brings the clip and its devices as Live's Live Clip; its media travels in its own folder; a double-click in the Browser inserts it and File > Open opens it as a project; a Return track and Main are refused with a status line. ADR-0295 d1 to d5, ADR-0303 d1 to d3. State: built (#960, #961).
 - The sample library is app-wide and searchable with no project open. ADR-0104 d1. State: built.
 - Samples audition with no project open. ADR-0104 d2. State: deferred (DF-E82).
 - With no project open, actions that need one are greyed with the reason shown. ADR-0104 d4. State: planned (WIN-06).
@@ -381,7 +392,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - A native grid-locked volume shaper. ADR-0062. State: planned (DEV-31).
 - Polarity is in Utility, as Live's; the sub-sample fine nudge is an addition at P2, outside Utility, arriving with Audio Alignment. ADR-0062 d5, ADR-0169 d4, ADR-0203 d4, d8. State: built (polarity); planned (TM-WT-08) for the nudge.
 - Utility's Channel Mode runs Left, Stereo, Right, Swap, as Live's, with the switch points unchanged; in Left and Right, Width and Mid/Side are greyed and keep their values, with Mono, Bass Mono and the unused phase button; a song's old Utility ref keeps the old order, and a new ref writes an essential marker so older builds refuse the song rather than play it wrongly; one marker rule for every built-in parameter version is owed. ADR-0287 d1 to d7 (amends ADR-0169's Utility row; the format is the lead's call, his to strike). State: planned (SC-607); deferred (DF-E129, DF-E130, DF-E131).
-- A built-in device's A and B settings follow Live 12's manual where it speaks (they start equal; copying and presets take the selected one; none on Racks, Max devices or plug-ins; a switch suspends the device's automation); otherwise the two banks live with the open document and are not saved, a switch is one step of Undo that restores the earlier selection, and a reopened song has the saved settings as A and a copy as B. ADR-0293 d1 to d4. State: in work (SC-298, on a branch).
+- A built-in device's A and B settings follow Live 12's manual where it speaks (they start equal; copying and presets take the selected one; none on Racks, Max devices or plug-ins; a switch suspends the device's automation); otherwise the two banks live with the open document and are not saved, a switch is one step of Undo that restores the earlier selection, and a reopened song has the saved settings as A and a copy as B; a bank holds the device's whole setting, the state it has loaded included. ADR-0293 d1 to d4, ADR-0298 d1. State: built (#945).
 - The limiter detects sample peak and never exceeds its ceiling; the EQ's signs and RMSC's clamp are fixed. ADR-0096 d2 to d4. State: built.
 - The limiter's auto-release is not built: ADR-0096 records it only as a gap of the original goal; Live's Limiter comes as a DEV-22 device. ADR-0096, ADR-0249 d7. State: planned (DEV-22).
 - A simple DJ Filter device, a clone of a DJ controller's filter knob, beside Auto Filter; its curves come from Mixxx's filter, and it shares the EQ's filter cores and is a pure bypass at centre. ADR-0187 d3, ADR-0188 d8, ADR-0203 d8, ADR-0204 d1. State: planned (DEV-22).
@@ -397,6 +408,8 @@ backlog; ADR-0064's six rules above apply to every item.
 - An OTT-style multiband is cloned in behaviour, and a drum-rack tab with beatbox-to-MIDI comes at P3. ADR-0187 d3. State: planned (PLAN §2, the table of P2 and P3 rulings).
 - Real-time neural processing may run inside the program; a guitar suite comes next year. ADR-0186 d1 to d6. State: planned (PLAN §2, the table of P2 and P3 rulings) for the guitar suite.
 - Devices spread over the processor's cores; on by default at buffers of 1,024 samples and above, and off below until the 256-sample tail closes, with no further measurement gating it. ADR-0229 d6, ADR-0245 d13, ADR-0248 d6. State: planned (DEV-23).
+- Auto Filter has a Low + High type, the eleventh, at the end of its list, with a low and a high cutoff of their own that modulation moves together; an older build refuses a song only when the type is in use; a Type lane that uses it carries a mark of its own and an eleven-step scale, with no schema minor; a preset of this build read one step off by an older build is not a blocker. ADR-0306 d1 to d6. State: built (#996).
+- An insert into a song whose version 1 Utility ref has no devices upgrades that ref to version 2 in the same step. ADR-0310 d7. State: built (#979, DF-E129).
 
 ## Instruments
 
@@ -434,6 +447,9 @@ backlog; ADR-0064's six rules above apply to every item.
 - Volume, pan and mute automation plays, and a plug-in's parameters follow their lanes. ADR-0164 d1, ADR-0165 d1. State: built.
 - Live's rack behaviour: chains run in parallel and are summed; an Instrument Rack has no audio input and consumes notes; notes pass a rack once; a rack switched off stops its children and keeps its delay; Drum Racks and MIDI Effect Racks stay skipped and named until DEV-04 and their merge. ADR-0253 d5 to d7. State: in work (rack branch); planned (DEV-01); deferred (DF-E74) for the MIDI Effect Rack's merge.
 - A Mid/Side rack made by one command, after racks play. ADR-0254 d23. State: planned (DEV-35).
+- A rack's Auto Select is saved per rack with the song, as Live 12 keeps it with the Set, staged under 1.50; a switch alone is not an edit of the song; a Duplicate straight after a switch carries the switch last held, a register row; the fold of the chain strips in the mixer stays view state. ADR-0301 d1 to d4 (d1 replaces the view state ruled on 19 December). State: built as view state (#959); in work (SC-305, `claude-work/fix-rack-auto-select`, not on main).
+- A drum chain's preset, with its Receive, Play, choke group and returns, is a later job built to a reading of Live 12; until then Save Preset is off for drum chains. ADR-0314 d1, d2. State: built for d2 (#994); decided, nothing carries d1 yet.
+- A rack's zone fades follow Live 12's level law, key and velocity fades straight and the chain selector's fade equal power; a song saved before keeps its zones and plays at the new levels. ADR-0316 d1, d2. State: built (#996).
 
 ## Pd and modular
 
@@ -495,6 +511,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - The Mix View seat's answers: the Enhanced Spectrogram's first version (peak cells, time reassignment), a Scope trigger and up to eight Scope layers, Focus Match Apply writing new bands into the EQ's free slots in one undo step, and no external key. ADR-0255 d3 (a) to (g). State: planned (MX-21, MX-13); deferred (DF-M3).
 - The rows show channels that have Mix View tools by default; Clip and Limiter have their own switches, Clip first; EQ, Carve and Focus are separate pages in that order; a suggestion changes nothing until applied. ADR-0240 d4. State: built in part (the rows' default; EQ, Carve and Focus in that order).
 - The Mix View's Align keeps its name; Live's Align Delay stays its own device. ADR-0269 d5. State: built.
+- The `tracks.role` column stays with the Mix View's work, and no schema minor is taken for it now. ADR-0310 d3. State: deferred (DF-W6).
 
 ## Mixer and routing
 
@@ -533,6 +550,9 @@ backlog; ADR-0064's six rules above apply to every item.
 - A return's own sends are off until Enable Send; a return may then feed another return, or itself for feedback; every other routing loop is refused. ADR-0203 d3. State: built; planned (MX-05) for the window.
 - When recording, the threshold that bypasses slow plug-ins on armed tracks starts off, as Live; Live's Reduced Latency When Monitoring is added, off by default. ADR-0203 d4, d21. State: built (both settings, off by default); planned (MX-09).
 - A return inside a group: Insert Return Track in Group or a drag puts it there; its letters start with the group's initial; every track in the group, at any depth, has its send; one click on a mixed Pre/Post switch sets every send to Post. ADR-0247 d2, ADR-0246 d2, ADR-0248 d6. State: built (DF-W33, #733).
+- On the Main track Song Tempo edits the song's own tempo map, with no second store; Global Groove Amount is a lane from 0 to 130 %, read at a note's original tick, with no schema minor. ADR-0296 d1, ADR-0310 d1 (which replaces ADR-0296 d2's greyed entry). State: built for Song Tempo (#967); in work for Global Groove Amount (DF-W83, `codex/groove-lane`, not on main).
+- A MIDI track has one MIDI To, as Live 12: a hardware port or another track with a channel; inserting an instrument clears it in the same step, and its commands are refused on a track holding an instrument; a device's MPE zone (lower or upper, 1 to 15 member channels) is saved in the song and carried by presets and copies; staged under 1.47 and 1.48; MIDI From's taps stay with MX-25. ADR-0309 d1 to d6. State: in work (SC-277, SC-406, `codex/midi-destinations`, not on main).
+- A mixer control's right-click menu holds Live 12's entries first, in Live's order, then ADI's three choices of a send's tap and Copy Parameter Name; an entry whose function is missing is greyed with its reason. ADR-0312 d1 to d3. State: built (#984).
 
 ## Analysers and meters
 
@@ -557,6 +577,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - Four mix-health measures join the Mix Radar: DC and rumble, low end and more. ADR-0254 d8. State: planned (MX-21).
 - Meters as ruled in the Settings review. ADR-0125 R-10. State: planned (MX-01, MX-10).
 - A performance panel that shows load. ADR-0125 R-24. State: planned (DEV-24, MX-28).
+- The mixer strip's held peak is read through one owner per strip, with no change to the look. ADR-0310 d4. State: built (#996, DF-W32).
 
 ## Plug-in hosting
 
@@ -674,6 +695,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - Collect All and Save is Live's plain command; the ZIP export stays beside it in the File menu as ADI's extra, with no key; Save a Copy writes a copy and stays in the current file. ADR-0203 d6. State: built; planned (PD-01, PD-02).
 - Collected samples keep their own names, with a short suffix when two clash. ADR-0258 d5. State: built.
 - A project on a network share is opened by one computer at a time, with an exclusive lock. ADR-0248 d7. State: planned (PD-05).
+- A song of a newer minor opens for writing with one notice and keeps what this build does not know (SPEC §11); a song of a newer major opens read-only with one notice and no edit commands. ADR-0302 d1 to d3. State: built (#946).
 
 ## Collaboration
 
@@ -791,3 +813,5 @@ backlog; ADR-0064's six rules above apply to every item.
 - ADiJ's DAW side is a few automation lanes per deck, set in advance and anchored to the track's beat grid; it must stay cheap on CPU and never glitch; it has no Mix View. ADR-0235 d1, d3, d4, d6. State: deferred (DF-R11).
 - ADiJ plays stems on a deck and serves CDJs over Pro DJ Link, both P1; its USB export writes Pioneer's formats, Rekordbox XML and a stems playlist beside the full mix. ADR-0191 d2, d3, ADR-0205 d8, ADR-0105 d5. State: deferred (DF-R11).
 - Channels, instruments, racks and automation drag between ADI and ADiJ. ADR-0133 d5. State: deferred (DF-R11).
+- Debug builds: an opt-in compact preset; the full Debug build stays the default; no shared core library for the tests and no merged test programs. ADR-0311 d1 to d3. State: built (#993).
+- In the register, a behaviour that works only in a song holding a staged table is partly on main, its gap the format step that must ship. ADR-0315 d1. State: built (#988, #995).

@@ -66,7 +66,7 @@ SC-174 baseline for the edit owner. In the app on Xvfb, I dragged a time range i
 
 - SC-85 used the proposed ADI JSON format under ADR-0258 d18. Each file contains a device format, UID and shell identity, a display name, normalized parameters, and optional named base64 state streams verified by BLAKE3. The device groups use a stable identity key. Track placement and automation stay in the song. The branch uses the configured User Library. SC-135 owns the first-launch default.
 
-- R50 is still open. I recommend keeping the existing refusal when a known instrument is double-clicked with an audio track selected until the Live reading confirms automatic MIDI-track creation. The branch builds the known-instrument path with no selection and records the audio-track choice in `kNewMidiTrackWhenAudioSelected`.
+- R50 is answered by the Live 12 reading of 20 December (not yet on main): an instrument double-clicked with an audio track selected goes onto a new MIDI track. #983 builds it: the refusal and `kNewMidiTrackWhenAudioSelected` are gone, and a known instrument activated with an audio track selected goes onto a new numbered MIDI track after the last track, selected, armed under Exclusive Arm, in one Undo step (test `browserDevices`). A drop straight onto an audio lane is still refused, and a saved instrument preset is still refused (SC-287).
 
 - SC-288 Group needs the rack playback and structural operations in DEV-01 and DEV-03. The current engine skips rack children. Both feature branches conflict with the landing stack, and DEV-01 still needs the ADR-0253 playback corrections. I recommend wiring Group after those revisions land so grouping an instrument or effect keeps it audible.
 
