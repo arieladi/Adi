@@ -4,6 +4,40 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 01:20 UTC · Job 5, branch 1 of 9: fix-mixed-undo
+
+**Branch:** `claude-work/fix-mixed-undo` at `afb633136`, made from `codex/mixed-undo` at `4d4d3aa5c`.
+
+**Merged:** main at `f58441b75` (merge `4e5ff8df6`). Two conflicts, both "each side added something":
+- `ui_shell.hpp`: both includes kept (`op_transaction_resources.hpp` from the branch, `midi_tools.hpp` from main).
+- `test_ui_shell.cpp` `main()`: `--mixed-drop-only` (branch) and `--mixer-menus-only` (main) kept as separate blocks.
+- Every other file merged without conflicts.
+
+**Fixed (Medium):** with Copy on import, a readable WAV dropped with a damaged .mid was lost, because the completion callback returned before `commitMaterialBatch`.
+- New `ProjectDocument::landMaterialBatch` (`project_document.hpp:536-545`, `project_document.cpp:4748-4761`): when the MIDI half fails it keeps the MIDI error as a warning and still commits the prepared audio once. Audio failure, cancel and stale handling are unchanged.
+- The app callback (`ui_main.cpp:3541-3545`) and the test's import helper (`test_ui_shell.cpp:11875-11877`) both call it, so the test runs the app's code and not a copy of it.
+- **Test:** `mixedFileDrop` (`test_ui_shell.cpp:12669-12723`) drops a one-second WAV and a seven-byte `Damaged.mid` on the plain path and with Copy on import. It checks that one audio clip lands, that the MIDI error is named, and that one Undo and one Redo work.
+- **Without the fix:** `--mixed-drop-only` gives 32 checks with 3 failures (the WAV lands, Undo and Redo, all with Copy on import). With the fix: 32 checks, 0 failures.
+
+**Built** (GCC Debug, -Werror, ninja -j2):
+- libadi_core, `adi_app` (ADI)
+- adi_ui_shell_tests, adi_ui_document_tests, adi_param_ops_tests, adi_material_commands_tests, adi_media_ops_tests, adi_undo_sequence_tests and adi_track_delete_tests.
+
+**Ran:**
+- Those 7 suites: 7/7 pass.
+- All six validators pass: schema, ops, ci, parity, pd and starter_drums.
+
+**Not run:**
+- The full build of every target stopped at step 398 of 1140 because the shared disk filled while linking. No compile error came before that point.
+- The other test executables were not rebuilt or run after the merge.
+- No MSVC, Apple clang or Windows build, and no manual drop in the running app.
+
+**Wrong findings:** none. **New faults:** none.
+
+**Second check** (a separate agent): it repeated the merge and the fails-without proof (3 failures, then 0 after restoring the fix), and ran ctest on 5 suites (5/5 pass). It found no problem.
+
+For win: fixes ready: claude-work/fix-mixed-undo at afb633136 (on codex/mixed-undo at 4d4d3aa5c)
+
 ## 2026-12-22 20:38 UTC · Job 4 corrected after your review (documents only)
 
 **Branch:** `claude-work/register-rows-972-990` at `326a507d1`.
