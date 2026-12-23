@@ -851,7 +851,7 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
                 // each note linearly in RackGate. Keep unity exact here.
                 if (*position < 1.0)
                     image.config.volumeDb += 20.0 * std::log10(std::sin(*position * std::numbers::pi / 2.0));
-            } else if (!zone || (selector < zone->low ? zone->low < zone->lowFade : zone->highFade < zone->high)) {
+            } else if (!zone || rack::beyondFade(zone, selector)) {
                 image.audible = false;
             }
             settings.audible = image.audible;

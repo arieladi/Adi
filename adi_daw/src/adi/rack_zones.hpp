@@ -55,6 +55,13 @@ struct Zones {
     return law == FadeLaw::Power ? std::sqrt(weight) : weight;
 }
 
+/// A value outside the zone on a side that has a fade. The chain's output
+/// ramps out there, while a hard edge lets the chain's tail decay.
+[[nodiscard]] constexpr bool beyondFade(const std::optional<Zone> &zone, int value) noexcept {
+    return zone && (value < zone->low ? zone->low < zone->lowFade
+                                      : value > zone->high && zone->highFade < zone->high);
+}
+
 struct ZoneWeights {
     double key = 1, velocity = 1, selector = 1;
     [[nodiscard]] double combined() const noexcept { return key * velocity * selector; }

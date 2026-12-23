@@ -1151,6 +1151,56 @@ void testRackChainControls() {
                   return track.id == 1 && track.name == "Changed without a new receipt";
               }), "an already consumed mute receipt cannot hide later project material changes");
 }
+
+void testRackSelectorLeavesFade() {
+    section("SC-305 -- the selector steps out of a fade edge with a five-millisecond ramp");
+    const adi::test::TempDirectory scratch("session", "rack_selector_fade");
+    StoreError error{};
+    auto store = Store::createEmpty(scratch.path() / "project.adi", error);
+    check(store != nullptr, "create a project for the selector fade edge");
+    if (!store) return;
+    seed(*store, Topology::Dry);
+    // Selector zone 40 to 100 with one fade step at 40 and full gain from 41 to 80.
+    store->db().exec("UPDATE device_chains SET chain_zone=x'28642950' WHERE id=21;"
+                     "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(20,'chain_selector',41/127.0)");
+
+    constexpr int frames = 256;
+    StereoImpulse source(true);
+    Session session;
+    session.graph().setFadeFrames(0);
+    session.setSourcesFor([&](std::int64_t track) {
+        return track == 1 ? std::vector<Node*>{&source} : std::vector<Node*>{};
+    });
+    check(session.load(*store, {}, SessionSpec{2, 48000, frames}), "load the selector fade fixture");
+    std::array<float, frames> left{}, right{};
+    float* output[]{left.data(), right.data()};
+    AudioIo io;
+    io.out = output;
+    io.numOut = 2;
+    io.frames = frames;
+    auto renderBlock = [&] {
+        const audio::CallbackScope callback;
+        session.process(io);
+        io.streamTimeSamples += frames;
+    };
+    OpJournal journal(*store);
+    const auto select = [&](int value) {
+        commit(journal, "device.setParam", {{"dev",20}, {"param","chain_selector"}, {"norm",value / 127.0}});
+        return session.refresh(*store);
+    };
+    renderBlock();
+    check(left.back() == .25f && right.back() == -.125f, "the chain plays at unity inside the zone");
+    check(select(40), "step the selector onto the fade edge");
+    renderBlock();
+    const float edge = static_cast<float>(.25 * std::sqrt(.5));
+    check(std::abs(left[239] - edge) < .00001f && std::abs(left.back() - edge) < .00001f,
+          "the fade edge plays the first step of the quarter sine");
+    check(select(39), "step the selector one value out of the fade");
+    renderBlock();
+    check(left[0] > .17f && left[100] > .05f && left[100] < .17f && right[100] < -.025f &&
+              left[239] == 0 && left.back() == 0 && right.back() == 0,
+          "leaving the fade edge ramps the chain out in 240 samples instead of cutting it");
+}
 } // namespace rack_fixture
 
 }  // namespace
@@ -1411,6 +1461,7 @@ int main() {
     rack_fixture::testRackPlayback();
     rack_fixture::testRackBoundaries();
     rack_fixture::testRackChainControls();
+    rack_fixture::testRackSelectorLeavesFade();
     testBlockSizeChangesWithoutReload();
     testRateChangeKeepsThePlace();
     testRefreshFollowsTheRows();

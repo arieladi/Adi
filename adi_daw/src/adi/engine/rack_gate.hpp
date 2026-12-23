@@ -43,11 +43,14 @@ public:
         settings_ = settings;
         if (!settings_.drum || !settings_.drum->choke) choke.reset();
         open_ = settings.enabled && rack::zoneWeight(settings.zones.selector, settings.selector, settings.law).has_value();
+        // The fade edge is audible. Past it, keep passing audio so the strip's
+        // ramp has a signal to silence, but admit no new notes.
+        audioOpen_ = open_ || (settings.enabled && rack::beyondFade(settings.zones.selector, settings.selector));
     }
 
     void process(const NodeIo& io) noexcept override {
         auto audio = io;
-        if (!open_) {
+        if (!audioOpen_) {
             audio.in = nullptr;
             audio.in64 = nullptr;
         }
@@ -147,6 +150,7 @@ private:
     std::size_t count_ = 0;
     RackGateSettings settings_;
     bool open_ = true;
+    bool audioOpen_ = true;
     MixNode copy_;
 };
 
