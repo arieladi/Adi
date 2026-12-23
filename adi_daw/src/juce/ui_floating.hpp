@@ -92,9 +92,11 @@ class FloatingHost {
     // The keys open under `prefix`, in key order.
     std::vector<std::string> keys(const std::string &prefix) const;
     void frame(const std::string &key); // per-window attachment; public for deterministic tests
+    void settleEditorFrame(const std::string &key); // deliver a pending editor message in deterministic tests
     void collect();                     // message-thread lifecycle, not a renderer clock
     void close(const std::string &key);
     void closeAll(bool remember);
+    bool changingWindows() const noexcept;
     // WIN-03: the owned windows (plug-in editors, device views) follow the main window: minimised and
     // back with it, raised above it when it comes to the front. The Mix View's window is a normal one.
     void ownerMinimised(bool minimised);
@@ -118,6 +120,7 @@ class FloatingHost {
   private:
     struct Entry;
     bool install(std::unique_ptr<Entry>);
+    void drainFrame(Entry &);
     void closeEntry(const std::string &key, bool remember);
     void updateVisibility(Entry &);
     void save(Entry &, bool open);
@@ -126,7 +129,7 @@ class FloatingHost {
     ViewStateStore &states_;
     engine::ProjectView &project_;
     std::function<bool(std::int64_t)> alive_;
-    bool native_;
+    bool native_, closingAll_ = false;
     std::map<std::string, std::unique_ptr<Entry>> entries_;
     std::uint64_t pluginOpenOrder_ = 0;
 };

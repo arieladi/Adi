@@ -42,6 +42,12 @@ int wmain(int argc, wchar_t **argv) {
     STARTUPINFOW info{};
     info.cb = sizeof(info);
     info.lpDesktop = name.data();
+    // Preserve the probe's specific failure message even if the options
+    // never reach the file picker on the private desktop.
+    info.dwFlags = STARTF_USESTDHANDLES;
+    info.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    info.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    info.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION child{};
     if (!CreateProcessW(argv[1], command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
                         nullptr, nullptr, &info, &child)) {

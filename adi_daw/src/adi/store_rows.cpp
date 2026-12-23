@@ -178,6 +178,24 @@ static PitchExtractionRows readPitchExtractionRows(const SQLite::Database& db) {
     }
 }
 
+std::map<std::int64_t, CustomControllerLayout> readCustomControllerLayouts(const Store& store) {
+    std::map<std::int64_t, CustomControllerLayout> result;
+    if (!store.db().tableExists("track_custom_controller_layouts")) return result;
+    SQLite::Statement rows(store.db(), "SELECT track_id,pinned_key,play_octave,pitch_class,map_to,skip_every,"
+                                      "octave_every,unfilled FROM track_custom_controller_layouts");
+    while (rows.executeStep()) {
+        const auto subset = controllerLayout(rows.getColumn(4).getString());
+        const auto policy = rows.getColumn(7).getString();
+        if (!subset || *subset == ControllerLayout::Closest || (policy != "following" && policy != "silence"))
+            throw std::runtime_error("invalid custom MIDI layout");
+        result.emplace(rows.getColumn(0).getInt64(),
+                       CustomControllerLayout{rows.getColumn(1).getInt64(), rows.getColumn(2).getInt64(),
+                                              rows.getColumn(3).getInt64(), *subset, rows.getColumn(5).getInt64(),
+                                              rows.getColumn(6).getInt64(), policy == "following"});
+    }
+    return result;
+}
+
 std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store& store) {
     std::map<std::int64_t, ControllerLayout> result;
     if (!store.db().tableExists("track_controller_layouts")) return result;
@@ -785,6 +803,16 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
               for (DevicePanel& p : m.devicePanels)
                   if (p.deviceId == dev) { p.params.push_back(st.getColumn(1).getString()); break; }
           });
+
+    m.hasPanelAxesTable = db.tableExists("device_panel_axes");
+    if (m.hasPanelAxesTable)
+        query(m, db, "device_panel_axes",
+              "SELECT device_id,x_param_id,y_param_id FROM device_panel_axes ORDER BY device_id",
+              [&](const SQLite::Statement& st) {
+                  auto& axes = m.panelAxes[st.getColumn(0).getInt64()];
+                  if (!st.getColumn(1).isNull()) axes[0] = st.getColumn(1).getString();
+                  if (!st.getColumn(2).isNull()) axes[1] = st.getColumn(2).getString();
+              });
 
     query(m, db, "device_expression_routes",
           "SELECT device_id, route FROM device_expression_routes ORDER BY device_id",

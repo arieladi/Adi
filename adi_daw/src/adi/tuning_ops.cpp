@@ -144,16 +144,42 @@ bool setScale(OpContext& context,const Payload& p,std::string& error) {
 bool inverseSetScale(OpContext& context,const Payload& p,Payload& inverse,std::string& error) {
     return guarded(error,[&]{const auto id=identity(p.at("id"));inverse={{"id",id},{"scale",readScale(context.db,id)}};});
 }
+void writeCustomLayout(SQLite::Database& db, std::int64_t id, const Payload& values) {
+    fields(values, {"key", "octave", "pitchClass", "mapTo", "skipEvery", "octaveEvery", "unfilled"});
+    SQLite::Statement insert(db, "INSERT OR REPLACE INTO track_custom_controller_layouts "
+        "(track_id,pinned_key,play_octave,pitch_class,map_to,skip_every,octave_every,unfilled) VALUES(?,?,?,?,?,?,?,?)");
+    insert.bind(1, id);
+    insert.bind(2, integer(values.at("key")));
+    insert.bind(3, integer(values.at("octave")));
+    insert.bind(4, integer(values.at("pitchClass")));
+    insert.bind(5, text(values.at("mapTo")));
+    insert.bind(6, integer(values.at("skipEvery")));
+    insert.bind(7, integer(values.at("octaveEvery")));
+    insert.bind(8, text(values.at("unfilled")));
+    insert.exec();
+}
+
 bool setLayout(OpContext& context, const Payload& p, std::string& error) {
     return guarded(error, [&] {
         const auto id = identity(p.at("id"));
         const auto key = text(p.at("layout"));
-        const auto layout = controllerLayout(key);
-        require(layout.has_value(), "unknown MIDI controller layout");
+        const bool custom = key == "custom";
+        require(custom == p.contains("custom"), "only Custom takes a custom layout definition");
+        require(custom || controllerLayout(key).has_value(), "unknown MIDI controller layout");
         SQLite::Statement track(context.db, "SELECT 1 FROM tracks WHERE id=? AND kind IN ('midi','instrument')");
         track.bind(1, id);
         require(track.executeStep(), "a controller layout needs a MIDI track");
-        const bool clear = *layout == ControllerLayout::All;
+        // The shipped 1.37 table only accepts the three non-default fixed choices.
+        // Keep at most one row across both tables, within the same journal transaction.
+        if (custom) {
+            require(context.db.tableExists("track_custom_controller_layouts"), "custom layouts require project format 1.51");
+            writeCustomLayout(context.db, id, p.at("custom"));
+        } else if (context.db.tableExists("track_custom_controller_layouts")) {
+            SQLite::Statement remove(context.db, "DELETE FROM track_custom_controller_layouts WHERE track_id=?");
+            remove.bind(1, id);
+            remove.exec();
+        }
+        const bool clear = custom || key == "all";
         SQLite::Statement write(context.db, clear ? "DELETE FROM track_controller_layouts WHERE track_id=?" :
             "INSERT OR REPLACE INTO track_controller_layouts(track_id,layout) VALUES(?,?)");
         write.bind(1, id);
@@ -165,12 +191,26 @@ bool inverseLayout(OpContext& context, const Payload& p, Payload& inverse, std::
     return guarded(error, [&] {
         require(context.db.tableExists("track_controller_layouts"), "controller layouts require project format 1.37");
         const auto id = identity(p.at("id"));
+        if (context.db.tableExists("track_custom_controller_layouts")) {
+            SQLite::Statement saved(context.db,
+                "SELECT pinned_key,play_octave,pitch_class,map_to,skip_every,octave_every,unfilled "
+                "FROM track_custom_controller_layouts WHERE track_id=?");
+            saved.bind(1, id);
+            if (saved.executeStep()) {
+                inverse = {{"id", id}, {"layout", "custom"},
+                           {"custom", {{"key", saved.getColumn(0).getInt64()}, {"octave", saved.getColumn(1).getInt64()},
+                                       {"pitchClass", saved.getColumn(2).getInt64()}, {"mapTo", saved.getColumn(3).getString()},
+                                       {"skipEvery", saved.getColumn(4).getInt64()}, {"octaveEvery", saved.getColumn(5).getInt64()},
+                                       {"unfilled", saved.getColumn(6).getString()}}}};
+                return;
+            }
+        }
         SQLite::Statement row(context.db, "SELECT layout FROM track_controller_layouts WHERE track_id=?");
         row.bind(1, id);
         inverse = {{"id", id}, {"layout", row.executeStep() ? row.getColumn(0).getString() : "all"}};
     });
 }
-constexpr Field fLayout[]={{"id",FieldType::Int},{"layout",FieldType::Text}};
+constexpr Field fLayout[]={{"id",FieldType::Int},{"layout",FieldType::Text},{"custom",FieldType::Object,false}};
 constexpr Field fId[]={{"id",FieldType::Int}};
 constexpr Field fDefinition[]={{"id",FieldType::Int},{"definition",FieldType::Object}};
 constexpr Field fKey[]={{"id",FieldType::Int},{"pos",FieldType::Int},{"scale",FieldType::Object}};

@@ -60,6 +60,10 @@ OpRequest loadStateRequest(std::int64_t deviceId, const std::string& name,
 struct ParameterImage {
     std::int64_t deviceId=0;
     std::string name,format;
+    std::string pairLabel() const {
+        const auto* action = format == "clap" || format == "vst3" ? "X-Y" : "EQ band";
+        return name.empty() ? std::string(action) : name + ": " + action;
+    }
     DeviceRuntimeToken token;
     std::map<std::string,double> parameters;
     std::map<std::string,device::ParamDescriptor> declarations;
@@ -349,7 +353,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                 const auto declared=baseline.declarations.find(id);
                 if(declared==baseline.declarations.end())throw std::runtime_error("captured parameter declaration is unavailable");
                 OpRequest request;Runtime::fillRequest(request,baseline.deviceId,baseline.name,declared->second,norm);
-                if(!pairedParameter.empty())request.label=baseline.name.empty()?"EQ band":baseline.name+": EQ band";
+                if(!pairedParameter.empty())request.label=baseline.pairLabel();
                 proposal.requests.push_back(std::move(request));
             };
             if(!wholeState) {
@@ -1690,6 +1694,8 @@ bool ParamOps::Runtime::uiParameterPairEvent(std::int64_t id,const ParameterPair
         }
         ParameterImage input;
         input.token=attached.runtimeToken;
+        input.name=attached.name;
+        input.format=attached.inst->identity().format;
         for(const auto& [endpoint,value]:start) {
             attached.committed.parameters[endpoint]=value;
             input.parameters.emplace(endpoint,value);
@@ -2509,7 +2515,7 @@ std::shared_ptr<ParamOps::Runtime::Gesture> ParamOps::Runtime::beginGesture(std:
     auto value=std::make_unique<ParameterInput>();value->image=task->input;value->ordinal=task->ordinal;value->unchangedState=task->unchangedState;
     gesture::Spec spec;spec.strategy=gesture::Strategy::LiveValues;
     if(state)spec.label=attached.name.empty()?std::string("Plugin state"):attached.name+": state";
-    else if(!pairedParameter.empty())spec.label=attached.name.empty()?std::string("EQ band"):attached.name+": EQ band";
+    else if(!pairedParameter.empty())spec.label=task->input.pairLabel();
     else {
         const auto declared=attached.committed.declarations.find(parameter);
         const auto& display=declared==attached.committed.declarations.end()?parameter:declared->second.name;

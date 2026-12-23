@@ -54,7 +54,7 @@ NoteEdit shape(const ClipDetails& clip, const Shaper& settings, const std::vecto
     edit.refusal = note_edits_detail::closed(clip);
     if (!edit.refusal.empty()) return edit;
     if (settings.points.empty() || settings.low < 1 || settings.high > 127 || settings.low > settings.high ||
-        settings.loops < 1) return {{}, {}, "Check the velocity range and envelope."};
+        settings.loops < 1 || settings.loops > 16 || settings.rotate < 0 || settings.rotate > 255) return {{}, {}, "Check the velocity range and envelope."};
     double previous = -1.;
     for (const auto& point : settings.points) {
         if (!(point.time >= 0 && point.time <= 1 && point.time > previous && point.value >= 0 && point.value <= 1))
@@ -89,14 +89,15 @@ NoteEdit shape(const ClipDetails& clip, const Shaper& settings, const std::vecto
     return edit;
 }
 
-// Successive rings have one fewer pulse. The diagram and the generator use
-// the same evenly spaced onsets, rotated right in whole steps.
+// Each enabled voice has the same pulses before its individual rotation.
+// The diagram and the generator share the pattern.
 bool hit(const Euclidean& settings, int voice, int step) {
-    if (voice < 0 || voice >= 4 || settings.steps < 1 || settings.steps > 128) return false;
+    if (voice < 0 || voice >= 4 || settings.steps < 2 || settings.steps > 16) return false;
     const auto& part = settings.voices[static_cast<std::size_t>(voice)];
-    const int count = std::clamp(settings.density - voice, 1, settings.steps);
+    const int count = std::clamp(settings.density, 1, settings.steps);
     const int i = (step - part.rotation % settings.steps + settings.steps) % settings.steps;
-    return part.on && (i * count) % settings.steps < count;
+    // Start hit k at floor(k * steps / count), e.g. 0, 3, 6 over ten steps.
+    return part.on && (i * count + count - 1) % settings.steps < count;
 }
 
 NoteEdit generate(const ClipDetails& clip, const Euclidean& settings, Selection selection, std::int64_t grid) {
@@ -106,13 +107,14 @@ NoteEdit generate(const ClipDetails& clip, const Euclidean& settings, Selection 
     const auto span = range(clip, selection);
     const auto length = span.end - span.start;
     const auto step = divisionTicks(settings.division, grid);
-    if (length <= 0 || step <= 0 || settings.steps <= 0 || settings.steps > 128 ||
-        settings.density < 1 || settings.density > settings.steps)
+    if (length <= 0 || step <= 0 || settings.steps < 2 || settings.steps > 16 ||
+        settings.density < 1 || settings.density > 16)
         return {{}, {}, "Check the pattern length and division."};
     const auto cells = (length - 1) / step + 1;
     if (cells > 65536) return {{}, {}, "Select a shorter passage or a longer division."};
-    // Fold an overhanging pattern back to its start. Same pitch and time
-    // produce one note even when two voices or wrapped steps coincide.
+    // Stop at the loop end. For an explicit time selection, fold an
+    // overhanging pattern back into the selection (manual 11.3.5).
+    const auto endCell = selection ? ((cells - 1) / settings.steps + 1) * settings.steps : cells;
     std::map<std::pair<int, std::int64_t>, int> hits;
     for (int v = 0; v < 4; ++v) {
         const auto& part = settings.voices[static_cast<std::size_t>(v)];
@@ -121,8 +123,7 @@ NoteEdit generate(const ClipDetails& clip, const Euclidean& settings, Selection 
             return {{}, {}, "Check the voice pitch and velocity."};
         const int key = clip.scale.local ? nearestInScale(part.key, static_cast<int>(clip.scale.root), clip.scale.mask) : part.key;
         if (!available(clip, key)) return {{}, {}, "Choose a pitch in the clip scale."};
-        const auto cycles = (cells - 1) / settings.steps + 1;
-        for (std::int64_t cell = 0; cell < cycles * settings.steps; ++cell) {
+        for (std::int64_t cell = 0; cell < endCell; ++cell) {
             if (!hit(settings, v, static_cast<int>(cell % settings.steps))) continue;
             const auto tick = span.start + (cell * step) % length;
             hits.try_emplace({key, tick}, part.velocity);

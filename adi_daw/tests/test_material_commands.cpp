@@ -6,6 +6,12 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_volume.hpp"
+#include "adi/clip_modulation.hpp"
+#include "adi/engine/clip_playback.hpp"
+#include "adi/engine/session.hpp"
+#include "clip_modulation_fixture.hpp"
+#include <algorithm>
+#include <cmath>
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -172,6 +178,167 @@ void pasteStagedTablesIntoPlainProject() {
         std::printf("%s: %s\n",staged.table,e.what());
         check(false,"SC-190: paste a clip with a staged child table into a 1.24 project without that table");
     }
+}
+void cropAudioModulation() {
+    constexpr auto beat = textproj::kPPQ;
+    constexpr std::int64_t framesPerBeat = 30000;
+    enum class GainCase { Linked, Unlinked, ClipLoop, Ramp, FreeLoop, Held };
+    for (const auto example : {GainCase::Linked, GainCase::Unlinked, GainCase::ClipLoop,
+                               GainCase::Ramp, GainCase::FreeLoop, GainCase::Held}) {
+        const bool loop = example == GainCase::ClipLoop;
+        const auto first = (loop ? 4 : 8) * beat;
+        Project p;
+        auto& store = *p.store;
+        auto& db = store.db();
+        test::applyClipModulation(db);
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,96)");
+        const auto path = p.temporary.path() / "Stripes.wav";
+        std::vector<float> samples(32 * framesPerBeat);
+        for (std::size_t i = 0; i < samples.size(); ++i) samples[i] = static_cast<float>(i) / 1048576.f;
+        audio::WavWriter writer(path, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+        if (!media::importMedia(store, path, 7, 100).ok) throw std::runtime_error("import crop source");
+        SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,content_offset_ticks,"
+                                   "loop_enabled,loop_start_ticks,loop_len_ticks) VALUES(11,21,'audio',0,?,?,?,?,?)");
+        clip.bind(1, 32 * beat);
+        clip.bind(2, loop ? 2 * beat : 0);
+        clip.bind(3, loop ? 1 : 0);
+        clip.bind(4, loop ? 2 * beat : 0);
+        clip.bind(5, loop ? 6 * beat : 32 * beat);
+        clip.exec();
+        const std::array markers{WarpMarker{0, 0}, WarpMarker{12 * framesPerBeat, 12 * beat},
+                                 WarpMarker{32 * framesPerBeat, 32 * beat}};
+        const auto map = audio::writeWarpMap(markers, samples.size());
+        SQLite::Statement source(db, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,"
+                                     "warp_mode,warp_markers) VALUES(11,7,960000,1,'beats',?)");
+        source.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+        source.exec();
+        clip_mod::Envelope lane;
+        lane.linked = example == GainCase::Linked || loop || example == GainCase::Ramp;
+        lane.end = 32 * beat;
+        lane.points = {{0, 0, 0, 0, 0, 0, 1}, {(loop ? 6 : 8) * beat, 1, 0, 0, 0, 0, 2}};
+        if (example == GainCase::Ramp) lane.points = {{4 * beat, .25, 0, 1, 0, 0, 1}, {20 * beat, 1, 0, 0, 0, 0, 2}};
+        if (example == GainCase::FreeLoop) {
+            lane.loop = true;
+            lane.start = lane.loopStart = beat;
+            lane.length = 3 * beat;
+            lane.points[1].time = 3 * beat;
+        }
+        if (example == GainCase::Held) {
+            lane.end = 6 * beat;
+            lane.points[0].curve = 1;
+        }
+        OpRequest op;
+        op.opType = "audioClip.setEnvelope";
+        op.payload = clip_mod::edit(11, clip_mod::Gain, lane);
+        if (!OpJournal(store).commit(op).ok) throw std::runtime_error("save crop Gain");
+        const auto render = [&](Store& song) {
+            engine::Session session;
+            engine::SessionSpec spec{2, 48000, 512};
+            spec.offline = true;
+            session.graph().setFadeFrames(0);
+            if (!session.load(song, {}, spec)) throw std::runtime_error(session.error());
+            session.transport().locate((loop ? 4 : 8) * framesPerBeat + framesPerBeat / 2);
+            session.transport().play();
+            if (!session.clips()->prime()) throw std::runtime_error("prime crop render");
+            std::array<float, 512> left{}, right{};
+            float* out[]{left.data(), right.data()};
+            engine::AudioIo io;
+            io.out = out;
+            io.numOut = 2;
+            io.frames = 512;
+            session.process(io);
+            return left;
+        };
+        if (example == GainCase::Linked) {
+            db.exec("SAVEPOINT invalid_lane; UPDATE clip_modulation SET data=X'0102' WHERE clip_id=11");
+            const auto refused = clip_edit::prepareAudioCrop(store, 11, std::pair{first, 16 * beat});
+            db.exec("ROLLBACK TO invalid_lane; RELEASE invalid_lane");
+            const auto folder = p.temporary.path() / "Samples" / "Processed" / "Crop";
+            check(!refused.edit.ok && refused.files.empty() && refused.edit.requests.empty() &&
+                      (!std::filesystem::exists(folder) || std::filesystem::is_empty(folder)),
+                  "SC-185: an unreadable modulation lane prevents crop publication");
+        }
+        const auto reference = render(store);
+        check(*std::max_element(reference.begin(), reference.end()) > .04f, "SC-185: audible Gain before Crop");
+        const auto same = [&](Store& song, const char* stage) {
+            const auto output = render(song);
+            const bool equal = std::equal(reference.begin(), reference.end(), output.begin(),
+                [](float a, float b) { return std::abs(a - b) < 1e-6f; });
+            if (!equal) std::printf("Crop Gain %d %s: %.8f became %.8f\n", static_cast<int>(example), stage, reference.back(), output.back());
+            check(equal, stage);
+        };
+        auto crop = clip_edit::prepareAudioCrop(store, 11, std::pair{first, 16 * beat});
+        if (!crop.edit.ok) throw std::runtime_error(crop.edit.error);
+        if (!clip_edit::commitMaterial(store, crop).ok) throw std::runtime_error("apply crop with Gain");
+        same(store, "SC-185: Crop preserves heard Gain");
+        const auto saved = clip_mod::read(db, 11).at(11)[clip_mod::Gain];
+        if (example == GainCase::Ramp)
+            check(saved.points.size() == 2 && saved.points.front().time == 0 && saved.points.back().time == 8 * beat &&
+                      saved.at(0) == .4375 && saved.at(8 * beat) == .8125,
+                  "SC-185: both cropped ends keep the original interpolated values");
+        if (example == GainCase::FreeLoop)
+            check(!saved.linked && saved.loop && saved.start == 3 * beat &&
+                      saved.loopStart == beat && saved.length == 3 * beat && saved.time(0, beat) == beat,
+                  "SC-185: an independent envelope advances and wraps on its own clock");
+        if (!History(store).undo().ok) throw std::runtime_error("undo crop with Gain");
+        same(store, "SC-185: Undo restores heard Gain");
+        if (!History(store).redo().ok) throw std::runtime_error("redo crop with Gain");
+        same(store, "SC-185: Redo preserves heard Gain");
+        const auto copy = p.temporary.path() / "Copy.adi";
+        if (!store.saveCopy(copy, StoreFileCollision::Fail, StoreCopyPolicy::preserve).ok)
+            throw std::runtime_error("save cropped project");
+        StoreError error{};
+        auto reopened = Store::open(copy, error);
+        if (!reopened) throw std::runtime_error(toString(error));
+        same(*reopened, "SC-185: saved crop preserves heard Gain");
+    }
+}
+void cropAudioPublication() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    auto original = clip_edit::prepareImportAudio(store, p.options(), 48000);
+    if (!clip_edit::commitMaterial(store, original).ok) throw std::runtime_error("SC-185: import the source");
+    const auto crop = [&] { return clip_edit::prepareAudioCrop(store, 7, std::nullopt); };
+    const auto folder = p.temporary.path() / "Samples" / "Processed" / "Crop";
+    const auto before = digestProject(store).text;
+    auto blocked = crop();
+    if (!blocked.edit.ok) throw std::runtime_error(blocked.edit.error);
+    const auto target = p.temporary.path() / media::pathFromUtf8(
+        blocked.edit.requests.front().payload.at("row").at("rel_path").get<std::string>());
+    check(target.parent_path() == folder && !std::filesystem::exists(target),
+          "SC-185: a prepared crop leaves its public filename free");
+    if (target.parent_path() != folder || std::filesystem::exists(target)) return;
+    std::ofstream(target, std::ios::binary) << "occupied";
+    const auto refused = clip_edit::commitMaterial(store, blocked);
+    check(!refused.ok && std::filesystem::file_size(target) == 8 && digestProject(store).text == before,
+          "SC-185: losing the filename race overwrites nothing and rolls back both rows");
+    std::stop_source stop;
+    stop.request_stop();
+    check(!clip_edit::prepareAudioCrop(store, 7, std::nullopt, stop.get_token()).edit.ok &&
+              digestProject(store).text == before, "SC-185: cancelled crop leaves the song alone");
+    StoreError error{};
+    auto capture = Store::open(store.path(), error, true);
+    if (!capture) throw std::runtime_error("SC-185: cannot open read connection");
+    auto first = clip_edit::prepareAudioCrop(*capture, 7, std::nullopt);
+    capture.reset();
+    auto stale = crop();
+    check(first.edit.ok && clip_edit::commitMaterial(store, first).ok, "SC-185: crop one complete stereo sample");
+    const auto path = [&] {
+        return p.temporary.path() / media::pathFromUtf8(db.execAndGet(
+            "SELECT rel_path FROM media_files m JOIN audio_clips a ON a.media_id=m.id WHERE a.clip_id=7").getString());
+    };
+    const auto saved = path();
+    const auto checkpoint = digestProject(store).text;
+    check(stale.edit.ok && clip_edit::commitMaterial(store, stale).stale && digestProject(store).text == checkpoint,
+          "SC-185: an earlier capture cannot replace a more recent crop");
+    auto second = crop();
+    check(second.edit.ok && clip_edit::commitMaterial(store, second).ok && path() != saved &&
+              std::filesystem::is_regular_file(saved) && std::filesystem::is_regular_file(target) &&
+              audio::WavReader(path()).frames() == 1024 && audio::WavReader(path()).channels() == 2,
+          "SC-185: repeated crops leave both owned WAVs and the unrelated file in place");
 }
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
@@ -883,4 +1050,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

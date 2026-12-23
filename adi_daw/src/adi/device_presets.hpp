@@ -29,6 +29,7 @@ struct Preset {
     // No initialiser here: RackChain is still incomplete at this point, and one
     // would make the compiler build the vector before the type exists (clang).
     std::vector<RackChain> chains;
+    std::array<std::string, 2> axes{};
 };
 
 // A saved chain is filed under its rack type. Its children carry their own
@@ -46,6 +47,7 @@ struct RackChain {
     bool muted = false, soloed = false;
     std::optional<Zone> keyZone, velZone, chainZone;
     std::vector<ChainDevice> devices;
+    std::optional<std::string> infoText{};
 };
 
 struct Entry {
