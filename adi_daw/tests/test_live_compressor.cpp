@@ -135,6 +135,39 @@ void ballistics() {
     near(db(out.back()), -20 + (db(0.5) + 20) / 4, 0.001, "Lin settles on the same static curve");
 }
 
+void modeSwitches() {
+    // A follower the current mode does not read stays current: back in Lin, or
+    // back in RMS, after silence in another mode, a quiet input passes as
+    // itself (a found defect: the Lin level held 0.8 and the RMS power 0.64
+    // through the silence, so the return started over 11 dB down).
+    const std::vector<float> loud(48000, 0.8f), silence(240000, 0.0f), quiet(4800, 0.01f);
+    const auto worst = [&](const std::vector<float>& out) {
+        double most = 0;
+        for (const float y : out) most = std::max(most, std::abs(static_cast<double>(y) - 0.01));
+        return most;
+    };
+    C lin;
+    lin.prepare(48000);
+    lin.set(C::Envelope, C::Lin);
+    (void)run(lin, loud);
+    lin.set(C::Envelope, C::Log);
+    (void)run(lin, silence);
+    lin.set(C::Envelope, C::Lin);
+    const auto backInLin = run(lin, quiet);
+    near(backInLin[0], 0.01, 1e-7, "Lin, 5 s of silence in Log, Lin again: the first sample of 0.01 passes");
+    near(worst(backInLin), 0, 1e-7, "and so does the next 0.1 s");
+    C rms;
+    rms.prepare(48000);
+    rms.set(C::Mode, C::Rms);
+    (void)run(rms, loud);
+    rms.set(C::Mode, C::Peak);
+    (void)run(rms, silence);
+    rms.set(C::Mode, C::Rms);
+    const auto backInRms = run(rms, quiet);
+    near(backInRms[480], 0.01, 1e-7, "RMS, 5 s of silence in Peak, RMS again: 0.01 passes at 10 ms");
+    near(worst(backInRms), 0, 1e-7, "and throughout the first 0.1 s");
+}
+
 void lookahead() {
     for (const double rate : {44100.0, 48000.0, 96000.0}) {
         C c;
@@ -235,6 +268,7 @@ void robustness() {
 int main() {
     staticCurve();
     ballistics();
+    modeSwitches();
     lookahead();
     gainStages();
     robustness();

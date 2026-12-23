@@ -149,10 +149,84 @@ void limiterDevice() {
         check(worst>0.5*ceiling && worst<=ceiling*(1+1e-6),"the Limiter holds a -1 dB ceiling on +12 dB noise in every link");
     }
 }
+// A dynamics device with saved controls, reopened into a new instance,
+// prepared at 48 kHz and fed a constant left and right from its first frame:
+// its first 512 output frames, left and right.
+std::array<std::vector<float>,2> reopenedRun(const char* uid,const std::vector<std::pair<const char*,double>>& controls,
+                                            float left,float right) {
+    std::array<std::vector<float>,2> result;
+    const auto original=load(uid);
+    for(const auto& [name,normalized]:controls){
+        std::string id;
+        for(std::int32_t i=0;i<original->paramCount();++i){
+            if(original->paramAt(i)->name==name){
+                id=original->paramAt(i)->id;
+            }
+        }
+        check(!id.empty() && original->setParam(id,ParamValue::fromNormalized(normalized)),"SC-88: set a saved dynamics control");
+    }
+    const auto restored=load(uid);
+    check(restored->loadState("state",original->saveState("state")),"SC-88: reopen the saved dynamics controls");
+    restored->prepare(48000,64);
+    std::array<std::array<float,64>,2> input{},output{};
+    input[0].fill(left);
+    input[1].fill(right);
+    float* in[]={input[0].data(),input[1].data()};float* out[]={output[0].data(),output[1].data()};
+    NodeIo io;io.in=in;io.out=out;io.channels=2;io.frames=64;
+    for(int block=0;block<8;++block){
+        restored->process(io);
+        for(std::size_t c=0;c<2;++c){
+            result[c].insert(result[c].end(),output[c].begin(),output[c].end());
+        }
+    }
+    return result;
+}
+// DEV-22: a reopened Compressor's Output and Dry/Wet hold from the first
+// sample (a found defect: both glided from their defaults, so at Output -36 dB
+// sample 479 was 0.094 instead of 0.0040, and 0% wet fell to 0.19 instead of
+// passing 0.25).
+void compressorReopened() {
+    const double wetWant=0.25*std::pow(10.0,-36.0/20.0);
+    for(const double wet:{1.0,0.0}){
+        const auto y=reopenedRun("org.adidaw.builtin.compressor",{{"Threshold",1.0},{"Output",0.0},{"Dry/Wet",wet}},.25f,.25f);
+        const double want=wet>0?wetWant:0.25;
+        double worst=0;
+        for(std::size_t c=0;c<2;++c){
+            for(std::size_t i=0;i<480;++i){
+                worst=std::max(worst,std::abs(static_cast<double>(y[c][i])-want));
+            }
+        }
+        check(std::abs(y[0][0]-want)<1e-6 && std::abs(y[1][0]-want)<1e-6 && worst<1e-6,
+              wet>0?"DEV-22: a reopened Compressor at Output -36 dB, 100% wet, is 0.0040 from sample 0 through 479"
+                   :"DEV-22: a reopened Compressor at 0% wet passes 0.25 from sample 0 through 479");
+    }
+}
+// DEV-22: a reopened Limiter's saved L/R or M/S link limits from the first
+// audible frame (a found defect: it started in Stereo and faded the saved
+// link in, so a quiet right channel came out 0.0077 instead of 0.03).
+void limiterReopened() {
+    const double ceiling=std::pow(10.0,-18.0/20.0);
+    // Standard, 3 ms Lookahead (144 samples), Ceiling -18 dB, default Gain;
+    // left 0.5, right 0.03.
+    const auto leftRight=reopenedRun("org.adidaw.builtin.limiter",
+        {{"Ceiling",(-18.0+36.0)/36.0},{"Lookahead",.5},{"Mode",0.0},{"Link",.5}},.5f,.03f);
+    double worst=0;
+    for(std::size_t i=144;i<512;++i){
+        worst=std::max(worst,std::abs(static_cast<double>(leftRight[1][i])-.03));
+    }
+    check(std::abs(leftRight[1][144]-.03)<1e-6 && worst<1e-6 && std::abs(leftRight[0][144])<=ceiling*(1+1e-6),
+          "DEV-22: a reopened L/R Limiter passes a 0.03 right channel from its first audible frame");
+    const auto midSide=reopenedRun("org.adidaw.builtin.limiter",
+        {{"Ceiling",(-18.0+36.0)/36.0},{"Lookahead",.5},{"Mode",0.0},{"Link",1.0}},.5f,.03f);
+    check(std::abs(midSide[0][144]-2*ceiling)<1e-5 && std::abs(midSide[1][144])<1e-5,
+          "DEV-22: a reopened M/S Limiter's first audible pair is mid and side at the ceiling, 0.2518 and 0");
+}
 #endif
 void catalogueAndHost() {
 #if ADI_WITH_PD
     if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterDevice();
+    if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterReopened();
+    if (findBrowserDevice("org.adidaw.builtin.compressor")) compressorReopened();
 #endif
     browserDynamics("org.adidaw.builtin.limiter", "Limiter", "4", 288);
     browserDynamics("org.adidaw.builtin.gate", "Gate", "8", 480);

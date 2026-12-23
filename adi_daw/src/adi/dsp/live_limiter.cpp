@@ -28,6 +28,7 @@ void LiveLimiter::prepare(double sampleRate) {
     for (std::size_t k = 1; k < limiter_.size(); ++k) {
         limiter_[k].prepare(rate_, 1, most);
     }
+    fresh_ = true;
     update();
     restart();
 }
@@ -75,8 +76,10 @@ void LiveLimiter::update() noexcept {
     ceiling_ = ceiling;
     const int was = link_;
     link_ = link;
-    if (restarted) {
-        // A latency change: every path restarts from silence together.
+    if (restarted || fresh_) {
+        // A latency change: every path restarts from silence together. Before
+        // the first audio after prepare() every path is silent already, so
+        // the link's path takes the output alone.
         restart();
         return;
     }
@@ -140,6 +143,9 @@ void LiveLimiter::process(const float* inL, const float* inR, float* outL, float
     std::array<Block, 3> y;
     const auto current = static_cast<std::size_t>(link_);
     const double step = 1.0 / static_cast<double>(std::max(latency(), 64));
+    if (frames > 0) {
+        fresh_ = false;
+    }
     for (std::size_t done = 0; done < frames;) {
         const std::size_t n = std::min(kBlock, frames - done);
         for (std::size_t i = 0; i < n; ++i) {

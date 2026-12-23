@@ -26,6 +26,7 @@ void LiveCompressor::prepare(double sampleRate) noexcept {
     update();
     output_ = outputTarget_;
     wet_ = wetTarget_;
+    fresh_ = true;
 }
 
 void LiveCompressor::set(Param id, double v) noexcept {
@@ -71,18 +72,25 @@ void LiveCompressor::process(const float* inL, const float* inR, float* outL, fl
     const int mode = static_cast<int>(p_[Mode]);
     const bool linear = static_cast<int>(p_[Envelope]) == Lin;
     const std::size_t size = kMaxLookahead;
+    if (fresh_ && frames > 0) {
+        // Controls restored after prepare() hold from the first sample; later
+        // moves still glide.
+        output_ = outputTarget_;
+        wet_ = wetTarget_;
+        fresh_ = false;
+    }
     for (std::size_t i = 0; i < frames; ++i) {
         const double l = std::isfinite(inL[i]) ? inL[i] : 0.0, r = std::isfinite(inR[i]) ? inR[i] : 0.0;
-        // The detector, linked on the louder channel.
-        double detected = std::max(std::abs(l), std::abs(r));
-        if (mode == Rms) {
-            power_ += rms_ * (detected * detected - power_);
-            detected = std::sqrt(std::max(power_, 0.0));
-        }
+        // The detector, linked on the louder channel. The RMS power and the
+        // Lin level run in every mode, so a switch to RMS or Lin finds them
+        // current rather than holding a level from before the switch.
+        const double peak = std::max(std::abs(l), std::abs(r));
+        power_ += rms_ * (peak * peak - power_);
+        const double detected = mode == Rms ? std::sqrt(std::max(power_, 0.0)) : peak;
+        level_ += (detected > level_ ? attack_ : release_) * (detected - level_);
         double target;
         if (linear) {
             // Lin: the ballistics act on the level; the curve reads the result.
-            level_ += (detected > level_ ? attack_ : release_) * (detected - level_);
             target = staticGainDb(toDb(level_));
             reductionDb_ = target;
         } else {
