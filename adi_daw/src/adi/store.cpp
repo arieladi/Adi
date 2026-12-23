@@ -612,6 +612,10 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kGrooveSchemaUserVersion % 1000, {"groove_pool","clip_grooves","groove_global"}});
         if constexpr (kUserVersion >= kControllerLayoutSchemaUserVersion)
             released.push_back({kControllerLayoutSchemaUserVersion % 1000, {"track_controller_layouts"}});
+        if constexpr (kUserVersion >= kTimeRulerSchemaUserVersion)
+            released.push_back({kTimeRulerSchemaUserVersion % 1000, {"project_time_ruler"}});
+        if constexpr (kUserVersion >= kScaleModeSchemaUserVersion)
+            released.push_back({kScaleModeSchemaUserVersion % 1000, {"project_scale_mode"}});
         if constexpr (kUserVersion >= kInfoTextSchemaUserVersion)
             released.push_back({kInfoTextSchemaUserVersion % 1000, {"object_info"}});
         if constexpr (kUserVersion >= kChainColorSchemaUserVersion)
@@ -620,6 +624,10 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
         if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)
             released.push_back({kDrumRackSchemaUserVersion % 1000, {"rack_drum_chains", "rack_chain_sends"}});
+        if constexpr (kUserVersion >= kPanelAxesSchemaUserVersion)
+            released.push_back({kPanelAxesSchemaUserVersion % 1000, {"device_panel_axes"}});
+        if constexpr (kUserVersion >= kCustomControllerLayoutSchemaUserVersion)
+            released.push_back({kCustomControllerLayoutSchemaUserVersion % 1000, {"track_custom_controller_layouts"}});
         return released;
     }();
     return steps;

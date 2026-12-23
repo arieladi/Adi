@@ -195,12 +195,11 @@ struct StripControlImage {
     bool audible = true;
 };
 
-class RackChoke;
 class StripNode final : public Node {
 public:
     StripNode() = default;
-    explicit StripNode(EventFlow flow, RackActivity* activity = nullptr, RackChoke* choke = nullptr) noexcept
-        : eventFlow_(flow), activity_(activity), choke_(choke) {}
+    explicit StripNode(EventFlow flow, RackActivity* activity = nullptr) noexcept
+        : eventFlow_(flow), activity_(activity) {}
     [[nodiscard]] EventFlow eventFlow() const noexcept override { return eventFlow_; }
 
     /// Message thread: the model's values. `audible` is the gate automation
@@ -307,7 +306,6 @@ private:
 
     EventFlow eventFlow_ = EventFlow::Through;
     RackActivity* activity_ = nullptr;
-    RackChoke* choke_ = nullptr;
     StripMeter meter_;
     // Audio thread only. Accumulate segments of one callback; offset zero
     // starts the next. Publication after each segment describes its prefix.

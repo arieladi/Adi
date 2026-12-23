@@ -265,8 +265,13 @@ void concurrentEdits() {
             f.store->db().exec("UPDATE tempo_map SET bpm=" + std::to_string(bpm));
             f.refresh();
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            // The owner keeps ticking while it waits, as the application does: a replacement
+            // whose readers were not ready at publication is adopted on a later owner tick.
             while (f.capture.observedBpm.load(std::memory_order_acquire) != bpm &&
-                   std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+                   std::chrono::steady_clock::now() < deadline) {
+                f.session.tick(i);
+                std::this_thread::yield();
+            }
             sawEveryEdit = sawEveryEdit && f.capture.observedBpm.load(std::memory_order_acquire) == bpm;
             f.session.tick(i); // Collect retired views while audio is rendering.
         }

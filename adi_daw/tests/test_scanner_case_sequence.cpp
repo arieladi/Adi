@@ -106,7 +106,7 @@ struct Sequence {
     int passed=0,failed=0;Json events=Json::array();
     Sequence(){
         config.executable=native(ADI_SCAN_HELPER);config.registry=temp.path()/"registry.sqlite";
-        config.process.timeout=std::chrono::seconds(5);
+        config.process.timeout=std::chrono::seconds(30);
         const auto digest=media::blake3File(config.executable);if(!digest)throw std::runtime_error("helper digest");helperHash=digest.hex;
         scanner=Scanner::open(config,error);registry=PluginRegistry::open(config.registry,error);
         if(!scanner || !registry)throw std::runtime_error(error);

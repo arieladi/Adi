@@ -37,6 +37,7 @@
 #include "adi/ui/momentary_latch.hpp"
 #include "adi/ui/tap_tempo.hpp"
 #include "adi/ui/tempo_edits.hpp"
+#include "adi/ui/time_ruler.hpp"
 #include "adi/ui/reference_audition.hpp"
 #include "adi/ui/session_state.hpp"
 #include "adi/ui/send_edits.hpp"
@@ -1206,6 +1207,21 @@ void sendsAsBatches() {
     check(ui::enableAllSends(*view.current(), 2, {10, 11}).refusal == "Every send of this return is on already.",
           "a track's sends with no row read on: Enable All Sends makes no row for them");
 
+    const auto preservedGain = ui::findSend(view.current()->sends, 2, 10)->gainDb;
+    auto disableBoth = ui::enableAllSends(*view.current(), 2, {10, 11}, false);
+    check(disableBoth.refusal.empty() && sub.submit(std::move(disableBoth.ops)).ok &&
+              sub.nextUndo() && sub.nextUndo()->label == "Disable All Sends",
+          "SC-460: disabling a stored and an implicit send is one edit");
+    const auto *storedOff = ui::findSend(view.current()->sends, 2, 10);
+    const auto *implicitOff = ui::findSend(view.current()->sends, 2, 11);
+    check(storedOff && !storedOff->enabled && storedOff->gainDb == preservedGain &&
+              implicitOff && !implicitOff->enabled && implicitOff->gainDb == ui::kSendSilenceDb &&
+              ui::enableAllSends(*view.current(), 2, {10, 11}, false).ops.empty(),
+          "SC-460: preserve a stored level, create silence and skip an already disabled send");
+    check(sub.undo().ok && ui::findSend(view.current()->sends, 2, 10)->enabled &&
+              ui::findSend(view.current()->sends, 2, 11) == nullptr,
+          "SC-460: Undo restores both send states and removes only the new route");
+
     // A return's Pre/Post (ADR-0203 d3) is the return's own (#405, N42): one switch on the return, read
     // from `TrackNode::returnSendTap`, written as one `return.setSendTap` that the engine spreads over
     // every send into the return; it holds with no send, and a send made afterwards follows it.
@@ -1340,6 +1356,9 @@ void sendsAsBatches() {
     check(noId.ops.empty() && noId.refusal == ui::kSendNoIdLeft, "a new send from a knob is refused: no routing id is left");
     auto noIdEnable = ui::enableSend(*view.current(), 3, 10, false);
     check(noIdEnable.ops.empty() && noIdEnable.refusal == ui::kSendNoIdLeft, "Disable Send on a send without a row: refused the same");
+    const auto noIdDisable = ui::enableAllSends(*view.current(), 2, {10, 11}, false);
+    check(noIdDisable.ops.empty() && noIdDisable.refusal == ui::kSendNoIdLeft,
+          "SC-460: Disable All Sends cannot partially disable an existing route when no new ID fits");
     auto noIdAll = ui::enableAllSends(*view.current(), 11, {10, 11, 12});
     check(noIdAll.ops.empty() && noIdAll.refusal == ui::kSendNoIdLeft,
           "Enable All Sends needing one new row: refused whole, nothing switched on");
@@ -1716,9 +1735,13 @@ void rangeEditsAsBatches() {
           "past the last lane, or from a track not in the lanes: none moves across; no rows: none changes track");
     auto lower = ui::moveClips(view.current()->tracks, {1, 2}, 0, *down);
     check(lower.ops.size() == 2 && lower.ops[0].payload["track"] == 2 && lower.ops[1].payload["track"] == 3 &&
-              sub.submit(std::move(lower.ops)).ok && view.current()->findTrack(1)->clips.empty() &&
-              view.current()->findTrack(3)->clips.size() == 2,
-          "moved a row down with no change of time: each on the next track, one step");
+              !sub.submit(std::move(lower.ops)).ok && view.current()->findTrack(1)->clips.size() == 1 &&
+              view.current()->findTrack(3)->clips.size() == 1,
+          "a raw batch that would cover another clip refuses both moves");
+    auto touching = ui::moveClips(view.current()->tracks, {1}, 0, {{1, 2}});
+    check(touching.ops.size() == 1 && sub.submit(std::move(touching.ops)).ok &&
+              view.current()->findTrack(1)->clips.empty() && view.current()->findTrack(2)->clips.size() == 2,
+          "a plain move onto the next track can touch the clip already there");
     check(sub.undo().ok && view.current()->findTrack(1)->clips.size() == 1, "undo");
     {
         ui::SessionState session(*store);
@@ -2451,6 +2474,31 @@ void tapTempo() {
     check(!taps.tap(5000 + 600 * 30) && taps.taps() == 1, "a tap at the same moment starts again");
 }
 
+void timeRulerFormat() {
+    using ui::timeRulerText;
+    check(timeRulerText(10., 0) == "0:10" && timeRulerText(60., 0) == "1:00" &&
+              timeRulerText(10.667, 0, true) == "0:10:667", "SC-361: default ruler and status time");
+    constexpr std::array<const char *, 5> status{"00:00:10:16", "00:00:10:17", "00:00:10:20",
+                                                 "00:00:10:20", "00:00:10:20"};
+    for (int format = 1; format <= 5; ++format)
+        check(timeRulerText(10.667, format, true) == status[static_cast<std::size_t>(format - 1)],
+              "SC-361: insert time rounds to a frame in the selected format");
+    const auto dropFrame = [](double elapsed, const char *label) {
+        return timeRulerText(elapsed, 4) == label && timeRulerText(elapsed, 4, true) == label;
+    };
+    check(dropFrame(50., "00:00:50:00") && dropFrame(60., "00:01:00:02") && dropFrame(70., "00:01:10:02"),
+          "SC-361: ruler and status agree across the first drop-frame minute");
+    check(dropFrame(600., "00:10:00:00") && dropFrame(3600., "01:00:00:00"),
+          "SC-361: drop-frame time stays aligned at ten minutes and one hour");
+    constexpr std::array<const char *, 8> nonDrop{"00:00:09:29", "00:00:19:29", "00:00:29:28", "00:00:39:28",
+                                                 "00:00:49:27", "00:00:59:26", "00:01:09:26", "00:01:19:25"};
+    int seconds = 0;
+    for (const auto *label : nonDrop) {
+        seconds += 10;
+        check(timeRulerText(seconds, 5) == label, "SC-361: measured Non-Drop ruler labels");
+    }
+}
+
 void tempoField() {
     section("the control bar's Tempo field: 20 to 999 BPM, at the play location (Live 12 manual 9.1.1)");
     for (const auto &[text, ok, bpm] :
@@ -3149,6 +3197,7 @@ int main() {
     positionsTyped();
     fragmentaryBars();
     tapTempo();
+    timeRulerFormat();
     tempoField();
     meterMarkers();
     midiTrackMixer();

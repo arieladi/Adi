@@ -183,7 +183,7 @@ inline Json formatCase(const std::string& format) {
     }
     // All initial host/session/capture owners are gone before file closure.
     require(store->close(),"checkpoint and close original project");store.reset();
-    require(fs::remove(config.executable),"remove owned helper before project reopen");
+    require(adi::test::removeFinishedFile(config.executable),"remove owned helper before project reopen");
     require(!fs::exists(config.executable),"helper unexpectedly present");
     store=Store::open(project,storeError);require(static_cast<bool>(store) && !store->readOnly(),"reopen persisted project");
     {

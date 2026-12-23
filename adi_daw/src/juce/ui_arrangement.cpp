@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_arrangement.hpp"
+#include "adi/ui/time_ruler.hpp"
 #include "adi/automation_shapes.hpp"
 #include "adi/automation_splice_store.hpp"
 #include "adi/clip_fade_shapes.hpp"
@@ -1210,7 +1211,7 @@ ArrangementView::ArrangementView(AdiRootComponent &r)
     waveformZoom_.setTooltip("Waveform Vertical Zoom for all audio clips in the Arrangement");
     waveformZoom_.setSliderStyle(juce::Slider::LinearHorizontal);
     waveformZoom_.setTextBoxStyle(juce::Slider::TextBoxLeft, false, 35, 15);
-    waveformZoom_.setRange(0., 36., .1);
+    setSliderRange(waveformZoom_, 0., 36., .1);
     waveformZoom_.enableValueEdits(0., 1.);
     waveformZoom_.textFromValueFunction = [](double db) {
         return juce::String(db, std::abs(db - std::round(db)) < 1e-9 ? 0 : 1) + " dB";
@@ -1911,7 +1912,7 @@ void ArrangementView::paint(juce::Graphics &g) {
         g.drawLine(cx + 3.f * dir, cy, cx, cy - 3.f, 1.5f);
         g.drawLine(cx + 3.f * dir, cy, cx, cy + 3.f, 1.5f);
     }
-    // Under the lanes: the time ruler, in minutes and seconds (manual 6.1).
+    // The time ruler under the lanes follows the Set. The beat ruler above stays in bars.
     const auto time = elapsedTimeRulerBounds();
     g.setColour(look::band);
     g.fillRect(time);
@@ -1921,9 +1922,11 @@ void ArrangementView::paint(juce::Graphics &g) {
         const double from = tempo->ticksToSeconds(geometry.tick(0));
         const double to = tempo->ticksToSeconds(geometry.tick(static_cast<double>(time.getWidth())));
         const double span = std::max(1e-3, to - from);
-        double step = 1;
-        for (double s : {1., 5., 15., 30., 60., 300., 900.})
-            if (span / s <= 10) {
+        const int format = reader().get()->timeRulerFormat.value_or(0);
+        const int width = format ? 86 : 50;
+        double step = 900;
+        for (double s : {1., 5., 10., 15., 30., 60., 300., 900.})
+            if (span / s <= std::clamp(time.getWidth() / width, 1, 10)) {
                 step = s;
                 break;
             }
@@ -1932,10 +1935,9 @@ void ArrangementView::paint(juce::Graphics &g) {
             const int x = canvas.getX() + static_cast<int>(geometry.x(tempo->secondsToTicks(t)));
             g.setColour(look::textOnBand);
             g.fillRect(x, time.getY(), 1, 5);
-            const int sec = static_cast<int>(t + 0.5);
-            if (x + 3 + 32 <= time.getRight())
-                g.drawText(juce::String(sec / 60) + ":" + juce::String(sec % 60).paddedLeft('0', 2),
-                           x + 3, time.getY() + 2, 50, 14, juce::Justification::centredLeft);
+            if (x + 3 + (format ? width : 32) <= time.getRight())
+                g.drawText(juce::String(timeRulerText(t, format)), x + 3, time.getY() + 2,
+                           width, 14, juce::Justification::centredLeft);
         }
     }
 }
@@ -2613,7 +2615,7 @@ juce::String fadeLengthText(double units, bool inBeats) {
 FadeBendSlider::FadeBendSlider() {
     setSliderStyle(juce::Slider::LinearHorizontal);
     setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    setRange(-100., 100., 1.);
+    setSliderRange(*this, -100., 100., 1.);
     setValue(0., juce::dontSendNotification);
     enableValueEdits(0., 1.);
     setTitle("Curve");

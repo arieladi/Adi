@@ -16,11 +16,11 @@ struct Shaper {
 };
 struct Voice {
     bool on = true;
-    int key = 60, velocity = 100, rotation = 0;
+    int key = 36, velocity = 100, rotation = 0;
     bool operator==(const Voice&) const = default;
 };
 struct Euclidean {
-    std::array<Voice, 4> voices{{{true, 60}, {true, 62}, {true, 64}, {true, 67}}};
+    std::array<Voice, 4> voices{{{true, 39}, {true, 38}, {true, 37}, {true, 36}}};
     int steps = 16, density = 8, division = 16;
     bool operator==(const Euclidean&) const = default;
 };

@@ -31,10 +31,8 @@ class RackGate final : public Node {
 public:
     explicit RackGate(RackActivity& activity) : activity_(activity) { enableNoteOutput(true); }
 
-    // prepare() also runs when rebuilding a playing graph. The driver still
-    // owns its admitted notes then, including releases due in later blocks.
+    // Keep the admitted notes and any active fade across graph rebuilds.
     RackChoke choke;
-    void prepare(double, std::int32_t maxFrames) override { choke.prepare(maxFrames); }
     void release() override { count_ = 0; choke.reset(); }
     bool canProcessOnWorker() const noexcept override { return true; }
     bool processesDouble() const noexcept override { return true; }
@@ -59,15 +57,22 @@ public:
         bool attack = false;
         const bool grouped = open_ && settings_.drum && settings_.drum->choke;
         std::int32_t lastFrame = -1;
+        std::uint16_t highestOther = 0;
         for (auto it = io.events.begin(); it != io.events.end(); ++it) {
             auto event = *it;
             if (grouped && event.frame != lastFrame) {
-                // For simultaneous hits choke the preceding voices first. All new
-                // attacks then play, independent of key, chain or input ordering.
+                // Compare incoming keys before translating Receive to Play. Same-key
+                // layers share a pad, so only other pads are in chokeKeys.
                 lastFrame = event.frame;
+                highestOther = 0;
+                bool choked = false;
                 for (auto hit = it; hit != io.events.end() && hit->frame == event.frame; ++hit) {
                     if (hit->type != EventType::NoteOn || hit->value <= 0.0 ||
                         hit->dim >= settings_.chokeKeys.size() || !settings_.chokeKeys[hit->dim]) continue;
+                    highestOther = std::max(highestOther, hit->dim);
+                    choked = true;
+                }
+                if (choked) {
                     choke.tag(event.frame, RackChoke::Tag::Choke);
                     while (count_ > 0) {
                         const auto& voice = admitted_[count_ - 1];
@@ -81,13 +86,13 @@ public:
                         if (!io.noteOutput->events.push(off)) break;
                         --count_;
                     }
-                    break;
                 }
             }
             if (!isNoteStream(event.type)) continue;
             if (event.type == EventType::NoteOn) {
                 if (!open_ || count_ == admitted_.size()) continue;
                 const auto sourceKey = event.dim;
+                if (grouped && sourceKey < highestOther) continue;
                 if (settings_.drum && settings_.drum->receive) {
                     if (sourceKey != *settings_.drum->receive) continue;
                     if (settings_.drum->play) event.dim = static_cast<std::uint16_t>(*settings_.drum->play);

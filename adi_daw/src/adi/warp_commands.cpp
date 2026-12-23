@@ -520,7 +520,8 @@ groove::Pattern extractGroove(const engine::ClipDetails& clip, std::int64_t leng
             if (elapsed < 0 && tick >= clip.loopStartTicks) elapsed += loop;
         }
         if (elapsed < 0 || elapsed >= length) return;
-        p.notes.push_back({elapsed,std::min(p.base/2,length-elapsed),p.notes.size()+1,36,velocity,64,0,0,10000,0,0});
+        const auto duration = clip.kind=="midi" ? textproj::kPPQ/16 : std::min(p.base/2,length-elapsed);
+        p.notes.push_back({elapsed,duration,p.notes.size()+1,36,velocity,64,0,0,10000,0,0});
     };
     if (clip.kind == "midi") {
         for (const auto& n : clip.notes) if (n.active) append(n.startTicks,n.velocity);
@@ -528,6 +529,12 @@ groove::Pattern extractGroove(const engine::ClipDetails& clip, std::int64_t leng
         for (const auto& hit : hits) append(hit.tick,hit.velocity);
     }
     if (p.notes.empty()) throw std::runtime_error("No notes or transients in the playing portion of the clip.");
+    if (clip.kind=="midi") {
+        // Normalize only the sounding notes retained from the playing range.
+        const int peak = std::ranges::max(p.notes,{},&NoteRecord::vel_on).vel_on;
+        for (auto& n : p.notes)
+            n.vel_on = static_cast<std::uint8_t>((127*n.vel_on+peak/2)/peak);
+    }
     std::stable_sort(p.notes.begin(),p.notes.end(),[](const auto& a,const auto& b){return a.start_ticks<b.start_ticks;});
     return p;
 }
@@ -572,13 +579,16 @@ PreparedEdit prepareCommitGroove(Store& store,std::int64_t clip,double reference
             if (!snapshot.ok) throw std::runtime_error(snapshot.error);
             notes::Diff diff;
             std::string error;
+            const auto draw = groove::newDraw();
             for (const auto& record : snapshot.records()) {
                 auto value = notes::values(record,error);
                 if (!value) throw std::runtime_error(error);
                 auto tick = value->start;
                 std::int64_t level = value->velocity;
-                pattern->apply(clip,value->id,tick,level,pool.amount);
-                if (tick == value->start && level == value->velocity) continue;
+                auto duration = value->duration;
+                pattern->apply(clip,value->id,tick,level,pool.amount,&duration,draw);
+                if (tick==value->start && level==value->velocity && duration==value->duration) continue;
+                value->duration = duration;
                 value->start = tick;
                 value->velocity = static_cast<int>(level);
                 auto changed = notes::withValues(record,*value,error);
