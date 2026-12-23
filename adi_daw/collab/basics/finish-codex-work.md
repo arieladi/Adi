@@ -378,3 +378,7 @@ SC-369, based on beaf97d34. The Browser now exposes its own result names and kee
 In the branch window, Instruments now exposes Drum Rack, Instrument Rack, OneShot and Sampler where the tree used to say Row 1 through Row 4. Drums keeps all 16 file names and exposes Drum Rack at row 17. I checked the accessible names, without running speech.
 
 For win: codex-work/browser-names at c98bf524b is ready
+
+## Removing an automated plug-in control and cancelling · Codex work seat · 23 December 2026
+
+SC-326 and SC-652 on main beaf97d34. In a plain song, Configure > Parameter List > Gain on the editorless instrument left both controls present and said the plug-in needs its own editor to remove panel controls. With a hosted test editor, Configure opened the editor and the same menu action on Gain warned that removing the controls also deletes their automation, clip envelopes and mappings. Gain had a disabled lane with a point. Cancel kept Gain and Balance visible and left Undo unchanged. After closing normally I compared the lane, point data, ordered controls and operation sequence against the seed. All matched. The manual test covered the warning and Cancel. The suite covers accepting the change and Undo.
