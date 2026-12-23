@@ -4,6 +4,40 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-23 — Second looks: five `claude-work/fix-*` branches (all LAND)
+
+- **`claude-work/fix-mixed-undo` (`97251b8b4`; on `codex/mixed-undo` `4d4d3aa5c`, merge `4e5ff8df6`):** **LAND**
+  - Finding 1 (`afb633136`): `ProjectDocument::landMaterialBatch` keeps the MIDI warning and commits the readable WAV once on Copy on import, shared by `ui_main.cpp` and `installMaterialImport`, held by `mixedFileDrop`.
+  - Earlier second-look Finding A (`97251b8b4`): `landMaterialBatch` takes `stopRequested`; when `!committed && refusedImport && !stopRequested && appendMidi`, calls `appendMidi(alone)` on an empty vector so `dropMidiFiles` commits the readable MIDI clip in one undo step (with `afterEdit` synchronising) and appends `"The MIDI file came in."` to `why`; cancellation, stale head, and double-damaged drops remain clean. Covered by three new runs in `mixedFileDrop`.
+  - Merge against `origin/main` (`adab7cbca`): 1 trivial conflict in `adi_daw/tests/test_ui_shell.cpp` (`--mixed-drop-only` adjacent to `--strip-readouts-only`; keep both sides); 0 source conflicts.
+  - **For win:** `claude-work/fix-mixed-undo` (`97251b8b4`) — **LAND** (both findings fixed and verified end to end; 1 trivial `test_ui_shell.cpp` conflict with `origin/main`, keep both sides).
+
+- **`claude-work/fix-rack-auto-select` (`a686c1790`; on `codex/rack-auto-select` `749b5b243`, fixes `f76743da5` + `a686c1790`):** **LAND**
+  - Fix 1 (`f76743da5`): `ProjectDocument::rackOpenHead_` recorded at open and Save As; `flushDailyHistory()` calls `followRackAutoSelect(true)` which skips the generation gate and writes whenever `head != rackOpenHead_`, keeping switches toggled after the last song edit on close. Covered in `rackAutoSelectFollowsSong`.
+  - Fix 2 (`f76743da5`, `a686c1790`): plain 1.24 songs without `rack_auto_select` restore `WindowState::rackAutoSelect` load/save, call `root.persist()` on click, and keep plain Drum Rack default Off (`stored_ && drum`). Covered in `rackAutoSelectPlainSong` (including main's `"rackAutoSelect":[78]` format).
+  - Merge against `origin/main` (`adab7cbca`): 1 trivial conflict in `adi_daw/collab/RESERVATIONS.md`; 0 code conflicts.
+  - **For win:** `claude-work/fix-rack-auto-select` (`a686c1790`) — **LAND** (both fixes verified end to end; 1 trivial `RESERVATIONS.md` conflict with `origin/main`, 0 code conflicts).
+
+- **`claude-work/fix-midi-destinations` (`688a8f83f`; on `codex/midi-destinations` `c18094a82`, merge `89e5b560f` + fix `688a8f83f`):** **LAND**
+  - Finding 1 (`688a8f83f`): `prepareDeviceMove` (`builtin_insert.cpp:808-828`) clears staged `midi_track_outputs` and hardware MIDI `routing` rows in the same undoable batch when an instrument, Instrument Rack, or Drum Rack moves from another track, matching `clearInstrumentOutputs`. Covered by `instrumentMoveClearsMidiTo` (`test_track_delete.cpp`) with Undo/Redo and project digest check.
+  - Merge `89e5b560f` verified via `--remerge-diff`: all 12 conflicting files cleanly keep both sides (`RESERVATIONS.md`, `device_presets.hpp`, `gesture_preview.cpp`, `ops_catalog.cpp`, `store.{cpp,hpp}`, `store_rows.{cpp,hpp}`, `track_image.cpp`, `project_document.cpp`, `test_device_copy.cpp`, `test_track_delete.cpp`).
+  - Merge against `origin/main` (`adab7cbca`): 1 trivial conflict in `adi_daw/collab/RESERVATIONS.md`; 0 code conflicts.
+  - **For win:** `claude-work/fix-midi-destinations` (`688a8f83f`) — **LAND** (Finding 1 fixed and all 12 merge hunks verified; 1 trivial `RESERVATIONS.md` conflict with `origin/main`, 0 code conflicts).
+
+- **`claude-work/fix-browser-dynamics` (`9db7a248f`; on `codex/browser-limiter` `b498deb6a` including `codex/browser-gate` `cf04606ac`, merge `91afa7105`, fixes `d5a250532` + `9db7a248f`):** **LAND**
+  - All 4 DSP review findings fixed and regression-tested: Compressor `fresh_` snap on first non-empty `process()` (`compressorReopened`) with later glide preserved (`gainStages`); Compressor continuous `power_`/`level_` updates across every mode (`modeSwitches`); Glue Compressor `update()` clamping both `reductionDb_` and `slowDb_` to `-range_` (`staticCurve`); Limiter `fresh_` full-weight start on restored L/R and M/S (`limiterReopened`).
+  - Merge against `origin/main` (`adab7cbca`): **0 conflicts** (`af19cc644`).
+  - **For win:** `claude-work/fix-browser-dynamics` (`9db7a248f`) — **LAND** (all 4 dynamics findings fixed and verified; merges cleanly into `origin/main` with 0 conflicts; already merged into `claude-work/fix-compressor-key` at `0d0376a80`).
+
+- **`claude-work/fix-compressor-key` (`0d0376a80`; on `codex/compressor-key` `44fb9bda9`, merges `477ad62b9` + `0d0376a80`, fix `668393c1b`):** **LAND**
+  - Finding 1 (`477ad62b9`): verified via `--remerge-diff` that all 4 `ui_devices.cpp` conflict hunks cleanly keep both the Compressor key controls and main's hosted X-Y pad.
+  - Finding 2 (`668393c1b`): `builtin_host.cpp:414` restricts `sidechainInputChannels()` to `org.adidaw.builtin.compressor`; `compressorKey` verifies Auto Filter, Multiband Dynamics, and Vocoder return `0` and refuse `configureSidechain(true)`.
+  - Dynamics merge (`0d0376a80`): verified via `--remerge-diff` that `live_compressor.cpp` feeds `triggerL`/`triggerR` into continuous `power_`/`level_` updates cleanly.
+  - Merge against `origin/main` (`adab7cbca`): **0 conflicts** (`1711cc9eb`).
+  - **For win:** `claude-work/fix-compressor-key` (`0d0376a80`) — **LAND** (both findings and dynamics merge verified; merges cleanly into `origin/main` with 0 conflicts; includes `claude-work/fix-browser-dynamics` `9db7a248f`).
+
+---
+
 ## 2026-12-20 — Second look: `codex-work/time-envelopes` (`1821d8dc1`; fix `04e0996c2`, SC-556, SC-545, SC-547)
 
 - **Verdict:** **LAND AFTER FIXES** (Round 2 of 2 — Round 1 Finding 2 and most of Finding 1 are closed, and the `#955` merge is clean, but one real defect remains inside `04e0996c2`'s new Song Tempo `transformAutomationRange` branch).
