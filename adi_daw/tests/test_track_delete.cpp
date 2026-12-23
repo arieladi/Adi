@@ -14,6 +14,7 @@
 #include "adi/track_image.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/library_transfer.hpp"
+#include "adi/builtin_catalog.hpp"
 #include "adi/rack_presets.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/edit_time.hpp"
@@ -387,6 +388,50 @@ void instrumentClearsMidiTo() {
                       count() == 0 && digestProject(*store).text == withInstrument,
                   "SC-404: a fresh routing.connect with a captured MIDI row also checks the sender");
         }
+    }
+}
+
+void instrumentMoveClearsMidiTo() {
+    test::TempDirectory directory{"track_delete", "instrument-move-midi-to"};
+    for (const bool hardware : {false, true}) {
+        StoreError error{};
+        auto store = Store::createEmpty(directory.path() / (hardware ? "hardware.adi" : "track.adi"), error);
+        if (!store) throw std::runtime_error(toString(error));
+        auto &db = store->db();
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys'),(12,'instrument','Synth'),"
+                "(13,'midi','Lead'),(15,'master','Main');"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument');"
+                "INSERT INTO device_chains(id,track_id) VALUES(2,13);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(5,2,0,1,'Keys')");
+        if (hardware)
+            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
+        else
+            test::installMidiTrackOutputs(*store);
+        const auto routed = OpJournal(*store).commit(hardware
+            ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
+                                     {"dst", 0}, {"kind", "main"}, {"midiPort", "out:keys"}, {"midiChannel", 7},
+                                     {"mpeZone", "upper"}, {"mpeMembers", 3}})
+            : op("routing.setMidiTrackOutput", {{"id", 11}, {"destination", 12}, {"channel", 3}}));
+        check(routed.ok, "SC-277: store a MIDI To before moving an instrument. " + routed.error);
+        if (!routed.ok) continue;
+        const auto count = [&] {
+            return db.execAndGet(hardware ? "SELECT count(*) FROM routing WHERE id=81"
+                                         : "SELECT count(*) FROM midi_track_outputs WHERE track_id=11").getInt();
+        };
+        const auto onKeys = [&] {
+            return db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                 "WHERE d.id=5 AND c.track_id=11").getInt() == 1;
+        };
+        const auto before = digestProject(*store).text;
+        const auto moved = commitDeviceMove(*store, prepareDeviceMove(*store, DeviceMoveSource{5, 13, 2}, 11, {}));
+        check(moved.ok && onKeys() && count() == 0,
+              hardware ? "SC-404: moving an instrument onto the track removes its hardware MIDI To"
+                       : "SC-277: moving an instrument onto the track removes its track MIDI To");
+        if (!moved.ok) continue;
+        check(History(*store).undo().ok && !onKeys() && count() == 1 && digestProject(*store).text == before,
+              "SC-277: one Undo of the move restores the exact route with its channel and zone");
+        check(History(*store).redo().ok && onKeys() && count() == 0,
+              "SC-277: one Redo moves the instrument and clears the MIDI To again");
     }
 }
 
@@ -929,4 +974,4 @@ void libraryClipTransfer() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
