@@ -77,6 +77,9 @@ private:
     int lookahead_ = 0;
     double rate_ = 48000, attack_ = 0, release_ = 0, rms_ = 0, power_ = 0, level_ = 0;
     double reductionDb_ = 0, makeupDb_ = 0, output_ = 1, outputTarget_ = 1, wet_ = 1, wetTarget_ = 1, smooth_ = 0;
+    // No audio yet since prepare(): Output and Dry/Wet take their targets at
+    // the first sample instead of gliding there from the defaults.
+    bool fresh_ = true;
 };
 
 }  // namespace adi::dsp

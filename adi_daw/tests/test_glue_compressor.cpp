@@ -79,6 +79,24 @@ void staticCurve() {
     g.set(G::Range, 5);
     const auto y = run(g, constant(24000, fromDb(-10)));
     near(db(y.back()), -15, 1e-4, "Range 5 dB: 10:1 would take 9 dB, it takes 5");
+    // Range lowered during compression bounds what is heard from the next
+    // sample, under Auto and a fixed 1.2 s release alike (a found defect:
+    // 1 s after a move to 0 dB a 0.5 tone was still 4.56 dB down).
+    for (const int release : {6, 5}) {
+        for (const double range : {0.0, 3.0}) {
+            G moved;
+            moved.prepare(48000);
+            moved.set(G::Release, release);
+            (void)run(moved, constant(480000, 0.5));   // 10 s at defaults
+            moved.set(G::Range, range);
+            const auto after = run(moved, constant(48000, 0.5));
+            const double quietest = *std::min_element(after.begin(), after.end());
+            check(quietest >= 0.5 * fromDb(-range) - 1e-6,
+                  "Release choice " + std::to_string(release) + ", Range 70 to " + std::to_string(static_cast<int>(range)) +
+                      " dB on a held 0.5: the next second is never under " + std::to_string(0.5 * fromDb(-range)) +
+                      ", quietest " + std::to_string(quietest));
+        }
+    }
 }
 
 void ballistics() {

@@ -57,6 +57,11 @@ void GlueCompressor::update() noexcept {
     fast_ = coefficient(kReleaseS[0], rate_);
     slow_ = coefficient(kReleaseS[5], rate_);
     range_ = p_[Range];
+    // Range bounds the reduction heard, not just the target: lowered, it
+    // clamps both followers at once, so neither a fixed release nor Auto's
+    // slow follower carries the excess on.
+    reductionDb_ = std::max(reductionDb_, -range_);
+    slowDb_ = std::max(slowDb_, -range_);
     makeup_ = fromDb(p_[Makeup]);
     wet_ = p_[DryWet] / 100.0;
     soft_ = p_[SoftClip] >= 0.5;

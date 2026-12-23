@@ -22,6 +22,8 @@
 //             least another while the others give way in proportion. So no
 //             stale delay or dropout leaves, a change mid-fade mixes on from
 //             wherever the output is, and the ceiling holds through it all.
+//             A link set after prepare() and before the first audio takes
+//             the output from its first sample.
 //   Mode      Standard (sample peak), Soft Clip (sample peak, then tanh inside
 //             the ceiling: a quiet signal passes as itself, a loud one is
 //             rounded off below the ceiling rather than squared off at it),
@@ -84,7 +86,9 @@ private:
     int link_ = Stereo, kind_ = Standard;
     std::array<double, 3> weight_{1.0, 0.0, 0.0};  // each link's share of the output
     std::array<std::size_t, 3> filling_{};         // samples until a new path's delay is full
-
+    // No audio yet since prepare(): every path is silent, so a link set now
+    // (a restored song's) takes the whole output at once, with nothing to fade.
+    bool fresh_ = true;
 };
 
 }  // namespace adi::dsp
