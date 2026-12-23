@@ -4747,7 +4747,8 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
 }
 ProjectDocument::MaterialLanding ProjectDocument::landMaterialBatch(
     clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
-    const std::function<bool(std::vector<OpRequest> &)> &appendMidi, const std::function<std::string()> &midiError) {
+    const std::function<bool(std::vector<OpRequest> &)> &appendMidi, const std::function<std::string()> &midiError,
+    bool stopRequested) {
     std::string midiWarning;
     if (material.edit.ok && appendMidi && !appendMidi(material.edit.requests))
         midiWarning = midiError();
@@ -4757,6 +4758,13 @@ ProjectDocument::MaterialLanding ProjectDocument::landMaterialBatch(
     landed.clip = landed.committed ? first.clipId : 0;
     landed.track = first.track;
     landed.why = landed.committed ? std::move(midiWarning) : error_;
+    // SC-389: an audio file that could not be read keeps no readable MIDI file out, as on the plain path.
+    if (!landed.committed && material.refusedImport && !stopRequested && appendMidi) {
+        std::vector<OpRequest> alone;
+        if (appendMidi(alone))
+            landed.why += (landed.why.ends_with('.') || landed.why.ends_with(".)") ? " " : ". ") +
+                          std::string("The MIDI file came in.");
+    }
     return landed;
 }
 bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceRuntimeToken &expected,

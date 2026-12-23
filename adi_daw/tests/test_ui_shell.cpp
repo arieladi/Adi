@@ -11863,16 +11863,21 @@ void plainDropReadsOffTheWindow(AppCommands &commands, settings::AppSettings &se
 }
 // E5: ADI's import prompt (Live 12 manual 9.2; ADR-0132 d6): a drop asks while
 // `editing.importOptions` is "ask", its choices all off by default and kept as the last ones.
+// `cancelled`: the import's stop is requested before it is prepared, as Esc or a closing document does.
 void installMaterialImport(AdiRootComponent &root, ProjectDocument &document, AppCommands &commands,
-                           std::vector<ImportChoices> &asked) {
-    root.importMaterial = [&](const std::vector<std::pair<std::string, std::string>> &files,
-                              std::int64_t track, std::int64_t pos, bool separate, const ImportChoices &choices,
-                              AdiRootComponent::AppendMidi appendMidi, AdiRootComponent::MaterialDone done) {
+                           std::vector<ImportChoices> &asked, bool cancelled = false) {
+    root.importMaterial = [&, cancelled](const std::vector<std::pair<std::string, std::string>> &files,
+                                         std::int64_t track, std::int64_t pos, bool separate, const ImportChoices &choices,
+                                         AdiRootComponent::AppendMidi appendMidi, AdiRootComponent::MaterialDone done) {
         asked.push_back(choices);
         const auto job = document.materialBatchJob(files, track, pos, separate, choices,
                                                      commands.recordingDefaults(), 1'700'000'000'000'000);
-        auto prepared = ProjectDocument::prepareMaterialBatch(job);
-        const auto landed = document.landMaterialBatch(prepared, job, appendMidi, [&root] { return root.error(); });
+        std::stop_source stop;
+        if (cancelled)
+            stop.request_stop();
+        auto prepared = ProjectDocument::prepareMaterialBatch(job, stop.get_token());
+        const auto landed = document.landMaterialBatch(prepared, job, appendMidi, [&root] { return root.error(); },
+                                                       stop.stop_requested());
         document.synchronise();
         done(landed.clip, landed.track, landed.why);
         return true;
@@ -12720,6 +12725,67 @@ void mixedFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
         check(root.error() == midiError, ("DF-E108: the damaged MIDI file is named" + where).c_str());
         check(root.command(AppCommands::Undo) && empty(), ("DF-E108: one Undo removes the WAV" + where).c_str());
         check(root.command(AppCommands::Redo) && audioOnly(), ("DF-E108: one Redo restores the WAV" + where).c_str());
+    }
+    // SC-389, the mirror image: a damaged WAV beside a readable MIDI file is named, and the MIDI file still
+    // lands as one undo step, on the plain path and with Copy on import alike; a cancelled import lands neither.
+    const auto broken = dir / "Broken.wav";
+    {
+        std::ofstream out(broken, std::ios::binary);
+        out.write("RIFF\0\0\0\0WAVE", 12);
+    }
+    const juce::StringArray withBroken{juce::String(media::pathUtf8(broken)), juce::String(media::pathUtf8(midi))};
+    for (const int run : {0, 1, 2}) {
+        const bool copied = run > 0, cancelled = run == 2;
+        std::string error;
+        auto doc = ProjectDocument::open(dir / ("broken-" + std::to_string(run) + ".adi"), true, {}, error);
+        check(doc != nullptr, "DF-E108: open a project for the damaged WAV");
+        if (!doc) continue;
+        AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "broken");
+        root.setSize(1400, 900);
+        root.mark(DirtySet::All);
+        root.frame();
+        auto &db = doc->store().db();
+        const auto count = [&](const std::string &sql) { return db.execAndGet(sql).getInt(); };
+        const auto tracks = count("SELECT count(*) FROM tracks");
+        const auto head = OpJournal(doc->store()).headSeq();
+        const auto midiOnly = [&] {
+            return count("SELECT count(*) FROM tracks") == tracks + 1 && count("SELECT count(*) FROM clips") == 1 &&
+                   count("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                         "WHERE c.kind='midi' AND t.kind='midi'") == 1;
+        };
+        const auto empty = [&] {
+            return count("SELECT count(*) FROM tracks") == tracks && count("SELECT count(*) FROM clips") == 0;
+        };
+        std::vector<ImportChoices> asked;
+        if (copied) {
+            settings.set("editing.importOptions", std::string("ask"), {}, why);
+            keepImportChoices(settings, ImportChoices{}, why);
+            installMaterialImport(root, *doc, commands, asked, cancelled);
+        } else
+            root.importAudio = [&](const std::string &name, AudioImport &out, std::string &) {
+                return doc->prepareImport(name, 1, out);
+            };
+        root.arrangement.canvas.filesDropped(withBroken, static_cast<int>(root.arrangement.geometry.x(textproj::kPPQ)),
+                                             laneTop(root, 4) + 10);
+        if (copied) {
+            if (auto *prompt = root.importPrompt()) {
+                prompt->copy.setToggleState(true, juce::dontSendNotification);
+                prompt->answer(true);
+            }
+            check(asked.size() == 1 && asked.front().copyIn, "DF-E108: the damaged WAV's drop is copied on import");
+        }
+        root.frame();
+        if (cancelled) {
+            check(empty() && OpJournal(doc->store()).headSeq() == head &&
+                      root.error().find("came in") == std::string::npos,
+                  "DF-E108: a cancelled Copy-on-import drop imports neither the damaged WAV nor the MIDI file");
+            continue;
+        }
+        const auto where = std::string(copied ? " with Copy on import" : " on the plain path");
+        check(midiOnly(), ("DF-E108: the readable MIDI file lands beside a damaged WAV" + where).c_str());
+        check(root.error().find("Broken") != std::string::npos && root.error().find("came in") != std::string::npos,
+              ("DF-E108: the damaged WAV is named and the MIDI file said to have come in" + where).c_str());
+        check(root.command(AppCommands::Undo) && empty(), ("DF-E108: one Undo removes the MIDI clip" + where).c_str());
     }
     keepImportChoices(settings, savedChoices, why);
     settings.set("files.copyImportedMedia", savedCopy, {}, why);

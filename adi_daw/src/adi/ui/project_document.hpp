@@ -534,7 +534,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
     // DF-E108: the batch with the MIDI half of its drop, as one undo step. When the MIDI half fails,
-    // `midiError` names it and the readable audio still lands, as on the plain path (SC-389).
+    // `midiError` names it and the readable audio still lands, as on the plain path (SC-389). When an
+    // audio file could not be read, the MIDI half lands on its own (one undo step) and the refusal says
+    // so; not when `stopRequested`, for a cancel also refuses a file, and a cancel imports nothing.
     struct MaterialLanding {
         bool committed = false;
         std::int64_t clip = 0, track = 0;
@@ -542,7 +544,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     };
     MaterialLanding landMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &,
                                       const std::function<bool(std::vector<OpRequest> &)> &appendMidi,
-                                      const std::function<std::string()> &midiError);
+                                      const std::function<std::string()> &midiError, bool stopRequested);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
     WaveformCache &waveforms() noexcept { return waveforms_; }

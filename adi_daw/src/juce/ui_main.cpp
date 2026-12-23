@@ -3534,12 +3534,13 @@ class AdiApplication final : public juce::JUCEApplication,
                 auto prepared =
                     std::make_shared<adi::clip_edit::MaterialEdit>(ProjectDocument::prepareMaterialBatch(job, stop));
                 running->store(false);
-                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared, appendMidi] {
+                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared, appendMidi, stop] {
                     if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
                         asker == nullptr || asker.getComponent() != root_ || !document_)
                         return;
                     const auto landed = document_->landMaterialBatch(*prepared, job, appendMidi,
-                                                                     [&asker] { return asker->error(); });
+                                                                     [&asker] { return asker->error(); },
+                                                                     stop.stop_requested());
                     if (landed.committed && !document_->synchronise())
                         report(document_->error());
                     finished(landed.clip, landed.track, landed.why);
