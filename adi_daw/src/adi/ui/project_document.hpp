@@ -614,6 +614,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     };
     void recordMixerValues(std::vector<AutomationPass> &, std::span<const OpRequest>);
     bool endMixerDrags();
+    // Puts each open mixer drag's preview back after a commit that published the committed values.
+    void republishMixerDrags();
     void advanceAutomationWrites();
     bool closeAutomationWrites(std::optional<std::int64_t> deviceId = {});
     bool commitAutomation(std::vector<AutomationPass>,std::vector<OpRequest> requests={});

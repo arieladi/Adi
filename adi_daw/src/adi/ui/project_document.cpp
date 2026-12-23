@@ -5369,7 +5369,11 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
             error_=cancelled.status.message;
             return false;
         }
-        return commitAutomation(std::move(mixerWrites),std::move(other));
+        const bool recorded=commitAutomation(std::move(mixerWrites),std::move(other));
+        // The take's commit published the committed values. A drag still open is put back at once,
+        // so a mapped control that is still turning is not heard at its committed value for a tick.
+        republishMixerDrags();
+        return recorded;
     }
     const bool realised = realisedGeneration_ == view_.generation();
     const auto sequence = session_.realisedAppliedSequence();
@@ -5393,6 +5397,20 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
     }
     error_.clear();
     return true;
+}
+void ProjectDocument::republishMixerDrags() {
+    if (mixerDrags_.empty())
+        return;
+    const auto reason = error_;
+    for (auto &held : mixerDrags_) {
+        const bool realised = realisedGeneration_ == view_.generation();
+        const auto committed = view_.committedGeneration();
+        // Its value is unchanged, so nothing new is recorded.
+        if (held.second.session->reapply().status.ok() && realised && committed == view_.committedGeneration())
+            realisedGeneration_ = view_.generation();
+    }
+    feed_.publish(session_, realisedGeneration_);
+    error_ = reason;
 }
 void ProjectDocument::cancelMixerDrag(std::optional<std::int64_t> binding) {
     const auto open = mixerDrags_.find(binding);

@@ -15189,6 +15189,8 @@ void midiLearnModes(const std::filesystem::path &dir) {
     document->process(io);
     document->tick(0);
     mark = History(store).head();
+    panBefore = pan();
+    volumeBefore = volume();
     const auto play = [&] {
         io.streamTimeSamples += io.frames;
         document->process(io);
@@ -15211,8 +15213,82 @@ void midiLearnModes(const std::filesystem::path &dir) {
     const auto recorded = document->ops().nextUndo();
     check(written("pan") > 2 && written("volume") > 2 && recorded && recorded->label == "Record Automation",
           "SC-59: two mapped knobs turned together while recording write both lanes");
+    // What each lane holds: its own knob's values, never the other's, ending where that knob ended.
+    const auto values = [&](const char *param) {
+        std::vector<double> found;
+        const auto lane = store.db().execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' "
+                                                "AND owner_id=40 AND param_ref='" + std::string(param) + "'").getInt64();
+        const auto data = lane ? store.getAutomationData(lane, {}) : std::nullopt;
+        if (!data)
+            return found;
+        StreamReader<AutomationPoint> reader(*data, FourCC::Automation);
+        if (const auto all = reader.all())
+            for (const auto &point : *all)
+                found.push_back(point.value);
+        return found;
+    };
+    const auto knobPan = [](int raw) { return raw / 127. * 2. - 1.; };
+    const auto knobDb = [](int raw) {
+        const auto target = volumeTarget(40);
+        return writtenAutomationValue(target, automationLevelValue(automationRange(target), raw / 127.));
+    };
+    const auto sentBy = [](double value, double start, const auto &knob, bool panKnob) {
+        if (std::abs(value - start) < .01)
+            return true;
+        for (int raw = 20; raw <= 100; raw += 5)
+            if (std::abs(value - knob(panKnob ? raw : 127 - raw)) < .01)
+                return true;
+        return false;
+    };
+    const auto panPoints = values("pan"), volumePoints = values("volume");
+    const bool panOwn = std::all_of(panPoints.begin(), panPoints.end(), [&](double value) {
+        return sentBy(value, panBefore, knobPan, true);
+    });
+    const bool volumeOwn = std::all_of(volumePoints.begin(), volumePoints.end(), [&](double value) {
+        return value <= 1e-9 && sentBy(value, volumeBefore, knobDb, false);
+    });
+    const bool panFollowed = std::any_of(panPoints.begin(), panPoints.end(), [&](double value) {
+        return std::abs(value - knobPan(60)) < .01;
+    });
+    // A lane's first and last points are its value before the take and where it returns after it.
+    const auto turnEnd = [](const std::vector<double> &points) {
+        return points.size() > 2 ? points[points.size() - 2] : std::numeric_limits<double>::quiet_NaN();
+    };
+    check(panOwn && volumeOwn && panFollowed && std::abs(turnEnd(panPoints) - knobPan(100)) < .01 &&
+              std::abs(turnEnd(volumePoints) - knobDb(27)) < .01,
+          "SC-59: each recorded lane holds its own knob's turn, ending where the knob ended");
     check(steps(mark) == 2 && written("pan") == 0 && written("volume") == 0,
           "SC-59: each recorded turn is one Undo step");
+    // One recorded turn rests while the other keeps turning: the other is still heard where it is.
+    check(document->startRecording(0, 0, false), "SC-59: record two bound drags");
+    play();
+    mark = History(store).head();
+    const auto viewTrack = [&] { return document->view().current()->findTrack(40); };
+    const auto volumeRange = volumeTarget(40);
+    gesture::ScalarControlDomain volumeDomain{volumeRange.minimum, volumeRange.maximum, std::nullopt};
+    if (volumeRange.footIsSilence)
+        volumeDomain.silence = kAutomationSilenceDb;
+    const bool bothBegun =
+        document->beginMixerDrag({gesture::ScalarKind::TrackPan, 40, {}, {-1, 1, std::nullopt}}, std::nullopt,
+                                 "Change Track Panning", 901) &&
+        document->beginMixerDrag({gesture::ScalarKind::TrackVolume, 40, {}, volumeDomain}, std::nullopt,
+                                 "Change Track Volume", 902);
+    bool bothMoved = bothBegun;
+    for (int step = 1; bothBegun && step <= 8; ++step) {
+        bothMoved = document->mixerDrag(-.1 * step, 901) && bothMoved;
+        play();
+        bothMoved = document->mixerDrag(-2. * step, 902) && bothMoved;
+        play();
+    }
+    const auto heldVolume = viewTrack()->volumeDb;
+    const bool panEnded = document->endMixerDrag(901);
+    check(bothBegun && bothMoved && panEnded && std::abs(heldVolume - -16.) < .001 &&
+              std::abs(viewTrack()->volumeDb - heldVolume) < .001,
+          "SC-59: a recorded drag that ends leaves the other open drag heard where it is");
+    play();
+    const bool volumeEnded = document->endMixerDrag(902);
+    document->stopRecording();
+    check(volumeEnded && steps(mark) == 2, "SC-59: two recorded bound drags give one Undo step each");
     root.beginMixerDrag = {};
     root.mixerDrag = {};
     root.endMixerDrag = {};
