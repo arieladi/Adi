@@ -7,12 +7,15 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <map>
 
 namespace {
 namespace fs = std::filesystem;
 using adi::scan::isNetworkPath;
 using adi::scan::usablePluginHint;
+using adi::scan::windowsLeadsToNetwork;
 using adi::scan::windowsLinkTarget;
+using adi::scan::windowsNormalPath;
 using adi::scan::windowsSubstitutedPath;
 int checks = 0, failures = 0;
 void check(bool ok, const std::string& what) {
@@ -126,7 +129,9 @@ void folders() {
         "/./net/adi-test.invalid/share/x.vst3", text(root / up / "net" / "adi-test.invalid" / "x.vst3"),
         "/./Network/Servers/adi-test.invalid/x.vst3", "/net/./adi-test.invalid/x.vst3",
         // macOS's disk ignores letter case, and so does the name of its automounter's folder.
-        "/NET/adi-test.invalid/share/x.vst3", "/network/Servers/adi-test.invalid/x.vst3"};
+        "/NET/adi-test.invalid/share/x.vst3", "/network/Servers/adi-test.invalid/x.vst3",
+        // There KELVIN SIGN is the letter k too.
+        "/Networ\xE2\x84\xAA/Servers/adi-test.invalid/x.vst3", "/\xE2\x84\xAA/../Networ\xE2\x84\xAA/Servers/adi-test.invalid"};
     for (const auto& hint : remote)
         check(refusedUntouched(hint, allowed), "refused before it is touched: " + hint);
     fs::create_directory_symlink(up / ".." / "net" / "adi-test.invalid" / "share", root / "song" / "rel_away", error);
@@ -152,13 +157,23 @@ void windowsSpellings() {
                                       LR"(\??\globalroot\Device\LanmanRedirector\adi-test.invalid\share)",
                                       LR"(\\?\GLOBALROOT\Device\Mup\adi-test.invalid\share)",
                                       LR"(\??\Device\WebDavRedirector\adi-test.invalid\share)",
-                                      LR"(\??\UNC\adi-test.invalid\share)", LR"(\??\1:\x)"})
+                                      LR"(\??\UNC\adi-test.invalid\share)", LR"(\??\1:\x)",
+                                      LR"(\??\Volume{0}\adi-test.invalid)"})
         check(isNetworkPath(fs::path(windowsLinkTarget(target))), "a device path is a network path");
     check(windowsLinkTarget(LR"(\??\UNC\adi-test.invalid\share)") == LR"(\\adi-test.invalid\share)" &&
               windowsLinkTarget(LR"(\??\C:\Plug-ins)") == LR"(C:\Plug-ins)" &&
               windowsLinkTarget(LR"(\\?\d:\Plug-ins)") == LR"(d:\Plug-ins)" &&
-              windowsLinkTarget(LR"(\??\Volume{0}\x)") == LR"(\)" && windowsLinkTarget(LR"(..\x)") == LR"(..\x)",
-          "a share, a drive, a volume and a relative target keep their meaning");
+              windowsLinkTarget(LR"(\??\Volume{0}\)").empty() && windowsLinkTarget(LR"(\\?\Volume{0})").empty() &&
+              windowsLinkTarget(LR"(..\x)") == LR"(..\x)",
+          "a share, a drive, a mounted volume and a relative target keep their meaning");
+
+    // Win32 takes the dots off as text before it follows any link.
+    check(windowsNormalPath(LR"(C:\Users\All Users\..\u)") == LR"(C:\Users\u)" &&
+              windowsNormalPath(LR"(c:/a/./b//c/)") == LR"(c:\a\b\c)" && windowsNormalPath(LR"(C:\..\..\x)") == LR"(C:\x)" &&
+              windowsNormalPath(LR"(C:\)") == LR"(C:\)" && windowsNormalPath(LR"(..\x\..\..\y)") == LR"(..\..\y)" &&
+              windowsNormalPath(LR"(\a\..\b)") == LR"(\b)" &&
+              windowsNormalPath(LR"(\\adi-test.invalid\s\..\x)") == LR"(\\adi-test.invalid\s\..\x)",
+          "dots are read as text, and a share is left to its server");
 
     std::vector<wchar_t> asked;
     const adi::scan::DosDevice table = [&](wchar_t drive) -> std::optional<std::wstring> {
@@ -181,9 +196,54 @@ void windowsSpellings() {
     check(substituted(LR"(Z:\x.vst3)") == LR"(Z:\x.vst3)" && substituted(LR"(C:\x.vst3)") == LR"(C:\x.vst3)",
           "a mapped drive and a drive of its own stay as written");
     check(substituted(LR"(L:\x.vst3)") == L"refused", "a drive substituted for itself is refused");
+    check(substituted(LR"(X:\..\evil\x.vst3)") == LR"(C:\dir\link\evil\x.vst3)" &&
+              substituted(LR"(Y:\..\..\x.vst3)") == LR"(C:\dir\link\deeper\x.vst3)",
+          "dots stop at a substituted drive's root, as Win32 reads them before it looks the drive up");
     asked.clear();
     check(substituted(LR"(\\adi-test.invalid\share\x.vst3)") == LR"(\\adi-test.invalid\share\x.vst3)" && asked.empty(),
           "a share is no drive");
+
+    // The walk on Windows, over a disk of the test's: each link and the target the kernel stores for it.
+    const std::map<std::wstring, std::wstring> links{
+        {LR"(C:\Users\All Users)", LR"(C:\ProgramData)"},
+        {LR"(C:\Users\u\nas)", LR"(\??\UNC\adi-test.invalid\share)"},
+        {LR"(C:\dir\link\evil)", LR"(\??\UNC\adi-test.invalid\share)"},
+        {LR"(C:\mnt\data)", LR"(\??\Volume{0}\)"},
+        {LR"(C:\mnt\data\nas)", LR"(\??\UNC\adi-test.invalid\share)"},
+        {LR"(C:\mnt\data\up)", LR"(..\..\Plug-ins)"},
+        {LR"(C:\a\hop)", LR"(b\..\..\Users\u\nas)"},
+        {LR"(C:\a\in)", LR"(b\..\..\Plug-ins)"},
+        {LR"(C:\a\via)", LR"(\??\X:\evil)"},
+        {LR"(C:\a\top)", LR"(\Users\u\nas)"},
+    };
+    std::vector<std::wstring> looked;
+    const adi::scan::WindowsReadLink readLink = [&](const std::wstring& path) -> std::optional<std::wstring> {
+        looked.push_back(path);
+        const auto link = links.find(path);
+        if (link == links.end()) return std::nullopt;
+        return link->second;
+    };
+    const auto remote = [](wchar_t drive) { return drive == L'Z'; };
+    const auto reaches = [&](std::wstring_view path) {
+        looked.clear();
+        const bool network = windowsLeadsToNetwork(path, table, remote, readLink);
+        const bool named = std::ranges::any_of(looked, [](const std::wstring& at) {
+            return at.find(L"adi-test.invalid") != std::wstring::npos;
+        });
+        return network && !named;
+    };
+    check(reaches(LR"(C:\Users\All Users\..\u\nas\x.vst3)"),
+          "dots after a link are read as Win32 reads them, as text, before the link is followed");
+    check(reaches(LR"(X:\..\evil\x.vst3)"), "dots before a substituted drive's folder stay inside it");
+    check(reaches(LR"(C:\mnt\data\nas\x.vst3)"), "a link on a mounted volume is read through the folder it is mounted on");
+    check(reaches(LR"(C:\a\hop\x.vst3)") && reaches(LR"(C:\a\via\x.vst3)") && reaches(LR"(C:\a\top\x.vst3)"),
+          "a relative, a substituted and a root target are read as the kernel reads them");
+    check(reaches(LR"(C:\mnt\data\up\x.vst3)"), "a relative link that would leave a mounted volume is refused");
+    check(reaches(LR"(Z:\x.vst3)") && reaches(LR"(\\adi-test.invalid\share\x.vst3)"), "a mapped drive and a share");
+    for (const std::wstring_view local : {LR"(C:\Plug-ins\Maker\x.vst3)", LR"(C:\Users\All Users\..\u\plug\x.vst3)",
+                                          LR"(C:\mnt\data\Maker\x.vst3)", LR"(C:\a\in\Maker\x.vst3)",
+                                          LR"(X:\x.vst3)", LR"(C:\Users\u\nas\..\x.vst3)", LR"(C:\..\..)"})
+        check(!windowsLeadsToNetwork(local, table, remote, readLink), "stays on this computer");
 }
 
 void networkPaths() {

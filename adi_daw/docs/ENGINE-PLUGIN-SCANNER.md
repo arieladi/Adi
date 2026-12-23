@@ -15,9 +15,10 @@ folder the user configured or a standard one, by whole path parts. A share, a
 device path or a mapped drive, or a link that leads to one, is refused before
 it is touched, unless it is written without dots inside a share the user
 configured. The guard walks the path as the system will, link by link, and
-judges each step by its text before reading it: dots, relative links, the
-automounter's folders in any letter case, a Windows link to a device path and a
-substituted drive's whole folder. A link inside a plug-in folder on this
+judges each step by its text before reading it: dots (on Windows taken off as
+text before any link, as Win32 does), relative links, the automounter's folders
+in any letter case or Unicode form, a Windows link to a device path, a folder
+where a volume is mounted and a substituted drive's whole folder. A link inside a plug-in folder on this
 computer is walked like any other. A refused path is an ordinary missing
 plug-in, and the project's row is kept as it is.
 

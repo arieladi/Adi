@@ -5,6 +5,7 @@
 #include <exception>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -37,6 +38,18 @@ bool isWideSlash(wchar_t c) { return c == L'/' || c == L'\\'; }
 bool isDrive(std::wstring_view text) {
     return text.size() >= 2 && ((text[0] >= L'A' && text[0] <= L'Z') || (text[0] >= L'a' && text[0] <= L'z')) &&
            text[1] == L':' && (text.size() == 2 || isWideSlash(text[2]));
+}
+
+/// The parts of a Windows path between its separators, empty ones left out.
+std::vector<std::wstring_view> wideParts(std::wstring_view text) {
+    std::vector<std::wstring_view> parts;
+    while (!text.empty()) {
+        const auto end = std::find_if(text.begin(), text.end(), isWideSlash);
+        const std::wstring_view part(text.data(), static_cast<std::size_t>(end - text.begin()));
+        if (!part.empty()) parts.push_back(part);
+        text.remove_prefix(std::min(text.size(), part.size() + 1));
+    }
+    return parts;
 }
 
 #if defined(_WIN32)
@@ -99,12 +112,6 @@ bool isInside(const fs::path& path, const fs::path& folder) {
     return part != path.end() && !part->empty();
 }
 
-#if defined(_WIN32)
-fs::path linkTarget(const fs::path& target) { return fs::path(windowsLinkTarget(target.native())); }
-#else
-fs::path linkTarget(const fs::path& target) { return target; }
-#endif
-
 std::optional<fs::path> linkOnDisk(const fs::path& path) {
     std::error_code error;
     const auto type = fs::symlink_status(path, error).type();
@@ -119,21 +126,24 @@ std::optional<fs::path> linkOnDisk(const fs::path& path) {
     return target;
 }
 
+#if defined(_WIN32)
+/// Win32 reads dots as text, so the walk is the plain one over Windows' spelling that every platform tests.
+bool leadsToNetwork(const fs::path& path, const ReadLink& readLink) {
+    return windowsLeadsToNetwork(path.native(), queryDosDevice, isMappedDrive,
+                                 [&](const std::wstring& at) -> std::optional<std::wstring> {
+                                     auto target = readLink(fs::path(at));
+                                     if (!target) return std::nullopt;
+                                     return target->native();
+                                 });
+}
+#else
 /// Walks `path` part by part as the system will, from `real`, where the walk stands with every link resolved, and
 /// says whether any step is on another computer. Each step is judged by its text before its link is read, and a
 /// link's target is walked in its place, so that dots after a link go up from where it leads.
 bool walk(const fs::path& path, const ReadLink& readLink, fs::path& real, int& links) {
-#if defined(_WIN32)
-    const auto spelled = windowsSubstitutedPath(path.native(), queryDosDevice);
-    if (!spelled) return true;
-    const fs::path whole(*spelled);
-#else
-    const fs::path& whole = path;
-#endif
-    if (whole.has_root_name()) real = whole.root_path();
-    else if (whole.has_root_directory()) real = real.root_name() / whole.root_directory();
+    if (path.has_root_directory()) real = path.root_path();
     if (isNetworkPath(real)) return true;
-    for (const auto& part : whole.relative_path()) {
+    for (const auto& part : path.relative_path()) {
         if (part.empty() || part == ".") continue;
         if (part == "..") {
             real = real.parent_path();
@@ -146,7 +156,7 @@ bool walk(const fs::path& path, const ReadLink& readLink, fs::path& real, int& l
             real = std::move(next);
             continue;
         }
-        if (target->empty() || ++links > 32 || walk(linkTarget(*target), readLink, real, links)) return true;
+        if (target->empty() || ++links > 32 || walk(*target, readLink, real, links)) return true;
     }
     return false;
 }
@@ -158,6 +168,7 @@ bool leadsToNetwork(const fs::path& path, const ReadLink& readLink) {
     int links = 0;
     return walk(path, readLink, real, links);
 }
+#endif
 
 std::optional<fs::path> onDisk(const fs::path& path) {
     std::error_code error;
@@ -174,10 +185,12 @@ bool isNetworkPath(const fs::path& path) {
     if (text.size() >= 2 && text[1] == L':') return isMappedDrive(text[0]);
     return false;
 #else
-    // The automounter's folders, however the path spells them; macOS's disk ignores letter case.
-    const auto normal = path.lexically_normal();
-    const std::string_view spelled(normal.native());
-    return startsWithAscii(spelled, "/net/") || startsWithAscii(spelled, "/Network/");
+    // The automounter's folders, however the path spells them. macOS's disk ignores letter case and Unicode's
+    // canonical forms, and there KELVIN SIGN (U+212A) is the letter k.
+    std::string spelled = path.lexically_normal().native();
+    for (auto at = spelled.find("\xE2\x84\xAA"); at != std::string::npos; at = spelled.find("\xE2\x84\xAA", at))
+        spelled.replace(at, 3, "k");
+    return startsWithAscii<char>(spelled, "/net/") || startsWithAscii<char>(spelled, "/Network/");
 #endif
 }
 
@@ -218,14 +231,47 @@ std::wstring windowsLinkTarget(std::wstring_view target) {
     if (!startsWithAscii(target, LR"(\??\)") && !startsWithAscii(target, LR"(\\?\)")) return std::wstring(target);
     target.remove_prefix(4);
     if (startsWithAscii(target, LR"(UNC\)")) return LR"(\\)" + std::wstring(target.substr(4));
-    if (startsWithAscii(target, L"Volume{")) return L"\\";
-    if (isDrive(target)) return std::wstring(target);
-    // GLOBALROOT, a device or a redirector: the kernel reads them its own way, and the guard takes them for a share.
+    if (startsWithAscii(target, L"Volume{")) {
+        // A volume's root, which is what a folder where a volume is mounted holds.
+        const auto brace = target.find(L'}');
+        if (brace != std::wstring_view::npos &&
+            std::all_of(target.begin() + static_cast<std::ptrdiff_t>(brace) + 1, target.end(), isWideSlash))
+            return {};
+    } else if (isDrive(target))
+        return std::wstring(target);
+    // GLOBALROOT, a device, a redirector or a folder of a volume known by its GUID: the kernel reads them its own way,
+    // and the guard takes them for a share.
     return LR"(\\)" + std::wstring(target);
 }
 
+std::wstring windowsNormalPath(std::wstring_view path) {
+    if (path.size() >= 2 && isWideSlash(path[0]) && isWideSlash(path[1])) return std::wstring(path);
+    std::wstring root;
+    if (isDrive(path)) {
+        root = path.substr(0, 2);
+        path.remove_prefix(2);
+    }
+    if (!path.empty() && isWideSlash(path.front())) root += L'\\';
+    const bool fromRoot = !root.empty() && root.back() == L'\\';
+    std::vector<std::wstring_view> parts;
+    for (const auto part : wideParts(path)) {
+        if (part == L".") continue;
+        if (part == L".." && !parts.empty() && parts.back() != L"..")
+            parts.pop_back();
+        else if (part != L".." || !fromRoot) // at the root, ".." stays at the root
+            parts.push_back(part);
+    }
+    std::wstring normal = root;
+    for (const auto kept : parts) {
+        if (!normal.empty() && normal.back() != L'\\') normal += L'\\';
+        normal += kept;
+    }
+    return normal;
+}
+
 std::optional<std::wstring> windowsSubstitutedPath(std::wstring_view path, const DosDevice& dosDevice) {
-    std::wstring whole(path);
+    // Win32 takes the dots off before the drive is looked up: X:\..\y is X:\y.
+    std::wstring whole = windowsNormalPath(path);
     for (int hops = 0; hops < 26; ++hops) {
         if (whole.size() < 2 || !isDrive(std::wstring_view(whole).substr(0, 2))) return whole;
         const auto entry = dosDevice(whole[0]);
@@ -237,9 +283,69 @@ std::optional<std::wstring> windowsSubstitutedPath(std::wstring_view path, const
         while (folder.size() > 2 && isWideSlash(folder.back())) folder.remove_suffix(1);
         auto rest = whole.substr(2);
         if (!rest.empty() && !isWideSlash(rest.front())) rest.insert(rest.begin(), L'\\');
-        whole = std::wstring(folder) + rest;
+        whole = windowsNormalPath(std::wstring(folder) + rest);
     }
     return std::nullopt;
+}
+
+bool windowsLeadsToNetwork(std::wstring_view path, const DosDevice& dosDevice, const RemoteDrive& remoteDrive,
+                           const WindowsReadLink& readLink) {
+    const auto isShare = [](std::wstring_view text) {
+        return text.size() >= 2 && isWideSlash(text[0]) && isWideSlash(text[1]);
+    };
+    std::wstring pending(path);
+    for (int links = 0;;) {
+        // From the top, as the kernel starts again after each link.
+        if (isShare(pending)) return true;
+        const auto spelled = windowsSubstitutedPath(pending, dosDevice);
+        if (!spelled || isShare(*spelled) || spelled->size() < 2 || !isDrive(*spelled) || remoteDrive((*spelled)[0]))
+            return true;
+        std::wstring real = spelled->substr(0, 2);
+        // Dots in a relative target go up as text, but not out of a mounted volume, where the kernel stands on the
+        // volume itself and the walk cannot say where they would go.
+        std::size_t bottom = real.size();
+        const auto rest = wideParts(std::wstring_view(*spelled).substr(2));
+        bool again = false;
+        for (std::size_t at = 0; at < rest.size() && !again; ++at) {
+            auto next = real + L'\\' + std::wstring(rest[at]);
+            const auto stored = readLink(next);
+            if (!stored) {
+                real = std::move(next);
+                continue;
+            }
+            if (stored->empty() || ++links > 32) return true;
+            const auto target = windowsLinkTarget(*stored);
+            if (target.empty()) {
+                // A mounted volume: the system goes through the folder itself to the volume.
+                real = std::move(next);
+                bottom = real.size();
+                continue;
+            }
+            if (isShare(target)) return true;
+            std::wstring joined;
+            if (isDrive(target))
+                joined = target;
+            else if (isWideSlash(target.front())) {
+                if (bottom > 2) return true;
+                joined = real.substr(0, 2) + target;
+            } else {
+                joined = real;
+                const auto relative = windowsNormalPath(target);
+                for (const auto step : wideParts(relative)) {
+                    if (step != L"..")
+                        joined += L'\\' + std::wstring(step);
+                    else if (joined.size() > bottom)
+                        joined.resize(joined.rfind(L'\\'));
+                    else if (bottom > 2)
+                        return true;
+                }
+            }
+            for (++at; at < rest.size(); ++at) joined += L'\\' + std::wstring(rest[at]);
+            pending = std::move(joined);
+            again = true;
+        }
+        if (!again) return false;
+    }
 }
 
 } // namespace adi::scan
