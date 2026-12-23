@@ -382,6 +382,27 @@ subject, say so in your log instead of writing it twice.
 | 0293 | win | `win/records-18-December-2026` | a built-in device's A and B settings (SC-298): Live's manual where it speaks; otherwise the banks live with the open document, a switch is one step of Undo; closes AWAITING 45 | used |
 | 0294 | win | `win/records-b-18-December-2026` | the director's Transition line: a fast line per track for filter moves and risers, a shortcut to a real device (DEV-40) | used |
 | 0295 | win | `win/records-b-18-December-2026` | a library clip (SC-143) is an ordinary one-track, one-clip ADI project named `<name>.clip.adi`; no new format, marker or minor | used |
+| 0296 | win | `win/records-23-December-2026` | Song Tempo on Main edits the tempo map, no second store; Global Groove Amount waits for the groove pool (SC-547), its second half replaced by ADR-0310 d1 | used |
+| 0297 | win | `win/records-23-December-2026` | MIDI Tools (SC-243): Velocity Shaper and Euclidean keep no settings in the song, as Live; 1.40 released; tools a user installs and chord banks postponed | used |
+| 0298 | win | `win/records-23-December-2026` | a device's A and B banks hold its whole setting, its loaded state included (SC-298); refines ADR-0293 | used |
+| 0299 | win | `win/records-23-December-2026` | Consolidate keeps the MIDI clips' bank and program only when every source holds the same, else refuses (SC-56) | used |
+| 0300 | win | `win/records-23-December-2026` | Keep Latency greyed while monitoring is Off on a new audio track, the defaults unchanged (SC-610) | used |
+| 0301 | win | `win/records-23-December-2026` | a rack's Auto Select saved with the song as Live keeps it, staged 1.50; the chain strips' fold stays view state (SC-305, SC-303) | used |
+| 0302 | win | `win/records-23-December-2026` | a song from a newer ADI (SC-168): SPEC 11 stands; a newer major read-only with one notice and no edit commands; a newer minor one notice | used |
+| 0303 | win | `win/records-23-December-2026` | a library clip (SC-143, SC-144): a Browser double-click inserts it, File > Open opens it; a Return track and Main refused with a status line; refines ADR-0295 | used |
+| 0304 | win | `win/records-23-December-2026` | a tuning loaded from the Browser goes onto the key active at the insertion point; the keyboard map waits for TU-02 (SC-241) | used |
+| 0305 | win | `win/records-23-December-2026` | a note's chance and velocity deviation built as Live 12 has them, the deviation staged under 1.45 (SC-230, DF-E142) | used |
+| 0306 | win | `win/records-23-December-2026` | Auto Filter's Low + High (SC-480): an eleventh type at the end, two cutoffs of its own, a lane-scoped mark for an eleven-step Type lane | used |
+| 0307 | win | `win/records-23-December-2026` | recording through a loss of input of unknown length (SC-503): the take goes on, placed by the engine's clock, the gap silent and marked | used |
+| 0308 | win | `win/records-23-December-2026` | a new clip in Scale Mode: Live's way where no key event covers it, the key map governs under one (SC-362) | used |
+| 0309 | win | `win/records-23-December-2026` | a MIDI track's MIDI To as Live, one destination per track, staged 1.47; a device's MPE zone saved with it, staged 1.48 (SC-277, SC-406) | used |
+| 0310 | win | `win/records-23-December-2026` | seven deferred rows ruled on 20 December: Global Groove Amount built as a lane (DF-W83), DF-W49, DF-W6, DF-W32, DF-E84, DF-E96 (b), DF-E129 | used |
+| 0311 | win | `win/records-23-December-2026` | the compact Debug build: an opt-in preset; the full Debug build stays the default; the test programs stay as they are (DF-E146) | used |
+| 0312 | win | `win/records-23-December-2026` | the menus of a mixer control (SC-460): Live's entries first in Live's order, then ADI's own; a missing function greyed with its reason | used |
+| 0313 | win | `win/records-23-December-2026` | Cut and Delete Track may keep a step of Undo of their own for a plug-in's silent patch change, on five conditions (DF-E108) | used |
+| 0314 | win | `win/records-23-December-2026` | a drum chain's preset waits for a reading of Live 12; Save Preset stays off for drum chains until then (SC-308) | used |
+| 0315 | win | `win/records-23-December-2026` | the register marks a behaviour that works only with a staged format step as partly on main | used |
+| 0316 | win | `win/records-23-December-2026` | a rack's zone fades follow Live 12's level law; songs saved before keep their zones and play at the new levels | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a
