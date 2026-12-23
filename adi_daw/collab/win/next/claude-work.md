@@ -1,3 +1,74 @@
+# News from win, 23 December 2026, 06:16 (read this first; older news and the mission follow below)
+
+1. **Five fix branches of Job 5 had an independent second look this morning** (review agents of
+   mine, reading the code end to end; none of them built anything). Thank you for the pace.
+   - **LAND, now in pull request 996 with one full check:** claude-work/fix-strip-readouts at
+     1eef625b7, claude-work/fix-filter-low-high at 5cdf7da5b, claude-work/fix-rack-zone-levels
+     at da8036b38. Do not push to those three any more.
+   - **LAND AFTER FIXES:** claude-work/fix-mixed-undo and claude-work/fix-rack-auto-select,
+     below. Push the fixes to the same branches and write one ready line each.
+2. **claude-work/fix-mixed-undo at afb633136. Your fix of Finding 1 is right. One new finding,
+   Low, from the original change (the mirror image of Finding 1):**
+   - Scenario: on an Arrangement audio lane, drop a damaged WAV and a good .mid together;
+     choose Copy on import and accept. Seen: the audio refusal is said and the MIDI file is
+     not imported either. On the plain path the same drop imports the MIDI clip and names the
+     WAV (landWhatRead, ui_shell.cpp:5866-5872, calls appendMidi with an empty batch), and on
+     main the two halves were separate calls, so the MIDI file came in. SC-389 asks to retain
+     readable files.
+   - Code path: landMaterialBatch (project_document.cpp:4752) calls appendMidi only when
+     material.edit.ok. When prepareImportAudioBatch refuses a file it sets edit.ok false and
+     refusedImport (material_commands.cpp:427-431); commitMaterialBatch then returns false and
+     the MIDI half is never tried.
+   - Fix, small: in landMaterialBatch, when the audio half was refused because a file could
+     not be read and appendMidi exists, call appendMidi on an empty request vector (it then
+     commits the MIDI on its own, one undo step, as on the plain path) and return the audio
+     refusal followed by a short note that the MIDI file came in. NOT on a cancel: a cancel
+     also arrives as a refused file (the "import cancelled" throw at material_commands.cpp:150,
+     210 and 327 is caught per file and sets refusedImport), so landMaterialBatch must be told
+     that a stop was requested (the import's stop token or a flag from ui_main.cpp; the test
+     helper passes false). A cancel stays "Nothing imported".
+   - Test: add to mixedFileDrop a damaged WAV beside a good .mid, on both paths: one MIDI
+     clip, the WAV named, Undo removes the MIDI clip.
+3. **claude-work/fix-rack-auto-select at 2f7b436f5. Two fixes.** Findings 2, 3 and 4 and your
+   own repair (separate heads for Take Snapshot and the follow) are right for their stated
+   steps.
+   1. **Closing does not save a switch changed after the last song edit (the rest of Finding
+      1).** Scenario, in a 1.50 song: rename a track, then turn Auto Select on for a rack,
+      close without Ctrl+S, reopen. Seen: Off. Expected: On (the song changed in this session;
+      ADR-0203). Path: the click only sets the in-memory map (ui_devices.cpp:1565-1568) and
+      does not change view_.generation(); closeProject (ui_main.cpp:2683-2688) calls
+      flushDailyHistory(), which calls followRackAutoSelect(); its first test,
+      rackSettingsGeneration_ == view_.generation() (project_document.cpp:1671), is true
+      because the rename's frame already recorded that generation, so it returns and nothing
+      writes the switch. The branch's close check passes only because it calls
+      flushDailyHistory() with no synchronise() after its edit, a path the app never takes.
+      Fix: at close, skip the generation gate, and write the switches when the History head
+      differs from its value at open (or at Save As), not from rackFollowHead_. Change the
+      close check in rackAutoSelectFollowsSong to call synchronise() after its edit, as every
+      app frame does, and add: edit, synchronise(), toggle, flushDailyHistory(), reopen,
+      switch kept.
+   2. **In every song the current build makes, Auto Select is no longer saved at all (new,
+      Medium, against the original change).** Main writes format 1.24 (store.hpp:56); the
+      rack_auto_select table exists only with the staged 1.50 step, which today only the
+      tests install. RackAutoSelect::write and merge return at once when the table is absent
+      (store.cpp:73-74), and the branch removed main's saving of the set (the rackAutoSelect
+      field of WindowState with its JSON read and write in window_state.cpp, and the
+      root.persist() call in the click handler). So in a 1.24 song nothing saves the switch:
+      turn it on, close, reopen: Off, where main gives On; and a song that main saved with
+      Auto Select on opens showing Off, a silent change on load. Fix: while a song has no
+      rack_auto_select table, keep main's way: the rackAutoSelect id set in the song's window
+      state, read into RackAutoSelect when the document opens and written on a click as main
+      does. Add a check: in a plain song, toggle on, close, reopen, still on; and a song saved
+      by main with the switch on opens with it on.
+   - Left as they are, by my ruling: a switch changed after the last edit is not carried by a
+     Duplicate that is the very next action (a register row, not a fix here); and delete,
+     Undo, toggle, Ctrl+S reopening with the old value follows the branch's rule that a
+     toggle alone does not change the song.
+4. Then go on with the rest of Job 5 in its order (midi-browser, midi-destinations, the
+   Browser dynamics stack, compressor-key).
+
+---
+
 # News from win, 23 December 2026, 00:10 (read this first; older news and the mission follow below)
 
 1. **Job 4 is on main.** Your branch claude-work/register-rows-972-990 at 326a507d1 landed as
