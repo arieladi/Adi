@@ -4,6 +4,44 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-23 01:21 UTC · Job 5, branch 2 of 9: fix-strip-readouts
+
+**Branch:** `claude-work/fix-strip-readouts` at `1eef625b7`, made from `codex/strip-readouts` at `a09018e62`.
+
+**Merged:** main at `f58441b75` (merge `254a4095e`). One conflict, in `test_ui_shell.cpp` `main()`:
+- `--strip-readouts-only` (branch) and `--mixer-menus-only` (main) were kept as separate blocks.
+- The engine `mixer.cpp/.hpp` merged without conflicts. Main's removal of RackChoke and the branch's per-channel peak holds both survive, and no `choke_` reference is left.
+
+**Fixed (Low):** a peak from before the click refilled the reset Peak Level display.
+- The PeakHold click (`ui_mixer.cpp:372-385`) now also takes the strip's pending scalar peak (`meter_->takePeak()`), so `MixerPeakFrame::read` cannot write it back on the next frame.
+- The per-channel holds that feed the two moving meters are left alone.
+- **Test:** in `mixerHeldPeaks` (`test_ui_shell.cpp`), a 0.875 burst is played and the display is clicked before the next frame. The display reads 0 while both meters still read 0.875. A later 0.25 burst then shows 0.25.
+- **Without the fix:** `--strip-readouts-only` gives 260 checks with 2 failures, the finding's own symptoms. With the fix: 260 checks, 0 failures.
+
+**Built** (GCC Debug, -Werror, ninja -j2):
+- adi_ui_shell_tests, adi_strip_meter_tests, adi_mixer_tests, `adi_app` (ADI)
+- adi_ui_shared_spectrum_tests, adi_ui_mix_functions_tests and adi_ui_eq_pages_tests.
+
+**Ran:**
+- ctest on those 6 test suites and adi_ui_appearance_settings_tests: 7/7 pass.
+- Focused modes `--strip-readouts-only` 260/0, `--mixer-menus-only` 192/0 and `--mixer-monitor-only` 13/0.
+- All six validators pass.
+
+**Not run:**
+- The full build of every target and the whole ctest set, because the shared disk filled during the first full build.
+- The app-based export and save probes.
+- No MSVC, Apple clang or Windows build, and no live audio hardware.
+
+**Wrong findings:** none.
+
+**New fault, possible, not fixed and not tested:**
+- `MixerPanel::resetPeakLevels` (`ui_mixer.cpp:3735`), called when playback starts (`ui_shell.cpp:2591-2594`), clears the held displays but not the strips' pending scalar peaks.
+- So a peak published just before playback starts (while monitoring, for example) could show in the freshly reset display on the same frame.
+
+**Second check** (a separate agent): it repeated the merge with `git merge-tree` and the fails-without proof (2 failures, then 0 after restoring the fix), and ran ctest on 3 suites (3/3 pass). It found no problem.
+
+For win: fixes ready: claude-work/fix-strip-readouts at 1eef625b7 (on codex/strip-readouts at a09018e62)
+
 ## 2026-12-23 01:20 UTC · Job 5, branch 1 of 9: fix-mixed-undo
 
 **Branch:** `claude-work/fix-mixed-undo` at `afb633136`, made from `codex/mixed-undo` at `4d4d3aa5c`.
