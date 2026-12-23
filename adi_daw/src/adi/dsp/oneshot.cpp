@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "oneshot.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/blob.hpp"
 #include "adi/controller_data.hpp"
 #include "adi/engine/mpe_input.hpp"
@@ -272,7 +273,7 @@ bool OneShot::loadState(const std::string &role, const std::vector<std::uint8_t>
     if (role != "component" || bytes.size() > 70 * 1024 * 1024)
         return false;
     try {
-        const auto j = nlohmann::json::from_cbor(bytes);
+        const auto j = json_reader::fromCbor(bytes);
         if (j.at("version") != 1 || j.at("params").size() != Count)
             return false;
         std::array<double, Count> values{};

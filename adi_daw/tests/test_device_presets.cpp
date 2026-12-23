@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/device_presets.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/media/media_ops.hpp"
 #include "temp_directory.hpp"
 
@@ -316,12 +317,59 @@ void defaultPreset() {
     check(preset::writeDefault(library, values) == defaultFile && preset::read(defaultFile).device == values.device,
           "SC-299 saving again repairs a misfiled default");
 }
+// The deepest document ADI writes: racks inside racks, as many as a preset may hold. It must read back, with
+// room to spare below the reader's limit; a file nested without end is refused like any damaged preset.
+void deepestPreset() {
+    const adi::test::TempDirectory temp("device_presets", "deepest");
+    const auto library = temp.path() / "User Library";
+    const auto rack = [](std::vector<preset::RackChain> chains) {
+        preset::Preset value;
+        value.device = {"internal", "org.adidaw.rack.audio-effect", {}};
+        value.name = value.deviceName = "Audio Effect Rack";
+        value.chains = std::move(chains);
+        return value;
+    };
+    preset::RackChain last;
+    last.name = "Innermost";
+    last.keyZone = preset::Zone{0, 127, 0, 127};
+    auto nested = rack({last});
+    for (int i = 0; i < 32; ++i) {
+        preset::RackChain chain;
+        chain.name = "Chain";
+        chain.devices.push_back({"Rack", true, std::move(nested), {}, {}});
+        nested = rack({std::move(chain)});
+    }
+    const auto depthOf = [](const fs::path &path) {
+        std::ifstream stream(path, std::ios::binary);
+        return adi::json_reader::textDepth(adi::json_reader::readAll(stream), 100000);
+    };
+    const auto file = preset::write(library, nested);
+    auto loaded = preset::read(file);
+    int racks = 1;
+    for (const auto *at = &loaded; !at->chains.at(0).devices.empty(); ++racks) at = &at->chains.at(0).devices.at(0).preset;
+    check(racks == 33, "the deepest rack preset reads back whole");
+    preset::writeTrackDefault(library, false, {{nested, true}});
+    check(preset::readTrackDefault(library, false).has_value(), "the deepest track default reads back");
+    std::size_t deepest = 0;
+    for (const auto &entry : fs::recursive_directory_iterator(library))
+        if (entry.is_regular_file()) deepest = std::max(deepest, depthOf(entry.path()));
+    std::printf("deepest document: %zu levels of %zu\n", deepest, adi::json_reader::kMaximumDepth);
+    check(deepest == 167 && deepest + 64 < adi::json_reader::kMaximumDepth, "the reader's limit is well above the deepest document");
+    preset::RackChain more;
+    more.name = "Chain";
+    more.devices.push_back({"Rack", true, std::move(nested), {}, {}});
+    check(refuses([&] { (void)preset::write(library, rack({more})); }), "one rack more is refused by the writer");
+    const auto endless = file.parent_path() / "endless.adipreset";
+    std::ofstream(endless, std::ios::binary) << std::string(4000000, '[');
+    check(refuses([&] { (void)preset::read(endless); }), "a preset nested without end is refused as damaged");
+}
 } // namespace
 
 int main() {
     try {
         portablePreset();
         rackChainPreset();
+        deepestPreset();
         externalPreset();
         renamedBuiltinPreset();
         defaultPreset();

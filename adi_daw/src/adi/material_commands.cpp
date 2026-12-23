@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/consolidate.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/version.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -585,7 +586,7 @@ bool reuseDry(DryTrack& track, std::stop_token stop) {
     if (!fs::is_regular_file(fs::symlink_status(track.ref,ec)) || fs::file_size(track.ref,ec)>1024 || ec)
         return false;
     std::ifstream stream(track.ref);
-    auto hint = Payload::parse(stream,nullptr,false);
+    auto hint = json_reader::parseOrDiscard(json_reader::readAll(stream));
     if (!hint.is_object() || !hint["gain"].is_number() || !hint["file"].is_string() ||
         !hint["hash"].is_string() || !hint["check"].is_string()) return false;
     const auto check = hint.at("check");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "mix_compressor_host.hpp"
 #include "adi/mix/compressor/ControlMapping.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/mix/compressor/Core.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/ops.hpp"
@@ -279,7 +280,7 @@ class CompressorDevice final : public DeviceInstance {
         if (role != "state" || bytes.size() > 65536)
             return false;
         try {
-            auto s = Payload::from_cbor(bytes);
+            auto s = json_reader::fromCbor(bytes);
             if (!s.at("version").is_number_integer() || s.at("version") != 1 ||
                 s.at("uid") != identity_.uid || !s.at("params").is_object() ||
                 s.at("params").size() != count)

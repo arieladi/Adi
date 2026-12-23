@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "session_state.hpp"
 #include "adi/store.hpp"
+#include "adi/json_reader.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 namespace adi::ui {
 namespace {
@@ -39,7 +40,7 @@ SessionState::SessionState(Store &store) : store_(store) {
     try {
         SQLite::Statement q(store_.db(), "SELECT value FROM session_state WHERE key='selection'");
         if (q.executeStep())
-            selection_ = fromJson(Payload::parse(q.getColumn(0).getString()));
+            selection_ = fromJson(json_reader::parse(q.getColumn(0).getString()));
     } catch (const std::exception &) {
         selection_ = {}; // a malformed row is a lost selection, never a failed open
     }

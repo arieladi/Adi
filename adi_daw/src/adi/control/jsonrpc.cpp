@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/control/jsonrpc.hpp"
+#include "adi/json_reader.hpp"
 
 #include <exception>
 #include <utility>
@@ -7,29 +8,7 @@
 namespace adi::control {
 
 int nestingDepth(std::string_view text, int limit) noexcept {
-    int depth = 0;
-    int deepest = 0;
-    bool inString = false;
-    bool escaped = false;
-    for (const char c : text) {
-        if (inString) {
-            if (escaped) escaped = false;
-            else if (c == '\\') escaped = true;
-            else if (c == '"') inString = false;
-            continue;
-        }
-        if (c == '"') {
-            inString = true;
-        } else if (c == '[' || c == '{') {
-            if (++depth > deepest) {
-                deepest = depth;
-                if (deepest > limit) return limit + 1;
-            }
-        } else if (c == ']' || c == '}') {
-            if (depth > 0) --depth;
-        }
-    }
-    return deepest;
+    return static_cast<int>(json_reader::textDepth(text, static_cast<std::size_t>(limit)));
 }
 
 namespace {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/settings/store.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/media/analysis_cache.hpp"
 #include "adi/media/media_ops.hpp"
@@ -138,7 +139,7 @@ Value readSettingsDocument(const std::optional<std::string>& snapshot, appdata::
     if (!snapshot) return {{"values", Value::object()}};
     if (snapshot->find('\0') != std::string::npos)
         throw std::runtime_error("the settings destination contains a null byte");
-    auto doc = Value::parse(*snapshot, nullptr, false);
+    auto doc = json_reader::parseOrDiscard(*snapshot);
     if (doc.is_object() && newerSchema(doc)) throw std::runtime_error(kNewerSchemaReadOnly);
     if (!doc.is_object() || !doc.contains("values") || !doc.at("values").is_object() ||
         (doc.contains("schema") && !doc.at("schema").is_number_integer()))
@@ -193,8 +194,7 @@ AppSettings::AppSettings(appdata::App app, std::filesystem::path file)
     if (file_.empty() || !std::filesystem::exists(file_, ec)) return;   // Defaults
 
     std::string text;
-    Value doc = Value::parse(readText(file_, text) ? text : std::string{}, nullptr,
-                             /*allow_exceptions=*/false);
+    Value doc = json_reader::parseOrDiscard(readText(file_, text) ? text : std::string{});
     const bool object = !doc.is_discarded() && doc.is_object();
     if (object && doc.contains("app") && doc.at("app") != appdata::displayName(app_)) {
         status_ = LoadStatus::ForeignApp;

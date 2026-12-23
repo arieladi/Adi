@@ -2,6 +2,7 @@
 #include "project_document.hpp"
 #include "arrangement_geometry.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/bounce_commands.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/controller_data.hpp"
@@ -587,8 +588,7 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
             const auto bytes = reader->getStateBlob(stateHash);
             if (!bytes || bytes->empty() || bytes->size() > 40u * 1024u * 1024u)
                 return media::PeakResult{media::PeakProblem::invalidSource, "The embedded sample state is unavailable.", {}};
-            const auto *data = reinterpret_cast<const std::uint8_t *>(bytes->data());
-            return device::buildBuiltinSamplePeaks(Payload::from_cbor(data, data + bytes->size()), stop);
+            return device::buildBuiltinSamplePeaks(json_reader::fromCbor(*bytes), stop);
         } catch (const std::exception &e) {
             return media::PeakResult{media::PeakProblem::invalidSource, e.what(), {}};
         }
@@ -2060,7 +2060,7 @@ bool ProjectDocument::markStalePluginStates(std::span<const std::int64_t> stale,
             SQLite::Statement read(db, "SELECT value FROM main.session_state WHERE key='devices.stale_state'");
             if (read.executeStep()) previousText = read.getColumn(0).getString();
         }
-        const auto previous = Payload::parse(previousText, nullptr, false);
+        const auto previous = json_reader::parseOrDiscard(previousText);
         auto report = Payload::object();
         std::string names;
         for (std::size_t i = 0; i < session_.entryCount(); ++i) {
@@ -3358,8 +3358,7 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         if (presetValue.device.format == "internal" && role.starts_with("sample:")) {
             if (bytes.empty())
                 throw std::runtime_error("The preset has an empty sample state stream.");
-            const auto *data = reinterpret_cast<const std::uint8_t *>(bytes.data());
-            const auto sample = Payload::from_cbor(data, data + bytes.size());
+            const auto sample = json_reader::fromCbor(bytes);
             const auto info = device::inspectBuiltinSample(sample);
             if (info.uid != presetValue.device.uid || role != "sample:" + std::to_string(info.slot))
                 throw std::runtime_error("The preset contains a sample for a different device or slot.");
@@ -3441,8 +3440,7 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         if (auto channel = presetValue.parameters.find("3"); channel != presetValue.parameters.end()) {
             bool fromLegacy = true;
             if (const auto state = presetValue.state.find("state"); state != presetValue.state.end()) {
-                const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
-                fromLegacy = Payload::from_cbor(data, data + state->second.size()).value("parameterVersion", 1) == 1;
+                fromLegacy = json_reader::fromCbor(state->second).value("parameterVersion", 1) == 1;
             }
             SQLite::Statement ref(store_->db(), "SELECT id FROM plugin_refs WHERE format='internal' "
                                                 "AND uid='org.adidaw.builtin.utility' AND shell_id IS NULL "
@@ -4121,8 +4119,7 @@ bool ProjectDocument::saveSampleDropDefault(const DevicePanelData &target, bool 
     try {
         for (const auto &[role, bytes] : values->state) {
             if (!role.starts_with("sample:")) continue;
-            const auto *data = reinterpret_cast<const std::uint8_t *>(bytes.data());
-            if (!device::inspectBuiltinSample(Payload::from_cbor(data, data + bytes.size())).empty)
+            if (!device::inspectBuiltinSample(json_reader::fromCbor(bytes)).empty)
                 throw std::runtime_error("Choose an empty OneShot or Sampler.");
         }
         // The file being dropped supplies the sample, not the preset.

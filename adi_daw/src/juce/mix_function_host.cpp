@@ -3,6 +3,7 @@
 #include "mix_eq_host.hpp"
 #include "mix_compressor_host.hpp"
 #include "adi/mix/eq/Backend.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/mix/limiter/DspEngine.h"
 #include "adi/mix/limiter/ControlMapping.h"
 #include "adi/mix/limiter/ReductionMailbox.h"
@@ -416,7 +417,7 @@ public:
     bool loadState(const std::string& role,const std::vector<std::uint8_t>& bytes) override {
         if(role!="state"||bytes.size()>1024*1024)return false;
         try {
-            auto state=Payload::from_cbor(bytes);
+            auto state=json_reader::fromCbor(bytes);
             const auto& versionField=state.at("version");
             if(!versionField.is_number_integer() || (versionField!=1&&versionField!=2))return false;
             const auto version=versionField==1?1:2;

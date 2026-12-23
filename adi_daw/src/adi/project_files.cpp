@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/store.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/library_transfer.hpp"
 #include "adi/project_backup.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -498,7 +499,7 @@ Payload prepareSharedCopy(SQLite::Database& db, StoreCopyPolicy policy, std::sto
                 "SELECT s.value,b.head_seq FROM session_state s,op_branches b "
                 "WHERE s.key='devices.reported_latency' AND b.is_current=1");
             if (measured.executeStep()) {
-                auto report = Payload::parse(measured.getColumn(0).getString(), nullptr, false);
+                auto report = json_reader::parseOrDiscard(measured.getColumn(0).getString());
                 const auto head = measured.getColumn(1);
                 const auto sourceHead = head.isNull() ? Payload(nullptr) : Payload(head.getInt64());
                 if (report.contains("version") && report["version"] == 1 &&

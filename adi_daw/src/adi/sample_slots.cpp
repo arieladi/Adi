@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/sample_slots.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/drum_pad.hpp"
 #include "adi/row_ids.hpp"
 #include "adi/edit_time.hpp"
@@ -59,8 +60,7 @@ std::optional<SavedSampleState> colorCabState(const Store& store,std::int64_t de
     if(!row.executeStep())return std::nullopt;
     const auto bytes=store.getStateBlob(row.getColumn(0).getString());
     if(!bytes || bytes->empty() || bytes->size()>40u*1024u*1024u)throw std::runtime_error("Color Cab sample state is unavailable.");
-    const auto* begin=reinterpret_cast<const std::uint8_t*>(bytes->data());
-    auto value=Payload::from_cbor(begin,begin+bytes->size());
+    auto value=json_reader::fromCbor(*bytes);
     const auto info=device::inspectBuiltinSample(value);
     if(info.uid!=colorCabUid || info.slot!=1)throw std::runtime_error("Color Cab sample state does not match the device.");
     const auto hint=row.getColumn(1).getString();

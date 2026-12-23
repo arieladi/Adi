@@ -15,6 +15,7 @@
 //             before apply, in the same transaction.
 
 #include "adi/split_pan_ops.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/track_colours.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/panel_axes.hpp"
@@ -1502,7 +1503,7 @@ bool transportSetting(OpContext& c,const Payload& p,std::string& error,bool loop
         if(loop) {
             if (!p.contains("start") && !p.contains("end")) {
                 if (const auto existing = storedLoopRange(c.db)) {
-                    auto parsed = Payload::parse(*existing, nullptr, false);
+                    auto parsed = json_reader::parseOrDiscard(*existing);
                     if (parsed.is_object() && parsed.contains("start") && parsed.contains("end")) {
                         const auto start = detail::signedInteger(parsed.at("start"));
                         const auto end = detail::signedInteger(parsed.at("end"));
