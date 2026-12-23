@@ -15,6 +15,7 @@
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
 #include "adi/digest.hpp"
+#include "adi/track_image.hpp"
 #include "adi/drum_pad.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
@@ -7149,7 +7150,8 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     OpRequest mute;
     mute.opType = "chain.setMute";
     mute.payload = {{"id",79},{"muted",true}};
-    const bool edited = document->ops().submit(std::move(mute)).ok && document->synchronise();
+    // Not yet followed by the session, so Take Snapshot writes the switch itself.
+    const bool edited = document->ops().submit(std::move(mute)).ok;
     const auto after = History(document->store()).head();
     const auto digest = digestProject(document->store()).text;
     const auto saved = [&] {
@@ -7195,6 +7197,77 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     };
     check(original && follows(*original) == true && follows(*document) == false,
           "SC-305: another window reads the rack switch from its own song");
+}
+
+// SC-305: the switch goes into the song with its next edit, at close, after Undo and
+// Redo of its rack, and a copied rack shows the switch its row holds.
+void rackAutoSelectFollowsSong(const std::filesystem::path &dir) {
+    std::string error;
+    const auto path = dir / "rack-auto-song.adi";
+    auto document = ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "SC-305: a project for Auto Select with song edits");
+    if (!document) return;
+    test::installRackAutoSelect(document->store());
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok;
+    };
+    const auto saved = [&](std::int64_t device) -> std::optional<bool> {
+        SQLite::Statement row(document->store().db(), "SELECT enabled FROM rack_auto_select WHERE device_id=?");
+        row.bind(1, device);
+        if (!row.executeStep()) return std::nullopt;
+        return row.getColumn(0).getInt() != 0;
+    };
+    std::vector<OpRequest> insert(2);
+    insert[0].opType = "chain.create";
+    insert[0].payload = {{"id", 90}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+    insert[1].opType = "device.insert";
+    insert[1].payload = {{"id", 91}, {"chain", 90}, {"ord", 0}, {"name", "Layers"}, {"latency", 0},
+                         {"rack", true}, {"rackKind", "audio_effect"}};
+    check(document->ops().submit(std::move(insert)).ok && document->synchronise() &&
+              !document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: a new rack starts with Auto Select off");
+    document->views().rackAutoSelect().set(91, true);
+    const bool renamed = edit("track.rename", {{"id", 2}, {"name", "Renamed"}});
+    const auto head = History(document->store()).head();
+    check(renamed && document->synchronise() && saved(91) == true && History(document->store()).head() == head,
+          "SC-305: the next song edit saves Auto Select without Take Snapshot or an undo step of its own");
+
+    check(document->takeSnapshot("Saved on", 1'700'000'000'000'000, 0).ok && document->ops().undo().ok &&
+              document->synchronise() && document->ops().undo().ok && document->synchronise() && !saved(91) &&
+              document->ops().redo().ok && document->synchronise() && document->ops().redo().ok &&
+              document->synchronise() && saved(91) == true && document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: Undo and Redo of the rack's creation keep its saved Auto Select");
+
+    const auto kind = document->store().db().execAndGet("SELECT kind FROM tracks WHERE id=2").getString();
+    const auto index = document->store().db().execAndGet("SELECT count(*) FROM tracks WHERE parent_id IS NULL").getInt64();
+    auto contents = detail::copyTrackContents(document->store().db(),
+                                              detail::captureTrackForCopy(document->store().db(), 2), 0, index);
+    const auto copy = contents.at("root").get<std::int64_t>();
+    const bool copied = edit("track.create", {{"id", copy}, {"kind", kind}, {"contents", std::move(contents)}}) &&
+                        document->synchronise();
+    const auto rack = document->store().db().execAndGet(
+        "SELECT coalesce(max(d.id),0) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+        "WHERE c.track_id=" + std::to_string(copy) + " AND d.is_rack=1").getInt64();
+    check(copied && rack != 0 && rack != 91 && saved(rack) == true &&
+              document->views().rackAutoSelect().enabled(rack, false),
+          "SC-305: a copied rack shows the Auto Select its copied row holds");
+
+    document->views().rackAutoSelect().set(91, false);
+    check(edit("track.rename", {{"id", 2}, {"name", "Closing"}}) && saved(91) == true &&
+              (document->flushDailyHistory(), saved(91) == false),
+          "SC-305: closing saves a switch changed before the last song edit");
+
+    document->views().rackAutoSelect().set(91, true);
+    check(edit("track.rename", {{"id", 2}, {"name", "Reopened"}}) && document->synchronise(),
+          "SC-305: an edit after turning Auto Select on again");
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document && document->store().db().execAndGet("SELECT name FROM tracks WHERE id=2").getString() ==
+                          "Reopened" && document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: reopening without Take Snapshot keeps both the edit and Auto Select");
 }
 
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
@@ -51555,6 +51628,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--rack-navigation-only") {
         deviceSelectorList(commands, temp.path());
         rackAutoSelect(commands, temp.path());
+        rackAutoSelectFollowsSong(temp.path());
         std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -56089,6 +56163,7 @@ int main(int argc, char **argv) {
     trace("drumEditor", [&] { drumEditor(commands, temp.path()); });
     trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
+    trace("rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });

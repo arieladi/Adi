@@ -1660,8 +1660,38 @@ bool ProjectDocument::synchronise() {
     // or one a gesture set since the last frame, reaches the snapshot now.
     followOverrides();
     syncMonitorInputs(); // a track added or removed is fed or let go (N65)
+    followRackAutoSelect();
     updateDailyHistory();
     return true;
+}
+// SC-305. Auto Select alone is not a song edit. Once the song changes, the
+// switches go into it too, so a changed song keeps them without Take Snapshot.
+// Rows that ops bring in, from a copied or restored rack, are read here.
+void ProjectDocument::followRackAutoSelect() {
+    if (store_->readOnly() || exporting() || rackSettingsGeneration_ == view_.generation())
+        return;
+    auto *database = store_->db().getHandle();
+    if (!sqlite3_get_autocommit(database))
+        return;
+    rackSettingsGeneration_ = view_.generation();
+    try {
+        auto &switches = views_.rackAutoSelect();
+        switches.merge(store_->db());
+        const auto head = History(*store_).head();
+        if (head == rackSettingsHead_)
+            return;
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        const auto before = sqlite3_total_changes64(database);
+        SQLite::Transaction transaction(store_->db());
+        switches.write(store_->db());
+        transaction.commit();
+        rackSettingsHead_ = head;
+        const auto written = sqlite3_total_changes64(database) - before;
+        if (viewWasCurrent && written > 0)
+            view_.acknowledgeAdvisoryWrite(*store_, written);
+    } catch (const std::exception &) {
+        // Take Snapshot writes them again and reports a failure.
+    }
 }
 void ProjectDocument::updateDailyHistory(bool closing) {
     if (exporting() || !dailyHistoryClock_ || store_->readOnly())

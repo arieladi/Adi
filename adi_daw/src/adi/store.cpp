@@ -62,10 +62,12 @@
 
 namespace adi {
 
-RackAutoSelect::RackAutoSelect(SQLite::Database& db) {
+RackAutoSelect::RackAutoSelect(SQLite::Database& db) { merge(db); }
+
+void RackAutoSelect::merge(SQLite::Database& db) {
     if (!db.tableExists("rack_auto_select")) return;
     SQLite::Statement rows(db, "SELECT device_id,enabled FROM rack_auto_select");
-    while (rows.executeStep()) set(rows.getColumn(0).getInt64(), rows.getColumn(1).getInt() != 0);
+    while (rows.executeStep()) switches_.try_emplace(rows.getColumn(0).getInt64(), rows.getColumn(1).getInt() != 0);
 }
 
 void RackAutoSelect::write(SQLite::Database& db) const {

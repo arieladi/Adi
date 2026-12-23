@@ -116,7 +116,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
-    void flushDailyHistory() { updateDailyHistory(true); }
+    // Closing also keeps an Auto Select switch changed before the last song edit.
+    void flushDailyHistory() {
+        followRackAutoSelect();
+        updateDailyHistory(true);
+    }
     // What the Take Snapshot prompt is pre-filled with: the project's name and the time.
     std::string snapshotName(std::int64_t nowUtc, int utcOffsetMinutes) const;
     const std::string &name() const noexcept { return name_; }
@@ -639,6 +643,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
+    void followRackAutoSelect();
     void compactHistoryWhenQuiet(std::int64_t milliseconds);
     std::int64_t compactionChanges_ = -1, compactionQuietSince_ = 0;
     bool followSaveAs(const StoreFileResult &, bool keptTake);
@@ -663,6 +668,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollProjectWrites();
     ViewStateStore views_;
     std::optional<std::int64_t> rackSettingsHead_;
+    std::optional<std::uint64_t> rackSettingsGeneration_;
     SessionState sessionState_;
     engine::Session session_;
     engine::DeviceLoader renderLoader_;

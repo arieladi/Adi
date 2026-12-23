@@ -18,6 +18,8 @@ public:
         return it == switches_.end() ? drum : it->second;
     }
     void set(std::int64_t device, bool value) { switches_[device] = value; }
+    // Reads rows that later ops added, such as a copied rack. Known switches win.
+    void merge(SQLite::Database& db);
     bool empty() const { return switches_.empty(); }
     void write(SQLite::Database& db) const;
 
