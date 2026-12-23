@@ -4,6 +4,17 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-23 — Second look: `claude-work/fix-midi-browser` (`431be37c5`; on `codex/midi-browser` `9072d05d5`, merge `71c113050`, fixes `48b797aeb`, `b995e070f`, `431be37c5`)
+
+- **Verdict:** **LAND** (both SC-59 findings fixed and verified end to end; 8-file merge clean; 0 conflicts against `origin/main`).
+- **Merge `71c113050` (verified via `--remerge-diff`):** All 8 conflict files cleanly keep both sides (`library_listing.hpp` and `ui_browser.cpp` keep both `Tuning` and `Groove`; `ui_shell.{hpp,cpp}`, `test_ui_shell.cpp`, and all three PC keymap fixtures keep `29106–29108`, place `MidiMap` at `29112`, and skip held `29109–29111` via `AppCommands::held(id)`).
+- **Finding 1 (High — Learn picks relative mode from one message):** Closed. `detectControllerMode` (`controller_maps.cpp:89-99`) requires `>= 2` non-neutral moves in one cluster; `MidiMapPanel::bind`/`relearn` (`ui_midi_map.cpp:177-200`) binds as `Absolute` and refines over up to 8 messages in the same Learn step, clearing on edits/Undo/arm/toggle. Covered by `test_controller_maps.cpp:45-47` and `test_ui_shell.cpp:midiLearnModes` (1, 65, 127 + sweep, two-move encoder, ascending knob).
+- **Finding 2 (Medium — two mapped targets turned together flood Undo / restart gestures):** Closed. `MidiMapPanel::turns` (`ui_midi_map.cpp:74, 239-335`) and `ProjectDocument::mixerDrags_` (`project_document.{hpp,cpp}`, wired in `ui_main.cpp:3481-3495`) give each binding its own live `gesture::Session` and `AutomationPass` list across every teardown site, and `republishMixerDrags()` (`431be37c5`) preserves remaining open drags immediately when one recorded drag commits. Covered by `midiLearnModes` (one CC on two targets, two interleaved CCs, dual-lane recording point checks, and open-drag preservation on commit).
+- **Whole-branch check & merge into `origin/main` (`adab7cbca`):** No staged tables, lock-free preallocated `RemoteQueue` on the audio thread (`midi_input_feed.hpp`), **0 conflicts** (`ffc2f641a`).
+- **For win:** `claude-work/fix-midi-browser` (`431be37c5`) — **LAND** (both SC-59 findings and the 8-file merge verified end to end; MIDI Map Mode is command `29112` with `29109–29111` held cleanly; merges into `origin/main` with 0 conflicts).
+
+---
+
 ## 2026-12-23 — Review: `win/no-repeat-run-2` (`09ead93c9`, on `197aa8083`)
 
 - **Verdict:** **LAND AFTER FIXES** (Points 1 and 3 are clean; 1 Medium finding in Point 2 `land_checks.py` and 1 Low finding in Point 4 `validate_ci.py` Check 9, both tiny fixes and live-proven).
