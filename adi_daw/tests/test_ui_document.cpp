@@ -3999,7 +3999,7 @@ void compareFilterTypes(const std::filesystem::path &dir) {
             if (data.track == 4 && data.uid == uid) return data;
         return ui::DevicePanelData{};
     };
-    const auto id = panel().id;
+    auto id = panel().id;
     const auto type = [&] {
         const auto *runtime = doc->session().instanceFor(id);
         return runtime ? runtime->getParam("1").normalized : -1.;
@@ -4033,6 +4033,27 @@ void compareFilterTypes(const std::filesystem::path &dir) {
     doc.reset();
     doc = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
     check(doc && at(false, 1.) && marked(), "SC-480: the compared Low + High reopens as saved");
+    if (!doc) return;
+    // An older song stores Vowel as normalized 1 with no real value.
+    doc.reset();
+    const auto older = dir / "compare-filter-older.adi";
+    doc = ui::ProjectDocument::open(older, true, device::withBuiltinDevices(), error);
+    check(doc && doc->insertBuiltin(uid, 4, {}), "SC-480: one Auto Filter in an older song");
+    if (!doc) return;
+    id = panel().id;
+    check(choose(.9) && saved(9), "SC-480: Vowel in the older song");
+    {
+        SQLite::Statement old(doc->store().db(),
+            "UPDATE plugin_params SET normalized_value=1,real_value=NULL WHERE device_id=? AND param_id='1'");
+        old.bind(1, id);
+        check(old.exec() == 1, "SC-480: store the Type as an older song does");
+    }
+    doc.reset();
+    doc = ui::ProjectDocument::open(older, false, device::withBuiltinDevices(), error);
+    check(doc && at(false, .9), "SC-480: the older Vowel opens as Vowel");
+    if (!doc) return;
+    check(change() && choose(.6) && at(true, .6) && change() && at(false, .9) && saved(9),
+          "SC-480: Compare keeps the older Vowel, not Low + High");
 }
 
 void chainUtilityChannels(const std::filesystem::path &dir) {
