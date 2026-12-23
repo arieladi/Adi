@@ -3478,6 +3478,21 @@ class AdiApplication final : public juce::JUCEApplication,
             return ok;
         };
         root->cancelMixerDrag = [this] { document_->cancelMixerDrag(); };
+        root->beginBoundDrag = [this](std::int64_t binding, const gesture::RelativeScalarSelection &selection,
+                                      const std::string &label) {
+            const bool ok = document_->beginMixerDrag(selection, std::nullopt, label, binding);
+            if (!ok)
+                root_->say(document_->error());
+            return ok;
+        };
+        root->boundDrag = [this](std::int64_t binding, double value) { return document_->mixerDrag(value, binding); };
+        root->endBoundDrag = [this](std::int64_t binding) {
+            const bool ok = document_->endMixerDrag(binding);
+            if (!ok)
+                root_->say(document_->error());
+            return ok;
+        };
+        root->cancelBoundDrag = [this](std::int64_t binding) { document_->cancelMixerDrag(binding); };
         for (auto *panel : {&root->mixer, &root->mixerView}) {
             // The strips' meters: the engine's scalar per strip (UI-ARCHITECTURE §9; N9, #381),
             // through the session; null until the session has a strip for the track. The strips

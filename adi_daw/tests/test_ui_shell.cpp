@@ -15129,6 +15129,15 @@ void midiLearnModes(const std::filesystem::path &dir) {
     root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
     root.endMixerDrag = [&] { ++ends; return document->endMixerDrag(); };
     root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    // As the application wires them: each mapped control's turn is its own live drag.
+    root.beginBoundDrag = [&](std::int64_t binding, const gesture::RelativeScalarSelection &selection,
+                              const std::string &name) {
+        ++begins;
+        return document->beginMixerDrag(selection, std::nullopt, name, binding);
+    };
+    root.boundDrag = [&](std::int64_t binding, double value) { return document->mixerDrag(value, binding); };
+    root.endBoundDrag = [&](std::int64_t binding) { ++ends; return document->endMixerDrag(binding); };
+    root.cancelBoundDrag = [&](std::int64_t binding) { document->cancelMixerDrag(binding); };
     const auto steps = [&](std::optional<std::int64_t> mark) {
         int count = 0;
         while (History(store).head() != mark && count < 20 && document->ops().undo().ok)
@@ -15139,10 +15148,13 @@ void midiLearnModes(const std::filesystem::path &dir) {
     double panBefore = pan(), volumeBefore = volume();
     for (const int raw : {40, 50, 60, 70, 80})
         input(31, raw);
-    root.settleRemoteMidi();
-    check(begins == 1 && ends == 1 && std::abs(pan() - (80. / 127. * 2. - 1.)) < .01 &&
+    check(begins == 2 && ends == 0 && History(store).head() == mark && std::abs(pan() - (80. / 127. * 2. - 1.)) < .01 &&
               std::abs(volume() - volumeBefore) > .01,
-          "SC-59: one CC on two parameters is one turn with one gesture");
+          "SC-59: one CC on two parameters is heard on both while it turns, one gesture each");
+    root.settleRemoteMidi();
+    check(begins == 2 && ends == 2 && std::abs(pan() - (80. / 127. * 2. - 1.)) < .01 &&
+              std::abs(volume() - volumeBefore) > .01,
+          "SC-59: one CC on two parameters is one turn with one gesture each");
     check(steps(mark) == 2 && std::abs(pan() - panBefore) < 1e-9 && std::abs(volume() - volumeBefore) < 1e-9,
           "SC-59: one CC on two parameters gives one Undo step for each");
     check(root.armMidiMap(panTarget(40)), "SC-59: arm pan for a second knob");
@@ -15156,16 +15168,59 @@ void midiLearnModes(const std::filesystem::path &dir) {
         input(32, raw);
         input(31, 127 - raw);
     }
+    const double heard = volume();
+    check(begins == 2 && ends == 0 && History(store).head() == mark && std::abs(pan() - (70. / 127. * 2. - 1.)) < .01 &&
+              std::abs(heard - volumeBefore) > .01,
+          "SC-59: two knobs turned together are both heard while they turn");
     root.settleRemoteMidi();
-    check(begins == 1 && ends == 1 && std::abs(pan() - (70. / 127. * 2. - 1.)) < .01 &&
-              std::abs(volume() - volumeBefore) > .01,
-          "SC-59: two knobs turned together keep one live gesture and one waiting value");
+    check(begins == 2 && ends == 2 && std::abs(pan() - (70. / 127. * 2. - 1.)) < .01 && std::abs(volume() - heard) < 1e-9,
+          "SC-59: two knobs turned together keep one live gesture each");
     check(steps(mark) == 2 && std::abs(pan() - panBefore) < 1e-9 && std::abs(volume() - volumeBefore) < 1e-9,
           "SC-59: two knobs turned together give one Undo step for each parameter");
+    // Recording automation: both turns are written as they move, one Record Automation step each.
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.frames = 64;
+    io.numOut = 2;
+    io.out = outputs;
+    document->setAutomationArmed(true);
+    check(document->startRecording(0, 0, false), "SC-59: record automation from two mapped knobs");
+    document->process(io);
+    document->tick(0);
+    mark = History(store).head();
+    const auto play = [&] {
+        io.streamTimeSamples += io.frames;
+        document->process(io);
+        document->tick(0);
+    };
+    for (int raw = 20; raw <= 100; raw += 5) {
+        input(32, raw);
+        play();
+        input(31, 127 - raw);
+        play();
+    }
+    root.settleRemoteMidi();
+    document->stopRecording();
+    const auto written = [&](const char *param) {
+        const auto lane = store.db().execAndGet("SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' "
+                                                "AND owner_id=40 AND param_ref='" + std::string(param) + "'").getInt64();
+        const auto data = lane ? store.getAutomationData(lane, {}) : std::nullopt;
+        return data ? StreamReader<AutomationPoint>(*data, FourCC::Automation).count() : std::uint32_t{0};
+    };
+    const auto recorded = document->ops().nextUndo();
+    check(written("pan") > 2 && written("volume") > 2 && recorded && recorded->label == "Record Automation",
+          "SC-59: two mapped knobs turned together while recording write both lanes");
+    check(steps(mark) == 2 && written("pan") == 0 && written("volume") == 0,
+          "SC-59: each recorded turn is one Undo step");
     root.beginMixerDrag = {};
     root.mixerDrag = {};
     root.endMixerDrag = {};
     root.cancelMixerDrag = {};
+    root.beginBoundDrag = {};
+    root.boundDrag = {};
+    root.endBoundDrag = {};
+    root.cancelBoundDrag = {};
     document->release();
 }
 void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
@@ -15307,6 +15362,14 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
     root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
     root.endMixerDrag = [&] { ++ends; return document->endMixerDrag(); };
     root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    root.beginBoundDrag = [&](std::int64_t binding, const gesture::RelativeScalarSelection &selection,
+                              const std::string &label) {
+        ++begins;
+        return document->beginMixerDrag(selection, std::nullopt, label, binding);
+    };
+    root.boundDrag = [&](std::int64_t binding, double value) { return document->mixerDrag(value, binding); };
+    root.endBoundDrag = [&](std::int64_t binding) { ++ends; return document->endMixerDrag(binding); };
+    root.cancelBoundDrag = [&](std::int64_t binding) { document->cancelMixerDrag(binding); };
     input(16, 80);
     input(16, 100);
     input(16, 127);
@@ -15319,6 +15382,10 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
     root.mixerDrag = {};
     root.endMixerDrag = {};
     root.cancelMixerDrag = {};
+    root.beginBoundDrag = {};
+    root.boundDrag = {};
+    root.endBoundDrag = {};
+    root.cancelBoundDrag = {};
     document->release();
     check(prefs.set("midi.focusDialCc", 16, {}, error), "SC-59: reserve an already bound CC");
     input(16, 127);

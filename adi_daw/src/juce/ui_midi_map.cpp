@@ -52,12 +52,11 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         std::vector<OpRequest> requests;
         CommitOptions options;
     };
-    // One per moving binding, settled when it rests. A mixer target that cannot
-    // hold the one live mixer drag keeps its value and commits it when it rests.
+    // One per moving binding, settled when it rests. A mixer target's turn is
+    // its own live drag, named by the binding.
     struct Turn {
         AutomationTarget target;
         double value, moved;
-        bool live;
     };
     // The control that was just learned: its next messages refine the mode.
     struct Learning {
@@ -270,7 +269,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             if (!turn) {
                 if (!root.devices.gesture(id, target.nativeParamId, Message::Begin, before))
                     return;
-                turn = &turns.insert_or_assign(binding.id, Turn{target, before, now, true}).first->second;
+                turn = &turns.insert_or_assign(binding.id, Turn{target, before, now}).first->second;
             }
             if (!root.devices.gesture(id, target.nativeParamId, Message::Value, next)) {
                 settle(binding.id);
@@ -282,33 +281,29 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         } else {
             const bool pan = target.paramRef == "pan", send = target.ownerKind == "routing";
             const char *label = pan ? "Change Track Panning" : send ? "Change Send Level" : "Change Track Volume";
-            if (!root.beginMixerDrag || !root.mixerDrag || !root.endMixerDrag) {
+            if (!root.beginBoundDrag || !root.boundDrag || !root.endBoundDrag) {
                 // A standalone window has no live document coordinator.
                 root.submitEdit(pan ? "mixer.setPan" : send ? "routing.setGain" : "mixer.setVolume",
                                 {{"id", id}, {pan ? "pan" : "db", writtenAutomationValue(target, next)}}, label);
                 return;
             }
             if (!turn) {
-                // Another binding's turn holds the live mixer drag: this one waits.
-                const bool held = mixerHeld();
-                if (!held) {
-                    for (const auto *panel : {&root.mixer, &root.mixerView})
-                        for (const auto &strip : panel->strips())
-                            if (strip->dragging())
-                                return;
-                    using Kind = gesture::ScalarKind;
-                    const auto kind = pan ? Kind::TrackPan : send ? Kind::RoutingGain : Kind::TrackVolume;
-                    gesture::ScalarControlDomain domain{target.minimum, target.maximum, std::nullopt};
-                    if (target.footIsSilence)
-                        domain.silence = kAutomationSilenceDb;
-                    if (!root.beginMixerDrag({kind, id, {}, domain}, std::nullopt, label))
-                        return;
-                }
-                turn = &turns.insert_or_assign(binding.id, Turn{target, before, now, !held}).first->second;
+                for (const auto *panel : {&root.mixer, &root.mixerView})
+                    for (const auto &strip : panel->strips())
+                        if (strip->dragging())
+                            return;
+                using Kind = gesture::ScalarKind;
+                const auto kind = pan ? Kind::TrackPan : send ? Kind::RoutingGain : Kind::TrackVolume;
+                gesture::ScalarControlDomain domain{target.minimum, target.maximum, std::nullopt};
+                if (target.footIsSilence)
+                    domain.silence = kAutomationSilenceDb;
+                if (!root.beginBoundDrag(binding.id, {kind, id, {}, domain}, label))
+                    return;
+                turn = &turns.insert_or_assign(binding.id, Turn{target, before, now}).first->second;
             }
-            if (turn->live && !root.mixerDrag(next)) {
-                if (root.cancelMixerDrag)
-                    root.cancelMixerDrag();
+            if (!root.boundDrag(binding.id, next)) {
+                if (root.cancelBoundDrag)
+                    root.cancelBoundDrag(binding.id);
                 turns.erase(binding.id);
                 return;
             }
@@ -317,11 +312,6 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         turn->value = next;
     }
 
-    bool mixerHeld() const {
-        return std::ranges::any_of(turns, [](const auto &item) {
-            return item.second.live && item.second.target.ownerKind != "device";
-        });
-    }
     void settle(std::int64_t binding) {
         const auto found = turns.find(binding);
         if (found == turns.end())
@@ -332,28 +322,17 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (target.ownerKind == "device") {
             if (root.devices.gesture)
                 root.devices.gesture(target.ownerId, target.nativeParamId, Message::End, last.value);
-        } else if (last.live) {
-            if (root.endMixerDrag)
-                root.endMixerDrag();
-        } else if (writtenAutomationValue(target, last.value) !=
-                   writtenAutomationValue(target, root.automationCurrent(target))) {
-            const bool pan = target.paramRef == "pan", send = target.ownerKind == "routing";
-            root.submitEdit(pan ? "mixer.setPan" : send ? "routing.setGain" : "mixer.setVolume",
-                            {{"id", target.ownerId}, {pan ? "pan" : "db", writtenAutomationValue(target, last.value)}},
-                            pan ? "Change Track Panning" : send ? "Change Send Level" : "Change Track Volume");
+        } else if (root.endBoundDrag) {
+            root.endBoundDrag(binding);
         }
     }
-    // Live turns first: a waiting mixer value commits once the live drag has ended.
     void settleWhere(const std::function<bool(const Turn &)> &rested) {
-        std::vector<std::int64_t> live, waiting;
+        std::vector<std::int64_t> resting;
         for (const auto &[id, item] : turns)
             if (rested(item))
-                (item.live ? live : waiting).push_back(id);
-        for (const auto id : live)
+                resting.push_back(id);
+        for (const auto id : resting)
             settle(id);
-        if (!mixerHeld())
-            for (const auto id : waiting)
-                settle(id);
     }
 
     void collectAreas() {

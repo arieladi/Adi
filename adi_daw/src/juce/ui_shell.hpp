@@ -792,6 +792,13 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(double)> mixerDrag;
     std::function<bool()> endMixerDrag;
     std::function<void()> cancelMixerDrag;
+    // SC-59: a mapped MIDI control's own live mixer drag, named by its binding, so two mapped targets
+    // moved together are both heard and both recorded, each with its own undo step. Unset outside the
+    // application: each value commits, as before.
+    std::function<bool(std::int64_t, const gesture::RelativeScalarSelection &, const std::string &)> beginBoundDrag;
+    std::function<bool(std::int64_t, double)> boundDrag;
+    std::function<bool(std::int64_t)> endBoundDrag;
+    std::function<void(std::int64_t)> cancelBoundDrag;
     std::function<bool()> reenableAutomation;
     // The session follows Options > Delay Compensation (MX-04): set by the application, called when
     // the command toggles the setting. Unset, the setting changes and the session hears it at the next
