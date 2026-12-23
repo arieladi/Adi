@@ -4,6 +4,29 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Second look: `win/open-song-guards` (`891a47586` / `d13dfb948`, PR #1000; commits `3a3bfbc35`, `be4bee5e3`, `891a47586`)
+
+- **Verdict:** **LAND AFTER FIXES** (all 4 Round 1 findings are closed; 1 Medium macOS mount-table issue and 1 Low Linux mount-table tightening remain in `adi_daw/src/adi/plugin_hint.cpp` — specifics recorded in the private review note, not in this public log).
+- **Merge, validators, compiler checks, and Linux tests on `891a47586` (GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/open-song-guards-2` (`adab7cbca` + `891a47586`): **0 conflicts** (`6a6fcaa23`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Zero warnings under `-DADI_WERROR=ON`; explicit `-Wshadow -Werror` clean (`0` warnings) on all `5/5` changed C++ files (`plugin_hint.cpp`, `test_plugin_hint.cpp`, `juce_device_loader.cpp`, `play.cpp`, `test_play_render.cpp`).
+  - Linux suites PASS under Xvfb:
+    - `adi_plugin_hint_tests` (`62` checks, `0` failures, `1.77 s`)
+    - `adi_ops_tests` (`9.38 s`)
+    - `adi_settings_tests` (`3.59 s`)
+    - `adi_json_reader_tests` (`3.78 s`)
+    - `adi_device_presets_tests` (`3.55 s`)
+    - `adi_ui_shell_tests` `grooveFileImport` (1,000,000-level nested `.agr` XML refused cleanly)
+    - `adi_play_render_tests` (`1464.56 s`, including expanded `strangersHints`, `cataloguedOutside`, `scanner_session_reopen`, `scanner_search_settings`, and `persistentCatalogueContracts`)
+- **What is guarded and verified:**
+  - **Plug-in path guard (`3a3bfbc35`, `plugin_hint.{hpp,cpp}`):** Canonicalizes syntax into the OS spelling and walks paths link by link, checking every component against local drive and mount tables before anything touches the target; closes all three Round 1 `plugin_hint.cpp` findings (relative parts/links and macOS case folding, links inside local plug-in folders, Windows kernel reparse targets and substituted drive folder paths, plus ADS, reserved device names, trailing dots/spaces, and 8.3 short names).
+  - **Loader, catalogue, and `adi_play` (`be4bee5e3`, `juce_device_loader.{hpp,cpp}`, `play.cpp`):** Closes Round 1 Finding 4 by passing raw saved `path_hint` text to `usableHint()` before JUCE and only checking extensions, scanning, or loading the canonical path returned. Gates catalogued VST3 and CLAP modules through `usableModule()` at every load: modules in removed folders report as ordinary missing (`NeedsDiscovery`) while keeping their catalogue rows for when the folder returns; symlinked local-folder modules remain usable before and after scans without stalling on offline network folders; `adi_play` loads plug-in folders from the application settings when opening songs.
+  - **Deep groove XML (`891a47586`, `test_ui_shell.cpp`):** Pins refusal of a 1,000,000-level nested `.agr` file against JUCE's XML nesting limit.
+- **For win:** `win/open-song-guards` (`891a47586` / `d13dfb948`, PR #1000) — **LAND AFTER FIXES**. All 4 Round 1 findings are closed, honest-user flows (`usableModule`, removed folders, symlinked local folders, `adi_play` settings) and deep groove XML hold, `merge-tree` vs `origin/main` has 0 conflicts, and `6/6` validators + `5/5` `-Wshadow` + Linux tests pass. One Medium macOS mount-table fix and one Low Linux mount-table tightening remain in `plugin_hint.cpp` (tiny 1-line fixes; details are in the private review note).
+
+---
+
 ## 2026-12-23 — Second look: `claude-work/fix-midi-browser` (`431be37c5`; on `codex/midi-browser` `9072d05d5`, merge `71c113050`, fixes `48b797aeb`, `b995e070f`, `431be37c5`)
 
 - **Verdict:** **LAND** (both SC-59 findings fixed and verified end to end; 8-file merge clean; 0 conflicts against `origin/main`).
