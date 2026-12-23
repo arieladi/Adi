@@ -1011,6 +1011,25 @@ void testRackBoundaries() {
             return note.find(what) != std::string::npos;
         });
     };
+    const auto empty = render(scratch.path() / "empty.adi", Topology::Dry, Precision::Float64, false,
+                              "DELETE FROM device_chains WHERE id=21");
+    check(empty.latency == 0 && exact(empty, impulseSample, .25, -.125),
+          "SC-305: an empty Audio Effect Rack passes both channels sample for sample");
+    // Live 12, 20 December. The selector fade includes the low bound and
+    // reaches full gain at 60. Mirror it on the high side from 80 to 100.
+    const auto faded = [&](int value, double gain) {
+        const auto sql = "UPDATE device_chains SET chain_zone=x'28643c50' WHERE id=21;"
+                         "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(20,'chain_selector',"
+                         + std::to_string(value) + "/127.0)";
+        const auto audio = render(scratch.path() / ("fade" + std::to_string(value) + ".adi"),
+                                  Topology::Dry, Precision::Float64, false, sql.c_str());
+        return std::abs(audio.output[0][impulseSample] * 4 - gain) < .00001 &&
+               std::abs(audio.output[1][impulseSample] * -8 - gain) < .00001;
+    };
+    check(faded(39, 0) && faded(40, .074730) && faded(45, .433884) && faded(50, .733052) &&
+              faded(55, .930874) && faded(60, 1) && faded(80, 1) && faded(90, .733052) &&
+              faded(100, .074730) && faded(101, 0),
+          "SC-305: the chain selector follows a quarter sine including both end steps");
     const auto off = hear("off", "UPDATE devices SET enabled=0 WHERE id=20");
     check(off.loads == 1 && off.calls == 0 && off.latency == delaySamples &&
               exact(off, impulseSample + delaySamples, .25, -.125),
@@ -1112,11 +1131,75 @@ void testRackChainControls() {
     check(std::abs(left.back() - .375f) < .00001f && session.graph().stats().published == published &&
               session.graph().currentGraph() == playing, "chain volume, pan and Undo keep the running graph");
 
+    // Live 12, 20 December. The unchanged outer branch contributes .25 and
+    // -.125. The half-gain inner branch must balance its two channels independently.
+    const auto balance = [&](double pan, double l, double r) {
+        commit(journal, "chain.setPan", {{"id",31}, {"pan",pan}});
+        if (!session.refresh(*store)) return false;
+        renderBlock();
+        return std::abs(left.back() - (.25 + .125 * l)) < .00001 &&
+               std::abs(right.back() + (.125 + .0625 * r)) < .00001;
+    };
+    check(balance(-1, 1.414214, 0) && balance(-.5, 1.306563, .541196) && balance(0, 1, 1) &&
+              balance(.5, .541196, 1.306563) && balance(1, 0, 1.414214) && balance(0, 1, 1) &&
+              session.graph().currentGraph() == playing,
+          "SC-303: chain pan keeps unity at centre, raises the favoured side and never mixes channels");
+
     store->db().exec("UPDATE tracks SET name='Changed without a new receipt' WHERE id=1");
     check(session.refresh(*store) && session.graph().stats().published == published + 1 &&
               std::ranges::any_of(session.model().tracks, [](const auto& track) {
                   return track.id == 1 && track.name == "Changed without a new receipt";
               }), "an already consumed mute receipt cannot hide later project material changes");
+}
+
+void testRackSelectorLeavesFade() {
+    section("SC-305 -- the selector steps out of a fade edge with a five-millisecond ramp");
+    const adi::test::TempDirectory scratch("session", "rack_selector_fade");
+    StoreError error{};
+    auto store = Store::createEmpty(scratch.path() / "project.adi", error);
+    check(store != nullptr, "create a project for the selector fade edge");
+    if (!store) return;
+    seed(*store, Topology::Dry);
+    // Selector zone 40 to 100 with one fade step at 40 and full gain from 41 to 80.
+    store->db().exec("UPDATE device_chains SET chain_zone=x'28642950' WHERE id=21;"
+                     "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(20,'chain_selector',41/127.0)");
+
+    constexpr int frames = 256;
+    StereoImpulse source(true);
+    Session session;
+    session.graph().setFadeFrames(0);
+    session.setSourcesFor([&](std::int64_t track) {
+        return track == 1 ? std::vector<Node*>{&source} : std::vector<Node*>{};
+    });
+    check(session.load(*store, {}, SessionSpec{2, 48000, frames}), "load the selector fade fixture");
+    std::array<float, frames> left{}, right{};
+    float* output[]{left.data(), right.data()};
+    AudioIo io;
+    io.out = output;
+    io.numOut = 2;
+    io.frames = frames;
+    auto renderBlock = [&] {
+        const audio::CallbackScope callback;
+        session.process(io);
+        io.streamTimeSamples += frames;
+    };
+    OpJournal journal(*store);
+    const auto select = [&](int value) {
+        commit(journal, "device.setParam", {{"dev",20}, {"param","chain_selector"}, {"norm",value / 127.0}});
+        return session.refresh(*store);
+    };
+    renderBlock();
+    check(left.back() == .25f && right.back() == -.125f, "the chain plays at unity inside the zone");
+    check(select(40), "step the selector onto the fade edge");
+    renderBlock();
+    const float edge = static_cast<float>(.25 * std::sqrt(.5));
+    check(std::abs(left[239] - edge) < .00001f && std::abs(left.back() - edge) < .00001f,
+          "the fade edge plays the first step of the quarter sine");
+    check(select(39), "step the selector one value out of the fade");
+    renderBlock();
+    check(left[0] > .17f && left[100] > .05f && left[100] < .17f && right[100] < -.025f &&
+              left[239] == 0 && left.back() == 0 && right.back() == 0,
+          "leaving the fade edge ramps the chain out in 240 samples instead of cutting it");
 }
 } // namespace rack_fixture
 
@@ -1378,6 +1461,7 @@ int main() {
     rack_fixture::testRackPlayback();
     rack_fixture::testRackBoundaries();
     rack_fixture::testRackChainControls();
+    rack_fixture::testRackSelectorLeavesFade();
     testBlockSizeChangesWithoutReload();
     testRateChangeKeepsThePlace();
     testRefreshFollowsTheRows();

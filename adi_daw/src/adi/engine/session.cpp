@@ -823,7 +823,7 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
         const bool soloReturn = std::ranges::any_of(chains, [&](const auto* chain) { return isReturn(chain) && chain->soloed; });
         for (const auto* chain : chains) {
             auto& branch = rack.branches[chain->id];
-            RackGateSettings settings{chain->zones, kind, rack::FadeLaw::Gain, selector, row.enabled};
+            RackGateSettings settings{chain->zones, kind, rack::FadeLaw::Inclusive, selector, row.enabled};
             if (kind == rack::RackKind::Drum) {
                 // A drum branch listens to its Receive key, never the zone editor.
                 settings.zones = {};
@@ -846,10 +846,12 @@ std::vector<RackControl> Session::rackControls(const rows::Model& model) {
             // A hard selector edge lets a delay or reverb decay. A fade edge
             // attenuates that chain's output all the way to silence.
             const auto& zone = settings.zones.selector;
-            if (const auto gain = rack::zoneWeight(zone, selector, settings.law)) {
-                if (*gain > 0.0) image.config.volumeDb += 20.0 * std::log10(*gain);
-                else image.audible = false;
-            } else if (!zone || (selector < zone->low ? zone->low < zone->lowFade : zone->highFade < zone->high)) {
+            if (const auto position = rack::zoneWeight(zone, selector, settings.law)) {
+                // Only the selector shapes the output. Key and velocity scale
+                // each note linearly in RackGate. Keep unity exact here.
+                if (*position < 1.0)
+                    image.config.volumeDb += 20.0 * std::log10(std::sin(*position * std::numbers::pi / 2.0));
+            } else if (!zone || rack::beyondFade(zone, selector)) {
                 image.audible = false;
             }
             settings.audible = image.audible;

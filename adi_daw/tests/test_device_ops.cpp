@@ -1178,6 +1178,20 @@ void testChainZones() {
     check(zoneWeight(Zone{64, 64, 64, 64}, 64, FadeLaw::Power) == 1.0,
           "equal bounds give one admitted key with zero fade width");
 
+    const Zone keys{40, 100, 60, 80};
+    const Zone velocities{20, 127, 60, 127};
+    check(zoneWeight(keys, 40, FadeLaw::Inclusive) == 1.0 / 21 &&
+              zoneWeight(keys, 45, FadeLaw::Inclusive) == 6.0 / 21 &&
+              zoneWeight(keys, 50, FadeLaw::Inclusive) == 11.0 / 21 &&
+              zoneWeight(keys, 55, FadeLaw::Inclusive) == 16.0 / 21 &&
+              zoneWeight(keys, 60, FadeLaw::Inclusive) == 1.0 &&
+              zoneWeight(keys, 100, FadeLaw::Inclusive) == 1.0 / 21 &&
+              !zoneWeight(keys, 39, FadeLaw::Inclusive) && !zoneWeight(keys, 101, FadeLaw::Inclusive) &&
+              zoneWeight(velocities, 30, FadeLaw::Inclusive) == 11.0 / 41 &&
+              zoneWeight(velocities, 40, FadeLaw::Inclusive) == 21.0 / 41 &&
+              zoneWeight(velocities, 50, FadeLaw::Inclusive) == 31.0 / 41,
+          "SC-305: the first key or velocity inside a fade already passes a fraction of the note");
+
     Scratch scratch("rack-zones");
     auto store = project(scratch / "zones.adi");
     if (!store || !seedChainAndDevice(*store)) {

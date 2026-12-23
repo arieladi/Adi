@@ -13,7 +13,7 @@ struct Zone {
     std::uint8_t low = 0, high = 127, lowFade = 0, highFade = 127;
     bool operator==(const Zone &) const = default;
 };
-enum class FadeLaw : std::uint8_t { Gain, Power };
+enum class FadeLaw : std::uint8_t { Gain, Power, Inclusive };
 enum class RackKind : std::uint8_t { Instrument, MidiEffect, AudioEffect, Drum };
 
 // DEV-04. All Notes has no Receive key and always passes the incoming pitch.
@@ -40,18 +40,26 @@ struct Zones {
     return zone;
 }
 
-/// A missing return is outside the zone. An in-range fade endpoint can have
-/// zero amplitude. The caller can retain routing ownership independently.
+/// A missing return is outside the zone. Live 12 counts the edge as the
+/// first step of a fade. Gain and Power keep their zero-based endpoints.
 [[nodiscard]] inline std::optional<double> zoneWeight(std::optional<Zone> zone, int value,
                                                        FadeLaw law) noexcept {
     if (!zone || value < zone->low || value > zone->high)
         return {};
+    const int first = law == FadeLaw::Inclusive ? 1 : 0;
     double weight = 1.0;
     if (value < zone->lowFade)
-        weight = static_cast<double>(value - zone->low) / (zone->lowFade - zone->low);
+        weight = static_cast<double>(value - zone->low + first) / (zone->lowFade - zone->low + first);
     else if (value > zone->highFade)
-        weight = static_cast<double>(zone->high - value) / (zone->high - zone->highFade);
+        weight = static_cast<double>(zone->high - value + first) / (zone->high - zone->highFade + first);
     return law == FadeLaw::Power ? std::sqrt(weight) : weight;
+}
+
+/// A value outside the zone on a side that has a fade. The chain's output
+/// ramps out there, while a hard edge lets the chain's tail decay.
+[[nodiscard]] constexpr bool beyondFade(const std::optional<Zone> &zone, int value) noexcept {
+    return zone && (value < zone->low ? zone->low < zone->lowFade
+                                      : value > zone->high && zone->highFade < zone->high);
 }
 
 struct ZoneWeights {
