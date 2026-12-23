@@ -8565,6 +8565,10 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             return !row.group.empty() && !row.folderOpen && row.depth == 0 && row.selectable();
         });
         check(allClosed, "SC-147: Audio Effects starts as Live's seven closed folders");
+#if ADI_WITH_PD
+        check(root.error().find("this build leaves out") == std::string::npos,
+              "SC-147: closed Audio Effects folders do not report available devices as missing");
+#endif
         auto *model = browser.list.getListBoxModel();
         model->listBoxItemClicked(0, pressAt(browser.list, {10.f, 9.f}));
         const auto opened = rows.size() > 1 && rows[0].folderOpen && rows[1].device != nullptr && rows[1].depth == 1;
