@@ -436,7 +436,7 @@ ExportAdvanced::ExportAdvanced() {
         if (!batch_)
             return;
         ExportFormat f;
-        f.name = "WAV " + std::to_string(f.bitDepth) + " bit";
+        f.name = defaultExportFormatName(f);
         batch_->formats.push_back(f);
         fillFormats();
         edit(static_cast<int>(batch_->formats.size()) - 1);
@@ -639,12 +639,18 @@ void ExportAdvanced::readCard() {
     if (!batch_ || editing_ < 0 || editing_ >= static_cast<int>(batch_->formats.size()))
         return;
     auto &f = batch_->formats[static_cast<std::size_t>(editing_)];
-    f.name = cardName.getText().toStdString();
+    const auto enteredName = cardName.getText().toStdString();
+    const bool followFormat = enteredName == f.name && f.name == defaultExportFormatName(f);
     if (cardType.choice() >= 0)
         f.container = cardType.labels()[cardType.choice()].toStdString();
     f.sampleRate = cardRate.getSelectedId() > 1 ? cardRate.getSelectedId() : 0;
     if (cardDepth.choice() >= 0)
         f.bitDepth = kExportBitDepths[static_cast<std::size_t>(cardDepth.choice())];
+    f.name = followFormat ? defaultExportFormatName(f) : enteredName;
+    if (f.name != enteredName) {
+        cardName.setText(utf8(f.name), false);
+        cardName.applyFontToAllText(look::font(look::fontLabel));
+    }
     f.dither = cardDither.getText().toStdString();
     const int level = cardLoudness.getSelectedId();
     f.normalize = level >= 2;

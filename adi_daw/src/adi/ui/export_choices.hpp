@@ -67,6 +67,11 @@ struct ExportFormat {
                normalization.truePeakCeilingDb == other.normalization.truePeakCeilingDb && on == other.on;
     }
 };
+inline std::string defaultExportFormatName(const ExportFormat &format) {
+    if (format.container == "MP3")
+        return format.container;
+    return format.container + " " + std::to_string(format.bitDepth) + " bit";
+}
 // A part of the file name: one of the page's tokens, or text between them.
 struct ExportNamePart {
     enum class Kind { Text, Song, Part, Track, Tempo, Number, Format, Date, Key, Preset } kind = Kind::Text;
