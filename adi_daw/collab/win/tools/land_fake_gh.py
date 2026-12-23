@@ -19,6 +19,8 @@ The state file:
                 first, each as `gh run view` prints it. A run with "_views": k
                 and "_then": {...} is as written for its first k views, then
                 takes the fields of _then (a run that finishes while polled)
+    proofs      runs that `gh run view` knows by id only: a pull request's, which
+                a run of main names as the proof of its tree
     dispatched  workflow_dispatch runs of ui.yml on the head, newest first
     on_merge    what a merge does: "runs" to put on the merge commit;
                 "head_moved": true makes the merge fail as GitHub does when
@@ -139,7 +141,7 @@ def answer(st: dict, args: list[str]) -> tuple[int, str]:
         keep = ("databaseId", "headSha", "status", "conclusion")
         return 0, json.dumps([{k: r.get(k) for k in keep} for r in runs[:int(opt(args, "--limit", "20"))]])
     if two == ["run", "view"]:
-        for runs in [*st["runs"].values(), st.get("dispatched") or []]:
+        for runs in [*st["runs"].values(), st.get("dispatched") or [], st.get("proofs") or []]:
             for r in runs:
                 if str(r["databaseId"]) == args[2]:
                     return 0, json.dumps(current(r))
