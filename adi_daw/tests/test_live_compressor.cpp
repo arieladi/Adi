@@ -215,6 +215,17 @@ void gainStages() {
     o.prepare(48000);
     const auto louder = run(o, std::vector<float>(4800, 0.1f));
     near(louder.back(), 0.1 * std::pow(10, 0.3), 1e-6, "Output +6 dB");
+    // After the first audio, later moves of Output and Dry/Wet glide (10 ms).
+    o.set(C::Output, -6);
+    const auto lowered = run(o, std::vector<float>(4800, 0.1f));
+    check(lowered.front() > 0.19f, "a later Output move glides from where it was");
+    near(lowered.back(), 0.1 * std::pow(10, -0.3), 1e-5, "and settles on Output -6 dB");
+    o.set(C::Output, 6);
+    (void)run(o, std::vector<float>(4800, 0.1f));
+    o.set(C::DryWet, 0);
+    const auto drier = run(o, std::vector<float>(4800, 0.1f));
+    check(drier.front() > 0.19f, "a later Dry/Wet move glides from where it was");
+    near(drier.back(), 0.1, 1e-5, "and settles on the dry signal");
     // Dry/Wet 0 is the dry signal, bit for bit, delayed with the wet.
     C dry = made(-20, 4);
     dry.set(C::DryWet, 0);
