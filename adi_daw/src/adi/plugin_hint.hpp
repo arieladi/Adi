@@ -14,20 +14,29 @@
 
 namespace adi::scan {
 
-/// Where a path really ends, with links and junctions resolved; nothing when it does not exist. The guard
-/// resolves every path through this, so a test can show which ones it opened.
-using RealPath = std::function<std::optional<std::filesystem::path>(const std::filesystem::path&)>;
+/// The guard's only two ways to the disk, so a test can stand in for them and see every path they are given.
+/// One left empty is this computer's own.
+struct Disk {
+    using Look = std::function<std::optional<std::filesystem::path>(const std::filesystem::path&)>;
+    /// Where the link standing at a path leads, itself not followed: an empty path for an ordinary file or
+    /// folder, nothing for one that is absent, unreadable or a kind of link this guard cannot name.
+    Look link;
+    /// Where a path really ends, in the spelling on disk; nothing when it does not exist.
+    Look real;
+};
 
 /// True for a path on another computer, or one that may be: two leading slashes of either kind (a share or a
-/// device path), a drive letter mapped to a share, or an automatic network mount. Decided from the text and
-/// from this computer's own table of drives; the path itself is never touched.
+/// device path), on Windows any leading slash and a drive letter that stands for a share, elsewhere an
+/// automatic network mount or a mounted share. Decided from the text and from this computer's own tables of
+/// drives and mounts; the path itself is never touched.
 [[nodiscard]] bool isNetworkPath(const std::filesystem::path&);
 
 /// The real path of a saved plug-in path that lies inside one of `folders` (absolute, UTF-8), or nothing.
-/// Whole path parts are compared, without regard to case on Windows. A network path, or a link that leads to
-/// one, is refused before it is touched, unless it is written inside one of `folders`.
+/// Whole path parts are compared, without regard to case on Windows. The path is followed link by link, and
+/// every step is looked at only once it is known to be on this computer or inside a folder of the user's
+/// that is on another one. What comes back has no link in it: open that, never the saved text.
 [[nodiscard]] std::optional<std::filesystem::path> usablePluginHint(const std::string& hint,
                                                                     const std::vector<std::string>& folders,
-                                                                    const RealPath& realPath = {});
+                                                                    const Disk& disk = {});
 
 } // namespace adi::scan
