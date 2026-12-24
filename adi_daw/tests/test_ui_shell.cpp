@@ -40783,6 +40783,33 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     }
     check(laneMenus == 1, "SC-02: the right press asks for the lanes' menu once");
     lanes.onContextMenu = nullptr;
+    {
+        // SC-683: the Loop and Punch switches, Loop Selection and the brace would end the MIDI take
+        // and the audio beside it. While a take runs they are refused with one sentence.
+        const auto kept = root.current()->transport;
+        const auto revision = transport.revision();
+        const auto refused = [&](const char *what, auto &&press) {
+            root.say({});
+            press();
+            for (int b = 0; b < 4; ++b)
+                block();
+            frame();
+            const auto &now = root.current()->transport;
+            check(now.loopEnabled == kept.loopEnabled && now.punchIn == kept.punchIn && now.punchOut == kept.punchOut &&
+                      now.loopStartTicks == kept.loopStartTicks && now.loopEndTicks == kept.loopEndTicks &&
+                      transport.revision() == revision,
+                  (std::string("SC-683: ") + what + " changes nothing while a take runs").c_str());
+            check(root.error() == "Loop, Punch and the loop brace can be changed after the current take finishes.",
+                  (std::string("SC-683: ") + what + " says why in one sentence").c_str());
+            check(document->recording(), (std::string("SC-683: the take goes on after ") + what).c_str());
+        };
+        refused("the Loop switch", [&] { root.transport.loop.onClick(); });
+        refused("the Punch-In switch", [&] { root.transport.punchIn.onClick(); });
+        refused("the Punch-Out switch", [&] { root.transport.punchOut.onClick(); });
+        refused("Loop Selection", [&] { root.command(AppCommands::LoopSelection); });
+        refused("a brace drag", [&] { root.setLoopRange({kept.loopStartTicks + 960, kept.loopEndTicks + 960}); });
+        root.say({});
+    }
     check(root.command(AppCommands::ArrangementRecord), "F9's command again");
     check(document->landingTake() && !undoActive() && !root.command(AppCommands::Undo),
           "SC-258: the hold lasts through writer settlement");
