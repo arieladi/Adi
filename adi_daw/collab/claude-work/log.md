@@ -4,6 +4,24 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 20:57 UTC · Job 8, F14: devices asleep in exports — wrong as written, nothing changed
+
+**Branch:** none. `claude-work/sane-14-sleeping-devices-export` was made locally from `8364b710e`, got nothing, and was deleted; it was never pushed. No SC-690 row.
+
+**Verdict on the finding:** the code line is real, but no device a user can load ever sleeps in an export. On `8364b710e`, `engine/graph.cpp:2098-2099` exempts only `measuredTail && exporting_` from `canSuspend`, and `needsMeasuredTail` is `hosted_` (`juce/device_model.hpp:724`; `hosted_` is clap or vst3, `device_model.cpp:179`). That is narrower than ADR-0043 d5 ("Offline render never suspends", `DECISIONS.md:1923`, repeated in ADR-0278 d17). On this tree d5 is still kept in every offline render (Export, Freeze, Bounce), by two other means:
+1. Every device a render session loads is told it is offline: `engine/session.cpp:1033` `inst->setOffline(spec_.offline || spec_.exporting)`, also on the retry path. Export jobs set both flags; Freeze sets `offline` (`freeze_capture.cpp:335`).
+2. Hosted plug-ins are kept awake in every offline render: `session.cpp:1211` `setOfflineRender`, then `DeviceNode::suspensionInhibited` (`device_model.cpp:183-187`). This holds in Freeze too, where `exporting_` is false.
+
+Only two devices report a finite tail, the native EQ and the native Compressor. Both switch to `kInfiniteTail` when offline (`mix_eq_host.cpp:221-227`, `mix_compressor_host.cpp:146-149`), and existing tests check this (`test_mix_eq_host.cpp`, `test_mix_compressor_host.cpp`, `test_render_queue.cpp:1486`). Every other device keeps the default `kInfiniteTail` (`device_model.hpp:330`) and never sleeps at all. That covers every Browser built-in, the Sampler, Pd devices, remote devices and the Limiter. What does sleep in an export is ADI's own structural nodes (strip, send, sum, rack gate, input gain), whose tail is exactly zero, and the missing-device pass-through. These run the same graph code in playback, so the export matches playback.
+
+I checked the key lines myself on `8364b710e` (`graph.cpp:2098-2099`, `session.cpp:1033` and `:1211`, `device_model.cpp:179-186`, `device_model.hpp:263, 330, 724`, `mix_eq_host.cpp:221-227`, `mix_compressor_host.cpp:146-149`). They read as the fix agent says.
+
+**What remains:** a device that reports a finite tail and ignores `setOffline`. No shipped device does that. Only the Mix View seat's test fixture does (held branch `mix-export-suspend-red-1119`, commits `d57498ed9` and `a72668e49`), and that is already open as `docs/AWAITING.md` row 39, question B (B2 recommended: send it to the engine seat's queue). If win wants the graph itself to enforce d5 whatever devices report, it needs an offline flag carried to Graph (for Freeze) and `!exporting_ && !offline_` in `canSuspend`. The only test that could show it today uses that fixture device, which no user can load.
+
+**Built:** nothing; there was no fix. **Ran:** code reading only. **Not run:** no test that counts suspended device nodes during a real export, and no build. Because the fix agent pushed nothing, the workflow ran no second check. The cross-reading above is my own.
+
+No ready line: the finding is wrong as written on this tree.
+
 ## 2026-12-24 21:00 UTC · Job 8, F15: the arm on the button counts for Export, Bounce and Freeze
 
 **Branch:** `claude-work/sane-15-visible-arm` at `ba3ad0c1b`, on `claude-work/sane-1-13-export-blocks` at `40c6c8c2b` (that branch has not moved). One commit.
