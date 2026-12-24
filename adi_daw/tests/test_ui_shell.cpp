@@ -11525,20 +11525,34 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     browser.list.grabKeyboardFocus();
     check(browser.list.hasKeyboardFocus(true) && press(juce::KeyPress::deleteKey),
           "SC-681: Delete in the Browser's results list leaves the selected clip");
-    // ADI's own Analysers window passes no Delete on to the song.
+    // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
+    // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
-    check(showAnalyzerWindow(host, root, 0) && host.window("Analysis") && host.content("Analysis"),
-          "SC-681: the Analysers window opens");
-    if (auto *window = host.window("Analysis"); window && host.content("Analysis")) {
+    root.pluginHost = &host;
+    root.sharedAnalysis = document->analysis();
+    // Delete and Backspace with the window in a peer of its own, after a click on its title bar, or on
+    // one of its controls.
+    const auto deleteInWindow = [&](const std::string &key, const std::function<juce::Component *()> &control,
+                                    const std::string &what) {
+        auto *window = host.window(key);
+        if (!window || !host.content(key))
+            return;
         UiPeerRoot windowPeer;
-        windowPeer.setSize(800, 480);
+        windowPeer.setSize(900, 600);
         windowPeer.addAndMakeVisible(window);
         windowPeer.setVisible(true);
         windowPeer.addToDesktop(0);
-        // A click on the title bar: the window, not one of its controls, has the keyboard. (With a
-        // control focused the commands that edit tracks are already off.)
-        const auto *frame = dynamic_cast<juce::DocumentWindow *>(window);
-        clickThroughPeer(windowPeer, *window, {window->getWidth() / 3, frame ? frame->getTitleBarHeight() / 2 : 8});
+        auto *on = control ? control() : nullptr;
+        if (on) {
+            clickThroughPeer(windowPeer, *on, on->getLocalBounds().getCentre());
+            if (auto *box = dynamic_cast<juce::ComboBox *>(on))
+                box->hidePopup();
+        } else {
+            const auto *frame = dynamic_cast<juce::DocumentWindow *>(window);
+            clickThroughPeer(windowPeer, *window, {window->getWidth() / 3, frame ? frame->getTitleBarHeight() / 2 : 8});
+        }
+        juce::Component *focused = on ? on : window;
+        check(focused->hasKeyboardFocus(false), ("SC-681: the click gives the keyboard to " + what).c_str());
         sel = {};
         sel.track = 2;
         root.publishSelection();
@@ -11547,17 +11561,37 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             const auto head = OpJournal(document->store()).headSeq();
             windowPeer.getPeer()->handleKeyPress(juce::KeyPress(code));
             root.frame();
-            const bool kept = window->hasKeyboardFocus(false) && songKept() &&
-                              OpJournal(document->store()).headSeq() == head;
-            check(kept, "SC-681: Delete or Backspace in the Analysers window leaves the selected track");
+            const bool kept = songKept() && OpJournal(document->store()).headSeq() == head;
+            check(kept, ("SC-681: Delete or Backspace with " + what + " leaves the selected track").c_str());
             if (!kept) {
                 root.command(AppCommands::Undo);
                 root.frame();
             }
         }
         windowPeer.removeChildComponent(window);
+    };
+    check(showAnalyzerWindow(host, root, 0) && host.window("Analysis") && host.content("Analysis"),
+          "SC-681: the single-channel Analysis window opens");
+    // (With one of its controls focused the commands that edit tracks are already off.)
+    deleteInWindow("Analysis", {}, "the title bar of the Analysis window");
+    check(!root.infoArea().isEmpty(), "SC-681: the Info spectrum is shown");
+    {
+        const auto now = juce::Time::getCurrentTime();
+        const auto point = root.infoArea().getCentre().toFloat();
+        const juce::MouseEvent event{juce::Desktop::getInstance().getMainMouseSource(), point,
+                                     juce::ModifierKeys::leftButtonModifier, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                     &root, &root, now, point, now, 2, false};
+        root.mouseDoubleClick(event);
     }
+    check(host.window("Analysers") && dynamic_cast<MixAnalysers *>(host.content("Analysers")),
+          "SC-681: a double-click on the Info spectrum opens the Analysers window");
+    deleteInWindow("Analysers", {}, "the title bar of the Analysers window");
+    deleteInWindow("Analysers", [&]() -> juce::Component * {
+        auto *panels = dynamic_cast<MixAnalysers *>(host.content("Analysers"));
+        return panels ? &panels->pageBox : nullptr;
+    }, "the Analysers window's page box");
     host.closeAll(false);
+    root.pluginHost = nullptr;
     commands.detach(root);
 }
 // SC-682. Delete in the Clip View's Sample Editor, or in an audio clip's envelopes, with nothing
