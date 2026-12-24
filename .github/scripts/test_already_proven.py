@@ -34,7 +34,7 @@ FORMAT, LOG = "adi_daw/docs/format/x.md", "adi_daw/collab/a-log.md"
 CI_LEGS = [lc.PLAN, *lc.HEAVY_LEGS, *lc.LIGHT_LEGS, "validators (py3.13 · ubuntu-latest)",
            "dependency provenance", lc.GATE]
 UI_LEGS = [lc.GUI_PLAN, *(lc.GUI_PREFIX + s for s in ("windows-latest", "macos-latest", "ubuntu-latest"))]
-PD = lc.MAIN_ONLY_LEGS[0]
+PD = lc.PD_LEG
 ENV = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
            GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.invalid",
            GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.invalid")
@@ -136,13 +136,10 @@ def notice(tree, title=ap.NOTICE, level="notice"):
 def a_run(head, tree, run=500, wf=CI, event="pull_request", conclusion="success", status="completed",
           drop=(), notices=None, extra=(), **over):
     """A pull request's run in which every leg passed, unless told otherwise.
-    over: a leg's conclusion."""
-    names = CI_LEGS if wf == CI else UI_LEGS
+    over: a leg's conclusion. A run without the heavy macOS legs skips the Pd leg."""
+    names = [*CI_LEGS, PD] if wf == CI else UI_LEGS
+    over.setdefault(PD, "skipped" if set(lc.HEAVY_LEGS) <= set(drop) else "success")
     jobs = [{"name": n, "conclusion": over.get(n, "success")} for n in names if n not in drop]
-    if wf == CI and PD not in over:
-        jobs.append({"name": PD, "conclusion": "success" if event == "push" else "skipped"})
-    elif wf == CI:
-        jobs.append({"name": PD, "conclusion": over[PD]})
     if not any(n.startswith(lc.PROOF_PREFIX) for n, _ in extra):
         jobs.append({"name": lc.PROOF_PREFIX + ":", "conclusion": "skipped"})
     jobs += [{"name": n, "conclusion": c} for n, c in extra]
@@ -158,12 +155,10 @@ def main_run(head, run=700, wf=CI, **kw):
 
 
 def skipped_main(head, mode, proof, run=700, wf=CI, **kw):
-    """A run of main that skipped its legs because of run `proof`."""
+    """A run of main that skipped its legs, the Pd leg too, because of run `proof`."""
     legs = [*lc.HEAVY_LEGS, *lc.LIGHT_LEGS] if wf == CI else UI_LEGS[1:]
     unexpanded = "matrix.name" if wf == CI else "GUI shell / ${{ matrix.os }}"
     extra = [(unexpanded, "skipped"), (lc.proof_name(mode, proof), kw.pop("record", "success"))]
-    if mode == lc.DOCUMENTS and wf == CI:
-        kw.setdefault(PD, "skipped")
     return main_run(head, run, wf, drop=legs, extra=extra, **kw)
 
 
@@ -173,7 +168,8 @@ def push(before, **over):
 
 
 def rows(work: pathlib.Path):
-    """label, repository, event, merge commit, api, workflow, (mode, run)."""
+    """label, repository, event, merge commit, api, workflow, (mode, run). A third
+    False: the run named has no green Pd leg."""
     full = ("", None)
     r = Repo(work / "r")
     head = r.commit({SRC: "int a = 2;\n"}, on=r.base)
@@ -267,6 +263,26 @@ def rows(work: pathlib.Path):
     yield one("a stack top tested on a branch that moved after it", full,
               a_run(top, r.tree(r.merge(below2, top))), sha=r.merge(r.base, top))
 
+    # --- the Pd leg at 64 bits, in a pull request's full run since 24 December ----
+    # A run without it still proves the rest, and main builds that one leg.
+    owed, old = ("same-tree", 500, False), {PD: "skipped"}
+    yield one("a full run from before the change: the Pd leg skipped", owed, a_run(head, tree, **old))
+    yield one("a full run without a Pd leg at all", owed, a_run(head, tree, drop=(PD,)))
+    yield one("a leg whose name only begins like the Pd leg's is another leg", owed,
+              a_run(head, tree, drop=(PD,), extra=[(PD + " again", "success")]))
+    yield one("a run started by hand, its Pd leg skipped", owed, a_run(head, tree, event="workflow_dispatch", **old))
+    yield one("an older run had the Pd leg, the newest full one has not", ("same-tree", 600, False),
+              ok, a_run(head, tree, run=600, **old))
+    yield one("the Pd leg failed", full, a_run(head, tree, conclusion="failure", **{PD: "failure", lc.GATE: "failure"}))
+    yield one("the Pd leg failed though the run says success", full, a_run(head, tree, **{PD: "failure"}))
+    yield one("the Pd leg was cancelled though the run says success", full, a_run(head, tree, **{PD: "cancelled"}))
+    yield one("the Pd leg ended with no conclusion", full, a_run(head, tree, **{PD: None}))
+    light = a_run(head, tree, drop=lc.HEAVY_LEGS)
+    yield one("the label given late: the newest run is still the light one", full, light)
+    yield one("the label given late, and the light run run again", full, dict(light, run_attempt=2))
+    yield one("the label given late, then a full run on the same head", ("same-tree", 600),
+              light, a_run(head, tree, run=600))
+
     # --- documents alone ---------------------------------------------------------
     def docs(label, want, files, *runs, base=r.base, wf=CI):
         m = r.merge(base, r.commit(files, on=base))
@@ -298,6 +314,19 @@ def rows(work: pathlib.Path):
                first, skipped_main(r.base, lc.SAME_TREE, 500))
     yield docs("documents after documents: the run named is the one that built", (by, 500), note,
                older, skipped_main(r.base, lc.DOCUMENTS, 500))
+    # Main leaves the Pd leg out after documents: one of the two runs before must have built it.
+    was = a_run(r.base, r.tree(r.base), **old)
+    yield docs("documents after a main that built the Pd leg its pull request's run lacked", (by, 500, False), note,
+               was, skipped_main(r.base, lc.SAME_TREE, 500, **{PD: "success"}))
+    yield docs("documents after documents after such a main", (by, 500, False), note,
+               was, skipped_main(r.base, lc.DOCUMENTS, 500))
+    yield docs("documents after a same-tree landing whose Pd leg nobody built", full, note,
+               was, skipped_main(r.base, lc.SAME_TREE, 500))
+    yield docs("documents after a main whose own Pd leg failed", full, note,
+               was, skipped_main(r.base, lc.SAME_TREE, 500, conclusion="failure", **{PD: "failure"}))
+    yield docs("documents after a main that rested on a run whose Pd leg is red now", full, note,
+               dict(a_run(r.base, r.tree(r.base), **{PD: "failure"}), conclusion="failure"),
+               skipped_main(r.base, lc.SAME_TREE, 500))
     yield docs("documents after a main that skipped its legs and said nothing", full, note,
                skipped_main(r.base, lc.SAME_TREE, 500, record="skipped"))
     yield docs("documents after a main whose gate did not pass", full, note,
@@ -349,22 +378,35 @@ def rows(work: pathlib.Path):
            Api(pr, green), CI, (by, 700))
 
 
-def command_line() -> list[tuple[str, bool]]:
-    """main() where nothing it needs is there: one empty mode, exit 0."""
-    keep, out = dict(os.environ), io.StringIO()
+def printed(work: pathlib.Path, run: dict | None = None) -> tuple[int, str]:
+    """main()'s exit code and lines for GITHUB_OUTPUT: with nothing it needs in the
+    environment, or with a decide() that finds `run` to have proved the tree."""
+    keep, argv, decide, out = dict(os.environ), sys.argv, ap.decide, io.StringIO()
     for k in ("GITHUB_EVENT_PATH", "GITHUB_EVENT_NAME", "GITHUB_SHA"):
         os.environ.pop(k, None)
-    argv, sys.argv = sys.argv, ["already_proven.py", CI]
+    if run:
+        (work / "event.json").write_text("{}", encoding="utf-8")
+        os.environ.update(GITHUB_EVENT_PATH=str(work / "event.json"), GITHUB_EVENT_NAME="push", GITHUB_SHA="f" * 40,
+                          GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID=str(OWN))
+        ap.decide = lambda *a: (lc.SAME_TREE, run, [])
+    sys.argv = ["already_proven.py", CI]
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            rc = ap.main()
+            return ap.main(), out.getvalue()
     finally:
-        sys.argv = argv
+        sys.argv, ap.decide = argv, decide
         os.environ.clear()
         os.environ.update(keep)
+
+
+def command_line(work: pathlib.Path) -> list[tuple[str, bool]]:
     names = [lc.proof_name(m, 12) for m in lc.PROOF_TEXT]
+    lines = "mode=same-tree\nrun=12\nproof=same tree as run 12\npd="
     return [
-        ("an error of the script itself is a full run", rc == 0 and out.getvalue() == "mode=\nrun=\nproof=\n"),
+        ("an error of the script itself is a full run", printed(work) == (0, "mode=\nrun=\nproof=\npd=\n")),
+        *((f"what plan reads when the Pd leg of the run named is {c}",
+           printed(work, {"databaseId": 12, "jobs": [{"name": PD, "conclusion": c}]}) == (0, f"{lines}{word}\n"))
+          for c, word in (("success", "proven"), ("skipped", ""))),
         ("the job's name is read back as it was written",
          [lc.recorded_proof({"jobs": [{"name": n, "conclusion": "success"}]}) for n in names]
          == [(m, 12) for m in lc.PROOF_TEXT]),
@@ -379,24 +421,26 @@ def main() -> int:
             api.repo = repo
             with contextlib.redirect_stderr(io.StringIO()):
                 mode, run, why = ap.decide(wf, REPO, OWN, event, ap.Git(repo.folder), api, sha)
-            good = (mode, run) == want and bool(mode or why)
+            got = (mode, run and run["databaseId"], bool(run) and lc.pd_passed(run))
+            want = (*want, wf == CI and bool(want[0]))[:3]      # ui.yml's runs have no Pd leg
+            good = got == want and bool(mode or why)
             ran, fails, skips = ran + 1, fails + (not good), skips + bool(mode)
             reason = "" if mode else " | " + "; ".join(why)
             print(f"  {'ok  ' if good else 'FAIL'}  {label}: {mode or 'everything runs'}"
-                  f"{f' (run {run})' if run else ''}" + ("" if good else f" (wanted {want}){reason}"))
+                  f"{f' (run {got[1]})' if run else ''}" + ("" if good else f" (got {got}, wanted {want}){reason}"))
             if "-v" in sys.argv:
                 print(f"            {reason}")
-    for label, good in command_line():
-        ran, fails = ran + 1, fails + (not good)
-        print(f"  {'ok  ' if good else 'FAIL'}  {label}")
+        for label, good in command_line(pathlib.Path(work)):
+            ran, fails = ran + 1, fails + (not good)
+            print(f"  {'ok  ' if good else 'FAIL'}  {label}")
     if ran < ROWS_AT_LEAST:
-        print(f"  FAIL  only {ran} rows ran; there were {ROWS_AT_LEAST} on 23 December")
+        print(f"  FAIL  only {ran} rows ran; there were {ROWS_AT_LEAST} on 24 December")
         fails += 1
     print(f"\n{'FAILED' if fails else 'PASS'} -- {ran} rows, {skips} of them skip legs, {fails} wrong")
     return 1 if fails else 0
 
 
-ROWS_AT_LEAST = 90
+ROWS_AT_LEAST = 109
 
 
 if __name__ == "__main__":

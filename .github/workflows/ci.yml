@@ -31,9 +31,10 @@
 # Python validators pass on the oldest and the newest Python we support.
 #
 # THE ONE CHECK TO READ is `gate`, the last job in this file. It needs every
-# other job and fails if any of them failed or was cancelled, so "gate is
-# SUCCESS" is the whole answer for a run -- not a count of green ticks, which
-# changes every time a leg is added, skipped or split.
+# other job and fails if any of them failed, was cancelled, or was skipped though
+# `plan` did not order it, so "gate is SUCCESS" is the whole answer for a run --
+# not a count of green ticks, which changes every time a leg is added, skipped or
+# split.
 #
 # WHAT A PULL REQUEST COSTS (since 2026-11-19, win). The account runs about 20
 # jobs at once, and one full run of this file is about 20 jobs, so every run
@@ -49,10 +50,11 @@
 #     with no new run;
 #   - MAIN DOES NOT REPEAT A PULL REQUEST'S RUN (since 2026-12-23). When a merge
 #     leaves main with exactly the tree the pull request's own run built, and
-#     every leg of that run passed, the heavy macOS legs included, main runs
-#     only the leg that runs nowhere else (`pd-double`) and the job "already
-#     proven", which names that run. .github/scripts/already_proven.py looks the
-#     proof up and says what it demands; without it everything runs.
+#     every leg of that run passed, the heavy macOS legs included, main builds
+#     nothing and runs the job "already proven", which names that run. (If only
+#     `pd-double` is missing there, main builds that one leg.)
+#     .github/scripts/already_proven.py looks the proof up and says what it
+#     demands; without it everything runs.
 
 name: adi_daw
 
@@ -139,9 +141,10 @@ jobs:
   # pushes to main and on dispatch, not on pull requests (LANES.md §2). A PR
   # still proves itself on a Mac through the three light macOS legs (the
   # validators, JUCE on, the GUI shell). A PR that must have the full gate gets
-  # the label `full-ci`. If a heavy leg goes red on main, the fix is win's and
-  # goes to the head of the queue. The matrices live here, as JSON, because a
-  # matrix `include` cannot be filtered by the event; it can only be computed.
+  # the label `full-ci`, and then `pd-double` runs beside the two (since
+  # 2026-12-24). If a heavy leg goes red on main, the fix is win's and goes to
+  # the head of the queue. The matrices live here, as JSON, because a matrix
+  # `include` cannot be filtered by the event; it can only be computed.
   #
   # Two more answers live here since 2026-11-19 (win), and every leg below reads
   # them by needing this job:
@@ -157,6 +160,9 @@ jobs:
   #     `== 'true'`). The build and strict lists are still written in full:
   #     a skipped job never expands its matrix, and an empty one would be an
   #     error, not a skip.
+  # And since 2026-12-24 `skips`, the jobs this run leaves out on purpose. The
+  # gate takes no other skip. `pd-double` asks this list; every other job keeps
+  # its own `if`, and validate_ci.py check [10] holds each of them against it.
   # ---------------------------------------------------------------------------
   plan:
     name: 'which legs run'
@@ -171,6 +177,7 @@ jobs:
       build: ${{ steps.legs.outputs.build }}
       strict: ${{ steps.legs.outputs.strict }}
       heavy: ${{ steps.legs.outputs.heavy }}
+      skips: ${{ steps.legs.outputs.skips }}
       code: ${{ steps.proof.outputs.mode && 'false' || steps.changes.outputs.code }}
       mode: ${{ steps.proof.outputs.mode }}
       run: ${{ steps.proof.outputs.run }}
@@ -229,11 +236,16 @@ jobs:
         id: legs
         env:
           FULL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          CODE: ${{ steps.changes.outputs.code }}
+          MODE: ${{ steps.proof.outputs.mode }}
+          PD: ${{ steps.proof.outputs.pd }}
         run: |
           set -euo pipefail
-          python3 - "$FULL" >> "$GITHUB_OUTPUT" <<'PY'
+          python3 - "$FULL" "$FORK" "$CODE" "$MODE" "$PD" >> "$GITHUB_OUTPUT" <<'PY'
           import json, sys
-          full = sys.argv[1] == "true"
+          full, fork = sys.argv[1] == "true", sys.argv[2] == "true"
+          code, mode, pd = sys.argv[3:]
           # Both macOS slices are compiled, so blob.hpp's static_asserts are
           # evaluated for arm64 and for the x86_64 ABI in one job. Only the native
           # slice can be executed on an arm64 runner; the Linux legs cover x86_64
@@ -268,6 +280,24 @@ jobs:
           print("build=" + json.dumps(b))
           print("strict=" + json.dumps(s))
           print("heavy=" + json.dumps(full))
+
+          # What this run leaves out on purpose. The first three may run on a
+          # machine of the project's own, so a fork gets none of them.
+          own = ["build", "strict", "juce"]
+          legs = own + ["abi-ilp32", "abi-big-endian", "provenance", "fuzz", "asan-new-forms", "sanitizers"]
+          checks = ["research-assets", "validators"]
+          skips = set() if mode else {"already-proven"}
+          if mode or code == "false":
+              skips.update(legs)
+          if mode == "same-tree":
+              skips.update(checks)
+          if fork:
+              skips.update(own + checks)
+          # The Pd leg belongs to a full run that builds code. Main leaves it out after
+          # documents alone, and when the run that proved its tree had it (pd=proven).
+          if (mode == "documents" or pd == "proven") if mode else (not full or code == "false"):
+              skips.add("pd-double")
+          print("skips=" + json.dumps(sorted(skips)))
           PY
 
   research-assets:
@@ -1621,22 +1651,23 @@ jobs:
   # until someone built the 64-bit mode by hand -- which is how its 19 failing
   # suites were found the first time.
   #
-  # It is the one leg main runs even when the pull request's run proved the
-  # tree (`plan`'s mode same-tree): no pull request ever ran it. After a change
-  # of documents alone (mode documents) it has nothing new to build.
-  #
-  # MAIN AND DISPATCH ONLY, never a pull request: one Linux leg after the
-  # merge, the same bargain as the heavy macOS legs (see `plan`), so a pull
-  # request does not pay for it. If it goes red on main, the fix is win's and
-  # goes to the head of the queue. Linux and gcc because it is the cheapest
-  # runner; the configuration is the property under test, and the other
+  # IT RUNS WHERE THE HEAVY macOS LEGS RUN (see `plan`): on main, on a dispatch,
+  # and since 2026-12-24 in a pull request with the label full-ci, never in the
+  # light run of an ordinary push. Until then it ran on main alone, after every
+  # merge, and the next landing waited 28 to 41 minutes for it; beside legs that
+  # take an hour it costs no waiting. Main leaves it out when the pull request's
+  # run proved the tree and this leg passed there; when that run has no green
+  # one, main builds it, though it leaves out the rest. After a change of
+  # documents alone it has nothing new to build. If it goes red on main, the fix
+  # is win's and goes to the head of the queue. Linux and gcc because it is the
+  # cheapest runner; the configuration is the property under test, and the other
   # compilers prove the code at 32 on every pull request.
   # ---------------------------------------------------------------------------
   pd-double:
     name: 'Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc'
     runs-on: ubuntu-latest
     needs: plan
-    if: github.event_name != 'pull_request' && needs.plan.outputs.mode != 'documents'
+    if: ${{ !contains(needs.plan.outputs.skips, 'pd-double') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -1711,10 +1742,10 @@ jobs:
   # wrong question: a Markdown-only run skips most legs on purpose, every new or
   # split leg moves the number, and a leg that never started is not counted as
   # anything. This job needs EVERY other job and fails if any of them failed or
-  # was cancelled. A skip is fine, because every skip in this file is a decision
-  # (plan's answers), never an accident. `always()` is what makes it run when a
-  # need failed: without it a failed leg would skip the gate, and a skipped gate
-  # reads as nothing at all.
+  # was cancelled, or was skipped without `plan` having ordered it (`skips`): a
+  # skip in this file is a decision, never an accident. `always()` is what makes
+  # it run when a need failed: without it a failed leg would skip the gate, and a
+  # skipped gate reads as nothing at all.
   #
   # Not on a draft. There every job skipped on purpose, and a SUCCESS here
   # would say that a draft nobody built is ready to land.
@@ -1723,8 +1754,8 @@ jobs:
   # and why, in the run's summary and in its log. #951 landed with a green gate
   # and without the two heavy macOS legs, and turned main red in both.
   #
-  # A new job goes into `needs:` below; validate_ci.py check [5] fails until it
-  # does.
+  # A new job goes into `needs:` below, and into `skips` in `plan` if it can be
+  # left out; validate_ci.py checks [5] and [10] fail until it does.
   # ---------------------------------------------------------------------------
   gate:
     name: gate
@@ -1740,29 +1771,30 @@ jobs:
           python3 - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS"])
+          plan = needs["plan"].get("outputs") or {}
+          ordered = json.loads(plan.get("skips") or "[]")
           bad = 0
           for job, out in sorted(needs.items()):
               result = out.get("result", "")
-              # success and skipped pass; failure and cancelled do not. A
-              # cancelled leg proved nothing, whatever cancelled it.
-              if result in ("success", "skipped"):
+              # success passes, and so does a skip that `plan` ordered. Any other
+              # skip, a failure and a cancellation do not: such a leg proved
+              # nothing, whatever stopped it.
+              if result == "success" or (result == "skipped" and job in ordered):
                   print(f"ok    {job}: {result}")
               else:
-                  print(f"::error::{job}: {result}")
+                  print(f"::error::{job}: {result}" + (", and plan did not order it" if result == "skipped" else ""))
                   bad += 1
           print(f"{len(needs)} jobs, {bad} not passed")
 
           # What this answer covers, in words.
-          plan = needs["plan"].get("outputs") or {}
           mode, proof = plan.get("mode") or "", plan.get("proof") or ""
           ran = lambda job: needs[job].get("result") != "skipped"
           warn = ""
-          if mode and needs["already-proven"].get("result") != "success":
-              print("::error::the legs were skipped and no job recorded why")
-              bad += 1
-          if mode == "same-tree":
+          if mode == "same-tree" and ran("pd-double"):
               said = (f"Every leg but one was left out: already proven, {proof}. "
-                      "This run built only the Pd leg at 64 bits, which runs on main alone.")
+                      "This run built only the Pd leg at 64 bits, which that run did not have.")
+          elif mode == "same-tree":
+              said = f"Every leg was left out: already proven, {proof}."
           elif mode:
               said = f"No leg was built: already proven, {proof}. The validators ran."
           elif plan.get("code") == "false":
@@ -1773,11 +1805,11 @@ jobs:
                              "job that plans them failed. This gate does not say that the change builds.")
           elif plan.get("heavy") != "true":
               warn = said = ("THE TWO HEAVY macOS LEGS DID NOT RUN (the universal build and the apple "
-                             "clang sweep): the pull request did not carry the label full-ci when this "
-                             "run started. This gate is not enough to land on. Give the label, then "
-                             "push an empty commit.")
+                             "clang sweep), nor the Pd leg at 64 bits: the pull request did not carry "
+                             "the label full-ci when this run started. This gate is not enough to land "
+                             "on. Give the label, then push an empty commit.")
           else:
-              said = "Every leg was asked for, the two heavy macOS legs included."
+              said = "Every leg was asked for, the two heavy macOS legs and the Pd leg at 64 bits included."
           verdict = f"NOT PASSED ({bad} of the jobs above)" if bad else "passed"
           print(f"gate {verdict}. {said}")
           if warn:

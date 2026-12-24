@@ -31,6 +31,13 @@ see a step inside a green job that asked for the event and skipped itself, so
 such a step would run neither there nor on main. Which event started the run may
 be asked only in a job's own `if:`, in `concurrency`, and in the first job.
 
+Check 10 is of 24 December: the gate passes a skipped job only when the first
+job ordered that skip (its output `skips`), and every other job still decides by
+its own `if:`. The two must say the same, or an ordinary run turns red, or a job
+skipped by accident passes. So every kind of run in KINDS is played through: the
+conditions are worked out as GitHub does, the first job's script and the gate's
+own run on the answers, and the gate must pass that run and no other.
+
 WHAT CHECK 6 CANNOT SEE. It reads the CMake files as text; it does not run
 CMake. So:
 
@@ -59,11 +66,15 @@ the definition of done. Indentation parsing is enough for the questions asked.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import pathlib
 import re
 import shlex
 import sys
+import textwrap
 
 HERE = pathlib.Path(__file__).resolve().parent
 ADI = HERE.parent
@@ -680,6 +691,126 @@ def stray_tests(tree: Tree) -> dict[str, str]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Check 10: every kind of run, which jobs it skips, and what its gate says
+# ---------------------------------------------------------------------------
+
+PR = {"github.event_name": "pull_request", "github.event.pull_request.head.repo.full_name": "a/adi"}
+LABEL = {"github.event.pull_request.labels.*.name": ["another", "full-ci"]}
+FORK = {"github.event.pull_request.head.repo.full_name": "b/adi"}
+PUSH, HAND = {"github.event_name": "push"}, {"github.event_name": "workflow_dispatch"}
+CODE, DOCS = {"steps.changes.outputs.code": "true"}, {"steps.changes.outputs.code": "false"}
+SAME, SINCE = {"steps.proof.outputs.mode": "same-tree"}, {"steps.proof.outputs.mode": "documents"}
+PROVEN = {"steps.proof.outputs.pd": "proven"}
+
+OWN = {"build", "strict", "juce"}       # may run on a machine of the project's own: never for a fork
+LEGS = OWN | {"abi-ilp32", "abi-big-endian", "provenance", "fuzz", "asan-new-forms", "sanitizers"}
+CHECKS, PD, RECORD = {"research-assets", "validators"}, {"pd-double"}, {"already-proven"}
+
+# What is known when a run starts, the jobs it skips, and words of its gate. None: no gate at all.
+KINDS = (
+    ("a draft", {**PR, "github.event.pull_request.draft": True}, None, ""),
+    ("an ordinary push to a pull request", {**PR, **CODE}, PD | RECORD, "nor the Pd leg at 64 bits"),
+    ("a pull request's full run", {**PR, **LABEL, **CODE}, RECORD, "the Pd leg at 64 bits included"),
+    ("a pull request of documents alone", {**PR, **DOCS}, LEGS | PD | RECORD, "documents alone"),
+    ("the same with the label full-ci", {**PR, **LABEL, **DOCS}, LEGS | PD | RECORD, "documents alone"),
+    ("a fork's pull request", {**PR, **FORK, **CODE}, OWN | CHECKS | PD | RECORD, "THE BUILD LEGS DID NOT RUN"),
+    ("the same with the label full-ci", {**PR, **FORK, **LABEL, **CODE}, OWN | CHECKS | RECORD,
+     "THE BUILD LEGS DID NOT RUN"),
+    ("a fork's pull request of documents", {**PR, **FORK, **DOCS}, LEGS | CHECKS | PD | RECORD, "documents alone"),
+    ("a run started by hand", {**HAND, **CODE}, RECORD, "the Pd leg at 64 bits included"),
+    ("main in full", {**PUSH, **CODE}, RECORD, "the Pd leg at 64 bits included"),
+    ("main, its tree proven, the Pd leg too", {**PUSH, **CODE, **SAME, **PROVEN}, LEGS | CHECKS | PD,
+     "Every leg was left out"),
+    ("main, its tree proven by a run without the Pd leg", {**PUSH, **CODE, **SAME}, LEGS | CHECKS,
+     "built only the Pd leg at 64 bits"),
+    ("main after documents alone", {**PUSH, **CODE, **SINCE, **PROVEN}, LEGS | PD, "No leg was built"),
+    ("the same since a run without the Pd leg", {**PUSH, **CODE, **SINCE}, LEGS | PD, "No leg was built"),
+    ("main when the scripts of plan gave no answer", PUSH, RECORD, "the Pd leg at 64 bits included"),
+)
+
+
+def expression(text: str, facts: dict):
+    """The value of a GitHub expression, put into Python: names, 'text', ( ) && ||
+    ! == != and the two functions below. A name `facts` does not hold is empty, as
+    there. What Python would read another way, or this does not know, raises."""
+    put = {"&&": " and ", "||": " or ", "!": " not ", **{t: t for t in ("==", "!=", "(", ")", ",")}}
+    calls = {"contains": lambda where, what: what in where, "always": lambda: True}
+    text = re.sub(r"^\$\{\{(.*)\}\}$", r"\1", text.strip())
+    out = []
+    for tok in re.findall(r"'[^']*'|&&|\|\||[=!]=|[A-Za-z_][\w.*-]*|\S", text):
+        if tok not in put and tok not in calls and not re.match(r"[A-Za-z_]|'.*'$", tok):
+            raise ValueError(f"{text!r}: {tok!r} is not understood here")
+        out.append(put.get(tok) or (tok if tok in calls or tok[0] == "'" else repr(facts.get(tok, ""))))
+    if re.search(r"!\s*[\w.]+\s*[=!]=", text) or set(re.findall(r"(\w+)\s*\(", text)) - set(calls):
+        raise ValueError(f"{text!r}: a ! before a comparison, or a function, is not understood here")
+    return eval("".join(out), {"__builtins__": {}, **calls})
+
+
+def inline_python(step: str, env: dict[str, str]) -> tuple[int, str]:
+    """Run the Python a step holds between <<'PY' and PY, with the arguments it
+    is given: (exit code, what it printed)."""
+    m = re.search(r"python3 -([^\n]*)<<'PY'\n(.*?)\n {10}PY$", step, re.M | re.S)
+    argv, keep, out = sys.argv, dict(os.environ), io.StringIO()
+    sys.argv = ["-", *(env.get(n, "") for n in re.findall(r'"\$(\w+)"', m.group(1).split(">>")[0]))]
+    os.environ.update(env)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            exec(compile(textwrap.dedent(m.group(2)), "a step of ci.yml", "exec"), {"__name__": "__main__"})
+        return 0, out.getvalue()
+    except SystemExit as e:
+        return int(e.code or 0), out.getvalue()
+    finally:
+        sys.argv = argv
+        os.environ.clear()
+        os.environ.update(keep)
+
+
+def played_kinds(jobs: dict, blocks: dict[str, str]) -> list[str]:
+    """What is wrong with the skips and the gate of each kind of run."""
+    wrong: list[str] = []
+    asks = {j: (re.findall(r"^    if: (.+)$", b, re.M) or ["always()"])[0] for j, b in blocks.items()}
+    decide = "\n".join(next(lines for name, lines in jobs["plan"] if name == "Decide"))
+    gate = "\n".join(jobs["gate"][-1][1])
+
+    def answers(keys: str, block: str, facts: dict) -> dict[str, str]:
+        got = {k: expression(v, facts) for k, v in re.findall(rf"^{keys}: (\$\{{\{{.*)$", block, re.M)}
+        return {k: str(v).lower() if isinstance(v, bool) else v for k, v in got.items()}
+
+    for kind, known, skipped, words in KINDS:
+        facts = {"github.repository": "a/adi", **known}
+        starts = [bool(expression(asks[j], facts)) for j in ("plan", "gate")]
+        if starts != [skipped is not None] * 2:
+            wrong.append(f"{kind}: the first job and the gate must both run, or on a draft neither")
+        if skipped is None or not starts[0]:
+            continue
+        said = inline_python(decide, answers(r" {10}([A-Z]+)", decide, facts))[1]
+        facts.update({"steps.legs.outputs." + k: v for k, v in (l.split("=", 1) for l in said.splitlines())})
+        plan = answers(r" {6}(\w+)", blocks["plan"], facts)
+        facts.update({"needs.plan.outputs." + k: v for k, v in plan.items()})
+        ends = {j: "success" if expression(a, facts) else "skipped" for j, a in asks.items() if j != "gate"}
+        got, ordered = {j for j in ends if ends[j] == "skipped"}, set(json.loads(plan.get("skips") or "[]"))
+        if got != skipped:
+            wrong.append(f"{kind}: it skips {sorted(got)}, and should skip {sorted(skipped)}")
+        if got != ordered:
+            wrong.append(f"{kind}: plan's `skips` and the jobs' own `if:` differ on {sorted(got ^ ordered)}")
+
+        def verdict(results: dict, **other: str) -> tuple[int, str]:
+            needs = {j: {"result": r, "outputs": {**plan, **other} if j == "plan" else {}} for j, r in results.items()}
+            return inline_python(gate, {"NEEDS": json.dumps(needs), "GITHUB_STEP_SUMMARY": os.devnull})
+
+        code, said = verdict(ends)
+        if code or words not in said:
+            wrong.append(f"{kind}: the gate exits {code}, and must pass and say {words!r}: {said.splitlines()[-1:]}")
+        passes = [f"{j} {r}" for j in ends for r in ("skipped", "failure", "cancelled")
+                  if r != ends[j] and verdict({**ends, j: r})[0] == 0]
+        if verdict(ends, skips="")[0] == 0:
+            passes.append("skips that plan did not order")
+        if passes:
+            wrong.append(f"{kind}: the gate passes with {', '.join(passes)}")
+    return wrong
+
+
 def main() -> int:
     if not CI.exists():
         print(f"not found: {CI}")
@@ -972,6 +1103,16 @@ def main() -> int:
                             f"make it a job with an if: of its own, or decide it in the first job")
     if len(problems) == before:
         oks.append("no step of a leg asks which event started the run")
+
+    # --- 10. the gate takes the skips that were ordered, and no other -------
+    print("[10] in every kind of run the gate passes the skips the first job ordered, and no other")
+    try:
+        wrong = played_kinds(jobs, {m.group(1): b for b in blocks if (m := JOB.match("  " + b.lstrip().split("\n")[0]))})
+    except Exception as e:      # the two scripts and the conditions are written in a way it does not read
+        wrong = [f"check [10] cannot read ci.yml: {type(e).__name__}: {e}"]
+    problems += wrong
+    if not wrong:
+        oks.append(f"{len(KINDS)} kinds of run: each skips what it should, and its gate passes that and no other skip")
 
     for o in oks:
         print(f"  ok    {o}")

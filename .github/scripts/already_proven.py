@@ -13,18 +13,21 @@ WHY. Main built every landing a second time. For 18 of the 19 pushes before
 had built and tested an hour earlier. The repeat cost hours for each landing
 and half of the scarce hosted Macs, and it could find nothing new.
 
-Prints three lines for GITHUB_OUTPUT, and says why on stderr:
+Prints four lines for GITHUB_OUTPUT, and says why on stderr:
 
     mode=   empty: everything runs, as before
             same-tree: the pull request's own run built and tested the very
                 tree main now has, every leg, the heavy macOS legs included.
-                Main runs only what runs on main alone (the Pd leg at 64 bits)
+                Main builds nothing, or the one leg `pd` says is owed
             documents: since a run that built everything, only documents no
                 leg reads have changed. Main runs the validators, which read
                 documents, and no leg
     run=    the id of the run that did the work
     proof=  the words for the name of the job "already proven: ...", which
             land_checks.py reads back and land_read.py checks again
+    pd=     proven: the Pd leg at 64 bits passed in that run too. Empty: it was
+            skipped there or is missing, as in every pull request's run from
+            before 24 December, and in the mode same-tree main builds it itself
 
 THE PROOF IS LOOKED UP, NEVER ASSUMED. Every condition below must be read and
 hold; a doubt, an answer that is missing, or an error of this script itself
@@ -41,7 +44,8 @@ gives an empty mode, which is a full run.
                 run behind a newer red one proves nothing.
              3. every leg of it passed (land_checks.not_everything). A leg
                 skipped, for want of the label full-ci for example, is not
-                passed, though the gate is green.
+                passed, though the gate is green. The Pd leg alone may be
+                skipped or missing: the run proves the rest, and `pd` is empty.
              4. IT BUILT THIS TREE. A pull request's run does not build the
                 pull request's head: GitHub checks out the head merged into its
                 base as that was when the run started. So the run itself writes
@@ -53,7 +57,9 @@ gives an empty mode, which is a full run.
                 has ended and succeeded, and either every leg of it passed or
                 it carries an "already proven" job of its own. That job's run
                 is then the one named here, so a name always leads to a run
-                that built everything.
+                that built everything. Main does not build the Pd leg after
+                documents, so where that job says same-tree the leg must be
+                green in one of the two runs.
              2. every file that differs between that run's commit and this one
                 is one this workflow does not watch, or a document no leg reads
                 (land_checks.is_document and markdown_only.sh, both). A run
@@ -209,7 +215,7 @@ def one_merge(event: dict, git, sha: str) -> tuple[str, str]:
     return parents[0], parents[1]
 
 
-def same_tree(wf_file: str, repo: str, own_run: int, git, api, sha: str, head: str) -> int:
+def same_tree(wf_file: str, repo: str, own_run: int, git, api, sha: str, head: str) -> dict:
     wf_name, plan_job, _ = WORKFLOWS[wf_file]
     tree = git.tree(sha)
     if tree != git.tree(head):
@@ -222,17 +228,18 @@ def same_tree(wf_file: str, repo: str, own_run: int, git, api, sha: str, head: s
         raise Full(f"{says} belongs to a fork")
     if run.get("event") not in OWN_RUNS:
         raise Full(f"{says} is a {run.get('event')} run")
-    against = lc.not_everything(whole(api, run, wf_name), wf_name)
+    seen = whole(api, run, wf_name)
+    against = lc.not_everything(seen, wf_name)
     if against:
         raise Full(f"{says}: " + "; ".join(against[:4]))
     trees = api.tested_trees(run, plan_job)
     if trees != {tree}:
         raise Full(f"{says} tested {', '.join(sorted(trees)) or 'a tree it did not write down'}, "
                    f"and main's tree is {tree}")
-    return run["id"]
+    return seen
 
 
-def only_documents(wf_file: str, own_run: int, git, api, sha: str) -> int:
+def only_documents(wf_file: str, own_run: int, git, api, sha: str) -> dict:
     wf_name, _, paths = WORKFLOWS[wf_file]
     run = newest_before(api.runs(wf_file, branch="main", event="push"), wf_file, own_run)
     if run is None or run.get("event") != "push" or run.get("head_branch") != "main":
@@ -240,7 +247,7 @@ def only_documents(wf_file: str, own_run: int, git, api, sha: str) -> int:
     says = f"main's run before this one, {run['id']} on {run['head_sha'][:9]},"
     seen = whole(api, run, wf_name)
     against = lc.not_everything(seen, wf_name)
-    proven = run["id"]
+    proven, excuse = run["id"], None
     if against:
         # It may itself have skipped its legs; then it names the run that did not.
         excuse = lc.recorded_proof(seen)
@@ -265,17 +272,21 @@ def only_documents(wf_file: str, own_run: int, git, api, sha: str) -> int:
     since = api.get(f"compare/{named['head_sha']}...{sha}")
     if since.get("status") not in ("ahead", "identical"):
         raise Full(f"{says} is not behind main: GitHub says {since.get('status')}")
-    against = lc.proof_problems(lc.DOCUMENTS, whole(api, named, wf_name), wf_name,
-                                land_read.compare_files(since))
+    proof = whole(api, named, wf_name)
+    against = lc.proof_problems(lc.DOCUMENTS, proof, wf_name, land_read.compare_files(since))
     if against:
         raise Full(f"{says} does not hold for land_read.py: " + "; ".join(against[:4]))
-    return proven
+    if (wf_name == lc.GATE_WORKFLOW and excuse and excuse[0] == lc.SAME_TREE
+            and not (lc.pd_passed(proof) or lc.pd_passed(seen))):
+        raise Full(f"{lc.PD_LEG!r} is green neither in main's run before this one nor in the run it names")
+    return proof
 
 
 def decide(wf_file: str, repo: str, own_run: int, event: dict, git, api,
-           sha: str) -> tuple[str, int | None, list[str]]:
-    """(mode, the run that proved it, why). mode '' is a full run, and then
-    `why` says what was missing for each of the two ways round it."""
+           sha: str) -> tuple[str, dict | None, list[str]]:
+    """(mode, the run that proved it as land_checks.py reads one, why). mode ''
+    is a full run, and then `why` says what was missing for each of the two ways
+    round it."""
     try:
         _, head = one_merge(event, git, sha)
     except Full as e:
@@ -308,9 +319,11 @@ def main() -> int:
         mode, run, why = "", None, [f"{type(e).__name__}: {e}"]
     for w in why:
         print(f"not proven: {w}", file=sys.stderr)
-    proof = f"{lc.PROOF_TEXT[mode]} {run}" if mode else ""
+    number = run["databaseId"] if mode else ""
+    proof = f"{lc.PROOF_TEXT[mode]} {number}" if mode else ""
+    pd = "proven" if mode and lc.pd_passed(run) else ""
     print(f"already proven: {proof}" if mode else "everything runs", file=sys.stderr)
-    print(f"mode={mode}\nrun={run or ''}\nproof={proof}")
+    print(f"mode={mode}\nrun={number}\nproof={proof}\npd={pd}")
     return 0
 
 
