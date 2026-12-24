@@ -22,8 +22,9 @@ said so:
      NOT_SELECTED below with its reason;
   7  a ctest step fails when its filter finds no test, and a filtered step
      counts what it found;
-  8  the steps after a red test step still run, the landing tools' own tests
-     run, and a change to those tools or to the parity sheets starts the run.
+  8  the steps after a red test step still run, every job of both workflows has
+     a time limit, the landing tools' own tests run, and a change to those tools
+     or to the parity sheets starts the run.
 
 Check 9 is the second look of 23 December: main skips its legs when a pull
 request's run passed every JOB (.github/scripts/already_proven.py). It cannot
@@ -1052,10 +1053,12 @@ def main() -> int:
         if txt is not None and not re.search(r"^        id: build\s*$", txt, re.M):
             problems.append(f"job '{job}' step '{step}' must carry id: build -- the steps after "
                             f"the suites read its outcome")
-    strict_block = next((b for b in blocks if re.match(r"\s*strict:", b)), "")
-    if not re.search(r"^    timeout-minutes: \d+", strict_block, re.M):
-        problems.append("job 'strict' has no timeout-minutes of its own -- a hang would hold "
-                        "the runner for six hours")
+    for wf in STANDING:
+        for b in re.split(r"^  (?=[A-Za-z0-9_-]+:\s*$)", wf.read_text(encoding="utf-8").split("\njobs:\n", 1)[-1],
+                          flags=re.M)[1:]:
+            if not re.search(r"^    timeout-minutes: \d+", b, re.M):
+                problems.append(f"{wf.name}: job '{b.split(':')[0]}' has no timeout-minutes of its own -- "
+                                f"a hang would hold the runner for six hours")
     # The two test steps of the juce job that were new on 30 November stand
     # after every other step of that job, so that a red one hides nothing.
     juce_steps = [name for name, _ in jobs.get("juce", [])]

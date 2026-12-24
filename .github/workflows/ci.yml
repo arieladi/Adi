@@ -163,10 +163,16 @@ jobs:
   # And since 2026-12-24 `skips`, the jobs this run leaves out on purpose. The
   # gate takes no other skip. `pd-double` asks this list; every other job keeps
   # its own `if`, and validate_ci.py check [10] holds each of them against it.
+  #
+  # EVERY JOB HAS ITS OWN TIME LIMIT since 2026-12-24 (validate_ci.py check [8]):
+  # without one a hang holds the runner for GitHub's six hours. Each is about
+  # twice the job's longest run of 22 to 24 December, in minutes, the short ones
+  # far more. No job keeps a cache, so those runs had to fetch everything too.
   # ---------------------------------------------------------------------------
   plan:
     name: 'which legs run'
     runs-on: ubuntu-latest
+    timeout-minutes: 15   # the longest took 0.7
     if: ${{ !github.event.pull_request.draft }}
     # already_proven.py reads the runs of a commit and their notices.
     permissions:
@@ -303,6 +309,7 @@ jobs:
   research-assets:
     name: Windows research acceptance fixtures
     runs-on: ${{ vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]') || 'windows-latest' }}
+    timeout-minutes: 15   # the longest took 0.8
     needs: plan
     if: needs.plan.outputs.mode != 'same-tree' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     steps:
@@ -318,6 +325,7 @@ jobs:
   validators:
     name: validators (py${{ matrix.python }} · ${{ matrix.os }})
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_LIGHT == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
+    timeout-minutes: 15   # the longest took 0.5
     # They run for every change, documents included, but not again on a main
     # whose very tree they passed in the pull request's run. Only `plan` knows
     # that, so since 2026-12-23 they wait the few seconds it takes.
@@ -385,6 +393,7 @@ jobs:
     # Two switches for the self-hosted Mac: MAC_LIGHT sends it the light macOS jobs (validators, JUCE on);
     # MAC_RUNNER_HEAVY sends it the big builds (this job and strict), which need far more disk. The GUI shell in ui.yml has its own switch, MAC_GUI.
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_RUNNER_HEAVY == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
+    timeout-minutes: 160   # the longest took 78 (Windows)
     needs: plan
     # Skipped for a pull request of Markdown no leg reads (plan's `code` is 'false').
     if: needs.plan.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -525,7 +534,9 @@ jobs:
       #                   midi_clips 241 s, mixer past 600 s) and the step
       #                   stood at 42 minutes with the mixer suite cut off;
       #                   healthy work at that pace needs the hour. The mixer
-      #                   suite's own TIMEOUT is 1200 for the same reason.
+      #                   suite's own TIMEOUT is 1200 for the same reason, and
+      #                   that of adi_history_retention_fuzz_tests 1500 since
+      #                   29 November (CMakeLists.txt, DF-E110).
       #                   60 became 90 on 2026-11-08 (win): with 168 suites the
       #                   Windows Debug leg stood at 60 minutes with ten suites
       #                   still to run (#465), every one of them passing, and the
@@ -641,6 +652,7 @@ jobs:
   abi-ilp32:
     name: 'ubuntu i386 · gcc · ILP32 (32-bit size_t)'
     runs-on: ubuntu-latest
+    timeout-minutes: 20   # the longest took 6
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
     if: needs.plan.outputs.code != 'false'
@@ -680,6 +692,7 @@ jobs:
   abi-big-endian:
     name: 'big-endian guard actually fires (s390x)'
     runs-on: ubuntu-latest
+    timeout-minutes: 20   # the longest took 1.3
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
     if: needs.plan.outputs.code != 'false'
@@ -885,6 +898,7 @@ jobs:
   provenance:
     name: 'dependency provenance'
     runs-on: ubuntu-latest
+    timeout-minutes: 15   # the longest took 0.7
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
     if: needs.plan.outputs.code != 'false'
@@ -959,6 +973,7 @@ jobs:
   fuzz:
     name: 'fuzz StreamReader (clang · ASan + UBSan)'
     runs-on: ubuntu-latest
+    timeout-minutes: 20   # the longest took 5.5
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
     if: needs.plan.outputs.code != 'false'
@@ -1082,6 +1097,7 @@ jobs:
   asan-new-forms:
     name: 'operator new suites (gcc · ASan)'
     runs-on: ubuntu-latest
+    timeout-minutes: 60   # the longest took 16
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
     if: needs.plan.outputs.code != 'false'
@@ -1187,6 +1203,7 @@ jobs:
   sanitizers:
     name: 'sanitizer suites (clang · ASan + UBSan)'
     runs-on: ubuntu-latest
+    timeout-minutes: 75   # the longest took 22
     needs: plan
     if: needs.plan.outputs.code != 'false'
     steps:
@@ -1232,6 +1249,7 @@ jobs:
   juce:
     name: 'JUCE on · ${{ matrix.name }}'
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_LIGHT == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
+    timeout-minutes: 130   # the longest took 63 (Windows)
     # needs plan only for its answers: not on a draft, not for Markdown alone
     needs: plan
     if: needs.plan.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -1666,6 +1684,7 @@ jobs:
   pd-double:
     name: 'Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc'
     runs-on: ubuntu-latest
+    timeout-minutes: 100   # the longest took 46
     needs: plan
     if: ${{ !contains(needs.plan.outputs.skips, 'pd-double') }}
     steps:
@@ -1724,6 +1743,7 @@ jobs:
   already-proven:
     name: 'already proven: ${{ needs.plan.outputs.proof }}'
     runs-on: ubuntu-latest
+    timeout-minutes: 10   # the longest took 0.1
     needs: plan
     if: needs.plan.outputs.mode != ''
     steps:
@@ -1760,6 +1780,7 @@ jobs:
   gate:
     name: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10   # the longest took 0.1
     needs: [plan, research-assets, validators, build, abi-ilp32, abi-big-endian, strict, provenance, fuzz, asan-new-forms, sanitizers, juce, pd-double, already-proven]
     if: ${{ always() && !github.event.pull_request.draft }}
     steps:
