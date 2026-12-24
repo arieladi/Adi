@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_edit_ops.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/clip_modulation.hpp"
@@ -348,8 +349,8 @@ std::optional<Payload> replayedLoop(const Payload& stored,const Payload& expecte
                                    const Payload& region) {
     try {
         if(!stored.is_string() || !expected.is_string())return std::nullopt;
-        const auto now=Payload::parse(stored.get_ref<const std::string&>());
-        const auto left=Payload::parse(expected.get_ref<const std::string&>());
+        const auto now=json_reader::parse(stored.get_ref<const std::string&>());
+        const auto left=json_reader::parse(expected.get_ref<const std::string&>());
         if(!now.is_object() || !left.is_object() || !now.at("on").is_boolean() ||
            detail::signedInteger(now.at("start"))!=detail::signedInteger(left.at("start")) ||
            detail::signedInteger(now.at("end"))!=detail::signedInteger(left.at("end")))
@@ -370,7 +371,7 @@ bool arrangerApply(OpContext& context,const Payload& payload,std::string& error)
             const auto& after=change.at("after");
             Payload region;
             if (after.is_string()) {
-                region = Payload::parse(after.get_ref<const std::string&>());
+                region = json_reader::parse(after.get_ref<const std::string&>());
                 const auto start=detail::signedInteger(region.at("start")),end=detail::signedInteger(region.at("end"));
                 if(!region.at("on").is_boolean() || start<0 || end<=start)
                     throw std::runtime_error("captured loop is invalid");
@@ -382,7 +383,7 @@ bool arrangerApply(OpContext& context,const Payload& payload,std::string& error)
             } else {
                 if (before != expected) throw std::runtime_error("loop changed after edit preparation");
                 const bool storedSwitch = before.is_string() &&
-                    Payload::parse(before.get_ref<const std::string&>()).at("on").get<bool>();
+                    json_reader::parse(before.get_ref<const std::string&>()).at("on").get<bool>();
                 if (region.at("on").get<bool>() != storedSwitch)
                     throw std::runtime_error("A time edit cannot change the Loop switch. Use transport.setLoopEnabled.");
             }

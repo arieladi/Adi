@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/track_audio_input.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/curves.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -929,8 +930,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                     throw std::runtime_error("sample state is missing or too large");
                 const auto bytes=store.getStateBlob(node.stateHash);
                 if(!bytes || bytes->empty() || bytes->size()>40u*1024u*1024u)throw std::runtime_error("sample state is missing or too large");
-                const auto* first=reinterpret_cast<const std::uint8_t*>(bytes->data());
-                const auto value=Payload::from_cbor(first,first+bytes->size());const auto info=device::inspectBuiltinSample(value);
+                const auto value=json_reader::fromCbor(*bytes);const auto info=device::inspectBuiltinSample(value);
                 if(info.uid!=slots.getColumn(3).getString())throw std::runtime_error("sample state device UID differs");
                 node.uid=info.uid;node.empty=info.empty;node.mediaHash=info.mediaHash;node.hasDerivedState=!info.empty && value.contains("derived");
                 if (node.hasDerivedState && info.uid == "org.adidaw.builtin.color-cab")

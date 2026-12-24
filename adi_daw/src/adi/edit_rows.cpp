@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/edit_rows.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/auto_filter_scale.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_property_ops.hpp"
@@ -379,7 +380,7 @@ std::optional<Payload> parseLoopData(const Payload& row) {
     if (!isLoopRow(row) || !row.contains("data") || !row.at("data").is_binary()) return std::nullopt;
     const auto& bytes = row.at("data").get_binary();
     try {
-        auto region = Payload::parse(bytes.begin(), bytes.end(), nullptr, false);
+        auto region = json_reader::parseOrDiscard({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
         if (!region.is_object() || region.contains("on") ||
             !region.contains("start") || !region.contains("end"))
             return std::nullopt;

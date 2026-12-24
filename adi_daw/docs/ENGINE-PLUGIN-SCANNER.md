@@ -7,6 +7,30 @@ discovery switch or fallback. Runtime instantiation/audio remain in process as
 D-03 requires. This branch depends on both independent foundations,
 `engine/plugin-scanner-process` and `engine/plugin-scan-quarantine`.
 
+A project's saved plug-in path (`plugin_refs.path_hint`) is a stranger's text,
+and probing or loading what it names runs it. `scan::usablePluginHint`
+(`adi/plugin_hint.hpp`) is the only way from such a path to the scanner or a
+host: the real path, links and junctions resolved, must lie inside a plug-in
+folder the user configured or a standard one, by whole path parts. The guard
+reads the saved text before JUCE or the file system does, puts it into the
+system's own full spelling, and follows it one link at a time: each step is
+looked at only when it is known to be on this computer (from the tables of
+drives and mounts, which contact nobody) or inside a folder of the user's that
+is on another one. A share, a device path, a mapped drive, an automatic mount
+or a link to any of them is refused before it is touched. What the guard
+returns has no link in it, and only that path is probed or loaded, never the
+saved text. A refused path is an ordinary missing plug-in, and the project's
+row is kept as it is.
+
+A module the catalogue names passes the same guard at every load, because an
+ADI from before it catalogued whatever a song named. Outside the user's folders
+its ID finds nothing: an ordinary missing plug-in, whose catalogue row stays
+for when the folder is configured again. One exception keeps plug-ins that the
+user moved to another disk and left a link to: a module that a scan of the
+folders comes to through a link in them loads by its ID. Before the first scan
+of a session the local folders are walked once to see it (names only, nothing
+is opened).
+
 `scan::Scanner::open(Config,error)` opens the shared version-3 PluginRegistry.
 Config defaults to appdata's registry and an `adi_plugin_scanner[.exe]` beside
 the current executable. Explicit paths must be absolute. Process bounds and

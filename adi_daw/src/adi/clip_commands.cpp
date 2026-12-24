@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_commands.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -1168,7 +1169,7 @@ std::optional<TimeEditLoop> captureTimeEditLoop(Store &store) {
     }
     SQLite::Statement row(store.db(), "SELECT value FROM session_state WHERE key='transport.loop'");
     if (row.executeStep()) {
-        auto region = Payload::parse(row.getColumn(0).getString());
+        auto region = json_reader::parse(row.getColumn(0).getString());
         const auto start = detail::signedInteger(region.at("start"));
         const auto end = detail::signedInteger(region.at("end"));
         if (!region.at("on").is_boolean() || start < 0 || end <= start)

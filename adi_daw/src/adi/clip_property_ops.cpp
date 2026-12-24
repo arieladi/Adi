@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/clip_property_ops.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/edit_time.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/row_capture.hpp"
@@ -233,7 +234,7 @@ std::optional<Payload> readScaleMemory(SQLite::Database& db, std::int64_t clipId
         return std::nullopt;
     const auto& data = row->at("data").get_binary();
     try {
-        auto value = Payload::parse(data.begin(), data.end(), nullptr, false);
+        auto value = json_reader::parseOrDiscard({reinterpret_cast<const char*>(data.data()), data.size()});
         if (validScale(value))
             return value;
     } catch (const std::exception&) {

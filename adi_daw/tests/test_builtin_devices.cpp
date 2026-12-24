@@ -2145,4 +2145,21 @@ void builtinInstrumentPlacement() {
           "SC-282: one Undo restores the original effect order");
 #endif
 }
-int main(){try{catalogueAndHost();paramsAndState();utilityVersions();lowHighMarker();parameterMarkers();unusedUtilityReference();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+#if ADI_WITH_PD
+// A song or preset from a stranger can nest a device's state without end; the reader refuses it as damaged.
+void deeplyNestedState() {
+    for(const std::uint8_t opener:{std::uint8_t{0x81},std::uint8_t{0x9F},std::uint8_t{0x5F},std::uint8_t{0x7F}}) {
+        std::vector<std::uint8_t> state(400000,opener);
+        for(const auto* uid:{"org.adidaw.builtin.utility","org.adidaw.builtin.oneshot","org.adidaw.builtin.sampler"}) {
+            auto instance=load(uid);
+            check(instance!=nullptr && !instance->loadState("state",state) && !instance->loadState("sample:1",state) &&
+                      !instance->loadState("component",state),"state nested without end is refused like damaged state");
+        }
+    }
+}
+#endif
+int main(){try{
+#if ADI_WITH_PD
+    deeplyNestedState();
+#endif
+    catalogueAndHost();paramsAndState();utilityVersions();lowHighMarker();parameterMarkers();unusedUtilityReference();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

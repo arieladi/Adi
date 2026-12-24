@@ -1,4 +1,5 @@
 #include "adi/ui/plugin_hold_off.hpp"
+#include "adi/json_reader.hpp"
 
 #include "adi/appdata.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -143,7 +144,7 @@ std::optional<LoadingMarker> LoadingGuard::read(const fs::path &file) {
     std::ifstream in(file, std::ios::binary);
     if (!in)
         return std::nullopt;
-    const auto j = nlohmann::json::parse(in, nullptr, false);
+    const auto j = json_reader::parseOrDiscard(json_reader::readAll(in));
     if (!j.is_object())
         return std::nullopt;
     LoadingMarker m;

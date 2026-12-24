@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/transport_settings.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
@@ -17,7 +18,7 @@ TransportSettings readTransportSettings(const Store& store) {
         "'transport.launchQuantization','session.followActionsEnabled')");
     while(rows.executeStep()) {
         try {
-            const auto value=Payload::parse(rows.getColumn(1).getString());
+            const auto value=json_reader::parse(rows.getColumn(1).getString());
             if(rows.getColumn(0).getString()=="transport.metronome")result.metronome=value.get<bool>();
             else if (rows.getColumn(0).getString() == "transport.metronomeOptions") {
                 if (const auto item = value.find("recordingOnly"); item != value.end() && item->is_boolean())
