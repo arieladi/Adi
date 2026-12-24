@@ -124,12 +124,13 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
 
 // A track whose live input would reach the file. A MIDI or instrument track counts only on Monitor In,
 // where playback hears its input and not its clips. On Auto its clips play, armed or not, and offline
-// no live notes arrive, so the render goes on (SC-677).
-bool inputMonitor(const rows::Track& track) {
+// no live notes arrive, so the render goes on (SC-677). An audio track on Auto counts when armed as its
+// Arm button shows it (SC-691).
+bool inputMonitor(const rows::Track& track, bool armed) {
     if (track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput) return false;
     if (track.frozen) return false;
     if (track.kind == "midi" || track.kind == "instrument") return track.monitorMode == 1;
-    return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && track.kind == "audio" &&
+    return (track.monitorMode == 1 || (track.monitorMode == 2 && armed)) && track.kind == "audio" &&
         (!track.inputRef || track.inputRef->starts_with("ext:"));
 }
 
@@ -530,7 +531,11 @@ void detail::checkBackgroundOutput(const Job& job, const rows::Model* model, std
                         privateBytes + work + (converted ? wav + converted : 0));
 }
 
-std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission) {
+std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission,
+                                  const ShownArm& armed) {
+    const auto monitors = [&](const rows::Track& track) {
+        return inputMonitor(track, armed ? armed(track) : track.recordArmed);
+    };
     struct HardwareOutput { bool midi = false, audio = false; };
     std::map<std::int64_t, HardwareOutput> hardwareOutputs;
     for (const auto& route : model.routing) {
@@ -540,7 +545,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         else output.audio = true;
     }
     if (model.staleFrozenTracks.empty() && hardwareOutputs.empty() &&
-        std::none_of(model.tracks.begin(), model.tracks.end(), inputMonitor))
+        std::none_of(model.tracks.begin(), model.tracks.end(), monitors))
         return {};
     const auto tracks = offlineTracks(model, sources);
     bool includeExternalMidi = false;
@@ -555,7 +560,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
             return source.trackId == 0 || source.trackId == *mainId;
         });
         const bool includesLiveAudio = std::any_of(model.tracks.begin(), model.tracks.end(), [&](const auto& track) {
-            return track.kind == "audio" && tracks.contains(track.id) && inputMonitor(track);
+            return track.kind == "audio" && tracks.contains(track.id) && monitors(track);
         });
         // Hardware MIDI can send even when its local PCM path never reaches the mix.
         // A live hardware return may also depend on outboard MIDI. The project
@@ -592,7 +597,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         if (track.frozen) continue;
         const bool hardwareAudio = inAudioPath && activeOutput && track.kind != "vca" && output->second.audio;
         const bool hardware = hardwareMidi || hardwareAudio;
-        const bool monitoring = inAudioPath && inputMonitor(track);
+        const bool monitoring = inAudioPath && monitors(track);
         if (!hardware && !monitoring) continue;
         if (!error.empty()) error.push_back('\n');
         error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
@@ -607,6 +612,12 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         }
     }
     return error;
+}
+
+std::string offlineAdmissionError(const engine::Session& session, std::span<const Source> sources,
+                                  OfflineAdmission admission) {
+    return offlineAdmissionError(session.model(), sources, admission,
+                                 [&session](const rows::Track& track) { return session.recordArmed(track); });
 }
 
 std::vector<std::string> unavailableForExport(const engine::Session& session, std::span<const Source> sources) {
@@ -1081,7 +1092,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             detail::loadOfflineSession(session, *store, std::move(loader), renderSpec, control,
                 [&](const engine::Session& candidate) {
                     if (background && job.regionId) detail::checkBackgroundOutput(job, &candidate.model());
-                    result.admissionError = offlineAdmissionError(candidate.model(), std::span(&job.source, 1),
+                    result.admissionError = offlineAdmissionError(candidate, std::span(&job.source, 1),
                                                                   control.offlineAdmission);
                     if (!result.admissionError.empty()) throw std::runtime_error(result.admissionError);
                 });

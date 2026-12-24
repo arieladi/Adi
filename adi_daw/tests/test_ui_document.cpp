@@ -9920,6 +9920,99 @@ void unplayableRackExport(const std::filesystem::path &dir) {
     doc->release();
 }
 
+// SC-691: a render counts the arm the Arm button shows. Two audio tracks, Voice and Guitar, take their
+// input from the audio interface and monitor on Auto. Voice is armed in the song (a script's track.setArm,
+// or a song saved that way) and the Arm button clicks it off: Export, Bounce to New Track and Freeze go on.
+// Guitar is armed only with the button: playback hears its live input and a render cannot, so Export and
+// Freeze refuse with its name.
+void shownArmRenders(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "shown-arm.adi", true, {}, error);
+    check(doc != nullptr, "SC-691: a new song");
+    if (!doc)
+        return;
+    constexpr std::int64_t stored = 4, button = 5; // Voice, Guitar
+    auto &db = doc->store().db();
+    const auto wav = dir / "arm-loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto edit = [&](std::string type, Payload payload) {
+        OpRequest request;
+        request.opType = std::move(type);
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok && doc->synchronise();
+    };
+    bool placed = true;
+    for (const auto track : {stored, button}) {
+        ui::AudioImport import;
+        placed = placed && doc->prepareImport(media::pathUtf8(wav), 1, import);
+        if (!placed)
+            break;
+        auto drop = ui::dropAudio(*doc->view().current(), track, 0, "Loud", import);
+        auto monitor = ui::setMonitor(doc->view().current()->tracks, doc->recordStates(), track, {track},
+                                      ui::Monitor::Auto);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise() &&
+                 edit("track.rename", {{"id", track}, {"name", track == stored ? "Voice" : "Guitar"}}) &&
+                 edit("track.setInput", {{"id", track}, {"input", "ext:mono:1"}}) && monitor.refusal.empty() &&
+                 doc->ops().submit(std::move(monitor.ops)).ok && doc->synchronise();
+    }
+    placed = placed && edit("track.setArm", {{"id", stored}, {"armed", true}}) &&
+             doc->recordStates().at(stored).armed && !doc->recordStates().at(button).armed;
+    check(placed, "SC-691: a clip on Voice and Guitar, both on Monitor Auto, Voice armed in the song");
+    if (!placed)
+        return;
+    const auto click = [&](std::int64_t track) {
+        auto arm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), track, {track}, true, false);
+        return arm.refusal.empty() && doc->ops().submit(std::move(arm.ops)).ok && doc->synchronise();
+    };
+    check(click(stored) && !doc->recordStates().at(stored).armed &&
+              db.execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 1,
+          "SC-691: the Arm button clicks Voice off; the song still stores it armed");
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto exported = exportThroughPage(*doc, dir, "shown arm export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "shown arm export.wav"),
+          ("SC-691: Export goes on with Voice's Arm button off: " + exported.error).c_str());
+    const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+    const bool bouncing = doc->bounceTrackToNewTrack(stored);
+    const auto bounced = bouncing ? finish() : doc->error();
+    check(bouncing && bounced == "Bounce to New Track complete." &&
+              db.execAndGet("SELECT count(*) FROM tracks").getInt() == tracks + 1,
+          ("SC-691: Bounce to New Track goes on with Voice's Arm button off: " + bounced).c_str());
+
+    check(click(button) && doc->recordStates().at(button).armed && !doc->recordStates().at(stored).armed &&
+              db.execAndGet("SELECT record_armed FROM tracks WHERE id=5").getInt() == 0,
+          "SC-691: the Arm button arms Guitar; the song stores it unarmed");
+    const auto names = [](const std::string &message) {
+        return message.find("Guitar monitors live audio input.") != std::string::npos &&
+               message.find("Voice") == std::string::npos;
+    };
+    const auto refused = exportThroughPage(*doc, dir, "button arm export");
+    check(refused.state != render::JobState::Completed && names(refused.error),
+          ("SC-691: Export refuses Guitar, armed with the button: " + refused.error).c_str());
+    const bool freezingButton = doc->freezeTrack(button);
+    const auto frozenButton = freezingButton ? finish() : doc->error();
+    check(names(frozenButton) && db.execAndGet("SELECT frozen FROM tracks WHERE id=5").getInt() == 0,
+          ("SC-691: Freeze refuses Guitar, armed with the button: " + frozenButton).c_str());
+    check(click(button) && !doc->recordStates().at(button).armed, "SC-691: the Arm button clicks Guitar off");
+    const bool freezing = doc->freezeTrack(stored);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
+          ("SC-691: Freeze goes on with Voice's Arm button off: " + frozen).c_str());
+    doc->release();
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -12060,6 +12153,7 @@ int main(int argc, char **argv) {
         test::TempDirectory directory("ui_document", "export-blocks");
         browserInstrumentRenders(directory.path());
         unplayableRackExport(directory.path());
+        shownArmRenders(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -12277,6 +12371,7 @@ int main(int argc, char **argv) {
         test::TempDirectory exportBlocksDir("ui_document", "export-blocks");
         browserInstrumentRenders(exportBlocksDir.path());
         unplayableRackExport(exportBlocksDir.path());
+        shownArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

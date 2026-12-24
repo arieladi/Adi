@@ -34,9 +34,16 @@ struct Source {
     engine::OfflineTap tap = engine::OfflineTap::PostFader;
 };
 enum class OfflineAdmission { Foreground, Background };
+// SC-691: whether a track is armed as its Arm button shows it.
+using ShownArm = std::function<bool(const rows::Track&)>;
 // Name live hardware outputs and monitored inputs that feed the requested taps.
-// The same dependency check applies to foreground and background renders.
+// The same dependency check applies to foreground and background renders. An audio track on Monitor Auto
+// counts when `armed` says so; without it, the stored arm, which ignores the Arm button's switch.
 [[nodiscard]] std::string offlineAdmissionError(const rows::Model&, std::span<const Source>,
+                                                 OfflineAdmission = OfflineAdmission::Foreground,
+                                                 const ShownArm& armed = {});
+// The same check with each track armed as the session shows it on the Arm button (Session::recordArmed).
+[[nodiscard]] std::string offlineAdmissionError(const engine::Session&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground);
 // ADR-0270 d2, before an export starts: the plug-ins the playing engine could not load that the chosen
 // sources would play through, by name. The export leaves each out, as playback does (SC-395); the same
