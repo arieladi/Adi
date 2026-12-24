@@ -3267,12 +3267,17 @@ void BrowserPanel::choose(int i) {
     }
 }
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
+    const auto command = root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
     if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
         (favoritesShown() || !sidebar_[static_cast<std::size_t>(selected_)].userLabel.empty()) &&
-        root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k) == AppCommands::RenameTrack) {
+        command == AppCommands::RenameTrack) {
         beginLabelRename(selected_);
         return true;
     }
+    // SC-681: Delete is the Browser's while it has the keyboard. The Browser deletes nothing, and
+    // the key never reaches the song's selected track or clip.
+    if (command == AppCommands::DeleteTrack)
+        return true;
     if (k == juce::KeyPress::escapeKey && cancelHotSwap())
         return true;
     if (k == juce::KeyPress::returnKey && addFolderFocused_ && !hotSwap_) {

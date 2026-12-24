@@ -11445,6 +11445,253 @@ void deleteArrangementSelection(AppCommands &commands, const std::filesystem::pa
     check(root.command(AppCommands::Undo) && trackOf(2) && trackOf(2)->parent == 70 && trackOf(70),
           "SC-05: Undo restores the subtree");
 }
+// A full click through a software peer, at a point of one of its components.
+void clickThroughPeer(UiPeerRoot &peer, juce::Component &on, juce::Point<int> spot,
+                      int button = juce::ModifierKeys::leftButtonModifier) {
+    static auto time = juce::Time::currentTimeMillis();
+    const auto at = peer.getLocalPoint(&on, spot).toFloat();
+    for (const auto mods : {juce::ModifierKeys(), juce::ModifierKeys(button), juce::ModifierKeys()}) {
+        juce::ModifierKeys::currentModifiers = mods;
+        peer.getPeer()->handleMouseEvent(juce::MouseInputSource::InputSourceType::mouse, at, mods, 1.f, 0.f,
+                                         time += 1000);
+    }
+    juce::ModifierKeys::currentModifiers = {};
+}
+// SC-681. Delete or Backspace with the Browser, or one of ADI's own windows, in focus changes
+// nothing in the song: neither the selected track nor the selected clip is deleted.
+void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-delete.adi", true, {}, error);
+    check(document != nullptr, "SC-681: a project for Delete in the Browser");
+    if (!document)
+        return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "browser-delete");
+    UiPeerRoot peer;
+    peer.setSize(1440, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    check(root.submitEdit("clip.create", {{"id", 50}, {"track", 2}, {"kind", "midi"},
+                                         {"pos", 0}, {"length", textproj::kWhole}}, "Add MIDI Clip"),
+          "SC-681: a clip on track 2");
+    root.frame();
+    auto &arrangement = root.arrangement;
+    auto &sel = arrangement.geometry.selection;
+    auto &browser = root.browser;
+    const auto trackOf = [&document](std::int64_t id) { return document->view().current()->findTrack(id); };
+    const auto songKept = [&] {
+        const auto *track = trackOf(2);
+        return track != nullptr && track->clips.size() == 1 && track->clips.front()->id == 50;
+    };
+    // A wrong deletion is undone, so the next check starts from the same song.
+    const auto press = [&](int code) {
+        const auto head = OpJournal(document->store()).headSeq();
+        peer.getPeer()->handleKeyPress(juce::KeyPress(code));
+        root.frame();
+        const bool kept = songKept() && OpJournal(document->store()).headSeq() == head;
+        if (!kept) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        return kept;
+    };
+    // The track title is clicked, then a Place in the Browser's left list.
+    const juce::Point<float> header{42.f, static_cast<float>(laneTop(root, 2) + 9)};
+    arrangement.headers.mouseDown(pressAt(arrangement.headers, header, juce::ModifierKeys::leftButtonModifier));
+    arrangement.headers.mouseUp(pressAt(arrangement.headers, header));
+    int place = -1;
+    for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+        if (browser.sidebar()[i].name == "User Library")
+            place = static_cast<int>(i);
+    const auto clickPlace = [&] {
+        if (place >= 0)
+            clickThroughPeer(peer, browser, browser.sidebarRowBounds(place).getCentre());
+        return place >= 0 && browser.selected() == place && browser.hasKeyboardFocus(true);
+    };
+    check(sel.track == 2 && sel.clip == 0 && clickPlace(), "SC-681: track 2 is selected and a Browser label clicked");
+    for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
+        check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected track");
+    arrangement.selectClip(2, 50);
+    root.frame();
+    check(sel.clip == 50 && clickPlace(), "SC-681: the clip is selected and a Browser label clicked");
+    for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
+        check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected clip");
+    // The results list with no row chosen passes its keys to the Browser.
+    browser.list.deselectAllRows();
+    browser.list.grabKeyboardFocus();
+    check(browser.list.hasKeyboardFocus(true) && press(juce::KeyPress::deleteKey),
+          "SC-681: Delete in the Browser's results list leaves the selected clip");
+    // ADI's own Analysers window passes no Delete on to the song.
+    FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
+    check(showAnalyzerWindow(host, root, 0) && host.window("Analysis") && host.content("Analysis"),
+          "SC-681: the Analysers window opens");
+    if (auto *window = host.window("Analysis"); window && host.content("Analysis")) {
+        UiPeerRoot windowPeer;
+        windowPeer.setSize(800, 480);
+        windowPeer.addAndMakeVisible(window);
+        windowPeer.setVisible(true);
+        windowPeer.addToDesktop(0);
+        // A click on the title bar: the window, not one of its controls, has the keyboard. (With a
+        // control focused the commands that edit tracks are already off.)
+        const auto *frame = dynamic_cast<juce::DocumentWindow *>(window);
+        clickThroughPeer(windowPeer, *window, {window->getWidth() / 3, frame ? frame->getTitleBarHeight() / 2 : 8});
+        sel = {};
+        sel.track = 2;
+        root.publishSelection();
+        root.frame();
+        for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
+            const auto head = OpJournal(document->store()).headSeq();
+            windowPeer.getPeer()->handleKeyPress(juce::KeyPress(code));
+            root.frame();
+            const bool kept = window->hasKeyboardFocus(false) && songKept() &&
+                              OpJournal(document->store()).headSeq() == head;
+            check(kept, "SC-681: Delete or Backspace in the Analysers window leaves the selected track");
+            if (!kept) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        }
+        windowPeer.removeChildComponent(window);
+    }
+    host.closeAll(false);
+    commands.detach(root);
+}
+// SC-682. Delete in the Clip View's Sample Editor, or in an audio clip's envelopes, with nothing
+// chosen there, deletes nothing: the open clip stays in the song, as in the Note Editor.
+void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "clip-view-delete.adi", true, {}, error);
+    check(document != nullptr, "SC-682: a project for Delete in the Clip View");
+    if (!document)
+        return;
+    test::applyClipModulation(document->store().db());
+    test::applyGrooves(document->store().db());
+    if (!document->store().db().tableExists("clip_beat_origins")) {
+        std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
+        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+    }
+    test::applyWarpSettings(document->store().db());
+    test::applyClipRamSchema(document->store());
+    const auto wav = dir / "clip-view-delete.wav";
+    {
+        std::vector<float> frames(96000, .3f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(frames.data(), static_cast<std::uint32_t>(frames.size()));
+    }
+    AudioImport import;
+    if (!document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import)) {
+        check(false, "SC-682: read the file");
+        return;
+    }
+    auto drop = dropAudio(*document->view().current(), 4, 0, "Loop", import);
+    if (!drop.refusal.empty() || !document->ops().submit(std::move(drop.ops)).ok || !document->synchronise()) {
+        check(false, "SC-682: place a sample on the audio track");
+        return;
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "clip-view-delete");
+    UiPeerRoot peer;
+    peer.setSize(1440, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    const auto *track = root.reader().findTrack(4);
+    const auto id = track && !track->clips.empty() ? track->clips.front()->id : 0;
+    root.arrangement.selectClip(4, id);
+    if (!root.state().clipView)
+        root.command(AppCommands::ToggleClipView);
+    root.frame();
+    auto &panel = root.clipView;
+    auto &sample = panel.sample;
+    const auto clipKept = [&] {
+        const auto *audio = document->view().current()->findTrack(4);
+        return id != 0 && audio != nullptr && audio->clips.size() == 1 && audio->clips.front()->id == id;
+    };
+    // A wrong deletion is undone, so the next check starts from the same song.
+    const auto press = [&]() {
+        const auto head = OpJournal(document->store()).headSeq();
+        peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+        root.frame();
+        const bool kept = clipKept() && OpJournal(document->store()).headSeq() == head;
+        if (!kept) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        return kept;
+    };
+    check(panel.audio() && sample.isShowing(), "SC-682: the audio clip is open in the Sample Editor");
+    clickThroughPeer(peer, sample, sample.waveArea().getCentre());
+    root.frame();
+    check(sample.hasKeyboardFocus(true) && clipKept(), "SC-682: a click on the waveform gives it the keyboard");
+    check(press(), "SC-682: Delete with no Warp marker chosen leaves the open clip");
+    // Warp on, a marker added, chosen and deleted; the second Delete chooses nothing.
+    auto &settings = commands.writableSettings();
+    const auto previousMode = settings.get("record.shortSampleMode");
+    check(settings.set("record.shortSampleMode", "warpedLoop", {}, error), "SC-682: Warp a short sample as a loop");
+    panel.mouseDown(pressAt(panel, panel.warpBox().getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
+    root.frame();
+    const auto markers = [&]() {
+        const auto *node = panel.node();
+        if (!node || !node->audio || !node->audio->warpMarkers)
+            return std::vector<WarpMarker>{};
+        return audio::readWarpMap(*node->audio->warpMarkers,
+                                  static_cast<std::uint64_t>(node->audio->sourceLengthFrames)).markers;
+    };
+    sample.time.grid.snap = false;
+    const auto eventAt = [&](std::int64_t tick) {
+        return pressAt(sample, {static_cast<float>(sample.time.x(tick)), static_cast<float>(sample.waveArea().getY() - 4)},
+                       juce::ModifierKeys::leftButtonModifier);
+    };
+    sample.mouseDoubleClick(eventAt(textproj::kPPQ));
+    root.frame();
+    const auto added = markers();
+    check(panel.node() && panel.node()->audio && panel.node()->audio->warpEnabled && added.size() == 3,
+          "SC-682: a Warp marker is added");
+    if (added.size() == 3) {
+        sample.mouseDown(eventAt(added[1].tick));
+        sample.mouseUp(eventAt(added[1].tick));
+        root.frame();
+        sample.grabKeyboardFocus();
+        const auto head = OpJournal(document->store()).headSeq();
+        peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+        root.frame();
+        check(clipKept() && markers().size() == 2 && OpJournal(document->store()).headSeq() > head,
+              "SC-682: Delete deletes the chosen Warp marker only");
+        check(sample.hasKeyboardFocus(true) && press(), "SC-682: a second Delete leaves the open clip");
+    }
+    // The envelopes of a warped audio clip: Delete after a breakpoint is drawn, then after it is
+    // deleted with a right-click.
+    panel.showEnvelopes(true);
+    root.frame();
+    auto &envelopes = panel.audioEnvelopes;
+    check(panel.envelopesShown() && envelopes.isShowing() && envelopes.choose(clip_mod::Gain),
+          "SC-682: the clip's envelopes are shown");
+    if (envelopes.isShowing()) {
+        const auto spot = envelopes.plotArea().getCentre();
+        clickThroughPeer(peer, envelopes, spot);
+        root.frame();
+        const auto points = [&] {
+            return clip_mod::read(document->store().db(), id)[id][clip_mod::Gain].points.size();
+        };
+        check(envelopes.hasKeyboardFocus(true) && points() == 1, "SC-682: a click draws a breakpoint");
+        check(press() && points() == 1, "SC-682: Delete after drawing a breakpoint leaves the open clip");
+        clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::rightButtonModifier);
+        root.frame();
+        check(clipKept() && points() == 0, "SC-682: a right-click deletes the breakpoint");
+        check(envelopes.hasKeyboardFocus(true) && press(), "SC-682: Delete once more in the envelopes leaves the open clip");
+    }
+    panel.showEnvelopes(false);
+    settings.set("record.shortSampleMode", previousMode, {}, error);
+    commands.detach(root);
+    document->release();
+}
 void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "track-clipboard.adi", true, {}, error);
@@ -53308,6 +53555,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--delete-focus-only") {
+        browserDeleteKeepsSong(commands, temp.path());
+        clipViewDeleteKeepsClip(commands, temp.path());
+        std::printf("%d checks, %d failures (Delete where the keyboard is)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--plugin-windows-only") {
         pluginWindows(commands, settings, temp.path());
         std::printf("%d checks, %d failures (plug-in windows)\n", checks, failures);
@@ -57896,6 +58149,8 @@ int main(int argc, char **argv) {
     trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
     trace("selectAllVisibleTracks", [&] { selectAllVisibleTracks(commands, temp.path()); });
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
+    trace("browserDeleteKeepsSong", [&] { browserDeleteKeepsSong(commands, temp.path()); });
+    trace("clipViewDeleteKeepsClip", [&] { clipViewDeleteKeepsClip(commands, temp.path()); });
     trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
     trace("pasteAudioTwice", [&] { pasteAudioTwice(commands, temp.path()); });
