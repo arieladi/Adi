@@ -21,13 +21,14 @@
 #   in capitals that it lands on a red main by the lead's word, and still prints the red legs.
 #
 # AFTER THE MERGE IT WAITS FOR MAIN. "Merged" is not the end: main's push run on the merge commit
-# is the first build of N together with main as it now is, and the only one with the Pd leg at 64
-# bits. Its result is printed leg by leg. Any leg not green, cancelled and never started included,
-# ends this script non-zero.
-#   When N's own run built exactly the tree main now has, heavy macOS legs included, main runs only
-# the Pd leg (.github/scripts/already_proven.py). Its job "already proven: ... run R" names that run;
-# land_read.py reads run R again, and main is green only when R holds. A pull request of documents
-# alone (Markdown under docs or collab that no leg reads) needs no heavy leg before or after.
+# is the first build of N together with main as it now is. Its result is printed leg by leg. Any
+# leg not green, cancelled and never started included, ends this script non-zero.
+#   When N's own run built exactly the tree main now has, heavy macOS legs included, main builds
+# nothing (.github/scripts/already_proven.py), or only the Pd leg at 64 bits when that run did not
+# have it, as no pull request's had before 24 December. Main's job "already proven: ... run R" names
+# that run; land_read.py reads run R again, and main is green only when R holds. A pull request of
+# documents alone (Markdown under docs or collab that no leg reads) needs no heavy leg before or
+# after.
 #
 # "Green" for N is decided by land_checks.py beside this file: adi_daw's "gate" check is SUCCESS,
 # nothing is pending or failed, the two heavy macOS legs ran and passed when the run built code,
@@ -35,10 +36,10 @@
 # Markdown-only placeholder SKIPPED). The old rule, at least 20 OK checks, applies only to a PR
 # whose newest adi_daw run has no "gate" check, only with the same other rules, and only when two
 # polls in a row agree.
-# THE HEAVY macOS LEGS: ci.yml runs them for a pull request only when it carries the label
-# full-ci when the run starts. A label alone starts no run, and one given as the pull request is
-# opened is not in its first run. A run that built code without them is refused (verdict HEAVY),
-# with what to do: label, then push an empty commit.
+# THE HEAVY macOS LEGS: ci.yml runs them, and the Pd leg at 64 bits beside them, for a pull request
+# only when it carries the label full-ci when the run starts. A label alone starts no run, and one
+# given as the pull request is opened is not in its first run. A run that built code without them is
+# refused (verdict HEAVY), with what to do: label, then push an empty commit.
 # A MISSING Step 7 UI RUN is a pass only when no file N changes is one ui.yml watches. A STACK TOP
 # (base not main) must have a Step 7 UI run of its own: ui.yml's paths filter sees only the top's
 # diff against the PR below, so a top that touches only adi_daw/collab, a workflow or a .github

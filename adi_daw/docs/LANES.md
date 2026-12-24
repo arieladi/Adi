@@ -41,10 +41,12 @@ among them) is kept in one table, `collab/SEATS.md`, updated with each paste.
   The PR gate is every Linux and Windows leg and the three light macOS legs (the validators, JUCE
   on, the GUI shell); the two heavy macOS legs, the universal build and the apple clang sweep, run
   on main after the merge, on dispatch, and on a PR labelled `full-ci` (since 2026-11-03: GitHub
-  serves one macOS job at a time, and those two were the queue). A heavy leg red on main is
+  serves one macOS job at a time, and those two were the queue); the Pd leg at 64 bits runs beside
+  them (since 2026-12-24). A heavy leg red on main is
   win's, at the head of the queue, before any merge. Since 2026-12-23 main does not repeat a run:
   when the merge has exactly the tree a PR's own run built, with every leg green and the two heavy
-  macOS legs among them, main runs only the Pd leg at 64 bits and names that run.
+  macOS legs among them, main names that run and builds nothing, or only the Pd leg when that run
+  did not have it.
 - The docs win over the code; a decision is a new ADR, numbers from win only.
 - Live's way, additions first-class, the director's deviations stay (ADR-0203 d1, d2, d12); in the
   engine layer, copy whoever does it best (ADR-0205 d10).

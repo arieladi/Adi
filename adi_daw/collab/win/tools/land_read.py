@@ -38,7 +38,9 @@ time.
     job "already proven: ... run N" (.github/scripts/already_proven.py). Its
     word is not taken: run N is read too, and so is what changed between N's
     commit and this one. When both hold, the account names run N; when they do
-    not, main is RED.
+    not, main is RED. A run N without the Pd leg at 64 bits, as every pull
+    request's before 24 December, holds for the rest, and main's own run must
+    then have that leg green (land_checks.PD_LEG).
   - WHAT IS NEW. A red main hides the next red leg behind the old ones. For a
     RED run the legs that were green in the run before it are named apart.
   - For each red leg the failing tests are read from its log (see `why`).
@@ -217,13 +219,13 @@ def never_ran(run: dict) -> bool:
                for j in run.get("jobs") or [])
 
 
-def read_proof(gh, repo: str, run: dict, wf_name: str) -> tuple[list[str] | None, str]:
+def read_proof(gh, repo: str, run: dict, wf_name: str) -> tuple[list[str] | None, bool, str]:
     """For a run that names another run as its proof: what is wrong with that
-    proof ([] when it holds), and the note for the log. (None, "") for a run
-    that names none."""
+    proof ([] when it holds), whether it has the Pd leg, and the note for the
+    log. (None, False, "") for a run that names none."""
     excuse = land_checks.recorded_proof(run)
     if excuse is None:
-        return None, ""
+        return None, False, ""
     mode, run_id = excuse
     proof = gh_json(gh, ["run", "view", str(run_id), "--repo", repo, "--json", RUN_FIELDS])
     cmp = gh_json(gh, ["api", f"repos/{repo}/compare/{proof.get('headSha')}...{run.get('headSha')}"])
@@ -231,8 +233,9 @@ def read_proof(gh, repo: str, run: dict, wf_name: str) -> tuple[list[str] | None
     against = land_checks.proof_problems(mode, proof, wf_name, files)
     what = "the same tree" if mode == land_checks.SAME_TREE else \
         "this code (only documents changed since)"
-    return against, (f"run {run_id} on {short(proof.get('headSha'))} proved {what}, so the legs were "
-                     f"not run again: {proof.get('url') or ''}")
+    return against, land_checks.pd_passed(proof), (
+        f"run {run_id} on {short(proof.get('headSha'))} proved {what}, so the legs were "
+        f"not run again: {proof.get('url') or ''}")
 
 
 def read_workflow(gh, repo: str, wf_file: str, wf_name: str, paths, target: str,
@@ -285,8 +288,8 @@ def read_workflow(gh, repo: str, wf_file: str, wf_name: str, paths, target: str,
                                      f"before it started, replaced by a newer push; main's head "
                                      f"{short(head)} contains {short(target)} and is read instead")
             return newer
-    against, note = read_proof(gh, repo, run, wf_name)
-    state = land_checks.main_run_state(run, wf_name, against)
+    *proof, note = read_proof(gh, repo, run, wf_name)
+    state = land_checks.main_run_state(run, wf_name, *proof)
     if state["proven_by"]:
         out["notes"].append(note)
     out.update(run=run, state=state, verdict=state["verdict"])
@@ -300,7 +303,7 @@ def read_workflow(gh, repo: str, wf_file: str, wf_name: str, paths, target: str,
                 prev_run = gh_json(gh, ["run", "view", str(prev["databaseId"]), "--repo", repo,
                                         "--json", RUN_FIELDS])
                 out["before"] = (prev_run, land_checks.main_run_state(
-                    prev_run, wf_name, read_proof(gh, repo, prev_run, wf_name)[0]))
+                    prev_run, wf_name, *read_proof(gh, repo, prev_run, wf_name)[:2]))
             except GhError:
                 pass
         for _, name, url in state["red"]:

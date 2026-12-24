@@ -126,13 +126,16 @@ How the checks are read:
     The verdict HEAVY comes as soon as a light leg of the same matrices
     (LIGHT_LEGS) is there and a heavy one is not, because the matrix expands
     once: a leg absent then never arrives in that run.
+    The Pd leg at 64 bits (PD_LEG) runs beside them since 24 December and is
+    read like any other leg. LAND does not ask for it by name: a full run from
+    before that day has none, and main then builds it.
 
 How main is read (main_run_state): a leg is green when it concluded
 success, or when it was skipped and the run's own gate succeeded (in ci.yml
-every skip is a decision of `plan`, and the gate is what says so). A failed,
+`plan` orders every skip, and the gate refuses one it did not order). A failed,
 cancelled, timed out or never started leg is not green, and neither is a run
-that ended with no gate, without a heavy macOS leg, or without the GUI
-shell's whole answer.
+that ended with no gate, without a heavy macOS leg or the Pd leg, or without
+the GUI shell's whole answer.
 
 THE ONE EXCUSE FOR A MAIN RUN THAT SKIPPED ITS LEGS (23 December). Main used to
 build every landing a second time, although the pull request's run had built the
@@ -141,12 +144,14 @@ same tree. Now `plan` (ci.yml) and `changes` (ui.yml) ask
 the job "already proven: ..." names the run that did the work:
     same tree as run N        N is the pull request's own run: everything
                               passed, the heavy macOS legs included, on exactly
-                              the tree main now has. The Pd leg still runs here
+                              the tree main now has. Only when N has no green Pd
+                              leg does main build that one leg here (PD_LEG)
     only documents since run N   N built everything, and since then only
                               documents no leg reads have changed
 main_run_state takes that name as an excuse only when run N was read too and
 proof_problems finds nothing against it. A run that skipped its legs without
-the job, or whose named run is missing, red or incomplete, is RED.
+the job, or whose named run is missing, red or incomplete, is RED. So is one for
+the same tree when the Pd leg is green neither in it nor in run N.
 """
 
 from __future__ import annotations
@@ -190,8 +195,10 @@ MATRIX_PLACEHOLDER = "matrix.name"
 VALIDATORS_PREFIX = "validators ("
 # The first job of ci.yml, which decides the legs; GUI_PLAN is ui.yml's.
 PLAN = "which legs run"
-# The legs ci.yml runs on main and on a dispatch, never on a pull request.
-MAIN_ONLY_LEGS = ("Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc",)
+# The Pd tier in double. A leg of every full run since 24 December; before that
+# main and a dispatch alone had it. So a pull request's run may lack it and still
+# prove everything else: main then owes this one leg (pd_passed).
+PD_LEG = "Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc"
 
 # The job that says why a push run on main skipped its legs, in both workflows.
 # Its name is all that `gh run view --json jobs` shows of it, so the name says
@@ -536,11 +543,18 @@ def recorded_proof(run: dict) -> tuple[str, int] | None:
     return found[0] if len(found) == 1 else None
 
 
+def pd_passed(run: dict) -> bool:
+    """Whether the Pd leg passed in this run. Skipped, missing or anything else
+    is no, and whoever rests on the run must build that leg."""
+    return any(j.get("name") == PD_LEG and (j.get("conclusion") or "").lower() == "success"
+               for j in run.get("jobs") or [] if isinstance(j, dict))
+
+
 def not_everything(run: dict, workflow: str) -> list[str]:
     """What keeps a run from proving the tree it built: [] when it ended
     successfully and EVERY leg passed. A leg skipped is a leg not proven,
-    whatever the gate says; the only skips allowed are the two a pull request
-    always has: the legs that run on main alone, and the "already proven" job."""
+    whatever the gate says; two skips are allowed: the "already proven" job, and
+    off main the Pd leg, which such a run does not prove (ask pd_passed)."""
     if not run:
         return ["it could not be read"]
     if (run.get("status") or "").lower() != "completed":
@@ -553,13 +567,14 @@ def not_everything(run: dict, workflow: str) -> list[str]:
         name, state = j.get("name") or "", (j.get("conclusion") or "none").lower()
         if state == "success":
             passed.add(name)
-        elif not (state == "skipped" and name.startswith((*MAIN_ONLY_LEGS, PROOF_PREFIX))):
+        elif not (state == "skipped" and (
+                (workflow == GATE_WORKFLOW and name == PD_LEG) or name.startswith(PROOF_PREFIX + ":"))):
             problems.append(f"{name!r} is {state}, not success")
     if workflow == GATE_WORKFLOW:
         owed = (PLAN, *HEAVY_LEGS, *LIGHT_LEGS, GATE)
-        # On main nothing is left for later: its own legs are owed there.
+        # On main nothing is left for later.
         if (run.get("event") or "") == "push":
-            owed += MAIN_ONLY_LEGS
+            owed += (PD_LEG,)
     elif workflow == GUI_WORKFLOW:
         owed = (GUI_PLAN,)
         shells = [n for n in passed if n.startswith(GUI_PREFIX) and not placeholder(n)]
@@ -590,7 +605,8 @@ def proof_problems(mode: str, proof: dict, workflow: str, files: list[str] | Non
     return problems
 
 
-def main_run_state(run: dict, workflow: str, proof: list[str] | None = None) -> dict:
+def main_run_state(run: dict, workflow: str, proof: list[str] | None = None,
+                   pd_proven: bool = False) -> dict:
     """One push run on main (`gh run view --json
     databaseId,headSha,status,conclusion,url,attempt,jobs`) as a verdict and
     its legs.
@@ -607,6 +623,10 @@ def main_run_state(run: dict, workflow: str, proof: list[str] | None = None) -> 
     proof: when the run carries the "already proven" job (recorded_proof), what
     proof_problems said of the run it names; None when nobody read that run,
     and then the job excuses nothing.
+    pd_proven: whether the Pd leg passed in the run it names (pd_passed). If not,
+    a run that rests on it for the same tree must have that leg green itself.
+    After documents alone it is not asked: main's run before was green, so it
+    had the leg or rested on a run that had it (already_proven.py looks).
     """
     jobs = [j for j in run.get("jobs") or [] if isinstance(j, dict)]
     done = (run.get("status") or "").lower() == "completed"
@@ -637,8 +657,9 @@ def main_run_state(run: dict, workflow: str, proof: list[str] | None = None) -> 
                 problems.append(f"the gate concluded {gate['conclusion']}")
         # A push to main owes every leg. The one excuse is a run that proved
         # this code already, named by the run itself and read by the caller.
-        owed = [f"no green {n!r}: a push to main owes it" for n in heavy_missing(rows)] \
+        missing = heavy_missing(rows) + ([] if pd_passed(run) else [PD_LEG]) \
             if workflow == GATE_WORKFLOW else []
+        owed = [f"no green {n!r}: a push to main owes it" for n in missing]
         if workflow == GUI_WORKFLOW:
             shells = [c for c in rows if c["name"].startswith(GUI_PREFIX)
                       and not placeholder(c["name"])]
@@ -649,10 +670,8 @@ def main_run_state(run: dict, workflow: str, proof: list[str] | None = None) -> 
         if owed and excuse:
             mode, run_id = excuse
             against = [f"run {run_id} was not read"] if proof is None else list(proof)
-            passed = {c["name"] for c in rows if c["conclusion"] == "SUCCESS"}
-            if workflow == GATE_WORKFLOW and mode == SAME_TREE:
-                against += [f"{n!r} runs only on main and is not green here"
-                            for n in MAIN_ONLY_LEGS if n not in passed]
+            if workflow == GATE_WORKFLOW and mode == SAME_TREE and not (pd_proven or pd_passed(run)):
+                against.append(f"{PD_LEG!r} is green neither there nor here")
             if workflow == GATE_WORKFLOW and mode == DOCUMENTS and not validators_passed(rows):
                 against.append("the validators, which read the documents, are not green here")
             if against:
