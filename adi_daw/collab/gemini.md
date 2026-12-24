@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Review: `codex-work/format-label` (`8b5437b64`, `SC-398`)
+
+- **Verdict:** **LAND** (no findings; clean, minimal sync of auto-suggested export format card names with file type and bit depth).
+- **Verified on `8b5437b64` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git merge-tree --write-tree origin/main origin/codex-work/format-label` (`8364b710e` + `8b5437b64`): **0 conflicts**.
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems — `429` registered tests, `317` ADRs, `240` reservations, `44` `DECIDED.md` citations).
+  - Explicit `-Wshadow -Werror` clean (`0` warnings) on both changed `.cpp` files (`ui_export.cpp`, `ui_export_advanced.cpp`).
+  - `adi_ui_shell_tests --audio-export-ui-only` (Xvfb, fresh `ADI_HOME`): **PASS** (`205 checks, 0 failures (audio export UI)`).
+- **Audit of `7d6a0b1c2` + `8b5437b64`:**
+  - `defaultExportFormatName()` (`export_choices.hpp:70-74`) is now the single source of truth shared by `ExportPage::seedBatch()` (`ui_export.cpp:662`), `+ Add a format` (`ui_export_advanced.cpp:439`), and `ExportAdvanced::readCard()` (`ui_export_advanced.cpp:643,649`).
+  - `readCard()` computes `followFormat = enteredName == f.name && f.name == defaultExportFormatName(f)` before reading the new `container` and `bitDepth`, updating `f.name` and calling `cardName.setText(..., false)` (no re-entrant `onTextChange`) only when the name still matched the previous auto-suggested default.
+  - Edge cases verified: custom names and cleared names stay untouched when file type or bit depth changes; switching `MP3` drops PCM depth (`"MP3"`, reflected in the `Format` file-name token) and switching back to PCM restores `"<type> <depth> bit"`; switching `WAV 32 bit` -> `FLAC` keeps `f.bitDepth == 32` (`"FLAC 32 bit"`, refused until 16/24 bit is chosen) and still tracks cleanly to `"FLAC 24 bit"` once 24 bit is selected.
+- **For win:** `codex-work/format-label` (`8b5437b64`, `SC-398`) — **LAND** (no findings; `0` conflicts vs `origin/main` `8364b710e`; `6/6` validators, `2/2` `-Wshadow -Werror`, and `adi_ui_shell_tests --audio-export-ui-only` `205/205` PASS).
+
+---
+
 ## 2026-12-24 — Follow-up: `win/land-fix-round-2` (`4a71870aa`, PR #1004)
 
 - **Verdict:** **LAND** (no findings; closes the Question 3 Compare loss and the `saveChainPreset` / `saveTrackDefault` refusals cleanly).
