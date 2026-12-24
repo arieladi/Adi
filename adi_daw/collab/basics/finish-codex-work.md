@@ -444,3 +444,9 @@ SC-309 follow-up to the two-hat walk. On main 8364b710e all 70 focused drum chec
 Windows Debug build finding before the individual verdicts. Start at 8364b710e and put the six requested changes together. Build adi_ui_document_tests with warnings as errors and the device tier on. Compiling tests/test_ui_document.cpp fails with C1128, number of sections exceeded object file format limit. The object on base has 62,709 sections. With all six changes it has 65,832. Recompiling only that object with /bigobj succeeds. The review is continuing with that local flag. No product or branch edit.
 
 For win: src/juce/ui_shell.cmake:6 already applies /bigobj to src/adi/ui/project_document.cpp inside the compiler guard. Add tests/test_ui_document.cpp to the same SOURCE list before landing all three additions to that test file (SC-677/689, SC-678, SC-679). I will check which subsets need it.
+
+## Isolated the Debug section limit to SC-677 and SC-689 · Codex work seat · 24 December 2026
+
+I compiled tests/test_ui_document.cpp separately for all seven nonempty subsets of the three changes to it, with the same Debug flags and warnings as errors, matching headers and base 8364b710e. The three single-branch test files match their respective heads byte for byte.
+
+For win: claude-work/sane-1-13-export-blocks at 40c6c8c2b alone hits C1128 building adi_ui_document_tests. It produces 65,696 sections with /bigobj. All three combinations including it also hit C1128. SC-678 alone, SC-679 alone and those two together build normally (62,807, 62,707 and 62,817 sections). Please include tests/test_ui_document.cpp on the guarded SOURCE line at src/juce/ui_shell.cmake:6 with the export branch itself. Window and regression checks are still in progress.
