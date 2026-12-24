@@ -242,7 +242,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - A take is recorded at the device's rate. ADR-0271 d5. State: planned (CT-09).
 - A take shows its waveform as it records. ADR-0257 d3. State: built.
 - Before recording ADI checks free space; a gap is written into the take rather than lost. ADR-0271 d13. State: in work (recording chain).
-- An interrupted recording comes back at the next launch. ADR-0250 d1. State: built for audio takes (SC-250, #859); missing for MIDI: a MIDI take still recording, alone or beside audio, is lost whole in a crash and nothing says so (SC-680).
+- An interrupted recording comes back at the next launch. ADR-0250 d1. State: built in part (SC-250, #859: audio takes); planned (SC-680: a MIDI take still recording, alone or beside audio, is lost whole in a crash and nothing says so).
 - A recorded take follows the tempo. ADR-0258 d11. State: planned (SC-248).
 - MIDI is recorded in a loop as Live does, each pass adding notes. ADR-0272 d4. State: in work (built on `basics/midi-chain`, not yet landed).
 - Take lanes as Live 12's: the main lane on top, a lane per take, Insert Take Lane both ways; one main lane plays and comps are copies. ADR-0225, ADR-0247 d1. State: in work (takes chain).
