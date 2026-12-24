@@ -1487,6 +1487,11 @@ add_executable(adi_metronome_clicks_tests tests/test_metronome_clicks.cpp)
 target_link_libraries(adi_metronome_clicks_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_metronome_clicks_tests COMMAND adi_metronome_clicks_tests)
 
+# F11 (SC-687): Auto Fades in Export, Freeze and Bounce as in playback.
+add_executable(adi_auto_fade_renders_tests tests/test_auto_fade_renders.cpp)
+target_link_libraries(adi_auto_fade_renders_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_auto_fade_renders_tests COMMAND adi_auto_fade_renders_tests)
+
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
 target_compile_definitions(adi_session_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
