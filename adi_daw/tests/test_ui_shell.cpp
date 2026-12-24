@@ -8861,29 +8861,29 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     root.say({});
     browser.choose(instruments);
     emptyRack("Instrument Rack", "instrument", 2);
-    emptyRack("Drum Rack", "drum", 2);
-    if (const int index = find("Drum Rack"); index >= 0) {
+    // SC-689: a rack that cannot play yet is not offered: the Drum Rack without the drum storage.
+    check(find("Drum Rack") < 0, "SC-689: Instruments offers no Drum Rack in a song that cannot play it");
+    if (const int index = find("Instrument Rack"); index >= 0) {
         const auto &rack = *browser.rows()[static_cast<std::size_t>(index)].device;
         const juce::DragAndDropTarget::SourceDetails drag(BrowserPanel::deviceDescription(rack), &browser, {});
         const auto tracks = value(document->store(), "SELECT count(*) FROM tracks");
         const bool loaded = browser.loadDroppedDevice(drag, 0);
         refresh();
         check(loaded && value(document->store(), "SELECT t.kind FROM tracks t JOIN device_chains c ON c.track_id=t.id "
-              "JOIN devices d ON d.chain_id=c.id WHERE d.rack_kind='drum'") == "midi" &&
+              "JOIN devices d ON d.chain_id=c.id WHERE d.rack_kind='instrument'") == "midi" &&
               value(document->store(), "SELECT count(*) FROM tracks") != tracks,
-              "SC-307: a Drum Rack dropped in empty space creates a MIDI track");
+              "SC-307: an Instrument Rack dropped in empty space creates a MIDI track");
         if (loaded) {
             check(root.command(AppCommands::Undo) && value(document->store(), "SELECT count(*) FROM tracks") == tracks,
-                  "SC-307: one Undo takes the new track and Drum Rack away together");
+                  "SC-307: one Undo takes the new track and Instrument Rack away together");
             refresh();
         }
     }
     root.arrangement.geometry.selection.track = 4;
     const auto oneShotRow = find("OneShot");
-    check(browser.rows().size() == 4 && find("Drum Rack") == 0 && find("Instrument Rack") == 1 &&
-              oneShotRow == 2 && find("Sampler") == 3 &&
+    check(browser.rows().size() == 3 && find("Instrument Rack") == 0 && oneShotRow == 1 && find("Sampler") == 2 &&
               root.error().find("wait for the devices lane") == std::string::npos,
-          "Instruments lists the two racks, OneShot and Sampler by name");
+          "Instruments lists the Instrument Rack, OneShot and Sampler by name");
 #if ADI_WITH_PD
     if (oneShotRow >= 0) {
         const auto head = OpJournal(document->store()).headSeq();
@@ -8942,11 +8942,11 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     check(midiEffects == audioEffects + 1, "SC-294: MIDI Effects follows Audio Effects");
     if (midiEffects >= 0) {
         browser.choose(midiEffects);
-        emptyRack("MIDI Effect Rack", "midi_effect", 2);
-        check(browser.rows().size() == 12 && find("Arpeggiator") == 0 && find("Velocity") == 11 &&
+        check(browser.rows().size() == 11 && find("Arpeggiator") == 0 && find("Velocity") == 10 &&
+                  find("MIDI Effect Rack") < 0 &&
                   std::ranges::all_of(browser.rows(), [](const auto &row) {
                       return row.device && row.device->category == "MIDI Effects" && row.device->available;
-                  }), "SC-294: eleven available native MIDI effects and an empty rack, by name");
+                  }), "SC-294, SC-689: eleven available native MIDI effects by name, and no MIDI Effect Rack until it plays");
         root.arrangement.geometry.selection.track = 2;
         rows::PluginRef synth;
         synth.format = "clap";
@@ -14139,9 +14139,9 @@ void browserStarterDrums(AppCommands &commands, const std::filesystem::path &dir
                   return file->path.parent_path().filename() == "Loops";
               }) == 4,
           "SC-128: Drums lists the twelve hits and four loops");
-    check(std::ranges::count_if(browser.rows(), [](const auto &row) {
+    check(std::ranges::none_of(browser.rows(), [](const auto &row) {
               return row.device && row.device->name == "Drum Rack";
-          }) == 1, "SC-307: Drums also offers the generic empty Drum Rack");
+          }), "SC-689: Drums offers no empty Drum Rack in a song that cannot play it");
     browser.search.setText("128 loop", false);
     browser.search.onTextChange();
     check(browser.shown().size() == 1 && browser.shown().front()->name == "Starter Loop Skips 128 BPM.wav",
