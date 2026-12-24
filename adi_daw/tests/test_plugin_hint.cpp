@@ -25,6 +25,7 @@ using adi::scan::Disk;
 using adi::scan::isNetworkPath;
 using adi::scan::usablePluginHint;
 int checks = 0, failures = 0;
+bool linuxPartRan = false;
 void check(bool ok, const std::string& what) {
     ++checks;
     if (!ok) {
@@ -266,11 +267,12 @@ void hostilePaths() {
     const auto above = disk.open(text(song / "deep" / ".." / "x.vst3"), allowed);
     check(above && *above == maker / "x.vst3", "dots after a link");
 #endif
-#if defined(__linuxTable_)
+#if defined(__linux__)
     check(!usablePluginHint("/proc/self/root/net/adi-test.invalid/share/x.vst3", allowed, {{}, [](const fs::path& path) {
               check(false, "nothing is opened through /proc: " + text(path));
               return std::optional<fs::path>{};
           }}), "the real second name of the whole disk");
+    linuxPartRan = true;
 #endif
 
     // The user's own server: its folder is used, and a link on it is followed only while it stays there.
@@ -499,6 +501,8 @@ int main() {
         hostilePaths();
         networkPaths();
         mountTables();
+        // Asked of the running system, so that part cannot be compiled out unseen.
+        check(linuxPartRan == fs::exists("/proc/self/mountinfo"), "the part for Linux runs there, and only there");
 #if defined(_WIN32)
         drives();
         junctions();
