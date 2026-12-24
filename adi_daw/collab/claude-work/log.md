@@ -4,6 +4,65 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 23:51 UTC · Job 8, F12: Cut, Copy and Duplicate take every selected track
+
+**Branch:** `claude-work/sane-12-multi-track-clipboard` at `66de3cd54`, from main at `8364b710e`. Two commits: the fix `d775785df`, and my register note `66de3cd54`, which moves the source note into the Row column as in the sibling rows.
+
+**Verdict on the finding:** right as written. `trackClipboard` (`ui_shell.cpp:4224-4329` on main) read only `sel.track` and built one TrackCopy with one track. Cut sent one `track.delete`, and Duplicate or Paste made one track. Ctrl+click (`sel.picked`) and Shift+click (`sel.toTrack`) were never read, and no message said so. Delete already used `geometry.selectedTracks`.
+
+**Test through the user's path:** `trackClipboard` (`tests/test_ui_shell.cpp`), a new SC-688 block, and a new focused mode `--track-clipboard-only`. It presses track 2's title, Ctrl+clicks track 3's title through the header's mouse handlers, presses Cmd+D, Cmd+C, Cmd+V and Cmd+X through the peer, and uses Undo. Checks:
+- Ctrl+D duplicates both tracks below the last one and selects the copies; one Undo removes both.
+- Ctrl+C then Ctrl+V pastes both below the chosen track; one Undo removes both.
+- Ctrl+X cuts both in one step; Ctrl+V puts both back in their places; Undo steps back cleanly.
+- A group picked with its child is duplicated once, with its child inside it.
+
+**Fix:**
+- `src/juce/ui_shell.cpp:4224`: `trackClipboard` takes `geometry.selectedTracks` from a fresh snapshot, in lane order. Like Delete, it skips the children of a selected group.
+  - It captures each track, merging state blobs without repeats, and cuts them in one batch.
+  - A per-parent plan places the copies. Duplicates go together below the last selected track in their parent. A paste goes below the chosen track. With no destination, each copy goes back to its own place.
+  - Everything goes in one batch, so one Undo takes it back. The copies are selected afterwards.
+- `ui_shell.hpp:357`: TrackCopy holds a list of tracks.
+- `src/adi/track_image.hpp:22`, `track_image.cpp:712`: `copyTrackContents` takes an optional shared RowIds, so copies made in one batch never share row ids.
+
+**Fails without:**
+- With the four source files reverted, 4 of 22 checks fail: Ctrl+D, Ctrl+C/V, Ctrl+X and the paste back.
+- The check also passed `nullptr` in place of the shared RowIds, which gives 6 failures. The shared ids are needed and tested.
+
+**Register:** SC-688, last row of round 2's "Tracks, mixer and routing" (after SC-281). Grade B, queue tracks, wave 2. Row: "new; beside SC-80 and SC-179; the check of the whole application, 23 December (F12)". State: "Fixed on the branch · test `trackClipboard`". DECIDED.md and DECISIONS.md rule nothing on where several duplicated tracks go.
+
+**Left undone** (in the row):
+- Where Live 12 puts the copies when the selected tracks are apart from each other wants one reading. LIVE-REFERENCE.md has no measurement. The branch puts them together below the last selected track of each parent. With one track, this is the old behaviour.
+- Copies made in one command are cloned one by one. A send or input from one copied track to another still points at the original, not at its copy. That is the same as copying them one at a time.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI, adi_ui_shell_tests, track_delete, track_recording, pitch_clip_image and builtin_devices.
+
+**Ran:**
+- `--track-clipboard-only` with a fresh ADI_HOME: 22 checks, 0 failures.
+- Through ctest, all passed: ui_shell (full, 120 s), ui_appearance_settings, track_delete, track_recording, pitch_clip_image and builtin_devices.
+- The check added clip_properties, remarks and ui_document, which also copy tracks, for 9 of 9.
+- A clang-18 syntax pass on `ui_shell.cpp` with `-Wshorten-64-to-32 -Wconversion` was clean.
+- The six validators pass, also after `66de3cd54`.
+
+**Not run:**
+- The full ctest set.
+- macOS and Windows builds (the MSVC shadowing rules were checked only by reading).
+- Live 12 itself, for where the copies land.
+
+**Second check** (a separate agent) passed. Its probes, all through the real code:
+- A Shift+click range of three tracks.
+- Picking in reverse order.
+- Ctrl+D twice before a frame.
+- Paste twice.
+- A grouped child beside a top-level track.
+- A paste into a group.
+
+All passed, and Undo was right each time. Its nits:
+- The group check also passes on main, so it guards the new rule that skips children of a selected group, not the main fault. It sets the selection directly and does not check that the child copy's parent is the group copy.
+- The block sets `copyTrackDevices = {}`, so two copied tracks with hosted plug-in state are not tested. That is equivalent today, because only `stateBlobs` are filled.
+- The row's style. Fixed in `66de3cd54`.
+
+For win: fixes ready: claude-work/sane-12-multi-track-clipboard at 66de3cd54 (from main at 8364b710e)
+
 ## 2026-12-24 23:50 UTC · Job 8, F5+F6 round 3: gemini's two points on Delete with focus
 
 **Branch:** `claude-work/sane-5-6-delete-focus` at `84f74e0b8`, from main at `8364b710e`. Round 3 is two commits on top of `9d5f316dd`, and only these need reading: the fix `1d9b902f6` and my one-line register note `84f74e0b8`. `git diff 9d5f316dd..84f74e0b8` shows all of round 3.
