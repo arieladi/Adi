@@ -2588,8 +2588,22 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
                 return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
             });
         };
-        if (std::exchange(s.releaseHeld, false)) s.node->heldNotes().releaseAll(s.events);
-        else if (s.node->heldNotes().any()) s.node->heldNotes().releaseMissing(s.events, connected);
+        if (std::exchange(s.releaseHeld, false)) {
+            // An off already in this block's list, or queued into this slot and
+            // not cancelled below, is on its way. Doubling it would release twice.
+            const auto releasing = [&](std::uint64_t id, std::uint16_t key) {
+                const auto same = [&](const Event& e) {
+                    return e.type == EventType::NoteOff && e.noteId == id && (id != 0 || e.dim == key);
+                };
+                return std::any_of(s.events.begin(), s.events.end(), same) ||
+                       std::any_of(s.pending.begin(), s.pending.begin() + s.pendingCount,
+                                   [&](const Slot::Pending& p) {
+                                       return same(p.e) &&
+                                           !(p.e.paramId && !s.producers.empty() && !connected(p.e.paramId));
+                                   });
+            };
+            s.node->heldNotes().releaseAll(s.events, releasing);
+        } else if (s.node->heldNotes().any()) s.node->heldNotes().releaseMissing(s.events, connected);
         // Cancel both halves of a delayed note before its onset can escape a retired route.
         if (s.pendingCount && !s.producers.empty()) {
             const auto last = std::remove_if(s.pending.begin(), s.pending.begin() + s.pendingCount,
