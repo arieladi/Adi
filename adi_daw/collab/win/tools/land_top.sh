@@ -24,6 +24,10 @@
 # is the first build of N together with main as it now is, and the only one with the Pd leg at 64
 # bits. Its result is printed leg by leg. Any leg not green, cancelled and never started included,
 # ends this script non-zero.
+#   When N's own run built exactly the tree main now has, heavy macOS legs included, main runs only
+# the Pd leg (.github/scripts/already_proven.py). Its job "already proven: ... run R" names that run;
+# land_read.py reads run R again, and main is green only when R holds. A pull request of documents
+# alone (Markdown under docs or collab that no leg reads) needs no heavy leg before or after.
 #
 # "Green" for N is decided by land_checks.py beside this file: adi_daw's "gate" check is SUCCESS,
 # nothing is pending or failed, the two heavy macOS legs ran and passed when the run built code,
@@ -153,7 +157,7 @@ after_merge() {
     case "$main_v" in
     GREEN)
       show_main
-      echo "$(now) main is GREEN on $mc (#$n): every leg passed"; exit 0 ;;
+      echo "$(now) main is GREEN on $mc (#$n): every leg passed, here or in the run named above"; exit 0 ;;
     RED)
       if [ "${main_running:-0}" = 0 ] || [ -n "$1" ]; then
         show_main

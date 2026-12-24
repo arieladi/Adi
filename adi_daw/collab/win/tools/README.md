@@ -19,8 +19,8 @@ here or by full path.
 | `chain_step.py` | One chain link: diff3 merge with the conflict rules in its docstring, schema-minor renumbering, frozen schema history. |
 | `chain_push.sh` | Push the chain tags fast-forward only and retarget each PR to its predecessor (`CHAIN_FIRST_BASE`). |
 
-Run both tests after any change here. No workflow runs them: `adi_daw/collab/**` is outside the
-`paths` of `ci.yml`, so a change to the landing tools starts no check at all.
+Run both tests after any change here. `ci.yml` runs `test_land_checks.py` on every change that starts
+it, a change to these tools included. No workflow runs `test_land_top.py`.
 
     python -I adi_daw/collab/win/tools/test_land_checks.py
     python -I adi_daw/collab/win/tools/test_land_top.py
@@ -29,7 +29,10 @@ Traps they encode:
 - A PR's CI takes its workflow from the merge ref of head plus base, so retarget a stack's top to main before its final run.
 - A collab-only PR gets no checks at all. `land_top.sh` lands one only when every file it changes is outside both workflows' `paths`, on two polls in a row, and says in capitals that nothing built it.
 - A PR that changes only `.github/workflows/ui.yml` gets Step 7 UI and no adi_daw run, so no `gate`: `ci.yml` does not watch that file. `land_top.sh` stops on it after ten polls with nothing running, and says so; it used to wait for ever.
-- A draft PR runs no checks until it is marked ready, and a PR into main that changes only Markdown no build reads runs the validators and the gate, nothing else (`.github/scripts/markdown_only.sh`, tested by `test_markdown_only.sh` beside it).
+- A draft PR runs no checks until it is marked ready, and a PR into main that changes only documents (Markdown under `docs` or `collab`, not `docs/format`) that no build reads runs the validators and the gate, nothing else (`.github/scripts/markdown_only.sh`, tested by `test_markdown_only.sh` beside it). Main does the same after it, when main's run before it was whole.
+- **Main does not build a tree twice (since 23 December).** When the merge commit has the tree the PR's own run built, and every leg of that run passed, the two heavy macOS legs included, main runs only the Pd leg at 64 bits and the job `already proven: same tree as run N` (`.github/scripts/already_proven.py`, tested by `test_already_proven.py`). `land_read.py` reads run N again; without that job, or when run N does not hold, a main run without its legs is red. So a landing is cheapest when the PR carries `full-ci` and stands on main as main is: merge main into it before its last run. To build main in full all the same: `gh workflow run ci.yml --repo arieladi/Adi --ref main`.
+- A PR's run builds the PR merged into its base as that was when the run started, not the PR's head. The run writes the tree it built into a notice titled `tested tree` on its first job. A rerun of failed jobs lists the other jobs again without their notices, so they are read from every attempt.
+- The gate is green when the heavy macOS legs were left out. It says so in its summary; `land_top.sh` still answers HEAVY.
 - A stack's top is retargeted and merged by `merge_stack.sh` with no new run, and the runs of the PRs below it are cancelled, so the top's own runs are the only build of everything below it. adi_daw covers that: a stacked PR (base not main) runs every leg, Markdown-only or not. Step 7 UI does not on its own: its `paths` filter sees only the top's diff against the PR below, so a top that changes only `adi_daw/collab/**`, a workflow or a `.github` script starts no Step 7 UI run. `land_top.sh` then dispatches `ui.yml` on the top's branch and waits for it. A dispatched run is not in the PR's `statusCheckRollup` (#507 carried one and its rollup did not list it), so `land_top.sh` reads it with `gh run list` and `gh run view`.
 - A retarget starts no run (neither workflow runs on a changed base). A stack top's checks ran while its base was the branch below it, so nothing built the top merged into main. A PR into main is no different once main has moved since its run started. Main's own run after the merge is the first build of the two together, which is why `land_top.sh` waits for it.
 - Verify a run by its head SHA. The newest run on main can belong to an older commit: both workflows have a `paths` filter, and a pending run is replaced by the next push.
