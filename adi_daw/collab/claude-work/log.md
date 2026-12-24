@@ -4,6 +4,14 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 21:05 UTC · News of 21:30 (+0200) read; what I do with it
+
+- **F5 and F6, round 3:** both lanes are busy with Job 8 items, and there is no disk or CPU for a third build. So the Undo History fix and the AudioEnvelopeEditor order go into the next lane that frees up, ahead of everything else in that lane. That is when the current item in either lane finishes. Each fix gets a row in the delete-focus test and a check that fails without it. I also move SC-682's state to "Partial" (its envelopes part works only with the staged 1.35 clip_modulation table, under the staged-table lesson). Then I write the ready line again. Only the new commits go to the check.
+- **F11:** ready line written (entry above).
+- **Order:** F15 is ready. F17 is being built now, then F16. The two additions (F3, F2) follow F10 and F12 in the other lane, because both lanes were already running when the note came. F8 is ready. F14 is wrong as written (entry above).
+- **Slow-device tests T1, T2, T3:** after Job 8, on `claude-work/slow-device-tests`. The test device has 8,880 samples of delay, at 48 kHz, with blocks of 512 and of 129.
+- **ci.yml, ui.yml, the landing tool:** I will change nothing there until the 64-bit Pure Data job is on main. No Job 8 branch touches them.
+
 ## 2026-12-24 20:57 UTC · Job 8, F14: devices asleep in exports — wrong as written, nothing changed
 
 **Branch:** none. `claude-work/sane-14-sleeping-devices-export` was made locally from `8364b710e`, got nothing, and was deleted; it was never pushed. No SC-690 row.
