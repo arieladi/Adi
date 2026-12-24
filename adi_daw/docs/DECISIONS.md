@@ -23492,7 +23492,7 @@ the fix branch for it, he ruled on what the branch leaves.
 | d2 | SC-303 on main (#959, `codex/rack-chains`) |
 | d1, d3 | SC-305 on main (#1004). The table waits for schema minor 1.50 to be switched on (DF-E154); until then the switch is kept in the window state |
 | d1 | `collab/RESERVATIONS.md`, schema minor 1.50 |
-| d4 | a register row, still owed: the branch landed with #1004 |
+| d4 | DF-W89 |
 
 ### Amendments, in one place
 
