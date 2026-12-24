@@ -6204,6 +6204,16 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
     synchronise();
     return outcome;
 }
+ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording &midi,
+                                                                  const engine::AudioRecordingResult &recorded,
+                                                                  const std::string &reason) {
+    const auto location = retainedCaptureLocation(recorded);
+    auto outcome = commitMidiTake(midi, {}, location);
+    if (!outcome.ok)
+        return {false, {}, attachmentFailure(recorded, reason)};
+    outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." + location;
+    return outcome;
+}
 bool ProjectDocument::canCaptureMidi() const noexcept {
     return !store_->readOnly() && !recording_ && !landing_ && session_.midiHistoryAvailable();
 }
@@ -6336,9 +6346,10 @@ void ProjectDocument::landTake() {
         std::vector<std::int64_t> lastPassClips;
         const auto capturedPasses = audio->passes();
         std::vector<bool> heardPasses(capturedPasses.size());
-        bool unplacedTrack = false;
+        bool unplacedTrack = false, committedTake = false;
         const auto refuse = [&](const std::string &reason) {
-            landed_ = TakeLanded{false, {}, attachmentFailure(*audio, reason)};
+            landed_ = hasMidi && !committedTake ? keepMidiWithoutAudio(*midi, *audio, reason)
+                                                : TakeLanded{false, {}, attachmentFailure(*audio, reason)};
         };
         try {
             RowIds rows(store_->db());
@@ -6375,6 +6386,7 @@ void ProjectDocument::landTake() {
                 refuse(committed.error);
                 return;
             }
+            committedTake = true;
             if (hasMidi)
                 finishMidiTake(*midi, edit, committed, outcome);
         } catch (const std::exception &error) {
@@ -6440,10 +6452,12 @@ void ProjectDocument::landTake() {
             take.midiProblem = std::move(midiProblem);
             take.startStaging(media::projectFolder(*store_));
         } catch (const std::exception &error) {
-            const auto &recorded = takePublication_ ? takePublication_->recorded : *audio;
-            landed_ = TakeLanded{false, {}, attachmentFailure(recorded, error.what())};
-            takePublication_.reset();
+            const auto publication = std::move(takePublication_);
+            const auto &recorded = publication ? publication->recorded : *audio;
+            auto *played = publication && publication->midi ? publication->midi.get() : hasMidi ? midi.get() : nullptr;
             landing_ = false;
+            landed_ = played ? keepMidiWithoutAudio(*played, recorded, error.what())
+                             : TakeLanded{false, {}, attachmentFailure(recorded, error.what())};
         }
         return;
     }
@@ -6470,7 +6484,8 @@ void ProjectDocument::pollTakePublication() {
         landing_ = false;
     };
     const auto refuse = [&](const std::string &error) {
-        finish({false, {}, attachmentFailure(take.recorded, error)});
+        finish(take.midi ? keepMidiWithoutAudio(*take.midi, take.recorded, error)
+                         : TakeLanded{false, {}, attachmentFailure(take.recorded, error)});
     };
     const auto keepPlaceableMidi = [&](const std::string &reason) {
         const auto location = retainedCaptureLocation(take.recorded);

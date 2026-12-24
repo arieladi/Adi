@@ -724,6 +724,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollRecording(bool deviceStopped);
     void landTake();
     TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation);
+    // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says where the
+    // audio stayed. With no MIDI to add, the audio's refusal as before.
+    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason);
     void finishMidiTake(const MidiRecording &, const recording::RecordingEdit &, const SubmitResult &, TakeLanded &);
     void pollTakePublication();
     bool waitForTake(bool forceDetached);

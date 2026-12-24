@@ -6725,6 +6725,101 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
         check(exact, "the saved but unplaced WAV still holds all captured PCM");
     }
 }
+// SC-679: audio and MIDI recorded in one pass. The audio cannot be placed, as with a full drive, so it
+// stays in the recording folder. The played notes are still added where they were played, and the
+// message says so. Both the plain take and the loop take.
+void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
+    check(doc != nullptr, "SC-679: a project for a mixed take whose audio cannot be added");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr int frames = 64;
+    const auto end = doc->view().current()->tempo->secondsToTicks(4.0 * frames / 48000.0);
+    if (!set("track.setArm", {{"id", 2}, {"armed", true}}) || !set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) ||
+        !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) ||
+        (loop && !set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", end}})) || !doc->synchronise())
+        throw std::runtime_error("could not configure the mixed take");
+    doc->prepare(48000, frames);
+    // Placing the audio needs Samples/Recorded. A file in its place refuses the audio, as a full drive does.
+    const auto project = media::projectFolder(doc->store());
+    std::filesystem::create_directories(project / "Samples");
+    {
+        std::ofstream file(project / "Samples" / "Recorded");
+        if (!(file << "not a directory"))
+            throw std::runtime_error("could not obstruct recording publication");
+    }
+    const auto recovery = dir / "recordings";
+    if (!doc->startRecording(0, 1, false, 0, media::pathUtf8(recovery)))
+        throw std::runtime_error(doc->error());
+    std::array<float, frames> in{}, left{}, right{};
+    in.fill(.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
+              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+          "SC-679: one note is played while the take records");
+    for (int i = 0; i < (loop ? 6 : 2); ++i)
+        block();
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-679: the mixed take settles");
+    std::filesystem::path capture;
+    for (const auto &entry : std::filesystem::directory_iterator(recovery))
+        if (entry.is_directory() && media::pathUtf8(entry.path().filename()).starts_with(".adi-record-"))
+            capture = entry.path();
+    const auto landed = doc->takeLanded();
+    if (landed && !landed->ok)
+        std::printf("SC-679 %s take: %s\n", loop ? "loop" : "plain", landed->message.c_str());
+    auto &db = doc->store().db();
+    const auto midiClips = [&] {
+        return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND kind='midi'").getInt();
+    };
+    check(landed && landed->ok && midiClips() == 1 && !landed->clips.empty(),
+          loop ? "SC-679: the loop take adds its MIDI though its audio cannot be added"
+               : "SC-679: the take adds its MIDI though its audio cannot be added");
+    check(landed && landed->message.find("The MIDI was added. The audio could not be added") != std::string::npos &&
+              !capture.empty() && landed->message.find(media::pathUtf8(capture)) != std::string::npos,
+          "SC-679: the message says the MIDI was added and where the audio stayed");
+    check(db.execAndGet("SELECT count(*) FROM media_files").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4").getInt() == 0,
+          "SC-679: the audio track gets no clip and no media row");
+    if (landed && landed->ok && midiClips() == 1) {
+        const auto clip = db.execAndGet("SELECT id FROM clips WHERE track_id=2 AND kind='midi'").getInt64();
+        const auto detail = engine::readClipDetails(doc->store(), clip, true, true);
+        check(detail.clip && detail.clip->posTicks == 0 && detail.clip->notes.size() == 1 &&
+                  detail.clip->notes.front().key == 64,
+              "SC-679: the note lands where it was played");
+        // Record Quantize, on in a new song, is its own Undo step after a plain take (ADR-0286).
+        const auto step = doc->ops().nextUndo();
+        const bool quantized = step && step->label == "Record Quantize";
+        check((!quantized || doc->ops().undo().ok) && doc->ops().undo().ok && midiClips() == 0 &&
+                  doc->ops().redo().ok && midiClips() == 1,
+              "SC-679: Undo removes the kept MIDI and Redo brings it back");
+    }
+    check(!capture.empty() && std::filesystem::is_regular_file(capture / "take-0.wav"),
+          "SC-679: the WAV stays in the recording folder");
+}
 // SC-502: measure a click sent through a software cable with Loop and Monitor off.
 // At 48 kHz the reported 114 ms spans eleven full callbacks and 192 more frames.
 void calibratedOverdub(const std::filesystem::path &dir) {
@@ -11813,6 +11908,18 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--refused-take-midi-only") {
+        try {
+            test::TempDirectory plain("ui_document", "recording_publication_refused_midi");
+            test::TempDirectory looped("ui_document", "loop-publication-refused-midi");
+            refusedRecordingKeepsMidi(plain.path(), false);
+            refusedRecordingKeepsMidi(looped.path(), true);
+        } catch (const std::exception &error) {
+            check(false, error.what());
+        }
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
@@ -12021,6 +12128,8 @@ int main(int argc, char **argv) {
         mixedRecordingLatency(mixedLatencyDir.path());
         test::TempDirectory refusedPublicationDir{"ui_document", "recording_publication_refused"};
         refusedRecordingKeepsAudio(refusedPublicationDir.path());
+        test::TempDirectory refusedMidiDir{"ui_document", "recording_publication_refused_midi"};
+        refusedRecordingKeepsMidi(refusedMidiDir.path(), false);
         test::TempDirectory loopClockDir("ui_document", "loop-clock-admission");
         loopClockAdmission(loopClockDir.path());
         test::TempDirectory xrunDir("ui_document", "recording-gap-xrun");
@@ -12037,6 +12146,8 @@ int main(int argc, char **argv) {
         loopRecord(changedLoopClockDir.path(), true);
         test::TempDirectory refusedLoopDir("ui_document", "loop-publication-refused");
         refusedRecordingKeepsAudio(refusedLoopDir.path(), true);
+        test::TempDirectory refusedLoopMidiDir("ui_document", "loop-publication-refused-midi");
+        refusedRecordingKeepsMidi(refusedLoopMidiDir.path(), true);
         test::TempDirectory countInDir("ui_document", "count-in");
         countInPositionFeedback(countInDir.path());
         test::TempDirectory guardDir("ui_document", "guard");
