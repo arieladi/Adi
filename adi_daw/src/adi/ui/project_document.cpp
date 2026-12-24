@@ -764,6 +764,10 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         const auto it = banks_->active.find(id);
         return it != banks_->active.end() && it->second.b;
     };
+    feed_.trackName = [this](std::int64_t id) {
+        const auto shown = view_.current();
+        return shown ? shownTrackName(SnapshotReader(shown), id) : std::string{};
+    };
     ops_.prepareProjectUndo([this](std::string &reason) {
         if (settlePluginEditors()) return true;
         reason = error_;

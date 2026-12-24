@@ -275,10 +275,10 @@ struct KeyProbe final : device::DeviceInstance {
     device::DeviceIdentity identity_;
     double keyPeak = 0, choice = 0;
     device::ParamDescriptor descriptor;
-    KeyProbe() {
+    explicit KeyProbe(const char *uid = "owned.key", const char *parameter = "choice") {
         identity_.format = "internal";
-        identity_.uid = "owned.key";
-        descriptor.id = "choice";
+        identity_.uid = uid;
+        descriptor.id = parameter;
         descriptor.name = "Choice";
         descriptor.shape = device::ParamShape::Menu;
         descriptor.stepCount = 13;
@@ -2387,6 +2387,85 @@ void keyMenus(AppCommands& commands,const std::filesystem::path& directory){
     if(recovery.size()==1 && recovery[0].action)recovery[0].action();
     check(recovery.size()==1 && recovery[0].name=="None" && actions==5 && !source,"an unavailable stored key exposes only its recovery removal, never fabricated source choices");
 }
+// The strip redraws only when the document publishes a changed panel, so the route is part of one.
+void compressorKeyFollowsSong(AppCommands &commands, const std::filesystem::path &directory) {
+    StoreError status{};
+    const auto path = directory / "compressor-key.adi";
+    auto store = Store::createEmpty(path, status);
+    check(bool(store), "compressor key fixture opens");
+    if (!store) return;
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','# Audio',1),"
+                     "(3,'audio','Bass',2),(4,'audio','First',0);"
+                     "INSERT INTO device_chains(id,track_id,name) VALUES(3,3,'Devices');"
+                     "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.compressor','Compressor');"
+                     "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(30,3,0,'Compressor',77);");
+    store.reset();
+    std::string error;
+    auto document = ProjectDocument::open(path, false, [](const engine::DeviceRequest &, std::string &) {
+        auto probe = std::make_unique<KeyProbe>("org.adidaw.builtin.compressor", "12");
+        probe->choice = 1.; // Sidechain on
+        return probe;
+    }, error);
+    check(bool(document), "compressor key document opens");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "compressor-key");
+    root.setSize(1200, 800);
+    UiPeerRoot peer;
+    peer.setSize(1200, 800);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    auto &strip = root.devices;
+    strip.setVisible(true);
+    strip.publication = [&] { return document->parameterFeed().current(); };
+    strip.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    strip.keyChoices = [&](const DevicePanelData &target) { return document->deviceKeyChoices(target); };
+    strip.setKey = [&](const DevicePanelData &target, const DeviceKeyChoice &choice) {
+        return document->setDeviceKeyChoice(target, choice);
+    };
+    std::int64_t now = 0;
+    const auto shows = [&](const char *source, const char *tap) {
+        document->tick(now += 20);
+        strip.frame(3);
+        std::string from, point;
+        for (const auto &panel : strip.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *button = dynamic_cast<juce::TextButton *>(child)) {
+                    if (button->getTitle() == "Sidechain Input") from = button->getButtonText().toStdString();
+                    if (button->getTitle() == "Sidechain Tap") point = button->getButtonText().toStdString();
+                }
+        if (from != source || point != tap)
+            std::fprintf(stderr, "the strip shows '%s', '%s'\n", from.c_str(), point.c_str());
+        return from == source && point == tap;
+    };
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok && document->synchronise();
+    };
+    check(shows("Audio From", "Post Mixer"), "SC-293: a Compressor without a key says so");
+    const auto target = document->parameterFeed().current()->front();
+    const auto still = document->parameterFeed().current();
+    document->tick(now += 20);
+    check(document->parameterFeed().current() == still, "a tick that changes nothing publishes nothing");
+    check(document->setDeviceKey(target, 2, "post_fx") && shows("2 Audio", "Post FX"), "SC-293: a chosen key shows at once");
+    check(document->setDeviceKey(target, 2, "pre_fx") && shows("2 Audio", "Pre FX"), "SC-293: so does its new tap");
+    check(edit("track.delete", {{"id", 4}}) && shows("1 Audio", "Pre FX"),
+          "SC-293: the source takes its new number when a track before it goes");
+    check(edit("track.rename", {{"id", 2}, {"name", "Kick"}}) && shows("Kick", "Pre FX"), "SC-293: and its new name");
+    check(edit("track.delete", {{"id", 2}}) && shows("Audio From", "Post Mixer"),
+          "SC-293: deleting the source clears the key on the strip");
+    check(document->ops().undo().ok && document->synchronise() && shows("Kick", "Pre FX"), "SC-293: Undo shows it again");
+    check(document->ops().redo().ok && document->synchronise() && shows("Audio From", "Post Mixer"),
+          "SC-293: Redo clears it again");
+    peer.removeChildComponent(&root);
+    peer.removeFromDesktop();
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2405,6 +2484,7 @@ int main() {
     focusOneBarScope(commands, temporary.path());
     cleanCompressor(commands, temporary.path());
     keyMenus(commands, temporary.path());
+    compressorKeyFollowsSong(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

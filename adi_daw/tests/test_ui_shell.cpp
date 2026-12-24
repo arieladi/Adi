@@ -15743,6 +15743,56 @@ void midiLearnModes(const std::filesystem::path &dir) {
     root.copyTrackDevices = {};
     root.frame();
     selectLead();
+    // Undo and its kin act at once, without the 250 ms a turn rests before it is written.
+    root.settleEdits = [&] { return document->settleParameters(); };
+    const auto turn = [&](int raw) {
+        mark = History(store).head();
+        panBefore = pan();
+        input(32, raw - 5);
+        input(32, raw);
+        const double heardPan = pan();
+        check(std::abs(heardPan - (raw / 127. * 2. - 1.)) < .01 && std::abs(heardPan - panBefore) > .01 &&
+                  History(store).head() == mark,
+              "a mapped knob still turning is heard and not yet written");
+        return heardPan;
+    };
+    double turned = turn(20);
+    check(root.command(AppCommands::Undo) && History(store).head() == mark && std::abs(pan() - panBefore) < 1e-9,
+          "Undo while a mapped knob turns takes the turn back in one step");
+    check(root.command(AppCommands::Redo) && std::abs(pan() - turned) < 1e-9, "and Redo brings it again");
+    root.command(AppCommands::Undo);
+    turned = turn(40);
+    check(!root.command(AppCommands::Redo) && std::abs(pan() - turned) < 1e-9 && History(store).head() != mark,
+          "Redo while a mapped knob turns keeps the turn: it is the latest step now");
+    const auto stepBefore = document->ops().nextUndo()->txnId;
+    turn(60);
+    check(root.restoreStep(stepBefore) && std::abs(pan() - turned) < 1e-9,
+          "a step picked in the Undo History while a mapped knob turns is restored, the turn undone");
+    check(root.latchKey(AppCommands::SoloSelected, 's', true, 10000) && root.current()->findTrack(40)->soloed,
+          "S held solos the track");
+    turned = turn(80);
+    check(!root.latchKey(0, 's', false, 10600) && root.current()->findTrack(40)->soloed &&
+              std::abs(pan() - turned) < 1e-9 && History(store).head() != mark,
+          "S let go while a mapped knob turns: the turn is the latest step, and nothing goes back");
+    const auto tempo = [&] {
+        root.frame();
+        return root.bpm();
+    };
+    const double bpm = tempo();
+    root.tapTempo(100000);
+    root.tapTempo(100600);
+    check(std::abs(tempo() - 100) < 1e-9, "two taps set the tempo");
+    turned = turn(110);
+    root.tapTempo(101300);
+    check(std::abs(pan() - turned) < 1e-9 && std::abs(tempo() - 100) > .1,
+          "a tap while a mapped knob turns moves the tempo and keeps the turn");
+    check(root.command(AppCommands::Undo) && std::abs(tempo() - 100) < 1e-9 && std::abs(pan() - turned) < 1e-9 &&
+              root.command(AppCommands::Undo) && std::abs(pan() - panBefore) < 1e-9 &&
+              root.command(AppCommands::Undo) && std::abs(tempo() - bpm) < 1e-9,
+          "the tap, the turn and the first taps are one Undo step each, in that order");
+    root.settleEdits = {};
+    root.frame();
+    selectLead();
     // Recording automation: both turns are written as they move, one Record Automation step each.
     std::array<float, 64> left{}, right{};
     float *outputs[]{left.data(), right.data()};

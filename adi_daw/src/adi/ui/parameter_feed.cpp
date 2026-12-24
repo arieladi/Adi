@@ -20,7 +20,7 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
         // The instance stamp includes the preparation shape and token epoch.
         return std::tie(d.id, d.track, d.chain, d.instance, d.bankB, d.rack, d.available, d.latency,
                         d.name, d.enabled, d.activatorAvailable, d.playingEnabled,
-                        d.instrument, d.plugin, d.uid, d.route, d.mpeZone, d.sidechainChannels,
+                        d.instrument, d.plugin, d.uid, d.route, d.mpeZone, d.sidechainChannels, d.keyRoutes,
                         d.processingIssue, d.loadIssue,
                         d.pluginTouch, d.recentPluginTouches, d.axes,
                         d.metadata, d.cachedRecords, d.defaults, d.parameterGroups,
@@ -147,6 +147,15 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
         for (const auto &saved : model.pluginParams) saved_[{saved.deviceId, saved.paramId}] = saved.normalized;
         savedRevision_ = modelRevision;
     }
+    if (keyNamesRevision_ != modelRevision) {
+        keyNames_.clear();
+        keyNamesRevision_ = modelRevision;
+    }
+    const auto keySourceName = [&](std::int64_t track) -> const std::string & {
+        const auto [found, added] = keyNames_.try_emplace(track);
+        if (added && trackName) found->second = trackName(track);
+        return found->second;
+    };
     const auto publishChain = [&](const auto &self, const rows::DeviceChain &chain, std::int64_t track,
                                   ParameterPublication &destination) -> void {
         for (const auto &row : model.devices) {
@@ -181,6 +190,10 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                     data.route = route.route;
                     break;
                 }
+            for (const auto &key : model.routing)
+                if (key.dstId == row.id && key.kind == "sidechain" && key.dstKind == "device")
+                    data.keyRoutes.push_back({key.srcKind, key.srcId, key.keyTap, key.enabled,
+                                              key.srcKind == "track" ? keySourceName(key.srcId) : std::string{}});
             auto *instance = session.instanceFor(row.id);
             const auto *entry = session.entryFor(row.id);
             const bool resolved = entry && !entry->retired && !entry->parked &&

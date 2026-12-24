@@ -625,6 +625,10 @@ void AdiRootComponent::remoteMidi(const std::string &port, int channel, int numb
 void AdiRootComponent::settleRemoteMidi() {
     if (midiMap_) midiMap_->settle();
 }
+bool AdiRootComponent::settleHeldEdits() {
+    settleRemoteMidi();
+    return !settleEdits || settleEdits();
+}
 void AdiRootComponent::syncMidiMap() {
     if (!midiMap_) return;
     try {

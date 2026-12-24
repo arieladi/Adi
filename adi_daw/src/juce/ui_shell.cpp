@@ -3636,7 +3636,7 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
     // Only the step the press made, while it is still the latest: an edit since then stays, and so
     // does what the press made under it. Going back pauses no Follow, as an undo from the menu does.
     // A knob edit still held commits first (DF-W29), so the check sees the step that is latest.
-    if (settleEdits && !settleEdits())
+    if (!settleHeldEdits())
         return false;
     const auto last = submitter_.nextUndo();
     if (back->step == 0 || !last || last->txnId != back->step)
@@ -7774,7 +7774,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
                                      const std::function<bool()> &reload) {
     if (recordingHoldsHistory())
         return fail(kRecordingHistoryMessage);
-    if (settleEdits && !settleEdits())
+    if (!settleHeldEdits())
         return false;
     const auto result = restore();
     if (result.sessionReloadRequired && reload())
@@ -8212,8 +8212,7 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
         return true;
     // The run's step gives way to this tap's, while it is still the latest: one step for the run. A
     // knob edit still held commits first (DF-W29), so the check sees the step that is latest.
-    if (settleEdits)
-        settleEdits();
+    (void)settleHeldEdits();
     if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_) {
         const bool paused = arrangement.followPaused;
         command(AppCommands::Undo);
@@ -8795,7 +8794,7 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::Redo: {
         // A knob's last edit, still held for its quiet interval, is the step the user sees last: it
         // commits first, so Undo takes it back and nothing commits on top of a Redo (DF-W29).
-        if (settleEdits && !settleEdits())
+        if (!settleHeldEdits())
             return false;
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
         if (result.sessionReloadRequired && restoreStoredHistory) {
