@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_devices.hpp"
+#include "ui_mpe_menu.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
 #include "ui_builtin_cards.hpp"
 #include "ui_shell.hpp"
 #include "ui_drum_pads.hpp"
@@ -1561,15 +1563,15 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         follow.setTooltip("Select all chains receiving a signal in this rack.");
         follow.setClickingTogglesState(true);
         follow.getProperties().set("live.small", true);
-        follow.setToggleState(owner.strip.root.state().rackAutoSelect.contains(owner.id), juce::dontSendNotification);
+        follow.setToggleState(autoSelectEnabled(), juce::dontSendNotification);
         follow.onClick = [this] {
             if (!owner.validTarget()) return;
             auto &root = owner.strip.root;
-            auto &enabledRacks = root.state().rackAutoSelect;
-            if (follow.getToggleState()) enabledRacks.insert(owner.id);
-            else enabledRacks.erase(owner.id);
+            auto &switches = root.viewStateStore().rackAutoSelect();
+            switches.set(owner.id, follow.getToggleState());
             snapshot();
-            root.persist();
+            // A song without the staged table keeps the switch in its window state, as main does.
+            if (!switches.stored()) root.persist();
         };
         owner.addAndMakeVisible(follow);
         if (owner.data && owner.data->uid == kDrumRackUid) {
@@ -1723,6 +1725,9 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
         list.setSelectedRows(keep, juce::dontSendNotification);
         list.repaint();
     }
+    bool autoSelectEnabled() const {
+        return owner.strip.root.viewStateStore().rackAutoSelect().enabled(owner.id, owner.data && owner.data->uid == kDrumRackUid);
+    }
     void updateCreation() {
         const auto *track = owner.data ? owner.strip.root.reader().findTrack(owner.data->track) : nullptr;
         create.setEnabled(track && !track->frozen && !track->frozenByGroup && bottom->getNumRows()<6);
@@ -1739,7 +1744,13 @@ struct DevicePanelView::RackView final : juce::ListBoxModel {
                 updateCreation();
             }
         }
-        if (!follow.getToggleState()) return;
+        if (returnList) return;
+        const bool following = autoSelectEnabled();
+        if (follow.getToggleState() != following) {
+            follow.setToggleState(following, juce::dontSendNotification);
+            snapshot();
+        }
+        if (!following) return;
         juce::SparseSet<int> active;
         int first = -1;
         bool changed = false;
@@ -2291,6 +2302,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
     updateEqPreview(d);
     const bool bypassChanged = data != nullptr && data->enabledNow() != d.enabledNow();
     data = &d;
+    presentCompressorKey(d);
     const bool showXY = !mixCard_ && d.available && d.plugin && d.axes.has_value();
     const bool layoutXY = showXY != static_cast<bool>(hostedXY_);
     if (showXY) {
@@ -2430,7 +2442,10 @@ void DevicePanelView::present(const DevicePanelData &d) {
                 });
                 const bool randomWave = d.format == "internal" && d.uid == "org.adidaw.builtin.delay" &&
                                         r.id == "22" && std::round(builtin_card::value(d, "21") * 6) >= 5;
-                c->setEnabled(!r.missing && declared != d.declarations().end() && declared->modifiable && !randomWave);
+                const bool external = keySource_ && builtin_card::value(d, "12") >= .5;
+                const bool inactive = keySource_ && (external ? r.id == "9" : r.id == "13" || r.id == "14");
+                c->setEnabled(!r.missing && declared != d.declarations().end() && declared->modifiable &&
+                              !randomWave && !inactive);
                 if (nativeFunction() && !r.missing && declared != d.declarations().end() && !declared->modifiable)
                     c->setTooltip("Read-only in this device tier. The current setting is retained; editing is not connected.");
                 break;
@@ -2445,6 +2460,17 @@ void DevicePanelView::present(const DevicePanelData &d) {
     presentBuiltinCard();
     if (cardSafe && (loadStateChanged || !parameterPages.empty() || mixCard_ || hadBuiltinCard || builtinCard_)) resized();
 }
+namespace {
+constexpr int keyMenuHeight = 41;
+juce::Rectangle<int> keyControlBounds(const std::string &id, int height) {
+    constexpr int h = ParameterControl::kHeight, w = ParameterControl::kWidth;
+    if (height >= h + keyMenuHeight && (id == "12" || id == "15"))
+        return {id == "12" ? 0 : w, 0, w - 4, h};
+    if (height >= 2 * h + keyMenuHeight && (id == "13" || id == "14"))
+        return {id == "13" ? 0 : w, h + keyMenuHeight, w - 4, h};
+    return {};
+}
+} // namespace
 int DevicePanelView::widthFor(int height) const noexcept {
     if (strip.folded(id))
         return kFoldedWidth;
@@ -2457,7 +2483,9 @@ int DevicePanelView::widthFor(int height) const noexcept {
                     (eqPresentation() && parameterPageUnavailableReason().empty() &&
                      (!functionBands_.empty() || !functionSections_.empty()) ? kPageHeight : 0);
     const int rows = std::max(1, (height - top - 2) / ParameterControl::kHeight);
-    const auto count = static_cast<std::size_t>(std::count_if(controls.begin(), controls.end(), [&](const auto &c) { return parameterShown(c->parameter); }));
+    const auto count = static_cast<std::size_t>(std::count_if(controls.begin(), controls.end(), [&](const auto &c) {
+        return (!keySource_ || keyControlBounds(c->parameter, height - top).isEmpty()) && parameterShown(c->parameter);
+    }));
     const int columns = static_cast<int>((count + static_cast<std::size_t>(rows) - 1) /
                                          static_cast<std::size_t>(rows));
     // Wide enough for the title bar's switches, a name and Configure; and a sample tile beside.
@@ -2465,8 +2493,8 @@ int DevicePanelView::widthFor(int height) const noexcept {
     for (const auto &page : parameterPages) pageWidth += pageSelectorWidth(page) + (page.enableParameter.empty() ? 0 : 18) + 3;
     const int sampleWidth = !sample ? 0 : colorCab_ && data && data->available ? kColorCabFallbackWidth : kTileWidth;
     return std::max({eqPresentation() ? 270 : hotSwapButton.isVisible() ? 168 : 150, pageWidth,
-                     std::max(columns, hostedXY_ ? 1 : 0) * ParameterControl::kWidth +
-                         12 + sampleWidth + (hostedXY_ ? HostedXY::width : 0)});
+                     std::max(columns, hostedXY_ ? 1 : 0) * ParameterControl::kWidth + 12 + sampleWidth +
+                         (keySource_ ? keyWidth : 0) + (hostedXY_ ? HostedXY::width : 0)});
 }
 void DevicePanelView::layoutCompactControls(int top) {
     const int h = std::min(ParameterControl::kHeight, getHeight() - top - 2);
@@ -2596,6 +2624,15 @@ void DevicePanelView::resized() {
     functionBand.setBounds(6 + rail, top + 1, 98, kPageHeight - 3);
     functionSection.setBounds(108 + rail, top + 1, std::max(0, std::min(150, getWidth() - 114 - rail)), kPageHeight - 3);
     if (functionControls) top += kPageHeight;
+    const int keySpace = keySource_ ? keyWidth : 0;
+    const bool switchAbove = keySource_ && getHeight() - top >= ParameterControl::kHeight + keyMenuHeight;
+    if (keySource_) {
+        const int y = top + (switchAbove ? ParameterControl::kHeight : 0);
+        keySource_->setVisible(!isFolded);
+        keyTap_->setVisible(!isFolded);
+        keySource_->setBounds(6, y, keyWidth - 4, 18);
+        keyTap_->setBounds(6, y + 20, keyWidth - 4, 18);
+    }
     if (hostedXY_) hostedXY_->layout(top, isFolded);
     const int rows = std::max(1, (getHeight() - top - 2) / ParameterControl::kHeight);
     int visible = 0;
@@ -2603,8 +2640,15 @@ void DevicePanelView::resized() {
         const bool shown = !isFolded && parameterShown(control->parameter);
         control->setVisible(shown);
         if (!shown) continue;
+        if (keySource_) {
+            const auto bounds = keyControlBounds(control->parameter, getHeight() - top);
+            if (!bounds.isEmpty()) {
+                control->setBounds(bounds.translated(6, top));
+                continue;
+            }
+        }
         const int column = visible / rows, row = visible++ % rows;
-        control->setBounds(6 + rail + (hostedXY_ ? HostedXY::width : 0) + column * ParameterControl::kWidth,
+        control->setBounds(6 + rail + keySpace + (hostedXY_ ? HostedXY::width : 0) + column * ParameterControl::kWidth,
                                top + row * ParameterControl::kHeight, ParameterControl::kWidth - 4,
                                ParameterControl::kHeight);
     }
@@ -3097,7 +3141,54 @@ void DevicePanelView::endParameterReorder(const std::string &parameter, juce::Po
         std::rotate(to, from, std::next(from));
     strip.action("device.setPanel", {{"dev", id}, {"params", order}});
 }
-juce::PopupMenu DevicePanelView::sidechainMenu() {
+namespace {
+const char *keyTapName(const std::string &tap) {
+    return tap == "pre_fx" ? "Pre FX" : tap == "post_fx" ? "Post FX" : "Post Mixer";
+}
+} // namespace
+
+void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
+    if (mixCard_ || !d.available || d.format != "internal" || d.uid != "org.adidaw.builtin.compressor") {
+        keySource_.reset();
+        keyTap_.reset();
+        return;
+    }
+    if (!keySource_) {
+        const auto make = [this](KeyMenu kind, const char *caption) {
+            auto button = std::make_unique<juce::TextButton>();
+            button->setTitle(caption);
+            button->getProperties().set("live.small", true);
+            button->setColour(juce::TextButton::buttonColourId, look::button);
+            button->onClick = [this, kind] {
+                if (!beginInteraction(Interaction::Menu)) return;
+                const auto safe = SafePointer<DevicePanelView>(this);
+                const auto epoch = menuEpoch_;
+                auto *anchor = kind == KeyMenu::Source ? keySource_.get() : keyTap_.get();
+                sidechainMenu(kind).showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(anchor),
+                    [safe, epoch](int) {
+                        if (safe && safe->menuEpoch_ == epoch) safe->endInteraction(Interaction::Menu);
+                    });
+            };
+            addChildComponent(*button);
+            return button;
+        };
+        keySource_ = make(KeyMenu::Source, "Sidechain Input");
+        keyTap_ = make(KeyMenu::Tap, "Sidechain Tap");
+    }
+    const auto choices = strip.keyChoices ? strip.keyChoices(d) : std::vector<DeviceKeyChoice>{};
+    const auto selected = std::find_if(choices.begin(), choices.end(), [](const auto &c) {
+        return c.current && c.source;
+    });
+    const bool connected = selected != choices.end();
+    const bool active = builtin_card::value(d, "12") >= .5 && strip.setKey && !choices.empty();
+    keySource_->setButtonText(connected ? juce::String::fromUTF8(selected->name.c_str()) : juce::String("Audio From"));
+    keySource_->setTooltip(keySource_->getButtonText());
+    keySource_->setEnabled(active);
+    keyTap_->setButtonText(connected ? keyTapName(selected->tap) : "Post Mixer");
+    keyTap_->setEnabled(active && connected);
+}
+
+juce::PopupMenu DevicePanelView::sidechainMenu(KeyMenu kind) {
     juce::PopupMenu keys;
     const auto safe = SafePointer<DevicePanelView>(this);
     const auto epoch = menuEpoch_;
@@ -3105,8 +3196,15 @@ juce::PopupMenu DevicePanelView::sidechainMenu() {
         const auto expected=*data;
         const auto choices=strip.keyChoices(expected);
         std::map<std::int64_t,std::pair<juce::String,juce::PopupMenu>> sources;
+        const auto current = std::find_if(choices.begin(), choices.end(), [](const auto &c) { return c.current; });
         for(const auto& choice:choices){
-            juce::PopupMenu::Item item(choice.source?(choice.tap=="pre_fx"?"Pre FX":choice.tap=="post_fx"?"Post FX":"Post Mixer"):"None");
+            if (kind == KeyMenu::Tap && (!choice.source || current == choices.end() || choice.source != current->source))
+                continue;
+            // Switching sources keeps the selected tap. A first connection uses the route default.
+            if (kind == KeyMenu::Source && choice.source &&
+                choice.tap != (current != choices.end() ? current->tap : "post_mixer")) continue;
+            juce::PopupMenu::Item item(choice.source ? keyTapName(choice.tap) : "None");
+            if (kind == KeyMenu::Source && choice.source) item.text = juce::String::fromUTF8(choice.name.c_str());
             item.isTicked=choice.current;
             item.action=[safe,epoch,expected,choice]{
                 if(!safe || safe->menuEpoch_!=epoch)return;
@@ -3114,7 +3212,7 @@ juce::PopupMenu DevicePanelView::sidechainMenu() {
                 if(safe && safe->validTarget() && safe->strip.validExpected(expected) && safe->strip.setKey)
                     safe->strip.setKey(expected,choice);
             };
-            if(choice.source){auto& entry=sources[*choice.source];entry.first=juce::String::fromUTF8(choice.name.c_str());entry.second.addItem(std::move(item));}
+            if(kind == KeyMenu::All && choice.source){auto& entry=sources[*choice.source];entry.first=juce::String::fromUTF8(choice.name.c_str());entry.second.addItem(std::move(item));}
             else keys.addItem(std::move(item));
         }
         for(auto& [sourceId,entry]:sources){(void)sourceId;keys.addSubMenu(entry.first,entry.second);}
@@ -3190,7 +3288,7 @@ juce::PopupMenu DevicePanelView::commands() {
                 if (!safe || safe->menuEpoch_ != epoch) return;
                 safe->endInteraction(Interaction::Menu);
                 if (safe && safe->canCompare() && safe->data->bankB == expected.bankB && safe->validTarget() && safe)
-                    safe->strip.compareDevice(expected, action);
+                    (void)safe->strip.settleAndCompare(expected, action);
             };
             m.addItem(std::move(item));
         }
@@ -3227,6 +3325,8 @@ juce::PopupMenu DevicePanelView::commands() {
                 if (command == ChainCommand::Info) {
                     safe->strip.root.editObjectInfo("chain", found->id);
                 } else if (command == ChainCommand::Save) {
+                    // The preset takes a mapped knob's turn that has not rested yet.
+                    if (!safe->strip.root.settleHeldEdits() || !safe) return;
                     if (auto save = safe->strip.saveChainPreset) save(expected, *found);
                 } else if (current.colors && found->color == chain.color) {
                     safe->strip.action("chain.setColor", {{"id", chain.id}, {"color", color < 0 ? Payload(nullptr) : Payload(color)}});
@@ -3393,6 +3493,17 @@ juce::PopupMenu DevicePanelView::commands() {
                     safe->strip.rememberRoute(expected, choice);
             };
             routes.addItem(std::move(item));
+        }
+        if (expected.mpeZone && strip.root.editStore().db().tableExists("device_mpe_zones")) {
+            routes.addSeparator();
+            routes.addSubMenu("Output Zone", mpeOutputZoneMenu(expected.mpeZone, [safe, epoch, expected](auto zone) {
+                if (!safe || safe->menuEpoch_ != epoch) return;
+                safe->endInteraction(Interaction::Menu);
+                if (!safe || !safe->validTarget() || !safe->strip.validExpected(expected) || expected.mpeZone == zone)
+                    return;
+                safe->strip.action("device.setMpeZone", {{"dev", expected.id}, {"mpeZone", zone.upper ? "upper" : "lower"},
+                                                         {"mpeMembers", zone.memberCount}});
+            }));
         }
         m.addSeparator();
         m.addSubMenu("MPE", routes);
@@ -4252,9 +4363,12 @@ const DevicePanelData *DeviceChainStrip::comparisonTarget() const {
 bool DeviceChainStrip::compareFocused(DeviceCompare action) {
     if (const auto *target = comparisonTarget()) {
         const auto expected = *target;
-        return compareDevice(expected, action);
+        return settleAndCompare(expected, action);
     }
     return false;
+}
+bool DeviceChainStrip::settleAndCompare(const DevicePanelData &expected, DeviceCompare action) {
+    return root.settleHeldEdits() && compareDevice(expected, action);
 }
 bool DeviceChainStrip::hasHotSwapContext() const { return focusedHotSwapPanel() != nullptr; }
 bool DeviceChainStrip::hotSwapFocused() {

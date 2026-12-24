@@ -437,6 +437,17 @@ GraphPlan planGraph(const rows::Model& m) {
         for (const auto& e : plan.edges)
             if (e.to < n && !e.feedback && e.keyDevice==0) ++indegree[e.to];
 
+        // MIDI To creates a dependency between the two chains, without
+        // sending the source track's audio to the receiver.
+        std::map<std::size_t, std::size_t> midiTargets;
+        for (const auto* source : tracks) {
+            if (!source->midiTrackOutput) continue;
+            const auto target = byId.find(source->midiTrackOutput->destination);
+            if (target == byId.end()) continue;
+            midiTargets.emplace(byId.at(source->id), target->second);
+            ++indegree[target->second];
+        }
+
         std::vector<std::size_t> ready;
         for (std::size_t i = 0; i < n; ++i)
             if (indegree[i] == 0) ready.push_back(i);
@@ -446,6 +457,8 @@ GraphPlan planGraph(const rows::Model& m) {
             const std::size_t id = ready.back();
             ready.pop_back();
             ++seen;
+            if (const auto target = midiTargets.find(id); target != midiTargets.end() && --indegree[target->second] == 0)
+                ready.push_back(target->second);
             for (const auto& e : plan.edges)
                 if (e.keyDevice==0 && e.from == id && e.to < n && --indegree[e.to] == 0)
                     ready.push_back(e.to);

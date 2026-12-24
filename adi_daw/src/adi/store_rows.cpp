@@ -15,10 +15,23 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <cstring>
 #include <set>
+
+adi::NoteVariations adi::readNoteVariations(const SQLite::Database& db, std::int64_t clip) {
+    NoteVariations values;
+    if (!db.tableExists("note_variations")) return values;
+    SQLite::Statement st(db, "SELECT note_id,group_id,deviation,mode FROM note_variations WHERE clip_id=?");
+    st.bind(1, clip);
+    while (st.executeStep()) {
+        const auto id = std::bit_cast<std::uint64_t>(st.getColumn(0).getInt64());
+        values[id] = {st.getColumn(1).getInt64(), st.getColumn(2).getInt(), !st.isColumnNull(3) && st.getColumn(3).getString() == "one"};
+    }
+    return values;
+}
 
 std::map<std::int64_t,adi::ClipWarpSettings> adi::readClipWarpSettings(
     const SQLite::Database& db,std::optional<std::int64_t> clip) {
@@ -133,6 +146,7 @@ void readClipNotesInto(const Store& store, std::int64_t clipId, std::vector<Note
                        std::vector<std::string>& problems) {
     const auto blob = store.getEventStream(clipId, "notes");
     if (!blob) return;
+    const auto variations = readNoteVariations(store.db(), clipId);
 
     const StreamReader<NoteRecord> r(*blob, FourCC::Notes);
     if (!r.ok()) {
@@ -157,6 +171,7 @@ void readClipNotesInto(const Store& store, std::int64_t clipId, std::vector<Note
         n.tuningCents = static_cast<double>(rec->tuning_cents);
         n.flags = rec->flags;
         n.noteId = rec->note_id;
+        if (const auto it = variations.find(n.noteId); it != variations.end()) n.variation = it->second;
         notes.push_back(n);
     }
 }
@@ -176,6 +191,20 @@ static PitchExtractionRows readPitchExtractionRows(const SQLite::Database& db) {
     } catch (const std::exception&) {
         return {{}, true};
     }
+}
+
+std::map<std::int64_t, MidiTrackOutput> readMidiTrackOutputs(const Store& store) {
+    std::map<std::int64_t, MidiTrackOutput> outputs;
+    if (!store.db().tableExists("midi_track_outputs")) return outputs;
+    SQLite::Statement routes(store.db(),
+        "SELECT o.track_id,o.destination_track_id,o.channel FROM midi_track_outputs o "
+        "JOIN tracks a ON a.id=o.track_id JOIN tracks b ON b.id=o.destination_track_id "
+        "WHERE a.kind IN ('midi','instrument') AND b.kind IN ('midi','instrument') "
+        "AND a.id<>b.id AND o.channel BETWEEN 1 AND 16");
+    while (routes.executeStep())
+        outputs.emplace(routes.getColumn(0).getInt64(),
+                        MidiTrackOutput{routes.getColumn(1).getInt64(), routes.getColumn(2).getInt()});
+    return outputs;
 }
 
 std::map<std::int64_t, CustomControllerLayout> readCustomControllerLayouts(const Store& store) {
@@ -364,6 +393,9 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                       ? TrackAudioOutputMode::SendsOnly : TrackAudioOutputMode::ExtOut;
                   track->second->outputRef = ref;
               });
+    for (const auto& [id, output] : readMidiTrackOutputs(store))
+        if (const auto track = trackById.find(id); track != trackById.end())
+            track->second->midiTrackOutput = output;
     for (const auto& [id, layout] : readControllerLayouts(store))
         if (const auto track = trackById.find(id); track != trackById.end())
             track->second->layout = layout;
@@ -804,6 +836,18 @@ static Model readModel(const Store& store, clip_edit::ProjectPitchEditsRead* pit
                   if (p.deviceId == dev) { p.params.push_back(st.getColumn(1).getString()); break; }
           });
 
+    if (db.tableExists("device_mpe_zones"))
+        query(m, db, "device_mpe_zones", "SELECT device_id,zone,members FROM device_mpe_zones ORDER BY device_id",
+              [&](const SQLite::Statement& st) {
+                  const auto zone = st.getColumn(1).getString();
+                  const auto count = st.getColumn(2).getInt64();
+                  if ((zone != "lower" && zone != "upper") || count < 1 || count > 15) {
+                      m.problems.push_back("Invalid device MPE zone");
+                      return;
+                  }
+                  m.deviceMpeZones.emplace(st.getColumn(0).getInt64(),
+                      engine::MpeOutputZone{zone == "upper", static_cast<std::uint8_t>(count)});
+              });
     m.hasPanelAxesTable = db.tableExists("device_panel_axes");
     if (m.hasPanelAxesTable)
         query(m, db, "device_panel_axes",

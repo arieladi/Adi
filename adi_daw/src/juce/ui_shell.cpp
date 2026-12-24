@@ -108,7 +108,7 @@ bool audioDestination(const rows::Track &track, const rows::Track &target) {
 using AudioTrackLinks = std::vector<std::vector<std::size_t>>;
 enum class AudioRouteDirection { Upstream, Downstream };
 
-AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, AudioRouteDirection direction) {
+AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, const rows::Model &model, AudioRouteDirection direction) {
     AudioTrackLinks links(plan.nodes.size());
     const auto add = [&](std::size_t from, std::size_t to) {
         if (direction == AudioRouteDirection::Upstream)
@@ -120,6 +120,13 @@ AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, AudioRouteDirecti
     for (const auto &edge : plan.edges)
         if (!edge.feedback && edge.keyDevice == 0)
             add(edge.from, edge.to);
+    // MIDI To orders the chains too, even though it passes no audio.
+    for (const auto &track : model.tracks) {
+        if (!track.midiTrackOutput) continue;
+        const auto from = plan.indexOf(track.id), to = plan.indexOf(track.midiTrackOutput->destination);
+        if (from && to)
+            add(*from, *to);
+    }
     // Audio From monitoring creates dependencies in the realised graph.
     for (const auto &[receiver, input] : plan.trackInputs) {
         const auto from = plan.indexOf(input.sourceTrack), to = plan.indexOf(receiver);
@@ -538,6 +545,10 @@ const StableEntry *stableEntry(int id) noexcept {
         {"options.speak-info-text", "Options"},
         {"options.speak-parameter-states", "Options"},
         {"options.speak-extended-midi-note-description", "Options"},
+        {"edit.group-notes-all", "Edit"},
+        {"edit.group-notes-one", "Edit"},
+        {"edit.ungroup-notes", "Edit"},
+        {"options.midi-map", "Options"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -745,6 +756,12 @@ int noteEditorItem(int id, const NoteEditor &notes) {
         return NoteEditor::kSplit;
     case C::CropClip:
         return NoteEditor::kCrop;
+    case C::GroupNotesAll:
+        return NoteEditor::kPlayAll;
+    case C::GroupNotesOne:
+        return NoteEditor::kPlayOne;
+    case C::UngroupNotes:
+        return NoteEditor::kUngroupNotes;
     case C::FitToTimeRange:
         return NoteEditor::kFitToRange;
     case C::DuplicateTime:
@@ -871,7 +888,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Save Live Set As Default Set...", "Save Live Set As Template...",
                                   "Speak Menu Commands", "Speak Minimum and Maximum Sliders Values",
                                   "Speak Time in Seconds", "Speak Info Text", "Speak Parameter States",
-                                  "Speak Extended MIDI Note Description"};
+                                  "Speak Extended MIDI Note Description",
+                                  "Group Notes (Play All)", "Group Notes (Play One)", "Ungroup Notes", "Edit MIDI Map"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1497,6 +1515,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.addDefaultKeypress('j', cmd | shift);
         info.setActive(active_ && arrangementCrop(*active_).clip != 0);
         break;
+    case GroupNotesAll:
+    case GroupNotesOne:
+    case UngroupNotes:
+        info.setActive(false);
+        break;
     case FitToTimeRange: // manual 10.5.5: the editor's, in the Edit menu too
         info.addDefaultKeypress('j', cmd | alt);
         info.setActive(false);
@@ -1518,6 +1541,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case SpeakParameterStates:
     case SpeakExtendedMidiNotes:
         info.setTicked(speaks(id));
+        break;
+    case MidiMap:
+        info.setTicked(active_ && active_->midiMapMode());
+        info.setActive(active_ != nullptr);
+        info.addDefaultKeypress('m', cmd);
         break;
     case ChaseMidiNotes: // SC-232: the Options menu's switch, ticked from `midi.chaseNotes`
         info.setTicked(chaseMidiNotes_);
@@ -2256,6 +2284,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
 }
 AdiRootComponent::~AdiRootComponent() {
     infoEditor_.onFocusLost = nullptr;
+    midiMap_.reset();
     arrangement.dismissPopups();
     clipView.dismissPopups();
     juce::PopupMenu::dismissAllActiveMenus();
@@ -2828,6 +2857,12 @@ void AdiRootComponent::refreshHoveredInfo() {
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
     dirty_.mark(DirtySet::Content);
 }
+void AdiRootComponent::refreshMidiControls() {
+    // Queries and gesture commits belong on the application timer, outside the allocation-free display frame.
+    browser.syncTuning();
+    syncMidiMap();
+}
+
 void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
@@ -3059,6 +3094,8 @@ void AdiRootComponent::resized() {
     if (poolShown)
         grooves.setBounds(browserBounds.removeFromBottom(std::min(186,browserBounds.getHeight()/2)));
     browser.setBounds(browserBounds);
+    if (midiMapMode())
+        syncMidiMap();
     const int browserEdge = browserLeft ? browserArea_.getRight() : browserArea_.getX();
     browserResizer.setBounds(browserEdge - gap / 2, top, gap, body);
     browserResizer.setVisible(!browserArea_.isEmpty());
@@ -3294,6 +3331,8 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
 }
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
+        return true;
+    if (midiMapMode() && midiMapKey(key))
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -3597,7 +3636,7 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
     // Only the step the press made, while it is still the latest: an edit since then stays, and so
     // does what the press made under it. Going back pauses no Follow, as an undo from the menu does.
     // A knob edit still held commits first (DF-W29), so the check sees the step that is latest.
-    if (settleEdits && !settleEdits())
+    if (!settleHeldEdits())
         return false;
     const auto last = submitter_.nextUndo();
     if (back->step == 0 || !last || last->txnId != back->step)
@@ -3857,7 +3896,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
     if (!copy && (track->frozen || track->frozenByGroup != 0))
         return fail("Unfreeze the source track before moving its clip.");
     std::string error;
-    if (beforeDeleteTrack && !beforeDeleteTrack(error))
+    if (beforeClipTrackDrop && !beforeClipTrackDrop(error))
         return fail(std::move(error));
 
     using namespace track_edits_detail;
@@ -4186,6 +4225,8 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
     using track_edits_detail::children;
     using track_edits_detail::op;
     using track_edits_detail::rank;
+    if (command != ClipCommand::Paste)
+        settleRemoteMidi(); // a mapped knob still turning lands first: the copy has it, and Undo of a Cut too
     auto &board = commands_.clipClipboard();
     auto &store = submitter_.store();
     auto &sel = arrangement.geometry.selection;
@@ -4204,10 +4245,13 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             if (selected == nullptr || selected->kind == "master")
                 return fail("Select a track other than Main.");
             std::string error;
-            if (beforeDeleteTrack && !beforeDeleteTrack(error))
+            if (command == ClipCommand::Cut && beforeDeleteTrack &&
+                !beforeDeleteTrack(std::span(&selected->id, 1), error))
                 return fail(std::move(error));
             copy = {projectFile(store), selected->kind, selected->name, selected->parent, selected->indexInParent,
                     detail::captureTrackForCopy(store.db(), selected->id)};
+            if (command != ClipCommand::Cut && copyTrackDevices && !copyTrackDevices(copy.contents, copy.inputs, error))
+                return fail(std::move(error));
             for (const auto &row : copy.contents.at("rows"))
                 if (row.at("table") == "tracks" && row.at("before").at("kind") == "master")
                     return fail("The Main track cannot be copied.");
@@ -4262,8 +4306,17 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             if (order[i]->indexInParent != next)
                 requests.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", next}}, label));
         }
-        if (!submitEdits(std::move(requests)))
-            return false;
+        if (copy.inputs.stateBlobs.empty()) {
+            if (!submitEdits(std::move(requests))) return false;
+        } else {
+            CommitOptions options;
+            options.expectHead.emplace(OpJournal(store).headSeq());
+            requests.front().selBefore = session_.advisory();
+            if (!edited(submitter_.commitPrepared(requests, [&](Store &destination, Actor) {
+                    return OpJournal(destination).commitCaptured(requests, appliedSource(destination), options, copy.inputs);
+                })))
+                return false;
+        }
         sel.track = id;
         sel.toTrack = 0;
         sel.picked.clear();
@@ -5349,8 +5402,11 @@ bool AdiRootComponent::deleteTrack() {
     }
     if (requests.empty())
         return false;
+    // The capture below reads only these tracks' plug-ins and ends no mixer drag. A mapped knob still
+    // turning lands first, so Undo brings a deleted track back with the value it was heard at.
+    settleRemoteMidi();
     std::string error;
-    if (beforeDeleteTrack && !beforeDeleteTrack(error))
+    if (beforeDeleteTrack && !beforeDeleteTrack(selected, error))
         return fail(std::move(error));
 
     // A second Delete can arrive before the next frame refreshes the presented order.
@@ -5390,7 +5446,8 @@ bool AdiRootComponent::deleteTrack() {
     return true;
 }
 bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                                     std::int64_t track, std::int64_t position, bool separate) {
+                                     std::int64_t track, std::int64_t position, bool separate,
+                                     std::vector<OpRequest> *audio) {
     const auto current = view_.current();
     if (!current || files.empty())
         return fail("Choose a MIDI file to import.");
@@ -5427,6 +5484,28 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         auto existingDestinations = destinations.size();
         std::int64_t clearUntil = 0;
         auto tracks = current->tracks;
+        // DF-E108: the audio part of this drag is ready but not yet in the store.
+        // Reserve its new clips (including split survivors) and include new audio
+        // tracks when placing MIDI tracks ahead of the returns.
+        if (audio) {
+            for (const auto &request : *audio) {
+                const auto &p = request.payload;
+                if (request.opType == "track.create") {
+                    auto added = std::make_shared<engine::TrackNode>();
+                    added->id = p.at("id").get<std::int64_t>();
+                    added->kind = "audio";
+                    added->indexInParent = p.at("index").get<std::int64_t>();
+                    trackIds.reserve("tracks", added->id);
+                    tracks.push_back(std::move(added));
+                }
+                if (request.opType == "clip.create")
+                    ids.reserve("clips", p.at("id").get<std::int64_t>());
+                if (const auto changes = p.find("changes"); changes != p.end())
+                    for (const auto &row : *changes)
+                        if (row.at("table") == "clips")
+                            ids.reserve("clips", row.at("id").get<std::int64_t>());
+            }
+        }
         auto insertAfter = track;
         std::size_t fileIndex = 0;
         const auto forSong = recordingDefaultsFor(store, commands_.recordingDefaults());
@@ -5513,6 +5592,11 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
                          std::make_move_iterator(splice.requests.end()));
         }
         batch.insert(batch.begin(), kindChange->begin(), kindChange->end());
+        if (audio) {
+            audio->insert(audio->end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+            for (auto &request : *audio) request.label = "Import Audio and MIDI";
+            return true;
+        }
         batch.front().selBefore = session_.advisory();
         if (!edited(submitter_.commitPrepared(batch, [&](Store &destination, Actor) {
                 return OpJournal(destination).commit(batch, options);
@@ -5589,7 +5673,7 @@ bool AdiRootComponent::dropAudio(const std::string &utf8Path, std::int64_t track
     return dropAudioFiles({{utf8Path, name}}, track, pos, false);
 }
 bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64_t track, std::int64_t pos,
-                                     bool separate, bool lane) {
+                                     bool separate, bool lane, const AppendMidi &appendMidi) {
     if (paths.isEmpty())
         return false;
     std::vector<std::pair<std::string, std::string>> files;
@@ -5600,7 +5684,7 @@ bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64
         const auto utf8 = path.toStdString();
         files.emplace_back(utf8, media::pathUtf8(media::pathFromUtf8(utf8).stem()));
     }
-    return dropAudioFiles(files, track, pos, separate, lane);
+    return dropAudioFiles(files, track, pos, separate, lane, appendMidi);
 }
 bool AdiRootComponent::sampleInstrumentTarget(std::int64_t track) const {
     const auto current = view_.current();
@@ -5621,7 +5705,7 @@ bool AdiRootComponent::loadSampleAsInstrument(std::int64_t track, const std::fil
     return true;
 }
 bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                                      std::int64_t track, std::int64_t pos, bool separate, bool lane) {
+                                      std::int64_t track, std::int64_t pos, bool separate, bool lane, const AppendMidi &appendMidi) {
     // Where it lands is checked before anything is asked or read.
     const auto current = view_.current();
     if (!current)
@@ -5646,7 +5730,7 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     if (importMaterial && importAsks(commands_.settings())) {
         importPrompt_ = std::make_unique<ImportPrompt>(
             files.size(), last,
-            [this, files, track, pos, separate](std::optional<ImportChoices> answer, bool stopAsking) {
+            [this, files, track, pos, separate, appendMidi](std::optional<ImportChoices> answer, bool stopAsking) {
                 // The prompt goes once it is answered (deleted after its own click returns); the drop
                 // goes on with its choices.
                 if (importPrompt_) {
@@ -5669,7 +5753,7 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
                 std::string why;
                 const bool kept = keepImportChoices(commands_.writableSettings(), *answer, why,
                                                     juce::Time::currentTimeMillis() * 1000, stopAsking);
-                dropWithChoices(files, track, pos, separate, *answer);
+                dropWithChoices(files, track, pos, separate, *answer, appendMidi);
                 if (!kept) {
                     const auto warning = "The import's choices were used but not saved: " + why;
                     if (importing_)
@@ -5683,19 +5767,19 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
         importPrompt_->toFront(true);
         return true;
     }
-    return dropWithChoices(files, track, pos, separate, last);
+    return dropWithChoices(files, track, pos, separate, last, appendMidi);
 }
 bool AdiRootComponent::dropWithChoices(const std::vector<std::pair<std::string, std::string>> &files,
                                        std::int64_t track, std::int64_t pos, bool separate,
-                                       const ImportChoices &choices) {
+                                       const ImportChoices &choices, const AppendMidi &appendMidi) {
     if (!choices.any() || !importMaterial)
-        return dropPlain(files, track, pos, separate);
+        return dropPlain(files, track, pos, separate, appendMidi);
     if (files.empty())
         return fail("Drop an audio file.");
     importing_.emplace();
     say(files.size() == 1 ? "Importing " + files.front().second + "..."
                           : "Importing " + std::to_string(files.size()) + " audio files...");
-    const bool started = importMaterial(files, track, pos, separate, choices, [this](std::int64_t clip,
+    const bool started = importMaterial(files, track, pos, separate, choices, appendMidi, [this](std::int64_t clip,
                                                                                       std::int64_t on,
                                                                                       const std::string &why) {
         finishImport(clip, on, clip == 0 && why.empty() ? "The files were not imported." : why);
@@ -5735,7 +5819,7 @@ void AdiRootComponent::finishImport(std::int64_t first, std::int64_t onTrack, co
     dirty_.mark(DirtySet::Status);
 }
 bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::string>> &files,
-                                 std::int64_t track, std::int64_t pos, bool separate) {
+                                 std::int64_t track, std::int64_t pos, bool separate, const AppendMidi &appendMidi) {
     // The batch is built from the CURRENT cell.
     if (captureAudio) {
         // SC-377: the files are read (hashed, decoded) on the app's worker; the window stays alive, says
@@ -5747,7 +5831,7 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
                 unique.push_back(path);
         const auto generation = view_.generation();
         const auto safe = juce::Component::SafePointer<AdiRootComponent>(this);
-        const bool started = captureAudio(unique, [safe, files, track, pos, separate, unique, generation](
+        const bool started = captureAudio(unique, [safe, files, track, pos, separate, unique, generation, appendMidi](
                                                       std::vector<CapturedFile> captured, const std::string &why) {
             if (!safe)
                 return;
@@ -5778,7 +5862,7 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
                     file.import.media = {}; // a file dropped twice is captured, and imported, once
                 dropped.push_back(std::move(file));
             }
-            (void)safe->landWhatRead(files, track, pos, separate, std::move(dropped), failed);
+            (void)safe->landWhatRead(files, track, pos, separate, std::move(dropped), failed, appendMidi);
         });
         if (!started)
             return fail("The last drop is still being read.");
@@ -5814,11 +5898,11 @@ bool AdiRootComponent::dropPlain(const std::vector<std::pair<std::string, std::s
         }
         dropped.push_back(std::move(file));
     }
-    return landWhatRead(files, track, pos, separate, std::move(dropped), failed);
+    return landWhatRead(files, track, pos, separate, std::move(dropped), failed, appendMidi);
 }
 bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
                                     std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped,
-                                    const std::vector<std::pair<std::string, std::string>> &failed) {
+                                    const std::vector<std::pair<std::string, std::string>> &failed, const AppendMidi &appendMidi) {
     // SC-389: what was read lands, one undo step; what was not is named, with why.
     const auto said = [&failed](std::size_t landed) {
         std::string line;
@@ -5834,10 +5918,16 @@ bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std
                                 : ". The other " + std::to_string(landed) + " came in.";
         return line;
     };
-    if (dropped.empty())
+    if (dropped.empty()) {
+        std::vector<OpRequest> batch;
+        if (appendMidi && appendMidi(batch)) {
+            if (!failed.empty()) say(said(1));
+            return true;
+        }
         return failed.empty() ? fail("Drop an audio file.") : fail(said(0));
+    }
     const auto landed = dropped.size();
-    if (!landPlainDrop(files, track, pos, separate, std::move(dropped)))
+    if (!landPlainDrop(files, track, pos, separate, std::move(dropped), appendMidi))
         return false;
     if (!failed.empty())
         say(said(landed));
@@ -5845,7 +5935,7 @@ bool AdiRootComponent::landWhatRead(const std::vector<std::pair<std::string, std
 }
 bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, std::string>> &files,
                                      std::int64_t track, std::int64_t pos, bool separate,
-                                     std::vector<DroppedAudio> dropped) {
+                                     std::vector<DroppedAudio> dropped, const AppendMidi &appendMidi) {
     (void)files;
     if (!view_.current())
         return fail("Dropping audio needs an open project.");
@@ -5872,6 +5962,12 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                                    &forSong, &submitter_.store(), editRate());
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
+    // As with unreadable audio (SC-389), keep a good file if its companion failed.
+    std::string midiWarning;
+    const auto finishBatch = [&](auto &requests) {
+        if (appendMidi && !appendMidi(requests))
+            midiWarning = error_;
+    };
     if (track != 0) {
         // SC-567: an empty MIDI track becomes an audio track in the drop's own batch.
         auto change = kindChangeFor(submitter_.store(), *view_.current(), track, false, edit.ops.front().label.c_str());
@@ -5888,14 +5984,18 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                 request.label = edit.ops.front().label;
             cleared.requests.insert(cleared.requests.end(), std::make_move_iterator(edit.ops.begin()),
                                     std::make_move_iterator(edit.ops.end()));
+            finishBatch(cleared.requests);
             if (!commitEdit(std::move(cleared)))
                 return false;
-        } else if (!submitEdits(std::move(edit.ops))) {
-            return false;
+        } else {
+            finishBatch(edit.ops);
+            if (!submitEdits(std::move(edit.ops))) return false;
         }
-    } else if (!submitEdits(std::move(edit.ops))) {
-        return false;
+    } else {
+        finishBatch(edit.ops);
+        if (!submitEdits(std::move(edit.ops))) return false;
     }
+    if (!midiWarning.empty()) say(midiWarning);
     // The first clip selected, as a click on it selects it: its track, and its time.
     auto &sel = arrangement.geometry.selection;
     sel.track = edit.select;
@@ -6084,7 +6184,7 @@ std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) 
     if (!plan.indexOf(id))
         return {};
     // A destination feeding an eligible source would close a loop.
-    const auto upstream = audioTrackLinks(plan, AudioRouteDirection::Upstream);
+    const auto upstream = audioTrackLinks(plan, model, AudioRouteDirection::Upstream);
     std::vector<const rows::Track *> plannedTracks(plan.nodes.size());
     for (const auto &track : model.tracks)
         if (const auto node = plan.indexOf(track.id))
@@ -6121,7 +6221,7 @@ std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t 
     if (!receiver)
         return {};
     // A source fed by the receiver would close a loop when it monitors that source.
-    const auto downstream = reachableAudioTracks(audioTrackLinks(plan, AudioRouteDirection::Downstream), *receiver);
+    const auto downstream = reachableAudioTracks(audioTrackLinks(plan, model, AudioRouteDirection::Downstream), *receiver);
     std::vector<std::int64_t> choices;
     for (const auto &source : model.tracks)
         if (const auto index = plan.indexOf(source.id);
@@ -6131,7 +6231,9 @@ std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t 
     return choices;
 }
 
-bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::MidiOutput> output) {
+bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::MidiOutput> output,
+                                          std::optional<rows::MidiTrackOutput> internal) {
+    if (output && internal) return fail("Choose a single MIDI destination.");
     if (output) {
         const auto ports = midiTrackOutputs ? midiTrackOutputs() : std::vector<MidiPortListing>{};
         if (std::ranges::find(ports, output->port, &MidiPortListing::id) == ports.end())
@@ -6148,11 +6250,19 @@ bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::M
         const auto model = rows::readModel(store);
         const auto source = std::ranges::find(model.tracks, id, &rows::Track::id);
         if (source == model.tracks.end() || (source->kind != "midi" && source->kind != "instrument"))
-            return fail("Choose a MIDI track to route to hardware.");
+            return fail("Choose a MIDI track to route.");
         for (const auto& route : model.routing) {
             if (!route.enabled || route.srcId != id || !route.midiOutput) continue;
-            if (route.midiOutput == output) return true;
+            if (route.midiOutput == output && !source->midiTrackOutput) return true;
             prepared.requests.push_back(track_edits_detail::op("routing.disconnect", {{"id", route.id}}, "MIDI To"));
+        }
+        if (source->midiTrackOutput != internal) {
+            Payload change{{"id", id}};
+            if (internal) {
+                change["destination"] = internal->destination;
+                change["channel"] = internal->channel;
+            }
+            prepared.requests.push_back(track_edits_detail::op("routing.setMidiTrackOutput", std::move(change), "MIDI To"));
         }
         if (output) {
             RowIds ids(store.db());
@@ -7664,7 +7774,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
                                      const std::function<bool()> &reload) {
     if (recordingHoldsHistory())
         return fail(kRecordingHistoryMessage);
-    if (settleEdits && !settleEdits())
+    if (!settleHeldEdits())
         return false;
     const auto result = restore();
     if (result.sessionReloadRequired && reload())
@@ -8102,8 +8212,7 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
         return true;
     // The run's step gives way to this tap's, while it is still the latest: one step for the run. A
     // knob edit still held commits first (DF-W29), so the check sees the step that is latest.
-    if (settleEdits)
-        settleEdits();
+    (void)settleHeldEdits();
     if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_) {
         const bool paused = arrangement.followPaused;
         command(AppCommands::Undo);
@@ -8494,7 +8603,8 @@ bool AdiRootComponent::command(int id) {
         return submitEdits(withOverlaps(clip, std::move(edit)).ops);
     }
     // The editor's own Edit commands outside it: nothing to act on.
-    if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
+    if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange ||
+        (id >= AppCommands::GroupNotesAll && id <= AppCommands::UngroupNotes))
         return false;
     // The application's own: files and Settings.
     // In a window of its own, the Mix View is the application's to open and close (its floating
@@ -8684,7 +8794,7 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::Redo: {
         // A knob's last edit, still held for its quiet interval, is the step the user sees last: it
         // commits first, so Undo takes it back and nothing commits on top of a Redo (DF-W29).
-        if (settleEdits && !settleEdits())
+        if (!settleHeldEdits())
             return false;
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
         if (result.sessionReloadRequired && restoreStoredHistory) {
@@ -8916,6 +9026,8 @@ bool AdiRootComponent::command(int id) {
             return fail(why.empty() ? "Delay Compensation could not be changed." : why);
         break;
     }
+    case AppCommands::MidiMap:
+        return toggleMidiMap();
     case AppCommands::ChaseMidiNotes: {
         // SC-232: Live's switch: the setting, then the session; no undo step.
         std::string why;
@@ -9252,6 +9364,7 @@ const std::vector<MenuEntries> &menuBar() {
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
                   C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
+                  C::GroupNotesAll, C::GroupNotesOne, C::UngroupNotes, 0,
                   C::GroupTracks, C::UngroupTracks, 0, C::CompareSwitch, C::CompareCopy}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create
@@ -9280,12 +9393,12 @@ const std::vector<MenuEntries> &menuBar() {
         // its group, its place among Live's entries to be read too (PROVISIONAL).
 #if JUCE_MAC
         {"Options",
-         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu}},
 #else
         {"Options",
-         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu, 0, C::Settings}},
 #endif

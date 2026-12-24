@@ -90,6 +90,18 @@ struct DevicePanelData {
     // How it receives per-note expression (`device_expression_routes.route`: "note_expression",
     // "mpe_midi", "plain"; "" is Auto, the plug-in's own declaration), chosen in its menu (SC-325).
     std::string route;
+    std::optional<engine::MpeOutputZone> mpeZone{};
+    // The sidechain routes into it, each source named as its track's header shows it: the strip reads its
+    // Sidechain Input and Tap again when one of them changes.
+    struct KeyRoute {
+        std::string sourceKind;
+        std::int64_t source = 0;
+        std::string tap;
+        bool enabled = true;
+        std::string name;
+        bool operator==(const KeyRoute &) const = default;
+    };
+    std::vector<KeyRoute> keyRoutes{};
     panel::Resolved resolved;
     std::optional<std::array<std::string, 2>> axes; // present on hosted devices in the staged format
     std::vector<panel::Declared> declared;
@@ -131,6 +143,8 @@ class ParameterFeed {
   public:
     ParameterFeed() = default;
     std::function<bool(std::int64_t)> comparingB;
+    // A track's name as its header shows it; asked once for a key source at each model revision.
+    std::function<std::string(std::int64_t)> trackName;
     explicit ParameterFeed(const engine::ParamOps &parameterOps) : parameterOps_(&parameterOps) {}
     void publish(engine::Session &, std::uint64_t modelRevision);
     // Read declarations and defaults for an explicit lane chooser on one
@@ -183,6 +197,8 @@ class ParameterFeed {
     std::set<std::int64_t> demanded_;
     std::map<std::pair<std::int64_t, std::string>, double> saved_;
     std::optional<std::uint64_t> savedRevision_;
+    std::map<std::int64_t, std::string> keyNames_;
+    std::optional<std::uint64_t> keyNamesRevision_;
     std::uint64_t nextIdentity_ = 0;
     std::uint64_t publication_ = 0;
     std::map<std::pair<std::int64_t, std::string>, panel::Source> touched_;

@@ -23,6 +23,7 @@ struct Transfer {
     OpTransactionInputs inputs;
     std::vector<OpRequest> requests;
     std::int64_t track = 0, clip = 0;
+    bool omittedVariations = false;
 };
 Transfer prepare(Store &, const Item &, std::int64_t target = 0, std::int64_t tick = 0,
                  std::int64_t retainedDeviceId = 0, double referenceRate = 48000.);

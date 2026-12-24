@@ -36,6 +36,7 @@ class Database;
 namespace adi {
 namespace media { struct FileIdentity; class ProjectFileLease; }
 namespace plugin_editor_save { struct Image; }
+class RackAutoSelect;
 class Store;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
@@ -69,7 +70,11 @@ inline constexpr int kInfoTextSchemaUserVersion = 1041; // SC-367, staged
 inline constexpr int kChainColorSchemaUserVersion = 1042; // SC-308, staged
 inline constexpr int kRackChainMixSchemaUserVersion = 1043; // SC-303, staged
 inline constexpr int kDrumRackSchemaUserVersion = 1044; // DEV-04, staged
+inline constexpr int kNoteVariationSchemaUserVersion = 1045; // SC-230, staged
 inline constexpr int kPanelAxesSchemaUserVersion = 1046; // SC-326, staged
+inline constexpr int kMidiTrackOutputSchemaUserVersion = 1047; // SC-277, staged
+inline constexpr int kDeviceMpeZoneSchemaUserVersion = 1048; // SC-406, staged
+inline constexpr int kRackAutoSelectSchemaUserVersion = 1050; // SC-305, staged
 inline constexpr int kCustomControllerLayoutSchemaUserVersion = 1051; // SC-242, staged
 // Playback understands staged Session and routing tables when a test installs their DDL.
 inline constexpr int kPlaybackSchemaUserVersion =
@@ -275,7 +280,8 @@ public:
                                                   const media::FileIdentity* expectedTarget = nullptr,
                                                   StoreCopyPolicy = StoreCopyPolicy::share,
                                                   std::shared_ptr<const plugin_editor_save::Image> openEditors = {},
-                                                  const StoreFileSave* previousAttempt = nullptr);
+                                                  const StoreFileSave* previousAttempt = nullptr,
+                                                  std::shared_ptr<const RackAutoSelect> rackAutoSelect = {});
     /// Owner finalization for Save As. Retains the completed copy and the
     /// current Store if the source changed since preflight.
     [[nodiscard]] StoreFileResult adoptFileSave(StoreFileSave&);

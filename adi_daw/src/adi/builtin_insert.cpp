@@ -3,6 +3,7 @@
 #include "adi/drum_pad.hpp"
 #include "adi/rack_presets.hpp"
 #include "adi/engine/mpe_output.hpp"
+#include "adi/midi_output_route.hpp"
 #include "adi/mix_functions.hpp"
 #include "adi/op_transaction_resources.hpp"
 #include "adi/row_ids.hpp"
@@ -804,6 +805,27 @@ PreparedDeviceMove prepareDeviceMove(Store& store, std::span<const DeviceMoveSou
             request.targetId = id;
             result.requests.push_back(std::move(request));
         };
+        // An instrument arriving from another track takes the MIDI stream, so the
+        // track's MIDI To goes in the same edit, as on insertion.
+        if (source.track != track && std::ranges::any_of(moved, isInstrument)) {
+            if (db.tableExists("midi_track_outputs")) {
+                SQLite::Statement internal(db, "SELECT 1 FROM midi_track_outputs WHERE track_id=?");
+                internal.bind(1, track);
+                if (internal.executeStep())
+                    append("routing.setMidiTrackOutput", {{"id", track}}, "track", track);
+            }
+            SQLite::Statement hardware(db, "SELECT id,channel_map FROM routing WHERE src_kind='track' AND src_id=? "
+                                           "AND dst_kind='hw_out' AND dst_id=0 AND kind='main' "
+                                           "AND channel_map IS NOT NULL ORDER BY id");
+            hardware.bind(1, track);
+            while (hardware.executeStep()) {
+                const auto map = hardware.getColumn(1);
+                if (rows::decodeMidiOutput({static_cast<const std::byte*>(map.getBlob()),
+                                            static_cast<std::size_t>(map.getBytes())}))
+                    append("routing.disconnect", {{"id", hardware.getColumn(0).getInt64()}}, "routing",
+                           hardware.getColumn(0).getInt64());
+            }
+        }
         if (!destination) {
             destination = RowIds(db).next("device_chains");
             append("chain.create", {{"id", *destination}, {"track", track}, {"ord", 0}, {"name", "Devices"}},

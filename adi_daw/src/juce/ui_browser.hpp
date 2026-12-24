@@ -165,6 +165,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     juce::Rectangle<int> previewWaveformArea() const noexcept;
     const LibraryFile *selectedSample() const noexcept;
     void syncPreviewToggle();
+    void syncTuning();
     bool previewKey(const juce::KeyPress &);
     bool previewSelected(double fraction = 0.);
     using PreviewPeaks = std::vector<media::PeakBin>;
@@ -371,6 +372,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::shared_ptr<const PreviewPeaks> previewPeaks_;
     std::optional<double> previewPosition_;
     bool previewRowShown_ = false;
+    juce::Label tuningSection_;
+    std::optional<std::pair<std::uint64_t, std::int64_t>> tuningPosition_;
     bool canRepeatPreview_ = false;
     // Empty: the order the rows were made in, which is by name (SC-136, SC-138).
     std::optional<bool> sortAscending_;

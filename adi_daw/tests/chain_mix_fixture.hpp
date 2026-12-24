@@ -10,6 +10,15 @@
 #include <string>
 
 namespace adi::test {
+inline void installRackAutoSelect(Store& store) {
+    if (store.db().tableExists("rack_auto_select")) return;
+    std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "docs/format/pending/rack-auto-select-1.50.sql");
+    if (!file) throw std::runtime_error("missing staged 1.50 Auto Select schema");
+    const std::string sql{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    store.db().exec(sql);
+}
+
 inline void installChainMix(Store& store) {
     if (store.db().tableExists("rack_chain_mix")) return;
     std::ifstream file(std::filesystem::path(__FILE__).parent_path().parent_path() /

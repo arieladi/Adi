@@ -11,6 +11,7 @@
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/plugin_editor_save.hpp"
+#include "adi/rack_auto_select.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
@@ -747,6 +748,7 @@ struct StoreFileSave::Data {
     std::optional<BackupImageStamp> backup;
     std::optional<Store::CopyState> copy;
     std::shared_ptr<const plugin_editor_save::Image> openEditors;
+    std::shared_ptr<const RackAutoSelect> rackAutoSelect;
     bool recoveringBackup = false;
     std::unique_ptr<Store> retired;
     bool cancelled = false;
@@ -782,7 +784,8 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
                                        StoreFileCollision collision, const media::FileIdentity* expectedTarget,
                                        StoreCopyPolicy copyPolicy,
                                        std::shared_ptr<const plugin_editor_save::Image> openEditors,
-                                       const StoreFileSave* previousAttempt) {
+                                       const StoreFileSave* previousAttempt,
+                                       std::shared_ptr<const RackAutoSelect> rackAutoSelect) {
     if (audio::onAudioThread) return {false, {}, {}};
     if (job.data_) return {false, "save job was already prepared", {}};
     if (closed_ || !db_) return {false, "project is closed", {}};
@@ -816,6 +819,7 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         state->collision = collision;
         state->copyPolicy = kind == StoreSaveKind::copy ? copyPolicy : StoreCopyPolicy::preserve;
         state->openEditors = std::move(openEditors);
+        state->rackAutoSelect = std::move(rackAutoSelect);
         state->target = saveDestination(output, fileLease_, collision);
         if (collision == StoreFileCollision::ReplaceConfirmed) {
             if (fs::is_regular_file(fs::symlink_status(state->target))) {
@@ -1608,9 +1612,10 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
             auto& destination = *database;
             snapshot(destination);
-            if (pending && pending->data_->openEditors) {
+            if (pending && (pending->data_->openEditors || pending->data_->rackAutoSelect)) {
                 SQLite::Transaction transaction(destination);
-                plugin_editor_save::write(destination, *pending->data_->openEditors);
+                if (pending->data_->openEditors) plugin_editor_save::write(destination, *pending->data_->openEditors);
+                if (pending->data_->rackAutoSelect) pending->data_->rackAutoSelect->write(destination);
                 transaction.commit();
             }
             // A timed backup (stamped by backup::prepare, or by Store::writeProjectBackup's snapshot) is

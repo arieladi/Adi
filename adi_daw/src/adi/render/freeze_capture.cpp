@@ -94,16 +94,13 @@ void backup(Store &source, const fs::path &path, const std::set<std::int64_t> &s
         )sql");
     }
     // Keep the material driving any instrument output used by this capture.
+    std::string feeds = "WITH RECURSIVE feeds(id) AS (SELECT id FROM freeze_tracks ";
     if (copy.tableExists("track_inputs"))
-        copy.exec(R"sql(
-            WITH RECURSIVE feeds(id) AS (
-                SELECT id FROM freeze_tracks
-                UNION
-                SELECT t.source_track_id FROM track_inputs t JOIN feeds f ON t.track_id=f.id
-                 WHERE t.tap='plugin_output'
-            )
-            INSERT OR IGNORE INTO freeze_tracks SELECT id FROM feeds
-        )sql");
+        feeds += "UNION SELECT t.source_track_id FROM track_inputs t JOIN feeds f ON t.track_id=f.id "
+                 "WHERE t.tap='plugin_output' ";
+    if (copy.tableExists("midi_track_outputs"))
+        feeds += "UNION SELECT m.track_id FROM midi_track_outputs m JOIN feeds f ON m.destination_track_id=f.id ";
+    copy.exec(feeds + ") INSERT OR IGNORE INTO freeze_tracks SELECT id FROM feeds");
     std::set<std::int64_t> inactive;
     for (const auto &[root, members] : freeze::groups(copy)) {
         (void)root;

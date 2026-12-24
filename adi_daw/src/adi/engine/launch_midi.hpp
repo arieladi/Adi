@@ -2,6 +2,7 @@
 #pragma once
 
 #include "adi/engine/events.hpp"
+#include "adi/engine/note_chance.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/blob.hpp"
 #include "adi/midi_program.hpp"
@@ -30,7 +31,8 @@ public:
         std::int64_t clipId, std::span<const rows::Note> notes,
         std::span<const NoteExpressionCurve* const> expression = {},
         std::span<const controllers::Lane* const> controllers = {},
-        std::vector<std::string>* problems = nullptr, MidiProgram selectors = {});
+        std::vector<std::string>* problems = nullptr, MidiProgram selectors = {},
+        const rows::Clip* region = nullptr);
     [[nodiscard]] std::int64_t id() const noexcept { return id_; }
 
 private:
@@ -43,6 +45,8 @@ private:
         double tuning;
         std::array<Range,kStandardExpressionDimensionCount> expression{};
         std::uint64_t expressionIdentity = 0;
+        NoteChance chance{};
+        std::size_t loopRank = 0, loopMembers = 1;
         [[nodiscard]] bool sameAuthored(const Note&) const noexcept;
     };
     struct Boundary {
@@ -54,6 +58,7 @@ private:
 
     [[nodiscard]] const std::size_t* stableIndex(std::uint64_t id) const noexcept;
     std::int64_t id_ = 0;
+    std::int64_t loopStart_ = -1;
     MidiProgram selectors_{};
     std::vector<Note> notes_;
     std::vector<Boundary> boundaries_;
@@ -129,6 +134,7 @@ private:
         std::uint64_t retainedOn = 0, retainedOff = 0;
         bool pending = false, releasing = false, sounding = false, retry = false;
         bool expressionFresh = false;
+        double attack = 0;
         std::array<double,kStandardExpressionDimensionCount> expressionValue{};
         std::array<bool,kStandardExpressionDimensionCount> expressionSent{};
     };
@@ -143,6 +149,8 @@ private:
     std::array<Voice, maximumOwned> active_{};
     std::int64_t track_, clip_ = 0, nextTick_ = 0, nextFrame_ = 0;
     std::uint64_t run_ = 0, dropped_ = 0, adoptedProgram_ = 0;
+    std::uint64_t pass_ = 0, draw_ = 0;
+    bool loopPass_ = false;
     std::uint64_t controllerIdentity_ = 0;
     LaunchMidiRevision revision_{};
 };

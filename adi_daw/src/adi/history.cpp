@@ -7,6 +7,7 @@
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/plugin_editor_save.hpp"
+#include "adi/rack_auto_select.hpp"
 
 #include "adi/store.hpp"
 #include "adi/auto_filter_scale.hpp"
@@ -812,7 +813,8 @@ std::string History::defaultSnapshotName(const std::string& projectName,
 History::SnapshotResult History::takeSnapshot(const std::string &name, std::int64_t createdUtc,
                                               int utcOffsetMinutes, bool automatic,
                                               const HistorySnapshotPolicy &policy,
-                                              const plugin_editor_save::Image* openEditors) {
+                                              const plugin_editor_save::Image* openEditors,
+                                              const RackAutoSelect* rackAutoSelect) {
     SnapshotResult r;
     if (!mutationAllowed(store_, r.error)) return r;
     if (store_.readOnly()) { r.error = "project is open read-only"; return r; }
@@ -840,6 +842,7 @@ History::SnapshotResult History::takeSnapshot(const std::string &name, std::int6
         st.exec();
         r.id = db.getLastInsertRowid();
         if (openEditors && !automatic) plugin_editor_save::bookmark(db, r.id, *openEditors);
+        if (rackAutoSelect && !automatic) rackAutoSelect->write(db);
         transaction.commit();
         r.ok = true;
     } catch (const std::exception& e) {

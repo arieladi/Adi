@@ -25,6 +25,7 @@
 // into node indices. They stop here.
 
 #pragma once
+#include "adi/note_variation.hpp"
 
 #include "adi/midi_program.hpp"
 #include <array>
@@ -147,6 +148,7 @@ struct Track {
     ControllerLayout layout = ControllerLayout::All;
     std::optional<ReturnSendTap> returnSendTap{};
     TrackAudioOutputMode audioOutputMode = TrackAudioOutputMode::Normal;
+    std::optional<MidiTrackOutput> midiTrackOutput{};
     std::optional<TrackAudioInput> audioInput{};
     std::string outputRef{};
 };
@@ -258,6 +260,7 @@ struct Note {
     std::uint16_t flags = 0;
     // Persisted ANOT identity, independent of vector order or prepared clock.
     std::uint64_t noteId = 0;
+    NoteVariation variation{};
 };
 
 // --- Layer 1: the rest ------------------------------------------------------
@@ -495,6 +498,7 @@ struct Model {
     std::vector<PluginParam> pluginParams;
     std::vector<PluginState> pluginState;
     std::vector<DeviceRoute> deviceRoutes;
+    std::map<std::int64_t, engine::MpeOutputZone> deviceMpeZones{};
     std::vector<DevicePanel> devicePanels;
     bool hasPanelAxesTable = false;
     std::map<std::int64_t, std::array<std::string, 2>> panelAxes;
@@ -524,6 +528,7 @@ void readClipNotes(Model&, const Store&, std::int64_t clipId);
 /// that vocabulary. A table that cannot be read leaves its vector empty and
 /// appends to `problems`.
 [[nodiscard]] std::map<std::int64_t, ControllerLayout> readControllerLayouts(const Store&);
+[[nodiscard]] std::map<std::int64_t, MidiTrackOutput> readMidiTrackOutputs(const Store&);
 [[nodiscard]] std::map<std::int64_t, CustomControllerLayout> readCustomControllerLayouts(const Store&);
 [[nodiscard]] Model readModel(const Store&);
 

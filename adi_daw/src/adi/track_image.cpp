@@ -140,8 +140,8 @@ public:
       : db(database), catalog(schema), sourceRead(source), inverseLimit_(inverseLimit), remaining_(inverseLimit) {}
   bool ignored(const std::string &name) const {
       return sourceRead && (name == "frozen_renders" || name == "frozen_groups" || name == "device_panels" ||
-                            name == "object_info" || name == "device_panel_params" || name == "device_panel_axes" ||
-                            name == "controller_maps" ||
+                            name == "rack_auto_select" || name == "object_info" || name == "device_panel_params" ||
+                            name == "device_panel_axes" || name == "controller_maps" ||
                             name == "clip_slots" || name == "clip_launch" || name == "auto_fade_settings");
   }
     std::map<Identity,Row> rows;
@@ -242,8 +242,10 @@ public:
             if(kind.empty())continue;
             const auto& id=removed.before.at(idColumn);
             if(kind=="track" || kind=="device")matching("routing","(src_kind=? AND src_id=?) OR (dst_kind=? AND dst_id=?)",Payload::array({kind,id,kind,id}));
-            if (kind == "track" && !sourceRead)
+            if (kind == "track" && !sourceRead) {
                 matching("track_inputs", "source_track_id=?", Payload::array({id}));
+                matching("midi_track_outputs", "destination_track_id=?", Payload::array({id}));
+            }
             // A library clip brings only the track lanes used by its own envelopes.
             if(onlyClip && kind=="track")
                 matching("automation_lanes","owner_kind=? AND owner_id=? AND id IN "
@@ -439,6 +441,8 @@ class TrackCopyImage {
             if (pitchExtractionRow(entry))
                 continue;
             const auto name = entry.at("table").get<std::string>();
+            if ((name == "midi_track_outputs" || name == "device_mpe_zones") && !catalog.tables.contains(name))
+                continue;
             // Imported tracks can carry staged children absent from an older song.
             // A local duplicate still requires the original schema.
             if (foreignProject_ && !catalog.tables.contains(lower(name)))
@@ -477,6 +481,10 @@ class TrackCopyImage {
                 const bool copyRoute = sidechain ? ownDestination : ownSource;
                 if (!copyRoute ||
                     !endpointExists(source, values.at("src_id")) || !endpointExists(destination, values.at("dst_id")))
+                    omitted.insert(identity);
+            } else if (row.table == "midi_track_outputs") {
+                if (!owned("tracks", values.at("track_id")) ||
+                    !endpointExists("tracks", values.at("destination_track_id")))
                     omitted.insert(identity);
             } else if (row.table == "track_inputs") {
                 // The input belongs to its receiver. The deletion image also contains tracks listening to us.

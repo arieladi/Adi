@@ -11,6 +11,9 @@ namespace adi::engine {
 
 namespace {
 
+constexpr std::array<std::uint16_t, 3> zonePedals{64, 66, 69};
+constexpr std::uint8_t zoneBit(bool upper) noexcept { return upper ? 2 : 1; }
+
 constexpr double clampUnit(double v) noexcept {
     return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
 }
@@ -212,9 +215,15 @@ bool noteExpressionOut(const Event& in, const ExpressionCaps& caps, MpeOut& out)
 
 void MpeRouter::configure(ExpressionRoute route, const ExpressionCaps& caps,
                           int memberChannels) noexcept {
+    configure(route, caps, MpeOutputZone{false, static_cast<std::uint8_t>(std::clamp(memberChannels, 1, 15))});
+    manageReceiverZone_ = false;
+}
+
+void MpeRouter::configure(ExpressionRoute route, const ExpressionCaps& caps, MpeOutputZone zone) noexcept {
     route_ = route;
     caps_ = caps;
-    zone_ = {false, static_cast<std::uint8_t>(std::clamp(memberChannels, 1, 15))};
+    zone_ = zone.valid() ? zone : MpeOutputZone{};
+    manageReceiverZone_ = zone_ != MpeOutputZone{};
     hardwareZone_ = false;
     reset();
 }
@@ -233,20 +242,25 @@ void MpeRouter::resetLiveState() noexcept {
     lastOff_.fill(0);
     clock_ = 0;
     mcmPending_ = route_ == ExpressionRoute::MpeMidi && !hardwareZone_;
+    heldPedals_ = 0;
 }
 
 void MpeRouter::reset() noexcept {
     resetLiveState();
     pendingCount_ = 0;
+    pendingPedals_ = {};
+    configuredZone_.reset();
+    pendingZoneOffs_ = 0;
 }
 
-void MpeRouter::enqueuePendingOff(const Note& nt, double velocity) noexcept {
+void MpeRouter::enqueuePendingOff(const Note& nt, double velocity, bool previousMpeWire) noexcept {
     if (pendingCount_ >= kMaxNotes) return;
     PendingNoteOff& p = pendingOffs_[static_cast<std::size_t>(pendingCount_++)];
     p.channel = nt.channel;
     p.key = nt.key;
     p.id = nt.id;
     p.velocity = velocity;
+    p.previousMpeWire = previousMpeWire;
 }
 
 void MpeRouter::drainPendingOffs(std::int32_t frame, MpeOutList& out) noexcept {
@@ -260,6 +274,7 @@ void MpeRouter::drainPendingOffs(std::int32_t frame, MpeOutList& out) noexcept {
         o.noteId = p.id;
         o.value = p.velocity;
         o.frame = frame;
+        o.previousMpeWire = p.previousMpeWire;
         if (!out.push(o)) break;
         ++sent;
     }
@@ -273,7 +288,34 @@ void MpeRouter::drainPendingOffs(std::int32_t frame, MpeOutList& out) noexcept {
 }
 
 void MpeRouter::switchTo(ExpressionRoute route, std::int32_t frame, MpeOutList& out) noexcept {
-    if (route == route_) return;
+    switchRoute(route, zone_, frame, out, false);
+}
+
+void MpeRouter::switchTo(ExpressionRoute route, MpeOutputZone zone, std::int32_t frame, MpeOutList& out) noexcept {
+    switchRoute(route, zone, frame, out, true);
+}
+
+void MpeRouter::switchRoute(ExpressionRoute route, MpeOutputZone zone, std::int32_t frame,
+                            MpeOutList& out, bool explicitZone) noexcept {
+    if (!zone.valid()) zone = MpeOutputZone{};
+    const bool managePreference = explicitZone ? zone != MpeOutputZone{} : manageReceiverZone_;
+    const bool managing = managePreference || (route_ == ExpressionRoute::MpeMidi && manageReceiverZone_);
+    if (route == route_ && (zone == zone_ || route != ExpressionRoute::MpeMidi)) {
+        zone_ = zone;
+        manageReceiverZone_ = route == ExpressionRoute::MpeMidi ? managing : managePreference;
+        return;
+    }
+    const bool oldMpeWire = route_ == ExpressionRoute::MpeMidi && managing;
+    if (oldMpeWire) {
+        for (int i = 0; i < pendingCount_; ++i)
+            pendingOffs_[static_cast<std::size_t>(i)].previousMpeWire = true;
+        if (configuredZone_) {
+            if (route != ExpressionRoute::MpeMidi)
+                pendingZoneOffs_ |= static_cast<std::uint8_t>(zoneBit(false) | zoneBit(true));
+            else if (configuredZone_->upper != zone.upper)
+                pendingZoneOffs_ |= zoneBit(configuredZone_->upper);
+        }
+    }
     drainPendingOffs(frame, out);
     for (Note& nt : notes_) {
         if (!nt.used) continue;
@@ -283,10 +325,57 @@ void MpeRouter::switchTo(ExpressionRoute route, std::int32_t frame, MpeOutList& 
         o.key = nt.key;
         o.noteId = nt.id;
         o.frame = frame;
-        if (!out.push(o)) enqueuePendingOff(nt, 0.0);
+        o.previousMpeWire = oldMpeWire;
+        if (!out.push(o)) enqueuePendingOff(nt, 0.0, oldMpeWire);
     }
+    if (oldMpeWire || (route_ == ExpressionRoute::MpeMidi && route == ExpressionRoute::MpeMidi)) {
+        const auto index = zone_.upper ? 1u : 0u;
+        pendingPedals_[index] |= heldPedals_;
+    }
+    drainZoneTeardown(frame, out);
     route_ = route;
+    zone_ = zone;
+    manageReceiverZone_ = route == ExpressionRoute::MpeMidi ? managing : managePreference;
     resetLiveState();
+}
+
+void MpeRouter::drainPendingPedals(std::int32_t frame, MpeOutList& out) noexcept {
+    for (std::size_t zone = 0; zone < pendingPedals_.size(); ++zone) {
+        auto& mask = pendingPedals_[zone];
+        if (mask == 0) continue;
+        for (std::size_t p = 0; p < zonePedals.size(); ++p) {
+            const auto bit = static_cast<std::uint8_t>(1u << p);
+            if ((mask & bit) == 0) continue;
+            if (out.remaining() == 0) {
+                out.drop(1);
+                return;
+            }
+            control(zone == 0 ? 0 : 15, zonePedals[p], 0, frame, 0, out, false, kMpeOutBendSemitones, true);
+            mask = static_cast<std::uint8_t>(mask & ~bit);
+        }
+    }
+}
+
+void MpeRouter::drainZoneTeardown(std::int32_t frame, MpeOutList& out) noexcept {
+    if (pendingCount_ != 0) return;
+    if (pendingPedals_[0] != 0 || pendingPedals_[1] != 0) drainPendingPedals(frame, out);
+    if (pendingPedals_[0] != 0 || pendingPedals_[1] != 0 || pendingZoneOffs_ == 0) return;
+    for (const bool upper : {false, true}) {
+        const auto bit = zoneBit(upper);
+        if ((pendingZoneOffs_ & bit) == 0) continue;
+        // Keep RPN selection, data entry and RPN Null together. In particular,
+        // a subsequent Plain CC6 must not resize the zone we just disabled.
+        if (out.remaining() < 5) {
+            out.drop(5);
+            return;
+        }
+        const std::uint8_t master = upper ? 15 : 0;
+        sendZoneCount(master, 0, frame, out, true);
+        control(master, 101, 1.0, frame, 0, out, false, kMpeOutBendSemitones, true);
+        control(master, 100, 1.0, frame, 0, out, false, kMpeOutBendSemitones, true);
+        pendingZoneOffs_ = static_cast<std::uint8_t>(pendingZoneOffs_ & ~bit);
+        if (configuredZone_ && configuredZone_->upper == upper) configuredZone_.reset();
+    }
 }
 
 int MpeRouter::liveNotes() const noexcept {
@@ -319,7 +408,7 @@ int MpeRouter::allocate() noexcept {
     // A free member channel, the one released LONGEST ago: a channel freed a
     // moment ago may still be ringing out its release, and a new note there
     // would reset the bend under it. Never-used channels have lastOff_ 0 and
-    // go first, lowest number first.
+    // go first, starting at the member nearest the manager channel.
     int best = -1;
     for (int i = 0; i < zone_.memberCount; ++i) {
         const auto c = zone_.memberChannel(i);
@@ -343,7 +432,7 @@ int MpeRouter::allocate() noexcept {
 
 void MpeRouter::control(std::uint8_t chan, std::uint16_t ctrl, double v, std::int32_t frame,
                         std::uint64_t noteId, MpeOutList& out, bool fromControllerEvent,
-                        double bendRange) noexcept {
+                        double bendRange, bool previousMpeWire) noexcept {
     MpeOut o;
     o.kind = MpeOut::Kind::Control;
     o.channel = chan;
@@ -351,6 +440,7 @@ void MpeRouter::control(std::uint8_t chan, std::uint16_t ctrl, double v, std::in
     o.frame = frame;
     o.noteId = noteId;
     o.fromControllerEvent = fromControllerEvent;
+    o.previousMpeWire = previousMpeWire;
     const auto c = static_cast<std::size_t>(chan & 0x0F);
 
     if (ctrl == kCtrlPitchBend) {
@@ -381,18 +471,31 @@ void MpeRouter::sendMcm(std::int32_t frame, MpeOutList& out) noexcept {
     // MPE 1.0's Configuration Message: RPN 6 on the master channel, value =
     // the member count. It is what makes "a member channel bends ±48" true on
     // the receiving end rather than assumed -- see kMpeOutBendSemitones.
-    control(0, 101, 0.0, frame, 0, out);
-    control(0, 100, 6.0 / 127.0, frame, 0, out);
-    control(0, 6, static_cast<double>(zone_.memberCount) / 127.0, frame, 0, out);
+    sendZoneCount(zone_.masterChannel(), zone_.memberCount, frame, out);
+}
+
+void MpeRouter::sendZoneCount(std::uint8_t master, std::uint8_t count, std::int32_t frame,
+                             MpeOutList& out, bool previousMpeWire) noexcept {
+    control(master, 101, 0.0, frame, 0, out, false, kMpeOutBendSemitones, previousMpeWire);
+    control(master, 100, 6.0 / 127.0, frame, 0, out, false, kMpeOutBendSemitones, previousMpeWire);
+    control(master, 6, static_cast<double>(count) / 127.0, frame, 0, out, false, kMpeOutBendSemitones, previousMpeWire);
 }
 
 void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentStart,
                       MpeOutList& out) noexcept {
     drainPendingOffs(segmentStart, out);
-    if (pendingCount_ == 0 && mcmPending_) {
+    drainZoneTeardown(segmentStart, out);
+    if (pendingZoneOffs_ != 0) {
+        out.drop(n);
+        return;
+    }
+    if (pendingCount_ == 0 && pendingPedals_[0] == 0 && pendingPedals_[1] == 0 && mcmPending_) {
         const std::int64_t droppedBefore = out.dropped();
         sendMcm(segmentStart, out);
-        if (out.dropped() == droppedBefore) mcmPending_ = false;
+        if (out.dropped() == droppedBefore) {
+            mcmPending_ = false;
+            configuredZone_ = zone_;
+        }
     }
     if (events == nullptr) return;
     for (std::int32_t i = 0; i < n; ++i) {
@@ -403,17 +506,27 @@ void MpeRouter::route(const Event* events, std::int32_t n, std::int32_t segmentS
             case EventType::ProgramChange:
             case EventType::Controller: {
                 const auto& event = events[i];
-                const auto channel = hardwareZone_ ? zone_.masterChannel() : event.channel;
+                const bool mpe = route_ == ExpressionRoute::MpeMidi;
+                const auto channel = hardwareZone_ || (mpe && event.channel == 0) ? zone_.masterChannel() : event.channel;
                 if (event.type == EventType::ProgramChange || event.paramId == kCtrlPitchBend) {
                     Event mapped = event;
                     mapped.channel = channel;
-                    MpeOut message;
-                    if (noteExpressionOut(mapped, caps_, message))
-                        out.push(message);
+                    MpeOut wheel;
+                    if (noteExpressionOut(mapped, caps_, wheel))
+                        out.push(wheel);
                 } else if (channel < 16 && event.paramId <= kCtrlAfterTouch && std::isfinite(event.value) &&
-                           event.value >= 0 && event.value <= 1)
+                           event.value >= 0 && event.value <= 1) {
+                    if (!hardwareZone_ && mpe && channel == zone_.masterChannel() && out.remaining() > 0) {
+                        const auto pedal = std::find(zonePedals.begin(), zonePedals.end(), event.paramId);
+                        if (pedal != zonePedals.end()) {
+                            const auto bit = static_cast<std::uint8_t>(1u << (pedal - zonePedals.begin()));
+                            if (event.value >= 0.5) heldPedals_ |= bit;
+                            else heldPedals_ = static_cast<std::uint8_t>(heldPedals_ & ~bit);
+                        }
+                    }
                     control(channel, static_cast<std::uint16_t>(event.paramId), event.value,
                             event.frame, event.noteId, out, true);
+                }
                 break;
             }
             case EventType::ParamValue:
@@ -536,19 +649,21 @@ void MpeRouter::expression(const Event& e, MpeOutList& out) noexcept {
     // the MIDI routes knew no note 0 and dropped it. Global controls use the master channel. A
     // pitch wheel can use the input channel on a raw MIDI port or when mapped to a parameter there.
     if (e.noteId == 0) {
-        const auto manager = hardwareZone_ ? zone_.masterChannel() : std::uint8_t{0};
+        const bool mpe = route_ == ExpressionRoute::MpeMidi;
+        const std::uint8_t master = mpe ? zone_.masterChannel() : 0;
         switch (d) {
             case ExpressionDim::Pitch: {
                 if (e.channel >= caps_.bendParam.size() || !std::isfinite(e.value)) { drop(); return; }
-                const bool preserveChannel = caps_.preservePitchWheelChannel || caps_.bendParam[e.channel] != kNoParam;
-                const auto channel = preserveChannel && !hardwareZone_ ? e.channel : manager;
+                const bool preserveChannel = !hardwareZone_ && (!mpe || zone_ == MpeOutputZone{}) &&
+                    (caps_.preservePitchWheelChannel || caps_.bendParam[e.channel] != kNoParam);
+                const auto channel = preserveChannel ? e.channel : master;
                 control(channel, kCtrlPitchBend, e.value, e.frame, 0, out, true, kChannelBendSemitones);
                 return;
             }
             case ExpressionDim::Pressure:
-                control(manager, kCtrlAfterTouch, e.value, e.frame, 0, out); return;
+                control(master, kCtrlAfterTouch, e.value, e.frame, 0, out); return;
             case ExpressionDim::Timbre:
-                control(manager, kCtrlTimbre, e.value, e.frame, 0, out); return;
+                control(master, kCtrlTimbre, e.value, e.frame, 0, out); return;
             default:
                 drop(); return;
         }

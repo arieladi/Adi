@@ -121,7 +121,7 @@ class NoteEditor final : public juce::Component {
     enum ContextItem {
         kCut = 1, kCopy, kPaste, kDuplicate, kDelete, kDeactivate, kSelectAll, kInvertSelection, kQuantize, kQuantizeSettings,
         kSplit, kJoin, kCrop, kDuplicateTime, kDeleteTime, kInsertTime, kDuplicateLoop, kFoldToNotes, kFoldToScale, kHighlightScale,
-        kFitToRange,
+        kFitToRange, kPlayAll, kPlayOne, kUngroupNotes, kSwapLane,
         kGridItems = 1000
     };
     // Note spelling (manual 10.6): chosen from the piano ruler's own menu, a right-click on the
@@ -308,6 +308,10 @@ class NoteEditor final : public juce::Component {
     // The key tracks, and the Velocity lane under them, in this component.
     juce::Rectangle<int> notesArea() const noexcept;
     juce::Rectangle<int> velocityArea() const noexcept;
+    juce::Rectangle<int> chanceArea() const noexcept;
+    void showNoteLanes(bool velocity, bool chance);
+    bool groupNotes(int item);
+    juce::String chanceReadout() const;
     juce::Rectangle<int> rulerArea() const noexcept;
     juce::Rectangle<int> scrubArea() const noexcept;
     juce::Rectangle<int> keysArea() const noexcept;
@@ -353,7 +357,7 @@ class NoteEditor final : public juce::Component {
         // The values mark the IDs to keep during prune or a band update.
         std::unordered_map<std::uint64_t, bool> index_;
     };
-    enum class Drag { None, Move, Start, End, Velocity, Band, Draw, Shape, Trim, Handle, Ruler, LaneDraw, Zoom, Keys, Stretch, LaneSize };
+    enum class Drag { None, Move, Start, End, Velocity, Chance, Deviation, ChanceSize, Band, Draw, Shape, Trim, Handle, Ruler, LaneDraw, Zoom, Keys, Stretch, LaneSize };
     juce::TextButton preview_{"Preview"};
     std::array<std::uint64_t, 2> soundingKeys_{};
     bool pianoPreviewHeld_ = false;
@@ -378,6 +382,16 @@ class NoteEditor final : public juce::Component {
     juce::Point<int> laneLast_;
     bool velocityByNote_ = false;
     juce::String typedVelocity_;
+    bool velocityLane_ = true, chanceLane_ = false, chanceFocus_ = false, lastPlayOne_ = false;
+    int chanceHeight_ = kVelocityHeight;
+    bool laneMenu_ = false;
+    bool resizeNoteLane(const juce::MouseEvent&, float factor);
+    using VariationValues = std::vector<std::pair<std::uint64_t,int>>;
+    bool applyVariation(const VariationValues&, bool chance);
+    std::vector<const engine::ClipNote*> chanceTargets(bool allIfEmpty = false) const;
+    const engine::ClipNote* markerAt(juce::Point<int>, bool chance) const;
+    int chanceAt(int y) const;
+    void changeChance(int value, bool relative);
     void beginVelocityDrag(bool byNote);
     void velocityDrag();
     void laneDrawStroke(const juce::ModifierKeys &);
@@ -710,7 +724,7 @@ class ClipViewPanel final : public juce::Component,
     enum class Field {
         None, Start, End, Position, Length, Signature, Transpose,
         VelocityAmount, VelocityPercent, VelocityLow, VelocityHigh, Voices,
-        RandomAmount, RampStart, RampEnd, FilterA, FilterB, FilterC, QuantizeAmount, QuantizeSwing, Interval, Stretch, Name, Gain,
+        RandomAmount, RampStart, RampEnd, Deviation, ChanceAmount, FilterA, FilterB, FilterC, QuantizeAmount, QuantizeSwing, Interval, Stretch, Name, Gain,
         SourceTempo, WarpValue, WarpFlux, Pitch, Detune
     };
     // The title bar's context menu (manual 8.1.1): Rename, which opens the name for typing, and the
@@ -776,6 +790,10 @@ class ClipViewPanel final : public juce::Component,
     static constexpr int kStripHeight = 18;
     juce::Rectangle<int> velocityStripArea() const noexcept;
     juce::Rectangle<int> randomizeBox() const noexcept;
+    juce::Rectangle<int> laneSelectorBox() const noexcept;
+    juce::Rectangle<int> chanceControl(int item) const noexcept;
+    bool randomizeChance();
+    int chanceAmount = 20, deviation = 0;
     bool randomize();
     bool ramp();
     int randomAmount = 20, rampStart = 100, rampEnd = 100;

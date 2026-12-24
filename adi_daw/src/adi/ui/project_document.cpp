@@ -533,6 +533,10 @@ long double trackRenderLength(Store &store, const engine::TrackNode &track, doub
             UNION SELECT t.source_track_id FROM track_inputs t JOIN subtree ON t.track_id=subtree.id
                 WHERE t.tap='plugin_output'
         )sql";
+    if (store.db().tableExists("midi_track_outputs"))
+        subtree += R"sql(
+            UNION SELECT m.track_id FROM midi_track_outputs m JOIN subtree ON m.destination_track_id=subtree.id
+        )sql";
     SQLite::Statement ends(store.db(), subtree + R"sql(
         )
         SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips
@@ -750,6 +754,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
+    if (!store_->readOnly()) rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -758,6 +763,10 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     feed_.comparingB = [this](std::int64_t id) {
         const auto it = banks_->active.find(id);
         return it != banks_->active.end() && it->second.b;
+    };
+    feed_.trackName = [this](std::int64_t id) {
+        const auto shown = view_.current();
+        return shown ? shownTrackName(SnapshotReader(shown), id) : std::string{};
     };
     ops_.prepareProjectUndo([this](std::string &reason) {
         if (settlePluginEditors()) return true;
@@ -1214,7 +1223,12 @@ History::SnapshotResult ProjectDocument::takeSnapshot(const std::string &name,
         const auto image = plugin_editor_save::prepare(*store_, editors);
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         History history(*store_);
-        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image);
+        // Auto Select alone is not a song edit. Save the switches alongside
+        // a changed song, without adding a journal entry of their own.
+        const auto head = history.head();
+        const auto *switches = head != rackSettingsHead_ ? &views_.rackAutoSelect() : nullptr;
+        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image, switches);
+        if (result.ok) rackSettingsHead_ = head;
         if (result.ok && viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
         return result;
     } catch (const std::exception& exception) {
@@ -1264,8 +1278,10 @@ StoreFileResult ProjectDocument::prepareFileSaveWithOpenEditors(const std::files
         std::shared_ptr<const plugin_editor_save::Image> image;
         if (!editors.empty()) image = std::make_shared<const plugin_editor_save::Image>(
             plugin_editor_save::prepare(*store_, editors));
+        const auto &switches = views_.rackAutoSelect();
         return store_->prepareFileSave(path, kind, file, collision, expectedTarget, policy, std::move(image),
-                                       previousAttempt);
+                                       previousAttempt, switches.empty() ? nullptr :
+                                           std::make_shared<const RackAutoSelect>(switches));
     } catch (const std::exception& exception) {
         return {false, exception.what(), {}};
     }
@@ -1333,6 +1349,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
     std::string refreshError;
     try {
+        rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
         watchProjectWrites();
         view_.refresh(*store_, session_.overriddenLanes());
         if (!synchronise()) refreshError = error_;
@@ -1663,8 +1680,41 @@ bool ProjectDocument::synchronise() {
     // or one a gesture set since the last frame, reaches the snapshot now.
     followOverrides();
     syncMonitorInputs(); // a track added or removed is fed or let go (N65)
+    followRackAutoSelect();
     updateDailyHistory();
     return true;
+}
+// SC-305. Auto Select alone is not a song edit. Once the song changes, the
+// switches go into it too, so a changed song keeps them without Take Snapshot.
+// Rows that ops bring in, from a copied or restored rack, are read here.
+// Closing writes them whenever the song changed since it was opened or saved as,
+// so a switch changed after the last song edit is kept too.
+void ProjectDocument::followRackAutoSelect(bool closing) {
+    if (store_->readOnly() || exporting() || (!closing && rackSettingsGeneration_ == view_.generation()))
+        return;
+    auto *database = store_->db().getHandle();
+    if (!sqlite3_get_autocommit(database))
+        return;
+    if (!closing)
+        rackSettingsGeneration_ = view_.generation();
+    try {
+        auto &switches = views_.rackAutoSelect();
+        switches.merge(store_->db());
+        const auto head = History(*store_).head();
+        if (head == (closing ? rackOpenHead_ : rackFollowHead_))
+            return;
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        const auto before = sqlite3_total_changes64(database);
+        SQLite::Transaction transaction(store_->db());
+        switches.write(store_->db());
+        transaction.commit();
+        rackFollowHead_ = head;
+        const auto written = sqlite3_total_changes64(database) - before;
+        if (viewWasCurrent && written > 0)
+            view_.acknowledgeAdvisoryWrite(*store_, written);
+    } catch (const std::exception &) {
+        // Take Snapshot writes them again and reports a failure.
+    }
 }
 void ProjectDocument::updateDailyHistory(bool closing) {
     if (exporting() || !dailyHistoryClock_ || store_->readOnly())
@@ -1746,7 +1796,7 @@ void ProjectDocument::followOverrides() {
         return;
     // A held preview publishes its own temporarily suspended lanes. Only the
     // committed view follows the Session's durable override set.
-    if (mixerDrag_ && snapshot != view_.committed())
+    if (!mixerDrags_.empty() && snapshot != view_.committed())
         return;
     const auto &lanes = session_.overriddenLanes();
     bool agree = snapshot->automationOverridden == !lanes.empty();
@@ -1873,6 +1923,36 @@ bool ProjectDocument::requirePluginState() {
     if (refuseDuringExport()) return false;
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
+bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
+    if (refuseDuringExport() || !synchronise()) return false;
+    try {
+        // Both group descendants and rack chains disappear with their owner.
+        SQLite::Statement read(store_->db(),
+            "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
+            "UNION SELECT t.id FROM tracks t JOIN removed r ON t.parent_id=r.id),"
+            "chains(id) AS (SELECT id FROM device_chains WHERE track_id IN (SELECT id FROM removed) "
+            "UNION SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+            "JOIN chains p ON p.id=d.chain_id) SELECT d.id FROM devices d JOIN chains c ON d.chain_id=c.id");
+        std::set<std::int64_t> selected;
+        for (const auto track : tracks) {
+            read.reset();
+            read.bind(1, track);
+            while (read.executeStep()) {
+                const auto id = read.getColumn(0).getInt64();
+                const auto *entry = session_.entryFor(id);
+                if (entry && !entry->placeholder && !entry->parked && !entry->retired &&
+                    !mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+                    selected.insert(id);
+            }
+        }
+        if (selected.empty()) return true;
+        const std::vector<std::int64_t> ids(selected.begin(), selected.end());
+        return capturePluginStateImpl({}, false, nullptr, engine::ParamOps::EditorCapture::Settle, ids);
+    } catch (const std::exception &error) {
+        error_ = error.what();
+        return false;
+    }
+}
 bool ProjectDocument::refuseDuringExport() {
     if (!exporting()) return false;
     error_ = kExportEditRefusal;
@@ -1892,7 +1972,7 @@ bool ProjectDocument::beginExport() {
         error_ = "Wait for the track render before exporting.";
         return false;
     }
-    if ((mixerDrag_ && !endMixerDrag()) || !closeAutomationWrites())
+    if (!endMixerDrags() || !closeAutomationWrites())
         return false;
     auto lease = render::tryStartHeavyJob("Audio export", render::HeavyJobPlayback::foregroundExport,
                                           &playbackActivity_);
@@ -1975,7 +2055,8 @@ std::unique_ptr<device::DeviceInstance> ProjectDocument::clonePluginEditorDevice
 }
 bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
                                             std::vector<engine::ParamOps::PluginEditorState> *fileEditors,
-                                            engine::ParamOps::EditorCapture editorCapture) {
+                                            engine::ParamOps::EditorCapture editorCapture,
+                                            std::span<const std::int64_t> removal) {
     pluginStateWarning_.clear();
     if (store_->readOnly())
         return true;
@@ -1991,24 +2072,29 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
             return true;
     }
-    if (!deviceId && mixerDrag_ && !endMixerDrag())
+    if (!deviceId && removal.empty() && !endMixerDrags())
         return false;
     // Observe hosted touches already queued for the owner. A recorded touch
     // must close as an envelope edit before ParamOps finishes ordinary knobs.
     if (recording_ && session_.automationArmed() && !drainParameterEdits(256))
         return false;
-    if (!closeAutomationWrites(deviceId))
-        return false;
+    if (removal.empty()) {
+        if (!closeAutomationWrites(deviceId)) return false;
+    } else {
+        for (const auto id : removal)
+            if (!closeAutomationWrites(id)) return false;
+    }
     const auto now = captureNowMs();
     // State capture keeps a global pending FIFO. A targeted request can
     // refuse an unrelated open touch, but must not finish it as a static edit.
     using Gestures = engine::ParamOps::SnapshotGestures;
-    const auto finish = deviceId && (!parameterWrites_.empty() || !nativeWrites_.empty())
+    const auto finish = (deviceId || !removal.empty()) && (!parameterWrites_.empty() || !nativeWrites_.empty())
                             ? Gestures::Completed : Gestures::FinishOpen;
     using Policy = engine::ParamOps::SnapshotPolicy;
     const auto policy = bestEffort ? Policy::UseStoredOnCaptureFailure : Policy::RequireAll;
     const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
-    auto captured = deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish, editorCapture, clone)
+    auto captured = !removal.empty() ? parameterOps_.snapshotForRemoval(removal, now, finish, clone)
+                  : deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish, editorCapture, clone)
                              : parameterOps_.snapshotAll(now, finish, policy, clone);
     // Several independently committed devices may precede a refusal. Publish those writes too.
     if (captured.journalOps != 0) {
@@ -2035,6 +2121,8 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         error_ += captured.status.message.empty() ? "." : ": " + captured.status.message;
         return false;
     }
+    if (!removal.empty() && captured.stateOps != 0)
+        for (const auto id : removal) clearOpenPluginEditorSave(id);
     if (deviceId && (editorCapture == engine::ParamOps::EditorCapture::Close || captured.stateOps != 0)) {
         try {
             clearOpenPluginEditorSave(*deviceId);
@@ -2376,7 +2464,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
             throw std::runtime_error("The project is read-only.");
         if (recording_ || landing_)
             throw std::runtime_error("Stop recording before rendering a track.");
-        if (mixerDrag_ || !mixerWrites_.empty() || !parameterWrites_.empty() || !nativeWrites_.empty())
+        if (!mixerDrags_.empty() || !parameterWrites_.empty() || !nativeWrites_.empty())
             throw std::runtime_error("Finish the current edit before rendering a track.");
         if (!deviceStopped_.load(std::memory_order_acquire) && (mailbox_.playing() || mailbox_.desiredPlaying()))
             throw std::runtime_error("Stop playback before rendering a track.");
@@ -2754,7 +2842,7 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     return followed;
 }
 namespace {
-bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::string &error) {
+bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::string &error, bool inTrack = false) {
     auto copy = readDeviceCopy(store, id);
     if (!copy.ok) {
         error = copy.error.empty() ? "The device could not be copied." : copy.error;
@@ -2762,7 +2850,7 @@ bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::st
     }
     // A rack with nested chains reads, but the engine cannot paste it (no nested chain image yet):
     // refused here, so a Cut never removes what could not come back.
-    if (copy.hasNestedChains) {
+    if (copy.hasNestedChains && !inTrack) {
         error = "A rack with chains inside it cannot be copied yet (rack paste needs a nested chain image).";
         return false;
     }
@@ -2824,12 +2912,16 @@ void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &ins
 } // namespace
 
 bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
+    return copyDeviceImage(id, out, false);
+}
+
+bool ProjectDocument::copyDeviceImage(std::int64_t id, DeviceCopy &out, bool inTrack) {
     if (refuseDuringExport()) return false;
     try {
         const auto source = appliedSource(*store_);
         const auto sequence = source.sequence();
         DeviceCopy copy;
-        if (!readClipboardDevice(*store_, id, copy, error_))
+        if (!readClipboardDevice(*store_, id, copy, error_, inTrack))
             return false;
         const auto *entry = session_.entryFor(id);
         if (!store_->readOnly() && entry && !entry->placeholder && !entry->parked && !entry->retired &&
@@ -2850,6 +2942,57 @@ bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
         if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
             throw std::runtime_error("The source project changed while the device was being copied.");
         out = std::move(copy);
+        return true;
+    } catch (const std::exception &error) {
+        error_ = error.what();
+        return false;
+    }
+}
+
+// DF-E108: Copy and Duplicate borrow the device clipboard reader. A complete
+// track image already includes rack children. Keep the blobs private until
+// the destination track and its rows commit together.
+bool ProjectDocument::copyTrackDevices(Payload &contents, OpTransactionInputs &inputs) {
+    if (refuseDuringExport()) return false;
+    try {
+        const auto source = appliedSource(*store_);
+        const auto sequence = source.sequence();
+        std::set<std::int64_t> captured;
+        std::set<std::string> included;
+        auto replacements = Payload::array();
+        auto &rows = contents.at("rows");
+        for (const auto &entry : rows) {
+            if (entry.at("table") != "devices" || !entry.at("after").is_null()) continue;
+            const auto id = entry.at("before").at("id").get<std::int64_t>();
+            const auto *live = session_.entryFor(id);
+            if (!live || live->placeholder || live->parked || live->retired ||
+                mix::functionForReference(live->resolvedFormat, live->resolvedUid)) continue;
+            DeviceCopy copy;
+            if (!copyDeviceImage(id, copy, true)) return false;
+            captured.insert(id);
+            const auto replace = [&](const char *table, Payload key, Payload row) {
+                row.update(key);
+                replacements.push_back({{"table", table}, {"key", std::move(key)},
+                                        {"before", std::move(row)}, {"after", nullptr}});
+            };
+            for (const auto &p : copy.insert.at("params"))
+                replace("plugin_params", {{"device_id", id}, {"param_id", p.at("param")}},
+                        {{"name", p.at("name")}, {"normalized_value", p.at("norm")}, {"real_value", p.at("real")},
+                         {"display", p.at("display")}, {"unit", p.at("unit")}, {"flags", p.at("flags")}});
+            for (const auto &p : copy.insert.at("state"))
+                replace("plugin_state", {{"device_id", id}, {"stream_role", p.at("role")}},
+                        {{"state_hash", p.at("hash")}, {"format_hint", p.at("hint")}});
+            for (auto &blob : copy.stateBlobs)
+                if (included.insert(blob.hash).second)
+                    inputs.stateBlobs.push_back(std::move(blob));
+        }
+        if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
+            throw std::runtime_error("The source project changed while the track was being copied.");
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const Payload &entry) {
+            return (entry.at("table") == "plugin_state" || entry.at("table") == "plugin_params") &&
+                   captured.contains(entry.at("before").at("device_id").get<std::int64_t>());
+        }), rows.end());
+        for (auto &row : replacements) rows.push_back(std::move(row));
         return true;
     } catch (const std::exception &error) {
         error_ = error.what();
@@ -3124,6 +3267,9 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
                 values.device.shellId = device.getColumn(2).getInt64();
             values.deviceName = device.getColumn(3).getString();
         }
+        const auto &zones = session_.model().deviceMpeZones;
+        if (const auto zone = zones.find(target.id); zone != zones.end())
+            values.mpeZone = zone->second;
         if (!asDefault && store_->db().tableExists("object_info")) {
             SQLite::Statement note(store_->db(), "SELECT text FROM object_info WHERE device_id=?");
             note.bind(1, target.id);
@@ -3466,6 +3612,16 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         addParam(param, normalized);
     if (presetValue.infoText && store_->db().tableExists("object_info"))
         add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
+    if (presetValue.mpeZone && store_->db().tableExists("device_mpe_zones"))
+        add("device.setMpeZone", {{"dev", device}, {"mpeZone", presetValue.mpeZone->upper ? "upper" : "lower"},
+                                  {"mpeMembers", presetValue.mpeZone->memberCount}});
+    else if (inPlace && store_->db().tableExists("device_mpe_zones")) {
+        // SC-406: a preset with no stored zone means the default lower/15.
+        SQLite::Statement zone(store_->db(), "SELECT 1 FROM device_mpe_zones WHERE device_id=?");
+        zone.bind(1, device);
+        if (zone.executeStep())
+            add("device.setMpeZone", {{"dev", device}});
+    }
     const bool supportsAxes = store_->db().tableExists("device_panel_axes");
     const bool hasAxes = supportsAxes && presetValue.axes != panel::Axes{};
     if (presetValue.panel || hasAxes) {
@@ -3810,11 +3966,12 @@ void transferDrumNotes(Store &store, std::int64_t track, std::int64_t rack, std:
             found = true;
         }
         if (!found) throw std::runtime_error("The drum notes changed during extraction.");
-        if (children.contains("note_expression")) {
-            auto &curves = children.at("note_expression");
-            curves.erase(std::remove_if(curves.begin(), curves.end(), [&](const auto &row) {
+        for (const auto *table : {"note_expression", "note_variations"}) {
+            if (!children.contains(table)) continue;
+            auto &rows = children.at(table);
+            rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto &row) {
                 return !moved.contains(notes::detail::expressionNoteId(adi::detail::signedInteger(row.at("note_id"))));
-            }), curves.end());
+            }), rows.end());
         }
         const auto next = ids.next("clips");
         auto copy = clip_edit::cloneImage(image, next, ids);
@@ -4585,7 +4742,16 @@ std::optional<std::vector<OpRequest>> kindChangeFor(Store &store, const engine::
         if (rows::decodeMidiOutput({static_cast<const std::byte *>(blob.getBlob()), static_cast<std::size_t>(blob.getBytes())}))
             midiTo.push_back(routes.getColumn(0).getInt64());
     }
-    return kindChangeOps(*to, midiTo, label);
+    auto edits = kindChangeOps(*to, midiTo, label);
+    if (isMidiTrack(*to) && db.tableExists("midi_track_outputs")) {
+        SQLite::Statement internal(db, "SELECT track_id FROM midi_track_outputs "
+                                       "WHERE track_id=?1 OR destination_track_id=?1 ORDER BY track_id");
+        internal.bind(1, track);
+        while (internal.executeStep())
+            edits.insert(edits.end() - 1, track_edits_detail::op("routing.setMidiTrackOutput",
+                         {{"id", internal.getColumn(0).getInt64()}}, label));
+    }
+    return edits;
 }
 ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
         const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t atTicks,
@@ -4673,6 +4839,28 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
     }
     error_.clear();
     return true;
+}
+ProjectDocument::MaterialLanding ProjectDocument::landMaterialBatch(
+    clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+    const std::function<bool(std::vector<OpRequest> &)> &appendMidi, const std::function<std::string()> &midiError,
+    bool stopRequested) {
+    std::string midiWarning;
+    if (material.edit.ok && appendMidi && !appendMidi(material.edit.requests))
+        midiWarning = midiError();
+    MaterialLanding landed;
+    landed.committed = commitMaterialBatch(material, job);
+    const auto &first = job.batch.imports.front();
+    landed.clip = landed.committed ? first.clipId : 0;
+    landed.track = first.track;
+    landed.why = landed.committed ? std::move(midiWarning) : error_;
+    // SC-389: an audio file that could not be read keeps no readable MIDI file out, as on the plain path.
+    if (!landed.committed && material.refusedImport && !stopRequested && appendMidi) {
+        std::vector<OpRequest> alone;
+        if (appendMidi(alone))
+            landed.why += (landed.why.ends_with('.') || landed.why.ends_with(".)") ? " " : ". ") +
+                          std::string("The MIDI file came in.");
+    }
+    return landed;
 }
 bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceRuntimeToken &expected,
                                           std::uint64_t stamp) {
@@ -5044,12 +5232,12 @@ bool ProjectDocument::waitForTake(bool forceDetached) {
     }
     return true;
 }
-void ProjectDocument::recordMixerValues(std::span<const OpRequest> requests) {
+void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites,std::span<const OpRequest> requests) {
     engine::Session::DriverClock clock;
     if(!session_.automationArmed() || !recording_ || !session_.readDriverClock(clock) || !clock.playing)return;
     // A relative preview omits values on their exact origin. Existing write
     // passes still need that value if the fader returns there before release.
-    for(auto &pass:mixerWrites_) {
+    for(auto &pass:mixerWrites) {
         const auto found=std::find_if(requests.begin(),requests.end(),[&](const auto &request) {
             const auto lane=mixerLane(*store_,request);
             return lane && sameLane(pass.target,*lane);
@@ -5059,11 +5247,11 @@ void ProjectDocument::recordMixerValues(std::span<const OpRequest> requests) {
     for(const auto &request:requests) {
         const auto lane=mixerLane(*store_,request);
         if(!lane)continue;
-        auto found=std::find_if(mixerWrites_.begin(),mixerWrites_.end(),[&](const auto &pass) {
+        auto found=std::find_if(mixerWrites.begin(),mixerWrites.end(),[&](const auto &pass) {
             return sameLane(pass.target,*lane);
         });
-        if(found==mixerWrites_.end()) {
-            found=mixerWrites_.emplace(mixerWrites_.end());
+        if(found==mixerWrites.end()) {
+            found=mixerWrites.emplace(mixerWrites.end());
             found->target=*lane;
         }
         found->value(clock,request.payload.at(request.payload.contains("db")?"db":"pan").get<double>());
@@ -5073,18 +5261,26 @@ void ProjectDocument::recordMixerValues(std::span<const OpRequest> requests) {
 }
 
 void ProjectDocument::advanceAutomationWrites() {
-    if(mixerWrites_.empty() && parameterWrites_.empty() && nativeWrites_.empty())return;
+    const bool mixer=std::any_of(mixerDrags_.begin(),mixerDrags_.end(),[](const auto &drag){return !drag.second.writes.empty();});
+    if(!mixer && parameterWrites_.empty() && nativeWrites_.empty())return;
     engine::Session::DriverClock clock;
     if(!session_.readDriverClock(clock))return;
-    for(auto &pass:mixerWrites_)pass.advance(clock,true);
+    for(auto &[binding,drag]:mixerDrags_){(void)binding;for(auto &pass:drag.writes)pass.advance(clock,true);}
     for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock,true);}
     for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock,true);
 }
 
 bool ProjectDocument::closeAutomationWrites(std::optional<std::int64_t> deviceId) {
     std::optional<std::string> failure;
-    if (!deviceId && !mixerWrites_.empty() && !endMixerDrag())
-        failure = error_;
+    if (!deviceId) {
+        std::vector<std::optional<std::int64_t>> writing;
+        for (const auto &[binding, drag] : mixerDrags_)
+            if (!drag.writes.empty())
+                writing.push_back(binding);
+        for (const auto &binding : writing)
+            if (!endMixerDrag(binding) && !failure)
+                failure = error_;
+    }
     for (;;) {
         const auto found = deviceId ? parameterWrites_.lower_bound({*deviceId, {}}) : parameterWrites_.begin();
         if (found == parameterWrites_.end() || (deviceId && found->first.first != *deviceId))
@@ -5308,10 +5504,13 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
 }
 
 bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &selection, std::optional<double> coordinate,
-                                     const std::string &label) {
+                                     const std::string &label, std::optional<std::int64_t> binding) {
     if (refuseDuringExport()) return false;
-    if (mixerDrag_)
-        endMixerDrag();
+    // The mixer's own drag ends every open drag, as one drag did before; a binding ends only its own.
+    if (!binding)
+        endMixerDrags();
+    else if (mixerDrags_.contains(binding))
+        endMixerDrag(binding);
     const bool realised = realisedGeneration_ == view_.generation() && view_.storeCurrent(*store_);
     const auto sequence = session_.realisedAppliedSequence();
     // The live values are the session's and the view's. Attached on every drag: Save As replaces the
@@ -5330,7 +5529,7 @@ bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &sel
         error_ = begun.status.message.empty() ? "The drag could not begin." : begun.status.message;
         return false;
     }
-    mixerDrag_ = std::move(begun.session);
+    mixerDrags_[binding].session = std::move(begun.session);
     if (realised && realisedGeneration_ != view_.generation() && session_.realisedAppliedSequence() == sequence &&
         appliedSource(*store_).sequence() == sequence) {
         // Beginning may have adopted a newer committed image for the preview.
@@ -5342,20 +5541,21 @@ bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &sel
         error_.clear();
         return true;
     }
-    if (mixerDrag(*coordinate))
+    if (mixerDrag(*coordinate, binding))
         return true;
     // The first value was refused: the gesture goes, so Undo and Save As are not held by it.
     const auto reason = error_;
-    cancelMixerDrag();
+    cancelMixerDrag(binding);
     error_ = reason;
     return false;
 }
-bool ProjectDocument::mixerDrag(double coordinate) {
-    if (!mixerDrag_)
+bool ProjectDocument::mixerDrag(double coordinate, std::optional<std::int64_t> binding) {
+    const auto open = mixerDrags_.find(binding);
+    if (open == mixerDrags_.end())
         return false;
     const bool realised = realisedGeneration_ == view_.generation();
     const auto committed = view_.committedGeneration();
-    const auto updated = mixerDrag_->update(std::make_unique<gesture::RelativeScalarInput>(coordinate));
+    const auto updated = open->second.session->update(std::make_unique<gesture::RelativeScalarInput>(coordinate));
     if (!updated.status.ok()) {
         error_ = updated.status.message;
         return false;
@@ -5363,30 +5563,45 @@ bool ProjectDocument::mixerDrag(double coordinate) {
     if (realised && committed == view_.committedGeneration())
         realisedGeneration_ = view_.generation();
     if (updated.preview)
-        recordMixerValues(updated.preview->requests());
+        recordMixerValues(open->second.writes, updated.preview->requests());
     error_.clear();
     return true;
 }
-bool ProjectDocument::endMixerDrag() {
-    if (!mixerDrag_)
+bool ProjectDocument::endMixerDrags() {
+    std::optional<std::string> failure;
+    while (!mixerDrags_.empty())
+        if (!endMixerDrag(mixerDrags_.begin()->first) && !failure)
+            failure = error_;
+    if (failure)
+        error_ = std::move(*failure);
+    return !failure;
+}
+bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
+    const auto open = mixerDrags_.find(binding);
+    if (open == mixerDrags_.end())
         return false;
-    auto drag = std::move(mixerDrag_);
-    if(!mixerWrites_.empty()) {
+    auto drag = std::move(open->second.session);
+    auto mixerWrites = std::move(open->second.writes);
+    mixerDrags_.erase(open);
+    if(!mixerWrites.empty()) {
         std::vector<OpRequest> other;
         if(const auto preview=drag->preview())
             for(const auto &request:preview->requests()) {
                 const auto lane=mixerLane(*store_,request);
-                if(!lane || std::none_of(mixerWrites_.begin(),mixerWrites_.end(),[&](const auto &pass) {
+                if(!lane || std::none_of(mixerWrites.begin(),mixerWrites.end(),[&](const auto &pass) {
                     return sameLane(pass.target,*lane);
                 }))other.push_back(request);
             }
         const auto cancelled=drag->cancel();
         if(!cancelled.status.ok()) {
             error_=cancelled.status.message;
-            mixerWrites_.clear();
             return false;
         }
-        return commitAutomation(std::exchange(mixerWrites_,{}),std::move(other));
+        const bool recorded=commitAutomation(std::move(mixerWrites),std::move(other));
+        // The take's commit published the committed values. A drag still open is put back at once,
+        // so a mapped control that is still turning is not heard at its committed value for a tick.
+        republishMixerDrags();
+        return recorded;
     }
     const bool realised = realisedGeneration_ == view_.generation();
     const auto sequence = session_.realisedAppliedSequence();
@@ -5411,11 +5626,26 @@ bool ProjectDocument::endMixerDrag() {
     error_.clear();
     return true;
 }
-void ProjectDocument::cancelMixerDrag() {
-    mixerWrites_.clear();
-    if (!mixerDrag_)
+void ProjectDocument::republishMixerDrags() {
+    if (mixerDrags_.empty())
         return;
-    auto drag = std::move(mixerDrag_);
+    const auto reason = error_;
+    for (auto &held : mixerDrags_) {
+        const bool realised = realisedGeneration_ == view_.generation();
+        const auto committed = view_.committedGeneration();
+        // Its value is unchanged, so nothing new is recorded.
+        if (held.second.session->reapply().status.ok() && realised && committed == view_.committedGeneration())
+            realisedGeneration_ = view_.generation();
+    }
+    feed_.publish(session_, realisedGeneration_);
+    error_ = reason;
+}
+void ProjectDocument::cancelMixerDrag(std::optional<std::int64_t> binding) {
+    const auto open = mixerDrags_.find(binding);
+    if (open == mixerDrags_.end())
+        return;
+    auto drag = std::move(open->second.session);
+    mixerDrags_.erase(open);
     (void)drag->cancel();
     synchronise();
 }

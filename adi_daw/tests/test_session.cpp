@@ -12,6 +12,7 @@
 // a real VST3 behind the loader -- is `adi_play`, and it is checked by ear.
 
 #include "temp_directory.hpp"
+#include "midi_destinations_fixture.hpp"
 #include "chain_mix_fixture.hpp"
 
 #include "adi/engine/midi_hardware.hpp"
@@ -108,6 +109,9 @@ public:
         values["gain"] = 0.5;                // and whose chunk carries gain at 0.5
         return true;
     }
+    engine::MpeOutputZone zone;
+    bool setMpeOutputZone(engine::MpeOutputZone next) noexcept override { zone = next; return true; }
+    std::optional<engine::MpeOutputZone> mpeOutputZone() const noexcept override { return zone; }
     bool setExpressionRoute(engine::RouteChoice c) override {
         routes.push_back(c);
         return acceptRoutes;
@@ -672,6 +676,11 @@ void testTheExpressionRoute() {
     r.opType = "device.setExpressionRoute";
     r.payload = {{"dev", 100}, {"route", "mpe_midi"}};
     commits(j, r, "Warm on MPE over MIDI");
+    test::installDeviceMpeZones(*store);
+    OpRequest configureZone;
+    configureZone.opType = "device.setMpeZone";
+    configureZone.payload = {{"dev", 100}, {"mpeZone", "upper"}, {"mpeMembers", 2}};
+    commits(j, configureZone, "SC-406: save the upper zone");
 
     Loader loader;
     Session s;
@@ -687,6 +696,11 @@ void testTheExpressionRoute() {
           "Warm was asked for MPE over MIDI, once, at load");
     check(off == nullptr || off->routes.empty(), "a device with no row is left on Auto: nothing asked");
     eqi(s.stats().routesApplied, 1, "counted");
+    check(warm->zone == engine::MpeOutputZone{true, 2} && (!off || off->zone == engine::MpeOutputZone{}),
+          "SC-406: only the chosen instance receives the saved zone at load");
+    check(History(*store).undo().ok && s.refresh(*store) && warm->zone == engine::MpeOutputZone{} &&
+          History(*store).redo().ok && s.refresh(*store) && warm->zone == engine::MpeOutputZone{true, 2},
+          "SC-406: undoing or redoing a zone change updates the surviving instance");
 
     r.payload = {{"dev", 100}, {"route", "plain"}};
     commits(j, r, "then plain");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/ui/midi_ports.hpp"
+#include "adi/op_transaction_resources.hpp"
 #include "adi/ui/midi_tools.hpp"
 #include "adi/engine/project_view.hpp"
 #include "adi/media/publish_file.hpp"
@@ -250,7 +251,11 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         SpeakInfoText,
         SpeakParameterStates,
         SpeakExtendedMidiNotes,
-        LastId = SpeakExtendedMidiNotes
+        GroupNotesAll,
+        GroupNotesOne,
+        UngroupNotes,
+        MidiMap,
+        LastId = MidiMap
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -353,6 +358,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         std::string sourceFile, kind, name;
         std::int64_t parent = 0, index = 0;
         Payload contents;
+        OpTransactionInputs inputs{};
     };
     // The Arrangement's clipboard holds captured material and outlives a window.
     struct ClipClipboard {
@@ -654,6 +660,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<void()> stopMidiPreview;
     std::function<std::array<std::uint64_t, 2>(std::int64_t)> midiKeysSounding;
     double bpm() const noexcept;
+    double deviceSampleRate() const noexcept { return mailbox_.sampleRate(); }
     std::uint64_t generation() const noexcept { return generation_; }
     std::uint64_t projectViewGeneration() const noexcept { return view_.generation(); }
     std::uint64_t committedGeneration() const noexcept { return view_.committedGeneration(); }
@@ -710,7 +717,9 @@ class AdiRootComponent final : public juce::Component,
     // The app stops audio and reloads the document for cross-checkpoint navigation.
     std::function<bool(HistoryRestoreTarget)> restoreStoredHistory;
     std::function<std::int64_t()> retainedDeviceId;
-    std::function<bool(std::string &)> beforeDeleteTrack;
+    std::function<bool(std::string &)> beforeClipTrackDrop;
+    std::function<bool(std::span<const std::int64_t>, std::string &)> beforeDeleteTrack;
+    std::function<bool(Payload &, OpTransactionInputs &, std::string &)> copyTrackDevices;
     // Commits the parameter edits the document still holds before Undo, Redo or a restored step acts
     // (DF-W29); false, with the document's reason said, when it could not.
     std::function<bool()> settleEdits;
@@ -744,9 +753,11 @@ class AdiRootComponent final : public juce::Component,
     // The drop with Warp, edge fades and copy is prepared off the message thread and committed as
     // one undo step. `done` gives the first clip and track, or 0 and the reason for refusal.
     using MaterialDone = std::function<void(std::int64_t clip, std::int64_t track, const std::string &why)>;
+    // Empty on an audio-only drag. Called on the message thread before the single commit.
+    using AppendMidi = std::function<bool(std::vector<OpRequest> &)>;
     std::function<bool(const std::vector<std::pair<std::string, std::string>> &files,
                        std::int64_t track, std::int64_t pos, bool separate, const ImportChoices &,
-                       MaterialDone done)>
+                       AppendMidi, MaterialDone done)>
         importMaterial;
     // ADI's import prompt (E5): open while a drop waits for its choices; none otherwise.
     class ImportPrompt;
@@ -787,6 +798,13 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(double)> mixerDrag;
     std::function<bool()> endMixerDrag;
     std::function<void()> cancelMixerDrag;
+    // SC-59: a mapped MIDI control's own live mixer drag, named by its binding, so two mapped targets
+    // moved together are both heard and both recorded, each with its own undo step. Unset outside the
+    // application: each value commits, as before.
+    std::function<bool(std::int64_t, const gesture::RelativeScalarSelection &, const std::string &)> beginBoundDrag;
+    std::function<bool(std::int64_t, double)> boundDrag;
+    std::function<bool(std::int64_t)> endBoundDrag;
+    std::function<void(std::int64_t)> cancelBoundDrag;
     std::function<bool()> reenableAutomation;
     // The session follows Options > Delay Compensation (MX-04): set by the application, called when
     // the command toggles the setting. Unset, the setting changes and the session hears it at the next
@@ -871,18 +889,18 @@ class AdiRootComponent final : public juce::Component,
     bool dropAudio(const std::string &utf8Path, std::int64_t track, std::int64_t pos, const std::string &name);
     // `lane`: dropped on an Arrangement lane, where an empty MIDI track becomes an audio track (SC-567).
     bool dropAudioPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false,
-                        bool lane = false);
+                        bool lane = false, const AppendMidi &appendMidi = {});
     bool dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,
-                       std::int64_t track, std::int64_t position, bool separate);
+                       std::int64_t track, std::int64_t position, bool separate, std::vector<OpRequest> *audio = nullptr);
     std::int64_t midiClipForExport() const noexcept;
     // Several files dropped at once, each a (path, clip name): one after another on that track, or
     // with `separate` (Ctrl/Cmd held) the first there and each other on a new audio track of its own
     // (`adi::ui::dropAudio`). Each file is read and captured first; one undo step for them all.
     // The drop once the choices are known: the plain import when all are off, else the queue.
     bool dropWithChoices(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                         std::int64_t pos, bool separate, const ImportChoices &);
+                         std::int64_t pos, bool separate, const ImportChoices &, const AppendMidi &appendMidi = {});
     bool dropAudioFiles(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                        std::int64_t pos, bool separate, bool lane = false);
+                        std::int64_t pos, bool separate, bool lane = false, const AppendMidi &appendMidi = {});
     // SC-567: whether `track` takes content of the family `midi` names: one of that family, or an
     // empty one of the other, which changes kind (`kindChangeFor`).
     bool takesContent(std::int64_t track, bool midi) {
@@ -979,6 +997,7 @@ class AdiRootComponent final : public juce::Component,
     void settlePluginWindows() { windowFollower_.handleUpdateNowIfNeeded(); }
     // The document owner's timer follows commits and gesture/recording holds outside drawing.
     void refreshHistoryControls();
+    void refreshMidiControls();
     // WIN-03, Live's Auto-Open Plug-In Windows: a plug-in just added opens its window once the device
     // feed shows it (within a second of frames), when the setting is on. The app calls it after an
     // insert lands.
@@ -1119,6 +1138,18 @@ class AdiRootComponent final : public juce::Component,
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
     bool placeLibraryItem(const library::Item &, std::int64_t track, std::int64_t tick);
+    bool loadBrowserTuning(std::filesystem::path);
+    // SC-59. Learn and dispatch run on the message thread. No controller opens a project transaction
+    // on a MIDI or audio callback.
+    bool midiMapMode() const noexcept;
+    bool toggleMidiMap();
+    bool armMidiMap(const AutomationTarget &);
+    void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs);
+    void settleRemoteMidi();
+    // Before Undo, Redo, a restored step, a latch's way back, a tap's replaced step, Compare, and the save of
+    // a chain preset or a track default: a mapped knob still turning lands first, then the held parameter
+    // edits. False, with the reason said, when they could not.
+    bool settleHeldEdits();
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);
     bool deleteControllerPoints(const controllers::Lane &, std::span<const std::uint64_t>);
@@ -1140,7 +1171,8 @@ class AdiRootComponent final : public juce::Component,
     bool setTrackAudioOutput(std::int64_t track, std::int64_t destination);
     bool setTrackAudioOutputMode(std::int64_t track, rows::TrackAudioOutputMode, std::string_view ref = {});
     bool setTrackAudioInput(std::int64_t track, rows::TrackAudioInput);
-    bool setTrackMidiOutput(std::int64_t track, std::optional<rows::MidiOutput>);
+    bool setTrackMidiOutput(std::int64_t track, std::optional<rows::MidiOutput>,
+                            std::optional<rows::MidiTrackOutput> internal = {});
     bool setAudioInput(std::int64_t id, std::string_view ref);
     bool setMidiInput(std::int64_t id, std::string_view port, int channel);
     // Arrangement Record (F9, the Control Bar's Record): records every armed audio track; again,
@@ -1490,17 +1522,21 @@ class AdiRootComponent final : public juce::Component,
     void refreshPlaybackProblemList();
     void showPlaybackProblems();
     friend class StatusBar;
+    friend class MidiMapPanel;
+    std::shared_ptr<class MidiMapPanel> midiMap_;
+    void syncMidiMap();
+    bool midiMapKey(const juce::KeyPress &);
     // E5: the prompt while open and the optional warning for the drop in progress.
     std::unique_ptr<ImportPrompt> importPrompt_;
     std::optional<std::string> importing_;
     bool landPlainDrop(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
-                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped);
+                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped, const AppendMidi &);
     bool landWhatRead(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track,
                       std::int64_t pos, bool separate, std::vector<DroppedAudio> dropped,
-                      const std::vector<std::pair<std::string, std::string>> &failed);
+                      const std::vector<std::pair<std::string, std::string>> &failed, const AppendMidi &);
     bool capturing_ = false; // SC-377
     bool dropPlain(const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t pos,
-                   bool separate);
+                   bool separate, const AppendMidi &);
     void finishImport(std::int64_t first, std::int64_t onTrack, const std::string &why);
     MixViewProvider defaultMixProvider_;
     const MixViewProvider *mixProvider_ = &defaultMixProvider_;

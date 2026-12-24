@@ -275,10 +275,10 @@ struct KeyProbe final : device::DeviceInstance {
     device::DeviceIdentity identity_;
     double keyPeak = 0, choice = 0;
     device::ParamDescriptor descriptor;
-    KeyProbe() {
+    explicit KeyProbe(const char *uid = "owned.key", const char *parameter = "choice") {
         identity_.format = "internal";
-        identity_.uid = "owned.key";
-        descriptor.id = "choice";
+        identity_.uid = uid;
+        descriptor.id = parameter;
         descriptor.name = "Choice";
         descriptor.shape = device::ParamShape::Menu;
         descriptor.stepCount = 13;
@@ -2294,18 +2294,177 @@ void keyMenus(AppCommands& commands,const std::filesystem::path& directory){
     items=menuItems(submenu(strip.panels.front()->commands(),"Sidechain Input"));
     if(!items.empty() && items[0].action)items[0].action();
     check(actions==2 && !source,"None delegates a route removal through the same command");
+    {
+        DevicePanelData compressor;
+        compressor.id=44;
+        compressor.instance=publication->front().instance;
+        compressor.uid="org.adidaw.builtin.compressor";
+        compressor.format="internal";
+        compressor.available=true;
+        compressor.sidechainChannels=2;
+        compressor.records={{.id="12", .name="Sidechain", .text={}, .shape=panel::Shape::Switch},
+                            {.id="9", .name="Makeup", .text={}, .shape=panel::Shape::Switch},
+                            {.id="13", .name="S/C Gain", .text={}},
+                            {.id="14", .name="S/C Mix", .text={}},
+                            {.id="15", .name="S/C Listen", .text={}, .shape=panel::Shape::Switch}};
+        for(const auto& r:compressor.records) {
+            compressor.declared.push_back({r.id,r.name});
+            compressor.resolved.entries.push_back({r.id});
+        }
+        DevicePanelView view(strip,compressor);
+        view.setSize(view.widthFor(168),168);
+        const auto button=[&](const juce::String& title) -> juce::TextButton* {
+            for(auto* child:view.getChildren())
+                if(auto* b=dynamic_cast<juce::TextButton*>(child); b && b->getTitle()==title && b->isVisible()) return b;
+            return nullptr;
+        };
+        const auto keyControls=[&](bool active) {
+            int found=0;
+            for(const auto& c:view.controls) {
+                if(c->parameter!="13" && c->parameter!="14" && c->parameter!="15") continue;
+                ++found;
+                if(!c->isVisible() || !view.getLocalBounds().contains(c->getBounds()) ||
+                   c->isEnabled()!=(active || c->parameter=="15")) return false;
+                for(const auto& other:view.controls)
+                    if(c!=other && c->getBounds().intersects(other->getBounds())) return false;
+            }
+            return found==3;
+        };
+        check(keyControls(false),"SC-302: Gain and Mix wait for Sidechain while Listen stays available");
+        auto* from=button("Sidechain Input");
+        check(from && !from->isEnabled(), "SC-293: Compressor shows its inactive external input");
+        compressor.records[0].playing=1.;
+        view.present(compressor);
+        from=button("Sidechain Input");
+        auto* point=button("Sidechain Tap");
+        check(keyControls(true) && point && std::all_of(view.controls.begin(),view.controls.end(),[&](const auto& c){
+            return (c->parameter!="13" && c->parameter!="14") || (c->getY()>=point->getBottom() &&
+                   c->getRight()<=point->getRight());
+        }), "SC-302: enabled Gain and Mix fit directly below the tap");
+        check(from && from->isEnabled() && from->getButtonText()=="Kick" &&
+              point && point->isEnabled() && point->getButtonText()=="Pre FX",
+              "SC-293: Compressor names the connected track and its tap");
+        check(from && point && point->getY()>=from->getBottom() && !from->getBounds().isEmpty() &&
+              view.getLocalBounds().contains(point->getBounds()) &&
+              std::none_of(view.controls.begin(),view.controls.end(),[&](const auto& c){
+                  return c->isVisible() && (c->getBounds().intersects(from->getBounds()) ||
+                                            c->getBounds().intersects(point->getBounds()));
+              }), "SC-293: tap under source and both clear of knobs");
+        check(std::any_of(view.controls.begin(),view.controls.end(),[](const auto& c){
+            return c->parameter=="9" && !c->isEnabled();
+        }), "SC-293: automatic Makeup is unavailable with the external detector");
+        const auto inputs=menuItems(view.sidechainMenu(DevicePanelView::KeyMenu::Source));
+        const auto taps=menuItems(view.sidechainMenu(DevicePanelView::KeyMenu::Tap));
+        check(inputs.size()==2 && inputs[0].name=="None" && inputs[1].name=="Kick" && inputs[1].ticked &&
+              taps.size()==3 && taps[0].ticked && taps[1].name=="Post FX" && taps[2].name=="Post Mixer",
+              "SC-293: source lists a track once and tap offers its three routing points");
+        if(taps.size()==3 && taps[1].action) taps[1].action();
+        check(actions==3 && source==2 && tap=="post_fx", "SC-293: selecting a tap retains the key track");
+        if(inputs.size()==2 && inputs[0].action) inputs[0].action();
+        check(actions==4 && !source, "SC-293: on-device None removes the key");
+        view.setSize(view.widthFor(90),90);
+        check(from && point && view.getLocalBounds().contains(point->getBounds()) &&
+              std::all_of(view.controls.begin(), view.controls.end(), [&](const auto &c) {
+                  return c->getX() >= from->getRight() && view.getLocalBounds().contains(c->getBounds());
+              }), "SC-293: short strips leave room for both the key choosers and the Sidechain switch");
+        compressor.records[0].playing=0.;
+        view.present(compressor);
+        check(from && !from->isEnabled() && from->getButtonText()=="Kick" &&
+              std::any_of(view.controls.begin(),view.controls.end(),[](const auto& c){
+                  return c->parameter=="9" && c->isEnabled();
+              }), "SC-293: disabling Sidechain retains the connection and restores Makeup");
+    }
     auto old=menuItems(submenu(submenu(strip.panels.front()->commands(),"Sidechain Input"),"Kick"));
     publication=std::make_shared<ParameterPublication>(*publication);
     publication->front().instance++;
     if(!old.empty() && old[0].action)old[0].action();
-    check(actions==2,"retained stale sidechain menu cannot reroute a replacement runtime");
+    check(actions==4,"retained stale sidechain menu cannot reroute a replacement runtime");
     publication=std::make_shared<ParameterPublication>(*publication);
     publication->front().sidechainChannels=0;strip.frame(2);
     check(menuItems(submenu(strip.panels.front()->commands(),"Sidechain Input")).empty(),"internal-only devices expose no invented external key control");
     invalidStoredRoute=true;
     auto recovery=menuItems(submenu(strip.panels.front()->commands(),"Sidechain Input"));
     if(recovery.size()==1 && recovery[0].action)recovery[0].action();
-    check(recovery.size()==1 && recovery[0].name=="None" && actions==3 && !source,"an unavailable stored key exposes only its recovery removal, never fabricated source choices");
+    check(recovery.size()==1 && recovery[0].name=="None" && actions==5 && !source,"an unavailable stored key exposes only its recovery removal, never fabricated source choices");
+}
+// The strip redraws only when the document publishes a changed panel, so the route is part of one.
+void compressorKeyFollowsSong(AppCommands &commands, const std::filesystem::path &directory) {
+    StoreError status{};
+    const auto path = directory / "compressor-key.adi";
+    auto store = Store::createEmpty(path, status);
+    check(bool(store), "compressor key fixture opens");
+    if (!store) return;
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','# Audio',1),"
+                     "(3,'audio','Bass',2),(4,'audio','First',0);"
+                     "INSERT INTO device_chains(id,track_id,name) VALUES(3,3,'Devices');"
+                     "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.compressor','Compressor');"
+                     "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(30,3,0,'Compressor',77);");
+    store.reset();
+    std::string error;
+    auto document = ProjectDocument::open(path, false, [](const engine::DeviceRequest &, std::string &) {
+        auto probe = std::make_unique<KeyProbe>("org.adidaw.builtin.compressor", "12");
+        probe->choice = 1.; // Sidechain on
+        return probe;
+    }, error);
+    check(bool(document), "compressor key document opens");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "compressor-key");
+    root.setSize(1200, 800);
+    UiPeerRoot peer;
+    peer.setSize(1200, 800);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    auto &strip = root.devices;
+    strip.setVisible(true);
+    strip.publication = [&] { return document->parameterFeed().current(); };
+    strip.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    strip.keyChoices = [&](const DevicePanelData &target) { return document->deviceKeyChoices(target); };
+    strip.setKey = [&](const DevicePanelData &target, const DeviceKeyChoice &choice) {
+        return document->setDeviceKeyChoice(target, choice);
+    };
+    std::int64_t now = 0;
+    const auto shows = [&](const char *source, const char *tap) {
+        document->tick(now += 20);
+        strip.frame(3);
+        std::string from, point;
+        for (const auto &panel : strip.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *button = dynamic_cast<juce::TextButton *>(child)) {
+                    if (button->getTitle() == "Sidechain Input") from = button->getButtonText().toStdString();
+                    if (button->getTitle() == "Sidechain Tap") point = button->getButtonText().toStdString();
+                }
+        if (from != source || point != tap)
+            std::fprintf(stderr, "the strip shows '%s', '%s'\n", from.c_str(), point.c_str());
+        return from == source && point == tap;
+    };
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok && document->synchronise();
+    };
+    check(shows("Audio From", "Post Mixer"), "SC-293: a Compressor without a key says so");
+    const auto target = document->parameterFeed().current()->front();
+    const auto still = document->parameterFeed().current();
+    document->tick(now += 20);
+    check(document->parameterFeed().current() == still, "a tick that changes nothing publishes nothing");
+    check(document->setDeviceKey(target, 2, "post_fx") && shows("2 Audio", "Post FX"), "SC-293: a chosen key shows at once");
+    check(document->setDeviceKey(target, 2, "pre_fx") && shows("2 Audio", "Pre FX"), "SC-293: so does its new tap");
+    check(edit("track.delete", {{"id", 4}}) && shows("1 Audio", "Pre FX"),
+          "SC-293: the source takes its new number when a track before it goes");
+    check(edit("track.rename", {{"id", 2}, {"name", "Kick"}}) && shows("Kick", "Pre FX"), "SC-293: and its new name");
+    check(edit("track.delete", {{"id", 2}}) && shows("Audio From", "Post Mixer"),
+          "SC-293: deleting the source clears the key on the strip");
+    check(document->ops().undo().ok && document->synchronise() && shows("Kick", "Pre FX"), "SC-293: Undo shows it again");
+    check(document->ops().redo().ok && document->synchronise() && shows("Audio From", "Post Mixer"),
+          "SC-293: Redo clears it again");
+    peer.removeChildComponent(&root);
+    peer.removeFromDesktop();
 }
 } // namespace
 int main() {
@@ -2325,6 +2484,7 @@ int main() {
     focusOneBarScope(commands, temporary.path());
     cleanCompressor(commands, temporary.path());
     keyMenus(commands, temporary.path());
+    compressorKeyFollowsSong(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

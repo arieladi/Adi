@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 
+#include "adi/engine/mpe_output.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ struct Preset {
     // No initialiser here: RackChain is still incomplete at this point, and one
     // would make the compiler build the vector before the type exists (clang).
     std::vector<RackChain> chains;
+    std::optional<engine::MpeOutputZone> mpeZone{};
     std::array<std::string, 2> axes{};
 };
 

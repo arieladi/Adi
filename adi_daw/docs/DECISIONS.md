@@ -23490,9 +23490,9 @@ the fix branch for it, he ruled on what the branch leaves.
 | Decision | What carries it |
 |---|---|
 | d2 | SC-303 on main (#959, `codex/rack-chains`) |
-| d1, d3 | `codex/rack-auto-select` and its fix branch `claude-work/fix-rack-auto-select` (`2f7b436f5`): second look LAND AFTER FIXES on 23 December; not on main |
+| d1, d3 | SC-305 on main (#1004). The table waits for schema minor 1.50 to be switched on (DF-E154); until then the switch is kept in the window state |
 | d1 | `collab/RESERVATIONS.md`, schema minor 1.50 |
-| d4 | a register row, owed when the branch lands |
+| d4 | DF-W89 |
 
 ### Amendments, in one place
 
@@ -23572,7 +23572,7 @@ double-click or a dropped tuning file. Its builder asked on 19 December, and the
 
 | Decision | What carries it |
 |---|---|
-| d1, d2 | SC-241 on `codex/midi-browser` (with SC-59 and SC-592): reviewed LAND AFTER FIXES, not on main |
+| d1, d2 | SC-241 on main (#1004, with SC-59 and SC-592). A file with a keyboard map or a shifted reference is refused until TU-02; no part waits for a schema step |
 | d2 | plan row TU-02 |
 
 ### Amendments, in one place
@@ -23601,7 +23601,7 @@ Chance lane and the velocity range are Live 12's. Live's behaviour is the standi
 
 | Decision | What carries it |
 |---|---|
-| d1, d2 | `codex/note-chance-deviation`: second look LAND, to be joined with main before it lands; not on main |
+| d1, d2 | SC-230 on main (#1004). Chance and its lane work in every song; velocity deviation and the note groups wait for schema minor 1.45 to be switched on (DF-E154) |
 | d2 | `collab/RESERVATIONS.md`, schema minor 1.45 |
 
 ### Amendments, in one place
@@ -23738,7 +23738,8 @@ on 21 December he added a case to the findings and ruled on one more.
 
 | Decision | What carries it |
 |---|---|
-| d1 to d6 | `codex/midi-destinations`: reviewed LAND AFTER FIXES; a second look, a finding and a join with main open; not on main |
+| d1, d4, d5 | SC-277 and SC-404 on main (#1004). For a hardware port they work in every song; MIDI To another track waits for schema minor 1.47 to be switched on (DF-E154) |
+| d3 | SC-406 on main (#1004). A device's zone waits for schema minor 1.48 to be switched on (DF-E154) |
 | d2 | plan row MX-25 |
 | d6 | `collab/RESERVATIONS.md`, schema minors 1.47 and 1.48; 1.28 unchanged |
 
@@ -23865,7 +23866,7 @@ for its builder on 21 December.
 
 | Decision | What carries it |
 |---|---|
-| d1 | `codex/mixed-undo` and its fix branch `claude-work/fix-mixed-undo`: second look LAND AFTER FIXES on 23 December; not on main |
+| d1 | DF-E108 on main (#1004); no part waits for a schema step |
 
 ### Amendments, in one place
 

@@ -51,7 +51,7 @@ class BrowserLibrarySnapshot {
     [[nodiscard]] const LibraryListing &listing() const noexcept { return listing_; }
     // The Place itself is at index 0. The snapshot owns the folders and entries they index.
     [[nodiscard]] std::span<const Folder> folders(const std::string &volume) const noexcept;
-    enum class FileFilter { All, Samples, Templates };
+    enum class FileFilter { All, Samples, Templates, Tunings };
     // A null volume searches all Places. A named volume includes its descendant files.
     void appendFiles(const LibraryQuery &, const std::string *volume, std::vector<const LibraryFile *> &results,
                      FileFilter = FileFilter::All) const;

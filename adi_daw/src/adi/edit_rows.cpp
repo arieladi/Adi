@@ -21,7 +21,7 @@ namespace {
 // (clip_image.cpp), as a deleted track takes its own (track_image.cpp).
 constexpr auto specs = std::to_array<RowSpec>({
     {"lanes","id"},{"controller_maps","id"},
-    {"clips","id"},{"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},{"clip_modulation","id"},{"clip_grooves","clip_id"},
+    {"clips","id"},{"event_streams","id"},{"note_expression","id"},{"note_variations","id"},{"audio_clips","clip_id"},{"clip_modulation","id"},{"clip_grooves","clip_id"},
     {"automation_lanes","id"},{"automation_data","id"},{"automation_segment_ranges","id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},{"clip_ram","clip_id"},{"clip_properties","clip_id"},{"midi_clip_programs","clip_id"},
     {"object_info","id"},
     {"tempo_map","id"},{"time_signature_map","id"},{"key_map","id"},{"markers","id"},

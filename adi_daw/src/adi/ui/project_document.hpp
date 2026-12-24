@@ -116,7 +116,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
-    void flushDailyHistory() { updateDailyHistory(true); }
+    // Closing also keeps an Auto Select switch changed before or after the last song edit.
+    void flushDailyHistory() {
+        followRackAutoSelect(true);
+        updateDailyHistory(true);
+    }
     // What the Take Snapshot prompt is pre-filled with: the project's name and the time.
     std::string snapshotName(std::int64_t nowUtc, int utcOffsetMinutes) const;
     const std::string &name() const noexcept { return name_; }
@@ -188,6 +192,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool exporting() const noexcept { return store_->exportInProgress(); }
     // Structural edits require the device's live state before they proceed.
     bool requirePluginState();
+    bool requireTrackPluginState(std::span<const std::int64_t> tracks);
     bool synchronise();
     // SC-318: a plug-in scan has ended; every placeholder whose plug-in now loads wakes in its place.
     // Returns how many woke (the view then re-reads the session).
@@ -334,12 +339,15 @@ class ProjectDocument final : public engine::BlockProcessor {
     // pan's -1..1). False with `error()` saying why; a drag already running is ended first.
     // With no `coordinate` the drag begins where the rows stand and is heard from its first move, so a
     // click that does not move writes nothing.
+    // `binding` names a mapped MIDI control's own drag (SC-59): each one is held, heard, recorded and
+    // committed by itself, so two mapped targets moved together are both live. Without it, the drag is
+    // the mixer's own, and beginning it ends every open drag.
     bool beginMixerDrag(const gesture::RelativeScalarSelection &, std::optional<double> coordinate,
-                        const std::string &label);
-    bool mixerDrag(double coordinate);
-    bool endMixerDrag();
-    void cancelMixerDrag();
-    bool mixerDragging() const noexcept { return mixerDrag_ != nullptr; }
+                        const std::string &label, std::optional<std::int64_t> binding = std::nullopt);
+    bool mixerDrag(double coordinate, std::optional<std::int64_t> binding = std::nullopt);
+    bool endMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
+    void cancelMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
+    bool mixerDragging() const noexcept { return !mixerDrags_.empty(); }
     // Auto Gain Stage (ADR-0195 d4): one offline command, one undo step.
     bool autoGainStage(bool lufs);
     // One track render at a time. The window thread owns plug-in life cycles
@@ -366,6 +374,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // engine's refusals (a rack with nested chains, a copy from another project) come back in
     // `error()`.
     bool copyDevice(std::int64_t id, DeviceCopy &out);
+    // Overlay the live device images in a private track clipboard. No journal or blob writes.
+    bool copyTrackDevices(Payload &contents, OpTransactionInputs &inputs);
     bool pasteDevice(const DeviceCopy &copy, std::int64_t track, std::optional<std::int64_t> before);
     bool copyDevices(std::span<const DevicePanelData>, std::vector<DeviceCopy> &out, bool cut = false);
     bool removeDevices(std::span<const DevicePanelData>);
@@ -530,6 +540,18 @@ class ProjectDocument final : public engine::BlockProcessor {
                                       const RecordingDefaults &, std::int64_t nowUtc) const;
     static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
+    // DF-E108: the batch with the MIDI half of its drop, as one undo step. When the MIDI half fails,
+    // `midiError` names it and the readable audio still lands, as on the plain path (SC-389). When an
+    // audio file could not be read, the MIDI half lands on its own (one undo step) and the refusal says
+    // so; not when `stopRequested`, for a cancel also refuses a file, and a cancel imports nothing.
+    struct MaterialLanding {
+        bool committed = false;
+        std::int64_t clip = 0, track = 0;
+        std::string why;
+    };
+    MaterialLanding landMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &,
+                                      const std::function<bool(std::vector<OpRequest> &)> &appendMidi,
+                                      const std::function<std::string()> &midiError, bool stopRequested);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
     WaveformCache &waveforms() noexcept { return waveforms_; }
@@ -551,6 +573,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
     preset::Preset captureRackPreset(std::int64_t rack, std::optional<std::int64_t> chain);
+    bool copyDeviceImage(std::int64_t id, DeviceCopy &out, bool inTrack);
     void appendDevicePreset(PreparedBuiltinInsert &, preset::Preset &, bool inPlace, OpTransactionInputs &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
     std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert,
@@ -565,7 +588,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     static std::int64_t captureNowMs() noexcept;
     bool capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
                                 std::vector<engine::ParamOps::PluginEditorState>* fileEditors = nullptr,
-                                engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle);
+                                engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle,
+                                std::span<const std::int64_t> removal = {});
     bool settlePluginEditors();
     std::unique_ptr<device::DeviceInstance> clonePluginEditorDevice(std::int64_t deviceId, std::string &error);
     bool saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState>);
@@ -604,7 +628,15 @@ class ProjectDocument final : public engine::BlockProcessor {
         void value(const engine::Session::DriverClock &,double nextValue);
         void close(const engine::Session::DriverClock &);
     };
-    void recordMixerValues(std::span<const OpRequest>);
+    // One open mixer drag and its automation write passes.
+    struct MixerDrag {
+        std::unique_ptr<gesture::Session> session;
+        std::vector<AutomationPass> writes;
+    };
+    void recordMixerValues(std::vector<AutomationPass> &, std::span<const OpRequest>);
+    bool endMixerDrags();
+    // Puts each open mixer drag's preview back after a commit that published the committed values.
+    void republishMixerDrags();
     void advanceAutomationWrites();
     bool closeAutomationWrites(std::optional<std::int64_t> deviceId = {});
     bool commitAutomation(std::vector<AutomationPass>,std::vector<OpRequest> requests={});
@@ -616,7 +648,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool finishNativeAutomation(bool stop=false, std::optional<std::int64_t> deviceId = {});
     bool releaseParameterPreview(const std::shared_ptr<const gesture::OwnerToken>&);
     bool commitParameterAutomation(std::int64_t,const std::string&);
-    std::vector<AutomationPass> mixerWrites_, nativeWrites_;
+    std::vector<AutomationPass> nativeWrites_;
     std::map<std::pair<std::int64_t,std::string>,AutomationPass> parameterWrites_;
     struct StoppedPair {
         std::weak_ptr<const gesture::OwnerToken> owner;
@@ -639,6 +671,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
+    void followRackAutoSelect(bool closing = false);
     void compactHistoryWhenQuiet(std::int64_t milliseconds);
     std::int64_t compactionChanges_ = -1, compactionQuietSince_ = 0;
     bool followSaveAs(const StoreFileResult &, bool keptTake);
@@ -662,6 +695,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     void watchProjectWrites();
     void pollProjectWrites();
     ViewStateStore views_;
+    // Take Snapshot and the song-edit follow each keep their own head, so a
+    // switch changed after the last edit still reaches the next Take Snapshot.
+    // Closing compares the head at open or at Save As.
+    std::optional<std::int64_t> rackSettingsHead_, rackFollowHead_, rackOpenHead_;
+    std::optional<std::uint64_t> rackSettingsGeneration_;
     SessionState sessionState_;
     engine::Session session_;
     engine::DeviceLoader renderLoader_;
@@ -710,9 +748,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::optional<int> deviceDropouts() const;
     std::optional<int> processingOverruns() const;
     std::unique_ptr<TakePublication> takePublication_;
-    // The mixer drag's gesture (MX-23): the coordinator of this store's gestures, and the open session.
+    // The mixer drag's gesture (MX-23): the coordinator of this store's gestures, and the open sessions,
+    // the mixer's own under no binding and each mapped MIDI control's under its binding.
     std::shared_ptr<gesture::Coordinator> coordinator_;
-    std::unique_ptr<gesture::Session> mixerDrag_;
+    std::map<std::optional<std::int64_t>, MixerDrag> mixerDrags_;
     struct DeviceBanks;
     std::shared_ptr<DeviceBanks> banks_;
     void refreshBanks();

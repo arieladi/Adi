@@ -3,6 +3,7 @@
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
+#include "midi_destinations_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <cstdio>
 #include <functional>
@@ -120,6 +121,20 @@ void fields() {
                "frozen=1,freeze_media_id=8,record_armed=1,locked=1 WHERE id=1",
                false, "own frozen metadata and parked flags do not recursively change the fingerprint");
 }
+void midiInputs() {
+    Project p;
+    test::installMidiTrackOutputs(*p.store);
+    p.store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(3,'midi','Keys');"
+                       "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(3,3,'midi',0,0,480);"
+                       "INSERT INTO midi_track_outputs VALUES(3,1,16)");
+    const auto wet = p.spec();
+    check(freeze::fingerprint(*p.store, wet).dependencies == std::vector<std::int64_t>({3}),
+          "SC-277: freezing the instrument includes its MIDI source");
+    p.mutation(wet, "UPDATE midi_track_outputs SET channel=1", true,
+               "SC-277: changing the MIDI channel invalidates the instrument render");
+    p.mutation(wet, "UPDATE clips SET pos_ticks=240 WHERE id=3", true,
+               "SC-277: moving the sender's clip invalidates the instrument render");
+}
 void dependencies() {
     Project p;
     auto wet = p.spec();
@@ -195,6 +210,7 @@ int main() {
     try {
         fields();
         dependencies();
+        midiInputs();
         groups();
     } catch (const std::exception &error) {
         check(false, error.what());

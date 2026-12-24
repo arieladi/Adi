@@ -11,6 +11,8 @@
 #include "adi/engine/mpe_output.hpp"
 #include "adi/store.hpp"
 #include "adi/ui/midi_output_feed.hpp"
+#include "adi/ui/note_edits.hpp"
+#include "adi/note_diff.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -23,6 +25,7 @@
 #include "adi/groove_edit.hpp"
 #include "adi/store_rows.hpp"
 #include "temp_directory.hpp"
+#include "midi_destinations_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <string_view>
@@ -478,6 +481,293 @@ void liveTuning() {
           heard[4].clock == 120 && heard[4].e.dim == 61, "the old key releases in tune and the new attack follows 12-TET");
 }
 
+void stageVariations(Store& store) {
+    std::ifstream file(ADI_NOTE_VARIATION_SCHEMA);
+    if (!file) throw std::runtime_error("SC-230: missing staged variation schema");
+    store.db().exec(std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()});
+}
+
+void variationPlayback(bool slot, bool outside = false, bool chase = false, bool prefix = false) {
+    Fixture f(48000, 64);
+    auto& db = f.store->db();
+    if (slot) test::applySessionSchema(db);
+    f.clip(1, 0, 6006, 64 * 24024);
+    stageVariations(*f.store);
+    std::vector<NoteRecord> notes;
+    for (int i = 0; i < 5; ++i) {
+        NoteRecord n{};
+        n.start_ticks = (i % 2) * 12012;
+        n.dur_ticks = 6006;
+        n.note_id = static_cast<std::uint64_t>(10 + i);
+        n.key = static_cast<std::uint8_t>(60 + i);
+        n.vel_on = 70;
+        n.vel_off = 37;
+        n.probability = i < 2 ? 10000 : i < 4 ? 5000 : 0;
+        notes.push_back(n);
+    }
+    std::swap(notes[1], notes[2]);
+    std::swap(notes[2], notes[4]);
+    if (chase) {
+        for (auto& note : notes) note.start_ticks += 24024;
+        notes.front().start_ticks -= 3003; // Still sounding at the loop start.
+        auto earlier = notes.front();
+        earlier.start_ticks = 24024 - earlier.dur_ticks; // Ends exactly at the start.
+        earlier.note_id = 15;
+        earlier.key = 65;
+        notes.insert(notes.begin(), earlier);
+    }
+    if (outside) {
+        auto extra = notes.front();
+        extra.note_id = 15;
+        extra.start_ticks = 24024; // At the exclusive end of every pass.
+        extra.key = 65;
+        notes.push_back(extra);
+    }
+    check(f.store->putEventStream(1,"notes",writeStream<NoteRecord>(FourCC::Notes, notes)), "SC-230: write grouped notes");
+    db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=24024;"
+            "INSERT INTO note_variations VALUES (1,1,10,20,8,'one'),(2,1,11,-20,8,'one'),"
+            "(3,1,12,0,9,'all'),(4,1,13,0,9,'all')");
+    if (chase) db.exec("UPDATE clips SET loop_start_ticks=24024,content_offset_ticks=24024");
+    if (prefix) db.exec("UPDATE clips SET content_offset_ticks=12012");
+    if (outside || chase) db.exec("INSERT INTO note_variations VALUES (5,1,15,0,8,'one')");
+    if (slot) {
+        db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,100,1);"
+                "INSERT INTO clip_launch(clip_id,launch_quant) VALUES(1,8)");
+        test::seedSessionMarker(db);
+    }
+    f.load();
+    const int start = slot ? 24000 : 0;
+    if (slot) {
+        f.clock = start - 112;
+        f.session.transport().locate(f.clock);
+        f.render();
+        LaunchRequest launch;
+        launch.kind = LaunchRequestKind::SlotPress;
+        launch.track = 1;
+        launch.scene = 100;
+        launch.clip = 1;
+        launch.incarnation = f.session.launchIncarnation();
+        check(f.session.postLaunchGesture(std::array{launch}), "SC-230: launch variation slot");
+    }
+    const auto before = allocations.load();
+    const auto loopOrigin = start + (prefix ? 50 : 0);
+    while (f.clock < loopOrigin + 6400)
+        f.render(static_cast<int>(std::min<std::int64_t>(64, loopOrigin + 6400 - f.clock)));
+    check(allocations.load() == before && f.instrument->balance() == 0, "SC-230: balanced playback without allocation");
+    std::array<std::array<int, 5>, 64> loops{};
+    bool up = false, down = false, range = true;
+    for (const auto& h : std::span(f.instrument->heard).first(f.instrument->count)) {
+        if (h.e.type != EventType::NoteOn) continue;
+        const auto k = h.e.dim - 60;
+        if (prefix && k == 5 && h.clock >= start && h.clock < loopOrigin) {
+            ++loops[0][0]; // The prefix note competes only on the initial pass.
+            continue;
+        }
+        if (k < 0 || k > 4 || h.clock < start || h.clock >= loopOrigin + 6400) { range = false; continue; }
+        const auto pass = h.clock < loopOrigin ? 0u : static_cast<std::size_t>((h.clock - loopOrigin) / 100);
+        ++loops[pass][static_cast<std::size_t>(k)];
+        const auto vel = std::lround(h.e.value * 127);
+        if (k == 0) { up |= vel > 70; range &= vel >= 70 && vel <= 90; }
+        if (k == 1) { down |= vel < 70; range &= vel >= 50 && vel <= 70; }
+    }
+    bool one = true, together = true, silent = true;
+    int all = 0;
+    for (const auto& loop : loops) {
+        one &= loop[0] + loop[1] == 1;
+        together &= loop[2] == loop[3] && loop[2] <= 1;
+        all += loop[2];
+        silent &= loop[4] == 0;
+    }
+    check(silent, slot ? "SC-230: Session zero Chance" : "SC-230: Arrangement zero Chance");
+    if (prefix)
+        check(one, "SC-230: Session drops the prefix from later Play One draws");
+    else if (chase)
+        check(one, slot ? "SC-230: Session counts chased members but excludes earlier releases"
+                        : "SC-230: Arrangement counts chased members but excludes earlier releases");
+    else if (outside)
+        check(one, slot ? "SC-230: Session Play One excludes members at the loop end"
+                        : "SC-230: Arrangement Play One excludes members at the loop end");
+    else
+        check(one, slot ? "SC-230: Session Play One each loop" : "SC-230: Arrangement Play One each loop");
+    check(together && all > 0 && all < 64, slot ? "SC-230: Session Play All" : "SC-230: Arrangement Play All");
+    check(up && down && range, slot ? "SC-230: Session signed velocity" : "SC-230: Arrangement signed velocity");
+}
+
+void variationCopies() {
+    Fixture f, plain;
+    stageVariations(*f.store);
+    f.clip();
+    auto& db = f.store->db();
+    db.exec("INSERT INTO note_variations VALUES(1,1,42,-17,4,'one')");
+    OpRequest chance;
+    chance.opType = "note.setVariation";
+    chance.payload = {{"clip",1},{"notes",Payload::array({{{"note",42},{"prob",3700}}})}};
+    check(OpJournal(*f.store).commit(chance).ok, "SC-230: set a non-default Chance before clip copy");
+    const auto notes = engine::readClipDetails(*f.store,1);
+    const auto copied = ui::copyNotes(*notes.clip,{42},textproj::kPPQ / 2,0,"Duplicate Note");
+    check(!copied.ops.empty() && OpJournal(*f.store).commit(copied.ops).ok &&
+          db.execAndGet("SELECT count(DISTINCT group_id) FROM note_variations WHERE deviation=-17").getInt() == 2,
+          "SC-230: duplicate a note with its own velocity range and independent group");
+    if (engine::readClipDetails(*f.store,1).clip->notes.size() == 2)
+        check(History(*f.store).undo().ok, "SC-230: undo the duplicate and its variation as one edit");
+    const auto source = clip_edit::copyClip(*f.store,1,48000);
+    const auto local = clip_edit::preparePaste(*f.store,source,2,1,{0,textproj::kPPQ},48000);
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM note_variations WHERE deviation=-17").getInt(); };
+    check(local.ok && clip_edit::commitPrepared(*f.store,local).ok && count() == 2,
+          "SC-230: duplicate retains the variation under its own clip");
+    const std::array<std::int64_t,2> ids{1,2};
+    const auto joined = clip_edit::prepareMidiConsolidation(*f.store,{{1},{0,0},{0,2 * textproj::kPPQ}},ids,{48000,{}});
+    History history(*f.store);
+    check(joined.edit.ok && clip_edit::commitPrepared(*f.store,joined.edit).ok && count() == 2 &&
+          db.execAndGet("SELECT count(DISTINCT note_id) FROM note_variations").getInt() == 2 &&
+          db.execAndGet("SELECT count(DISTINCT group_id) FROM note_variations").getInt() == 2 &&
+          db.execAndGet("SELECT count(DISTINCT clip_id) FROM note_variations").getInt() == 1 &&
+          history.undo().ok && count() == 2 && history.redo().ok && count() == 2,
+          "SC-230: Consolidate remaps colliding note IDs and keeps probability groups separate across Undo and Redo");
+    const auto intoPlain = clip_edit::preparePaste(*plain.store,source,7,1,{0,0},48000);
+    check(intoPlain.ok && !intoPlain.notice.empty() && clip_edit::commitPrepared(*plain.store,intoPlain).ok &&
+          !plain.store->db().tableExists("note_variations") &&
+          engine::readClipDetails(*plain.store,7).clip->notes.at(0).probability == 3700,
+          "SC-230: paste into plain format warns and retains ANOT without creating a table");
+    const auto back = clip_edit::copyClip(*plain.store,7,48000);
+    const auto intoStaged = clip_edit::preparePaste(*f.store,back,8,1,{0,2 * textproj::kPPQ},48000);
+    check(intoStaged.ok && clip_edit::commitPrepared(*f.store,intoStaged).ok && count() == 2 &&
+          engine::readClipDetails(*f.store,8).clip->notes.at(0).probability == 3700 &&
+          history.undo().ok && history.redo().ok && count() == 2,
+          "SC-230: paste back into staged format does not inherit a colliding note's variation");
+}
+
+void velocityDeviationEdits() {
+    Fixture f;
+    f.clip(1,0,24024);
+    stageVariations(*f.store);
+    const auto reopen = [&] {
+        const auto path = f.store->path();
+        f.store.reset();
+        StoreError error{};
+        f.store = Store::open(path,error);
+        if (!f.store) throw std::runtime_error("reopen velocity edit: " + std::string(toString(error)));
+    };
+    const auto read = [&] { return engine::readClipDetails(*f.store,1); };
+    const auto matches = [&](std::size_t count, int velocity, int deviation) {
+        const auto current = read();
+        return current.clip && current.clip->notes.size() == count &&
+               std::all_of(current.clip->notes.begin(),current.clip->notes.end(),[&](const ClipNote& n) {
+                   return n.velocity == velocity && n.variation.deviation == deviation && n.releaseVelocity == 37;
+               });
+    };
+    OpRequest request;
+    request.opType = "note.setVariation";
+    request.payload = {{"clip",1},{"note",42},{"deviation",34}};
+    check(OpJournal(*f.store).commit(request).ok && matches(1,93,34), "SC-230: start at 93 to 127");
+    const auto rowId = [&] {
+        return f.store->db().execAndGet("SELECT coalesce(max(id),0) FROM note_variations").getInt64();
+    };
+    const auto original = rowId();
+    const auto top = ui::drawVelocities(*read().clip,{{42,127}});
+    check(OpJournal(*f.store).commit(top.ops).ok && matches(1,127,0) && rowId() == 0,
+          "SC-230: raising the base to 127 removes the ungrouped range");
+    reopen();
+    check(History(*f.store).undo().ok && matches(1,93,34) && rowId() == original,
+          "SC-230: one Undo restores the removed range with its original row identity");
+    const auto raise = ui::drawVelocities(*read().clip,{{42,120}});
+    check(OpJournal(*f.store).commit(raise.ops).ok && matches(1,120,7),
+          "SC-230: raising velocity clips the stored positive deviation");
+    reopen();
+    check(History(*f.store).undo().ok && matches(1,93,34),
+          "SC-230: one Undo restores velocity and the original deviation after reopen");
+    check(History(*f.store).redo().ok && matches(1,120,7), "SC-230: Redo restores the shortened range");
+    const auto copy = ui::copyNotes(*read().clip,{42},textproj::kPPQ / 2,0,"Duplicate Note");
+    check(!copy.ops.empty() && OpJournal(*f.store).commit(copy.ops).ok && matches(2,120,7),
+          "SC-230: Duplicate after reopen preserves the edited range");
+    reopen();
+    check(matches(2,120,7), "SC-230: both ranges survive reopening the duplicate");
+    check(History(*f.store).undo().ok && matches(1,120,7), "SC-230: undoing Duplicate keeps the shortened source");
+    check(History(*f.store).redo().ok && matches(2,120,7),
+          "SC-230: source and duplicate agree through reopen, Undo and Redo");
+    const auto both = [&](int velocity) {
+        const auto current = read();
+        if (!current.clip || current.clip->notes.size() != 2) return false;
+        const auto& ns = current.clip->notes;
+        const auto edit = ui::drawVelocities(*current.clip,{{ns[0].id,velocity},{ns[1].id,velocity}});
+        const auto result = notes::commitScalarGesture(*f.store,edit.ops);
+        return result && result->ok;
+    };
+    check(both(93) && matches(2,93,7), "SC-230: returning both to 93 keeps both ranges at 93 to 100");
+    if (read().clip->notes.size() != 2) return;
+    const auto second = read().clip->notes.back().id;
+    request.payload = {{"clip",1},{"notes",Payload::array({{{"note",42},{"deviation",-34},{"group",3},{"mode","one"}},
+                                                        {{"note",second},{"deviation",-34}}})}};
+    check(OpJournal(*f.store).commit(request).ok && matches(2,93,-34),
+          "SC-230: negative ranges with and without a group");
+    check(both(8) && matches(2,8,-7), "SC-230: one stroke clamps both negative endpoints at 1");
+    reopen();
+    check(History(*f.store).undo().ok && matches(2,93,-34) && History(*f.store).redo().ok && matches(2,8,-7),
+          "SC-230: undo and redo the stroke with both deviations after reopen");
+    check(both(1) && matches(2,1,0) &&
+          f.store->db().execAndGet("SELECT count(*) FROM note_variations").getInt() == 1 &&
+          read().clip->notes.front().variation.group == 3 && read().clip->notes.front().variation.playOne,
+          "SC-230: a zero range keeps group membership and removes the ungrouped side row");
+    check(History(*f.store).undo().ok && matches(2,8,-7) && History(*f.store).redo().ok && matches(2,1,0),
+          "SC-230: the collapsed range and its side row round trip");
+}
+
+void noteVariationHistory() {
+    Fixture f;
+    f.clip(1, 0, 24024);
+    auto& db = f.store->db();
+    auto edit = [&](Payload payload, const char* type = "note.setVariation") {
+        OpRequest op;
+        op.opType = type;
+        op.payload = std::move(payload);
+        return OpJournal(*f.store).commit(std::vector<OpRequest>{op}).ok;
+    };
+    const auto probability = [&] {
+        return engine::readClipDetails(*f.store, 1).clip->notes.at(0).probability;
+    };
+    check(edit({{"clip", 1}, {"note", 42}, {"prob", 0}}) && probability() == 0,
+          "SC-230: Chance uses native ANOT in a plain project");
+    if (probability() == 0) {
+        f.load();
+        f.render();
+        check(f.instrument->count == 0, "SC-230: zero chance plays no attack, pitch or release in Arrangement");
+        check(History(*f.store).undo().ok && probability() == 10000 && History(*f.store).redo().ok &&
+              probability() == 0, "SC-230: Chance has one exact undo step");
+    }
+    const Payload varied{{"clip", 1}, {"note", 42}, {"prob", 7000}, {"deviation", -20}, {"group", 3}, {"mode", "one"}};
+    check(!edit(varied) && !db.tableExists("note_variations"), "SC-230: plain files do not acquire staged variation rows");
+    stageVariations(*f.store);
+    const auto count = [&] { return db.execAndGet("SELECT count(*) FROM note_variations").getInt(); };
+    const auto saved = [&] {
+        return db.execAndGet("SELECT count(*) FROM note_variations WHERE clip_id=1 AND note_id=42 "
+                             "AND deviation=-20 AND group_id=3 AND mode='one'").getInt() == 1;
+    };
+    check(edit(varied) && probability() == 7000 && saved(), "SC-230: signed deviation, Chance and group are one edit");
+    check(!edit({{"clip", 1}, {"note", 42}, {"prob", 10001}}) &&
+              !edit({{"clip", 1}, {"note", 42}, {"deviation", 35}}) &&
+              !edit({{"clip", 1}, {"note", 42}, {"group", 4}}) &&
+              !edit({{"clip", 1}, {"note", 99}, {"prob", 0}}) && probability() == 7000 && saved(),
+          "SC-230: invalid probability, velocity endpoint, incomplete group and absent note leave the edit intact");
+    check(edit({{"clip", 1}, {"note", 42}}, "note.delete") && count() == 0 &&
+              History(*f.store).undo().ok && saved() && probability() == 7000,
+          "SC-230: deleting and restoring a note also removes and restores its variation");
+    check(History(*f.store).undo().ok && count() == 0 && probability() == 0 &&
+              History(*f.store).redo().ok && saved() && probability() == 7000,
+          "SC-230: the ANOT bytes and the side row travel through history together");
+    check(edit({{"clip",1},{"note",63},{"start",48048},{"dur",12012},{"key",69}}, "note.insert"),
+          "SC-230: add another note to edit");
+    const auto group = Payload::array({{{"note",42},{"prob",3300},{"group",5},{"mode","all"}},
+                                       {{"note",63},{"prob",3300},{"group",5},{"mode","all"}}});
+    check(edit({{"clip",1},{"notes",group}}) && count() == 2 && probability() == 3300 &&
+          History(*f.store).undo().ok && count() == 1 && saved() && probability() == 7000 &&
+          History(*f.store).redo().ok && count() == 2 && probability() == 3300,
+          "SC-230: one group edit captures the stream once and restores both variations");
+    auto repeated = group;
+    repeated.push_back(group.front());
+    check(!edit({{"clip",1},{"notes",repeated}}) && count() == 2, "SC-230: reject duplicate batch identities");
+}
+
 void controllerLayouts() {
     const auto set = [](Store& store, int id, const char* layout) {
         OpRequest op;
@@ -670,11 +960,89 @@ struct HardwareTrace {
     }
 };
 
+void connectMidiTracks(Fixture& f) {
+    test::installMidiTrackOutputs(*f.store);
+    f.store->db().exec(
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Synth',2),(4,'midi','Bass',3);"
+        "INSERT INTO device_chains(id,track_id) VALUES(3,2);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(3,3,0,1,'Synth');"
+        "INSERT INTO midi_track_outputs VALUES(1,2,7),(4,2,16);");
+}
+
+void midiTrackDestinations() {
+    Fixture f(48000, 64);
+    connectMidiTracks(f);
+    f.clip(1, 0, 24024);
+    f.clip(2, 0, 24024, 5765760, 61);
+    f.store->db().exec("UPDATE clips SET track_id=4 WHERE id=2");
+    f.load();
+    f.render();
+    f.render();
+    const auto& synth = *f.otherInstrument;
+    const auto heard = [&](int key, int channel, EventType type, std::int64_t time) {
+        for (std::size_t n = 0; n < synth.count; ++n) {
+            const auto& hit = synth.heard[n];
+            if (hit.clock == time && hit.e.type == type && hit.e.dim == key && hit.e.channel == channel)
+                return true;
+        }
+        return false;
+    };
+    check(heard(60, 6, EventType::NoteOn, 0) && heard(61, 15, EventType::NoteOn, 0) &&
+          heard(60, 6, EventType::NoteOff, 100) && heard(61, 15, EventType::NoteOff, 100) &&
+          synth.balance() == 0 && f.instrument->count == 0,
+          "SC-277: two MIDI To tracks feed one instrument on separate channels, with timed releases and no local copy");
+    check(synth.heard[0].e.noteId != 0 && std::ranges::any_of(
+              std::span(synth.heard).first(synth.count), [&](const Heard& hit) {
+                  return hit.e.type == EventType::NoteOn && hit.e.noteId != synth.heard[0].e.noteId;
+              }), "SC-277: identical authored note IDs on the sources have distinct playback identities");
+
+    f.session.transport().locate(0);
+    f.render(64, {}, nullptr, true);
+    check(synth.balance() == 2, "SC-277: both MIDI sends reach the instrument during export");
+    OpRequest mute;
+    mute.opType = "track.setMute";
+    mute.payload = {{"id", 1}, {"muted", true}};
+    if (!OpJournal(*f.store).commit(mute).ok) throw std::runtime_error("mute a MIDI sender");
+    f.refresh();
+    const auto boundary = f.clock;
+    f.render();
+    check(heard(60, 6, EventType::NoteOff, boundary) && heard(61, 15, EventType::NoteOff, boundary + 36) &&
+          synth.balance() == 0, "SC-277: muting one source releases only its own voice");
+}
+
+void liveMidiTrackDestinations() {
+    Fixture f(48000, 64, Precision::Float64);
+    f.firstDeviceFlow = EventFlow::Through;
+    connectMidiTracks(f);
+    f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=1");
+    f.load();
+    f.session.transport().play(false);
+    check(f.session.enqueueMidiInput(5, {0, EventType::NoteOn, 2, 60, 7, 0, .5}) &&
+          f.session.enqueueMidiInput(8, {0, EventType::Controller, 2, 0, 0, 1, .25}) &&
+          f.session.enqueueMidiInput(33, {0, EventType::NoteOff, 2, 60, 7, 0, 0.}),
+          "SC-277: monitor MIDI through a note processor");
+    f.render();
+    const auto& synth = *f.otherInstrument;
+    check(synth.count == 3 && synth.heard[0].clock == 5 && synth.heard[0].e.channel == 6 &&
+          synth.heard[0].e.dim == 72 && synth.heard[1].clock == 8 && synth.heard[1].e.type == EventType::Controller &&
+          synth.heard[1].e.channel == 6 && synth.heard[1].e.paramId == 1 && synth.heard[2].clock == 33 &&
+          synth.heard[2].e.dim == 72 && synth.balance() == 0,
+          "SC-277: live MIDI follows the source effect, with controllers, channel and timing preserved");
+    check(f.session.enqueueMidiInput(70, {0, EventType::NoteOn, 2, 63, 8, 0, .5}),
+          "SC-277: queue a held live note");
+    f.render();
+    check(synth.balance() == 1, "SC-277: the receiver owns the live voice");
+    f.store->db().exec("DELETE FROM midi_track_outputs WHERE track_id=1");
+    f.refresh();
+    f.render();
+    check(synth.balance() == 0, "SC-277: disconnecting a live source retires the held voice");
+}
 void hardwareMidiOutput(EventFlow localFlow) {
     Fixture f(48000, 64);
     f.firstDeviceFlow = localFlow;
-    if (localFlow == EventFlow::Stop)
-        f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
+    // A local probe can consume or stop MIDI, but a new hardware sender
+    // cannot already host an instrument (SC-404).
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.clip(1, 0, 24024);
     const std::array<controllers::Point, 1> values{{{0, 0, 0.5, 0, 0, 0}}};
     const auto prepared = controllers::prepareWrite(*f.store, 1, 3, 1, values);
@@ -748,6 +1116,7 @@ void hardwareMidiOutput(EventFlow localFlow) {
 
 void hardwareMidiMuteAutomation() {
     Fixture f(48000, 64);
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=1;"
         "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
         "VALUES(1,'track',1,'mute',1,'real')");
@@ -795,6 +1164,7 @@ void hardwareMidiMuteAutomation() {
 
 void hardwareMpeOutput() {
     Fixture f(48000, 64);
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.clip(1, 0, 24024);
     const std::array<controllers::Point, 1> values{{{0, 0, 0.5, 0, 0, 0}}};
     const auto controller = controllers::prepareWrite(*f.store, 1, 3, 1, values);
@@ -3069,6 +3439,10 @@ void clipPrograms() {
           heard[3].clock == 100 && heard[3].e.type == EventType::NoteOn,
           "SC-56 sends bank MSB, LSB, then program before the first note at the clip frame");
     HardwareTrace trace;
+    OpRequest removeInstrument;
+    removeInstrument.opType = "device.remove";
+    removeInstrument.payload = {{"id", 1}};
+    check(OpJournal(*f.store).commit(removeInstrument).ok, "remove the local instrument before selecting hardware MIDI To");
     connectMidiHardware(*f.store);
     f.refresh();
     f.session.transport().locate(0);
@@ -3362,6 +3736,19 @@ void storedSessionMidiPitchBend() {
 
 int main(int argc,char** argv){
     std::setvbuf(stdout,nullptr,_IONBF,0);const std::string only=argc>1?argv[1]:"all";
+    try { if (only == "all" || only == "variation") {
+        noteVariationHistory();
+        velocityDeviationEdits();
+        variationPlayback(false);
+        variationPlayback(true);
+        variationPlayback(false,true);
+        variationPlayback(true,true);
+        variationPlayback(false,false,true);
+        variationPlayback(true,false,true);
+        variationPlayback(true,false,true,true);
+        variationCopies();
+    } }
+    catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "tuning") { liveTuning(); controllerLayouts(); } }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "program") clipPrograms(); }
@@ -3391,6 +3778,8 @@ int main(int argc,char** argv){
             hardwareMidiOutput(EventFlow::Stop);
         }
     }
+    catch (const std::exception& error) { check(false, error.what()); }
+    try { if (only == "all" || only == "destinations") { midiTrackDestinations(); liveMidiTrackDestinations(); } }
     catch (const std::exception& error) { check(false, error.what()); }
     try { if (only == "all" || only == "hardware-mute") hardwareMidiMuteAutomation(); }
     catch (const std::exception& error) { check(false, error.what()); }

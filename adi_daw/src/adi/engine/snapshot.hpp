@@ -210,6 +210,7 @@ struct TrackNode {
     rows::TrackAudioOutputMode audioOutputMode = rows::TrackAudioOutputMode::Normal;
     std::optional<rows::TrackAudioInput> audioInput;
     std::optional<rows::MidiOutput> midiOutput;
+    std::optional<rows::MidiTrackOutput> midiTrackOutput{};
     std::optional<std::string> inputRef;
     std::vector<std::shared_ptr<const ClipNode>> takeClips; // same ordering; each node names its lane
     std::vector<RackChainNode> rackChains{};

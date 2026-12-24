@@ -175,7 +175,8 @@ struct Fixture {
     int loads = 0;
     std::int64_t clock = 0;
     explicit Fixture(Precision width, bool midi = false, bool automated = false, std::int32_t maxFrames = 64,
-                     bool pedal = false, bool delayProbe = false) : precision(width) {
+                     bool pedal = false, bool delayProbe = false, const OpRequest* legacyRoute = nullptr)
+        : precision(width) {
         StoreError error{};
         store = Store::createEmpty(directory.path() / "project.adi", error);
         require(static_cast<bool>(store), "create native gesture project");
@@ -188,7 +189,12 @@ struct Fixture {
                         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(7,1,0,1,'Probe');"
                         "DELETE FROM tempo_map; INSERT INTO tempo_map(id,pos_ticks,bpm,curve,tension) VALUES(37,0,120,0,0.25)");
         if (midi) {
-            store->db().exec("UPDATE tracks SET kind='midi' WHERE id=1; UPDATE plugin_refs SET subtype='instrument';"
+            store->db().exec("UPDATE tracks SET kind='midi' WHERE id=1");
+            // Build an older history that could send to hardware even with a local instrument.
+            if (legacyRoute)
+                require(OpJournal(*store).commit(*legacyRoute).ok && History(*store).undo().ok,
+                        "seed a hardware MIDI route for replay");
+            store->db().exec("UPDATE plugin_refs SET subtype='instrument';"
                             "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(4,1,'midi',0,0,192192)");
             NoteRecord note{}; note.note_id = 42; note.key = 60; note.vel_on = 100;
             note.probability = 10000; note.start_ticks = 24024; note.dur_ticks = 12012;
@@ -807,13 +813,13 @@ void structure(Precision precision) {
 }
 
 void hardwareThroughStructure(Precision precision) {
-    Fixture f(precision, true);
     OpRequest route;
     route.opType = "routing.connect";
     route.payload = {{"id", 4}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "hw_out"},
                      {"dst", 0}, {"kind", "main"}, {"midiPort", "out:fixture"}, {"midiChannel", 7}};
-    require(OpJournal(*f.store).commit(route).ok && f.coordinator->drain(0).status.ok(),
-            "adopt the committed hardware MIDI route");
+    Fixture f(precision, true, false, 64, false, false, &route);
+    require(History(*f.store).redo().ok && f.coordinator->drain(0).status.ok(),
+            "adopt the replayed hardware MIDI route from a legacy song");
 
     struct Hardware {
         std::int64_t onset = -1;

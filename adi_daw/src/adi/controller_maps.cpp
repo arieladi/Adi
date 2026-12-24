@@ -37,7 +37,7 @@ bool validSource(const ControllerCc& cc) {
     return !cc.port.empty() && cc.channel>=1 && cc.channel<=16 && cc.number>=0 && cc.number<=127;
 }
 bool matches(const Payload& b,const ControllerCc& cc) {
-    return b.value("protocol",std::string{})=="midi" && b.value("msg_type",std::string{})=="cc" &&
+    return b.value("protocol",std::string{})=="midi" && b.value("msg_type",std::string{})==(cc.note ? "note" : "cc") &&
         b.value("device_name",std::string{})==cc.port && b.at("channel")==cc.channel && b.at("msg_num")==cc.number;
 }
 bool validateBinding(OpContext& c,const Payload& b,std::string& error) {
@@ -62,7 +62,9 @@ bool validateBinding(OpContext& c,const Payload& b,std::string& error) {
        !within("channel",1,16,type=="cc" || type=="note" || type=="pb" || type=="nrpn") ||
        !within("msg_num",0,type=="nrpn"?16383:127,type=="cc" || type=="note" || type=="nrpn") ||
        !within("mode",0,2,true) || !within("takeover",0,2,true) ||
-       b.at("range_min").get<double>()>b.at("range_max").get<double>()) {
+       (b.at("range_min").get<double>()>b.at("range_max").get<double>() &&
+        !(protocol=="midi" && (type=="cc" || type=="note") &&
+          b.at("range_min").get<double>()<=1.0 && b.at("range_max").get<double>()>=0.0))) {
         error="invalid controller source, mode, takeover or range"; return false;
     }
     if((protocol=="osc") != (type=="osc_path") ||
@@ -86,12 +88,14 @@ bool validateBinding(OpContext& c,const Payload& b,std::string& error) {
 
 ControllerMode detectControllerMode(std::span<const int> values) noexcept {
     if(values.empty()) return ControllerMode::Absolute;
-    bool twos=true,offset=true,movedTwos=false,movedOffset=false;
+    bool twos=true,offset=true;
+    int movedTwos=0,movedOffset=0;
     for(int v:values) {
-        twos=twos && (v==0 || v==1 || v==127); movedTwos=movedTwos || v==1 || v==127;
-        offset=offset && v>=63 && v<=65; movedOffset=movedOffset || v==63 || v==65;
+        twos=twos && (v==0 || v==1 || v==127); movedTwos+=v==1 || v==127;
+        offset=offset && v>=63 && v<=65; movedOffset+=v==63 || v==65;
     }
-    return (twos && movedTwos) || (offset && movedOffset) ? ControllerMode::Relative : ControllerMode::Absolute;
+    // One move is no evidence: an absolute knob turned from 0, centre or the top sends 1, 65 or 127.
+    return (twos && movedTwos>=2) || (offset && movedOffset>=2) ? ControllerMode::Relative : ControllerMode::Absolute;
 }
 std::optional<OpRequest> learnControllerTarget(std::int64_t id,const std::string& kind,
     std::int64_t targetId,const std::string& param,const ControllerCc& source,
@@ -109,9 +113,9 @@ std::optional<OpRequest> learnControllerTarget(std::int64_t id,const std::string
     if(policy.takeover!=ControllerTakeover::Jump && policy.takeover!=ControllerTakeover::Pickup && policy.takeover!=ControllerTakeover::Scale) {
         error="invalid controller takeover policy";return std::nullopt;
     }
-    const auto mode=detectControllerMode(values);
+    const auto mode=source.note ? ControllerMode::Toggle : detectControllerMode(values);
     Payload binding={{"device_name",source.port},{"protocol","midi"},{"channel",source.channel},
-        {"msg_type","cc"},{"msg_num",source.number},{"osc_path",nullptr},
+        {"msg_type",source.note ? "note" : "cc"},{"msg_num",source.number},{"osc_path",nullptr},
         {"target_kind",kind},{"target_id",targetId},{"target_param",param},
         {"mode",static_cast<int>(mode)},
         {"takeover",static_cast<int>(mode==ControllerMode::Absolute?policy.takeover:ControllerTakeover::Jump)},

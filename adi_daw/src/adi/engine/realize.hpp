@@ -47,6 +47,16 @@
 
 namespace adi::engine {
 
+// A MIDI To stage has two exits. The local chain retains the audio and
+// acknowledges the source events (including controller delivery tokens).
+// The send emits only the newly addressed events into the receiver.
+class MidiTrackSend : public Node {
+public:
+    explicit MidiTrackSend(rows::MidiTrackOutput output) : route(output) { enableNoteOutput(true); }
+    const rows::MidiTrackOutput route;
+    SumNode local{EventFlow::Consume};
+};
+
 /// A summing junction: the node a track IS, before and apart from its devices.
 ///
 /// The graph has already summed this node's inputs into its buffer by the time
@@ -316,6 +326,7 @@ public:
             Send,   ///< from a tap into a send's node, named by its routing row
             Branch, ///< rack router into one stable branch gate
             Join,   ///< a rack branch returning to its sum
+            MidiSend,   ///< a track MIDI branch ahead of the local instrument
             DrumSend, ///< from a drum strip into a send gain
             DrumReturn, ///< from the send gain to a rack or song return
         };

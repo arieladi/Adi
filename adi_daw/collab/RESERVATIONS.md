@@ -45,10 +45,10 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 | 1.42 | Codex Pro DAW builder | SC-308: a rack chain’s colour, one optional palette index in `device_chain_colors` keyed to `device_chains` | none | reserved by the lead 18 December |
 | 1.43 | Codex Pro DAW builder | SC-303: chain volume and pan, one optional row per rack chain keyed to `device_chains` (ADR-0253 d8, DF-E73). Mute and solo stay on the chain. | none | reserved by the lead 19 December |
 | 1.44 | Codex Pro DAW builder | SC-295 and SC-309, DEV-04. Drum chain Receive, Play, choke group, return identity and post-fader sends to rack and song returns. | none | reserved by the lead 19 December |
-| 1.45 | assigned by the lead | SC-230: a note's velocity deviation in a side table (plan row MI-09); a note's chance and the velocity range as Live 12 has them (ADR-0305) | `codex/note-chance-deviation` | reserved by the lead 19 December |
+| 1.45 | assigned by the lead | SC-230: a note's velocity deviation and optional probability group in a side table, `note_variations` (plan row MI-09); a note's chance and the velocity range as Live 12 has them (ADR-0305) | `codex/note-chance-deviation` | reserved by the lead 19 December |
 | 1.46 | Codex Pro recorder | SC-326: `device_panel_axes`, an optional pair of parameter IDs per hosted device, independent of the configured panel list (ADR-0150 d2, ADR-0154) | `codex/hosted-panel-xy` | reserved 19 December |
-| 1.47 | assigned by the lead | SC-277's MIDI half: one MIDI To per MIDI track, a hardware port or another track with a channel (ADR-0309) | `codex/midi-destinations` | reserved by the lead 20 December |
-| 1.48 | assigned by the lead | SC-406: a device's MPE zone, lower or upper with 1 to 15 member channels, saved in the song and carried by presets and copies (ADR-0309) | `codex/midi-destinations` | reserved by the lead 20 December |
+| 1.47 | assigned by the lead | SC-277's MIDI half: one MIDI To per MIDI track, a hardware port or another track with a channel, in `midi_track_outputs` (ADR-0309) | `codex/midi-destinations` | reserved by the lead 20 December |
+| 1.48 | assigned by the lead | SC-406: a device's MPE zone, lower or upper with 1 to 15 member channels, saved in the song and carried by presets and copies, in `device_mpe_zones` (ADR-0309) | `codex/midi-destinations` | reserved by the lead 20 December |
 | 1.49 | — | held by the lead on 20 December for DF-W83's Global Groove Amount lane, if its storage needed a table; it needs none (21 December, ADR-0310 d1) | — | free |
 | 1.50 | assigned by the lead | SC-305: a rack's Auto Select, saved per rack with the song as Live 12 keeps it with the Set, in `rack_auto_select` (ADR-0301 d1; replaces the ruling of 19 December that it was view state) | `codex/rack-auto-select` | reserved by the lead 20 December |
 | 1.51 | Codex Pro inspector | SC-242, Custom Controller Layout per MIDI track. Store the choice and pinned key, octave, pitch class, key subset, skip, octave interval and unfilled-note policy. The signed octave lists, pitch classes and count limits were measured for 7-EDO and 19-EDO only. The four fixed layouts stay at 1.37. | `track_custom_controller_layouts` | reserved by the lead 20 December |
@@ -76,7 +76,7 @@ Next free: **ADR-0318** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 
 |---|---|---|---|---|
 | DF-C | Control | the control seat, through win | DF-C14 | DF-C15 |
 | DF-M | Mix View | the Mix View seat, through win | DF-M83 | DF-M84 |
-| DF-W | Window | the window lane and win | DF-W88 | DF-W89 |
+| DF-W | Window | the window lane and win | DF-W89 | DF-W90 |
 | DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E155 | DF-E156 |
 | DF-R | Repository | win | DF-R17 | DF-R18 |
 

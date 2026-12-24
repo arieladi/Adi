@@ -205,6 +205,7 @@ public:
         std::string resolvedFormat, resolvedUid;
         std::shared_ptr<const void> runtimeIdentity;
         std::uint8_t route = 0;        ///< the RouteChoice last asked of the instance (ADR-0149)
+        std::optional<MpeOutputZone> mpeZone{};
     };
 
     struct Stats {
@@ -727,7 +728,7 @@ private:
     [[nodiscard]] Node* deviceStage(const rows::Device&, const DeviceLayout&);
     [[nodiscard]] std::optional<RackPlacement> rackPlacement(const Node&, const DeviceLayout&);
     [[nodiscard]] std::vector<const rows::Device*> trackDevices(std::int64_t, const DeviceLayout&) const;
-    [[nodiscard]] std::pair<std::vector<Node*>, bool> trackEventPath(std::int64_t, const DeviceLayout&, bool hardware = false);
+    [[nodiscard]] std::pair<std::vector<Node*>, bool> trackEventPath(std::int64_t, const DeviceLayout&, bool routed = false);
     [[nodiscard]] std::vector<RackControl> rackControls(const rows::Model&);
     bool parkedDevice(const rows::Device &) const;
     void resolveNewRows(const Store& store);
@@ -753,6 +754,7 @@ private:
     std::unique_ptr<MidiInputCapture> midiInputCapture_;
     std::map<std::size_t, std::shared_ptr<LiveMidiInput::Voices>> midiInputVoices_;
     struct MidiHardwareNode;
+    struct MidiTrackNode;
     std::uint64_t midiHardwareNodeSerial_ = 0; // owner, identifies a prepared output node
     const MidiHardwareSink* midiHardwareSink_ = nullptr; // driver, during graph processing
     std::int64_t midiHardwareStreamSample_ = 0;
@@ -795,6 +797,7 @@ private:
         std::vector<std::pair<std::int64_t, std::int64_t>> deviceClockChanges; ///< sample, tick
         std::vector<LiveMidiInput::Route> midiInputRoutes;
         std::map<std::int64_t, std::shared_ptr<MidiHardwareNode>> midiHardware;
+        std::map<std::int64_t, std::shared_ptr<MidiTrackNode>> midiTracks;
         std::uint64_t midiHardwareRouting = 0;
         std::optional<WarpArrangementClock> playQuantizeClock;
         std::vector<LiveMidiInput::HistoryRoute> midiHistories;

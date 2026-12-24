@@ -179,3 +179,7 @@
 29106 Speak Info Text: Cmd+Alt+Shift+H
 29107 Speak Parameter States: 
 29108 Speak Extended MIDI Note Description: 
+29109 Group Notes (Play All): 
+29110 Group Notes (Play One): 
+29111 Ungroup Notes: 
+29112 Edit MIDI Map: Cmd+M

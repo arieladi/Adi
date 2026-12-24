@@ -150,11 +150,13 @@ void externalPreset() {
     plug.device = {"vst3", "0123456789ABCDEF0123456789ABCDEF", std::numeric_limits<std::int64_t>::max()};
     plug.deviceName = "Example device";
     plug.name = "Example preset";
+    plug.mpeZone = adi::engine::MpeOutputZone{true, 3};
     plug.parameters.emplace("12", .5);
     plug.state.emplace("chunk", std::vector{std::byte{0xff}});
     const auto file = preset::write(library, plug);
     check(preset::read(file).device == plug.device && preset::read(file).state == plug.state,
           "SC-85 opaque VST3 state and full signed shell identity round-trip");
+    check(preset::read(file).mpeZone == plug.mpeZone, "SC-406: a device preset retains its upper MPE zone");
     auto clap = plug;
     clap.device.format = "clap";
     clap.device.shellId.reset();
