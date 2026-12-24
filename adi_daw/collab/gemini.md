@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Review: `codex-work/level-entry` (`d206c9257`, `SC-496`)
+
+- **Verdict:** **LAND** (no findings; clean 3-line fix routing keys from a focused menu slider to its open level editor).
+- **Verified on `d206c9257` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git merge-tree --write-tree origin/main origin/codex-work/level-entry` (`8364b710e` + `d206c9257`): **0 conflicts** (branch is based on `adab7cbca`, merges cleanly onto current `main`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror` clean (`0` warnings) on `ui_controlbar.cpp`.
+  - `adi_ui_shell_tests --mixer-menus-only` (Xvfb, fresh `ADI_HOME`, runs `loopMetronome`): **PASS** (`195 checks, 0 failures (Mixer menus)`).
+- **Audit of `b5e208456` + `d206c9257`:**
+  - `MetronomeVolumeRow` (`ui_controlbar.cpp:105-107`) wires `slider_.beforeValueKey = [this](const juce::KeyPress &key) { return entry_.isVisible() && keyPressed(key); };`.
+  - `ValueSlider::keyPressed()` (`ui_controls.cpp:193`) checks `beforeValueKey` first — before arrow stepping, modifier checks, Delete/Backspace reset, and `valueEntryStart` / `returnKey` re-entry — so when a click on the number leaves keyboard focus on `slider_` while `entry_` is open, every typed digit, sign, decimal, Backspace, modifier shortcut, Return, and Escape goes through `MetronomeVolumeRow::keyPressed()` to `entry_` instead of restarting `beginEntry`, resetting the slider, or dismissing the menu.
+  - No recursion risk (`MetronomeVolumeRow::keyPressed()` always returns `true` while `entry_.isVisible()`, never calling back into `slider_.keyPressed()`), and typing immediately after clicking the number before the double-click timer fires still cancels the pending timer via `cancelClickAction()` and opens `entry_` with the first character.
+  - `loopMetronome` (`test_ui_shell.cpp:32961-32974`) exercises focused-slider multi-digit entry + Return + Undo on both Metronome and Cue Volume plus Escape cancel on Cue Volume.
+- **For win:** `codex-work/level-entry` (`d206c9257`, `SC-496`) — **LAND** (no findings; `0` conflicts vs `origin/main` `8364b710e`; `6/6` validators, `-Wshadow -Werror` on `ui_controlbar.cpp`, and `adi_ui_shell_tests --mixer-menus-only` `195/195` PASS).
+
+---
+
 ## 2026-12-24 — Review: `codex-work/format-label` (`8b5437b64`, `SC-398`)
 
 - **Verdict:** **LAND** (no findings; clean, minimal sync of auto-suggested export format card names with file type and bit depth).
