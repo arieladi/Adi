@@ -233,7 +233,9 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
 }
 bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
     if(key==juce::KeyPress::escapeKey){sync();return true;}
-    if(!selected_ || (key!=juce::KeyPress::deleteKey && key!=juce::KeyPress::backspaceKey))return false;
+    if(key!=juce::KeyPress::deleteKey && key!=juce::KeyPress::backspaceKey)return false;
+    // SC-682: with no breakpoint chosen Delete does nothing, and never deletes the open clip.
+    if(!selected_)return panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key)==AppCommands::DeleteTrack;
     data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
     return commit();
 }
