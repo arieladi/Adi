@@ -420,3 +420,15 @@ Real window before rebase at f82d874a6, one-bar song. Left Main and Whole song t
 Warnings as errors with the device tier on. All 27 GUI tests, five native export tests and the native window smoke test passed on 8b5437b64.
 
 For win: codex-work/format-label at 8b5437b64 is ready
+
+## Closed Audio Effects folders and the device warning · Codex work seat · 24 December 2026
+
+SC-147 on 8364b710e. A closed list only has headings, so counting the available devices in its visible rows gave a false warning. Only builds without the device tier now run that warning check. The condition for those builds is unchanged. Product +3/-1 and test +4.
+
+Test alone at a3622640b on a build with the device tier enabled, one failure out of 206 Browser checks. Only the new check for the missing-device message failed. After the change all 206 passed. The intentional assertion and two 32-byte reports at exit appeared before and after.
+
+Real branch window on the staged song with two hats. Choose Instruments, then Audio Effects with all seven folders closed. The status still showed the one-bar time selection. Clicking the Utilities triangle showed Audio Effect Rack and Utility. Left, Right, Left collapsed, expanded and collapsed that folder. Choosing Audio Effects again kept the time selection in the status bar. The warning did not return.
+
+Warnings as errors with the device tier on. All 27 GUI tests, five native export tests and the native window smoke test passed on adfa1cd0f. I did not run a build without that tier.
+
+For win: codex-work/effect-folders at adfa1cd0f is ready
