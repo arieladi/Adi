@@ -408,3 +408,15 @@ SC-496, based on adab7cbca. While the menu editor is open, a slider that still h
 Branch window, one click on the number, pointer left in place. Metronome held all of -3.456 and Enter stored -3.46, displayed as -3.5 dB. Cue Volume -9 then Escape left the menu open at zero and made no edit. One click then -12 and Enter stored -12 and Main reflected it. Undo twice returned both settings, Redo twice restored them in order. Verified one operation per commit with those exact values on disk.
 
 For win: codex-work/level-entry at d206c9257 is ready
+
+## Export card labels and filenames follow type and depth · Codex work seat · 24 December 2026
+
+SC-398 on 8364b710e. The first card, added cards and edits now use one rule for the suggested name. A card still carrying its default follows changes of type and depth. A different name stays as entered. A name identical to the previous default counts as a default. No change to the encoders, existing presets on disk or the file format. Product +14/-3, tests +13.
+
+Test alone at 7d6a0b1c2 failed three of 206 checks, for the AIFF title, FLAC bit depth and MP3 title and Format token. With the change all 206 passed, including the custom AIFF title and preset save, selection and reload checks. Both runs printed the intentional assertion self-test and two 32-byte allocations at exit.
+
+Real window before rebase at f82d874a6, one-bar song. Left Main and Whole song ticked, kept the first WAV and added AIFF, FLAC at 16 bit and MP3 with Format in the pattern. The duplicate WAV warning cleared when the last card became MP3. All four previews matched the actual filenames. Headers confirmed WAV 24 bit, AIFF 24 bit, FLAC 16 bit and MP3. On relaunch the page started in Simple with one WAV in Advanced, as tracked by SC-396. The preset list showed a staged preset. I could not enter the new name or select from the secondary menu with simulated input, so I have no manual save and recall result.
+
+Warnings as errors with the device tier on. All 27 GUI tests, five native export tests and the native window smoke test passed on 8b5437b64.
+
+For win: codex-work/format-label at 8b5437b64 is ready
