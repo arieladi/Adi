@@ -21,6 +21,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/heavy_job.hpp"
+#include "adi/render/queue.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -9738,6 +9739,173 @@ void exportDocumentGate(const std::filesystem::path &dir) {
     doc->cancelSave();
 }
 
+// The export the Export page starts once playback stops (ui_main.cpp startRender): the document's
+// export lease, its pinned copy of the song, one job for Main or one track, the real Queue.
+render::Result exportThroughPage(ui::ProjectDocument &doc, const std::filesystem::path &dir, const std::string &name,
+                                 render::Source source = {}) {
+    render::Result refused;
+    refused.state = render::JobState::Failed;
+    if (!doc.beginExport()) {
+        refused.error = doc.error();
+        return refused;
+    }
+    if (!doc.exportReady() || !doc.captureExportState()) {
+        refused.error = doc.error();
+        doc.endExport();
+        return refused;
+    }
+    render::Job job;
+    job.project = doc.store().path();
+    job.directory = dir;
+    job.nameTemplate = name;
+    job.source = source;
+    job.session.channels = 2;
+    job.session.sampleRate = 48000;
+    job.session.maxFrames = 64;
+    job.endSample = 48000;
+    job.encoding.format = audio::WavFormat::Float32;
+    const auto lease = doc.exportLease();
+    render::Control control;
+    control.stop = lease->stopToken();
+    control.heavyJob = lease;
+    control.pinnedProject = render::PinnedProject::capture(doc.store());
+    render::Queue queue;
+    queue.add(job);
+    queue.run(device::withBuiltinDevices(), control);
+    const auto entries = queue.snapshot();
+    doc.endExport();
+    return entries.size() == 1 ? entries.front().result : refused;
+}
+
+bool audibleWav(const std::filesystem::path &file) {
+    if (!std::filesystem::exists(file))
+        return false;
+    audio::WavReader wav(file);
+    std::vector<float> samples(static_cast<std::size_t>(wav.channels()) * 48000);
+    const auto read = wav.read(samples.data(), 48000);
+    return read > 0 && std::ranges::any_of(samples, [](float value) { return std::abs(value) > .02f; });
+}
+
+// SC-677: OneShot double-clicked in the Browser onto 1 MIDI, as the window loads it (ui_main.cpp
+// loadBuiltin, Exclusive Arm on as Live's default), arms the track; New's MIDI tracks monitor on Auto.
+// Offline no live notes arrive and the clips play, so Export, Bounce to New Track and Freeze go on, also
+// after the Arm button is clicked off (which changes only the session's arm, not the stored one).
+void browserInstrumentRenders(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "browser-instrument.adi", true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-677: a new song");
+    if (!doc)
+        return;
+    constexpr std::int64_t track = 2; // 1 MIDI
+    auto &db = doc->store().db();
+    const bool loaded = doc->insertBuiltin("org.adidaw.builtin.oneshot", track, std::nullopt, nullptr, true, false);
+    const auto device = db.execAndGet("SELECT MAX(id) FROM devices").getInt64();
+    check(loaded && db.execAndGet("SELECT record_armed FROM tracks WHERE id=2").getInt() == 1 &&
+              db.execAndGet("SELECT monitor_mode FROM tracks WHERE id=2").getInt() == 2,
+          "SC-677: OneShot from the Browser arms 1 MIDI with Exclusive Arm, monitoring on Auto");
+    const auto tone = dir / "tone.wav";
+    {
+        std::vector<float> sine(48000);
+        for (std::size_t i = 0; i < sine.size(); ++i)
+            sine[i] = static_cast<float>(.5 * std::sin(2 * 3.14159265358979 * 440 * static_cast<double>(i) / 48000));
+        audio::WavWriter writer(tone, 48000, 1, audio::WavFormat::Float32);
+        writer.write(sine.data(), static_cast<std::uint32_t>(sine.size()));
+        writer.close();
+    }
+    std::vector<OpRequest> notes(2);
+    notes[0].opType = "clip.create";
+    notes[0].payload = {{"id", 60}, {"track", track}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    notes[1].opType = "note.insert";
+    notes[1].payload = {{"clip", 60}, {"note", 1}, {"start", 0}, {"dur", textproj::kWhole / 2}, {"key", 60}};
+    check(loaded && doc->assignSample(device, 1, tone, 1) && doc->ops().submit(std::move(notes)).ok &&
+              doc->synchronise(),
+          "SC-677: a sample in OneShot and a note drawn on 1 MIDI");
+    auto disarm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), track, {track}, true, false);
+    check(disarm.refusal.empty() && doc->ops().submit(std::move(disarm.ops)).ok && doc->synchronise() &&
+              !doc->recordStates().at(track).armed,
+          "SC-677: the Arm button clicks 1 MIDI off");
+    const std::array main{render::Source{}};
+    const auto admission = render::offlineAdmissionError(doc->session().model(), main);
+    check(admission.empty(), ("SC-677: Export is not greyed by the MIDI track's monitoring: " + admission).c_str());
+    const auto exported = exportThroughPage(*doc, dir, "instrument export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "instrument export.wav"),
+          ("SC-677: Export renders the MIDI clip through OneShot: " + exported.error).c_str());
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+    const bool bouncing = doc->bounceTrackToNewTrack(track);
+    const auto bounced = bouncing ? finish() : doc->error();
+    check(bouncing && bounced == "Bounce to New Track complete." &&
+              db.execAndGet("SELECT count(*) FROM tracks").getInt() == tracks + 1,
+          ("SC-677: Bounce to New Track renders the armed MIDI track: " + bounced).c_str());
+    const bool freezing = doc->freezeTrack(track);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=2").getInt() == 1,
+          ("SC-677: Freeze renders the armed MIDI track: " + frozen).c_str());
+    doc->release();
+#else
+    (void)dir;
+#endif
+}
+
+// SC-689: a Drum Rack in a song without the drum storage, and a MIDI Effect Rack, cannot play yet.
+// Playback skips each with its chains and says so; the export leaves it out the same way, and the
+// Export page names it first (ui_main.cpp beforeItStarts asks unplayableForExport).
+void unplayableRackExport(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "unplayable-rack.adi", true, {}, error);
+    check(doc != nullptr, "SC-689: a new song");
+    if (!doc)
+        return;
+    const auto wav = dir / "loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    bool placed = doc->prepareImport(media::pathUtf8(wav), 1, import);
+    if (placed) {
+        auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Loud", import);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise();
+    }
+    // Racks the Browser offered before this change, as a song made then holds them.
+    const bool racks = doc->insertBuiltin("org.adidaw.rack.drum", 2, std::nullopt) &&
+                       doc->insertBuiltin("org.adidaw.rack.midi-effect", 3, std::nullopt);
+    check(placed && racks && !doc->store().db().tableExists("rack_drum_chains"),
+          "SC-689: a clip on 3 Audio, an empty Drum Rack on 1 MIDI and a MIDI Effect Rack on 2 MIDI");
+    const auto &problems = doc->session().problems();
+    const auto says = [&](const char *kind) {
+        return std::ranges::any_of(problems, [&](const std::string &line) {
+            return line.find("unsupported rack kind") != std::string::npos && line.find(kind) != std::string::npos;
+        });
+    };
+    check(says("drum") && says("midi_effect"), "SC-689: playback skips both racks and says so");
+    const std::array main{render::Source{}};
+    const auto named = render::unplayableForExport(doc->session(), main);
+    check(named == std::vector<std::string>{"Drum Rack", "MIDI Effect Rack"},
+          "SC-689: before Main's export starts, both racks are named");
+    const std::array audioOnly{render::Source{4, engine::OfflineTap::PostFader}};
+    check(render::unplayableForExport(doc->session(), audioOnly).empty(),
+          "SC-689: a track the racks do not feed names neither");
+    const auto exported = exportThroughPage(*doc, dir, "rack export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "rack export.wav"),
+          ("SC-689: Main exports without the racks, as it plays: " + exported.error).c_str());
+    const auto alone = exportThroughPage(*doc, dir, "audio alone", audioOnly.front());
+    check(alone.state == render::JobState::Completed && audibleWav(dir / "audio alone.wav"),
+          ("SC-689: one other track exports while the racks are in the song: " + alone.error).c_str());
+    doc->release();
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -11874,6 +12042,13 @@ int main(int argc, char **argv) {
         devicePresetExportGate(directory.path());
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--export-blocks-only") {
+        test::TempDirectory directory("ui_document", "export-blocks");
+        browserInstrumentRenders(directory.path());
+        unplayableRackExport(directory.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--track-render-only") {
         test::TempDirectory directory("ui_document", "track-render");
         trackRenderLifecycle(directory.path());
@@ -12085,6 +12260,9 @@ int main(int argc, char **argv) {
         manualArmHistory(armDir.path() / "manual-arm.adi");
         test::TempDirectory exportDir("ui_document", "export-gate");
         exportDocumentGate(exportDir.path());
+        test::TempDirectory exportBlocksDir("ui_document", "export-blocks");
+        browserInstrumentRenders(exportBlocksDir.path());
+        unplayableRackExport(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

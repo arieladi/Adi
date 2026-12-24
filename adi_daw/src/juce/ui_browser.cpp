@@ -1469,6 +1469,13 @@ void BrowserPanel::appendContextFavorites(juce::PopupMenu &menu, const Row &row)
     }
     menu.addSubMenu("Collection Colors", colours);
 }
+namespace {
+// SC-689: a rack that cannot play yet leaves the Browser until it plays: the MIDI Effect Rack always, and
+// the empty Drum Rack in a song without the drum storage. Playback skips such a rack with its chains.
+bool rackPlays(const BuiltinInfo &device, bool drumRackAvailable) {
+    return device.rackKind != "midi_effect" && (device.rackKind != "drum" || drumRackAvailable);
+}
+} // namespace
 void BrowserPanel::refillFavorites(const LibraryQuery &query) {
     rows_.clear();
     for (const auto *sample : markedSamples_)
@@ -1485,7 +1492,7 @@ void BrowserPanel::refillFavorites(const LibraryQuery &query) {
     }
     for (const auto &device : browserCatalog()) {
         Row row{nullptr, &device, {}};
-        if (favoriteMarks(row) && query.matches(device.name))
+        if (rackPlays(device, drumRackAvailable_) && favoriteMarks(row) && query.matches(device.name))
             rows_.push_back(row);
     }
     for (const auto &plugin : pluginScan_.listing.plugins) {
@@ -1723,7 +1730,8 @@ void BrowserPanel::refillRows() {
     };
     const auto addBuiltin = [&](const BuiltinInfo &d, int depth, const char *heading = nullptr) {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
-        if (swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role))
+        if ((swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role)) ||
+            !rackPlays(d, drumRackAvailable_))
             return false;
         const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);

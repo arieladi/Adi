@@ -122,11 +122,12 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
     return tracks;
 }
 
+// A track whose live audio input would reach the file. A MIDI or instrument track's monitoring is not one:
+// offline its clips play, as Live renders them, and no live notes arrive (SC-677).
 bool inputMonitor(const rows::Track& track) {
     if (track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput) return false;
     return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && !track.frozen &&
-        ((track.kind == "audio" && (!track.inputRef || track.inputRef->starts_with("ext:"))) ||
-         track.kind == "midi" || track.kind == "instrument");
+        track.kind == "audio" && (!track.inputRef || track.inputRef->starts_with("ext:"));
 }
 
 void appendAdmissionError(Result& result, const std::string& message) {
@@ -599,7 +600,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         }
         if (monitoring) {
             if (hardware) error += " It also";
-            error += midi ? " monitors live MIDI input." : " monitors live audio input.";
+            error += " monitors live audio input.";
         }
     }
     return error;
@@ -611,6 +612,31 @@ std::vector<std::string> unavailableForExport(const engine::Session& session, st
         forEachUnavailable(session, source, {}, [&](const auto& entry) {
             if (std::find(names.begin(), names.end(), entry.name) == names.end()) names.push_back(entry.name);
         });
+    return names;
+}
+
+namespace {
+// Playback skips a row with no valid owner and an unsupported rack with all inside it (ADR-0253). Only
+// the first stops an export; the second is left out, as playback leaves it out (SC-689).
+bool skipsOwnerlessRow(const engine::Session& session) {
+    if (!session.stats().skipped) return false;
+    const engine::DeviceLayout layout(session.model());
+    return std::ranges::any_of(session.model().devices, [&](const rows::Device& row) { return !layout.trackOf(row.id); });
+}
+} // namespace
+
+std::vector<std::string> unplayableForExport(const engine::Session& session, std::span<const Source> sources) {
+    std::vector<std::string> names;
+    if (!session.stats().skipped) return names;
+    const auto& model = session.model();
+    const engine::DeviceLayout layout(model);
+    const auto tracks = offlineTracks(model, sources);
+    for (const auto& row : model.devices) {
+        if (!row.isRack || layout.unsupportedRack(row.id) != &row) continue;
+        const auto track = layout.trackOf(row.id);
+        if (track && tracks.contains(*track) && std::find(names.begin(), names.end(), row.name) == names.end())
+            names.push_back(row.name);
+    }
     return names;
 }
 
@@ -1070,7 +1096,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 }
             }
             unavailableDevices(session, job, control, blockingProblems, result);
-            if (session.stats().skipped || !blockingProblems.empty()) {
+            if (skipsOwnerlessRow(session) || !blockingProblems.empty()) {
                 std::string why = "Some parts of this song cannot be exported";
                 for (const auto& problem : blockingProblems) why += "\n" + problem;
                 throw std::runtime_error(why);
