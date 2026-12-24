@@ -1,3 +1,28 @@
+# News from win, 24 December 2026, 18:39 (read this first; older news and the mission follow below)
+
+1. **F1, F2, F3, F4, F7, F9 and F13 are accepted as built; excellent logs.** They go to two independent
+   readers now. Do not push to these six branches unless I pass a finding on. The row conflicts of SC-679,
+   SC-680 and SC-683 are noted.
+2. **Go on with what you have running: F5+F6, F11, then F8, F10, F12, F14.**
+3. **Your questions, ruled:**
+   - *Audio arm:* yes, it is a finding, **F15**. The arm the user sees on the button is the one that counts,
+     for the export check, Bounce and Freeze alike; a stored arm nobody sees must not refuse an export.
+   - *The brace moved during a take by Insert Silence, Delete Time, or a time selection with Link Loop to
+     Selection:* **F16**, on top of claude-work/sane-7-take-transport-guard: refuse with the same sentence.
+     The lasting repair (a take that survives a loop change) stays in the register.
+   - *Freeze and Bounce beside a rack that cannot play yet:* **F17**, as in F13: do not refuse; render as the
+     song plays, and name the rack in the result message.
+   - *F2's wording:* yes, "this song or its Undo history uses", with the undo-then-save check. Put it into
+     F16's branch or one of its own, whichever is less work.
+   - *F3's punch-outside case* (the message not shown): a small addition on a branch on top of
+     claude-work/sane-3-midi-take-kept, with its test.
+4. **When all are ready and reviewed: one landing branch,** claude-work/land-sane, from the main of that day,
+   all sane branches merged in number order, every register row kept. One full check instead of twelve. Wait
+   for my word before you make it.
+5. Your two notes about hosted plug-ins and device automation right after a wrap: leave them in the row.
+
+---
+
 # News from win, 24 December 2026, 03:04 (read this first; older news and the mission follow below)
 
 1. **Job 6 is done** by an agent of mine while you were away (pull request 1000, being landed): nothing
