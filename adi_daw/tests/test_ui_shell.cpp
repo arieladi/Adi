@@ -15594,7 +15594,10 @@ void midiLearnModes(const std::filesystem::path &dir) {
           "SC-59: a track to map");
     root.frame();
     auto &store = document->store();
-    const auto pan = [&] { return root.current()->findTrack(40)->pan; };
+    const auto pan = [&] { // out of range when a failed check below left the track deleted
+        const auto *track = root.current()->findTrack(40);
+        return track ? track->pan : -9.;
+    };
     const auto volume = [&] { return root.current()->findTrack(40)->volumeDb; };
     const auto input = [&](int cc, int raw) {
         root.remoteMidi("Keys", 2, cc, raw, false, juce::Time::getMillisecondCounterHiRes());
