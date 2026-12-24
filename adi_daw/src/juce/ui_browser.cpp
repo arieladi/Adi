@@ -3246,11 +3246,13 @@ void BrowserPanel::choose(int i) {
             }
         }
         if (entry.glyph == Instruments || entry.glyph == AudioFx || entry.glyph == Pd) {
-            // The catalogue's (D4): with Pd off, every entry is dimmed and the Status Bar says why.
+#if !ADI_WITH_PD
+            // Closed folders can hide all the available devices. Only a build without Pd can give this warning.
             if (!rows_.empty() && std::none_of(rows_.begin(), rows_.end(), [](const Row &r) {
                     return r.device != nullptr && unavailable(*r.device).empty();
                 }))
                 root_.say("ADI's built-in devices run on its Pd devices, which this build leaves out.");
+#endif
         } else if (plugIns) {
             if (!scanPlugins)
                 root_.say("Plug-ins list in the application, from its plug-in scan.");
