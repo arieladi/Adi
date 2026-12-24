@@ -4,6 +4,56 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 14:53 UTC · Job 8, F2: a changed sample blocks saving
+
+**Branch:** `claude-work/sane-2-changed-sample-save` at `58043dc09`, from main at `8364b710e`.
+
+**Verdict on the finding:** right as written for the first save, Save As, Save a Copy and the timed backup.
+- The test got the exact message "Save As failed: media hash mismatch during rebase", thrown by `rebasePaths` (`project_files.cpp:361-362` on main).
+- The inside-folder backup case also holds: "the backup cannot reach the audio file kick.wav" (`verifyBackupMedia`, `project_files.cpp:1203-1205` on main).
+- One part is narrower than written. Collect All and Save never reaches `rebasePaths`. It refuses a changed sample through `media::resolveMedia`, and a missing one the same way, so "save and warn as for a missing sample" does not describe it. That agrees with ADR-0127 d4 (a hash mismatch stops a collect and names the file), so it is left alone.
+
+**Test through the user's path:** `changedSampleStillSaves` in `tests/test_ui_document.cpp` (also `--changed-sample-save-only`).
+- It opens an unnamed song and drops `beat.wav` from a folder outside it, using the window's own calls (prepareImport, dropAudio, ops().submit). Then it appends 4 bytes to the file.
+- It runs the window's `startSave`/`advanceSave` for the first save, Save a Copy and Save As.
+- It runs the timed backup the way `ui_main` does (`backup::prepare`, then `backup::write`).
+- Then it changes a second sample inside the song folder and runs the backup again.
+- 11 checks, all named "SC-678: …".
+
+**Fix:**
+- `src/adi/project_files.cpp:364-367`: `rebasePaths` keeps the changed file in its place and records it instead of throwing.
+- `:466-476`: `rebaseHistory` returns that set, so the Undo history's rows are covered too.
+- `:1670` and `:1750-1757`: `writeFileCopy` adds a warning that names the file. A timed backup gets no warning, because `ui_main.cpp:1918` counts any warning as a failed backup.
+- `:1161-1164` and `:1217-1221`: `verifyBackupMedia` passes a file the source reaches only by its place, not by its hash.
+
+**Fails without:**
+- Throw put back: 7 of 11 fail, with "media hash mismatch during rebase".
+- Warning removed: 3 fail (each save names the file).
+- Backup skip removed: 1 fails ("cannot reach the audio file kick.wav").
+- `&& !backupImage` dropped: both backup checks fail.
+
+**Register:** SC-678, last row of "Project, files and safety" (after SC-173). Grade B, safety, wave 2. State: "Wrong · fixed on the branch · test `changedSampleStillSaves`". It cites SPEC 3.7 and ADR-0271 d7.
+
+**Left undone:**
+- Collect All and Save still refuses a changed sample, as ADR-0127 d4 rules for collecting.
+- A timed backup with a changed file saves without a warning, on purpose (see above). The user hears about it on their own saves.
+- SPEC 3.7 still speaks only of missing media; no sentence was added for changed media.
+
+**New faults:** none in the product. One wording nit from the check: when only the Undo history still holds the changed file (the clip was removed or the import undone), the save still warns that it is a file "the song uses". The save itself is right. A better wording is "this song or its Undo history uses", with an undo-then-save check. Left for win to take or leave, because it needs a rebuild while both build folders are busy with Job 8.
+
+**Built** (GCC Debug, -Werror, ninja -j2): adi_app (ADI), adi_ui_document_tests, adi_ui_shell_tests, adi_store_tests, adi_project_files_tests, adi_project_replace_tests, adi_media_ops_tests, adi_collect_export_tests, adi_history_stored_tests and adi_tool. No warnings.
+
+**Ran:** those 8 suites pass under ctest, along with adi_tests in the check, and all six validators pass.
+
+**Not run:** the whole ctest suite; Windows and macOS. Only Windows runs the `weakly_canonical` branch of `rebasePaths`, which now also gets the changed file as primary.
+
+**Second check** (a separate agent): passed.
+- It repeated all four reverts with the same failures.
+- It probed undo-before-save, Save a Copy with and without history, and `backup::recover` with a changed inside sample. All saved and recovered.
+- It reported the wording nit above, and the ADR-0127 d4 citation now used here.
+
+For win: fixes ready: claude-work/sane-2-changed-sample-save at 58043dc09 (from main at 8364b710e)
+
 ## 2026-12-24 13:06 UTC · Jobs 6 and 7 handed over as your notes of 22:13 and 03:04 say; Job 8 begins
 
 **Job 6:** I read your 20:06 note and started Job 6 before I saw your 22:13 note. My run had already pushed `claude-work/open-song-guards` at `c847d6265`: the four fixes, an adversarial check, one repair and a recheck that passed. I leave the branch as it is and will not push to it again.
