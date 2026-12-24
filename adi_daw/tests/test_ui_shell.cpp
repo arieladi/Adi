@@ -11512,6 +11512,123 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
               shortcut('v') && selectedCopy() && arrangement.geometry.selection.track != cut,
           "SC-80: cut removes a track and paste restores its content under new identities");
     check(captures == 6, "SC-80: each source operation captures once and Paste uses the held state");
+
+    // SC-688: with two track titles picked, Ctrl+D, Ctrl+C and Ctrl+X take both tracks, as Delete
+    // does, and one Undo takes each command back.
+    std::vector<std::int64_t> deleting;
+    root.beforeDeleteTrack = [&](std::span<const std::int64_t> ids, std::string &) {
+        deleting.assign(ids.begin(), ids.end());
+        return true;
+    };
+    root.copyTrackDevices = {};
+    const auto tracks = [&] { return document->view().current()->tracks.size(); };
+    const auto topOrder = [&] {
+        std::vector<std::int64_t> out;
+        for (const auto *track : track_edits_detail::children(document->view().current()->tracks, 0))
+            if (track->kind != "master" && track->kind != "return")
+                out.push_back(track->id);
+        return out;
+    };
+    const auto pressTitle = [&](std::int64_t track, juce::ModifierKeys mods) {
+        const juce::Point<float> at{42.f, static_cast<float>(laneTop(root, track) + 9)};
+        headers.mouseDown(pressAt(headers, at, mods.withFlags(juce::ModifierKeys::leftButtonModifier)));
+        headers.mouseUp(pressAt(headers, at));
+    };
+    const auto pickTwo = [&](std::int64_t first, std::int64_t second) {
+        root.frame();
+        pressTitle(first, {});
+        pressTitle(second, juce::ModifierKeys(juce::ModifierKeys::commandModifier));
+        return headers.hasKeyboardFocus(false) &&
+               arrangement.geometry.selectedTracks(root.reader()) == std::vector<std::int64_t>{first, second};
+    };
+    // A copy of `source`: a new track of its kind and name, holding as many clips.
+    const auto copyOf = [&](std::int64_t id, std::int64_t source) {
+        const auto *made = document->view().current()->findTrack(id);
+        const auto *from = document->view().current()->findTrack(source);
+        return made != nullptr && from != nullptr && id != source && made->kind == from->kind &&
+               made->name == from->name && made->clips.size() == from->clips.size();
+    };
+    // Tracks 2 and 3 with one track between them (the copy the checks above left below 2).
+    const auto start = topOrder();
+    const auto placeOf = [](const std::vector<std::int64_t> &order, std::int64_t id) {
+        return static_cast<std::size_t>(std::ranges::find(order, id) - order.begin());
+    };
+    const auto at2 = placeOf(start, 2), at3 = placeOf(start, 3);
+    check(at3 < start.size() && at3 == at2 + 2 && pickTwo(2, 3), "SC-688: Ctrl+click on a second title selects 2 and 3");
+    // The tracks `order` holds that `start` does not, in their order, and whether the rest kept theirs.
+    const auto added = [&](const std::vector<std::int64_t> &order) {
+        std::vector<std::int64_t> fresh, kept;
+        for (const auto id : order)
+            (std::ranges::find(start, id) == start.end() ? fresh : kept).push_back(id);
+        return kept == start ? fresh : std::vector<std::int64_t>{};
+    };
+    const auto before = tracks();
+    {
+        const bool duplicated = shortcut('d');
+        root.frame();
+        const auto order = topOrder();
+        const auto made = added(order);
+        check(duplicated && tracks() == before + 2 && made.size() == 2 && copyOf(made[0], 2) && copyOf(made[1], 3) &&
+                  placeOf(order, made[0]) == at3 + 1 && placeOf(order, made[1]) == at3 + 2 &&
+                  arrangement.geometry.selectedTracks(root.reader()) == made &&
+                  root.undoTitle(false) == "Undo Duplicate Track",
+              "SC-688: Ctrl+D duplicates both selected tracks below the last one and selects the copies");
+        check(root.command(AppCommands::Undo) && tracks() == before && topOrder() == start,
+              "SC-688: one Undo removes both duplicates");
+    }
+    {
+        const bool copied = pickTwo(2, 3) && shortcut('c');
+        root.frame();
+        pressTitle(2, {});
+        const bool pasted = copied && shortcut('v');
+        const auto order = topOrder();
+        const auto made = added(order);
+        check(pasted && tracks() == before + 2 && made.size() == 2 && copyOf(made[0], 2) && copyOf(made[1], 3) &&
+                  placeOf(order, made[0]) == at2 + 1 && placeOf(order, made[1]) == at2 + 2 &&
+                  root.undoTitle(false) == "Undo Paste Track",
+              "SC-688: Ctrl+C copies both selected tracks and Ctrl+V pastes both below the chosen track");
+        check(root.command(AppCommands::Undo) && tracks() == before && topOrder() == start,
+              "SC-688: one Undo removes both pasted tracks");
+    }
+    {
+        const auto *source3 = document->view().current()->findTrack(3);
+        const auto name3 = source3 != nullptr ? source3->name : std::string{};
+        const bool cut = pickTwo(2, 3) && shortcut('x');
+        check(cut && !document->view().current()->findTrack(2) && !document->view().current()->findTrack(3) &&
+                  tracks() == before - 2 && deleting == std::vector<std::int64_t>{2, 3} &&
+                  root.undoTitle(false) == "Undo Cut Track",
+              "SC-688: Ctrl+X cuts both selected tracks in one step");
+        root.frame();
+        const bool pasted = shortcut('v');
+        root.frame();
+        const auto order = topOrder();
+        const auto *back2 = order.size() == start.size() ? document->view().current()->findTrack(order[at2]) : nullptr;
+        const auto *back3 = order.size() == start.size() ? document->view().current()->findTrack(order[at3]) : nullptr;
+        check(pasted && tracks() == before && back2 != nullptr && back3 != nullptr && back2->id != 2 &&
+                  back2->clips.size() == 1 && back3->id != 3 && back3->name == name3 &&
+                  arrangement.geometry.selectedTracks(root.reader()) == std::vector<std::int64_t>{back2->id, back3->id},
+              "SC-688: Ctrl+V puts both cut tracks back in their places");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && tracks() == before &&
+                  topOrder() == start,
+              "SC-688: one Undo removes the pasted pair and one more brings both cut tracks back");
+    }
+    {
+        // A group and its own child are one subtree, as Delete takes them.
+        const bool grouped =
+            root.submitEdit("track.create", {{"id", 70}, {"kind", "group"}, {"name", "Group"}}, "Create Group") &&
+            root.submitEdit("track.setParent", {{"id", 2}, {"parent", 70}}, "Group Track");
+        root.frame();
+        auto &sel = arrangement.geometry.selection;
+        sel = {};
+        sel.track = 70;
+        sel.picked = {2};
+        root.publishSelection();
+        headers.grabKeyboardFocus();
+        const auto withGroup = tracks();
+        check(grouped && shortcut('d') && tracks() == withGroup + 2,
+              "SC-688: a group picked with its child is duplicated once, its child inside it");
+        check(root.command(AppCommands::Undo) && tracks() == withGroup, "SC-688: one Undo removes the group copy");
+    }
     commands.clipClipboard().held = std::monostate{};
 }
 // SC-183. Live 12.4 keeps the pasted range selected. A second paste replaces it.
@@ -53268,6 +53385,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
         arrangementTakeLanes(commands, temp.path());
         std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--track-clipboard-only") {
+        trackClipboard(commands, temp.path());
+        std::printf("%d checks, %d failures (track clipboard)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--note-editor-time-only") {

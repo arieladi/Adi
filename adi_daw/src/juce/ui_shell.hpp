@@ -354,10 +354,15 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     const juce::RecentlyOpenedFilesList &recentProjects() const noexcept { return recentProjects_; }
     void rememberProject(const juce::File &);
     void clearRecentProjects(bool onlyUnavailable);
+    // SC-688: every selected track, in the lanes' order. A group's capture holds its children.
     struct TrackCopy {
-        std::string sourceFile, kind, name;
-        std::int64_t parent = 0, index = 0;
-        Payload contents;
+        struct Track {
+            std::string kind, name;
+            std::int64_t parent = 0, index = 0;
+            Payload contents;
+        };
+        std::string sourceFile;
+        std::vector<Track> tracks;
         OpTransactionInputs inputs{};
     };
     // The Arrangement's clipboard holds captured material and outlives a window.
