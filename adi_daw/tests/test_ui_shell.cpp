@@ -11520,11 +11520,58 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(sel.clip == 50 && clickPlace(), "SC-681: the clip is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected clip");
-    // The results list with no row chosen passes its keys to the Browser.
+    // The results list with no row chosen passes its keys to the Browser. A click below its rows
+    // gives it the keyboard.
     browser.list.deselectAllRows();
-    browser.list.grabKeyboardFocus();
-    check(browser.list.hasKeyboardFocus(true) && press(juce::KeyPress::deleteKey),
+    clickThroughPeer(peer, browser.list, {browser.list.getWidth() / 2, browser.list.getHeight() - 4});
+    root.frame();
+    check(browser.list.getNumSelectedRows() == 0 && browser.list.hasKeyboardFocus(true) &&
+              press(juce::KeyPress::deleteKey),
           "SC-681: Delete in the Browser's results list leaves the selected clip");
+    // The Undo History, opened as the window opens it, with one of its tabs clicked: Delete and
+    // Backspace delete neither the selected track nor the selected clip behind it.
+    root.showUndoHistory();
+    root.frame();
+    auto &history = root.undoHistory;
+    for (auto *tab : {&history.snapshotsTab, &history.stepsTab}) {
+        const auto what = "the Undo History's " + tab->getButtonText().toStdString() + " tab";
+        for (const bool clip : {false, true}) {
+            if (clip) {
+                arrangement.selectClip(2, 50);
+            } else {
+                sel = {};
+                sel.track = 2;
+                root.publishSelection();
+            }
+            root.frame();
+            clickThroughPeer(peer, *tab, tab->getLocalBounds().getCentre());
+            root.frame();
+            check(history.isShowing() && tab->hasKeyboardFocus(false) && sel.track == 2 &&
+                      sel.clip == (clip ? 50 : 0),
+                  ("SC-681: the " + std::string(clip ? "clip" : "track") + " is selected and a click gives the keyboard to " + what).c_str());
+            for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
+                check(press(code), ("SC-681: Delete or Backspace with " + what + " leaves the selected " +
+                                    (clip ? "clip" : "track")).c_str());
+        }
+    }
+    // The panel keeps the Undo and Redo keys for the song.
+    {
+        auto *mappings = commands.manager.getKeyMappings();
+        const auto undoKeys = mappings->getKeyPressesAssignedToCommand(AppCommands::Undo);
+        const auto redoKeys = mappings->getKeyPressesAssignedToCommand(AppCommands::Redo);
+        check(!undoKeys.isEmpty() && !redoKeys.isEmpty() && history.stepsTab.hasKeyboardFocus(false),
+              "SC-681: Undo and Redo have keys, and the Steps tab has the keyboard");
+        if (!undoKeys.isEmpty() && !redoKeys.isEmpty()) {
+            peer.getPeer()->handleKeyPress(undoKeys[0]);
+            root.frame();
+            check(trackOf(2) && trackOf(2)->clips.empty(), "SC-681: Undo's key with the Steps tab focused undoes the clip");
+            peer.getPeer()->handleKeyPress(redoKeys[0]);
+            root.frame();
+            check(songKept(), "SC-681: Redo's key with the Steps tab focused puts the clip back");
+        }
+    }
+    history.setVisible(false);
+    root.frame();
     // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
     // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
@@ -11649,9 +11696,9 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         return id != 0 && audio != nullptr && audio->clips.size() == 1 && audio->clips.front()->id == id;
     };
     // A wrong deletion is undone, so the next check starts from the same song.
-    const auto press = [&]() {
+    const auto press = [&](juce::KeyPress key = juce::KeyPress(juce::KeyPress::deleteKey)) {
         const auto head = OpJournal(document->store()).headSeq();
-        peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+        peer.getPeer()->handleKeyPress(key);
         root.frame();
         const bool kept = clipKept() && OpJournal(document->store()).headSeq() == head;
         if (!kept) {
@@ -11720,6 +11767,21 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         root.frame();
         check(clipKept() && points() == 0, "SC-682: a right-click deletes the breakpoint");
         check(envelopes.hasKeyboardFocus(true) && press(), "SC-682: Delete once more in the envelopes leaves the open clip");
+        // A key the user gave to Delete instead: after a breakpoint is drawn, and with none chosen.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                      juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+        check(mappings->findCommandForKeyPress(remapped) == 0, "SC-682: a free key for Delete");
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapped);
+        clickThroughPeer(peer, envelopes, spot);
+        root.frame();
+        check(envelopes.hasKeyboardFocus(true) && points() == 1 && press(remapped) && points() == 1,
+              "SC-682: the remapped Delete key after drawing a breakpoint leaves the open clip");
+        clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::rightButtonModifier);
+        root.frame();
+        check(clipKept() && points() == 0 && press(remapped),
+              "SC-682: the remapped Delete key with no breakpoint chosen leaves the open clip");
+        mappings->removeKeyPress(remapped);
     }
     panel.showEnvelopes(false);
     settings.set("record.shortSampleMode", previousMode, {}, error);
