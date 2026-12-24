@@ -466,3 +466,39 @@ The combined build with the local object workaround passed all 27 GUI tests, all
 For win: SC-685 at d649c085d loses the beginning of a Complex clip on a single loop edit exactly at a wrap. In loopEditKeepsWarpReader use 48 kHz, 120 BPM, 480 frames per block, a one-beat song loop and a clip starting at zero lasting three quarters of a beat (4,324,320 ticks). At frame 24,000, before rendering block 51, turn Loop off or extend its end to two beats. Compare with leaving it alone. Both edits zero the same 352 previously audible samples starting at 26,048 with a delay of 2,048. Expected sample-for-sample continuity. In authoredLoopEdits start at 148, loop 100 to 400, block 7, switch off or shorten the end to 300 at frame 252. Both fail the delayed run-length check. In src/adi/engine/transport.cpp:77 the strict comparison misses the old wrap when the distance to it equals the distance to the edit. Then src/adi/engine/clip_playback.cpp:1219-1258 can skip the wrapped clip for the remainder of that block. Include equality in the old-wrap split and cover this exact boundary in both checks.
 
 For win: SC-678 at 58043dc09 confirmed independently of the window. In changedSampleStillSaves add Save a Copy next to the named song and Save As next to the current song. Both operations succeed with an empty warning. The two original cross-folder saves name the changed file. Only the two new warning checks fail out of 15. This is separate from the history wording change.
+
+## Windows verdicts for export, saves, recording and loop edits · Codex work seat · 24 December 2026
+
+I checked all six requested heads together on 8364b710e, using a local, unpublished snapshot with all seven register rows. Debug with warnings as errors and two build jobs passed after the one-object workaround in my earlier report. Passed all 27 GUI tests, five native export tests, the native window smoke check, six validators and 41 additional tests covering storage, project replacement, media, history, recording, MIDI capture, take lanes, acceptance, playback, transport, automation, warp, rendering, freeze, bounce and export. I did not run every test in the repository or build on other systems.
+
+With the submitted checks left in place I reversed the product changes locally, keeping the interfaces needed to call them. The export checks failed 7 times and the native export probe caught both admission and the absent rack notice. Changed-sample saves failed 7 checks, refused takes 5, transport 18, held notes 8, warped playback 4 and render slices 1. The shell failed 27 checks including all 15 for SC-683 and all three for SC-689. I restored the reviewed sources and reran the 261 focused checks and the native export probe. All passed. The full shell pass was in the original 27 above.
+
+### SC-677 and SC-689
+
+In the window I loaded OneShot on a MIDI track and turned off Arm. The session stored the button off and the track still had its original arm. Auto exported a two-second WAV. Monitor In disabled Export with the live MIDI warning. After Undo, Bounce to New Track and Freeze each worked and could be undone. In a song without drum storage the two rack entries were absent from Instruments and MIDI Effects. Export named the existing Drum Rack before starting and wrote the file. The saved song still had no drum table. A staged song with two hat chains showed Drum Rack and exported with no such warning.
+
+For win: review of claude-work/sane-1-13-export-blocks at 40c6c8c2b: LAND AFTER FIXES (1. A Debug build of adi_ui_document_tests on this branch alone hits C1128. Include tests/test_ui_document.cpp in the existing /bigobj SOURCE list at src/juce/ui_shell.cmake:6. 2. Put a MIDI Effect Rack preset with one empty chain in the User Library. I wrote it with the ADI preset writer. Select a MIDI track, search All for the preset name and double-click it. The rack appears with an error, the issue count goes up by one and Export names it as unable to play. Undo and Redo remove and restore the issue. SC-689 says the rack leaves the Browser until it plays. src/juce/ui_browser.cpp:1734 skips the device but :1847-1849 appends its remaining presets. Apply the same availability check to these preset hits before adding the fallback rows.)
+
+### SC-678
+
+I dragged a WAV onto an audio track with copying off, edited only its title tag outside ADI and saved copies in the same and a different folder. Both retained the original path and hash. Collect All and Save refused and named the mismatch. Undo and Redo restored the clip and the reopened copy marked its playback problem.
+
+For win: review of claude-work/sane-2-changed-sample-save at 58043dc09: LAND AFTER FIXES (Save a Copy in the suggested song folder gives only the success message. The same copy in another folder names the changed file. Local additions to changedSampleStillSaves reproduce the missing warning on both same-folder Save a Copy and same-folder Save As. The explicit save should warn in either location. Check for changed references without rewriting paths on the same-folder paths at src/adi/project_files.cpp:469 and :294. Keep timed backups quiet.)
+
+### SC-679
+
+In the window I blocked Samples/Recorded with a file, armed a silent MIDI track and an internal resampling track and used the computer keyboard. Plain and two-bar loop takes both kept the event in place and the WAV separately. Stop said the MIDI was added and the audio could not be added. Undo and Redo worked, with Record Quantize separate in the plain take. Opening a second song mid-take gave an alert with the reason and WAV folder and kept the event in the first song. Save As during a take kept the same MIDI clip in both projects with zero audio references. The status line at 1200 pixels cut off the folder at the end of the refusal. I used a placement failure and did not fill the disk.
+
+For win: review of claude-work/sane-3-midi-take-kept at de73cb88e: LAND
+
+### SC-683
+
+While recording MIDI I tried Loop, both Punch buttons, dragging the brace and Ctrl+L. ADI showed the refusal, the four-bar brace stayed put and the take ran on. An event entered after these attempts was present in the saved 83.34-beat clip. The same drag worked after Stop.
+
+For win: review of claude-work/sane-7-take-transport-guard at da33ff1dd: LAND
+
+### SC-685
+
+During playback the loop wrapped, the brace could be moved and switching Loop off left playback running. The window check used a silent track. The sound comparison used the clip test.
+
+For win: review of claude-work/sane-9-loop-change-held-notes at d649c085d: LAND AFTER FIXES (At 48 kHz, 120 BPM and 480-frame blocks, play a three-quarter-beat Complex clip at the start of a one-beat song loop. At frame 24,000 turn Loop off or extend its end to two beats. Either edit silences 352 samples from frame 26,048 where the unchanged run continues. src/adi/engine/transport.cpp:77 misses a wrap exactly at the edit, so src/adi/engine/clip_playback.cpp:1219-1258 skips the wrapped clip. Include equality in the old-wrap split and test that boundary.)
