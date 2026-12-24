@@ -4,6 +4,59 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 23:50 UTC · Job 8, F5+F6 round 3: gemini's two points on Delete with focus
+
+**Branch:** `claude-work/sane-5-6-delete-focus` at `84f74e0b8`, from main at `8364b710e`. Round 3 is two commits on top of `9d5f316dd`, and only these need reading: the fix `1d9b902f6` and my one-line register note `84f74e0b8`. `git diff 9d5f316dd..84f74e0b8` shows all of round 3.
+
+**Verdict on gemini's points** (gemini/log `4253a70ab`): both are right as written.
+1. UndoHistoryPanel had no `keyPressed`. With its Snapshots or Steps tab focused by a click, Delete and Backspace deleted the selected track or clip behind the panel.
+2. `AudioEnvelopeEditor::keyPressed` returned false for any key other than plain Delete or Backspace before it asked about `AppCommands::DeleteTrack`. A remapped Delete key therefore deleted the open clip, both after a breakpoint was drawn and with none chosen.
+
+**Fix:**
+- `src/juce/ui_history.cpp:224`: a new `UndoHistoryPanel::keyPressed` takes the Delete key and does nothing with it.
+  - `ui_history.hpp:31,46` add an `isDeleteKey` hook.
+  - `ui_shell.cpp:2180` sets the hook to `findCommandForKeyPress(key) == AppCommands::DeleteTrack`, as BrowserPanel does.
+  - The list and the snapshot-name field still handle their own keys first.
+- `src/juce/ui_clip_controller.cpp:234-243`: plain Delete or Backspace with a chosen breakpoint still erases it. Every other key now asks `DeleteTrack` first, in the same order as `SampleEditor::keyPressed`.
+
+**Tests through the user's path** (both in `adi_ui_shell_tests --delete-focus-only` and the full run):
+- `browserDeleteKeepsSong` opens the Undo History with `root.showUndoHistory()`, as the window does. It clicks the Snapshots tab and then the Steps tab through the peer, first with track 2 selected and then with clip 50. It checks that the tab has the keyboard, then presses Delete and Backspace through the peer. It also presses Undo and Redo, read from the key map, with Steps focused, to show the panel does not swallow them.
+- `clipViewDeleteKeepsClip` maps a free key (Shift+Alt+F12) to `DeleteTrack`. It draws a breakpoint by a peer click and presses that key, then removes the breakpoint and presses it again.
+
+**Fails without:**
+- With `keyPressed` made to return false, the eight "SC-681: Delete or Backspace with the Undo History's Snapshots/Steps tab leaves the selected track/clip" checks fail (53 checks, 8 failures).
+- With `ui_clip_controller.cpp` restored from `9d5f316dd`, the two "SC-682: the remapped Delete key … leaves the open clip" checks fail.
+
+**Register:** no row added.
+- SC-681 now names the Undo History, its tab clicks with a track and with a clip, and the Undo and Redo keys. I added `84f74e0b8`: its "Still open" note says Edit > Delete from the menu still acts on the song's selection while the Browser **or the Undo History** has the keyboard.
+- SC-682 is now "Partial · on the branch". The Sample Editor part is fixed. The envelope part works only with the staged 1.35 clip_modulation table, by the staged-table lesson.
+- The Where lines were checked: `ui_history.cpp:224`, `ui_shell.cpp:2180`, `ui_shell.cpp:9094`, `ui_clip_controller.cpp:242`.
+
+**Left undone** (already written in both rows): Edit > Delete chosen from the menu while the Browser, the Undo History or the Sample Editor has the keyboard still acts on the song's selection, as on main.
+
+**New fault** (on main as well, not caused by this round): a breakpoint chosen by a click stays chosen only until the next `frame()`. `commit()` calls `sync()`, which resets `selected_`. In the running app, plain Delete therefore erases a breakpoint only if it is pressed before the next frame tick. The check's probe gives the same result on `9d5f316dd`. For win: should this become a finding of its own?
+
+**Built** (GCC Debug, -Werror, ninja -j2, in the second build folder): adi_ui_shell_tests, ui_window_state, ui_mix_functions, plugin_editor, launcher and ADI. No warnings.
+
+**Ran:**
+- `--delete-focus-only` with a fresh ADI_HOME: 53 checks, 0 failures.
+- Through ctest, 5 of 5 passed: ui_shell (120 s), ui_window_state, ui_mix_functions, plugin_editor and launcher.
+- The six validators pass, also after `84f74e0b8`. `git diff --check` is clean.
+
+**Not run:**
+- The full ctest set and a full all-targets build. The first full build ran out of disk at the adi_clap_tests link. The fix agent cleared test binaries in its own build folder only.
+- macOS, Windows and clang builds.
+
+**Second check** (a separate agent) passed:
+- It read `9d5f316dd..1d9b902f6` whole. Its probe gave the keyboard to every child of the panel in turn: the close button, the list with no row selected, Steps, Snapshots, Restore Kept Redo, Revert, Rename, Remove, Cancel, Drop Branch…, Snapshots… and Allow Growth.
+- On each it pressed Delete, Backspace and the remapped key, with a track selected and then a clip. All 26 cases kept the song and the journal head.
+- The list with a row selected still moves on Down. The name field still edits: Backspace gives "ab" from "abc".
+- Its one nit, the "Still open" wording, is fixed in `84f74e0b8`.
+
+Only the round-3 commits `1d9b902f6` and `84f74e0b8` need reading.
+
+For win: fixes ready: claude-work/sane-5-6-delete-focus at 84f74e0b8 (from main at 8364b710e)
+
 ## 2026-12-24 23:49 UTC · Job 8, F10: an instrument that comes back, or moves, lets go of its old notes
 
 **Branch:** `claude-work/sane-10-hanging-notes` at `f941eeafa`, from main at `8364b710e`. Two commits: the fix `a76a50cf1` and a repair `f941eeafa` made after the first check.
