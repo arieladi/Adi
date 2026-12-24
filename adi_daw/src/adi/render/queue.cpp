@@ -122,12 +122,15 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
     return tracks;
 }
 
-// A track whose live audio input would reach the file. A MIDI or instrument track's monitoring is not one:
-// offline its clips play, as Live renders them, and no live notes arrive (SC-677).
+// A track whose live input would reach the file. A MIDI or instrument track counts only on Monitor In,
+// where playback hears its input and not its clips. On Auto its clips play, armed or not, and offline
+// no live notes arrive, so the render goes on (SC-677).
 bool inputMonitor(const rows::Track& track) {
     if (track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput) return false;
-    return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && !track.frozen &&
-        track.kind == "audio" && (!track.inputRef || track.inputRef->starts_with("ext:"));
+    if (track.frozen) return false;
+    if (track.kind == "midi" || track.kind == "instrument") return track.monitorMode == 1;
+    return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && track.kind == "audio" &&
+        (!track.inputRef || track.inputRef->starts_with("ext:"));
 }
 
 void appendAdmissionError(Result& result, const std::string& message) {
@@ -600,7 +603,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         }
         if (monitoring) {
             if (hardware) error += " It also";
-            error += " monitors live audio input.";
+            error += midi ? " monitors live MIDI input." : " monitors live audio input.";
         }
     }
     return error;

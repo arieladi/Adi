@@ -9790,6 +9790,7 @@ bool audibleWav(const std::filesystem::path &file) {
 // loadBuiltin, Exclusive Arm on as Live's default), arms the track; New's MIDI tracks monitor on Auto.
 // Offline no live notes arrive and the clips play, so Export, Bounce to New Track and Freeze go on, also
 // after the Arm button is clicked off (which changes only the session's arm, not the stored one).
+// On Monitor In the clips are silent in playback, so the render still refuses there.
 void browserInstrumentRenders(const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     std::string error;
@@ -9828,6 +9829,19 @@ void browserInstrumentRenders(const std::filesystem::path &dir) {
     const std::array main{render::Source{}};
     const auto admission = render::offlineAdmissionError(doc->session().model(), main);
     check(admission.empty(), ("SC-677: Export is not greyed by the MIDI track's monitoring: " + admission).c_str());
+    // On Monitor In playback hears only live notes and leaves the clips silent, so a render still refuses.
+    const auto monitorMode = [&](int mode) {
+        OpRequest monitor;
+        monitor.opType = "track.setMonitorMode";
+        monitor.payload = {{"id", track}, {"mode", mode}};
+        return doc->ops().submit(monitor).ok && doc->synchronise();
+    };
+    const bool monitorIn = monitorMode(1);
+    const auto refusal = render::offlineAdmissionError(doc->session().model(), main);
+    check(monitorIn && refusal.find(" MIDI monitors live MIDI input.") != std::string::npos,
+          ("SC-677: on Monitor In Export is still greyed: " + refusal).c_str());
+    check(monitorMode(2) && render::offlineAdmissionError(doc->session().model(), main).empty(),
+          "SC-677: back on Monitor Auto Export is not greyed");
     const auto exported = exportThroughPage(*doc, dir, "instrument export");
     check(exported.state == render::JobState::Completed && audibleWav(dir / "instrument export.wav"),
           ("SC-677: Export renders the MIDI clip through OneShot: " + exported.error).c_str());
