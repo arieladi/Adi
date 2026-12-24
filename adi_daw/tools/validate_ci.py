@@ -139,9 +139,11 @@ def parse_jobs(path: pathlib.Path) -> dict[str, list[tuple[str, list[str]]]]:
     return jobs
 
 
-# What tells a run which event, or which branch, started it.
-EVENT = re.compile(r"event_name|github\.(?:event|ref|base_ref|head_ref)\b"
-                   r"|GITHUB_(?:EVENT|REF|BASE_REF|HEAD_REF)", re.I)
+# What tells a run which event, or which branch, started it. Each name also
+# stands for the longer ones that begin with it (ref_name, ref_type, event_path).
+EVENT = re.compile(r"event_name|github(?:\.|\[\s*['\"]+)(?:event|ref|base_ref|head_ref|workflow_ref)"
+                   r"|toJSON\(\s*github\s*\)"
+                   r"|GITHUB_(?:EVENT|REF|BASE_REF|HEAD_REF|WORKFLOW_REF)", re.I)
 
 
 def event_asked(text: str) -> list[tuple[int, str]]:
@@ -954,6 +956,15 @@ def main() -> int:
                "      - run: test \"$GITHUB_EVENT_NAME\" = push\n")
     if [n for n, _ in event_asked(planted)] != [12, 13]:
         problems.append(f"check [9] reads its own example wrongly: {event_asked(planted)}")
+    for ask in ("github.ref_name == 'main'", "github.ref_type == 'branch'", "github.ref_protected",
+                "github.event_path", "github.event.action == 'opened'", "github.ref == 'refs/heads/main'",
+                "github.base_ref == ''", "github.head_ref != ''", "github.workflow_ref",
+                "github['ref'] == 'refs/heads/main'", "contains(toJSON(github), 'push')"):
+        if not event_asked(f"jobs:\n  plan:\n  build:\n    steps:\n      - if: {ask}\n"):
+            problems.append(f"check [9] does not see that a step asks {ask!r}")
+    for other in ("github.repository == 'a/b'", "github.sha", "github.token", "toJSON(github.actor)"):
+        if event_asked(f"jobs:\n  plan:\n  build:\n    steps:\n      - if: {other}\n"):
+            problems.append(f"check [9] takes {other!r} for a question about the event")
     for wf in STANDING:
         for number, line in event_asked(wf.read_text(encoding="utf-8")):
             problems.append(f"{wf.name}:{number}: {line!r} asks which event started the run -- a "
