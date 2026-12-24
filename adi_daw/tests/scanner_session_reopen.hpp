@@ -85,6 +85,11 @@ inline void projectHintFallback() {
     scan::Config config;config.executable=media::pathFromUtf8(ADI_CATALOGUE_SCANNER);
     config.registry=scratch.path()/"project-registry.sqlite";
     device::JuceDeviceLoader loader(false);loader.setScanConfig(config);
+    // Both homes of the plug-in are folders the user configured; nothing walks them here.
+    const auto configure=[&](device::JuceDeviceLoader& selected) {
+        for(const auto& module:{original,moduleB})selected.addSearchPath(juce::File(juce::String::fromUTF8(text(module.parent_path()).c_str())));
+    };
+    configure(loader);
     engine::SessionSpec spec;spec.channels=2;spec.sampleRate=48000;spec.maxFrames=64;spec.performanceState=false;
     const auto loads=[&](Store& store,device::JuceDeviceLoader& selected) {
         std::string error;require(selected.hydrateCatalogue(error),error);
@@ -92,6 +97,15 @@ inline void projectHintFallback() {
         require(session.load(store,selected.fn(),spec),"load project with saved hint: "+session.error());
         return session.stats().loaded==1 && session.stats().placeholders==0;
     };
+    {
+        // The same song on a computer that keeps no plug-ins there: a missing plug-in, and its row stays as it was.
+        const auto row=[&]{SQLite::Statement read(first->db(),"SELECT format||'|'||uid||'|'||path_hint FROM plugin_refs");
+            require(read.executeStep(),"read the saved plug-in row");return read.getColumn(0).getString();};
+        const auto before=row();auto elsewhere=config;elsewhere.registry=scratch.path()/"elsewhere.sqlite";
+        std::string error;{const auto registry=PluginRegistry::open(elsewhere.registry,error);require(static_cast<bool>(registry),error);}
+        device::JuceDeviceLoader stranger(false);stranger.setScanConfig(elsewhere);
+        require(!loads(*first,stranger) && stranger.stats().notFound==1 && row()==before,"a path outside the plug-in folders leaves a placeholder and the saved row");
+    }
     require(loads(*first,loader) && fs::exists(config.registry),"first project should create a registry through its VST3 hint");
     // SC-324: the second project names the same plug-in at a path this machine does not have; the one
     // installed at the first path is it, found by name and class ID.
@@ -103,11 +117,11 @@ inline void projectHintFallback() {
     require(loader.stats().scans==0,"saved-hint project open should not walk roots");
     config.registry=scratch.path()/"empty-registry.sqlite";
     std::string error;{auto registry=PluginRegistry::open(config.registry,error);require(static_cast<bool>(registry),error);}
-    device::JuceDeviceLoader strict(false);strict.setScanConfig(config);
+    device::JuceDeviceLoader strict(false);strict.setScanConfig(config);configure(strict);
     const auto empty=strict.discover(device::DiscoveryMode::CacheOnly);
     require(empty && empty->outcome==device::DiscoveryOutcome::Published,"explicit empty CacheOnly");
     require(!loads(*second,strict) && strict.stats().scans==0,"explicit CacheOnly must stay scan-free with an installed module hint");
-    device::JuceDeviceLoader ordinary(false);ordinary.setScanConfig(config);
+    device::JuceDeviceLoader ordinary(false);ordinary.setScanConfig(config);configure(ordinary);
     require(loads(*second,ordinary) && ordinary.stats().scans==0,"a valid empty registry must allow an ordinary saved hint");
 }
 inline Json formatCase(const std::string& format) {
@@ -130,6 +144,7 @@ inline Json formatCase(const std::string& format) {
         const auto original=media::pathFromUtf8(ADI_CATALOGUE_FIXTURE);module=scratch.path()/"modules"/original.filename();
         fs::copy(original,module,fs::copy_options::recursive);
     }
+    const juce::File modules(juce::String::fromUTF8(text(module.parent_path()).c_str()));
     rows::PluginRef ref;ref.format=format;std::string error;
     if(format=="clap") {
         auto scanner=scan::Scanner::open(config,error);require(static_cast<bool>(scanner),error);
@@ -150,7 +165,7 @@ inline Json formatCase(const std::string& format) {
     engine::SessionSpec spec;spec.channels=2;spec.sampleRate=48000;spec.maxFrames=64;spec.performanceState=false;
     std::vector<std::uint8_t> saved;std::string stateHash;double savedDrive=0,savedPatch=0;
     {
-        device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        device::JuceDeviceLoader loader;loader.setScanConfig(config);loader.addSearchPath(modules);
         require(loader.hydrateCatalogue(error),"initial hydration: "+error);
         engine::Session session;session.graph().setFadeFrames(0);
         require(session.load(*store,loader.fn(),spec),"initial Session: "+session.error());
@@ -187,7 +202,7 @@ inline Json formatCase(const std::string& format) {
     require(!fs::exists(config.executable),"helper unexpectedly present");
     store=Store::open(project,storeError);require(static_cast<bool>(store) && !store->readOnly(),"reopen persisted project");
     {
-        device::JuceDeviceLoader fresh;fresh.setScanConfig(config);require(fresh.hydrateCatalogue(error),"fresh cached hydration: "+error);
+        device::JuceDeviceLoader fresh;fresh.setScanConfig(config);fresh.addSearchPath(modules);require(fresh.hydrateCatalogue(error),"fresh cached hydration: "+error);
         require(fresh.stats().requests==0 && fresh.stats().scans==0 && fresh.clap().libraryCount()==0,"hydration performed runtime work");
         engine::Session session;session.graph().setFadeFrames(0);
         require(session.load(*store,fresh.fn(),spec),"reopened Session: "+session.error());

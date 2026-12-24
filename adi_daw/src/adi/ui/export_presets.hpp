@@ -7,6 +7,7 @@
 // is the song's and is not kept. No JUCE: the page uses it and the tests read and write it.
 #pragma once
 #include "adi/ui/export_choices.hpp"
+#include "adi/json_reader.hpp"
 #include <nlohmann/json.hpp>
 #include <map>
 #include <optional>
@@ -129,7 +130,7 @@ class ExportPresets {
         if (text.empty())
             return;
         try {
-            const auto file = nlohmann::json::parse(text);
+            const auto file = json_reader::parse(text);
             if (file.is_object() && file.contains("presets") && file.at("presets").is_object())
                 for (const auto &[name, preset] : file.at("presets").items())
                     presets_[name] = preset;

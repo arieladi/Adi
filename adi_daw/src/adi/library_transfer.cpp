@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/library_transfer.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/clip_image.hpp"
@@ -259,8 +260,7 @@ Item capture(Store &store, Id track, std::optional<Id> clip) {
                 }
                 if (row.at("stream_role").get<std::string>().starts_with("sample:")) {
                     const auto &bytes = item.states.at(hash);
-                    const auto *first = reinterpret_cast<const std::uint8_t *>(bytes.data());
-                    const auto state = Payload::from_cbor(first, first + bytes.size());
+                    const auto state = json_reader::fromCbor(bytes);
                     const auto sample = device::inspectBuiltinSample(state);
                     if (sample.empty || sample.mediaHash.empty())
                         continue;

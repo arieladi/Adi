@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/rack_presets.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include "adi/panel_axes.hpp"
@@ -364,8 +365,7 @@ bool hasFilterLowCut(const Preset &preset) {
     if (preset.parameters.contains("43")) return true;
     const auto state = preset.state.find("state");
     if (state == preset.state.end()) return false;
-    const auto *data = reinterpret_cast<const std::uint8_t *>(state->second.data());
-    return Json::from_cbor(data, data + state->second.size()).at("params").contains("43");
+    return json_reader::fromCbor(state->second).at("params").contains("43");
 }
 
 Preset captureChain(const Store &store, const rows::Model &model, std::int64_t rack, std::optional<std::int64_t> chain,
@@ -524,7 +524,7 @@ static Json readDocument(const fs::path &file) {
         throw std::runtime_error("The device preset file is too large to open");
     stream.seekg(0);
     try {
-        return Json::parse(stream);
+        return json_reader::parse(json_reader::readAll(stream));
     } catch (const Json::exception &error) {
         throw std::runtime_error(std::string("Invalid ADI device preset: ") + error.what());
     }

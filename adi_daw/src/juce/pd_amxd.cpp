@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "adi/json_reader.hpp"
 #include "juce/pd_amxd.hpp"
 
 #include <nlohmann/json.hpp>
@@ -538,7 +539,7 @@ AmxdTranslation translateMaxPatcher(std::string_view text, AmxdKind kind) {
         out.error = "only audio effects are translated in this step";
         return out;
     }
-    const json doc = json::parse(text, nullptr, false);
+    const json doc = json_reader::parseOrDiscard(text);
     if (doc.is_discarded() || !doc.is_object() || !doc.contains("patcher") || !doc["patcher"].is_object()) {
         out.error = "the patcher is not readable JSON";
         return out;

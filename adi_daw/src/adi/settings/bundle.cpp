@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/settings/bundle.hpp"
+#include "adi/json_reader.hpp"
 
 #include "adi/media/zip_writer.hpp"
 
@@ -302,7 +303,7 @@ BundleReport importBundle(const std::filesystem::path& zipFile, AppSettings& tar
     if (!zip.ok()) { rep.why = "not a readable bundle: " + zipFile.string(); return rep; }
 
     const auto parse = [](const std::optional<std::string>& text) {
-        return text ? Value::parse(*text, nullptr, false) : Value(Value::value_t::discarded);
+        return text ? json_reader::parseOrDiscard(*text) : Value(Value::value_t::discarded);
     };
     const Value manifest = parse(zip.read("manifest.json"));
     if (!manifest.is_object() || !manifest.contains("kind") ||

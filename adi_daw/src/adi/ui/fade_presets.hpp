@@ -7,6 +7,7 @@
 // No JUCE: the editor uses it and the tests read and write it.
 #pragma once
 #include "adi/clip_fade_shapes.hpp"
+#include "adi/json_reader.hpp"
 #include <nlohmann/json.hpp>
 #include <cmath>
 #include <map>
@@ -59,7 +60,7 @@ class FadePresets {
         if (text.empty())
             return;
         try {
-            const auto file = nlohmann::json::parse(text);
+            const auto file = json_reader::parse(text);
             if (!file.is_object() || !file.contains("version") || !file.at("version").is_number_integer() ||
                 file.at("version").get<int>() != kVersion) {
                 unreadable_ = true;

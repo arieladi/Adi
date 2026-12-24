@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/freeze_groups.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/freeze_state.hpp"
 
 #include "adi/ops.hpp"
@@ -480,8 +481,7 @@ std::vector<std::byte> encodePayload(const Payload& p) {
 std::optional<Payload> decodeFromLog(std::span<const std::byte> cbor, std::string& err) {
     try {
         // allow_exceptions=false would hide the reason; we want it in `err`.
-        const auto* p = reinterpret_cast<const std::uint8_t*>(cbor.data());
-        return Payload::from_cbor(std::vector<std::uint8_t>(p, p + cbor.size()));
+        return json_reader::fromCbor(cbor);
     } catch (const std::exception& e) {
         err = e.what();
         return std::nullopt;

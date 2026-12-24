@@ -214,6 +214,8 @@ void strictState() {
     const auto state=d->saveState("state");auto payload=Payload::from_cbor(state);
     check(payload["params"].size()==730&&payload["encoding"]=="physical-float","state carries all physical values only");
     check(!d->loadState("other",state)&&d->saveState("other").empty(),"state roles strict");
+    check(!d->loadState("state",std::vector<std::uint8_t>(400000,std::uint8_t{0x81})) && d->saveState("state")==state,
+          "state nested without end is refused and changes nothing");
     check(!d->setParam("013",device::ParamValue::fromNormalized(.5))&&
           !set(*d,13,std::numeric_limits<double>::quiet_NaN())&&!set(*d,13,1.01),"invalid IDs and normalized values rejected");
     for(const char* fault:{"missing","unknown","badtype","nan","range","enum","uid","version","encoding"}) {

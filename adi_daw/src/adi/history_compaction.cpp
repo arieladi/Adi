@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/history_compaction.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/digest.hpp"
@@ -114,7 +115,7 @@ Payload checkpointLoopRange(SQLite::Database &db) {
     if (!row.executeStep())
         return {};
     try {
-        const auto value = Payload::parse(row.getColumn(0).getString());
+        const auto value = json_reader::parse(row.getColumn(0).getString());
         const auto start = detail::signedInteger(value.at("start"));
         const auto end = detail::signedInteger(value.at("end"));
         if (value.at("on").is_boolean() && start >= 0 && end > start)

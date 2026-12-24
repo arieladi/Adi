@@ -5,6 +5,7 @@
 #include "spectrum_slope.hpp"
 #include "stack_model.hpp"
 #include "adi/store.hpp"
+#include "adi/json_reader.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <cmath>
@@ -30,7 +31,7 @@ const ViewStateStore::StackPins &ViewStateStore::stackPins() const {
     try {
         SQLite::Statement q(store_.db(), "SELECT value FROM ui_view WHERE scope_kind='project' AND scope_id IS NULL AND key='mixview.stack.pins'");
         if (!q.executeStep()) return pins;
-        const auto j = nlohmann::json::parse(q.getColumn(0).getString());
+        const auto j = json_reader::parse(q.getColumn(0).getString());
         if (!j.is_array()) return pins;
         std::set<std::int64_t> ordered;
         for (const auto &id : j) {
@@ -79,7 +80,7 @@ FloatingState ViewStateStore::loadFloating(const std::string& key) const {
     q.bind(1,"floating."+key);
     if(!q.executeStep()) return s;
     try {
-        const auto j=nlohmann::json::parse(q.getColumn(0).getString());
+        const auto j=json_reader::parse(q.getColumn(0).getString());
         s.monitor=j.at("monitor").get<std::string>();s.x=j.at("x");s.y=j.at("y");s.width=j.at("width");s.height=j.at("height");s.open=j.at("open");
         if(const auto a=j.find("area");a!=j.end()&&a->is_array()&&a->size()==4)
             {s.areaX=a->at(0);s.areaY=a->at(1);s.areaWidth=a->at(2);s.areaHeight=a->at(3);}
@@ -107,7 +108,7 @@ WindowState ViewStateStore::load(const std::string &window, DesktopDefaults defa
     if (!query.executeStep())
         return state;
     try {
-        const auto j = nlohmann::json::parse(query.getColumn(0).getString());
+        const auto j = json_reader::parse(query.getColumn(0).getString());
         if (j.at("version") != 1)
             return state;
         const auto &slots = j.at("panels");
