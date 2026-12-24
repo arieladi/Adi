@@ -959,6 +959,15 @@ int runAll() {
     return g_failures ? 1 : 0;
 }
 
+// The history of a stranger's song is read back through the same decoder.
+void testDeepPayloadIsRefused() {
+    for (const auto opener : {std::byte{0x81}, std::byte{0x9F}, std::byte{0x5F}, std::byte{0x7F}}) {
+        std::string error;
+        const std::vector<std::byte> nested(400000, opener);
+        check(!decodeFromLog(nested, error) && !error.empty(), "a payload nested without end is refused with a reason");
+    }
+}
+
 int main() {
     // Unbuffered, so the last line before a crash survives. On Windows a
     // crashing test binary loses its whole block-buffered stdout, and the
@@ -970,6 +979,7 @@ int main() {
     // Uncaught, that is abort() -- on Windows a modal dialog that blocks the
     // run rather than reporting it. Catch it and say what is wrong.
     try {
+        testDeepPayloadIsRefused();
         return runAll();
     } catch (const std::exception& e) {
         std::printf("\nFAILED -- exception escaped: %s\n", e.what());

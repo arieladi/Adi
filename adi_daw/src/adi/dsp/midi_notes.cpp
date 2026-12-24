@@ -2,6 +2,7 @@
 // Native kernels from c130f0e70. Only the graph's NoteOutput owns the route;
 // an attack keeps its output identities until its own release.
 #include "adi/dsp/midi_notes.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/engine/scale_timeline.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/textproj.hpp"
@@ -982,7 +983,7 @@ bool MidiNotes::loadState(const std::string &role, const std::vector<std::uint8_
     if (role != "component" || bytes.size() > 65536)
         return false;
     try {
-        const auto j = nlohmann::json::from_cbor(bytes);
+        const auto j = json_reader::fromCbor(bytes);
         if (j.at("version") != 1 || j.at("uid") != identity_.uid)
             return false;
         std::array<double, 64> pending{};

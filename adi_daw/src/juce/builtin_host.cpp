@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "juce/builtin_host.hpp"
 #include "adi/dsp/midi_notes.hpp"
+#include "adi/json_reader.hpp"
 #include "juce/builtin_values.hpp"
 #include "juce/mix_function_host.hpp"
 #include "adi/builtin_catalog.hpp"
@@ -750,7 +751,7 @@ public:
         if(role!="state") {
             try {
                 if(bytes.size()>40u*1024u*1024u)return false;
-                const auto value=Payload::from_cbor(bytes);const auto metadata=inspectBuiltinSample(value);
+                const auto value=json_reader::fromCbor(bytes);const auto metadata=inspectBuiltinSample(value);
                 if(metadata.uid!=info_.uid || role!="sample:"+std::to_string(metadata.slot) || !samples_.has(metadata.slot))return false;
                 const double rate=prepared_?rate_:(metadata.empty || !value.contains("derived")?48000:value.at("derived").at("rate").get<double>());
                 auto prepared=restoreBuiltinSample(value,rate);
@@ -761,7 +762,7 @@ public:
             }catch(const std::exception&){return false;}
         }
         try {
-            auto value=Payload::from_cbor(bytes);
+            auto value=json_reader::fromCbor(bytes);
             // Compared as strings on purpose: json against std::string is ambiguous on
             // MSVC 14.51 once <string_view>'s rewritten operator== is a candidate (C2666).
             const auto& uid=value.at("uid");

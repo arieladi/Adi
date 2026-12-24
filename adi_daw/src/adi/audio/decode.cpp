@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/audio/decode.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/audio/pcm_stream.hpp"
 
 #include "adi/appdata.hpp"
@@ -573,7 +574,7 @@ void DecodeCache::loadIndex() {
     // The index is a hint (sizes and last use); the files are the truth.
     std::ifstream in(folder_ / "index.json", std::ios::binary);
     if (in) {
-        const auto index = nlohmann::json::parse(in, nullptr, false);
+        const auto index = json_reader::parseOrDiscard(json_reader::readAll(in));
         if (index.is_object() && index.contains("entries") && index["entries"].is_object()) {
             const auto& entries = index["entries"];
             for (const auto& [hash, e] : entries.items()) {

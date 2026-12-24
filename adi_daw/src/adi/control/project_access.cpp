@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/control/project_access.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/store.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -14,7 +15,7 @@ std::optional<Tier> readProjectAgentTier(const Store& store) {
     SQLite::Statement row(const_cast<SQLite::Database&>(store.db()),
                           "SELECT value FROM session_state WHERE key='agent.tier'");
     if (!row.executeStep()) return std::nullopt;
-    const auto value = Json::parse(row.getColumn(0).getString(), nullptr, false);
+    const auto value = json_reader::parseOrDiscard(row.getColumn(0).getString());
     if (!value.is_string()) return Tier::Observe;
     return tierFromString(value.get_ref<const std::string&>()).value_or(Tier::Observe);
 }

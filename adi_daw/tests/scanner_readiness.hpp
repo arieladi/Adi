@@ -55,6 +55,7 @@ inline bool scannerReadinessContracts() {
         const auto found=scanner->probe("clap",bundle);scanner.reset();
         const auto stored=scan::readCatalogue(config.registry,error);
         device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        loader.addSearchPath(juce::File(juce::String::fromUTF8(text(bundle.parent_path()).c_str())));
         const auto discovered=readPids(pidFile);
         const bool hydrated=loader.hydrateCatalogue(error);
         if(!mark(Phase::Discovered,found.state==scan::State::Ready && found.plugins.size()==1 && stored && stored->pluginCount==1 &&

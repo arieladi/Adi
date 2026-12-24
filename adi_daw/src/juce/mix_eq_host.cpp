@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "mix_eq_host.hpp"
 #include "adi/mix_functions.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/ops.hpp"
 #include <algorithm>
 #include <array>
@@ -324,7 +325,7 @@ public:
     bool loadState(const std::string& role,const std::vector<std::uint8_t>& bytes) override {
         if(role!="state"||bytes.size()>1024*1024)return false;
         try {
-            auto state=Payload::from_cbor(bytes);
+            auto state=json_reader::fromCbor(bytes);
             if(!state.at("version").is_number_integer()||state.at("version")!=1||
                state.at("uid")!=identity_.uid||state.at("encoding")!="physical-float"||
                !state.at("params").is_object()||state.at("params").size()!=count)return false;

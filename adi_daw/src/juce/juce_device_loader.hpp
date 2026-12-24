@@ -12,6 +12,9 @@
 //     Discovery at an unknown VST3 path_hint contributes its descriptions to
 //     that catalogue. CLAP uses path_hint to choose between copies of one id.
 //     An ordinary open can probe one installed saved hint after a catalogue miss.
+//     The hint is a stranger's text: it is touched, probed or loaded only through
+//     scan::usablePluginHint, when it really lies in one of the plug-in folders.
+//     A module the catalogue names passes the same guard at every load.
 //     Explicit CacheOnly prohibits that probe. Legacy root discovery is retained
 //     for a fresh loader with no registry or a validated v1/v2 schema.
 //   * **An instance that did not load is NOT returned.** Both hosts hand back a
@@ -35,9 +38,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -193,12 +198,22 @@ private:
     std::unique_ptr<DeviceInstance> makeVst3(const engine::DeviceRequest& rq, std::string& err,
                                             const Vst3ClassLookup& localVst3);
     std::unique_ptr<DeviceInstance> makeClap(const engine::DeviceRequest& rq, std::string& err);
+    /// Where a saved plug-in path really ends, when that is inside a folder the user configured or, for a
+    /// loader made with them, a standard folder. A folder of either format counts for both.
+    std::optional<std::filesystem::path> usableHint(const std::string& hint) const;
+    std::vector<std::string> pluginFolders() const;
+    /// The same for a module the catalogue names, which an older ADI may have put there through a saved path:
+    /// also one that a scan of those folders comes to through a link in them.
+    std::optional<std::filesystem::path> usableModule(const std::string& path);
+    void trustScan(const DiscoveryCatalogue& found);
 
     Vst3Host vst3_;
     ClapHost clap_;
     std::unique_ptr<juce::KnownPluginList> known_ = std::make_unique<juce::KnownPluginList>();
     std::vector<ClapPluginRef> clapCatalogue_;
     std::shared_ptr<const PluginSearchPaths> searchPaths_ = std::make_shared<PluginSearchPaths>();
+    std::optional<std::set<std::string>> scannedModules_; ///< what a walk of the present folders comes to
+    bool standardFolders_ = false;
     bool scanned_ = false;
     bool hydrationAttempted_ = false;
     bool cacheOnly_ = false;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/cue_settings.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/store.hpp"
 #include "adi/track_audio_output.hpp"
 #include <charconv>
@@ -112,7 +113,7 @@ CueSettings readCueSettings(const Store& store) {
     SQLite::Statement q(const_cast<SQLite::Database&>(store.db()),"SELECT value FROM session_state WHERE key='cue.controls'");
     if(!q.executeStep())return s;
     try {
-        const auto p=Payload::parse(q.getColumn(0).getString());
+        const auto p=json_reader::parse(q.getColumn(0).getString());
         s.cueMode=p.at("cue").get<bool>();s.soloInPlace=p.at("sip").get<bool>();
         if (!readOutput(p, "output_ref", "first", s.firstOutputChannel, s.monoOutput)) return defaults;
         if (p.contains("main_output_ref") || p.contains("main_first")) {

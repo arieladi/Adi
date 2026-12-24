@@ -28,6 +28,7 @@ bool catalogueContracts() {
 
     adi::device::JuceDeviceLoader loader;
     loader.setScanConfig(config);
+    loader.addSearchPath(juce::File(ADI_CATALOGUE_FIXTURE).getParentDirectory());
     juce::KnownPluginList fixtureTypes;
     const auto discovery = loader.vst3().scanFile(ADI_CATALOGUE_FIXTURE, fixtureTypes, config);
     const auto descriptions = fixtureTypes.getTypes();
@@ -98,13 +99,18 @@ bool persistentCatalogueContracts() {
     adi::rows::PluginRef vstRef;vstRef.format="vst3";vstRef.uid=adi::device::identityOf(description).uid;
     vstRef.pathHint=description.fileOrIdentifier.toStdString();
     adi::rows::PluginRef clapRef;clapRef.format="clap";clapRef.uid="org.adi.catalogue.runtime";clapRef.pathHint=clapCanonical;
+    // The catalogue answers for modules in the user's own folders.
+    const auto configure=[&](adi::device::JuceDeviceLoader& loader) {
+        for(const auto& module:{adi::media::pathFromUtf8(vstPath),clapPath})
+            loader.addSearchPath(juce::File(juce::String::fromUTF8(text(module.parent_path()).c_str())));
+    };
     const auto load=[](adi::device::JuceDeviceLoader& loader,const adi::rows::PluginRef& ref){
         adi::engine::DeviceRequest request;request.ref=&ref;std::string message;
         auto instance=loader.fn()(request,message);
         return instance && instance->loaded() && instance->identity().uid==ref.uid;
     };
     for(unsigned round=0;round<2;++round) {
-        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);configure(loader);
         if(!check(load(loader,vstRef) && load(loader,clapRef) && loader.stats().scans==0 && loader.stats().catalogueReads==1,
             "fresh loader/reopen instantiates real VST3 and CLAP from cache with helper absent"))return false;
         auto noHint=vstRef;noHint.pathHint.clear();
@@ -165,7 +171,7 @@ bool persistentCatalogueContracts() {
 #endif
         auto projected=description;projected.fileOrIdentifier=juce::File(juce::String::fromUTF8(text(alias).c_str())).getFullPathName();
         auto ref=vstRef;ref.uid=projected.createIdentifierString().toStdString();ref.pathHint=projected.fileOrIdentifier.toStdString();
-        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);configure(loader);
         if(!check(load(loader,ref) && loader.stats().scans==0,"same canonical module projects saved alias spelling without rewriting its exact VST3 UID"))return false;
         if(!ec)fs::remove(link);
     }
@@ -176,14 +182,14 @@ bool persistentCatalogueContracts() {
     const auto replacePacket=[&](const std::string& value){SQLite::Statement update(db,"UPDATE plugin_scan_cache SET packet=? WHERE format='vst3'");update.bind(1,value);update.exec();};
     replacePacket(*malformed);
     {
-        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);configure(loader);
         if(!check(!loader.hydrateCatalogue(error) && loader.knownPlugins().empty() && !load(loader,clapRef) && loader.clap().libraryCount()==0,
             "bad later VST3 XML prevents partial publication and fails closed even for earlier staged CLAP metadata"))return false;
     }
     replacePacket(*vstPacket);
     registry->blockScan("vst3",vstPath,"manual fixture block",124,error);
     {
-        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);configure(loader);
         if(!check(loader.hydrateCatalogue(error) && !load(loader,vstRef) && load(loader,clapRef),
             "fresh hydration excludes quarantined VST3 while healthy CLAP still loads"))return false;
     }
@@ -192,7 +198,7 @@ bool persistentCatalogueContracts() {
     ticket=registry->beginScan("clap",clapCanonical,125,error);
     if(!ticket || !registry->finishFailedScan(*ticket,clapModule->stamp,adi::ScanFailureKind::Rejected,"negative fixture",126,error))return false;
     {
-        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);configure(loader);
         if(!check(loader.hydrateCatalogue(error) && !load(loader,clapRef) && load(loader,vstRef) && registry->scanBlocks(error)->empty(),
             "negative CLAP metadata is excluded without quarantine or damaging healthy VST3 hydration"))return false;
     }
@@ -227,6 +233,7 @@ bool legacyCatalogueContracts() {
         }
         const auto before=read(config.registry);
         adi::device::JuceDeviceLoader loader;loader.setScanConfig(config);
+        loader.addSearchPath(juce::File(ADI_CATALOGUE_FIXTURE).getParentDirectory());
         // Same explicit owner boundary called by GUI and CLI before project open.
         if(explicitHydration && !check(loader.hydrateCatalogue(error) && error.empty() &&
             read(config.registry)==before && loader.knownPlugins().empty(),"project-open hydration recognizes genuine legacy schema without migration"))return false;

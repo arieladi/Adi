@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/automation_lanes.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/auto_filter_scale.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/row_ids.hpp"
@@ -47,7 +48,7 @@ bool needsModeMarker(SQLite::Database& db) {
         const auto* begin = static_cast<const std::uint8_t*>(data.getBlob());
         if (!begin || !data.getBytes()) continue;
         try {
-            const auto state = Payload::from_cbor(begin, begin + data.getBytes());
+            const auto state = json_reader::fromCbor(std::span(begin, static_cast<std::size_t>(data.getBytes())));
             const auto& params = state.at("params");
             if (!params.contains("43")) continue;
             if ((!type && params.value("1", 0.) >= .95) ||

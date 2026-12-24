@@ -2,6 +2,7 @@
 #include "juce/net_plugin_server.hpp"
 
 #include "adi/audio/io_audit.hpp"
+#include "adi/json_reader.hpp"
 #include "juce/audiogridder_transport.hpp"
 #include "juce/net_plugin_socket.hpp"
 
@@ -145,7 +146,7 @@ public:
             const std::string_view value(data, size);
             if (value.starts_with("INFO=")) {
                 packetCheck(!found && value.size() > 5);
-                auto json = nlohmann::json::parse(value.substr(5), nullptr, false);
+                auto json = json_reader::parseOrDiscard(value.substr(5));
                 packetCheck(json.is_object());
                 found = std::move(json);
             }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "adi/json_reader.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "ui_shell.hpp"
@@ -160,12 +161,14 @@ AppCommands::AppCommands(settings::AppSettings &settings) : settings_(settings) 
     if (const auto directory = settings_.file().parent_path().u8string(); !directory.empty()) {
         recentProjectsFile_ = juce::File(juce::String::fromUTF8(reinterpret_cast<const char *>(directory.c_str())))
                                   .getChildFile("recent-projects.json");
-        const auto recent = juce::JSON::parse(recentProjectsFile_);
-        if (const auto *paths = recent.getArray()) {
-            for (int i = std::min(paths->size(), kRecentProjectLimit); i > 0; --i) {
-                const auto &value = (*paths)[i - 1];
-                const auto path = value.toString();
-                if (value.isString() && juce::File::isAbsolutePath(path))
+        const auto recent = json_reader::parseOrDiscard(recentProjectsFile_.loadFileAsString().toStdString());
+        if (recent.is_array()) {
+            for (auto i = std::min(recent.size(), static_cast<std::size_t>(kRecentProjectLimit)); i > 0; --i) {
+                const auto &value = recent[i - 1];
+                if (!value.is_string())
+                    continue;
+                const auto path = juce::String::fromUTF8(value.get_ref<const std::string &>().c_str());
+                if (juce::File::isAbsolutePath(path))
                     recentProjects_.addFile(juce::File(path));
             }
         }

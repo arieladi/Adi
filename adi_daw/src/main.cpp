@@ -6,6 +6,7 @@
 // needs any of those, the layering in ADR-0010 has gone wrong.
 
 #include "adi/blob.hpp"
+#include "adi/json_reader.hpp"
 #include "adi/changeset.hpp"
 #include "adi/check.hpp"
 #include "adi/control/headless_project.hpp"
@@ -310,7 +311,7 @@ int cmdPropose(const char* file, const char* changesetPath, bool doApply) {
         return 1;
     }
     const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    const Payload json = Payload::parse(text, nullptr, /*allow_exceptions=*/false);
+    const Payload json = json_reader::parseOrDiscard(text, 64);
     if (json.is_discarded()) {
         std::fprintf(stderr, "propose: %s is not valid JSON\n", changesetPath);
         return 1;
