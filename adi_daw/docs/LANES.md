@@ -10,7 +10,7 @@ waits.** The window's needs table heads the engine lane's queue, a seat without 
 pushes and logs, and win merges whenever the lanes push. **Since 5 November** the order of work
 after the needs table is the milestones of `docs/PLAN.md` §2 (M0 to M7, Track C alongside, then
 P2 by priority); the brief's phases stay the scope map, and where their order differs the
-milestones win (BUILD-BRIEF §6.0).
+milestones win (BUILD-BRIEF §6.0). *[24 December: the order of the work is `docs/ROAD.md` (ADR-0318 d15).]*
 
 ## 1. The lanes
 
