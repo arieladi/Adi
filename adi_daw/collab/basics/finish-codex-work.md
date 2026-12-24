@@ -432,3 +432,9 @@ Real branch window on the staged song with two hats. Choose Instruments, then Au
 Warnings as errors with the device tier on. All 27 GUI tests, five native export tests and the native window smoke test passed on adfa1cd0f. I did not run a build without that tier.
 
 For win: codex-work/effect-folders at adfa1cd0f is ready
+
+## Missing device warning with the tier off and drum layer checks · Codex work seat · 24 December 2026
+
+SC-147 follow-up on codex-work/effect-folders at adfa1cd0f. Built the same commit with warnings as errors and the device tier off. All 180 Browser checks passed. In a plain song I chose Instruments and then Audio Effects. With seven closed folders the status bar correctly said the build leaves out the device tier. Utilities opened with Audio Effect Rack available and Utility dimmed. Double-clicking Utility gave the reason by name and left the track empty. This covers both settings of the build switch.
+
+SC-309 follow-up to the two-hat walk. On main 8364b710e all 70 focused drum checks passed, including the simulated Alt-drop of two Browser files and the Alt-drag of a pad onto a pad. The sample slot and document tests also covered layering, Undo and Redo. These checks exercise ADI's current rule. The physical drag with Alt held at release and the exact mapping behaviour in Live 12 remain unverified.
