@@ -4,6 +4,60 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 16:26 UTC · Job 8, F9: a loop edit while playing re-strikes held notes
+
+**Branch:** `claude-work/sane-9-loop-change-held-notes` at `d649c085d`, from main at `8364b710e`. Two commits: the fix `9fcdc7f52`, and my DEFERRED note `d649c085d` after the check.
+
+**Verdict on the finding:** right as written. `projectLoop` is now at `session.cpp:4935-4941`.
+- An authored loop edit called `Transport::loop()`, which raised the revision, set the stream to 0 and cleared the wrap.
+- `scheduleArrangement` (`midi_clips.cpp:702`) then flushed and chased the notes again. With Chase off the note stayed silent.
+- `delayLeadIn` (`clip_playback.cpp:262`) gave the full stretcher delay, so a Complex clip went silent.
+- Your warning was right: `retimeLoop` alone is not enough when Loop goes off after a wrap. The fix keeps the laps played before the edit.
+
+**Tests through the user's path:** the window's edit (`ui::setLoop`), committed with OpJournal and `Session::refresh`, as the document's `synchronise` does for transport ops. The checker confirmed that path, and a probe through a real ProjectDocument agreed.
+- `loopEditKeepsHeldNotes` (`tests/test_midi_clips.cpp`, mode loop-edit) covers four cases, each with Chase on and off: Loop on; Loop off 576 samples after a wrap; the brace moved; the brace moved after a wrap. It checks that the held note is neither released nor struck again. 18 checks.
+- `loopEditKeepsWarpReader` (`tests/test_clip_playback.cpp`, mode loop-edit-warp) runs the same edits on a Complex clip with a 2048-sample delay and compares the output sample for sample with a run without the edit.
+- `authoredLoopEdits` (`tests/test_transport.cpp`) is a unit test of the delayed readers across six edit scripts. It is not on the user's path.
+
+**Fix:**
+- `src/adi/engine/session.cpp:4940`: `projectLoop` calls the new `Transport::editLoop`.
+- `src/adi/engine/transport.cpp:45-63`: while playing, `editLoop` keeps the revision and the stream, and keeps the laps played before it (`TransportLaps`, `sampleBehind`, the `delayedSample` floor, `delayedContiguousFrames`). Stopped, it is `loop()` as before.
+- `src/adi/engine/clip_playback.cpp:262-272`: `delayLeadIn` uses `historyFrames`, and the contiguous read uses `delayedContiguousFrames`.
+- `docs/ENGINE-LINK-PLAYBACK.md:50-52`: an authored loop edit while playing keeps transport identity.
+- `tests/test_render_slices.cpp`: its old check asserted the restart; it now asserts that the revision and history are kept.
+
+**Fails without:**
+- session.cpp reverted: 8 of 18 MIDI checks and 4 of 8 Complex checks fail.
+- clip_playback.cpp reverted alone: the 2 after-wrap Complex cases fail.
+- The prior-laps branch disabled: 10 transport failures, plus the 2 Complex after-wrap cases.
+- The history floor removed: 1 transport failure.
+
+**Register:** SC-685, last row of round 2's "Transport, keys and navigation" (after SC-374). Grade B, midi, wave 2. "Wrong · Fixed on the branch", with the three tests named.
+
+**Left undone** (in the row):
+- A hosted plug-in's clock (`graph.cpp:2189`) and device automation (`param_automation.cpp:122`) still split their block at the current loop only. So in the first block after Loop goes off just after a wrap, they can run past the old loop end for part of that block. Before this branch they were told a time before the brace instead.
+- Only one set of earlier laps is kept. Two edits that each follow a wrap within one delay make the delayed reader silent for the rest of that delay, never wrong.
+- Recording is unchanged: a take still ends on a loop change (F7 now refuses those commands during a take).
+
+**New faults:** none.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI and 38 suites, among them the transport, midi-clips, clip-playback, render-slices, session, warp, link, CLAP, automation, recording, ui_shell and ui_document suites.
+
+**Ran:**
+- The 6 touched suites pass after the final code.
+- 32 more passed before the last change, which only moved a struct to namespace scope and renamed a parameter. ADI rebuilt clean after it.
+- The checker ran the touched suites and 20 neighbours, on the final code, all passing.
+- Validators pass, also after my commit.
+
+**Not run:** adi_ui_shell_tests after the last change; a full ninja; a real audio device; macOS, Windows and clang builds. The code was written with the clang, Apple clang and MSVC lessons in mind, and the checker read it for them.
+
+**Second check** (a separate agent): passed.
+- Its probe through a real ProjectDocument showed the revision kept across Loop on and across Loop off after a wrap, and still raised when stopped.
+- It noted that the `delayLeadIn` hunk has no test of its own: in the forgotten window the reader is silent either way, so the hunk is for consistency.
+- It noted that DEFERRED DF-E29 (b) still called an authored loop edit a restart. That is fixed in `d649c085d`.
+
+For win: fixes ready: claude-work/sane-9-loop-change-held-notes at d649c085d (from main at 8364b710e)
+
 ## 2026-12-24 16:26 UTC · Job 8, F7: Loop, Punch or the brace end a take
 
 **Branch:** `claude-work/sane-7-take-transport-guard` at `da33ff1dd`, from main at `8364b710e`. Two commits: the fix `1d6120aab`, and my wording commit `da33ff1dd` after the check.
