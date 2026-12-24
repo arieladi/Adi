@@ -206,6 +206,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     // be, without waiting for its quiet interval: what Undo, Redo and the Undo History do first, so the
     // step they undo is the one the user sees last (DF-W29). A held drag (Begin with no End) stays.
     bool settleParameters();
+    // The window ends its own held turns, mapped MIDI controls, before the document lands what is held or saves
+    // (`landHeldEdits`), so the next message of the same control starts a new turn.
+    std::function<void()> endWindowTurns;
     // Installed by the audio device owner before attaching its callback. Evaluated on the
     // message thread when the driver supplies the granted size to prepare.
     void configureGraphWorkers(std::function<std::uint32_t(std::int32_t)> count,
@@ -594,6 +597,8 @@ class ProjectDocument final : public engine::BlockProcessor {
                                 engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle,
                                 std::span<const std::int64_t> removal = {});
     bool settlePluginEditors();
+    // What is still held on a device ends now, at the value it is heard at.
+    bool landHeldEdits();
     std::unique_ptr<device::DeviceInstance> clonePluginEditorDevice(std::int64_t deviceId, std::string &error);
     bool saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState>);
     bool recoverOpenPluginEditorStates();

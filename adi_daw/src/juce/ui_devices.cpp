@@ -4328,7 +4328,6 @@ bool DeviceChainStrip::deleteDevices(std::optional<std::int64_t> device) {
     if (!device) device = focusedDevice();
     if (!device) return false;
     if (!selectionActsOn(*device)) return action("device.remove", {{"id", *device}});
-    if (!root.settleHeldEdits()) return false; // as for one device, in action()
     const auto targets = selectedTargets();
     return targets.size() > 1 && removeSelection && removeSelection(targets);
 }
@@ -4804,8 +4803,6 @@ bool DeviceChainStrip::validExpected(const DevicePanelData &expected) const {
     return latest && publishedDevice(*latest, expected.id, expected.instance) != nullptr;
 }
 bool DeviceChainStrip::action(const std::string &op, Payload p) {
-    // A mapped knob still turning lands before its device goes, a device inside a deleted rack included.
-    if (op == "device.remove" && !root.settleHeldEdits()) return false;
     return submit && submit(op, std::move(p));
 }
 bool DeviceChainStrip::setEnabledExpected(const DevicePanelData &expected, bool enabled) {

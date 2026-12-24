@@ -286,6 +286,13 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                                 {{"id", id}, {pan ? "pan" : "db", writtenAutomationValue(target, next)}}, label);
                 return;
             }
+            if (turn && !root.boundDrag(binding.id, next)) {
+                // A save or another edit has ended the turn's drag: this message starts a new one.
+                if (root.cancelBoundDrag)
+                    root.cancelBoundDrag(binding.id);
+                turns.erase(binding.id);
+                turn = nullptr;
+            }
             if (!turn) {
                 for (const auto *panel : {&root.mixer, &root.mixerView})
                     for (const auto &strip : panel->strips())
@@ -299,22 +306,23 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                 if (!root.beginBoundDrag(binding.id, {kind, id, {}, domain}, label))
                     return;
                 turn = &turns.insert_or_assign(binding.id, Turn{target, before, now}).first->second;
-            }
-            if (!root.boundDrag(binding.id, next)) {
-                if (root.cancelBoundDrag)
-                    root.cancelBoundDrag(binding.id);
-                turns.erase(binding.id);
-                return;
+                if (!root.boundDrag(binding.id, next)) {
+                    if (root.cancelBoundDrag)
+                        root.cancelBoundDrag(binding.id);
+                    turns.erase(binding.id);
+                    return;
+                }
             }
         }
         turn->moved = now;
         turn->value = next;
     }
 
-    void settle(std::int64_t binding) {
+    // True when it ended a mixer's drag that was still open.
+    bool settle(std::int64_t binding) {
         const auto found = turns.find(binding);
         if (found == turns.end())
-            return;
+            return false;
         const auto last = std::move(found->second);
         turns.erase(found);
         const auto &target = last.target;
@@ -324,16 +332,19 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             if (root.devices.gesture && (!devices || publishedDevice(*devices, target.ownerId)))
                 root.devices.gesture(target.ownerId, target.nativeParamId, Message::End, last.value);
         } else if (root.endBoundDrag) {
-            root.endBoundDrag(binding);
+            return root.endBoundDrag(binding);
         }
+        return false;
     }
-    void settleWhere(const std::function<bool(const Turn &)> &rested) {
+    bool settleWhere(const std::function<bool(const Turn &)> &rested) {
         std::vector<std::int64_t> resting;
         for (const auto &[id, item] : turns)
             if (rested(item))
                 resting.push_back(id);
+        bool open = false;
         for (const auto id : resting)
-            settle(id);
+            open = settle(id) || open;
+        return open;
     }
 
     void collectAreas() {
@@ -522,8 +533,8 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (!demanded.empty() && root.devices.parameterDemand)
             root.devices.parameterDemand(this, {});
     }
-    void settle() {
-        settleWhere([](const Turn &) { return true; });
+    bool settle() {
+        return settleWhere([](const Turn &) { return true; });
     }
     bool turning() const noexcept { return !turns.empty(); }
     void sync() {
@@ -624,15 +635,24 @@ void AdiRootComponent::remoteMidi(const std::string &port, int channel, int numb
         say(error.what());
     }
 }
-void AdiRootComponent::settleRemoteMidi() {
-    if (midiMap_) midiMap_->settle();
+bool AdiRootComponent::settleRemoteMidi() {
+    return midiMap_ && midiMap_->settle();
 }
 bool AdiRootComponent::editHeld() const {
     return (midiMap_ && midiMap_->turning()) || (editsHeld && editsHeld());
 }
-bool AdiRootComponent::settleHeldEdits() {
-    settleRemoteMidi();
-    return !settleEdits || settleEdits();
+bool AdiRootComponent::settleHeldEdits(bool *empty) {
+    const auto last = [this] {
+        const auto step = submitter_.nextUndo();
+        return step ? step->txnId : 0;
+    };
+    const auto before = empty ? last() : 0;
+    const bool held = editsHeld && editsHeld();
+    const bool turned = settleRemoteMidi();
+    if (settleEdits && !settleEdits()) return false;
+    // A drag the pointer still holds stays open, and is no empty one.
+    if (empty) *empty = (held || turned) && !(editsHeld && editsHeld()) && last() == before;
+    return true;
 }
 void AdiRootComponent::syncMidiMap() {
     if (!midiMap_) return;

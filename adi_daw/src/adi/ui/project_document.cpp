@@ -495,6 +495,7 @@ struct ProjectDocument::TrackRenderWork {
     std::shared_ptr<render::HostDispatch> host = std::make_shared<render::HostDispatch>();
     std::future<Result> completion;
     std::optional<Result> ready;
+    bool takesDevices = false;
     bool cancelledForSaveAs = false;
     std::jthread worker;
 };
@@ -770,6 +771,11 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     };
     ops_.prepareProjectUndo([this](std::string &reason) {
         if (settlePluginEditors()) return true;
+        reason = error_;
+        return false;
+    });
+    ops_.landHeldEdits([this](std::string &reason) {
+        if (landHeldEdits()) return true;
         reason = error_;
         return false;
     });
@@ -1890,6 +1896,16 @@ bool ProjectDocument::settleParameters() {
     constexpr std::int64_t kQuietMs = 150;
     return drainParameterEdits(256, kQuietMs);
 }
+bool ProjectDocument::landHeldEdits() {
+    if (endWindowTurns) endWindowTurns();
+    for (const auto &held : parameterOps_.pendingGestures()) {
+        // A pair ends with its surface. A device that is gone has nothing left to land.
+        if (held.parameterId.empty() || !held.pairedParameterId.empty() || !session_.instanceFor(held.deviceId))
+            continue;
+        if (!parameterGesture(held.deviceId, held.parameterId, engine::ParamEventKind::End, 0.)) return false;
+    }
+    return settleParameters();
+}
 void ProjectDocument::pollParameterEdits() {
     if (exporting()) return;
     // Configure can follow several completed native gestures from one window update.
@@ -1898,6 +1914,8 @@ void ProjectDocument::pollParameterEdits() {
 }
 bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
     if (refuseDuringExport()) return false;
+    // One device is captured when it is about to go: what is still held lands first.
+    if (deviceId && !landHeldEdits()) return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
 bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
@@ -1924,7 +1942,7 @@ bool ProjectDocument::requirePluginState() {
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
 bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
-    if (refuseDuringExport() || !synchronise()) return false;
+    if (refuseDuringExport() || !landHeldEdits() || !synchronise()) return false;
     try {
         // Both group descendants and rack chains disappear with their owner.
         SQLite::Statement read(store_->db(),
@@ -2072,8 +2090,10 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
             return true;
     }
-    if (!deviceId && removal.empty() && !endMixerDrags())
-        return false;
+    if (!deviceId && removal.empty()) {
+        if (endWindowTurns && !exporting()) endWindowTurns();
+        if (!endMixerDrags()) return false;
+    }
     // Observe hosted touches already queued for the owner. A recorded touch
     // must close as an envelope edit before ParamOps finishes ordinary knobs.
     if (recording_ && session_.automationArmed() && !drainParameterEdits(256))
@@ -2495,6 +2515,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         work->source = appliedSource(*store_);
         work->generation = work->source.editSequence();
         work->label = label;
+        work->takesDevices = kind == TrackRenderKind::Freeze || kind == TrackRenderKind::BounceInPlace;
         work->lease = std::move(lease);
         render::Job job;
         job.project = store_->path();
@@ -2629,6 +2650,11 @@ void ProjectDocument::pollTrackRender() {
             finish(work.cancelledForSaveAs ? "Track render cancelled for Save As." : work.label + " cancelled.");
             return;
         }
+        // When the devices go, what is still held on one lands first, and is seen as a change below.
+        if (work.takesDevices && !landHeldEdits()) {
+            finish(work.label + " failed. " + error_);
+            return;
+        }
         const auto source = appliedSource(*store_);
         if (!source.sameConnection(work.source) || source.editSequence() != work.generation ||
             OpJournal(*store_).headSeq() != work.head || recording_ || landing_ ||
@@ -2692,7 +2718,7 @@ std::optional<std::string> ProjectDocument::takeTrackRenderStatus() {
 }
 
 bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare action) {
-    if (refuseDuringExport() || !settleParameters()) return false;
+    if (refuseDuringExport() || !landHeldEdits()) return false;
     if (!target.available || target.format != "internal" || !findBuiltin(target.uid) ||
         !deviceTargetCurrent(target.id, target.runtime, target.instance)) {
         error_ = "The device is no longer available for comparison.";
@@ -3141,7 +3167,7 @@ bool ProjectDocument::editDeviceRange(std::span<const DevicePanelData> selected,
         if (remove) {
             const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
                 return OpJournal(store).commitCaptured(requests, source, options, inputs);
-            });
+            }, &options);
             error_ = result.error;
             if (!result.ok)
                 return false;
@@ -3246,7 +3272,7 @@ bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track,
 }
 
 std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target, bool asDefault) {
-    if (refuseDuringExport()) return std::nullopt;
+    if (refuseDuringExport() || !landHeldEdits()) return std::nullopt;
     error_.clear();
     if (!deviceTargetCurrent(target.id, target.runtime, target.instance)) {
         if (error_.empty()) error_ = "The device is no longer current.";
@@ -3327,7 +3353,7 @@ preset::Preset ProjectDocument::captureRackPreset(std::int64_t rack, std::option
 bool ProjectDocument::saveChainPreset(const DevicePanelData &rack, std::int64_t chain,
                                       const std::filesystem::path &library, const std::string &name,
                                       std::filesystem::path &saved) {
-    if (refuseDuringExport() || !settleParameters()) return false;
+    if (refuseDuringExport() || !landHeldEdits()) return false;
     try {
         if (!deviceTargetCurrent(rack.id, rack.runtime, rack.instance))
             throw std::runtime_error("The rack changed. Open its menu again.");
@@ -3679,7 +3705,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
 
         const auto result = ops_.commitPrepared(prepared.requests, [&](Store &store, Actor) {
             return OpJournal(store).commitCaptured(prepared.requests, source, prepared.options, inputs);
-        });
+        }, &prepared.options);
         error_ = result.error;
         if (!result || !synchronise())
             return 0;
@@ -3699,7 +3725,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
 }
 
 bool ProjectDocument::saveTrackDefault(std::int64_t track) {
-    if (!settleParameters() || !synchronise()) return false;
+    if (!landHeldEdits() || !synchronise()) return false;
     error_.clear();
     try {
         auto &db = store_->db();
@@ -4089,7 +4115,7 @@ std::int64_t ProjectDocument::extractRackChain(std::int64_t track, std::int64_t 
         }
         const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
             return OpJournal(store).commitCaptured(requests, source, options, inputs);
-        });
+        }, &options);
         error_ = result.error;
         if (!result.ok || !synchronise()) return 0;
         feed_.publish(session_, realisedGeneration_);
@@ -4259,7 +4285,7 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
         }
         const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
             return OpJournal(store).commitCaptured(requests, source, options, inputs);
-        });
+        }, &options);
         error_ = result.error;
         if (!result.ok || !synchronise()) return false;
         feed_.publish(session_, realisedGeneration_);

@@ -8806,8 +8806,14 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::Redo: {
         // A knob's last edit, still held for its quiet interval, is the step the user sees last: it
         // commits first, so Undo takes it back and nothing commits on top of a Redo (DF-W29).
-        if (!settleHeldEdits())
+        bool empty = false;
+        if (!settleHeldEdits(&empty))
             return false;
+        // Turned away and back to where it was, it left no step: the edit before it is not this Undo's to take.
+        if (empty && id == AppCommands::Undo) {
+            commands_.manager.commandStatusChanged();
+            return true;
+        }
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
         if (result.sessionReloadRequired && restoreStoredHistory) {
             const bool undo = id == AppCommands::Undo;

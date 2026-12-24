@@ -1145,11 +1145,13 @@ class AdiRootComponent final : public juce::Component,
     bool toggleMidiMap();
     bool armMidiMap(const AutomationTarget &);
     void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs);
-    void settleRemoteMidi();
+    // Ends every mapped turn. True when a mixer's was still open: a save may have ended it before.
+    bool settleRemoteMidi();
     // Before Undo, Redo, a restored step, a latch's way back, a tap's replaced step, Compare, and the save of
     // a chain preset or a track default: a mapped knob still turning lands first, then the held parameter
-    // edits. False, with the reason said, when they could not.
-    bool settleHeldEdits();
+    // edits. False, with the reason said, when they could not. `empty` says that something was held and left
+    // no step: a control turned away and back to where it was.
+    bool settleHeldEdits(bool *empty = nullptr);
     // Whether settleHeldEdits has something to write: Undo can take it back at once.
     bool editHeld() const;
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,

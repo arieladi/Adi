@@ -3716,6 +3716,9 @@ class AdiApplication final : public juce::JUCEApplication,
             reason = document_->error();
             return false;
         };
+        document_->endWindowTurns = [window = juce::Component::SafePointer<AdiRootComponent>(root.get())] {
+            if (window) window->settleRemoteMidi();
+        };
         root->settleEdits = [this] {
             const bool ok = document_->settleParameters();
             if (!ok && root_)
