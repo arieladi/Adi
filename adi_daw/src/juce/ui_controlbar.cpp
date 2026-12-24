@@ -102,6 +102,9 @@ class MetronomeVolumeRow final : public juce::PopupMenu::CustomComponent, privat
                 commit();
         };
         slider_.onValueEntry = [this](juce::juce_wchar first) { beginEntry(first); };
+        slider_.beforeValueKey = [this](const juce::KeyPress &key) {
+            return entry_.isVisible() && keyPressed(key);
+        };
         entry_.setTitle(title);
         entry_.setJustification(juce::Justification::centred);
         entry_.setIndents(4, 2);

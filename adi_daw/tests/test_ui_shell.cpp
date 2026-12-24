@@ -34871,6 +34871,20 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
               "the typed Cue Volume is stored at the slider step");
         check(root.command(AppCommands::Undo) && sameLevel(readCueSettings(document->store()).volumeDb, -12.),
               "Undo restores the cue level before typed rounding");
+        // Clicking the number can leave the slider holding the keys while its editor is open.
+        check(clickEntry && clickLevel->keyPressed(enter) && typeInto(*clickLevel, "-4.567") &&
+                  clickLevel->keyPressed(enter) && !clickEntry->isVisible() &&
+                  sameLevel(stored().metronomeOptions.levelDb, -4.57) && root.command(AppCommands::Undo) &&
+                  sameLevel(stored().metronomeOptions.levelDb, 0.),
+              "SC-496: the focused Metronome slider keeps all typed digits and commits once");
+        check(cueEntry && slider->keyPressed(enter) && typeInto(*slider, "-10.25") &&
+                  slider->keyPressed(enter) && !cueEntry->isVisible() &&
+                  sameLevel(readCueSettings(document->store()).volumeDb, -10.25) && root.command(AppCommands::Undo) &&
+                  sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+              "SC-496: the focused Cue Volume slider keeps all typed digits and commits once");
+        check(cueEntry && typeInto(*slider, "-9") && slider->keyPressed(escape) && !cueEntry->isVisible() &&
+                  sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+              "SC-496: Escape at the focused slider cancels the whole entry");
     }
 
     // Loop Selection (Ctrl/Cmd+L, manual 6.6) over a time selection from bar 3 to bar 5.
