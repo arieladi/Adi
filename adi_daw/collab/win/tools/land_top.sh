@@ -317,7 +317,8 @@ while :; do
     echo "  first run had none of the two). Then run land_top.sh $n again."
     echo "  When no leg at all was built (a skipped 'matrix.name' among its checks), the label does"
     echo "  not help: #$n comes from a fork, or its changed files could not all be read (gh lists 100)."
-    echo "  Bring its commits in through a branch of this repository."
+    echo "  Bring its commits in through a branch of this repository. (Or its base was changed after"
+    echo "  the run: then the empty commit does help.)"
     ng=$(not_green_legs); [ -z "$ng" ] || { echo "  Its checks that are not green now:"; echo "$ng"; }
     exit 1 ;;
   LAND|LEGACY|UNWATCHED)

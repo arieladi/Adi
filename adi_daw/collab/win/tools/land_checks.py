@@ -119,7 +119,10 @@ How the checks are read:
     the same mark, whatever it changes (second look of 23 December: C++ from a
     fork read LAND, and no leg had built it). So the mark excuses the heavy
     legs only when the changed files are known and every one ci.yml watches is
-    a document (is_document).
+    a document (is_document), the base is main (a stack top's files say nothing
+    about what it carries from below), and the validators passed: they run for
+    every change but a fork's, and they, or a leg, read some of the documents
+    (PLAN.md, OPS.md).
     The verdict HEAVY comes as soon as a light leg of the same matrices
     (LIGHT_LEGS) is there and a heavy one is not, because the matrix expands
     once: a leg absent then never arrives in that run.
@@ -183,6 +186,8 @@ LIGHT_LEGS = (
 )
 # What a skipped, unexpanded build or strict matrix is called in the rollup.
 MATRIX_PLACEHOLDER = "matrix.name"
+# How the jobs that run the document validators are named, one for each system.
+VALIDATORS_PREFIX = "validators ("
 # The first job of ci.yml, which decides the legs; GUI_PLAN is ui.yml's.
 PLAN = "which legs run"
 # The legs ci.yml runs on main and on a dispatch, never on a pull request.
@@ -372,11 +377,22 @@ def heavy_missing(rows: list[dict]) -> list[str]:
     return [n for n in HEAVY_LEGS if n not in adi or adi[n]["conclusion"] != "SUCCESS"]
 
 
-def built_no_code(rows: list[dict], files: list[str] | None) -> bool:
+def validators_passed(rows: list[dict]) -> bool:
+    """Whether adi_daw's validators ran. One is enough to say so: they are one
+    matrix, and one that failed is a failed check of its own."""
+    return any(c["workflow"] == GATE_WORKFLOW and c["name"].startswith(VALIDATORS_PREFIX)
+               and not placeholder(c["name"]) and c["conclusion"] == "SUCCESS" for c in rows)
+
+
+def built_no_code(rows: list[dict], files: list[str] | None, stack_top: bool) -> bool:
     """Whether the adi_daw rows are a Markdown-only run's: `plan` answered
     code=false, so the build and strict matrices were skipped unexpanded, AND
     there was no code to build. A fork's run skips the same matrices with code
-    in it, so the files must say so; not known is no."""
+    in it, so the files must say so; not known is no. It skips the validators
+    too, so they must have passed: which documents a leg reads is not known
+    here. A stack top always builds, so its mark is never this one."""
+    if stack_top or not validators_passed(rows):
+        return False
     if files is None or any(watched(f, CI_PR_PATHS) and not is_document(f) for f in files):
         return False
     return any(c["workflow"] == GATE_WORKFLOW and c["name"] == MATRIX_PLACEHOLDER
@@ -470,7 +486,7 @@ def judge(rollup: list[dict], base: str = "main", head_sha: str = "",
     else:
         verdict = "GATE"
 
-    if verdict in ("LAND", "LEGACY") and missing and not built_no_code(rows, files):
+    if verdict in ("LAND", "LEGACY") and missing and not built_no_code(rows, files, stack_top):
         # Code was built, and not on the heavy macOS legs: main's own run
         # would be the first to try them.
         verdict = "HEAVY"
@@ -637,6 +653,8 @@ def main_run_state(run: dict, workflow: str, proof: list[str] | None = None) -> 
             if workflow == GATE_WORKFLOW and mode == SAME_TREE:
                 against += [f"{n!r} runs only on main and is not green here"
                             for n in MAIN_ONLY_LEGS if n not in passed]
+            if workflow == GATE_WORKFLOW and mode == DOCUMENTS and not validators_passed(rows):
+                against.append("the validators, which read the documents, are not green here")
             if against:
                 problems += [f"it skipped its legs and names run {run_id} as the proof, "
                              f"which does not hold: {a}" for a in against]

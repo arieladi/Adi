@@ -294,6 +294,13 @@ def cases():
                ("it says that the label does not help here", "comes from a fork" in r.out),
            ], 1)
 
+    yield ("a fork's pull request of documents alone: refused, not even the validators ran",
+           "land_top.sh", [N], state(pr={"statusCheckRollup": t.fork_run(), **files(t.DOCS)}), lambda r: [
+               ("exit 1", r.rc == 1),
+               ("no call changed anything", r.writes == []),
+               ("it says that the label does not help here", "comes from a fork" in r.out),
+           ], 1)
+
     rollup = t.full_run(gate="FAILURE", **{LEGS[12]: "FAILURE"})
     st = state(pr={"statusCheckRollup": rollup})
     explain(st, url_of(rollup, LEGS[12]), LEGS[12], t.LOG_ONE, steps=["adi_tests"])
@@ -557,7 +564,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_PER_SHELL = 212
+CHECKS_PER_SHELL = 217
 
 
 if __name__ == "__main__":
