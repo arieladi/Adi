@@ -30,7 +30,8 @@ or job nobody continues).
 Written by win on 16 December from the branches on origin and the seats' logs. Where this section and
 the sections below differ, this one is the present state; the sections below stand as written on 29 and
 30 November and are history. Since 9 December the order of work is: the director's plug-ins first (they
-live in their own repository), then this repository's clean-up, then the Mix View, then the rest. So the
+live in their own repository), then this repository's clean-up, then the Mix View, then the rest.
+*[24 December: the order of the work is `docs/ROAD.md` (ADR-0318 d15).]* So the
 seats below work the basics of `docs/SANITY-CHECK.md` and nothing new.
 
 | Session | Tool | Present job | Branch | Log | State |

@@ -1,9 +1,9 @@
 # ADI
 
 **ADI** stands for *Advanced DAW Infrastructure* (ADR-0190). It is an open-source digital audio workstation with an open, documented, reimplementable
-project format — combining Ableton Live's device model and screen layout with
-Cubase's arrangement, editing and mixing depth, and an AI agent that can only act
-through the same undoable operations a human uses.
+project format. It takes Ableton Live as the base and adds the best of Cubase, Bitwig,
+REAPER and Reason, and an AI agent that can only act through the same undoable operations
+a human uses.
 
 In one sentence (ADR-0275 d12): **a DAW whose entire project state is understandable and
 editable by both humans and machines, without giving either one a hidden mutation path.**
@@ -59,11 +59,12 @@ than frightening.
 | [`docs/format/SPEC.md`](docs/format/SPEC.md) | The `.adi` format specification, v0.1 draft. Written so a third party can implement a reader from it without reading our source. |
 | [`docs/format/schema.sql`](docs/format/schema.sql) | Normative DDL. Executable, and verified on every change. |
 | [`docs/format/RATIONALE.md`](docs/format/RATIONALE.md) | Why SQLite, what we rejected, and the three errors in the original proposal that must not come back. |
-| [`docs/FEATURES.md`](docs/FEATURES.md) | Ableton ∪ Cubase, prioritised P0–P3, each row checked against the schema. |
+| [`docs/FEATURES.md`](docs/FEATURES.md) | Live as the base, plus the best of Cubase, Bitwig, REAPER and Reason, prioritised P0–P3, each row checked against the schema. |
 | [`docs/AI-AGENT.md`](docs/AI-AGENT.md) | The agent's architecture, capability tiers and guardrails. |
 | [`docs/UI-ARCHITECTURE.md`](docs/UI-ARCHITECTURE.md) | The Ableton-shaped shell, the component tree, and how the graph carries a hybrid track. |
 | [`docs/OPS.md`](docs/OPS.md) | The op vocabulary: descriptor, scopes, engine impact, inverses, CBOR encoding, first tranche. |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decision log. Append-only. 317 entries. |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decision log. Append-only. 318 entries. |
+| [`docs/ROAD.md`](docs/ROAD.md) | The order of the work until ADI is out: eight steps, and what waits for what (ADR-0318). |
 | [`docs/DEFERRED.md`](docs/DEFERRED.md) | Deferred work: every postponed item until it is done; the release gate (ADR-0239). |
 | [`docs/LIVE-REFERENCE.md`](docs/LIVE-REFERENCE.md) | How Live 12 behaves: facts only, each measured in Live 12 or read in its manual. A ruling in `docs/DECIDED.md` wins over it. |
 | [`docs/SETTINGS-CATALOGUE.md`](docs/SETTINGS-CATALOGUE.md) | Every setting the Settings Reference describes, generated from it by `tools/export_settings_catalogue.py`, for the settings registry to fill from. |
@@ -121,7 +122,8 @@ These are the load-bearing ones. Full reasoning in
 3. **Arrangement first.** The timeline is the default screen and the first
    thing built; the *layout* follows Ableton — channels right, device chain
    along the bottom — while the arrangement and the editing depth behind it
-   follow Cubase. Session View, cut by ADR-0037, returns docked in the main
+   start from Live and add the best of Cubase, Bitwig, REAPER and Reason.
+   Session View, cut by ADR-0037, returns docked in the main
    window Ableton-style and freely detachable, with a Cubase-style MixConsole
    toggle inside it, built **last**, after the arrangement is verified.
    (ADR-0101 and ADR-0117, superseding ADR-0037 in part)
@@ -148,6 +150,9 @@ These are the load-bearing ones. Full reasoning in
 ---
 
 ## Roadmap
+
+The order of the work from here is [`docs/ROAD.md`](docs/ROAD.md) (ADR-0318 d15); the table
+below lists the build steps since the start.
 
 Each step gates the next. No step starts before the previous one is written down.
 
@@ -192,9 +197,10 @@ Named so they stay visible:
 
 ## A note on scope
 
-Combining two of the most mature pieces of software in the industry, and adding an
-AI agent, is an enormous amount of work — Ableton and Cubase represent something
-on the order of a thousand engineer-years between them. Nothing in this repository
+Taking one of the most mature pieces of software in the industry as the base, and
+adding the best of four others and an AI agent, is an enormous amount of work —
+Ableton and Cubase alone represent something on the order of a thousand
+engineer-years between them. Nothing in this repository
 pretends otherwise.
 
 What makes it tractable is sequencing: the format is small enough to get right,

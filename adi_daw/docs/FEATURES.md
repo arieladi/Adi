@@ -1,4 +1,4 @@
-# Feature scope — Ableton ∪ Cubase, and what neither has
+# Feature scope — Live as the base, plus the best of Cubase, Bitwig, REAPER and Reason, and what none of them has
 
 **Purpose of this document.** Not a wish list. The format has to be designed
 against the *full* feature set even though the software will implement a
@@ -19,6 +19,8 @@ the priorities were re-ruled row by row. A row that cites ADR-0203 was changed b
 | **P1** | The first release anyone would actually use. |
 | **P2** | What makes it competitive rather than a toy. |
 | **P3** | The long tail. Reserve format space, build much later. |
+
+In the column From, "both" means Live and Cubase, and "neither" means neither of those two.
 
 **Format key**
 
@@ -219,8 +221,10 @@ Session window is the last step, not a way around that.
 
 ### Live's devices, cloned (ADR-0169)
 
-Behaviour from the Live 12 manual (`reference/DOCS`, chapters 28–32). Names
-are ours where Ableton's is coined. Every one is a native device in the graph,
+Behaviour from the Live 12 manual (`reference/DOCS`, chapters 28–32). The names
+are Live's, the special ones too (ADR-0318 d7), except the two the director chose
+himself: OneShot for Simpler (ADR-0169 d5) and EQ for EQ Eight (ADR-0267 d4).
+Every one is a native device in the graph,
 for the transport, the tempo map, the groove pool and the track's scale
 (`key_map`). Randomness is Live's by default (each pass may differ); a visible switch on the device keeps a result, so a render repeats exactly when asked (ADR-0203 d7).
 
@@ -309,7 +313,7 @@ for the transport, the tempo map, the groove pool and the track's scale
 | **Project tabs**: several projects open, one active, paste between them as one undo | REAPER | P2 | — | PD-15, ADR-0068; the historical read-only tab is its read-only case |
 | **Live's Second Window** (Ctrl/Cmd+Shift+W) | Ableton | P2 | — | WIN-08, after Session View |
 
-## 10. What neither DAW has — the actual reason to build this
+## 10. What none of these DAWs has — the actual reason to build this
 
 | Feature | P | Fmt | Notes |
 |---|---|---|---|
@@ -393,7 +397,7 @@ the equalizer's baseline. The rest are prepared for, with references in
 |---|---|---|---|
 | ~~Dynamic EQ (ZL Equalizer 2's DSP)~~ **ADI-Q, ~~the channel EQ:~~ the director's Pro-Q 4 behaviour clone, as an ordinary plug-in** (the channel EQ was withdrawn on 5 November, ADR-0212 d1; its source is the Mix View's EQ function, ADR-0236 d1, ADR-0237 d2), built from measurements with Codex; matched and linear phase, dynamic bands, EQ Match, the masking highlight, the multi-track analyser overlay | native, and a CLAP for the suite | P1 | **ADR-0204 d1: the ZL-based Dynamic EQ is retired and removed; its gesture table and features carry over as behaviour targets.** **EQ Match is now Match, a tool of the Mix View's Focus page (ADR-0244 d17; DF-M54)**; the channel EQ it lived in was withdrawn on 5 November (§2). The earlier row, for the record — ADR-0195 d1, d2: adapted ZL Equalizer 2's DSP directly (ADR-0138), so the plug-in was AGPLv3. The graph takes Pro-Q 3's node gestures, per its manual: drag for frequency and gain (Q on filters with no gain); wheel or Ctrl/Cmd + vertical drag for Q; Alt + drag locks an axis; Shift for fine. ZL's panel dials leave the main view. **The baseline builds:** ZL Equalizer 2 as CLAP, unchanged (ADR-0166). "Pro-Q3 clone" is a description, never a name |
 | True-peak limiter: lookahead, oversampling, modes — **ADI-L, the director's Pro-L 2 behaviour clone**, as an ordinary plug-in (the per-channel instances and the cascade's end were withdrawn on 5 November); export's true-peak brickwall is ADI's own `LookaheadLimiter` (EX-05) | CLAP, native | P1 | ADR-0204 d1 (was P3 on the LSP maths); built from measurements with Codex |
-| **The director's other clones, joining the suite when handed over**: **ADI Still** (soothe2-class resonance suppressor); **ADI Prism** (Serum 2-class wavetable synth) | CLAP | P2 | ADR-0204 d1, d3: built from measurements, his own code, names and interfaces; measurement clones are always welcome (`OPEN_SOURCE_POLICY.md` §4a) |
+| **The director's other clones, joining the suite when handed over**: **ADI Still** (soothe2-class resonance suppressor); **ADI Prism** (Serum 2-class wavetable synth) | CLAP | P2 | ADR-0204 d1, d3: built from measurements, his own code, names and interfaces; measurement clones are always welcome (`OPEN_SOURCE_POLICY.md` §4a). *[ADR-0318 d6: ADI Prism comes perhaps later, after the director's own subtractive synthesizer, step 6 of `docs/ROAD.md`]* |
 | Lookahead brickwall limiter, 1.5 / 3 / 6 ms | Pd | P3 | **A Pd patch able to declare its latency** (ADR-0035 has no such thing), and pinned DSP sort order |
 | Eight-band parametric EQ | Pd | P3 | Pd's inverted `biquad~` feedback signs; four biquads for a 48 dB/oct cut |
 | ADAA clipper, adjustable knee, up to 4x oversampling | CLAP | P3 | Plugin-line licence decided (the chowdsp waveshapers are GPLv3) |

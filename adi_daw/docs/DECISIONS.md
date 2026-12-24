@@ -19586,7 +19586,8 @@ under ADR-0248 d3 and ADR-0203 d1; the director may strike them.
 11. **Privacy.** His rack presets, and the review material made from them, stay private, off the
     repository. No file, UID, catalog entry, parameter or macro label, test, branch, commit or pull
     request title names the collection, one of its racks, a macro label or a third-party device from
-    it. Live's own devices keep Live's names.
+    it. Live's own devices keep Live's names. *[24 December: ADR-0317 d6 had narrowed this last
+    sentence; ADR-0318 d7 withdrew that, and it stands in full again.]*
 
 ### Amendments, in one place
 
@@ -23997,10 +23998,12 @@ same evening he gave a second word, on the plug-ins' repository (d18). Nothing i
    building a stage again is surer than searching for a proof afterwards. *The lead's reading, his to strike:*
    the stages ADI-Shaper has today are held to the same rule. ADR-0272 d9 is narrowed: the curve editor
    still comes, the other stages and the pitch stage come as new builds.
+   *[24 December: in a later phase, after step 5 of the order: ADR-0318 d8.]*
 4. **ADI-Shaper's face is the agreed card, with a button that opens the large editor; he sees a picture
    before anything of it is built (his c).** The card stays as it is in ADI today; the large editor is where
    curves are drawn with three pens. Why: the card is agreed and fits the device area, and drawing needs
    room. ADR-0243 d1 stands: the button and the editor are built from the sheet he agrees.
+   *[24 December: in that later phase too: ADR-0318 d8.]*
 5. **The time stretcher's last round of work comes over, right after Session View's saving part (his a).**
    With it, stretched clips follow tempo changes while they play, in Session View too. Why: the round belongs
    to that part, and without it only single faults could be repaired. ADR-0061 d1, d3 and d4 and ADR-0273 d13
@@ -24014,6 +24017,7 @@ same evening he gave a second word, on the plug-ins' repository (d18). Nothing i
    special ones only, and answers the device names of ADR-0284 d5. ADR-0204 d5 stands: a built-in device
    carries no "ADI" in front. *The lead's reading, his to strike:* the identifiers inside saved songs do not
    change, and a preset or a set from Live is still read by Live's own name.
+   *[24 December: withdrawn by ADR-0318 d7.]*
 7. **Export as Ogg and Opus is left out (his a).** Why: he never asked for them, and Live does not have
    them. PLAN EX-04's additions lose the two. ADR-0132 d3 stands: reading Ogg and Opus files is another
    matter. *The lead's reading, his to strike:* AAC, which the same plan card names, was not in the question
@@ -24022,7 +24026,7 @@ same evening he gave a second word, on the plug-ins' repository (d18). Nothing i
    before anything of it is built (his a).** The lines are the level, the average and the peaks, and a line
    can be kept on the screen to compare. Why: he agreed the filled Spectrum on 27 November and it is not
    replaced; the lines answer another question. Answers AWAITING row 39, choice A. ADR-0244 d18, one page for
-   each analyser, stands.
+   each analyser, stands. *[24 December: the picture waits until the Mix View starts: ADR-0318 d9.]*
 9. **Five helpers in the mix come in at the places proposed (his a).** Why: each place follows what ADI or
    Live already does, so no picture is needed first.
    - *Duck:* a small group at the right edge of Reverb and Delay, after Dry/Wet.
@@ -24064,7 +24068,7 @@ same evening he gave a second word, on the plug-ins' repository (d18). Nothing i
 16. **The reader for Live's patch-based devices, and MIDI out of Pure Data patches, stay in the archive until
     loading one's own patches is taken up (his a).** Why: the reader can turn only very simple devices into
     something ADI plays, and it is of no use before that step. The two leave the gathered effects of
-    ADR-0272 d9.
+    ADR-0272 d9. *[24 December: the reader has dates now: ADR-0318 d10.]*
 17. **The player without a window, used for tests, may give the permission for another computer by itself, for
     one run at a time and never for good (his a).** Why: otherwise every test needs somebody at the window.
     ADR-0261 d21 stands for ADI itself: a lasting grant lives in the ledger, and the player's permission is
@@ -24127,3 +24131,216 @@ same evening he gave a second word, on the plug-ins' repository (d18). Nothing i
 | AWAITING | rows 39 (choice A), 40 (point 3), 41, 43 and 44 answered |
 | `collab/README.md` | ADR 0317 used |
 | `collab/RESERVATIONS.md` | the next free ADR is 0318; DF-W87, DF-W88, DF-M83, DF-E155 and DF-R17 used |
+
+## ADR-0318 — The order of the work until ADI is out: eight steps on one page, "ready for real songs" as the last stage before it, all device names kept, and a date for the reader of Live's patch-based devices — `DECIDED` (2026-12-24) — **DIRECTOR'S WORD OF 24 DECEMBER ("ok keep all the names and continue"), THE LEAD'S READINGS MARKED, HIS TO STRIKE; WITHDRAWS ADR-0317 d6; AMENDS ADR-0317 d1 TO d5, d8, d15 AND d16, ADR-0286 d6, ADR-0284 d8, ADR-0282 d12, ADR-0280 d2, d7 AND d9, ADR-0278 d9 AND d14 AND ADR-0261 d20; ADR-0249 d11 STANDS IN FULL AGAIN; ANSWERS ADR-0284 d5 ON THE DEVICE NAMES AND THE OPEN POINT OF ADR-0315; d11 TO d15 ARE THE LEAD'S OWN RULINGS, HIS TO STRIKE**
+
+**What this records.** On 24 December the director gave his word on the order of the work until ADI is out:
+in the evening on one page, which he answered twice, and in his answers of the same day to the choices of
+ADR-0317. Decisions 1 to 10 are that word; where a sentence goes further, it is marked as the lead's reading
+or reason, his to strike. Decisions 11 to 15 are the lead's own rulings that belong beside it. Decisions 16
+to 18 are the director's word on his plug-ins. The order stands by itself, in plain words, on a new page,
+`docs/ROAD.md` (d15). Nothing is built by this entry.
+
+### Decisions
+
+1. **The order, in eight steps.**
+   - Step 1: his plug-ins.
+   - Step 2: the clean repository for ADI.
+   - Step 3: groundwork (d3).
+   - Step 4: the Mix View (d9).
+   - Step 5: the rest of the list, until nothing from Live is missing.
+   - Step 6: his instruments (d6).
+   - Step 7: ready for real songs (d2, d4).
+   - Step 8: ADI is out; then the three servers of ADR-0282.
+
+   *The lead's reason, his to strike:* the plug-ins come first because he works with them every day and the
+   Mix View is made of them; the clean repository comes before the large pieces, so that these are built in
+   their final place.
+
+   Steps 2 and 3 run beside step 1 only where they take nothing away from it. Step 2 begins only when he has
+   said he is sure that nothing is lost. That holds back the move and every publication; the preparation
+   (lists, inventory, a private trial copy) may go on. This order takes the place of the one in ADR-0280 d2.
+   It puts the three servers behind ADI's release, and their order among themselves stands (ADR-0282 d12): ADI
+   Plugin Server, ADI Server with its web application, ADI Tools.
+
+   *The lead's readings, his to strike:*
+   - The order also answers the second open point of ADR-0317: the five pieces of the old work come behind
+     the Mix View, in step 5, except what the groundwork takes earlier (d3, d12). The time stretcher's last
+     round (ADR-0317 d5) and the finished parts that come in asleep (ADR-0317 d15) go with them.
+   - Racks, macros and modulation (ADR-0249 d3) belong to step 5 too. So does what ADI Tools does inside ADI
+     itself, stem separation first: it is not put back with the servers.
+   - The plan's milestone M7 no longer closes on the Plugin Server (ADR-0261 d20).
+   - The Mac and Linux versions keep the place ADR-0203 d23 gave them: right after the Windows version works,
+     and alongside it wherever that is easier. So they come before the three servers.
+   - The pause of ADR-0278 d14 holds for everything else. Beside the plug-ins run only the groundwork, the
+     repair of basics that are broken (ADR-0257 d1) and the repair of what is on main.
+2. **"Ready for real songs" is the last stage before ADI is out, not an early one.** His words: "3 is
+   confusing, that is the hardest part and should include the mixview and everything else really", and "to me
+   it sounds like its the last stage, everything you list under it is fine to work on". So no page of ours
+   calls the groundwork "ready for a song", and there is no "small song" as a milestone.
+3. **The groundwork, step 3, holds four things, and each stands on its own.**
+   - *The parts that are built but not switched on.* Each waits for its step of the saved-song format
+     (DF-E154), and d12 says how the steps go on.
+   - *Samples copied into their song,* with the choice to leave them where they are (ADR-0271 d2, PD-17).
+   - *An ADI he can start any day.* He tests it beside Live in small pieces, and it is never something we
+     know is broken (DF-R18).
+   - *ADI's effects matched to Live's,* Shifter and Redux first (ADR-0280 d7, DF-E119).
+
+   This answers what ADR-0315 left open, when the staged format steps ship. It also gives the matching of
+   ADR-0280 d7 its start, which was to be his word. *The lead's ruling, his to strike:* the groundwork waits
+   for nothing. The samples and step 1.25 of the format (d12) come in before ADI's move, and ADR-0317 d1 is
+   amended for these two.
+4. **What step 7 holds.** His words: "at least few months of testing and running against Ableton". Some
+   months beside Live on the same songs, for sound and for speed; then a month of his own music in ADI
+   without Live. *The lead's reading, his to strike:* it takes the place of "the testing" at the end of
+   ADR-0280 d2.
+5. **What "better than Live" means.** His words: "more feature without anything left behind from ableton,
+   better performance, ... server, server+web options and more". The known exception to "nothing left
+   behind": the locked devices of Live's patch language. What older entries leave out on purpose is under
+   "Not decided yet". ADR-0102 d3 stands: a claim to be faster than Live is made only with the measured table
+   beside it.
+6. **His instruments are step 6, and nothing else waits for them.** First his own builds of the two
+   open-source synthesizers, Surge XT and Vital: one fixed copy of each, as ADR-0280 d9 decided. They expose
+   every control, also what the originals hide, so that ADI's agents can use them fully, and they are changed
+   and added to "as we see fit", so ADR-0280 d9's "When a build works it stays the final build" gives way.
+   **No AI sits inside a plug-in: it comes from ADI.** His words: "need to remove the "Ai" from them as the
+   ai comes from the daw , the plugin only need to expose it all and not hide stuff". Then his own
+   subtractive synthesizer, and perhaps later ADI Prism, his wavetable synthesizer (ADR-0204 d1). They get a
+   clean place of their own; they do not move into ADI's new repository.
+7. **All names stay: every name stays as it stands in ADI today, and ADR-0317 d6 is withdrawn.** His word:
+   "ok keep all the names and continue". Live's devices keep Live's names, the special ones too, and the two
+   names he chose himself, OneShot (ADR-0169 d5) and EQ (ADR-0267 d4), stay as well. No list of new names is
+   made. The last sentence of ADR-0249 d11, "Live's own devices keep Live's names", stands in full again, and
+   the device names that ADR-0284 d5 was to bring to him are answered. The rule of ADR-0093 d4 and ADR-0169
+   d5 on other makers' names does not reach the names of Live's devices in ADI; it stands for the plug-ins.
+8. **ADI-Shaper comes in a later phase, after step 5.** *The lead's reason, his to strike:* nothing else on
+   the road waits for it. ADR-0317 d3 and d4 stand for then: only ADI's own parts come over, the measured
+   stages are built again, and the face is the agreed card with a button for the large editor. Nothing of
+   that is built before. *The lead's ruling, his to strike:* when ADI moves, today's version stays behind; it
+   comes into the clean repository when it has been built again.
+9. **The Mix View starts when every plug-in it uses is finished, and nothing of it before that, not even
+   pictures.** *The lead's reason, his to strike:* the view shows and steers the plug-ins, so a view made
+   before they are finished would be made twice. Repairs of what is on main go on. The picture of the page of
+   lines (ADR-0317 d8, DF-M83) waits with it, and so do the sheets that are to be drawn again (ADR-0280 d3,
+   DF-W77). Choice B of row 39 in `docs/AWAITING.md` is asked when the Mix View starts.
+10. **The reader for Live's patch-based devices gets a date, so that it is not forgotten.** His wish: "need a
+    deadline to bring it into work so it wont be forgotten". Work on it begins on 3 May 2027 at the latest;
+    the goal is a first version by 30 June 2027. It opens simple devices, not locked ones. This amends
+    ADR-0317 d16 for the reader only: MIDI out of Pure Data patches waits as it did. DF-E156 holds both dates.
+
+### The lead's own rulings beside it, his to strike
+
+11. **What he finds when he tests is his own requirement.** It goes into the rebuilt plug-ins as behaviour in
+    plain words, and it is checked before every build he gets. Why: a fix made once must not be missing from
+    a later build.
+12. **The format of a saved song goes on step by step, without waiting for a window that shows a step.** Why:
+    a format step has its own tests and needs no window, and a step that waits only grows older against main.
+    Step 1.25, Session View's data, is next. It is made on a branch of its own and fitted to the main of the
+    day. This answers the third open point of ADR-0317: Session View's saving part comes before its window.
+    - *The empty numbers.* 1.26, 1.27, 1.29, 1.32, 1.40 and 1.49 stay empty. An empty number has no frozen file.
+      It stands as "stays empty (ADR-0318 d12)" in `collab/RESERVATIONS.md`, and in one short list that check 9
+      of `tools/validate_schema.py` passes over. The branch that lands step 1.25 brings that list.
+    - *The order.* The steps land in numeric order; the numbers that this decision leaves empty are passed
+      over.
+    - *What still has to be built* takes its number when it lands: the lowest number above the highest one
+      then used. That is modulation, the Pitch Editor's tables, the rack macros and SC-562's table, for which
+      ADR-0286 d6 is amended. Finished steps that wait on their branches keep their numbers.
+13. **A song stores a VST3's own full identity before he tests with real songs,** before step 7 at the
+    latest. Why: a plug-in that was renamed or updated is then still found. What the identity is was ruled
+    before: the class ID (ADR-0248 d7, ADR-0261 d22). New here is by when. No number of the format is
+    reserved for it now; it gets one by d12.
+14. **One control more or fewer never makes a plug-in of ours, or one of ADI's own devices, refuse a song.**
+    A control that is missing from the song takes its default, and a control that is not known is passed over.
+    Why: a song is somebody's work; one control more or fewer must never cost it. The essential markers of
+    ADR-0278 d16, ADR-0287 d4 and d7 and ADR-0306 d4 and d5 stand. They are for things an older ADI would
+    lose or play wrong, and there it still refuses, with a clear message.
+15. **This order goes onto main as the only one.** It is the page `docs/ROAD.md`. `docs/PLAN.md` stays the
+    list of rows; where its order of priorities differs, ROAD.md wins, and PLAN.md says so at its top.
+
+### The director's word on his plug-ins
+
+16. **ADI-Clip and ADI-DS are approved by his ear.** His word of 24 December: "ok, clip and ds are perfect".
+    From here on their sound changes only when he asks for it; repairs keep every sample the same.
+17. **What he asked of the windows, for every plug-in.**
+    - Text in dials, boxes and menus is big enough to read at a glance: "info in that box should be with a
+      bigger text".
+    - Menus use the same words as the controls and show the state with a mark.
+    - A band of the equaliser is static, dynamic or spectral, one of the three.
+    - Something switched on does something at once.
+    - A knob follows the pull from any place, and there are no dead spots between the parts one can take.
+
+    Why: he hit each of these himself while testing.
+18. **Every plug-in shall need less of the processor than its model.** His words: "then our win is huge". It
+    is a goal beside the sound, never at its cost: a change that saves time changes no sample.
+
+### Not decided yet
+
+1. **Whether "nothing left behind" (d5) and step 5 take back what was ruled out before:** Live's own
+   synthesizers and Impulse (ADR-0169 d4, as PLAN §1.3 reads it), the Tempo Follower (ADR-0203 d9), Audio
+   Units and VST2 (ADR-0041), and the Create Analysis Files switch (ADR-0317 d12). Until that is said, these
+   rulings stand.
+2. **What is left of the fourth open point of ADR-0317.** The Mix View's gathered work has its place now
+   (step 4, d9), and so has the Plugin Server's part in ADI (after ADI is out, d1). The agent's cards and the
+   other pieces stay open.
+
+### Carried by
+
+| Decision | What carries it |
+|---|---|
+| d1 | `docs/ROAD.md`; DF-R1 (step 2); DF-C14, DEV-27 and DF-E92 (the servers); PLAN, "The old work, after the move", with TM-WT-04 (the stretcher) and DF-E155 (the parts that come in asleep) |
+| d2, d4 | `docs/ROAD.md`, step 7 |
+| d3 | DF-E154 with TM-SV-02 (the format steps); PD-17 (the samples); DF-R18 (an ADI he can start any day); DF-E119, SC-511, SC-512 (the effects) |
+| d5 | `docs/ROAD.md`, step 5 and step 8; DEV-23 (the measured table) |
+| d6 | DF-E120 |
+| d7 | DEV-22, DF-R14 |
+| d8 | DEV-31, DF-W87, SC-481; DF-R14 (today's version, which stays behind) |
+| d9 | DF-W77, DF-M83 |
+| d10 | DF-E156, DEV-16 |
+| d11 | a standing rule for every build he gets; the lead writes it into the plug-ins' own repository |
+| d12 | DF-E154, TM-SV-02; `collab/RESERVATIONS.md` |
+| d13 | DF-E25 (c), DEV-25 |
+| d14 | DF-E157 |
+| d15 | `docs/ROAD.md`; the line at the top of `docs/PLAN.md` |
+| d16 to d18 | the plug-ins' own repository |
+
+### Amendments, in one place
+
+| Entry | What this entry does to it |
+|---|---|
+| ADR-0317 d1 | the move waits for his word that he is sure nothing is lost (d1); two parts of the old work, the samples and step 1.25, come in before it (d3) |
+| ADR-0317 d2 | of the five pieces, the samples come in the groundwork (d3) and Session View's saving part is next (d12); the rest is step 5, behind the Mix View (d1) |
+| ADR-0317 d3, d4 | stand for a later phase, after step 5; today's ADI-Shaper stays behind until it has been built again (d8) |
+| ADR-0317 d5 | the stretcher's last round goes with the five pieces, in step 5, no longer right after Session View's saving part (d1) |
+| ADR-0317 d6 | withdrawn (d7) |
+| ADR-0317 d8 | stands; its picture waits until the Mix View starts (d9) |
+| ADR-0317 d15 | the parts that come in asleep stay beside the five pieces, now in step 5 (d1) |
+| ADR-0317 d16 | the reader gets its dates (d10); MIDI out of Pure Data patches waits as before |
+| ADR-0317, "Not decided yet" | point 1 falls away (d7); points 2 and 3 are answered (d1, d12); of point 4 the Mix View's gathered work and the Plugin Server's part have their places (d9, d1), and the rest stays open |
+| ADR-0315 | its open point, when the staged format steps ship, is answered (d3, d12) |
+| ADR-0286 d6 | SC-562's table no longer takes the lowest free minor after 1.25; it gets its number by d12, and 1.32, under which it is staged, stays empty |
+| ADR-0284 d5 | the device names are answered: all stay (d7) |
+| ADR-0284 d6 | two plug-ins are approved by his ear (d16); its goal, the same or lower processor cost, becomes a lower one (d18) |
+| ADR-0284 d8 | ADI's move and every publication wait for his word that nothing is lost; the preparation goes on (d1) |
+| ADR-0282 d12 | the servers come after ADI is out (d1); their order among themselves stands. *The lead's reading, his to strike:* what ADI Tools does inside ADI itself, stem separation first (ADR-0282 d5, AGT-10), belongs to step 5 and is not put back |
+| ADR-0280 d2 | the order of d1 takes its place; "the testing" is step 7 (d4) |
+| ADR-0280 d4; ADR-0244 d4 | stand; d17 adds what a plug-in's window does for the eye and the hand |
+| ADR-0280 d7 | the matching starts in the groundwork, Shifter and Redux first (d3) |
+| ADR-0280 d9 | one fixed copy of each, no upstream code and no AI inside stand; "When a build works it stays the final build" gives way: the two are changed and added to as we see fit, and expose every control; his own follow them (d6) |
+| ADR-0278 d9 | the numbers it gives the rack macros, modulation and the Pitch Editor, 1.29, 1.26 and 1.27, stay empty; each of the three takes its number when it lands (d12) |
+| ADR-0278 d14 | the groundwork, too, runs beside the plug-ins (d1, d3); the pause holds for everything else |
+| ADR-0278 d16; ADR-0287 d4, d7; ADR-0306 d4, d5 | stand: the essential markers are for things an older ADI would lose or play wrong (d14) |
+| ADR-0261 d20 | M7 no longer closes on the Plugin Server; DEV-27, its spike DF-E92 and the gate come after ADI is out (d1); that the integration is carried whole stands |
+| ADR-0257 d1 | *The lead's reading, his to strike:* fixes of the basics go on beside the steps, as ADR-0278 d14 is read |
+| ADR-0249 d3 | *The lead's reading, his to strike:* racks, macros and modulation belong to step 5 (d1); their place beside the pieces of ADR-0317 d2 is not decided |
+| ADR-0249 d11 | its last sentence stands in full again (d7) |
+| ADR-0248 d7; ADR-0261 d22 | a VST3's class ID is stored in the song before step 7 (d13) |
+| ADR-0204 d1 | ADI Prism comes perhaps later, with his instruments (d6) |
+| ADR-0203 d23 | stands: Mac and Linux come right after the Windows version works, so before the three servers (d1) |
+| ADR-0204 d5; ADR-0200, "Still open, before step 15" | the Vital build has no AI tools of its own, so their way to a phone falls away (d6) |
+| ADR-0093 d4; ADR-0169 d5 | their rule on other makers' names does not reach the names of Live's devices in ADI, which stay as Live has them (d7); OneShot stays; the rule stands for the plug-ins |
+| AWAITING | the short list of names is taken out; the pictures of DF-W87 and DF-M83 and row 39's B are not asked now (d7 to d9) |
+| `docs/PLAN.md` | the line at its top (d15) |
+| `README.md`, `docs/BUILD-BRIEF.md`, `docs/LANES.md`, `collab/SEATS.md` | what each says on the order of the work points to `docs/ROAD.md` (d15) |
+| `OPEN_SOURCE_POLICY.md` | its line on other companies' names gets the exception of d7 |
+| `collab/README.md` | ADR 0318 used |
+| `collab/RESERVATIONS.md` | the next free ADR is 0319; DF-E156, DF-E157 and DF-R18 used; the empty numbers of the format and the rule for the next ones (d12) |
