@@ -4,6 +4,47 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 16:26 UTC · Job 8, F7: Loop, Punch or the brace end a take
+
+**Branch:** `claude-work/sane-7-take-transport-guard` at `da33ff1dd`, from main at `8364b710e`. Two commits: the fix `1d6120aab`, and my wording commit `da33ff1dd` after the check.
+
+**Verdict on the finding:** right as written.
+- On main, `toggleLoop`, `togglePunch`, `setLoopRange`, `loopSelection` and `submitTransport` (`src/juce/ui_shell.cpp:7793-7888`) had no recording guard.
+- `MidiInputCapture::beginSlice` (`midi_input_capture.cpp:91`, `:122`) ends the take with Discontinuity on a punch, loop or revision change, and `prepareCapture` (`audio_recording.cpp:666`, `:703`) does the same for audio.
+- Through the window on main, during a take on 2 MIDI, 3 Audio and 4 Audio: one click on Loop, four blocks, and the take had ended.
+
+**Test through the user's path:** a new block in `armAndRecord` (`tests/test_ui_shell.cpp`), while the three-track take runs.
+- It clicks `transport.loop`, `punchIn` and `punchOut`, runs the Loop Selection command, and calls `root.setLoopRange`, the call the brace drag makes (`ui_arrangement.cpp:732`).
+- After each one it runs 4 blocks and a frame, then checks three things: nothing changed, the Status Bar sentence, and that the take goes on. 15 checks.
+- The checker also drove a real brace drag (mouseDown, drag and up on the brace box), Ctrl+L, the loop-start field and a brace key. With the guard off the take ended at the drag; with it on it went on.
+
+**Fix:** `src/juce/ui_shell.cpp:96-104` (`kRecordingLoopMessage`, `changesRecordingWindow`: the ops `arranger.setLoopRange`, `transport.setLoopEnabled`, `transport.setPunch`) and `:7807-7808`. `submitTransport` refuses those ops while recording and says "Loop, Punch and the loop brace can be changed after the current take finishes." That is win's one-sentence ruling.
+- Every root entry point reaches `submitTransport`, as the checker confirmed: switches, Ctrl+L, brace drag, time-signature menu, control-bar fields and wheel, brace keys, loop to next locator.
+- The control-bar switches take their state from the model each frame, so a refused click lights nothing.
+
+**Fails without:** with the product hunk reverted, 17 failures in adi_ui_shell_tests: all 15 SC-683 checks, plus two later ones that follow from the ended take.
+
+**Register:** SC-683, last row of round 2's "Recording and monitoring". Grade B, recording, wave 1. "Fixed · on the branch · test `armAndRecord`".
+
+**Left undone** (in the row; read, not run): the guard covers the window's transport path only.
+- Insert Silence and Delete Time (`clip_commands.cpp:1282`, `:1419`) can still move the brace or switch Loop off during a take.
+- So can moving a time selection with Link Loop to Selection on (`ui_arrangement.cpp:12620`, through `commitEdit`, which has no recording check). The setting is off by default.
+- Ops sent straight to the document by scripting or MCP bypass the window.
+- The lasting fix, recorders that carry a take across a loop change, is still to build (N73 covers only a loop take's passes).
+
+**New faults:** none. The refusal also covers an automation-only Arrangement Record, where nothing would end. That matches the SC-258 hold, which also keys on `isRecording()`, and is now said in the row.
+
+**Built** (GCC Debug, -Werror, ninja -j2): adi_ui_shell_tests, adi_ui_shared_spectrum_tests, adi_ui_mix_functions_tests, adi_ui_eq_pages_tests and ADI. Those are all the targets that link `libadi_ui_shell`.
+
+**Ran:** those 4 suites pass under ctest, and all six validators pass. My commit changes only SANITY-CHECK.md, and the validators pass after it.
+
+**Not run:** engine suites (only `ui_shell.cpp` changed); a real window or audio device; MSVC and Apple clang.
+
+**Second check** (a separate agent): passed. It confirmed with the real drag that a brace move ends the take even with Loop and Punch off, so refusing it there is right. It had one low note and one nit, both written into the row in `da33ff1dd`: the time-selection path left open, and the automation-only refusal. The Where line now points at `:7803`.
+
+For win: SC-679, SC-680 and SC-683 are each added at the end of "Recording and monitoring", after SC-258, on three branches. The second and third to land will conflict there. Keep every row, in number order.
+For win: fixes ready: claude-work/sane-7-take-transport-guard at da33ff1dd (from main at 8364b710e)
+
 ## 2026-12-24 16:26 UTC · Job 8, F3: the MIDI take is thrown away when its audio cannot be added
 
 **Branch:** `claude-work/sane-3-midi-take-kept` at `de73cb88e`, from main at `8364b710e`. Three commits: the fix `153a89dac`, a repair `918760d8f` after the check, and my wording commit `de73cb88e`.
