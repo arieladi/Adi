@@ -14,6 +14,8 @@
 #include "../src/juce/ui_builtin_cards.hpp"
 #include "../src/juce/builtin_cards/vocoder.hpp"
 #include "adi/dsp/multiband_dynamics.hpp"
+#include "adi/digest.hpp"
+#include "adi/track_image.hpp"
 #include "adi/drum_pad.hpp"
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
@@ -6458,6 +6460,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     if (!document) return;
     auto &store = document->store();
     check(test::installDrumChains(store), "SC-295: install pad assignments");
+    test::installRackAutoSelect(store); // the Drum Rack default needs the staged 1.50 table
     for (const auto *step : {"info-text-1.41.sql", "device-chain-color-1.42.sql"}) {
         std::ifstream sql(std::filesystem::path(__FILE__).parent_path().parent_path() / "docs/format/pending" / step);
         store.db().exec(std::string{std::istreambuf_iterator<char>(sql), std::istreambuf_iterator<char>()});
@@ -6516,6 +6519,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
             if (item->getTitle() == title) return item;
         return nullptr;
     };
+    auto *automatic = root.devices.panels.empty() ? nullptr :
+        dynamic_cast<juce::Button *>(child(*root.devices.panels.front(), "Auto Select"));
+    check(automatic && automatic->getToggleState(), "SC-305: a new Drum Rack follows its pads by default");
     auto *pads = root.devices.panels.empty() ? nullptr : child(*root.devices.panels.front(), "Pad View");
     check(pads && pads->isVisible() && !pads->getBounds().isEmpty(), "SC-295: Drum Rack presents a Pad View");
     if (!pads) return;
@@ -7044,6 +7050,7 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     auto document = ProjectDocument::open(dir / "rack-auto.adi", true, {}, error);
     check(document != nullptr, "SC-305: a project for rack Auto Select");
     if (!document) return;
+    test::installRackAutoSelect(document->store());
     auto &db = document->store().db();
     db.exec("INSERT INTO device_chains(id,track_id) VALUES(77,2);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument');"
@@ -7101,9 +7108,10 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     toggle->setToggleState(true, juce::dontSendNotification);
     toggle->onClick();
     root.frame();
-    check(document->views().load("rack-auto").rackAutoSelect.contains(78) &&
-              !document->views().load("other-window").rackAutoSelect.contains(78) && list->isRowSelected(0),
-          "SC-305: the switch belongs to this window and ignores pre-activation activity");
+    check(toggle->getToggleState() && list->isRowSelected(0) &&
+              document->takeSnapshot("No song edit", 1'700'000'000'000'000, 0).ok &&
+              db.execAndGet("SELECT count(*) FROM rack_auto_select").getInt() == 0,
+          "SC-305: turning on Auto Select ignores old activity and alone does not save the switch");
     high->signal();
     root.frame();
     check(!list->isRowSelected(0) && list->isRowSelected(1),
@@ -7121,8 +7129,263 @@ void rackAutoSelect(AppCommands &commands, const std::filesystem::path &dir) {
     toggle->onClick();
     high->signal();
     root.frame();
-    check(list->isRowSelected(0) && !document->views().load("rack-auto").rackAutoSelect.contains(78) &&
+    check(list->isRowSelected(0) && !toggle->getToggleState() &&
               History(document->store()).head() == history, "SC-305: stopping follow writes no song undo step");
+    {
+        AdiRootComponent sibling(document->view(), document->ops(), document->mailbox(), commands,
+                                 document->views(), document->sessionState(), "rack-sibling");
+        sibling.setSize(1200, 720);
+        sibling.frame();
+        sibling.devices.publication = [&] { return publication; };
+        sibling.arrangement.geometry.selection.track = 2;
+        sibling.frame();
+        juce::Button *other = nullptr;
+        if (sibling.devices.panels.size() == 1)
+            for (auto *item : sibling.devices.panels.front()->getChildren())
+                if (item->getTitle() == "Auto Select") other = dynamic_cast<juce::Button *>(item);
+        check(other && !other->getToggleState(), "SC-305: a second window starts with the shared switch off");
+        toggle->setToggleState(true, juce::dontSendNotification);
+        toggle->onClick();
+        sibling.frame();
+        check(other && other->getToggleState(), "SC-305: the open second window follows the switch change");
+    }
+    // The switch is off at the song edit and turned on after the session follows it,
+    // so only Take Snapshot can write it.
+    toggle->setToggleState(false, juce::dontSendNotification);
+    toggle->onClick();
+    OpRequest mute;
+    mute.opType = "chain.setMute";
+    mute.payload = {{"id",79},{"muted",true}};
+    const bool edited = document->ops().submit(std::move(mute)).ok && document->synchronise();
+    toggle->setToggleState(true, juce::dontSendNotification);
+    toggle->onClick();
+    const auto after = History(document->store()).head();
+    const auto digest = digestProject(document->store()).text;
+    const auto saved = [&] {
+        return db.execAndGet("SELECT count(*) FROM rack_auto_select WHERE device_id=78 AND enabled=1").getInt() == 1;
+    };
+    db.exec("CREATE TEMP TRIGGER refuse_auto BEFORE INSERT ON rack_auto_select "
+            "BEGIN SELECT RAISE(ABORT,'refuse switch'); END;");
+    const auto failed = document->takeSnapshot("Refused", 1'700'000'050'000'000, 0);
+    db.exec("DROP TRIGGER refuse_auto");
+    check(!failed.ok && failed.error.find("refuse switch") != std::string::npos && !saved() &&
+              db.execAndGet("SELECT count(*) FROM history_snapshots WHERE name='Refused'").getInt() == 0,
+          "SC-305: a switch write failure rolls back the snapshot and permits retry");
+    check(edited && document->takeSnapshot("Muted low", 1'700'000'100'000'000, 0).ok && saved() &&
+              History(document->store()).head() == after && digestProject(document->store()).text == digest,
+          "SC-305: a song edit saves Auto Select with the snapshot without another undo step");
+    toggle->setToggleState(false, juce::dontSendNotification);
+    toggle->onClick();
+    check(document->takeSnapshot("Same head", 1'700'000'200'000'000, 0).ok && saved(),
+          "SC-305: the next toggle alone leaves the saved value unchanged");
+    const auto target = dir / "auto-select-as.adi";
+    check(document->saveAs(target, false), "SC-305: Save As carries current rack switches to the new song");
+    auto original = ProjectDocument::open(dir / "rack-auto.adi", false, {}, error);
+    check(original && original->store().db().execAndGet("SELECT count(*) FROM rack_auto_select "
+                                                        "WHERE device_id=78 AND enabled=1").getInt() == 1 &&
+              document->store().db().execAndGet("SELECT count(*) FROM rack_auto_select "
+                                                "WHERE device_id=78 AND enabled=1").getInt() == 0,
+          "SC-305: the saved copy has Auto Select off, reopening the original still finds it on");
+    const auto follows = [&](ProjectDocument &song) -> std::optional<bool> {
+        ParameterFeed devices;
+        devices.publish(song.session(), song.view().generation());
+        AdiRootComponent other(song.view(), song.ops(), song.mailbox(), commands, song.views(),
+                               song.sessionState(), "second-rack-window");
+        other.setSize(1200, 720);
+        other.frame();
+        other.devices.publication = [&] { return devices.current(); };
+        other.arrangement.geometry.selection.track = 2;
+        other.frame();
+        if (other.devices.panels.size() == 1)
+            for (auto *item : other.devices.panels.front()->getChildren())
+                if (item->getTitle() == "Auto Select")
+                    if (auto *button = dynamic_cast<juce::Button *>(item)) return button->getToggleState();
+        return std::nullopt;
+    };
+    check(original && follows(*original) == true && follows(*document) == false,
+          "SC-305: another window reads the rack switch from its own song");
+}
+
+// SC-305: the switch goes into the song with its next edit, at close, after Undo and
+// Redo of its rack, and a copied rack shows the switch its row holds.
+void rackAutoSelectFollowsSong(const std::filesystem::path &dir) {
+    std::string error;
+    const auto path = dir / "rack-auto-song.adi";
+    auto document = ProjectDocument::open(path, true, {}, error);
+    check(document != nullptr, "SC-305: a project for Auto Select with song edits");
+    if (!document) return;
+    test::installRackAutoSelect(document->store());
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok;
+    };
+    const auto saved = [&](std::int64_t device) -> std::optional<bool> {
+        SQLite::Statement row(document->store().db(), "SELECT enabled FROM rack_auto_select WHERE device_id=?");
+        row.bind(1, device);
+        if (!row.executeStep()) return std::nullopt;
+        return row.getColumn(0).getInt() != 0;
+    };
+    std::vector<OpRequest> insert(2);
+    insert[0].opType = "chain.create";
+    insert[0].payload = {{"id", 90}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+    insert[1].opType = "device.insert";
+    insert[1].payload = {{"id", 91}, {"chain", 90}, {"ord", 0}, {"name", "Layers"}, {"latency", 0},
+                         {"rack", true}, {"rackKind", "audio_effect"}};
+    check(document->ops().submit(std::move(insert)).ok && document->synchronise() &&
+              !document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: a new rack starts with Auto Select off");
+    document->views().rackAutoSelect().set(91, true);
+    const bool renamed = edit("track.rename", {{"id", 2}, {"name", "Renamed"}});
+    const auto head = History(document->store()).head();
+    check(renamed && document->synchronise() && saved(91) == true && History(document->store()).head() == head,
+          "SC-305: the next song edit saves Auto Select without Take Snapshot or an undo step of its own");
+
+    check(document->takeSnapshot("Saved on", 1'700'000'000'000'000, 0).ok && document->ops().undo().ok &&
+              document->synchronise() && document->ops().undo().ok && document->synchronise() && !saved(91) &&
+              document->ops().redo().ok && document->synchronise() && document->ops().redo().ok &&
+              document->synchronise() && saved(91) == true && document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: Undo and Redo of the rack's creation keep its saved Auto Select");
+
+    const auto kind = document->store().db().execAndGet("SELECT kind FROM tracks WHERE id=2").getString();
+    const auto index = document->store().db().execAndGet("SELECT count(*) FROM tracks WHERE parent_id IS NULL").getInt64();
+    auto contents = detail::copyTrackContents(document->store().db(),
+                                              detail::captureTrackForCopy(document->store().db(), 2), 0, index);
+    const auto copy = contents.at("root").get<std::int64_t>();
+    const bool copied = edit("track.create", {{"id", copy}, {"kind", kind}, {"contents", std::move(contents)}}) &&
+                        document->synchronise();
+    const auto rack = document->store().db().execAndGet(
+        "SELECT coalesce(max(d.id),0) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+        "WHERE c.track_id=" + std::to_string(copy) + " AND d.is_rack=1").getInt64();
+    check(copied && rack != 0 && rack != 91 && saved(rack) == true &&
+              document->views().rackAutoSelect().enabled(rack, false),
+          "SC-305: a copied rack shows the Auto Select its copied row holds");
+
+    document->views().rackAutoSelect().set(91, false);
+    check(edit("track.rename", {{"id", 2}, {"name", "Closing"}}) && saved(91) == true && document->synchronise() &&
+              saved(91) == false && (document->flushDailyHistory(), saved(91) == false),
+          "SC-305: closing keeps a switch changed before the last song edit");
+
+    document->views().rackAutoSelect().set(91, true);
+    check(edit("track.rename", {{"id", 2}, {"name", "Reopened"}}) && document->synchronise(),
+          "SC-305: an edit after turning Auto Select on again");
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document && document->store().db().execAndGet("SELECT name FROM tracks WHERE id=2").getString() ==
+                          "Reopened" && document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: reopening without Take Snapshot keeps both the edit and Auto Select");
+    if (!document) return;
+
+    // An edit the session has followed, then a toggle, then Take Snapshot.
+    check(edit("track.rename", {{"id", 2}, {"name", "Toggled after"}}) && document->synchronise() &&
+              saved(91) == true,
+          "SC-305: an edit before turning Auto Select off");
+    document->views().rackAutoSelect().set(91, false);
+    check(document->synchronise() && document->takeSnapshot("Toggled after", 1'700'000'200'000'000, 0).ok &&
+              document->synchronise() && saved(91) == false,
+          "SC-305: Take Snapshot saves a switch changed after the last song edit");
+    document->flushDailyHistory();
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document && !document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: reopening keeps a switch saved by Take Snapshot after the last song edit");
+    if (!document) return;
+
+    // An edit the session has followed, then a toggle, then close without Take Snapshot.
+    check(edit("track.rename", {{"id", 2}, {"name", "Closed after"}}) && document->synchronise() &&
+              saved(91) == false,
+          "SC-305: an edit before turning Auto Select on and closing");
+    document->views().rackAutoSelect().set(91, true);
+    document->flushDailyHistory();
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document && document->store().db().execAndGet("SELECT name FROM tracks WHERE id=2").getString() ==
+                          "Closed after" && saved(91) == true && document->views().rackAutoSelect().enabled(91, false),
+          "SC-305: closing saves a switch changed after the last song edit");
+}
+
+// SC-305: a song without the staged rack_auto_select table, as main writes it,
+// keeps Auto Select in its window state as main does.
+void rackAutoSelectPlainSong(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    const auto rackSong = [&](const std::filesystem::path &path) {
+        auto song = ProjectDocument::open(path, true, {}, error);
+        if (!song) return song;
+        song->store().db().exec(
+            "INSERT INTO device_chains(id,track_id) VALUES(77,2);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(79,78,0,'Low'),(80,78,1,'High');");
+        song->view().refresh(song->store());
+        if (!song->synchronise()) song.reset();
+        return song;
+    };
+    // The switch the main window shows for rack 78, clicked first when asked.
+    const auto shown = [&](ProjectDocument &song, bool click) -> std::optional<bool> {
+        ParameterFeed devices;
+        devices.publish(song.session(), song.view().generation());
+        AdiRootComponent root(song.view(), song.ops(), song.mailbox(), commands, song.views(),
+                              song.sessionState(), "main");
+        root.setSize(1200, 720);
+        root.frame();
+        root.devices.publication = [&] { return devices.current(); };
+        root.arrangement.geometry.selection.track = 2;
+        root.frame();
+        juce::Button *button = nullptr;
+        if (root.devices.panels.size() == 1)
+            for (auto *item : root.devices.panels.front()->getChildren())
+                if (item->getTitle() == "Auto Select") button = dynamic_cast<juce::Button *>(item);
+        if (!button || !button->onClick) return std::nullopt;
+        if (click) {
+            button->setToggleState(!button->getToggleState(), juce::dontSendNotification);
+            button->onClick();
+            root.frame();
+        }
+        return button->getToggleState();
+    };
+    const auto path = dir / "rack-auto-plain.adi";
+    auto document = rackSong(path);
+    check(document && !document->store().db().tableExists("rack_auto_select") && shown(*document, false) == false,
+          "SC-305: a plain song shows its rack with Auto Select off");
+    if (!document) return;
+    check(shown(*document, true) == true, "SC-305: Auto Select turns on in a plain song");
+    document->flushDailyHistory();
+    document.reset();
+    document = ProjectDocument::open(path, false, {}, error);
+    check(document && document->views().rackAutoSelect().enabled(78, false) && shown(*document, false) == true,
+          "SC-305: a plain song keeps Auto Select on through close and reopen");
+    // Main keeps only the racks that are on, so a Drum Rack with no saved switch is off,
+    // and a Drum Rack switched off stays off after reopening.
+    check(document && !document->views().rackAutoSelect().enabled(90, true),
+          "SC-305: a Drum Rack a plain song holds no switch for shows Auto Select off, as on main");
+
+    // Main keeps the racks that are on in the window's state, as an id array.
+    const auto mainPath = dir / "rack-auto-main.adi";
+    document = rackSong(mainPath);
+    bool written = false;
+    if (document) {
+        auto &db = document->store().db();
+        written = document->views().save("main", WindowState{}, error);
+        const auto key = "shell.main";
+        SQLite::Statement row(db, "SELECT value FROM ui_view WHERE scope_kind='project' AND scope_id IS NULL AND key=?");
+        row.bind(1, key);
+        if (written && row.executeStep()) {
+            auto state = nlohmann::json::parse(row.getColumn(0).getString());
+            state["rackAutoSelect"] = std::set<std::int64_t>{78};
+            row.reset();
+            SQLite::Statement update(db, "UPDATE ui_view SET value=? WHERE scope_kind='project' AND scope_id IS NULL "
+                                         "AND key=?");
+            update.bind(1, state.dump());
+            update.bind(2, key);
+            written = update.exec() == 1;
+        } else {
+            written = false;
+        }
+    }
+    document.reset();
+    document = written ? ProjectDocument::open(mainPath, false, {}, error) : nullptr;
+    check(document && document->views().rackAutoSelect().enabled(78, false) && shown(*document, false) == true,
+          "SC-305: a song main saved with Auto Select on opens with it on");
 }
 
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
@@ -51701,6 +51964,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--rack-navigation-only") {
         deviceSelectorList(commands, temp.path());
+        rackAutoSelect(commands, temp.path());
+        rackAutoSelectFollowsSong(temp.path());
+        rackAutoSelectPlainSong(commands, temp.path());
         std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -56278,6 +56544,8 @@ int main(int argc, char **argv) {
     trace("drumEditor", [&] { drumEditor(commands, temp.path()); });
     trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
+    trace("rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
+    trace("rackAutoSelectPlainSong", [&] { rackAutoSelectPlainSong(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });

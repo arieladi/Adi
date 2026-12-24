@@ -21,6 +21,19 @@ std::int64_t integerOr(const nlohmann::json &j, std::int64_t fallback) {
 }
 }
 
+ViewStateStore::ViewStateStore(Store &s) : store_(s), rackAutoSelect_(s.db()) {
+    if (rackAutoSelect_.stored()) return;
+    // SC-305. Without the staged table, a rack is on when a window of the song saved it on.
+    try {
+        SQLite::Statement windows(store_.db(), "SELECT substr(key,7) FROM ui_view WHERE scope_kind='project' "
+                                               "AND scope_id IS NULL AND substr(key,1,6)='shell.'");
+        while (windows.executeStep())
+            for (const auto id : load(windows.getColumn(0).getString()).rackAutoSelect)
+                rackAutoSelect_.set(id, true);
+    } catch (const std::exception &) {
+    }
+}
+
 const ViewStateStore::StackPins &ViewStateStore::stackPins() const {
     if (stackPins_) return *stackPins_;
     // Not emplace(): clang (libstdc++ and libc++) settles optional<StackPins>'s
@@ -373,7 +386,8 @@ bool ViewStateStore::save(const std::string &window, const WindowState &state, s
         j["folded"] = state.foldedDevices;
         j["rackMixerTracks"] = state.rackMixerTracks;
         j["rackMixerChains"] = state.rackMixerChains;
-        j["rackAutoSelect"] = state.rackAutoSelect;
+        // The song's windows share the switches, so each writes the whole set.
+        if (!rackAutoSelect_.stored()) j["rackAutoSelect"] = rackAutoSelect_.enabledIds();
         j["foldedGroups"] = state.foldedGroups;
         j["foldedTracks"] = state.foldedTracks;
         j["laneHeights"] = nlohmann::json::array();

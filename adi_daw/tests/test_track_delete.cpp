@@ -280,6 +280,52 @@ void transferPanelAxes() {
           "SC-326: a rack preset keeps an inactive hosted child's panel and both axis choices");
 }
 
+// SC-305: an Auto Select row goes with its rack where the song can hold it.
+void transferRackAutoSelect() {
+    test::TempDirectory dir{"track_delete", "rack-auto-select"};
+    StoreError error{};
+    auto plain = Store::createEmpty(dir.path() / "plain.adi", error);
+    auto staged = Store::createEmpty(dir.path() / "auto-select.adi", error);
+    check(plain && staged, "SC-305: open plain and staged songs");
+    if (!plain || !staged) return;
+    for (auto* store : {plain.get(), staged.get()})
+        store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source'),(9,'master','Main');"
+                         "INSERT INTO device_chains(id,track_id) VALUES(10,1);"
+                         "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(20,10,'FX',1,'audio_effect')");
+    std::ifstream ddl(std::filesystem::path(__FILE__).parent_path().parent_path() /
+                      "docs/format/pending/rack-auto-select-1.50.sql");
+    staged->db().exec(std::string{std::istreambuf_iterator<char>{ddl}, {}});
+    staged->db().exec("INSERT INTO rack_auto_select VALUES(20,1)");
+    const auto rows = [](Store& store) {
+        return store.db().tableExists("rack_auto_select")
+                   ? store.db().execAndGet("SELECT count(*) FROM rack_auto_select").getInt() : -1;
+    };
+    const auto copy = [&](Store& from, Store& to, std::optional<bool> expected) {
+        try {
+            const auto before = rows(to);
+            const auto transfer = library::prepare(to, library::capture(from, 1, std::nullopt));
+            const auto result = library::commit(to, transfer, Actor::User);
+            if (!result.ok) throw std::runtime_error(result.error);
+            const auto rack = to.db().execAndGet("SELECT max(id) FROM devices WHERE is_rack=1").getInt64();
+            std::optional<bool> enabled;
+            if (to.db().tableExists("rack_auto_select")) {
+                SQLite::Statement row(to.db(), "SELECT enabled FROM rack_auto_select WHERE device_id=?");
+                row.bind(1, rack);
+                if (row.executeStep()) enabled = row.getColumn(0).getInt() != 0;
+            }
+            return rack != 20 && enabled == expected && History(to).undo().ok && rows(to) == before &&
+                   to.db().execAndGet("SELECT count(*) FROM devices").getInt() == 1;
+        } catch (const std::exception& e) {
+            std::printf("Auto Select transfer: %s\n", e.what());
+            return false;
+        }
+    };
+    check(copy(*staged, *plain, std::nullopt),
+          "SC-305: a plain song imports a staged rack track without its Auto Select row, and Undo removes it");
+    check(copy(*plain, *staged, std::nullopt), "SC-305: a plain rack track imports into a staged song with the default");
+    check(copy(*staged, *staged, true), "SC-305: a staged song imports the rack with its Auto Select row");
+}
+
 void outputModeFollowsTrackLifecycle() {
     test::TempDirectory directory{"track_delete", "output-mode"};
     const auto path = directory.path() / "song.adi";
@@ -974,4 +1020,4 @@ void libraryClipTransfer() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

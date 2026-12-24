@@ -116,7 +116,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
-    void flushDailyHistory() { updateDailyHistory(true); }
+    // Closing also keeps an Auto Select switch changed before or after the last song edit.
+    void flushDailyHistory() {
+        followRackAutoSelect(true);
+        updateDailyHistory(true);
+    }
     // What the Take Snapshot prompt is pre-filled with: the project's name and the time.
     std::string snapshotName(std::int64_t nowUtc, int utcOffsetMinutes) const;
     const std::string &name() const noexcept { return name_; }
@@ -639,6 +643,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     void persistReportedLatencies();
     void refreshReportedLatenciesForSave();
     void updateDailyHistory(bool closing = false);
+    void followRackAutoSelect(bool closing = false);
     void compactHistoryWhenQuiet(std::int64_t milliseconds);
     std::int64_t compactionChanges_ = -1, compactionQuietSince_ = 0;
     bool followSaveAs(const StoreFileResult &, bool keptTake);
@@ -662,6 +667,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     void watchProjectWrites();
     void pollProjectWrites();
     ViewStateStore views_;
+    // Take Snapshot and the song-edit follow each keep their own head, so a
+    // switch changed after the last edit still reaches the next Take Snapshot.
+    // Closing compares the head at open or at Save As.
+    std::optional<std::int64_t> rackSettingsHead_, rackFollowHead_, rackOpenHead_;
+    std::optional<std::uint64_t> rackSettingsGeneration_;
     SessionState sessionState_;
     engine::Session session_;
     engine::DeviceLoader renderLoader_;

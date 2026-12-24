@@ -140,8 +140,8 @@ public:
       : db(database), catalog(schema), sourceRead(source), inverseLimit_(inverseLimit), remaining_(inverseLimit) {}
   bool ignored(const std::string &name) const {
       return sourceRead && (name == "frozen_renders" || name == "frozen_groups" || name == "device_panels" ||
-                            name == "object_info" || name == "device_panel_params" || name == "device_panel_axes" ||
-                            name == "controller_maps" ||
+                            name == "rack_auto_select" || name == "object_info" || name == "device_panel_params" ||
+                            name == "device_panel_axes" || name == "controller_maps" ||
                             name == "clip_slots" || name == "clip_launch" || name == "auto_fade_settings");
   }
     std::map<Identity,Row> rows;

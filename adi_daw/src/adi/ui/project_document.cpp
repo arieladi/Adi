@@ -754,6 +754,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
+    if (!store_->readOnly()) rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
     // the session's own member, alive as long as this document.
@@ -1218,7 +1219,12 @@ History::SnapshotResult ProjectDocument::takeSnapshot(const std::string &name,
         const auto image = plugin_editor_save::prepare(*store_, editors);
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         History history(*store_);
-        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image);
+        // Auto Select alone is not a song edit. Save the switches alongside
+        // a changed song, without adding a journal entry of their own.
+        const auto head = history.head();
+        const auto *switches = head != rackSettingsHead_ ? &views_.rackAutoSelect() : nullptr;
+        auto result = history.takeSnapshot(name, nowUtc, utcOffsetMinutes, false, {}, &image, switches);
+        if (result.ok) rackSettingsHead_ = head;
         if (result.ok && viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
         return result;
     } catch (const std::exception& exception) {
@@ -1268,8 +1274,10 @@ StoreFileResult ProjectDocument::prepareFileSaveWithOpenEditors(const std::files
         std::shared_ptr<const plugin_editor_save::Image> image;
         if (!editors.empty()) image = std::make_shared<const plugin_editor_save::Image>(
             plugin_editor_save::prepare(*store_, editors));
+        const auto &switches = views_.rackAutoSelect();
         return store_->prepareFileSave(path, kind, file, collision, expectedTarget, policy, std::move(image),
-                                       previousAttempt);
+                                       previousAttempt, switches.empty() ? nullptr :
+                                           std::make_shared<const RackAutoSelect>(switches));
     } catch (const std::exception& exception) {
         return {false, exception.what(), {}};
     }
@@ -1337,6 +1345,7 @@ bool ProjectDocument::followSaveAs(const StoreFileResult &result, bool keptTake)
     // With the session's overridden lanes, so the marks stand and one refresh does (DF-W30 b).
     std::string refreshError;
     try {
+        rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
         watchProjectWrites();
         view_.refresh(*store_, session_.overriddenLanes());
         if (!synchronise()) refreshError = error_;
@@ -1667,8 +1676,41 @@ bool ProjectDocument::synchronise() {
     // or one a gesture set since the last frame, reaches the snapshot now.
     followOverrides();
     syncMonitorInputs(); // a track added or removed is fed or let go (N65)
+    followRackAutoSelect();
     updateDailyHistory();
     return true;
+}
+// SC-305. Auto Select alone is not a song edit. Once the song changes, the
+// switches go into it too, so a changed song keeps them without Take Snapshot.
+// Rows that ops bring in, from a copied or restored rack, are read here.
+// Closing writes them whenever the song changed since it was opened or saved as,
+// so a switch changed after the last song edit is kept too.
+void ProjectDocument::followRackAutoSelect(bool closing) {
+    if (store_->readOnly() || exporting() || (!closing && rackSettingsGeneration_ == view_.generation()))
+        return;
+    auto *database = store_->db().getHandle();
+    if (!sqlite3_get_autocommit(database))
+        return;
+    if (!closing)
+        rackSettingsGeneration_ = view_.generation();
+    try {
+        auto &switches = views_.rackAutoSelect();
+        switches.merge(store_->db());
+        const auto head = History(*store_).head();
+        if (head == (closing ? rackOpenHead_ : rackFollowHead_))
+            return;
+        const bool viewWasCurrent = view_.storeCurrent(*store_);
+        const auto before = sqlite3_total_changes64(database);
+        SQLite::Transaction transaction(store_->db());
+        switches.write(store_->db());
+        transaction.commit();
+        rackFollowHead_ = head;
+        const auto written = sqlite3_total_changes64(database) - before;
+        if (viewWasCurrent && written > 0)
+            view_.acknowledgeAdvisoryWrite(*store_, written);
+    } catch (const std::exception &) {
+        // Take Snapshot writes them again and reports a failure.
+    }
 }
 void ProjectDocument::updateDailyHistory(bool closing) {
     if (exporting() || !dailyHistoryClock_ || store_->readOnly())

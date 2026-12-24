@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/store.hpp"
+#include "adi/rack_auto_select.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/appdata.hpp"
@@ -60,6 +61,38 @@
 #endif
 
 namespace adi {
+
+RackAutoSelect::RackAutoSelect(SQLite::Database& db) { merge(db); }
+
+void RackAutoSelect::merge(SQLite::Database& db) {
+    stored_ = db.tableExists("rack_auto_select");
+    if (!stored_) return;
+    SQLite::Statement rows(db, "SELECT device_id,enabled FROM rack_auto_select");
+    while (rows.executeStep()) switches_.try_emplace(rows.getColumn(0).getInt64(), rows.getColumn(1).getInt() != 0);
+}
+
+std::set<std::int64_t> RackAutoSelect::enabledIds() const {
+    std::set<std::int64_t> ids;
+    for (const auto& [device, on] : switches_)
+        if (on) ids.insert(device);
+    return ids;
+}
+
+void RackAutoSelect::write(SQLite::Database& db) const {
+    if (empty() || !db.tableExists("rack_auto_select")) return;
+    // A rack may have been deleted since its last click.
+    SQLite::Statement save(db, "INSERT INTO rack_auto_select(device_id,enabled) "
+                               "SELECT id,? FROM devices WHERE id=? AND is_rack=1 "
+                               "ON CONFLICT(device_id) DO UPDATE SET enabled=excluded.enabled "
+                               "WHERE rack_auto_select.enabled<>excluded.enabled");
+    for (const auto& [device, on] : switches_) {
+        save.bind(1, on ? 1 : 0);
+        save.bind(2, device);
+        save.exec();
+        save.reset();
+    }
+}
+
 namespace {
 
 std::string sqlitePath(const std::filesystem::path& path) {
@@ -637,6 +670,8 @@ const std::vector<MigrationStep>& migrationSteps() {
                 {"midi_track_outputs", "midi_track_outputs_destination"}});
         if constexpr (kUserVersion >= kDeviceMpeZoneSchemaUserVersion)
             released.push_back({kDeviceMpeZoneSchemaUserVersion % 1000, {"device_mpe_zones"}});
+        if constexpr (kUserVersion >= kRackAutoSelectSchemaUserVersion)
+            released.push_back({kRackAutoSelectSchemaUserVersion % 1000, {"rack_auto_select"}});
         if constexpr (kUserVersion >= kCustomControllerLayoutSchemaUserVersion)
             released.push_back({kCustomControllerLayoutSchemaUserVersion % 1000, {"track_custom_controller_layouts"}});
         return released;
