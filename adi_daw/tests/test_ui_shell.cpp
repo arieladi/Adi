@@ -16367,7 +16367,9 @@ void heldEdits(const std::filesystem::path &dir) {
         std::function<bool()> act;
     };
     const auto submit = [&](const char *op, Payload payload) { return root->devices.action(op, std::move(payload)); };
+    const std::array<std::int64_t, 1> itsTrack{4};
     const Case cases[] = {
+        {"deleting it", 79, [&] { return submit("device.remove", {{"id", 79}}); }},
         {"deleting its chain", 81, [&] { return submit("chain.delete", {{"id", 71}}); }},
         {"deleting the chain around its rack", 83, [&] { return submit("chain.delete", {{"id", 72}}); }},
         {"moving it to another track", 83,
@@ -16381,6 +16383,11 @@ void heldEdits(const std::filesystem::path &dir) {
         {"deleting the rack around its rack", 83, [&] { return doc->deviceAction("device.remove", {{"id", 80}}); }},
         {"swapping it for another device", 79,
          [&] { return doc->hotSwapBuiltin(panel(79), "org.adidaw.builtin.auto-filter") != 0; }},
+        {"deleting its track", 81,
+         [&] {
+             return doc->requireTrackPluginState(itsTrack) &&
+                    doc->ops().submit(track_edits_detail::op("track.delete", {{"id", 4}}, "Delete Track")).ok;
+         }},
         {"deleting its track at the journal", 81,
          [&] { return doc->ops().submit(track_edits_detail::op("track.delete", {{"id", 4}}, "Delete Track")).ok; }},
     };

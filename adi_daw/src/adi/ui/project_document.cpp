@@ -1962,7 +1962,7 @@ bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> trac
                 const auto id = read.getColumn(0).getInt64();
                 const auto *entry = session_.entryFor(id);
                 if (entry && !entry->placeholder && !entry->parked && !entry->retired &&
-                    !mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+                    entry->resolvedFormat != "internal") // as for one device, in capturePluginStateImpl
                     selected.insert(id);
             }
         }
@@ -2087,10 +2087,10 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         const auto *entry = session_.entryFor(*deviceId);
         if (!entry || entry->placeholder || entry->parked || entry->retired)
             return true;
-        // Native mix controls already write their edits through the journal.
-        // Saving their derived stream here would put a second Undo step before
-        // Remove. A document-wide save still captures the full state.
-        if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+        // A built-in device writes every edit through the journal. Saving its
+        // derived stream here would put a second Undo step before Remove
+        // (ADR-0313). A document-wide save still captures the full state.
+        if (entry->resolvedFormat == "internal")
             return true;
     }
     if (!deviceId && removal.empty()) {
