@@ -15690,6 +15690,56 @@ void midiLearnModes(const std::filesystem::path &dir) {
           "SC-59: two knobs turned together keep one live gesture each");
     check(steps(mark) == 2 && std::abs(pan() - panBefore) < 1e-9 && std::abs(volume() - volumeBefore) < 1e-9,
           "SC-59: two knobs turned together give one Undo step for each parameter");
+    // Delete and Duplicate keep only the plug-in state of their own tracks (DF-E108), so a mapped knob that is
+    // still turning has to land before the track goes or is copied.
+    root.beforeDeleteTrack = [&](std::span<const std::int64_t> tracks, std::string &reason) {
+        reason = document->requireTrackPluginState(tracks) ? std::string{} : document->error();
+        return reason.empty();
+    };
+    root.copyTrackDevices = [&](Payload &contents, OpTransactionInputs &inputs, std::string &reason) {
+        reason = document->copyTrackDevices(contents, inputs) ? std::string{} : document->error();
+        return reason.empty();
+    };
+    UiPeerRoot peer; // Duplicate acts on the track only with the keyboard on its title
+    peer.setSize(1480, 920);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    const auto selectLead = [&] {
+        auto &selection = root.arrangement.geometry.selection;
+        selection = {};
+        selection.track = 40;
+        root.publishSelection();
+        root.arrangement.headers.grabKeyboardFocus();
+    };
+    for (const auto command : {AppCommands::DeleteTrack, AppCommands::Duplicate}) {
+        const bool deleting = command == AppCommands::DeleteTrack;
+        const auto label = [&](const char *what) { return std::string(deleting ? "Delete" : "Duplicate") + what; };
+        root.frame();
+        selectLead();
+        mark = History(store).head();
+        panBefore = pan();
+        input(32, 40);
+        input(32, 110);
+        const double turned = pan();
+        check(std::abs(turned - (110. / 127. * 2. - 1.)) < .01 && History(store).head() == mark,
+              label(" while a mapped knob turns: the pan is heard and not yet written").c_str());
+        check(root.command(command), label(" while a mapped knob turns").c_str());
+        const auto copy = root.arrangement.geometry.selection.track;
+        check(deleting ? root.current()->findTrack(40) == nullptr
+                       : copy != 40 && root.current()->findTrack(copy) &&
+                             std::abs(root.current()->findTrack(copy)->pan - turned) < 1e-9,
+              label(": the track goes, or its copy has the pan that was heard").c_str());
+        check(document->ops().undo().ok && root.current()->findTrack(40) && std::abs(pan() - turned) < 1e-9,
+              label(": the first Undo brings the track back with the pan it was heard at").c_str());
+        check(document->ops().undo().ok && History(store).head() == mark && std::abs(pan() - panBefore) < 1e-9,
+              label(": the second Undo takes back the turn").c_str());
+        root.settleRemoteMidi();
+    }
+    root.beforeDeleteTrack = {};
+    root.copyTrackDevices = {};
+    root.frame();
+    selectLead();
     // Recording automation: both turns are written as they move, one Record Automation step each.
     std::array<float, 64> left{}, right{};
     float *outputs[]{left.data(), right.data()};

@@ -4222,6 +4222,8 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
     using track_edits_detail::children;
     using track_edits_detail::op;
     using track_edits_detail::rank;
+    if (command != ClipCommand::Paste)
+        settleRemoteMidi(); // a mapped knob still turning lands first: the copy has it, and Undo of a Cut too
     auto &board = commands_.clipClipboard();
     auto &store = submitter_.store();
     auto &sel = arrangement.geometry.selection;
@@ -5397,6 +5399,9 @@ bool AdiRootComponent::deleteTrack() {
     }
     if (requests.empty())
         return false;
+    // The capture below reads only these tracks' plug-ins and ends no mixer drag. A mapped knob still
+    // turning lands first, so Undo brings a deleted track back with the value it was heard at.
+    settleRemoteMidi();
     std::string error;
     if (beforeDeleteTrack && !beforeDeleteTrack(selected, error))
         return fail(std::move(error));
