@@ -9920,6 +9920,101 @@ void unplayableRackExport(const std::filesystem::path &dir) {
     doc->release();
 }
 
+// SC-693: Freeze and the bounces beside a rack that cannot play yet, as the Freeze Track and Bounce
+// commands start them (the window asks the document's freezeTrack and bounceTrackToNewTrack and says the
+// status it takes back). As the export does (SC-689), they render as the song plays and leave the rack
+// out, and the result names a rack on the track they render.
+void unplayableRackFreeze(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "unplayable-rack-freeze.adi", true, {}, error);
+    check(doc != nullptr, "SC-693: a new song");
+    if (!doc)
+        return;
+    const auto wav = dir / "freeze-loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    bool placed = doc->prepareImport(media::pathUtf8(wav), 1, import);
+    if (placed) {
+        auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Loud", import);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise();
+    }
+    auto &db = doc->store().db();
+    const auto clip = db.execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM clips").getInt64();
+    std::vector<OpRequest> notes(2);
+    notes[0].opType = "clip.create";
+    notes[0].payload = {{"id", clip}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    notes[1].opType = "note.insert";
+    notes[1].payload = {{"clip", clip}, {"note", 1}, {"start", 0}, {"dur", textproj::kWhole / 2}, {"key", 36}};
+    std::vector<OpRequest> second(notes);
+    second[0].payload["id"] = second[1].payload["clip"] = clip + 1;
+    second[0].payload["track"] = 3;
+    placed = placed && doc->ops().submit(std::move(notes)).ok && doc->ops().submit(std::move(second)).ok &&
+             doc->synchronise();
+    // Racks the Browser offered before SC-689, as a song made then holds them.
+    const bool racks = doc->insertBuiltin("org.adidaw.rack.drum", 2, std::nullopt) &&
+                       doc->insertBuiltin("org.adidaw.rack.midi-effect", 3, std::nullopt);
+    check(placed && racks && !db.tableExists("rack_drum_chains"),
+          "SC-693: a clip on 3 Audio, an empty Drum Rack on 1 MIDI, a MIDI Effect Rack on 2 MIDI, a MIDI clip on each");
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto frozen = [&](std::int64_t track) {
+        return db.execAndGet("SELECT frozen FROM tracks WHERE id=" + std::to_string(track)).getInt() == 1;
+    };
+    const bool freezing = doc->freezeTrack(4);
+    const auto audioFrozen = freezing ? finish() : doc->error();
+    check(freezing && audioFrozen == "Freeze Track complete." && frozen(4),
+          ("SC-693: Freeze of 3 Audio goes on beside the racks, and names neither: " + audioFrozen).c_str());
+    const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+    const bool bouncing = doc->bounceTrackToNewTrack(2);
+    const auto bounced = bouncing ? finish() : doc->error();
+    check(bouncing &&
+              bounced == "Bounce to New Track complete. \"Drum Rack\" cannot play yet and is left out, as it is in playback." &&
+              db.execAndGet("SELECT count(*) FROM tracks").getInt() == tracks + 1,
+          ("SC-693: Bounce to New Track of 1 MIDI renders as it plays and names its rack: " + bounced).c_str());
+    const bool freezingRack = doc->freezeTrack(2);
+    const auto rackFrozen = freezingRack ? finish() : doc->error();
+    check(freezingRack &&
+              rackFrozen == "Freeze Track complete. \"Drum Rack\" cannot play yet and is left out, as it is in playback." &&
+              frozen(2),
+          ("SC-693: Freeze of 1 MIDI renders as it plays and names its rack: " + rackFrozen).c_str());
+    const bool inPlace = doc->bounceTrackInPlace(3);
+    const auto placedBack = inPlace ? finish() : doc->error();
+    check(inPlace && placedBack == "Bounce Track in Place complete. \"MIDI Effect Rack\" cannot play yet and is left out, as it is in playback.",
+          ("SC-693: Bounce Track in Place of 2 MIDI renders as it plays and names its rack: " + placedBack).c_str());
+    // A placeholder still refuses, as before.
+    const auto next = [&](const char *table) {
+        return db.execAndGet(std::string("SELECT COALESCE(MAX(id),0)+1 FROM ") + table).getInt64();
+    };
+    const auto ref = next("plugin_refs"), chain = next("device_chains"), device = next("devices");
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(" + std::to_string(ref) +
+            ",'clap','test.unavailable','Unavailable')");
+    std::vector<OpRequest> missing(2);
+    missing[0].opType = "chain.create";
+    missing[0].payload = {{"id", chain}, {"track", 4}, {"ord", 0}, {"name", "Devices"}};
+    missing[1].opType = "device.insert";
+    missing[1].payload = {{"id", device}, {"chain", chain}, {"ord", 0}, {"ref", ref}, {"name", "Unavailable"},
+                          {"latency", 0}};
+    const bool held = doc->unfreezeTrack(4) && doc->ops().submit(std::move(missing)).ok && doc->synchronise() &&
+                      doc->session().stats().placeholders == 1;
+    const bool refreezing = doc->freezeTrack(4);
+    const auto refused = refreezing ? finish() : doc->error();
+    check(held && refused.find("freeze requires a fully resolved project") != std::string::npos && !frozen(4),
+          ("SC-693: a placeholder on 3 Audio still stops its Freeze: " + refused).c_str());
+    doc->release();
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -12060,6 +12155,7 @@ int main(int argc, char **argv) {
         test::TempDirectory directory("ui_document", "export-blocks");
         browserInstrumentRenders(directory.path());
         unplayableRackExport(directory.path());
+        unplayableRackFreeze(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -12277,6 +12373,7 @@ int main(int argc, char **argv) {
         test::TempDirectory exportBlocksDir("ui_document", "export-blocks");
         browserInstrumentRenders(exportBlocksDir.path());
         unplayableRackExport(exportBlocksDir.path());
+        unplayableRackFreeze(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

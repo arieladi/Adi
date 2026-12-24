@@ -496,6 +496,7 @@ struct ProjectDocument::TrackRenderWork {
     std::future<Result> completion;
     std::optional<Result> ready;
     bool cancelledForSaveAs = false;
+    std::vector<std::string> unplayable; // SC-693: racks left out of the render, named in its result
     std::jthread worker;
 };
 namespace {
@@ -2496,6 +2497,14 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         work->generation = work->source.editSequence();
         work->label = label;
         work->lease = std::move(lease);
+        if (kind != TrackRenderKind::Consolidate) {
+            // SC-693: a rack that cannot play yet on what this renders is left out, as playback leaves it
+            // out; the result names it, as the Export page does (SC-689).
+            std::vector<render::Source> sources;
+            for (const auto id : range.tracks.empty() ? std::vector<std::int64_t>{track} : range.tracks)
+                sources.push_back({id, engine::OfflineTap::PreFader});
+            work->unplayable = render::unplayableForExport(session_, sources);
+        }
         render::Job job;
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
@@ -2666,7 +2675,14 @@ void ProjectDocument::pollTrackRender() {
         }
         if (failure.empty() && !synchronise())
             failure = error_;
-        finish(failure.empty() ? work.label + " complete." : work.label + " failed. " + failure);
+        if (!failure.empty()) {
+            finish(work.label + " failed. " + failure);
+            return;
+        }
+        auto done = work.label + " complete.";
+        for (const auto &name : work.unplayable)
+            done += " \"" + name + "\" cannot play yet and is left out, as it is in playback.";
+        finish(std::move(done));
     } catch (const std::exception &e) {
         finish(work.label + " failed. " + e.what());
     }
