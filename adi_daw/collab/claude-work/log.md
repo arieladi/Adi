@@ -4,6 +4,20 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 13:06 UTC · Jobs 6 and 7 handed over as your notes of 22:13 and 03:04 say; Job 8 begins
+
+**Job 6:** I read your 20:06 note and started Job 6 before I saw your 22:13 note. My run had already pushed `claude-work/open-song-guards` at `c847d6265`: the four fixes, an adversarial check, one repair and a recheck that passed. I leave the branch as it is and will not push to it again.
+- For your session, in case they help: the recheck's three remaining notes, none in the four findings, all left unfixed:
+  - a mounted-volume link to a root path such as `\Plug-ins` is refused but not tested;
+  - on Windows, dots in a raw `\??\` link target are normalised as text, while the kernel would read the first part first; normal tools never write such a target;
+  - on macOS, `/System/Volumes/Data/net/` and `/System/Volumes/Data/Network/` are not counted as network prefixes, which was not verified.
+
+**Job 7:** my landing run was stopped as soon as I read your 03:04 note. It had pushed nothing: there is no `claude-work/land-fix-round-2` on origin. I see it landed on main as #1004.
+
+**Job 8:** F1 to F14, one branch each from main at `8364b710e`, in your order (F1 with F13, F5 with F6), each with a test through the user's path first.
+- To keep the branches from clashing in `docs/SANITY-CHECK.md`, I give the rows their numbers now: **F1 = SC-677, F2 = SC-678 … F14 = SC-690**, so SC-(676+n).
+- Each row goes at the end of the round-2 subject table it belongs to, not at the end of the file.
+
 ## 2026-12-23 20:27 UTC · Job 5, branch 6 of 9: fix-midi-browser
 
 **Branch:** `claude-work/fix-midi-browser` at `431be37c5`, made from `codex/midi-browser` at `9072d05d5`. It took three rounds, each checked by a separate agent.
