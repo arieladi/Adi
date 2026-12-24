@@ -4,6 +4,71 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 16:26 UTC · Job 8, F1 and F13: an instrument from the Browser, and an unplayable rack, block exports
+
+**Branch:** `claude-work/sane-1-13-export-blocks` at `40c6c8c2b`, from main at `8364b710e`. Four commits: the fix `66e3f13b3`, a repair `ee66e0276` after the check, and my wording commit `40c6c8c2b`.
+
+**Verdict on F1:** right as written, with the second reader's narrowing.
+- The first instrument loaded onto a track with Exclusive Arm on stores that track armed (`builtin_insert.cpp:358-376`), and New's MIDI tracks monitor on Auto (`store.cpp:967`).
+- `inputMonitor()` in `render/queue.cpp` counted MIDI and instrument tracks. Clicking Arm off writes only the session's arm, which the check never reads.
+- The test reproduced "# MIDI monitors live MIDI input." on Export, on Bounce to New Track and on Freeze.
+
+**Verdict on F13:** right as written.
+- The Browser offers both empty racks (`builtin_catalog.cpp:77-80`). Without the staged drum table, `plan.cpp:89-100` calls them unsupported.
+- The queue threw on any skipped row, and `exportBlockingProblems` also carried the rack line, so either half alone still failed the export. "Before it starts" said nothing.
+
+**Tests through the user's path:**
+- `browserInstrumentRenders` (`tests/test_ui_document.cpp`, `--export-blocks-only`) does what the window's `loadBuiltin` does: `insertBuiltin` with Exclusive Arm on, a sample, a drawn note, Arm clicked off through `ui::armTracks`. It then checks the admission (what greys Export), the Export page's render, `bounceTrackToNewTrack` and `freezeTrack`. After the repair it also checks that Monitor In still greys Export and that Auto does not.
+- `unplayableRackExport` adds an empty Drum Rack and a MIDI Effect Rack. It checks that playback skips them, that Main and one other track export without them, and that `unplayableForExport` names them for "Before it starts".
+- In the real window, the export-doors probe (`adi_ui_export_doors_tests`) loads OneShot through `root_->loadBuiltin` and checks that Export is not greyed. Then it inserts an empty Drum Rack and checks the page's notes for "\"Drum Rack\" cannot play yet and is left out of the file, as it is in playback."
+- `browserDevices`, `browserStarterDrums` and `drumBrowser` (`tests/test_ui_shell.cpp`) check that both racks leave the Browser in a song that cannot play them, and that the Drum Rack stays in a song that can.
+
+**Fix:**
+- `src/adi/render/queue.cpp:128`: `inputMonitor` no longer counts a MIDI or instrument track on Auto. One on Monitor In is still refused, as on main, because playback plays only live notes there (`midi_clips.cpp:984`, `:1180`).
+- `queue.cpp:618-641` (`skipsOwnerlessRow`, `unplayableForExport`) and `:1102`: refuse only an ownerless row, no longer any skipped row.
+- `src/adi/engine/session.cpp:2786`: the rack line stays a playback problem and leaves `exportBlockingProblems`.
+- `src/juce/ui_main.cpp:1055-1068`: "Before it starts" names the rack, on the simple and the advanced side.
+- `src/juce/ui_browser.cpp:1472-1478`, `:1495`, `:1733`: `rackPlays` hides the rack in Browser lists and in Favorites.
+- Six window reference pictures changed. Each loses one Browser row. The checker compared crops: one box per picture, nothing else.
+
+**Fails without:**
+- inputMonitor reverted: the four SC-677 checks fail with "# MIDI monitors live MIDI input.", and the doors probe fails.
+- After the repair, putting back the first round's inputMonitor fails "on Monitor In Export is still greyed".
+- The queue condition reverted alone, or the session gate alone: both SC-689 exports fail.
+- `rackPlays` forced true: the Browser checks fail (three in `--browser-devices-only`, plus the Drums one in the full suite).
+- The window notice removed: "the rack that cannot play is named under Before it starts" fails.
+
+**Register:** both rows sit at the end of round 2's "Export and import" (after SC-403).
+- SC-677: grade A, export, wave 1.
+- SC-689: grade B, export, wave 2.
+- Both read "Wrong · Fixed on the branch", with their tests named.
+
+**Left undone:**
+- Freeze and the bounces still refuse any track while an unplayable rack is in the song. Both capture through `freeze_capture.cpp:343`, which needs the whole song resolved. Read, not run; kept strict, as for placeholders. My commit adds the bounces to the row.
+- A preset for those rack kinds, if one exists, is hidden with its rack. Whether one is left in the All search was not checked.
+
+**New faults (read, not run):** for audio tracks, the render check reads only the stored arm, while the Arm button writes only the session's arm. So an audio track with an external input on Auto, stored armed, is refused for export even after Arm is clicked off. One armed only with the button is not refused, and it renders silence offline either way. The check and the session disagree about which arm counts.
+For win: the audio-arm disagreement above is outside F1. Say if you want a finding for it.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2, no warnings): ADI, adi_ui_document_tests, adi_ui_shell_tests, and the render-queue, session, freeze, bounce and export suites.
+
+**Ran** (ctest, DISPLAY unset), all passed in the recheck on `ee66e0276`:
+- adi_ui_document_tests and adi_ui_shell_tests (full runs)
+- adi_render_queue_tests, adi_tracked_render_queue_tests
+- the three freeze suites, adi_track_bounce_tests
+- the collect, export and offline-capture suites (including adi_ui_export_doors_tests, export_drop, quit_export and batch_midi)
+- adi_track_recording_tests, adi_play_render_tests
+
+All six validators pass, also after my commit, which changes only SANITY-CHECK.md.
+
+**Not run:** adi_acceptance_wts01; the GUI suites that need an X server; MSVC and Apple clang.
+
+**Checks** (separate agents):
+- The first check failed the branch. Its fix also rendered a MIDI track on Monitor In, whose clips playback leaves silent: a file with notes nobody heard, against ADR-0270 d2. The repair narrowed it to Auto and gave the row file:line.
+- The recheck passed, with two wording nits, fixed in `40c6c8c2b`: the bounces refuse like Freeze, and the refusal reads "# MIDI …" (the stored template name, existing behaviour).
+
+For win: fixes ready: claude-work/sane-1-13-export-blocks at 40c6c8c2b (from main at 8364b710e)
+
 ## 2026-12-24 14:53 UTC · Job 8, F4: a crash loses a MIDI take still recording
 
 **Branch:** `claude-work/sane-4-midi-crash-take` at `ccfd41c1f`, from main at `8364b710e`. There are two commits; the second is mine, after the check.
