@@ -3531,6 +3531,14 @@ void controlBarFeedback(const std::filesystem::path &dir) {
     bar.setCpuLoad(TransportBar::CpuLoad{1.2f, .2f, true, false, late});
     check(bar.cpu.getTooltip().contains("2 MIDI") && bar.cpu.getTooltip().contains("Compressor on 3 Audio"),
           "SC-676: the longest device need not belong to the busiest track");
+    auto rackDevices = std::make_shared<ParameterPublication>();
+    auto &rack = rackDevices->emplace_back();
+    rack.id = 30;
+    rack.track = 4;
+    rack.rackChains.emplace_back().devices.push_back(lateDevice);
+    root.devices.publication = [rackDevices] { return rackDevices; };
+    bar.setCpuLoad(TransportBar::CpuLoad{.3f, .2f, true, false, late});
+    check(bar.cpu.getTooltip().contains("Compressor on 3 Audio"), "SC-676: the slowest device is named inside a rack too");
     late.cause = engine::LateCause::Disk;
     bar.setCpuLoad(TransportBar::CpuLoad{.3f, .2f, true, false, late});
     check(bar.cpu.getTooltip().contains("disk") && !bar.cpu.getTooltip().contains("Compressor"),
@@ -15725,7 +15733,314 @@ void midiTurnBeforeCompareAndSave(const std::filesystem::path &dir) {
               "SC-281: the track default holds the value heard at the press");
     }
 }
+// A mapping belongs to the control, wherever its device sits: on the track, in a rack, in a rack inside
+// one, in a drum pad. It follows the device through moves, saving and Undo, and is silent once it is gone.
+void midiIntoRacks(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    if (const auto *info = findBuiltin(uid); !info || !info->available) return;
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "midi-racks.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error), "SC-59: jump takeover for devices in racks");
+    AppCommands commands(prefs);
+    const auto path = dir / "midi-racks.adi";
+    auto doc = ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-59: a song for devices in racks");
+    if (!doc) return;
+    check(test::installDrumChains(doc->store()), "SC-59: the later song format that stores drum pads");
+    // Track 4: Plain, then FX { Dry: First ; Wet: Side, Inner { Deep: Deepest } }. Track 2: Kit { Kick: Pad }.
+    doc->store().db().exec(
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype,version) VALUES"
+        "(90,'internal','org.adidaw.builtin.utility','Utility','effect','2');"
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4),(60,2);"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES"
+        "(80,70,1,'FX',1,'audio_effect'),(84,60,0,'Kit',1,'drum');"
+        "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(71,80,0,'Dry'),(72,80,1,'Wet'),(74,84,0,'Kick');"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(82,72,1,'Inner',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(73,82,'Deep');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name) VALUES(79,70,90,0,'Plain'),(81,71,90,0,'First'),"
+        "(86,72,90,0,'Side'),(83,73,90,0,'Deepest'),(85,74,90,0,'Pad');"
+        "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,choke_group,is_return) VALUES(74,36,60,NULL,0);");
+    doc.reset();
+    std::unique_ptr<AdiRootComponent> root;
+    std::int64_t now = 0;
+    int gestures = 0;
+    const auto refresh = [&] {
+        doc->tick(now += 1000);
+        root->frame();
+    };
+    const auto open = [&] {
+        root.reset();
+        doc.reset();
+        doc = ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+        if (!doc) return false;
+        root = std::make_unique<AdiRootComponent>(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                                                  doc->sessionState(), "midi-racks");
+        root->devices.parameterDemand = [&](const void *consumer, const std::vector<std::int64_t> &ids) {
+            doc->setParameterDemand(consumer, ids);
+        };
+        root->devices.publication = [&] { return doc->parameterFeed().current(); };
+        root->automationParameters = [&](std::int64_t track) { return doc->automationParameters(track); };
+        root->devices.gesture = [&](std::int64_t device, const std::string &parameter, engine::ParamEventKind kind,
+                                    double value) {
+            ++gestures;
+            const bool ok = doc->parameterGesture(device, parameter, kind, value);
+            if (!ok) root->say(doc->error()); // as the application does
+            return ok;
+        };
+        root->devices.submit = [&](const std::string &op, Payload payload) {
+            return doc->deviceAction(op, std::move(payload));
+        };
+        root->settleEdits = [&] { return doc->settleParameters(); };
+        root->editsHeld = [&] { return doc->hasPendingParameterGestures(); };
+        root->setSize(1200, 800);
+        refresh();
+        return true;
+    };
+    if (!open()) {
+        check(false, "SC-59: reopen the song with racks");
+        return;
+    }
+    const auto head = [&] { return History(doc->store()).head(); };
+    const auto input = [&](int cc, int raw) {
+        root->remoteMidi("Keys", 1, cc, raw, false, juce::Time::getMillisecondCounterHiRes());
+    };
+    const std::string knob = "4", activator(kDeviceActivatorParamRef);
+    const auto value = [&](std::int64_t device) {
+        const auto *instance = doc->session().instanceFor(device);
+        return instance ? instance->getParam(knob).normalized : -1.;
+    };
+    // Turns the knob and rests it. True when this device alone follows, in one step of Undo.
+    const std::map<std::int64_t, int> knobs{{79, 50}, {81, 51}, {86, 52}, {83, 53}, {85, 54}};
+    const auto turn = [&](std::int64_t device, int raw) {
+        const auto before = head();
+        std::map<std::int64_t, double> others;
+        for (const auto &[id, cc] : knobs)
+            if (id != device) others[id] = value(id);
+        const int cc = knobs.at(device);
+        input(cc, raw - 5);
+        input(cc, raw);
+        root->settleRemoteMidi();
+        refresh();
+        const auto step = doc->ops().nextUndo();
+        return head() != before && step && std::abs(value(device) - raw / 127.) < .001 &&
+               std::ranges::all_of(others, [&](const auto &other) { return value(other.first) == other.second; });
+    };
+    const auto everyKnob = [&](int raw, const char *when) {
+        for (const auto &[device, cc] : knobs)
+            check(turn(device, raw + cc - 50),
+                  ("SC-59: " + std::string(when) + ", the knob of device " + std::to_string(device) + " moves it alone").c_str());
+    };
+    for (const auto &[device, cc] : knobs) {
+        const auto target = root->deviceAutomationTarget(device, knob);
+        check(target && target->first == (device == 85 ? 2 : 4) && root->armMidiMap(target->second),
+              ("SC-59: device " + std::to_string(device) + " offers its control to MIDI Map Mode").c_str());
+        if (!target) continue;
+        input(cc, 50);
+        root->toggleMidiMap();
+    }
+    refresh();
+    everyKnob(20, "as mapped");
+    // One turn, one step.
+    const auto start = head();
+    const double was = value(83);
+    const bool turned = turn(83, 100), undone = root->command(AppCommands::Undo);
+    refresh();
+    check(turned && undone && head() == start && std::abs(value(83) - was) < 1e-6,
+          "SC-59: one Undo takes back a mapped turn two racks deep");
+    const bool redone = root->command(AppCommands::Redo);
+    refresh();
+    check(redone && std::abs(value(83) - 100 / 127.) < .001, "SC-59: and Redo makes it again");
+    // A device's own switch, inside a rack.
+    if (const auto target = root->deviceAutomationTarget(86, activator)) {
+        check(root->armMidiMap(target->second), "SC-59: arm a Device Activator inside a rack");
+        input(60, 127);
+        root->toggleMidiMap();
+        const auto enabled = [&] {
+            return doc->store().db().execAndGet("SELECT enabled FROM devices WHERE id=86").getInt() != 0;
+        };
+        input(60, 0);
+        refresh();
+        const bool off = !enabled();
+        input(60, 127);
+        refresh();
+        check(off && enabled(), "SC-59: a mapped Device Activator switches its device inside a rack");
+    } else
+        check(false, "SC-59: a Device Activator inside a rack can be mapped");
+
+    // Moves: out of a rack, into one, from one rack into another, and within a chain.
+    const auto move = [&](std::int64_t device, std::int64_t chain, std::int64_t ord) {
+        const bool ok = doc->deviceAction("device.move", {{"id", device}, {"chain", chain}, {"ord", ord}});
+        refresh();
+        return ok;
+    };
+    check(move(81, 70, 2) && move(79, 71, 0) && move(83, 72, 2) && move(86, 72, 3),
+          "SC-59: move devices out of, into, between and within the racks");
+    everyKnob(40, "after the moves");
+    check(move(82, 71, 1) && move(83, 73, 0), "SC-59: move a rack into another chain and a device back into it");
+    everyKnob(60, "with its rack moved");
+    // A copy is a device of its own: the mapping stays with the first.
+    const auto count = [&](const char *sql) { return doc->store().db().execAndGet(sql).getInt(); };
+    const auto duplicate = [&](std::int64_t device, std::int64_t track) {
+        const auto feed = doc->parameterFeed().current();
+        const auto *source = publishedDevice(*feed, device);
+        std::vector<DeviceCopy> copies;
+        const auto before = count("SELECT count(*) FROM devices");
+        const bool ok = source && doc->copyDevices(std::span(source, 1), copies) &&
+                        doc->pasteDevices(copies, track, {}, ProjectDocument::DevicePaste::Duplicate);
+        refresh();
+        return ok && count("SELECT count(*) FROM devices") > before;
+    };
+    {
+        root->copyTrackDevices = [&](Payload &contents, OpTransactionInputs &inputs, std::string &reason) {
+            reason = doc->copyTrackDevices(contents, inputs) ? std::string{} : doc->error();
+            return reason.empty();
+        };
+        UiPeerRoot peer; // Duplicate acts on the track only with the keyboard on its title
+        peer.setSize(1200, 800);
+        peer.addAndMakeVisible(*root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        auto &selection = root->arrangement.geometry.selection;
+        selection = {};
+        selection.track = 2;
+        root->publishSelection();
+        root->arrangement.headers.grabKeyboardFocus();
+        const bool copied = root->command(AppCommands::Duplicate);
+        refresh();
+        check(copied && count("SELECT count(*) FROM devices WHERE name='Pad'") == 2,
+              ("SC-59: duplicate the track with the drum rack. " + root->error()).c_str());
+        peer.removeChildComponent(root.get());
+    }
+    check(turn(85, 90), "SC-59: the first drum pad keeps its knob beside a copy of its track");
+    while (count("SELECT count(*) FROM devices WHERE name='Pad'") > 1 && root->command(AppCommands::Undo)) {
+    }
+    check(count("SELECT count(*) FROM devices WHERE name='Pad'") == 1, "SC-59: undo the copy of the track");
+    refresh();
+    check(duplicate(81, 4), "SC-59: duplicate a mapped device");
+    everyKnob(25, "beside a duplicate of its device");
+    check(count("SELECT count(*) FROM controller_maps") == 6 &&
+              count("SELECT count(*) FROM plugin_params WHERE param_id='4' AND device_id IN(81,85)") == 2 &&
+              count("SELECT count(*) FROM plugin_params p WHERE p.param_id='4' AND p.device_id>86 AND EXISTS("
+                    "SELECT 1 FROM plugin_params o WHERE o.param_id='4' AND o.device_id IN(81,85) AND "
+                    "o.normalized_value=p.normalized_value)") == 0,
+          "SC-59: a duplicate takes no mapping and does not follow the first one's knob");
+
+    // Automation finds the same devices: the lane of a control two racks deep.
+    const auto listed = [&](std::int64_t device) {
+        return std::ranges::any_of(root->automationChoices(4), [&](const auto &t) {
+            return t.ownerKind == "device" && t.ownerId == device;
+        });
+    };
+    check(!listed(83) && root->showDeviceAutomation(83, knob) && root->automationMode(),
+          "SC-59: Show Automation works on a control inside a rack");
+    auto lane = root->automationTarget(4);
+    check(lane.ownerId == 83 && lane.nativeParamId == knob && lane.device == "Deepest" && listed(83) && !listed(86) &&
+              std::abs(root->automationCurrent(lane) - value(83)) < 1e-6,
+          "SC-59: the track shows that control at its own value, and its chooser lists the one device");
+    check(root->addAutomationLane(4, lane), "SC-59: Add Automation Lane for a control inside a rack");
+    refresh();
+    const auto pinned = [&] {
+        const auto &lanes = root->additionalAutomationLanes(4);
+        return lanes.size() == 1 && lanes[0].target.ownerId == 83 && lanes[0].target.device == "Deepest" &&
+               lanes[0].target.nativeParamId == knob;
+    };
+    check(pinned(), "SC-59: the lane stands under the track, named by its device");
+
+    // Saved, with the rack's chains in another order, and opened again.
+    doc->store().db().exec("UPDATE device_chains SET ord=1-ord WHERE id IN(71,72)");
+    check(open(), "SC-59: open the song again");
+    if (!doc || !root) return;
+    everyKnob(70, "after opening the song again");
+    root->setAutomationMode(true);
+    refresh();
+    check(pinned(), "SC-59: a lane inside a rack is there after opening the song again");
+
+    // Gone: the knob of a deleted device moves nothing and says nothing, and Undo brings it back.
+    const auto quiet = [&](std::initializer_list<std::int64_t> devices) {
+        root->say({});
+        const auto said = root->status.messageText();
+        const auto before = head();
+        const int calls = gestures;
+        for (const auto device : devices) {
+            input(knobs.at(device), 11);
+            input(knobs.at(device), 90);
+        }
+        root->settleRemoteMidi();
+        refresh();
+        return head() == before && gestures == calls && root->status.messageText() == said && root->error().empty();
+    };
+    check(doc->deviceAction("device.remove", {{"id", 83}}), "SC-59: delete a mapped device inside a rack");
+    refresh();
+    check(quiet({83}) && turn(81, 33), "SC-59: the knob of a deleted device does nothing, quietly; the others go on");
+    check(root->command(AppCommands::Undo) && root->command(AppCommands::Undo), "SC-59: undo the turn and the delete");
+    refresh();
+    check(turn(83, 44), "SC-59: the mapping is back with its device");
+    check(doc->deviceAction("chain.delete", {{"id", 71}}), "SC-59: delete a chain with a mapped device and a rack in it");
+    refresh();
+    check(quiet({79, 83}) && turn(86, 35), "SC-59: the knobs of a deleted chain do nothing; those of the other chain go on");
+    check(root->command(AppCommands::Undo) && root->command(AppCommands::Undo), "SC-59: undo the turn and the delete of the chain");
+    refresh();
+    everyKnob(30, "after a deleted chain came back");
+    // A rack deleted while the knob of a device inside it still turns: the turn lands first.
+    const double resting = value(85);
+    root->say({});
+    input(knobs.at(85), 80);
+    check(root->devices.action("device.remove", {{"id", 84}}), "SC-59: delete a drum rack in mid-turn");
+    refresh();
+    check(root->error().empty() && !doc->hasPendingParameterGestures() && !root->editHeld(),
+          "SC-59: a turn cut short by a delete leaves nothing pending and says nothing");
+    check(quiet({85}), "SC-59: the knob of a deleted drum pad does nothing, quietly");
+    check(turn(83, 21), "SC-59: and the other knobs go on");
+    const bool back = root->command(AppCommands::Undo) && root->command(AppCommands::Undo);
+    refresh();
+    const double heard = value(85);
+    const bool before = root->command(AppCommands::Undo);
+    refresh();
+    check(back && before && std::abs(heard - 80 / 127.) < .001 && std::abs(value(85) - resting) < 1e-6,
+          "SC-59: Undo brings the rack back with the value that was heard, then takes back the turn");
+    root.reset();
+}
 #endif
+// A turn of a mapped knob can be undone at once, in a song that has no step yet.
+void midiTurnIsUndoable(const std::filesystem::path &dir) {
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "midi-undoable.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error), "SC-59: jump takeover for the first turn");
+    AppCommands commands(prefs);
+    const auto path = dir / "midi-undoable.adi";
+    auto doc = ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-59: a song without a step");
+    if (!doc) return;
+    doc->store().db().exec("INSERT INTO controller_maps(id,device_name,protocol,channel,msg_type,msg_num,target_kind,"
+                           "target_id,target_param) VALUES(1,'Keys','midi',1,'cc',20,'track',4,'pan')");
+    doc.reset();
+    doc = ProjectDocument::open(path, false, {}, error);
+    if (!doc) return;
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "midi-undoable");
+    root.settleEdits = [&] { return doc->settleParameters(); };
+    root.editsHeld = [&] { return doc->hasPendingParameterGestures(); };
+    root.beginBoundDrag = [&](std::int64_t binding, const gesture::RelativeScalarSelection &selection,
+                              const std::string &name) {
+        return doc->beginMixerDrag(selection, std::nullopt, name, binding);
+    };
+    root.boundDrag = [&](std::int64_t binding, double value) { return doc->mixerDrag(value, binding); };
+    root.endBoundDrag = [&](std::int64_t binding) { return doc->endMixerDrag(binding); };
+    root.cancelBoundDrag = [&](std::int64_t binding) { doc->cancelMixerDrag(binding); };
+    root.setSize(1200, 800);
+    root.frame();
+    root.refreshHistoryControls();
+    const auto pan = [&] { return root.current()->findTrack(4)->pan; };
+    const double before = pan();
+    check(!root.canUndo(false) && !root.canUndo(true) && root.undoTitle(false) == "Nothing to Undo", "SC-59: nothing to undo yet");
+    root.remoteMidi("Keys", 1, 20, 90, false, juce::Time::getMillisecondCounterHiRes());
+    root.remoteMidi("Keys", 1, 20, 100, false, juce::Time::getMillisecondCounterHiRes());
+    root.refreshHistoryControls();
+    check(!History(doc->store()).head() && std::abs(pan() - before) > .1 && root.canUndo(false) && !root.canUndo(true) &&
+              root.undoTitle(false) == "Undo",
+          "SC-59: a mapped knob still turning can be undone, a song's first edit included; Redo waits");
+    check(root.command(AppCommands::Undo) && std::abs(pan() - before) < 1e-9 && !root.canUndo(false) && root.canUndo(true),
+          "SC-59: Undo takes that turn back at once, and Redo offers it");
+}
 // SC-59 review findings: an absolute knob's first message can be 1, 65 or 127, and one
 // controller can move two mapped parameters at once.
 void midiLearnModes(const std::filesystem::path &dir) {
@@ -16071,7 +16386,9 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     midiDeviceLearn(dir);
     midiTurnBeforeCompareAndSave(dir);
+    midiIntoRacks(dir);
 #endif
+    midiTurnIsUndoable(dir);
     midiLearnModes(dir);
     std::string error;
     settings::AppSettings prefs(appdata::App::Daw, dir / "midi-map-settings.json");
@@ -36365,6 +36682,28 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         check(!host.contains(key3), "with Auto-Open off, adding a plug-in opens nothing");
         settings.set("plugins.autoOpenWindows", true, {}, offWhy);
         commands.reload();
+        // The same for a plug-in inside a rack: its window opens by itself and shows with its track.
+        const auto flat = std::exchange(root.devices.publication, {});
+        auto nested = std::make_shared<ParameterPublication>();
+        auto &rack = nested->emplace_back();
+        rack.id = 900;
+        rack.track = 2;
+        rack.rack = true;
+        auto &branch = rack.rackChains.emplace_back();
+        branch.id = 901;
+        branch.devices = *flat();
+        root.devices.publication = [nested] { return nested; };
+        root.pluginAdded(3);
+        root.frame();
+        const bool nestedOpened = host.contains(key3) && host.shown(key3);
+        root.arrangement.geometry.selection.track = 3;
+        root.frame();
+        const bool nestedHidden = host.contains(key3) && !host.shown(key3);
+        root.arrangement.geometry.selection.track = 2;
+        root.frame();
+        check(nestedOpened && nestedHidden && host.shown(key3), "a plug-in inside a rack opens its window, which shows with its track");
+        root.devices.publication = flat;
+        root.frame();
     }
     host.closeAll(false);
     refuse = "This VST3 has no editor";
