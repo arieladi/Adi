@@ -4,6 +4,41 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 20:55 UTC · Job 8, F8: freeze changes while playing are refused before they are written
+
+**Branch:** `claude-work/sane-8-freeze-while-playing` at `335904d7f`, from main at `8364b710e`. One commit.
+
+**Verdict on the finding:** right as written; the line numbers have moved, and one more path is affected. The engine refuses a change to the frozen set while playing at `session.cpp:2894-2895`. `ProjectDocument::unfreezeTrack` committed first and only then called `synchronise()`, so the song was written, the engine refused it, and later edits were not heard until Stop. Delete Track (`beforeDeleteTrack`, then `requireTrackPluginState`) and Undo and Redo (`submitter_.undo()/redo()`, `ui_shell.cpp:8799`) had no check either. The extra path is Cut on a selected track (`ui_shell.cpp:4248`). It uses the same `beforeDeleteTrack` hook, so the same fix covers it. Flatten is safe: `startTrackRender` already refuses while playing.
+
+**Tests through the user's path:** `trackRenderLifecycle` in `adi_ui_document_tests --track-render-only`. The frozen track plays through the real document (prepare, Play through the mailbox, process blocks). The test then makes the document calls the window makes:
+- `doc->unfreezeTrack(2)`, as `renderTrack` calls it: "SC-684: Unfreeze Track while playing is refused before it is written". It returns false with "Stop playback first.", the freeze and the Undo head are kept, and the next edit is heard ("after a refused Unfreeze the engine takes the next edit while playing").
+- `doc->requireTrackPluginState({2})`, behind Delete Track and Cut Track: "SC-684: Delete Track on a frozen track while playing is refused before it is written". The control check shows that a plain track is still deleted and brought back while playing.
+- `doc->ops().undo()` and `redo()`, as the Undo and Redo commands call them: an Undo that unfreezes, an Undo that brings a frozen track back, and a Redo that freezes are each refused. "after Stop, Undo brings the frozen track back", and a volume Undo still runs while playing.
+
+**Fix** (the ruling: check before the commit and say "Stop playback first."):
+- `src/adi/ui/project_document.cpp:2473`: `unfreezeTrack` checks `playbackHoldsFreeze()` (helper at `:2007`) first.
+- `project_document.cpp:1970`: `requireTrackPluginState` refuses while playing when a listed track, or a track it holds, has frozen audio (`holdsFrozenTrack`, `:604`).
+- `project_document.cpp:811`: the `prepareProjectUndo` hook calls `freezeStepAllowed(false)` (`:2010`). `stepChangesFreeze` (`:614`) reads the step's ops: `track.setFreeze`, `group.setFreezeScope`, or a `track.create`/`track.delete` that holds or names frozen audio.
+- `src/adi/ui/op_submitter.hpp:187-192`: a new `prepareProjectRedo` hook, checked in `redo()`, set at `project_document.cpp:816`.
+
+**Fails without:** each guard reverted alone fails its own check. Unfreeze: 7 SC-684 checks, the later ones because the engine falls behind. Delete: 1 check. The Undo hook: the two Undo checks, "after Stop", and an older ADR-0269 check. The Redo hook: the Redo check.
+
+**Register:** SC-684, last row of round 2's "Tracks, mixer and routing" (after SC-281). Grade B, queue tracks, wave 2, "new; beside SC-86, SC-534". State: Fixed on the branch, with the test named and the not-done part written. `DECIDED.md:159` (ADR-0270 d4-d6, freeze while playing "in work") does not conflict, because freeze is stopped-only today.
+
+**Left undone** (in the row): the Undo History window can move several steps at once (`OpSubmitter::restore`, `restoreHistoryHead`, `revertSnapshot`), and these still go past the new hooks. A jump that changes the frozen tracks while playing is still written, then refused by the engine. The checker proved this with `doc->ops().restore(0)`. The finding names only Undo and Redo, so this is the longer part, written down. To fix it, either check every step on the path, or let the engine take the change while it plays.
+
+**New faults:** none.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI and the document, shell, freeze, control projection, render budget, export exclusion and undo suites.
+
+**Ran:** 10 suites through ctest, including `adi_ui_shell_tests` (120 s). The checker ran 12, among them `adi_ui_shell_tests`, `adi_ui_seams_tests`, `adi_mix_document_tests`, `adi_app_control_tests` and `adi_param_live_replay_tests`. All passed. The six validators pass.
+
+**Not run:** a window-level test of the Status Bar text (the window passes the document's error straight to `fail()`); `adi_ui_quit_export_tests` probably skipped its live fixture without DISPLAY; the full ctest set; macOS, Windows and clang builds.
+
+**Second check** (a separate agent): passed with no problems. It covered groups holding a frozen track, Flatten and Bounce in Place Undo, and checked that Duplicate and Paste do not copy frozen audio.
+
+For win: fixes ready: claude-work/sane-8-freeze-while-playing at 335904d7f (from main at 8364b710e)
+
 ## 2026-12-24 20:50 UTC · Job 8, F11: Auto Fades in every render
 
 **Branch:** `claude-work/sane-11-auto-fades-render` at `31e9b38e1`, from main at `8364b710e`. Two commits: the fix `524f157e6`, and a repair `31e9b38e1` after the first check.
