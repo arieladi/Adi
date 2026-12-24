@@ -11,8 +11,8 @@
 # test_markdown_only.sh beside this file is its test table; ci.yml's `plan`
 # runs it before it runs this.
 #
-# code=false means: every file the pull request changes is Markdown, and no
-# build leg reads any of them. ci.yml then runs the validators and nothing
+# code=false means: every file the pull request changes is Markdown under
+# adi_daw/docs or adi_daw/collab, and no build leg reads any of them. ci.yml then runs the validators and nothing
 # else, and ui.yml skips the GUI shell. Before this, a pull request of notes or
 # plans cost a full run, about 200 job-minutes from a pool of about 20 jobs.
 #
@@ -20,9 +20,12 @@
 # broken one through. check_spec_layout.py compares SPEC.md against the sizes
 # the compiler produced, and adi_settings_tests reads OPS.md and
 # SETTINGS-CATALOGUE.md. Those are found, not listed: a Markdown file whose
-# name appears as a quoted string in the code the legs compile or the scripts
-# they run is treated as code. A list here would be one more thing to forget
-# the day a test starts reading another document.
+# name ends a quoted string in the code the legs compile or the scripts they
+# run, or that a CMake file names, is treated as code. A list here would be one
+# more thing to forget the day a test starts reading another document. Two
+# things a name cannot show are kept out by place: Markdown outside docs and
+# collab (licence texts, fixtures, the plug-ins' notes) and docs/format, which
+# tests open as a folder. Both build.
 #
 # ONLY A PULL REQUEST INTO MAIN CAN SKIP. A stacked pull request's base is the
 # branch of the pull request below it, so HEAD^1..HEAD is what it changes on
@@ -36,6 +39,14 @@
 # a pull request); either one naming another branch builds, and so does
 # neither being set.
 #
+# THE SAME QUESTION FOR ANY LIST OF FILES:
+#
+#   bash .github/scripts/markdown_only.sh --files COMMIT < list
+#
+# reads the files' names on stdin, one a line, and the code that may read them
+# at COMMIT. already_proven.py asks this for what changed on main since a run
+# that built everything. No event and no base is looked at then.
+#
 # Every doubt answers code=true. Not a pull request, a base other than main or
 # no base at all, not GitHub's merge commit, a diff that cannot be read: all of
 # it builds.
@@ -43,6 +54,11 @@ set -euo pipefail
 
 say() { printf '%s\n' "$*" >&2; }
 
+at=HEAD
+if [ "${1:-}" = --files ]; then
+  at=${2:?--files wants the commit to read the code at}
+  changed=$(tr -d '\r')
+else
 if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
   say "event ${GITHUB_EVENT_NAME:-unset}, not a pull request: every leg runs"
   echo "code=true"; exit 0
@@ -76,6 +92,8 @@ if ! changed=$(git diff --no-renames --name-only 'HEAD^1' HEAD); then
   say "git diff failed: every leg runs"
   echo "code=true"; exit 0
 fi
+fi   # --files
+
 if [ -z "$changed" ]; then
   say "no changed files found: every leg runs"
   echo "code=true"; exit 0
@@ -84,20 +102,39 @@ fi
 # Where a build leg can read a document from: what it compiles and what it runs.
 # The validators are not here on purpose -- they read Markdown and always run.
 readers=(adi_daw/src adi_daw/tests adi_daw/CMakeLists.txt adi_daw/cmake
-         adi_daw/plugins adi_daw/pd .github/scripts)
+         adi_daw/plugins adi_daw/pd adi_daw/tools .github/scripts
+         ':(exclude)adi_daw/tools/validate_*.py')
+
+# read_by_a_leg NAME: 0 a leg names it, 1 none does, anything else an error.
+read_by_a_leg() {
+  local rc=0 found
+  # As the end of a quoted string: "NAME", or a path that ends in it.
+  git grep -q -F -e "$1\"" "$at" -- "${readers[@]}" || rc=$?
+  [ "$rc" -eq 1 ] || return "$rc"
+  # Unquoted, as CMake writes a path: install(FILES docs/NAME ...). Its comment
+  # lines are left out; they name documents nobody opens.
+  rc=0
+  found=$(git grep -h -F -e "$1" "$at" -- 'adi_daw/*.cmake' 'adi_daw/*CMakeLists.txt') || rc=$?
+  [ "$rc" -le 1 ] || return "$rc"
+  found=$(sed '/^[[:space:]]*#/d' <<< "$found")
+  [[ "$found" == *"$1"* ]] || return 1
+}
 
 code=false
 while IFS= read -r f; do
   case "$f" in
-    *.md)
+    adi_daw/docs/format/*)
+      say "code:        $f (tests read docs/format as a folder)"
+      code=true
+      ;;
+    adi_daw/docs/*.md|adi_daw/collab/*.md)
       base=${f##*/}
-      # git grep: 0 found, 1 not found, anything else an error -- which builds.
       rc=0
-      git grep -q -F "\"$base\"" -- "${readers[@]}" || rc=$?
+      read_by_a_leg "$base" || rc=$?
       if [ "$rc" -eq 1 ]; then
         say "markdown:    $f"
       elif [ "$rc" -eq 0 ]; then
-        say "build input: $f (\"$base\" is read by a leg)"
+        say "build input: $f ($base is read by a leg)"
         code=true
       else
         say "git grep failed on $f: every leg runs"
@@ -112,6 +149,6 @@ while IFS= read -r f; do
 done <<< "$changed"
 
 if [ "$code" = false ]; then
-  say "only Markdown no leg reads: the validators run, the builds do not"
+  say "only documents no leg reads: the validators run, the builds do not"
 fi
 echo "code=$code"

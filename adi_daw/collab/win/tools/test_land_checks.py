@@ -377,6 +377,9 @@ def workflow_names() -> list[tuple[str, bool]]:
     root = HERE.parents[3]
     ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     ui = (root / ".github/workflows/ui.yml").read_text(encoding="utf-8")
+    proven = (root / ".github/scripts/already_proven.py").read_text(encoding="utf-8")
+    main_only = [m.group(1) for m in re.finditer(
+        r"^    name: '([^'\n]+)'\n(?:    .*\n)*?    if: github\.event_name != 'pull_request' &&", ci, re.M)]
 
     def top_name(txt):
         m = re.search(r"^name:\s*['\"]?(.+?)['\"]?\s*$", txt, re.M)
@@ -426,6 +429,23 @@ def workflow_names() -> list[tuple[str, bool]]:
          event_paths(ui, "pull_request") == as_list(land_checks.UI_PR_PATHS)),
         ("ui.yml's paths for a push are UI_PUSH_PATHS",
          event_paths(ui, "push") == as_list(land_checks.UI_PUSH_PATHS)),
+        # The proof that lets main skip its legs hangs on names and on one notice.
+        (f"the first jobs are named {land_checks.PLAN!r} and {land_checks.GUI_PLAN!r}, where "
+         "already_proven.py looks for the tree",
+         job_names(ci)[:1] == [land_checks.PLAN] and job_names(ui)[:1] == [land_checks.GUI_PLAN]),
+        ("both first jobs write down the tree they check out, under the title already_proven.py reads",
+         all(re.search(r"""tree=\$\(git rev-parse 'HEAD\^\{tree\}'\)\n\s+echo "::notice title="""
+                       + re.search(r'^NOTICE = "(.+)"$', proven, re.M).group(1) + r'::\$tree"', w)
+             for w in (ci, ui))),
+        (f"both workflows have the job {land_checks.PROOF_PREFIX!r}, named by the proof alone",
+         all(re.search(rf"^  already-proven:\n    name: '{land_checks.PROOF_PREFIX}: "
+                       r"\$\{\{ needs\.(?:plan|changes)\.outputs\.proof \}\}'$", w, re.M) for w in (ci, ui))),
+        ("both ask already_proven.py about their own file, on a push alone, and build when it fails",
+         all(re.search(rf"id: proof\n\s+if: github\.event_name == 'push'\n(?:.*\n){{1,5}}?\s+out=\$\(python3 -I "
+                       rf"\.github/scripts/already_proven\.py {f}\) \|\| out='mode='\n", w)
+             for f, w in (("ci.yml", ci), ("ui.yml", ui)))),
+        (f"the legs that run on main alone are exactly MAIN_ONLY_LEGS (found {main_only})",
+         main_only == list(land_checks.MAIN_ONLY_LEGS)),
         ("both workflows still run on a pull request and on a push to main",
          all(event_block(w, e) for w in (ci, ui) for e in ("pull_request", "push"))),
     ]
@@ -450,6 +470,8 @@ def path_checks() -> list[tuple[str, bool]]:
         (".github/workflows/ui.yml", False, True),
         (".github/scripts/markdown_only.sh", True, True),
         (".github/scripts/test_markdown_only.sh", True, False),
+        (".github/scripts/already_proven.py", True, True),
+        (".github/scripts/test_already_proven.py", True, False),
         (".github/workflows/console-plugin.yml", False, False),
         ("adi_daw", False, False),                     # the folder's name alone is not a file in it
         ("adi_daw_other/x.cpp", False, False),
@@ -470,6 +492,11 @@ def path_checks() -> list[tuple[str, bool]]:
     out.append(("paths: no filter at all (None) watches every file and starts on any change",
                 w("README.md", None) and land_checks.starts_run([], None)
                 and land_checks.starts_run(COLLAB, None)))
+    doc = land_checks.is_document
+    out.append(("documents: Markdown under docs and collab, and nothing else",
+                all(map(doc, ("adi_daw/docs/PLAN.md", "adi_daw/collab/win.md", "adi_daw/docs/review/x.md")))
+                and not any(map(doc, ("adi_daw/docs/format/SPEC.md", "adi_daw/docs/a.png", "adi_daw/README.md",
+                                      "adi_daw/src/x.md", "docs/x.md", "adi_daw/docs.md")))))
     cf = land_checks.changed_files
     out.append(("files: a whole list is read", cf({"files": [{"path": "a"}, {"path": "b"}],
                                                    "changedFiles": 2}) == ["a", "b"]))
@@ -486,7 +513,8 @@ def path_checks() -> list[tuple[str, bool]]:
 # Main's own run
 # ---------------------------------------------------------------------------
 
-MAIN_LEGS = LEGS + HEAVY + ["Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc", "gate"]
+PD_LEG = land_checks.MAIN_ONLY_LEGS[0]
+MAIN_LEGS = LEGS + HEAVY + [PD_LEG, "gate"]
 SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
 
 
@@ -502,8 +530,90 @@ def main_ui_run(run=7001, sha=SHA_B, status="completed", conclusion="success", d
     return dispatched(jobs, status, conclusion, run, sha)
 
 
+def skipped_run(mode, proof=500, run=7000, sha=SHA_B, wf=ADI, record="success", drop=(), **over):
+    """A push run on main that skipped its legs because run `proof` proved them."""
+    name = land_checks.proof_name(mode, proof)
+    if wf == UI:
+        jobs = [ui_job(UI_PLAN, "success", run), ui_job(name, record, run),
+                ui_job("GUI shell / ${{ matrix.os }}", "skipped", run)]
+    else:
+        same = mode == land_checks.SAME_TREE
+        ran = {LEGS[0], "gate", *([PD_LEG] if same else LEGS[1:6])}
+        legs = [n for n in MAIN_LEGS if n not in HEAVY and n not in LEGS[12:]] + ["matrix.name"]
+        jobs = [ui_job(n, over.get(n, "success" if n in ran else "skipped"), run) for n in legs]
+        jobs.append(ui_job(name, record, run))
+    return dispatched([j for j in jobs if j["name"] not in drop], "completed",
+                      over.get("conclusion", "success"), run, sha)
+
+
+def proof_run(run=500, sha=SHA_A, wf=ADI, heavy=True, **over):
+    """The pull request's run that is named as the proof, as land_read.py reads it."""
+    names = [UI_PLAN] + GUI if wf == UI else LEGS + (HEAVY if heavy else []) + [PD_LEG, "gate"]
+    jobs = [ui_job(n, over.get(n, "skipped" if n == PD_LEG else "success"), run) for n in names]
+    jobs.append(ui_job("already proven:", "skipped", run))
+    return dict(dispatched(jobs, over.get("status", "completed"), over.get("conclusion", "success"), run, sha),
+                event="pull_request", workflowName=wf)
+
+
+def proof_checks() -> list[tuple[str, bool]]:
+    """proof_problems: what may stand for the legs main did not run."""
+    pp, same, docs = land_checks.proof_problems, land_checks.SAME_TREE, land_checks.DOCUMENTS
+    ok = proof_run()
+    bad = [
+        ("a heavy macOS leg missing", same, proof_run(heavy=False), ADI, []),
+        ("a heavy macOS leg skipped", same, proof_run(**{HEAVY[0]: "skipped"}), ADI, []),
+        ("a light leg skipped", same, proof_run(**{LEGS[15]: "skipped"}), ADI, []),
+        ("red", same, proof_run(conclusion="failure", gate="failure"), ADI, []),
+        ("cancelled", same, proof_run(conclusion="cancelled"), ADI, []),
+        ("still running", same, proof_run(status="in_progress", conclusion=""), ADI, []),
+        ("not there", same, {}, ADI, []),
+        ("a run of the other workflow", same, proof_run(wf=UI), ADI, []),
+        ("the main workflow's run named by the GUI workflow", same, ok, UI, []),
+        ("a tree that differs from main's by one file", same, ok, ADI, CODE),
+        ("a tree that could not be compared", same, ok, ADI, None),
+        ("documents, but a source file changed too", docs, ok, ADI, ["adi_daw/docs/PLAN.md"] + CODE),
+        ("documents, but docs/format changed", docs, ok, ADI, ["adi_daw/docs/format/SPEC.md"]),
+        ("documents, but the comparison was cut short", docs, ok, ADI, None),
+        ("a push run of main without its Pd leg", docs, dict(ok, event="push"), ADI, []),
+        ("two GUI shells of three", same, proof_run(wf=UI, **{GUI[2]: "skipped"}), UI, []),
+    ]
+    out = [(f"proof refused: {label}", bool(pp(m, r, wf, f))) for label, m, r, wf, f in bad]
+    out += [("proof taken: the pull request's whole run, the same tree", pp(same, ok, ADI, []) == []),
+            ("proof taken: Step 7 UI's whole run, the same tree", pp(same, proof_run(wf=UI), UI, []) == []),
+            ("proof taken: only documents, and files nobody watches, changed since",
+             pp(docs, ok, ADI, ["adi_daw/docs/PLAN.md", "adi_daw/collab/win.md", "tools/x.json"]) == [])]
+    for label, name, want in [
+            ("no number", "already proven: same tree as run ", None),
+            ("the job skipped, its name never filled in", "already proven: ${{ needs.plan.outputs.proof }}", None),
+            ("words after the number", "already proven: same tree as run 5 or so", None),
+            ("another reason", "already proven: by the lead's word, run 5", None),
+            ("the real one", "already proven: same tree as run 5", (same, 5))]:
+        got = land_checks.recorded_proof({"jobs": [ui_job(name)]})
+        out.append((f"proof's name: {label}: {got}", got == want))
+    return out
+
+
 def main_state_cases():
     st = land_checks.main_run_state
+    same, docs = land_checks.SAME_TREE, land_checks.DOCUMENTS
+    yield "main: the legs skipped, the proof read and it holds", st(skipped_run(same), ADI, []), "GREEN", []
+    yield "main: documents alone since a run that built everything", st(skipped_run(docs), ADI, []), "GREEN", []
+    yield "main: Step 7 UI skipped, the proof holds", st(skipped_run(same, wf=UI), UI, []), "GREEN", []
+    yield "main: the legs skipped and nobody read the proof", st(skipped_run(same), ADI), "RED", []
+    yield "main: Step 7 UI skipped and nobody read the proof", st(skipped_run(same, wf=UI), UI), "RED", []
+    yield "main: the legs skipped and the proof does not hold", st(skipped_run(same), ADI, ["x"]), "RED", []
+    yield "main: the legs skipped with no job that says why", \
+        st(skipped_run(same, drop=(land_checks.proof_name(same, 500),)), ADI, []), "RED", []
+    yield "main: the job that says why was itself skipped", \
+        st(skipped_run(same, record="skipped"), ADI, []), "RED", []
+    yield "main: Step 7 UI skipped its shells with no job that says why", \
+        st(dispatched([ui_job(UI_PLAN), ui_job("GUI shell / ${{ matrix.os }}", "skipped")]), UI, []), "RED", []
+    yield "main: proven, but the Pd leg, which only main runs, was skipped", \
+        st(skipped_run(same, **{PD_LEG: "skipped"}), ADI, []), "RED", []
+    yield "main: proven, but the Pd leg failed", \
+        st(skipped_run(same, conclusion="failure", gate="failure", **{PD_LEG: "failure"}), ADI, []), "RED", \
+        [PD_LEG, "gate"]
+    yield "main: proven, but no gate", st(skipped_run(same, drop=("gate",)), ADI, []), "RED", []
     yield "main: every leg success", st(main_run(), ADI), "GREEN", []
     yield "main: a leg failed", \
         st(main_run(conclusion="failure", gate="failure", **{HEAVY[0]: "failure"}), ADI), "RED", \
@@ -665,6 +775,7 @@ class FakeGh:
     def __init__(self, head=SHA_B):
         self.head = head
         self.runs = {"ci.yml": [], "ui.yml": []}   # newest first, as gh lists them
+        self.proofs = []                           # pull requests' runs, seen by id only
         self.compare = {}                          # "base...head" -> answer
         self.jobs, self.logs, self.annotations = {}, {}, {}
         self.calls = []
@@ -684,7 +795,7 @@ class FakeGh:
             return 0, json.dumps([{k: r.get(k) for k in ("databaseId", "headSha", "status", "conclusion")}
                                   for r in runs[:limit]])
         if a[:2] == ["run", "view"]:
-            for runs in self.runs.values():
+            for runs in (*self.runs.values(), self.proofs):
                 for r in runs:
                     if str(r["databaseId"]) == a[2]:
                         return 0, json.dumps(r)
@@ -743,6 +854,40 @@ def read_checks() -> list[tuple[str, bool]]:
                 and text.splitlines()[0] == f"MAIN\tGREEN\t{SHA_B}\t0"))
     out.append(("read main: every leg is printed by name with its conclusion",
                 all(re.search(rf"^    success +{re.escape(n)}$", text, re.M) for n in MAIN_LEGS + GUI)))
+
+    # Main skipped its legs because the pull request's runs proved its tree. The runs
+    # named are read, and the account says which they were.
+    def proven(files=(), ci=None, ui=None, **cmp):
+        gh = FakeGh().add("ci.yml", skipped_run(land_checks.SAME_TREE, 500))
+        gh.add("ui.yml", skipped_run(land_checks.SAME_TREE, 501, run=7001, wf=UI))
+        gh.proofs = [ci or proof_run(500), ui or proof_run(501, wf=UI)]
+        gh.compare[f"{SHA_A}...{SHA_B}"] = {"status": "ahead", "ahead_by": 1,
+                                            "files": [{"filename": f} for f in files], **cmp}
+        res, text = main_of(gh)
+        out.append(("read main, proven: only reads", only_reads(gh.calls)))
+        return res["verdict"], text
+
+    verdict, text = proven()
+    out.append(("read main: legs skipped, the runs named hold: green, and both are named", verdict == "GREEN"
+                and f"note: run 500 on {SHA_A[:9]} proved the same tree" in text
+                and f"note: run 501 on {SHA_A[:9]} proved the same tree" in text))
+    verdict, text = proven(CODE)
+    out.append(("read main: the run named has another tree: red, and it says so", verdict == "RED"
+                and "names run 500 as the proof, which does not hold: its commit does not have main's tree" in text
+                and "proved the same tree" not in text))
+    out.append(("read main: the run named stands on another line of history", proven(status="diverged")[0] == "RED"))
+    verdict, text = proven(ci=proof_run(500, heavy=False))
+    out.append(("read main: the run named lacks the heavy macOS legs", verdict == "RED"
+                and f"it has no green {HEAVY[0]!r}" in text))
+    out.append(("read main: the run named by Step 7 UI is red",
+                proven(ui=proof_run(501, wf=UI, conclusion="failure", **{GUI[0]: "failure"}))[0] == "RED"))
+    gh = FakeGh().add("ci.yml", skipped_run(land_checks.SAME_TREE, 500)).add("ui.yml", main_ui_run())
+    try:
+        main_of(gh)
+        unread = False
+    except land_read.GhError:
+        unread = True
+    out.append(("read main: the run named cannot be read: no answer, never green", unread))
 
     # The newest run is green but belongs to the commit before: by SHA, never by "newest".
     gh = FakeGh().add("ci.yml", main_run(sha=SHA_A)).add("ui.yml", main_ui_run(sha=SHA_A))
@@ -887,7 +1032,7 @@ def read_checks() -> list[tuple[str, bool]]:
 def main() -> int:
     land_checks.utf8_stdout()
     fails = ran = 0
-    for label, good in [*workflow_names(), *path_checks(), *log_checks()]:
+    for label, good in [*workflow_names(), *path_checks(), *log_checks(), *proof_checks()]:
         ran += 1
         fails += not good
         print(f"  {'ok  ' if good else 'FAIL'}  {label}")
@@ -963,13 +1108,13 @@ def main() -> int:
 
     # Counted, so a run that silently checks less than it did is seen.
     if ran < CHECKS_AT_LEAST:
-        print(f"  FAIL  only {ran} checks ran; there were {CHECKS_AT_LEAST} on 30 November")
+        print(f"  FAIL  only {ran} checks ran; there were {CHECKS_AT_LEAST} on 23 December")
         fails += 1
     print(f"\n{'FAILED' if fails else 'PASS'} -- {ran} checks, {fails} problem(s)")
     return 1 if fails else 0
 
 
-CHECKS_AT_LEAST = 185
+CHECKS_AT_LEAST = 240
 # Cases whose point is that the file list is NOT known.
 NO_FILES = {
     "into main, no Step 7 UI run, files unknown: build it",

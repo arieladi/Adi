@@ -126,6 +126,20 @@ every skip is a decision of `plan`, and the gate is what says so). A failed,
 cancelled, timed out or never started leg is not green, and neither is a run
 that ended with no gate, without a heavy macOS leg, or without the GUI
 shell's whole answer.
+
+THE ONE EXCUSE FOR A MAIN RUN THAT SKIPPED ITS LEGS (23 December). Main used to
+build every landing a second time, although the pull request's run had built the
+same tree. Now `plan` (ci.yml) and `changes` (ui.yml) ask
+.github/scripts/already_proven.py, which skips the legs in two cases only, and
+the job "already proven: ..." names the run that did the work:
+    same tree as run N        N is the pull request's own run: everything
+                              passed, the heavy macOS legs included, on exactly
+                              the tree main now has. The Pd leg still runs here
+    only documents since run N   N built everything, and since then only
+                              documents no leg reads have changed
+main_run_state takes that name as an excuse only when run N was read too and
+proof_problems finds nothing against it. A run that skipped its legs without
+the job, or whose named run is missing, red or incomplete, is RED.
 """
 
 from __future__ import annotations
@@ -165,6 +179,18 @@ LIGHT_LEGS = (
 )
 # What a skipped, unexpanded build or strict matrix is called in the rollup.
 MATRIX_PLACEHOLDER = "matrix.name"
+# The first job of ci.yml, which decides the legs; GUI_PLAN is ui.yml's.
+PLAN = "which legs run"
+# The legs ci.yml runs on main and on a dispatch, never on a pull request.
+MAIN_ONLY_LEGS = ("Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc",)
+
+# The job that says why a push run on main skipped its legs, in both workflows.
+# Its name is all that `gh run view --json jobs` shows of it, so the name says
+# everything: which excuse, and which run did the work.
+PROOF_PREFIX = "already proven"
+SAME_TREE, DOCUMENTS = "same-tree", "documents"
+PROOF_TEXT = {SAME_TREE: "same tree as run", DOCUMENTS: "only documents since run"}
+PROOF_NAME = re.compile(rf"{PROOF_PREFIX}: ({'|'.join(PROOF_TEXT.values())}) (\d+)\Z")
 
 # Each workflow's `paths` filter, the same list for pull_request and for push.
 # test_land_checks.py reads both events of both files and fails on a difference.
@@ -178,12 +204,15 @@ CI_PATHS = (
     ".github/scripts/check_spec_layout.py",
     ".github/scripts/markdown_only.sh",
     ".github/scripts/test_markdown_only.sh",
+    ".github/scripts/already_proven.py",
+    ".github/scripts/test_already_proven.py",
 )
 UI_PATHS = (
     "adi_daw/**",
     "!adi_daw/collab/**",
     ".github/workflows/ui.yml",
     ".github/scripts/markdown_only.sh",
+    ".github/scripts/already_proven.py",
 )
 # By event, because the two need not stay the same: a pull request's checks are
 # judged by the PR lists, main's own runs by the push lists. None means the
@@ -248,6 +277,15 @@ def starts_run(files, patterns) -> bool:
     """Whether a change to these files starts the workflow: one watched file
     is enough, and with no filter at all (None) any change does."""
     return patterns is None or any(watched(f, patterns) for f in files)
+
+
+def is_document(path: str) -> bool:
+    """Whether a file is a document by its place and its ending: Markdown under
+    docs or collab. docs/format is left out whole, because tests open that
+    folder as a folder. Whether a leg reads a document BY NAME is
+    markdown_only.sh's question, which needs the files themselves."""
+    return (path.endswith(".md") and path.startswith(("adi_daw/docs/", "adi_daw/collab/"))
+            and not path.startswith("adi_daw/docs/format/"))
 
 
 def changed_files(data) -> list[str] | None:
@@ -457,7 +495,78 @@ def decide(rollup: list[dict], base: str = "main", head_sha: str = "",
 # Main's own run
 # ---------------------------------------------------------------------------
 
-def main_run_state(run: dict, workflow: str) -> dict:
+def proof_name(mode: str, run_id) -> str:
+    """The name of the job that records why main skipped its legs."""
+    return f"{PROOF_PREFIX}: {PROOF_TEXT[mode]} {run_id}"
+
+
+def recorded_proof(run: dict) -> tuple[str, int] | None:
+    """The excuse a push run carries, (mode, run id), from its one successful
+    "already proven: ..." job, or None."""
+    found = []
+    for j in run.get("jobs") or []:
+        m = PROOF_NAME.match(j.get("name") or "") if isinstance(j, dict) else None
+        if m and (j.get("conclusion") or "").lower() == "success":
+            mode = next(k for k, v in PROOF_TEXT.items() if v == m.group(1))
+            found.append((mode, int(m.group(2))))
+    return found[0] if len(found) == 1 else None
+
+
+def not_everything(run: dict, workflow: str) -> list[str]:
+    """What keeps a run from proving the tree it built: [] when it ended
+    successfully and EVERY leg passed. A leg skipped is a leg not proven,
+    whatever the gate says; the only skips allowed are the two a pull request
+    always has: the legs that run on main alone, and the "already proven" job."""
+    if not run:
+        return ["it could not be read"]
+    if (run.get("status") or "").lower() != "completed":
+        return [f"it has not ended ({run.get('status') or 'no status'})"]
+    problems = []
+    if (run.get("conclusion") or "").lower() != "success":
+        problems.append(f"it concluded {run.get('conclusion') or 'nothing'}")
+    passed = set()
+    for j in run.get("jobs") or []:
+        name, state = j.get("name") or "", (j.get("conclusion") or "none").lower()
+        if state == "success":
+            passed.add(name)
+        elif not (state == "skipped" and name.startswith((*MAIN_ONLY_LEGS, PROOF_PREFIX))):
+            problems.append(f"{name!r} is {state}, not success")
+    if workflow == GATE_WORKFLOW:
+        owed = (PLAN, *HEAVY_LEGS, *LIGHT_LEGS, GATE)
+        # On main nothing is left for later: its own legs are owed there.
+        if (run.get("event") or "") == "push":
+            owed += MAIN_ONLY_LEGS
+    elif workflow == GUI_WORKFLOW:
+        owed = (GUI_PLAN,)
+        shells = [n for n in passed if n.startswith(GUI_PREFIX) and not placeholder(n)]
+        if len(shells) < GUI_SHELLS:
+            problems.append(f"{len(shells)} of {GUI_SHELLS} GUI shells passed")
+    else:
+        return [f"{workflow!r} is not a workflow this can judge"]
+    problems += [f"it has no green {n!r}" for n in owed if n not in passed]
+    return problems
+
+
+def proof_problems(mode: str, proof: dict, workflow: str, files: list[str] | None) -> list[str]:
+    """What is wrong with the run a main run names as its proof. proof: that
+    run, with its workflowName. files: every file that differs between its
+    commit and main's, or None when that is not known."""
+    if proof and proof.get("workflowName") != workflow:
+        return [f"it is a run of {proof.get('workflowName')!r}, not of {workflow!r}"]
+    problems = not_everything(proof, workflow)
+    paths = CI_PUSH_PATHS if workflow == GATE_WORKFLOW else UI_PUSH_PATHS
+    if files is None:
+        problems.append("what changed since its commit could not be read")
+    elif mode == SAME_TREE and files:
+        problems.append(f"its commit does not have main's tree: {files[0]} differs")
+    elif mode == DOCUMENTS:
+        other = [f for f in files if watched(f, paths) and not is_document(f)]
+        if other:
+            problems.append(f"more than documents changed since its commit: {other[0]}")
+    return problems
+
+
+def main_run_state(run: dict, workflow: str, proof: list[str] | None = None) -> dict:
     """One push run on main (`gh run view --json
     databaseId,headSha,status,conclusion,url,attempt,jobs`) as a verdict and
     its legs.
@@ -468,6 +577,12 @@ def main_run_state(run: dict, workflow: str) -> dict:
                   is the job's conclusion, or its status while it runs
         red       the (state, name, url) that are not green
         problems  what is wrong with the run as a whole, in words
+        proven_by the run id this run rests on, when it skipped its legs for
+                  that reason and the reason holds; else None
+
+    proof: when the run carries the "already proven" job (recorded_proof), what
+    proof_problems said of the run it names; None when nobody read that run,
+    and then the job excuses nothing.
     """
     jobs = [j for j in run.get("jobs") or [] if isinstance(j, dict)]
     done = (run.get("status") or "").lower() == "completed"
@@ -483,6 +598,7 @@ def main_run_state(run: dict, workflow: str) -> dict:
         elif state not in ("success", "skipped"):
             red.append(leg)
     problems: list[str] = []
+    proven_by = None
     rows = [normalise(c) for c in dispatched_checks(run, workflow)]
     if done and not jobs:
         problems.append("the run ended with no job at all")
@@ -495,14 +611,31 @@ def main_run_state(run: dict, workflow: str) -> dict:
                 problems.append("no gate leg: it never started")
             elif gate["conclusion"] != "SUCCESS":
                 problems.append(f"the gate concluded {gate['conclusion']}")
-            # A push builds code whatever it changes (markdown_only.sh answers
-            # code=true for anything but a pull request), so both are owed.
-            for n in heavy_missing(rows):
-                problems.append(f"no green {n!r}: a push to main owes it")
-        elif workflow == GUI_WORKFLOW:
-            if not ui_checks(rows) or not gui_shell_ok(rows):
-                problems.append(f"the GUI shell's answer is not whole "
-                                f"({GUI_SHELLS} shells, each success)")
+        # A push to main owes every leg. The one excuse is a run that proved
+        # this code already, named by the run itself and read by the caller.
+        owed = [f"no green {n!r}: a push to main owes it" for n in heavy_missing(rows)] \
+            if workflow == GATE_WORKFLOW else []
+        if workflow == GUI_WORKFLOW:
+            shells = [c for c in rows if c["name"].startswith(GUI_PREFIX)
+                      and not placeholder(c["name"])]
+            if not shells or not gui_shell_ok(rows):
+                owed.append(f"the GUI shell's answer is not whole "
+                            f"({GUI_SHELLS} shells, each success)")
+        excuse = recorded_proof(run)
+        if owed and excuse:
+            mode, run_id = excuse
+            against = [f"run {run_id} was not read"] if proof is None else list(proof)
+            passed = {c["name"] for c in rows if c["conclusion"] == "SUCCESS"}
+            if workflow == GATE_WORKFLOW and mode == SAME_TREE:
+                against += [f"{n!r} runs only on main and is not green here"
+                            for n in MAIN_ONLY_LEGS if n not in passed]
+            if against:
+                problems += [f"it skipped its legs and names run {run_id} as the proof, "
+                             f"which does not hold: {a}" for a in against]
+            else:
+                proven_by = run_id
+        else:
+            problems += owed
     if red or problems:
         verdict = "RED"
     elif not done or running:
@@ -510,7 +643,7 @@ def main_run_state(run: dict, workflow: str) -> dict:
     else:
         verdict = "GREEN"
     return {"verdict": verdict, "legs": legs, "red": red, "running": running,
-            "problems": problems}
+            "problems": problems, "proven_by": proven_by}
 
 
 def red_names(state: dict) -> list[str]:
