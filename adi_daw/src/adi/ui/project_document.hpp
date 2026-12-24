@@ -597,6 +597,9 @@ class ProjectDocument final : public engine::BlockProcessor {
                                 engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle,
                                 std::span<const std::int64_t> removal = {});
     bool settlePluginEditors();
+    // The state of the plug-ins on some chains and in the racks on them, before they go. `chains` selects the first
+    // ones by one owner's id.
+    bool requirePluginStateOn(const char *chains, std::span<const std::int64_t> owners);
     // What is still held on a device ends now, at the value it is heard at.
     bool landHeldEdits();
     std::unique_ptr<device::DeviceInstance> clonePluginEditorDevice(std::int64_t deviceId, std::string &error);

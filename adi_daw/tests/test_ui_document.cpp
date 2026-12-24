@@ -2891,7 +2891,7 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
     };
 
     // SC-09: change only the opaque chunk, without opening an editor or notifying the host.
-    enum class Edit { Duplicate, Paste, Remove, CopyTrack, DeleteTrack };
+    enum class Edit { Duplicate, Paste, Remove, RemoveRack, DeleteChain, CopyTrack, DeleteTrack };
     const auto unannouncedDeviceEdits = [&](const char *name, Edit edit) {
         auto doc = start(name);
         if (!doc) return;
@@ -2943,6 +2943,38 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
                       storedPatch() == -1, "SC-09: removing the selected device removes its row");
             check(undo(*doc) && patch(*doc, id) == 44 && storedPatch() == 44,
                   "SC-09: Undo after device deletion restores the unannounced patch");
+        } else if (edit == Edit::RemoveRack || edit == Edit::DeleteChain) {
+            // Outer { Inner { the device } }. Neither a rack nor a chain has a state of its own to save.
+            const auto submit = [&](const char *type, Payload payload) {
+                OpRequest request;
+                request.opType = type;
+                request.payload = std::move(payload);
+                return doc->ops().submit(std::move(request)).ok;
+            };
+            const auto chain = doc->store().db().execAndGet(
+                "SELECT chain_id FROM devices WHERE id=" + std::to_string(id)).getInt64();
+            const bool nested =
+                submit("device.insert", {{"id", 900}, {"chain", chain}, {"name", "Outer"}, {"rack", true}, {"rackKind", "audio_effect"}}) &&
+                submit("chain.create", {{"id", 910}, {"device", 900}, {"name", "First"}}) &&
+                submit("device.insert", {{"id", 901}, {"chain", 910}, {"name", "Inner"}, {"rack", true}, {"rackKind", "audio_effect"}}) &&
+                submit("chain.create", {{"id", 911}, {"device", 901}, {"name", "Second"}}) &&
+                submit("device.move", {{"id", id}, {"chain", 911}, {"ord", 0}}) && doc->synchronise();
+            check(nested && patch(*doc, id) == 1, ("SC-09: put the device into a rack in a rack. " + doc->error()).c_str());
+            const auto remove = [&] {
+                return edit == Edit::RemoveRack ? doc->deviceAction("device.remove", {{"id", 900}})
+                                                : doc->deviceAction("chain.delete", {{"id", 910}});
+            };
+            if (!nested || !change(66)) return;
+            const auto head = OpJournal(doc->store()).headSeq();
+            live(*doc, id)->refuseSave = true;
+            const bool refused = !remove() && doc->error().find("Could not save plug-in state") != std::string::npos;
+            check(refused && storedPatch() == 1 && OpJournal(doc->store()).headSeq() == head,
+                  "SC-09: a plug-in in a rack that cannot be read keeps its rack and its chain");
+            if (!refused) (void)undo(*doc);
+            if (auto *plugin = live(*doc, id)) plugin->refuseSave = false;
+            check(change(66) && remove() && storedPatch() == -1, "SC-09: a removed rack or chain takes its device along");
+            check(undo(*doc) && patch(*doc, id) == 66 && storedPatch() == 66,
+                  "SC-09: Undo brings the rack or the chain back with the unannounced patch");
         } else if (edit == Edit::CopyTrack) {
             auto &store = doc->store();
             const auto previous = OpJournal(store).headSeq();
@@ -2991,6 +3023,8 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
     unannouncedDeviceEdits("silent-duplicate.adi", Edit::Duplicate);
     unannouncedDeviceEdits("silent-paste.adi", Edit::Paste);
     unannouncedDeviceEdits("silent-device-delete.adi", Edit::Remove);
+    unannouncedDeviceEdits("silent-rack-delete.adi", Edit::RemoveRack);
+    unannouncedDeviceEdits("silent-chain-delete.adi", Edit::DeleteChain);
     unannouncedDeviceEdits("silent-track-copy.adi", Edit::CopyTrack);
     unannouncedDeviceEdits("silent-track-delete.adi", Edit::DeleteTrack);
     // DF-E108: one descendant, a second device that can refuse, and a

@@ -1917,8 +1917,10 @@ void ProjectDocument::pollParameterEdits() {
 }
 bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
     if (refuseDuringExport()) return false;
-    // One device is captured when it is about to go: what is still held lands first.
-    if (deviceId && !landHeldEdits()) return false;
+    // One device is captured when it is about to go. A rack has no state of its own: what Undo brings back with it is
+    // that of the plug-ins in it.
+    if (deviceId && !requirePluginStateOn("SELECT id FROM device_chains WHERE parent_device_id=?", {&*deviceId, 1}))
+        return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
 bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
@@ -1945,19 +1947,22 @@ bool ProjectDocument::requirePluginState() {
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
 bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
+    // Both group descendants and rack chains disappear with their owner.
+    return requirePluginStateOn("SELECT id FROM device_chains WHERE track_id IN ("
+        "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
+        "UNION SELECT t.id FROM tracks t JOIN removed r ON t.parent_id=r.id) SELECT id FROM removed)", tracks);
+}
+bool ProjectDocument::requirePluginStateOn(const char *chains, std::span<const std::int64_t> owners) {
+    // What is still held on a device lands before its state is read.
     if (refuseDuringExport() || !landHeldEdits() || !synchronise()) return false;
     try {
-        // Both group descendants and rack chains disappear with their owner.
-        SQLite::Statement read(store_->db(),
-            "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
-            "UNION SELECT t.id FROM tracks t JOIN removed r ON t.parent_id=r.id),"
-            "chains(id) AS (SELECT id FROM device_chains WHERE track_id IN (SELECT id FROM removed) "
-            "UNION SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+        SQLite::Statement read(store_->db(), "WITH RECURSIVE chains(id) AS (" + std::string(chains) +
+            " UNION SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
             "JOIN chains p ON p.id=d.chain_id) SELECT d.id FROM devices d JOIN chains c ON d.chain_id=c.id");
         std::set<std::int64_t> selected;
-        for (const auto track : tracks) {
+        for (const auto owner : owners) {
             read.reset();
-            read.bind(1, track);
+            read.bind(1, owner);
             while (read.executeStep()) {
                 const auto id = read.getColumn(0).getInt64();
                 const auto *entry = session_.entryFor(id);
@@ -2826,6 +2831,10 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
 bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     if (op == "device.remove" && !capturePluginState(payload.value("id", std::int64_t{})))
         return false;
+    if (op == "chain.delete") {
+        const auto chain = payload.value("id", std::int64_t{});
+        if (!requirePluginStateOn("SELECT id FROM device_chains WHERE id=?", {&chain, 1})) return false;
+    }
     OpRequest r;
     r.opType = op;
     r.payload = std::move(payload);
