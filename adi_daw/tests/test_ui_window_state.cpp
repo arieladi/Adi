@@ -3,6 +3,7 @@
 #include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/density.hpp"
 #include "adi/ui/midi_input_feed.hpp"
+#include "adi/ui/controller_move.hpp"
 #include "adi/ui/midi_ports.hpp"
 #include "adi/ui/session_state.hpp"
 #include "adi/ui/theme.hpp"
@@ -507,6 +508,80 @@ void midiPortsCore() {
               midiMessageSize(0xf0) == 0 && midiMessageSize(0x40) == 0,
           "each status byte's length");
 }
+void remoteMidiLearn() {
+    MidiInputFeed feed;
+    MidiInputFeed::Ring remote, track, both;
+    std::array sources{MidiInputFeed::Source{&remote, 0, false, true, false, 1, 21},
+                       MidiInputFeed::Source{&track, 1, true, false, false, 2, 22},
+                       MidiInputFeed::Source{&both, 2, true, true, false, 3, 23}};
+    feed.publish(sources);
+    const auto wire = [](MidiInputFeed::Ring &ring, double time, std::array<std::uint8_t, 3> bytes) {
+        MidiPortEvent event;
+        event.timeMs = time;
+        event.bytes = bytes;
+        event.size = 3;
+        return ring.push(event);
+    };
+    check(wire(remote, 197, {0xb4, 74, 93}) && wire(track, 198, {0xb2, 16, 30}) &&
+              wire(both, 196, {0xb0, 11, 26}) && wire(both, 199, {0x91, 65, 92}) &&
+              wire(remote, 199, {0x83, 62, 40}), "SC-59: queue input on each combination of Track and Remote");
+    int notes = 0;
+    const auto collect = [&](std::int64_t, const engine::Event &event, std::int64_t) noexcept {
+        if (event.type == engine::EventType::NoteOn)
+            ++notes;
+        return true;
+    };
+    feed.pump(9600, 480, 48000, 200, collect);
+    check(notes == 1, "SC-59: a shared port still reaches the track exactly once");
+    MidiInputFeed::RemoteMessage message{};
+    check(feed.popRemote(message) && message.portKey == 23 && message.channel == 1 && message.number == 11 &&
+              message.value == 26 && !message.note, "SC-59: shared Remote handoff in time order, with one-based channel");
+    check(feed.popRemote(message) && message.portKey == 21 && message.channel == 5 && message.number == 74 &&
+              message.value == 93 && !message.note, "SC-59: the Remote-only CC reaches Learn");
+    check(feed.popRemote(message) && message.note && message.channel == 2 && message.number == 65 && message.value == 92 &&
+              !feed.popRemote(message), "SC-59: one Note On, no releases or track-only CC in the Remote stream");
+    wire(remote, 204, {0xb0, 60, 1});
+    feed.pump(10080, 480, 48000, 210, collect);
+    ++sources[0].serial;
+    feed.publish(sources);
+    check(!feed.popRemote(message), "SC-59: a reopened input cannot inherit a pending remote move");
+    wire(both, 216, {0xb0, 11, 65});
+    feed.pump(10560, 480, 48000, 220, collect);
+    sources[2].remote = false;
+    feed.publish(sources);
+    check(!feed.popRemote(message), "SC-59: switching off Remote drops any pending move for that port");
+    for (int block = 0; block < 10; ++block) {
+        for (int i = 0; i < 144; ++i)
+            wire(remote, 225 + block * 10, {0xb0, 11, 65});
+        feed.pump(11040 + block * 480, 480, 48000, 230 + block * 10, collect);
+    }
+    check(feed.remoteDropped() > 0, "SC-59: the audio thread has bounded Remote storage and counts overflow");
+    using M = ControllerMode;
+    using T = ControllerTakeover;
+    const auto matchesValue = [](std::optional<double> actual, double expected) {
+        return actual && std::abs(*actual - expected) < 1e-9;
+    };
+    ControllerMove pickup, scale, relative, toggle;
+    check(!pickup.update(2, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false) &&
+              matchesValue(pickup.update(77, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false), 77. / 127.) &&
+              matchesValue(pickup.update(109, M::Absolute, T::Pickup, 0., 1., .5, 0, false, false), 109. / 127.),
+          "SC-59: pickup waits for a crossing then tracks the knob");
+    check(!scale.update(7, M::Absolute, T::Scale, 0., 1., .75, 0, false, false) &&
+              matchesValue(scale.update(19, M::Absolute, T::Scale, 0., 1., .75, 0, false, false), .775) &&
+              matchesValue(scale.update(127, M::Absolute, T::Scale, 0., 1., .775, 0, false, false), 1.),
+          "SC-59: value scaling starts at the current value and converges");
+    check(matchesValue(relative.update(1, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .75) &&
+              matchesValue(relative.update(127, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .25) &&
+              matchesValue(relative.update(65, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .75) &&
+              !relative.update(64, M::Relative, T::Jump, 0., 1., .5, 5, false, false) &&
+              matchesValue(relative.update(63, M::Relative, T::Jump, 0., 1., .5, 5, false, false), .25),
+          "SC-59: both detected relative encodings move one step per tick, 64 is neutral at offset");
+    check(matchesValue(toggle.update(65, M::Absolute, T::Jump, .5, 1., 0., 2, true, false), 1.) &&
+              matchesValue(toggle.update(65, M::Absolute, T::Jump, 1., .5, 0., 2, true, false), 0.) &&
+              matchesValue(toggle.update(120, M::Toggle, T::Jump, 0., 1., 1., 2, true, false), 0.),
+          "SC-59: controller intervals can be inverted and a Note On toggles");
+}
+
 void computerMidiFeed() {
     using engine::Event;
     using engine::EventType;
@@ -614,6 +689,7 @@ int main() {
     locateFence();
     laneMarkerTransport();
     midiPortsCore();
+    remoteMidiLearn();
     computerMidiFeed();
     placementRule();
     whollyOnScreen();

@@ -191,6 +191,8 @@ void BrowserLibrarySnapshot::appendFiles(const LibraryQuery &query, const std::s
 
     const auto accepts = [fileFilter](const LibraryFile &file) {
         if (fileFilter == FileFilter::Templates) return file.projectTemplate;
+        if (fileFilter == FileFilter::Tunings)
+            return file.kind == LibraryFile::Kind::Tuning;
         return fileFilter == FileFilter::All || file.isSample();
     };
     if (query.empty()) {

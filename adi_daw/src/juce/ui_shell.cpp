@@ -545,6 +545,7 @@ const StableEntry *stableEntry(int id) noexcept {
         {"edit.group-notes-all", "Edit"},
         {"edit.group-notes-one", "Edit"},
         {"edit.ungroup-notes", "Edit"},
+        {"options.midi-map", "Options"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -885,7 +886,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Speak Menu Commands", "Speak Minimum and Maximum Sliders Values",
                                   "Speak Time in Seconds", "Speak Info Text", "Speak Parameter States",
                                   "Speak Extended MIDI Note Description",
-                                  "Group Notes (Play All)", "Group Notes (Play One)", "Ungroup Notes"};
+                                  "Group Notes (Play All)", "Group Notes (Play One)", "Ungroup Notes", "Edit MIDI Map"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1537,6 +1538,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case SpeakParameterStates:
     case SpeakExtendedMidiNotes:
         info.setTicked(speaks(id));
+        break;
+    case MidiMap:
+        info.setTicked(active_ && active_->midiMapMode());
+        info.setActive(active_ != nullptr);
+        info.addDefaultKeypress('m', cmd);
         break;
     case ChaseMidiNotes: // SC-232: the Options menu's switch, ticked from `midi.chaseNotes`
         info.setTicked(chaseMidiNotes_);
@@ -2275,6 +2281,7 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
 }
 AdiRootComponent::~AdiRootComponent() {
     infoEditor_.onFocusLost = nullptr;
+    midiMap_.reset();
     arrangement.dismissPopups();
     clipView.dismissPopups();
     juce::PopupMenu::dismissAllActiveMenus();
@@ -2847,6 +2854,12 @@ void AdiRootComponent::refreshHoveredInfo() {
     infoSpectrum.setVisible(!infoArea_.isEmpty() && infoText_.isEmpty());
     dirty_.mark(DirtySet::Content);
 }
+void AdiRootComponent::refreshMidiControls() {
+    // Queries and gesture commits belong on the application timer, outside the allocation-free display frame.
+    browser.syncTuning();
+    syncMidiMap();
+}
+
 void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
@@ -3078,6 +3091,8 @@ void AdiRootComponent::resized() {
     if (poolShown)
         grooves.setBounds(browserBounds.removeFromBottom(std::min(186,browserBounds.getHeight()/2)));
     browser.setBounds(browserBounds);
+    if (midiMapMode())
+        syncMidiMap();
     const int browserEdge = browserLeft ? browserArea_.getRight() : browserArea_.getX();
     browserResizer.setBounds(browserEdge - gap / 2, top, gap, body);
     browserResizer.setVisible(!browserArea_.isEmpty());
@@ -3313,6 +3328,8 @@ void AdiRootComponent::paintOverChildren(juce::Graphics &g) {
 }
 bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
+        return true;
+    if (midiMapMode() && midiMapKey(key))
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -9002,6 +9019,8 @@ bool AdiRootComponent::command(int id) {
             return fail(why.empty() ? "Delay Compensation could not be changed." : why);
         break;
     }
+    case AppCommands::MidiMap:
+        return toggleMidiMap();
     case AppCommands::ChaseMidiNotes: {
         // SC-232: Live's switch: the setting, then the session; no undo step.
         std::string why;
@@ -9367,12 +9386,12 @@ const std::vector<MenuEntries> &menuBar() {
         // its group, its place among Live's entries to be read too (PROVISIONAL).
 #if JUCE_MAC
         {"Options",
-         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu}},
 #else
         {"Options",
-         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::LockEnvelopes, 0,
+         {C::Follow, 0, C::DrawMode, C::ComputerMidiKeyboard, C::MidiMap, C::LockEnvelopes, 0,
           C::NarrowGrid, C::WidenGrid, C::TripletGrid, C::SnapToGrid, C::FixedGrid, kTimeRulerMenu, 0,
           C::DelayCompensation, C::ChaseMidiNotes, 0, C::SoloSwitches, C::CueSwitches, C::SoloInPlace, 0, kAccessibilityMenu, 0, C::Settings}},
 #endif

@@ -2563,6 +2563,7 @@ void MixerStrip::beginLive(gesture::ScalarKind kind, std::int64_t id, gesture::S
     cancelled_ = false;
     if (!panel_.root.beginMixerDrag)
         return;
+    panel_.root.settleRemoteMidi();
     // Only a mouse drag: a typed value, a double-click's reset or an accessibility set changes the clicked
     // control alone, committed as before.
     if (!juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())

@@ -659,7 +659,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&draw, "Draw Mode", "Draws notes and automation with the mouse. B."},
         {&keyboard, "Computer MIDI Keyboard", "Plays MIDI notes from the computer keyboard (M). Z and X change the octave. C and V change velocity."},
         {&key, "Key Map Mode", "Unavailable until controls can be mapped to computer keys.", false},
-        {&midi, "MIDI Map Mode", "Unavailable until the app can act on MIDI controller mappings.", false},
+        {&midi, "MIDI Map Mode", "Select a highlighted control, then move a controller on a Remote input."},
+        {&sampleRate, "Sample Rate", "The last sample rate granted by the audio device. Click to open Audio Settings."},
         {&cpu, "CPU Meter", "How much of the audio thread's time is used."},
         {&indicators, "MIDI In", "Lights when MIDI arrives from a port."},
         {&midiOutIndicator, "MIDI Out", "Lights when MIDI is sent to a port."},
@@ -694,6 +695,14 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
             };
         }
     }
+    sampleRate.setJustificationType(juce::Justification::centred);
+    sampleRate.setBorderSize(juce::BorderSize<int>(0));
+    sampleRate.setFont(look::font(look::fontBody));
+    sampleRate.setVisible(false);
+    sampleRate.openSettings = [this] {
+        if (root_.openAudioSettings)
+            root_.openAudioSettings();
+    };
     for (auto *item : {&play, &stop, &record, &follow, &metronome, &loop, &undo, &redo})
         item->getProperties().set(controls::iconTooltip, true);
     undo.setEnabled(false);
@@ -805,6 +814,7 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         if (root_.captureRecentMidi) root_.captureRecentMidi(tick, playing);
     };
     keyboard.onClick = [this] { root_.command(AppCommands::ComputerMidiKeyboard); };
+    midi.onClick = [this] { root_.command(AppCommands::MidiMap); };
     // Manual 21.2: MIDI Arrangement Overdub, the window's own switch; it decides what a MIDI recording
     // does to the notes already there.
     overdub.onClick = [this] {
@@ -858,12 +868,14 @@ void TransportBar::resized() {
         Slot{undo, 18, 2, Overflow::Transport}, Slot{redo, 18, 2, Overflow::Transport},
     };
     const int segment = look::workspaceSegmentWidth;
+    // SC-592: Sample Rate follows MIDI Map. It yields space with the mapping buttons.
+    const int rateWidth = shownRate_ > 0. ? 56 : 0;
     std::array right{
         Slot{arrangementPage, segment, 0, Overflow::Workspace}, Slot{mix, segment, look::gap, Overflow::Workspace},
         Slot{draw, 17, 2, Overflow::EditTools}, Slot{keyboard, 17, 2, Overflow::EditTools}, Slot{key, 26, 1, Overflow::Mapping},
         // Live's first activity light sits between Key and MIDI, leaving room after CPU for overload.
         Slot{indicators, 10, 1, Overflow::MidiActivity}, Slot{midi, 28, 2, Overflow::Mapping},
-        Slot{cpu, 58, 30, Overflow::CpuMeter},
+        Slot{sampleRate, rateWidth, 2, Overflow::Mapping}, Slot{cpu, 58, 30, Overflow::CpuMeter},
         Slot{midiOutIndicator, 18, 0, Overflow::MidiActivity},
     };
     const auto widthOf = [](std::span<const Slot> group) {
@@ -874,13 +886,13 @@ void TransportBar::resized() {
         return width;
     };
     const int width = getWidth(), leftMargin = 8 + leftRoom_;
-    // The segment's right edge used to sit 223 px from the window's edge.
-    const int rightMargin = 223 - (widthOf(right) - 2 * segment);
+    // Keep the CPU and activity lights anchored when the rate appears or disappears.
+    const int rightMargin = 223 + (rateWidth > 0 ? rateWidth + 2 : 0) - (widthOf(right) - 2 * segment);
     int leftGap = 20;
     const auto middleMinimum = [&] { return leftMargin + widthOf(left) + leftGap; };
     const auto middlePreferred = [&] { return std::max(middleMinimum(), width / 2 - 297); };
     const auto middleMaximum = [&] { return width - rightRoom_ - rightMargin - widthOf(right) - look::gap - widthOf(middle); };
-    const bool full = middlePreferred() <= middleMaximum();
+    const bool full = middlePreferred() <= middleMaximum() || (rateWidth > 0 && middleMinimum() <= middleMaximum());
     if (!full) {
         right[0].width = right[1].width = look::workspaceCompactSegmentWidth;
         if (middleMinimum() > middleMaximum()) {
@@ -1107,6 +1119,7 @@ void TransportBar::refresh() {
     record.setToggleState(root_.arrangementRecordEnabled(), juce::dontSendNotification);
     overdub.setToggleState(root_.midiOverdub(), juce::dontSendNotification);
     keyboard.setToggleState(root_.computerMidiEnabled(), juce::dontSendNotification);
+    midi.setToggleState(root_.midiMapMode(), juce::dontSendNotification);
     const bool canArmAutomation = root_.automationArmed && root_.armAutomation;
     automationArm.setEnabled(canArmAutomation);
     automationArm.setAlpha(canArmAutomation ? 1.f : .45f);
@@ -1162,6 +1175,20 @@ juce::String lateBlockText(AdiRootComponent &root, const engine::LateBlock &bloc
 } // namespace
 void TransportBar::setCpuLoad(std::optional<CpuLoad> load, bool audioEngineOn) {
     audioEngineOn_ = audioEngineOn;
+    // Update on the device timer. The edit cursor's fallback rate can differ from the actual grant.
+    const double hz = root_.deviceSampleRate();
+    // Live retains the last grant while the engine is off. Until the first
+    // grant the field stays hidden. Keep at least one decimal in kHz.
+    if (audioEngineOn && std::isfinite(hz) && hz > 0. && shownRate_ != hz) {
+        const bool firstGrant = shownRate_ == 0.;
+        shownRate_ = hz;
+        auto text = juce::String(hz / 1000., 3).trimCharactersAtEnd("0");
+        if (text.endsWithChar('.'))
+            text += "0";
+        sampleRate.setText(text + " kHz", juce::dontSendNotification);
+        if (firstGrant)
+            resized();
+    }
     const auto now = root_.input.ms();
     const bool wasLit = diskUntil_ != 0;
     if (audioEngineOn && load && load->diskUnderrun)

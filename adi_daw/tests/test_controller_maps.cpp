@@ -42,6 +42,9 @@ void run() {
     check(detectControllerMode(std::array{64,64})==ControllerMode::Absolute,"neutral alone ambiguous");
     check(detectControllerMode(absolute)==ControllerMode::Absolute,"absolute sweep");
     check(detectControllerMode(std::array{1,65,127})==ControllerMode::Absolute,"mixed clusters not relative");
+    check(detectControllerMode(std::array{1})==ControllerMode::Absolute && detectControllerMode(std::array{65})==ControllerMode::Absolute &&
+        detectControllerMode(std::array{127})==ControllerMode::Absolute && detectControllerMode(std::array{127,0})==ControllerMode::Absolute,
+        "one message, or one press and its release, is an absolute control");
     auto learned=learnController(*s,5,2,cc,absolute,policy,error);
     check(learned.has_value(),"resolved op built"); if(!learned) return;
     check(learned->payload.at("binding").at("target_param")=="volume","target is param_ref not display name");
@@ -57,6 +60,19 @@ void run() {
     check(history.undo().ok && readControllerBindings(*s).empty(),"one undo removes new binding");
     check(digestProject(*s).text==empty,"undo restores project exactly");
     check(history.redo().ok,"redo binding");
+    auto reversed = *learned;
+    reversed.payload["binding"]["range_min"] = .875;
+    reversed.payload["binding"]["range_max"] = .125;
+    check(journal.commit(reversed).ok && readControllerBindings(*s)[0].binding == reversed.payload.at("binding"),
+          "SC-59: an inverted controller range survives its project round trip");
+    check(history.undo().ok && readControllerBindings(*s)[0].binding == first[0].binding,
+          "SC-59: undo of Invert Range restores the original endpoints");
+    auto noteSource = cc;
+    noteSource.note = true;
+    const auto note = learnController(*s, 6, 2, noteSource, std::array{127}, policy, error);
+    check(note && note->payload.at("binding").at("msg_type") == "note" &&
+              note->payload.at("binding").at("mode") == static_cast<int>(ControllerMode::Toggle),
+          "SC-59: a note velocity of 127 learns a toggle, not a relative CC");
     OpRequest replacement=*learned; replacement.payload["binding"]["target_param"]="pan";
     replacement.payload["binding"]["range_min"]=-1.0;
     check(journal.commit(replacement).ok,"relearn same id");

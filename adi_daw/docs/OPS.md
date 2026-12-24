@@ -2455,6 +2455,15 @@ session must keep its document generation and expected-head guard, as for other
 producers. The op payload stays unchanged: captured binding fields only, no
 machine policy or display-name resolution during replay. No schema/opcode change.
 
+SC-59 uses the same binding for MIDI Map Mode. A Note On with positive velocity
+learns a toggle. A note and a CC with the same port, channel and number are
+distinct sources. The Focus Dial reserves only its CC. For MIDI notes and CCs,
+the Mapping Browser writes normalized endpoints. A range with the first endpoint
+above the second in 0..1 means Invert Range. For a switch the endpoints delimit
+the on interval of its controller. Other controls use their automation travel
+(including fader taper). Only the final parameter value is committed for a turn.
+The port queue, pickup position and current Learn selection stay out of the song.
+
 ### 9.12 Info Text and remarks (ADR-0228, ADR-0131)
 
 | Op | S | E | Inv | P |

@@ -26,8 +26,11 @@ inline void addControlAutomationItems(juce::PopupMenu &menu, AdiRootComponent &r
     root.addAutomationDeleteItem(menu, target);
     if (lane) {
         menu.addSeparator();
-        // As on the control bar, neither mapping mode is available yet.
-        menu.addItem("Edit MIDI Map", false, false, [] {});
+        menu.addItem("Edit MIDI Map", !root.editStore().readOnly(), false,
+                     [safe = juce::Component::SafePointer<AdiRootComponent>(&root), target] {
+                         if (safe)
+                             safe->armMidiMap(target);
+                     });
         menu.addItem("Edit Key Map", false, false, [] {});
         menu.addItem("Copy Parameter Name", [name = target.paramName] {
             juce::SystemClipboard::copyTextToClipboard(juce::String(name));

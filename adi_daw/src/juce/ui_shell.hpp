@@ -254,7 +254,8 @@ class AppCommands final : public juce::ApplicationCommandTarget {
         GroupNotesAll,
         GroupNotesOne,
         UngroupNotes,
-        LastId = UngroupNotes
+        MidiMap,
+        LastId = MidiMap
     };
     explicit AppCommands(settings::AppSettings &);
     void reload();
@@ -659,6 +660,7 @@ class AdiRootComponent final : public juce::Component,
     std::function<void()> stopMidiPreview;
     std::function<std::array<std::uint64_t, 2>(std::int64_t)> midiKeysSounding;
     double bpm() const noexcept;
+    double deviceSampleRate() const noexcept { return mailbox_.sampleRate(); }
     std::uint64_t generation() const noexcept { return generation_; }
     std::uint64_t projectViewGeneration() const noexcept { return view_.generation(); }
     std::uint64_t committedGeneration() const noexcept { return view_.committedGeneration(); }
@@ -796,6 +798,13 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(double)> mixerDrag;
     std::function<bool()> endMixerDrag;
     std::function<void()> cancelMixerDrag;
+    // SC-59: a mapped MIDI control's own live mixer drag, named by its binding, so two mapped targets
+    // moved together are both heard and both recorded, each with its own undo step. Unset outside the
+    // application: each value commits, as before.
+    std::function<bool(std::int64_t, const gesture::RelativeScalarSelection &, const std::string &)> beginBoundDrag;
+    std::function<bool(std::int64_t, double)> boundDrag;
+    std::function<bool(std::int64_t)> endBoundDrag;
+    std::function<void(std::int64_t)> cancelBoundDrag;
     std::function<bool()> reenableAutomation;
     // The session follows Options > Delay Compensation (MX-04): set by the application, called when
     // the command toggles the setting. Unset, the setting changes and the session hears it at the next
@@ -988,6 +997,7 @@ class AdiRootComponent final : public juce::Component,
     void settlePluginWindows() { windowFollower_.handleUpdateNowIfNeeded(); }
     // The document owner's timer follows commits and gesture/recording holds outside drawing.
     void refreshHistoryControls();
+    void refreshMidiControls();
     // WIN-03, Live's Auto-Open Plug-In Windows: a plug-in just added opens its window once the device
     // feed shows it (within a second of frames), when the setting is on. The app calls it after an
     // insert lands.
@@ -1128,6 +1138,14 @@ class AdiRootComponent final : public juce::Component,
     // The store an engine edit is prepared against, and the settings its policy is captured from.
     Store &editStore() noexcept { return submitter_.store(); }
     bool placeLibraryItem(const library::Item &, std::int64_t track, std::int64_t tick);
+    bool loadBrowserTuning(std::filesystem::path);
+    // SC-59. Learn and dispatch run on the message thread. No controller opens a project transaction
+    // on a MIDI or audio callback.
+    bool midiMapMode() const noexcept;
+    bool toggleMidiMap();
+    bool armMidiMap(const AutomationTarget &);
+    void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs);
+    void settleRemoteMidi();
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);
     bool deleteControllerPoints(const controllers::Lane &, std::span<const std::uint64_t>);
@@ -1500,6 +1518,10 @@ class AdiRootComponent final : public juce::Component,
     void refreshPlaybackProblemList();
     void showPlaybackProblems();
     friend class StatusBar;
+    friend class MidiMapPanel;
+    std::shared_ptr<class MidiMapPanel> midiMap_;
+    void syncMidiMap();
+    bool midiMapKey(const juce::KeyPress &);
     // E5: the prompt while open and the optional warning for the drop in progress.
     std::unique_ptr<ImportPrompt> importPrompt_;
     std::optional<std::string> importing_;

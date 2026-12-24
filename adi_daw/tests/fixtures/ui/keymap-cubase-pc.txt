@@ -182,3 +182,4 @@
 29109 Group Notes (Play All): 
 29110 Group Notes (Play One): 
 29111 Ungroup Notes: 
+29112 Edit MIDI Map: Cmd+M

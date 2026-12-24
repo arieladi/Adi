@@ -339,12 +339,15 @@ class ProjectDocument final : public engine::BlockProcessor {
     // pan's -1..1). False with `error()` saying why; a drag already running is ended first.
     // With no `coordinate` the drag begins where the rows stand and is heard from its first move, so a
     // click that does not move writes nothing.
+    // `binding` names a mapped MIDI control's own drag (SC-59): each one is held, heard, recorded and
+    // committed by itself, so two mapped targets moved together are both live. Without it, the drag is
+    // the mixer's own, and beginning it ends every open drag.
     bool beginMixerDrag(const gesture::RelativeScalarSelection &, std::optional<double> coordinate,
-                        const std::string &label);
-    bool mixerDrag(double coordinate);
-    bool endMixerDrag();
-    void cancelMixerDrag();
-    bool mixerDragging() const noexcept { return mixerDrag_ != nullptr; }
+                        const std::string &label, std::optional<std::int64_t> binding = std::nullopt);
+    bool mixerDrag(double coordinate, std::optional<std::int64_t> binding = std::nullopt);
+    bool endMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
+    void cancelMixerDrag(std::optional<std::int64_t> binding = std::nullopt);
+    bool mixerDragging() const noexcept { return !mixerDrags_.empty(); }
     // Auto Gain Stage (ADR-0195 d4): one offline command, one undo step.
     bool autoGainStage(bool lufs);
     // One track render at a time. The window thread owns plug-in life cycles
@@ -625,7 +628,15 @@ class ProjectDocument final : public engine::BlockProcessor {
         void value(const engine::Session::DriverClock &,double nextValue);
         void close(const engine::Session::DriverClock &);
     };
-    void recordMixerValues(std::span<const OpRequest>);
+    // One open mixer drag and its automation write passes.
+    struct MixerDrag {
+        std::unique_ptr<gesture::Session> session;
+        std::vector<AutomationPass> writes;
+    };
+    void recordMixerValues(std::vector<AutomationPass> &, std::span<const OpRequest>);
+    bool endMixerDrags();
+    // Puts each open mixer drag's preview back after a commit that published the committed values.
+    void republishMixerDrags();
     void advanceAutomationWrites();
     bool closeAutomationWrites(std::optional<std::int64_t> deviceId = {});
     bool commitAutomation(std::vector<AutomationPass>,std::vector<OpRequest> requests={});
@@ -637,7 +648,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool finishNativeAutomation(bool stop=false, std::optional<std::int64_t> deviceId = {});
     bool releaseParameterPreview(const std::shared_ptr<const gesture::OwnerToken>&);
     bool commitParameterAutomation(std::int64_t,const std::string&);
-    std::vector<AutomationPass> mixerWrites_, nativeWrites_;
+    std::vector<AutomationPass> nativeWrites_;
     std::map<std::pair<std::int64_t,std::string>,AutomationPass> parameterWrites_;
     struct StoppedPair {
         std::weak_ptr<const gesture::OwnerToken> owner;
@@ -737,9 +748,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::optional<int> deviceDropouts() const;
     std::optional<int> processingOverruns() const;
     std::unique_ptr<TakePublication> takePublication_;
-    // The mixer drag's gesture (MX-23): the coordinator of this store's gestures, and the open session.
+    // The mixer drag's gesture (MX-23): the coordinator of this store's gestures, and the open sessions,
+    // the mixer's own under no binding and each mapped MIDI control's under its binding.
     std::shared_ptr<gesture::Coordinator> coordinator_;
-    std::unique_ptr<gesture::Session> mixerDrag_;
+    std::map<std::optional<std::int64_t>, MixerDrag> mixerDrags_;
     struct DeviceBanks;
     std::shared_ptr<DeviceBanks> banks_;
     void refreshBanks();

@@ -6,6 +6,10 @@
 #include "adi/groove.hpp"
 #include "ui_groove_file.hpp"
 #include "ui_browser_tag_groups.hpp"
+#include "adi/engine/scala_import.hpp"
+#include "adi/row_ids.hpp"
+#include "adi/tuning_ops.hpp"
+#include <fstream>
 #include "adi/ui/midi_tracks.hpp"
 #include "ui_controls.hpp"
 #include "ui_look.hpp"
@@ -20,7 +24,7 @@ namespace {
 constexpr int kSearchClearSlot = 21;
 constexpr int kFolderIndent = 12, kFolderDisclosureWidth = 20;
 enum Glyph { None, Favorite, Sounds, Drums, Instruments, AudioFx, MidiFx, Pd, PlugIns, Clips,
-             Samples, Grooves, Templates, Packs, User, Project, AddFolder, All };
+             Samples, Grooves, Templates, Packs, User, Project, AddFolder, All, Tunings };
 constexpr int kEditLabelWidth = 36;
 constexpr auto kLastLabel = "browser.lastLabel";
 constexpr auto kAllLabel = "label:All";
@@ -161,6 +165,14 @@ void icon(juce::Graphics &g, int kind, juce::Rectangle<float> r) {
             g.fillRect(x + 3.f + static_cast<float>(i) * 2.f, y + 4.f + static_cast<float>(i % 2) * 2,
                        1.f, h - 8 - static_cast<float>(i % 2) * 4);
         break;
+    case Tunings:
+        p.startNewSubPath(x + 3, y + 1);
+        p.lineTo(x + 3, y + 6);
+        p.quadraticTo(x + w / 2, y + 10, x + w - 3, y + 6);
+        p.lineTo(x + w - 3, y + 1);
+        g.strokePath(p, juce::PathStrokeType(1.4f));
+        g.drawLine(x + w / 2, y + 8, x + w / 2, y + h, 1.4f);
+        break;
     case Grooves:
         for (int i = 0; i < 2; ++i) {
             juce::Path wave;
@@ -210,10 +222,15 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
                 {"Drums", Drums},
                 {"Instruments", Instruments}, {"Audio Effects", AudioFx}, {"MIDI Effects", MidiFx},
                 {"Pd Devices", Pd}, {"Plug-Ins", PlugIns}, {"Samples", Samples, false, true}, {"Templates", Templates},
+                {"Tunings", Tunings},
                 {{}, None, true}, {"Places", None, true}, {"User Library", User},
                 {"Add Folder...", AddFolder}};
     setTitle("Browser");
     setFocusContainerType(FocusContainerType::focusContainer);
+    tuningSection_.setTitle("Tuning");
+    tuningSection_.setInterceptsMouseClicks(false, false);
+    tuningSection_.setJustificationType(juce::Justification::centredLeft);
+    addChildComponent(tuningSection_);
     setTooltip("Live's browser: your sounds, devices, plug-ins and files.");
     setWantsKeyboardFocus(true);
 #if JUCE_MAC
@@ -339,6 +356,106 @@ const LibraryFile *BrowserPanel::selectedSample() const noexcept {
     const auto *file = rows_[static_cast<std::size_t>(row)].file;
     return file && file->isSample() ? file : nullptr;
 }
+// SC-241, ADR-0178 d3: the active key at the insertion point owns this tuning.
+// Re-read after Undo, a change in another view, or a move to another key.
+void BrowserPanel::syncTuning() {
+    const auto position = std::pair{root_.projectViewGeneration(),
+                                    std::max<std::int64_t>(0, root_.arrangement.geometry.selection.insert)};
+    if (tuningPosition_ == position) return;
+    juce::String text;
+    try {
+        SQLite::Statement key(root_.editStore().db(),
+            "SELECT t.name FROM key_map k LEFT JOIN key_map_tunings a ON a.key_map_id=k.id "
+            "LEFT JOIN tuning_systems t ON t.id=a.tuning_id "
+            "WHERE k.pos_ticks<=? ORDER BY k.pos_ticks DESC LIMIT 1");
+        key.bind(1, position.second);
+        if (key.executeStep() && !key.isColumnNull(0)) {
+            const auto name = key.getColumn(0).getString();
+            text = "Tuning    " + juce::String::fromUTF8(name.c_str()) +
+                   "\nRef. Pitch    A3 = 440 Hz (12-TET)\nRange    MIDI keys 0 to 127";
+        }
+        tuningPosition_ = position;
+    } catch (const std::exception &) {
+        return; // Retry a busy project on the next timer tick.
+    }
+    if (tuningSection_.getText() == text) return;
+    tuningSection_.setText(text, juce::dontSendNotification);
+    tuningSection_.setDescription(text);
+    tuningSection_.setVisible(text.isNotEmpty());
+    resized();
+    repaint();
+}
+
+bool AdiRootComponent::loadBrowserTuning(std::filesystem::path path) {
+    // Live 12 manual 15.1. Keep the reader's explicit limits on shifted
+    // references and keyboard maps until TU-02. Never substitute another scale.
+    auto &store = editStore();
+    struct Prepared {
+        std::vector<OpRequest> requests;
+        CommitOptions options;
+    } prepared;
+    try {
+        if (!std::filesystem::is_regular_file(path))
+            return fail("The tuning file is not available.");
+        const auto size = std::filesystem::file_size(path);
+        if (size > 8u * 1024u * 1024u)
+            return fail("The tuning file exceeds 8 MiB.");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        std::ifstream stream(path, std::ios::binary);
+        if (!stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
+            stream.peek() != std::char_traits<char>::eof())
+            return fail("The tuning file could not be read completely.");
+        // Parse before opening the project read transaction. Allocate the real
+        // row identities from one snapshot, protected by its journal head.
+        auto parsed = engine::parseScala(bytes, 1, media::pathUtf8(path.stem()));
+        if (!parsed.definition) {
+            const auto at = parsed.line ? " at line " + std::to_string(parsed.line) : std::string{};
+            return fail("Cannot load tuning" + at + ": " + parsed.error);
+        }
+        SQLite::Transaction read(store.db(), SQLite::TransactionBehavior::DEFERRED);
+        prepared.options.expectHead.emplace(OpJournal(store).headSeq());
+        RowIds ids(store.db());
+        auto &definition = *parsed.definition;
+        definition.id = ids.next("tuning_systems");
+        OpRequest create;
+        create.opType = "tuning.create";
+        create.label = "Load Tuning";
+        create.payload = {{"id", definition.id}, {"definition", tunings::definitionPayload(definition)}};
+        create.selBefore = session_.advisory();
+        prepared.requests.push_back(std::move(create));
+
+        SQLite::Statement key(store.db(),
+            "SELECT id,root,scale_id,scale_mask FROM key_map WHERE pos_ticks<=? ORDER BY pos_ticks DESC LIMIT 1");
+        key.bind(1, std::max<std::int64_t>(0, arrangement.geometry.selection.insert));
+        engine::ClipScale scale;
+        OpRequest assign;
+        assign.label = "Load Tuning";
+        if (key.executeStep()) {
+            assign.opType = "project.setKeyScale";
+            assign.payload = {{"id", key.getColumn(0).getInt64()}};
+            scale.root = key.getColumn(1).getInt64();
+            scale.id = key.getColumn(2).getString();
+            scale.mask = key.getColumn(3).getInt64();
+        } else {
+            assign.opType = "project.insertKeyEvent";
+            assign.payload = {{"id", ids.next("key_map")}, {"pos", 0}};
+        }
+        scale.tuningId = definition.id;
+        for (const auto &degree : definition.degrees)
+            scale.degrees.push_back(degree.id);
+        assign.payload["scale"] = tunings::scalePayload(scale);
+        prepared.requests.push_back(std::move(assign));
+        read.commit();
+    } catch (const std::exception &error) {
+        return fail(error.what());
+    }
+    const bool loaded = edited(submitter_.commitPrepared(std::move(prepared), [](Store &target, Prepared &edit, Actor) {
+        return OpJournal(target).commit(edit.requests, edit.options);
+    }));
+    if (loaded) browser.syncTuning();
+    return loaded;
+}
+
 void BrowserPanel::syncPreviewToggle() {
     const bool enabled = root_.commands().browserPreviewEnabled();
     if (previewToggle.getToggleState() != enabled)
@@ -1550,6 +1667,8 @@ void BrowserPanel::refillRows() {
         });
     } else if (library_ && chosen.glyph == Templates) {
         library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Templates);
+    } else if (library_ && chosen.glyph == Tunings) {
+        library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Tunings);
     } else if (library_ && samples) {
         library_->appendSamples(query, nullptr, shown_);
     } else if (library_ && !browsePlace && !chosen.place.empty()) {
@@ -1927,6 +2046,8 @@ juce::String BrowserPanel::columnText(const Row &row, Column column) const {
             return kKindFolder;
         if (!file)
             return {};
+        if (file->kind == LibraryFile::Kind::Tuning)
+            return "Tuning";
         if (file->kind == LibraryFile::Kind::Groove)
             return "Groove";
         if (file->kind == LibraryFile::Kind::Midi)
@@ -2077,6 +2198,8 @@ void BrowserPanel::paintListBoxItem(int row, juce::Graphics &g, int rowWidth, in
                 r.device->category == "MIDI Effects" ? MidiFx : AudioFx;
     else if (r.file->kind == LibraryFile::Kind::Project)
         glyph = isLibraryClip(*r.file) ? Clips : Project;
+    else if (r.file->kind == LibraryFile::Kind::Tuning)
+        glyph = Tunings;
     else if (r.file->kind == LibraryFile::Kind::Midi)
         glyph = Sounds;
     else if (r.file->kind == LibraryFile::Kind::Groove)
@@ -2288,6 +2411,8 @@ bool BrowserPanel::load(int row) {
     if (entry.file) {
         if (isLibraryClip(*entry.file))
             return dropLibraryFile({nativeFilePath(entry.file->path)}, track, root_.arrangement.geometry.selection.insert, true);
+        if (entry.file->kind == LibraryFile::Kind::Tuning)
+            return root_.loadBrowserTuning(entry.file->path);
         if (entry.file->kind == LibraryFile::Kind::Project) {
             // The application can replace the root while opening the file.
             auto open = entry.file->projectTemplate ? openTemplate : root_.openProjectFile;
@@ -2474,7 +2599,11 @@ void BrowserPanel::resized() {
     const int edge = look::border;
     search.setBounds(kStripWidth + edge, edge, std::max(0, r.getWidth() - kStripWidth - 2 * edge - 38), 21);
     syncSearchClearButton();
-    const int top = kBarHeight, bottom = r.getHeight() - (previewRowShown_ ? kBarHeight : 0) - edge;
+    const int top = kBarHeight;
+    const int available = r.getHeight() - (previewRowShown_ ? kBarHeight : 0) - edge;
+    const int tuningHeight = tuningSection_.isVisible() ? std::clamp(available - top - kRowHeight, 0, 3 * kRowHeight) : 0;
+    const int bottom = available - tuningHeight;
+    tuningSection_.setBounds(edge, bottom, std::max(0, r.getWidth() - 2 * edge), tuningHeight);
     const bool keepInView = selected_ >= 0 &&
         (sidebarArea_.isEmpty() || sidebarArea_.intersects(sidebarRowBounds(selected_)));
     // SC-145: the left list keeps its dragged width while the content pane keeps its least width.
@@ -2978,9 +3107,19 @@ void BrowserPanel::itemDropped(const SourceDetails &details) {
     if (const auto drumRack = sampleDropFolder(details)) root_.devices.saveSampleDrop(details, *drumRack);
 }
 bool BrowserPanel::isInterestedInFileDrag(const juce::StringArray &files) {
+    if (files.size() == 1 && libraryFileKind(media::pathFromUtf8(files[0].toStdString())) == LibraryFile::Kind::Tuning &&
+        !droppedDirectory(files[0]))
+        return true;
     return addFolders && std::ranges::any_of(files, droppedDirectory);
 }
 void BrowserPanel::filesDropped(const juce::StringArray &files, int, int) {
+    if (files.size() == 1) {
+        const auto path = media::pathFromUtf8(files[0].toStdString());
+        if (libraryFileKind(path) == LibraryFile::Kind::Tuning && !droppedDirectory(files[0])) {
+            root_.loadBrowserTuning(path);
+            return;
+        }
+    }
     if (!addFolders) return;
     std::vector<std::filesystem::path> folders;
     for (const auto &file : files)

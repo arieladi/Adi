@@ -42,6 +42,7 @@
 #include "juce/net_plugin_server.hpp"
 #include "app_control.hpp"
 #include "app_midi_ports.hpp"
+#include "adi/engine/midi_input_route.hpp"
 #include "ui_backup_trash.hpp"
 #include "ui_diagnostic_log.hpp"
 #include "ui_export.hpp"
@@ -2847,6 +2848,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                                        document_->views(),
                                                        document_->sessionState(), "main");
         root_ = root.get();
+        midiFeed_.discardRemote();
+        remoteOpenedMs_ = juce::Time::getMillisecondCounterHiRes();
         root->sendComputerMidi = [this](const engine::Event &event) {
             (void)midiFeed_.pushComputerMidi(juce::Time::getMillisecondCounterHiRes(), event);
         };
@@ -3475,6 +3478,21 @@ class AdiApplication final : public juce::JUCEApplication,
             return ok;
         };
         root->cancelMixerDrag = [this] { document_->cancelMixerDrag(); };
+        root->beginBoundDrag = [this](std::int64_t binding, const gesture::RelativeScalarSelection &selection,
+                                      const std::string &label) {
+            const bool ok = document_->beginMixerDrag(selection, std::nullopt, label, binding);
+            if (!ok)
+                root_->say(document_->error());
+            return ok;
+        };
+        root->boundDrag = [this](std::int64_t binding, double value) { return document_->mixerDrag(value, binding); };
+        root->endBoundDrag = [this](std::int64_t binding) {
+            const bool ok = document_->endMixerDrag(binding);
+            if (!ok)
+                root_->say(document_->error());
+            return ok;
+        };
+        root->cancelBoundDrag = [this](std::int64_t binding) { document_->cancelMixerDrag(binding); };
         for (auto *panel : {&root->mixer, &root->mixerView}) {
             // The strips' meters: the engine's scalar per strip (UI-ARCHITECTURE §9; N9, #381),
             // through the session; null until the session has a strip for the track. The strips
@@ -6009,6 +6027,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (appControl_) appControl_->tick(document_.get());
         if (root_) {
             root_->browser.setCurrentProjectSnapshot(projectLibrary_.update(document_->store()));
+            root_->refreshMidiControls();
             if (root_->status.setPlaybackProblems(document_->session().problems()))
                 root_->arrangement.canvas.repaint();
             if (bridge_)
@@ -6048,6 +6067,18 @@ class AdiApplication final : public juce::JUCEApplication,
         pollBackgroundRender();
         updateProjectSave();
         if (midiPorts_ && root_) {
+            // SC-59. Only the message thread resolves the stable port id and touches
+            // the project. Reject buffered messages belonging to a previous song.
+            MidiInputFeed::RemoteMessage move;
+            for (int n = 0; n < 256 && midiFeed_.popRemote(move); ++n) {
+                if (!std::isfinite(move.timeMs) || std::remainder(move.timeMs - remoteOpenedMs_, 4294967296.) < 0)
+                    continue;
+                for (const auto &port : midiPorts_->ports())
+                    if (port.input && port.open && port.switches.remote && engine::midiInputKey(port.id) == move.portKey) {
+                        root_->remoteMidi(port.id, move.channel, move.number, move.value, move.note, move.timeMs);
+                        break;
+                    }
+            }
             // The ports' events go to the session from the device callback (N60); a message arriving
             // lights the MIDI Indicators for 150 ms.
             const auto now = juce::Time::getMillisecondCounter();
@@ -6147,6 +6178,7 @@ class AdiApplication final : public juce::JUCEApplication,
     // The ports' one consumer (N60), declared before the port host that publishes to it and the
     // processor and the bridge that pump it, so it outlives all three.
     MidiInputFeed midiFeed_;
+    double remoteOpenedMs_ = 0;
     MidiOutputFeed midiOutputFeed_;
     std::unique_ptr<MidiPortHost> midiPorts_;
     std::uint64_t midiSeen_ = 0, midiOutSeen_ = 0;

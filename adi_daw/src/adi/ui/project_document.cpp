@@ -1792,7 +1792,7 @@ void ProjectDocument::followOverrides() {
         return;
     // A held preview publishes its own temporarily suspended lanes. Only the
     // committed view follows the Session's durable override set.
-    if (mixerDrag_ && snapshot != view_.committed())
+    if (!mixerDrags_.empty() && snapshot != view_.committed())
         return;
     const auto &lanes = session_.overriddenLanes();
     bool agree = snapshot->automationOverridden == !lanes.empty();
@@ -1968,7 +1968,7 @@ bool ProjectDocument::beginExport() {
         error_ = "Wait for the track render before exporting.";
         return false;
     }
-    if ((mixerDrag_ && !endMixerDrag()) || !closeAutomationWrites())
+    if (!endMixerDrags() || !closeAutomationWrites())
         return false;
     auto lease = render::tryStartHeavyJob("Audio export", render::HeavyJobPlayback::foregroundExport,
                                           &playbackActivity_);
@@ -2068,7 +2068,7 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
             return true;
     }
-    if (!deviceId && removal.empty() && mixerDrag_ && !endMixerDrag())
+    if (!deviceId && removal.empty() && !endMixerDrags())
         return false;
     // Observe hosted touches already queued for the owner. A recorded touch
     // must close as an envelope edit before ParamOps finishes ordinary knobs.
@@ -2460,7 +2460,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
             throw std::runtime_error("The project is read-only.");
         if (recording_ || landing_)
             throw std::runtime_error("Stop recording before rendering a track.");
-        if (mixerDrag_ || !mixerWrites_.empty() || !parameterWrites_.empty() || !nativeWrites_.empty())
+        if (!mixerDrags_.empty() || !parameterWrites_.empty() || !nativeWrites_.empty())
             throw std::runtime_error("Finish the current edit before rendering a track.");
         if (!deviceStopped_.load(std::memory_order_acquire) && (mailbox_.playing() || mailbox_.desiredPlaying()))
             throw std::runtime_error("Stop playback before rendering a track.");
@@ -5231,12 +5231,12 @@ bool ProjectDocument::waitForTake(bool forceDetached) {
     }
     return true;
 }
-void ProjectDocument::recordMixerValues(std::span<const OpRequest> requests) {
+void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites,std::span<const OpRequest> requests) {
     engine::Session::DriverClock clock;
     if(!session_.automationArmed() || !recording_ || !session_.readDriverClock(clock) || !clock.playing)return;
     // A relative preview omits values on their exact origin. Existing write
     // passes still need that value if the fader returns there before release.
-    for(auto &pass:mixerWrites_) {
+    for(auto &pass:mixerWrites) {
         const auto found=std::find_if(requests.begin(),requests.end(),[&](const auto &request) {
             const auto lane=mixerLane(*store_,request);
             return lane && sameLane(pass.target,*lane);
@@ -5246,11 +5246,11 @@ void ProjectDocument::recordMixerValues(std::span<const OpRequest> requests) {
     for(const auto &request:requests) {
         const auto lane=mixerLane(*store_,request);
         if(!lane)continue;
-        auto found=std::find_if(mixerWrites_.begin(),mixerWrites_.end(),[&](const auto &pass) {
+        auto found=std::find_if(mixerWrites.begin(),mixerWrites.end(),[&](const auto &pass) {
             return sameLane(pass.target,*lane);
         });
-        if(found==mixerWrites_.end()) {
-            found=mixerWrites_.emplace(mixerWrites_.end());
+        if(found==mixerWrites.end()) {
+            found=mixerWrites.emplace(mixerWrites.end());
             found->target=*lane;
         }
         found->value(clock,request.payload.at(request.payload.contains("db")?"db":"pan").get<double>());
@@ -5260,18 +5260,26 @@ void ProjectDocument::recordMixerValues(std::span<const OpRequest> requests) {
 }
 
 void ProjectDocument::advanceAutomationWrites() {
-    if(mixerWrites_.empty() && parameterWrites_.empty() && nativeWrites_.empty())return;
+    const bool mixer=std::any_of(mixerDrags_.begin(),mixerDrags_.end(),[](const auto &drag){return !drag.second.writes.empty();});
+    if(!mixer && parameterWrites_.empty() && nativeWrites_.empty())return;
     engine::Session::DriverClock clock;
     if(!session_.readDriverClock(clock))return;
-    for(auto &pass:mixerWrites_)pass.advance(clock,true);
+    for(auto &[binding,drag]:mixerDrags_){(void)binding;for(auto &pass:drag.writes)pass.advance(clock,true);}
     for(auto &[key,pass]:parameterWrites_){(void)key;pass.advance(clock,true);}
     for(auto &pass:nativeWrites_)if(!pass.nativeReleased)pass.advance(clock,true);
 }
 
 bool ProjectDocument::closeAutomationWrites(std::optional<std::int64_t> deviceId) {
     std::optional<std::string> failure;
-    if (!deviceId && !mixerWrites_.empty() && !endMixerDrag())
-        failure = error_;
+    if (!deviceId) {
+        std::vector<std::optional<std::int64_t>> writing;
+        for (const auto &[binding, drag] : mixerDrags_)
+            if (!drag.writes.empty())
+                writing.push_back(binding);
+        for (const auto &binding : writing)
+            if (!endMixerDrag(binding) && !failure)
+                failure = error_;
+    }
     for (;;) {
         const auto found = deviceId ? parameterWrites_.lower_bound({*deviceId, {}}) : parameterWrites_.begin();
         if (found == parameterWrites_.end() || (deviceId && found->first.first != *deviceId))
@@ -5495,10 +5503,13 @@ bool ProjectDocument::commitParameterAutomation(std::int64_t id,const std::strin
 }
 
 bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &selection, std::optional<double> coordinate,
-                                     const std::string &label) {
+                                     const std::string &label, std::optional<std::int64_t> binding) {
     if (refuseDuringExport()) return false;
-    if (mixerDrag_)
-        endMixerDrag();
+    // The mixer's own drag ends every open drag, as one drag did before; a binding ends only its own.
+    if (!binding)
+        endMixerDrags();
+    else if (mixerDrags_.contains(binding))
+        endMixerDrag(binding);
     const bool realised = realisedGeneration_ == view_.generation() && view_.storeCurrent(*store_);
     const auto sequence = session_.realisedAppliedSequence();
     // The live values are the session's and the view's. Attached on every drag: Save As replaces the
@@ -5517,7 +5528,7 @@ bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &sel
         error_ = begun.status.message.empty() ? "The drag could not begin." : begun.status.message;
         return false;
     }
-    mixerDrag_ = std::move(begun.session);
+    mixerDrags_[binding].session = std::move(begun.session);
     if (realised && realisedGeneration_ != view_.generation() && session_.realisedAppliedSequence() == sequence &&
         appliedSource(*store_).sequence() == sequence) {
         // Beginning may have adopted a newer committed image for the preview.
@@ -5529,20 +5540,21 @@ bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &sel
         error_.clear();
         return true;
     }
-    if (mixerDrag(*coordinate))
+    if (mixerDrag(*coordinate, binding))
         return true;
     // The first value was refused: the gesture goes, so Undo and Save As are not held by it.
     const auto reason = error_;
-    cancelMixerDrag();
+    cancelMixerDrag(binding);
     error_ = reason;
     return false;
 }
-bool ProjectDocument::mixerDrag(double coordinate) {
-    if (!mixerDrag_)
+bool ProjectDocument::mixerDrag(double coordinate, std::optional<std::int64_t> binding) {
+    const auto open = mixerDrags_.find(binding);
+    if (open == mixerDrags_.end())
         return false;
     const bool realised = realisedGeneration_ == view_.generation();
     const auto committed = view_.committedGeneration();
-    const auto updated = mixerDrag_->update(std::make_unique<gesture::RelativeScalarInput>(coordinate));
+    const auto updated = open->second.session->update(std::make_unique<gesture::RelativeScalarInput>(coordinate));
     if (!updated.status.ok()) {
         error_ = updated.status.message;
         return false;
@@ -5550,30 +5562,45 @@ bool ProjectDocument::mixerDrag(double coordinate) {
     if (realised && committed == view_.committedGeneration())
         realisedGeneration_ = view_.generation();
     if (updated.preview)
-        recordMixerValues(updated.preview->requests());
+        recordMixerValues(open->second.writes, updated.preview->requests());
     error_.clear();
     return true;
 }
-bool ProjectDocument::endMixerDrag() {
-    if (!mixerDrag_)
+bool ProjectDocument::endMixerDrags() {
+    std::optional<std::string> failure;
+    while (!mixerDrags_.empty())
+        if (!endMixerDrag(mixerDrags_.begin()->first) && !failure)
+            failure = error_;
+    if (failure)
+        error_ = std::move(*failure);
+    return !failure;
+}
+bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
+    const auto open = mixerDrags_.find(binding);
+    if (open == mixerDrags_.end())
         return false;
-    auto drag = std::move(mixerDrag_);
-    if(!mixerWrites_.empty()) {
+    auto drag = std::move(open->second.session);
+    auto mixerWrites = std::move(open->second.writes);
+    mixerDrags_.erase(open);
+    if(!mixerWrites.empty()) {
         std::vector<OpRequest> other;
         if(const auto preview=drag->preview())
             for(const auto &request:preview->requests()) {
                 const auto lane=mixerLane(*store_,request);
-                if(!lane || std::none_of(mixerWrites_.begin(),mixerWrites_.end(),[&](const auto &pass) {
+                if(!lane || std::none_of(mixerWrites.begin(),mixerWrites.end(),[&](const auto &pass) {
                     return sameLane(pass.target,*lane);
                 }))other.push_back(request);
             }
         const auto cancelled=drag->cancel();
         if(!cancelled.status.ok()) {
             error_=cancelled.status.message;
-            mixerWrites_.clear();
             return false;
         }
-        return commitAutomation(std::exchange(mixerWrites_,{}),std::move(other));
+        const bool recorded=commitAutomation(std::move(mixerWrites),std::move(other));
+        // The take's commit published the committed values. A drag still open is put back at once,
+        // so a mapped control that is still turning is not heard at its committed value for a tick.
+        republishMixerDrags();
+        return recorded;
     }
     const bool realised = realisedGeneration_ == view_.generation();
     const auto sequence = session_.realisedAppliedSequence();
@@ -5598,11 +5625,26 @@ bool ProjectDocument::endMixerDrag() {
     error_.clear();
     return true;
 }
-void ProjectDocument::cancelMixerDrag() {
-    mixerWrites_.clear();
-    if (!mixerDrag_)
+void ProjectDocument::republishMixerDrags() {
+    if (mixerDrags_.empty())
         return;
-    auto drag = std::move(mixerDrag_);
+    const auto reason = error_;
+    for (auto &held : mixerDrags_) {
+        const bool realised = realisedGeneration_ == view_.generation();
+        const auto committed = view_.committedGeneration();
+        // Its value is unchanged, so nothing new is recorded.
+        if (held.second.session->reapply().status.ok() && realised && committed == view_.committedGeneration())
+            realisedGeneration_ = view_.generation();
+    }
+    feed_.publish(session_, realisedGeneration_);
+    error_ = reason;
+}
+void ProjectDocument::cancelMixerDrag(std::optional<std::int64_t> binding) {
+    const auto open = mixerDrags_.find(binding);
+    if (open == mixerDrags_.end())
+        return;
+    auto drag = std::move(open->second.session);
+    mixerDrags_.erase(open);
     (void)drag->cancel();
     synchronise();
 }
