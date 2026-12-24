@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Follow-up: `win/open-song-guards` (`d3a076f3b`, PR #1000)
+
+- **Verdict:** **LAND AFTER FIXES** (all product security guards are closed — both Round 2 mount-table findings are fixed cleanly; 1-word test macro typo in `adi_daw/tests/test_plugin_hint.cpp:269` needs restoring before landing).
+- **Verified on `d3a076f3b` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/open-song-guards` (`adab7cbca` + `d3a076f3b`): **0 conflicts** (`9495e9973`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror` clean (`0` warnings) on `plugin_hint.cpp` and `test_plugin_hint.cpp`.
+  - `adi_plugin_hint_tests`: **PASS** (`98` checks, `0` failures — including the new cross-platform `mountTables()` suite covering Linux and macOS mount tables).
+- **What is closed and the one test typo:**
+  - Both Round 2 mount-table findings are closed cleanly by `mountSpelling()`, `linuxMounts()`, and `onOtherComputer()` (`plugin_hint.{hpp,cpp}`), with cross-platform table tests in `test_plugin_hint.cpp:mountTables()`.
+  - **Low (test-only, proven live — `adi_daw/tests/test_plugin_hint.cpp:269`):** `#if defined(__linux__)` was accidentally rewritten to `#if defined(__linuxTable_)`, silently disabling a Linux-only regression check (so Linux runs `98` checks instead of `99`). Restore `#if defined(__linux__)`.
+- **For win:** `win/open-song-guards` (`d3a076f3b`, PR #1000) — **LAND AFTER FIXES**. All product guards are closed (both Round 2 mount-table findings fixed and cross-platform tested; `0` conflicts vs `origin/main`; `6/6` validators and `-Wshadow` clean; `98/98` `adi_plugin_hint_tests` pass). Only a 1-word typo at `adi_daw/tests/test_plugin_hint.cpp:269` (`#if defined(__linuxTable_)` -> `#if defined(__linux__)`) needs restoring so the Linux-only test block runs again.
+
+---
+
 ## 2026-12-24 — Second look: `win/open-song-guards` (`891a47586` / `d13dfb948`, PR #1000; commits `3a3bfbc35`, `be4bee5e3`, `891a47586`)
 
 - **Verdict:** **LAND AFTER FIXES** (all 4 Round 1 findings are closed; 1 Medium macOS mount-table issue and 1 Low Linux mount-table tightening remain in `adi_daw/src/adi/plugin_hint.cpp` — specifics recorded in the private review note, not in this public log).
