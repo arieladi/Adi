@@ -1898,6 +1898,9 @@ bool ProjectDocument::settleParameters() {
 }
 bool ProjectDocument::landHeldEdits() {
     if (endWindowTurns) endWindowTurns();
+    // As before every state capture: a touch that is being recorded closes as an envelope edit, not as a turn.
+    if (recording_ && session_.automationArmed() && !drainParameterEdits(256)) return false;
+    if (!closeAutomationWrites()) return false;
     for (const auto &held : parameterOps_.pendingGestures()) {
         // A pair ends with its surface. A device that is gone has nothing left to land.
         if (held.parameterId.empty() || !held.pairedParameterId.empty() || !session_.instanceFor(held.deviceId))
