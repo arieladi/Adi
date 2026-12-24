@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "midi_destinations_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/automation_lanes.hpp"
@@ -2716,9 +2717,10 @@ void colorDeviceUndo(const std::filesystem::path &dir) {
 }
 
 void hotSwapLiveState(const std::filesystem::path &dir) {
-    enum class Kind { Plugin, Preset, Refused, Changed };
+    enum class Kind { Plugin, Preset, DefaultZone, Refused, Changed };
     struct Case { const char *file; Kind kind; };
-    constexpr std::array<Case, 4> cases{{
+    constexpr std::array<Case, 5> cases{{
+        {"swap-default-zone.adi", Kind::DefaultZone},
         {"swap-plugin.adi", Kind::Plugin}, {"swap-preset.adi", Kind::Preset},
         {"swap-refused.adi", Kind::Refused}, {"swap-changed.adi", Kind::Changed}}};
     for (const auto &item : cases) {
@@ -2745,6 +2747,13 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
         if (source == devices.end())
             continue;
         const auto id = source->id;
+        if (item.kind == Kind::DefaultZone) {
+            test::installDeviceMpeZones(doc->store());
+            OpRequest zone;
+            zone.opType = "device.setMpeZone";
+            zone.payload = {{"dev", id}, {"mpeZone", "upper"}, {"mpeMembers", 3}};
+            check(doc->ops().submit(zone).ok && doc->synchronise(), "SC-406: start at upper/3 before Hot-Swap");
+        }
         auto *knobs = dynamic_cast<SilentStateKnobs *>(doc->session().instanceFor(id));
         const auto published = doc->parameterFeed().current();
         check(published != nullptr, "Hot-Swap capture: publish the device panel data");
@@ -2785,13 +2794,16 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
         // This opaque state is live only. The device does not issue a change notification.
         knobs->patch = 9;
         std::int64_t swapped = 0;
-        if (item.kind == Kind::Preset) {
+        if (item.kind == Kind::Preset || item.kind == Kind::DefaultZone) {
             preset::Preset presetValue;
             presetValue.device = {plugin.format, plugin.uid, {}};
             presetValue.name = "Hot-Swap test preset";
             presetValue.state["chunk"] = {std::byte{23}};
             swapped = doc->hotSwapPreset(target, std::move(presetValue));
             check(swapped == id && knobs->patch == 23, "Hot-Swap capture: recall an in-place preset");
+            if (item.kind == Kind::DefaultZone)
+                check(doc->store().db().execAndGet("SELECT count(*) FROM device_mpe_zones").getInt() == 0,
+                      "SC-406: a preset with no zone restores the implicit lower/15 default");
         } else {
             swapped = doc->hotSwapPlugin(target, replacement);
             check(swapped != 0 && swapped != id, "Hot-Swap capture: replace the device with another plug-in");
@@ -2801,6 +2813,9 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
         auto *restored = dynamic_cast<SilentStateKnobs *>(doc->session().instanceFor(id));
         check(undone && restored && restored->patch == 9,
               "Hot-Swap capture: one Undo restores the latest live opaque state");
+        if (item.kind == Kind::DefaultZone)
+            check(doc->store().db().execAndGet("SELECT count(*) FROM device_mpe_zones WHERE zone='upper' AND members=3").getInt() == 1,
+                  "SC-406: the same Undo restores upper/3");
     }
 }
 
@@ -11629,6 +11644,12 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--swap-zone-only") {
+        test::TempDirectory dir("ui_document", "swap-zone");
+        hotSwapLiveState(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());

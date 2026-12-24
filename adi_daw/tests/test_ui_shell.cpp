@@ -48,6 +48,7 @@
 #include "adi/ui/export_presets.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/track_audio_input.hpp"
+#include "midi_destinations_fixture.hpp"
 #include "adi/ui/library_folder_settings.hpp"
 #include "adi/ui/library_listing.hpp"
 #include "adi/ui/starter_drums.hpp"
@@ -36881,6 +36882,60 @@ void externalAudioInputMenus(AppCommands &commands, const std::filesystem::path 
     }
     document->release();
 }
+void mixedRoutingChoices(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = openProjectWithReturns(dir / "mixed-routing.adi", error);
+    check(doc != nullptr, "SC-277: open a mixed routing fixture");
+    if (!doc) return;
+    test::installMidiTrackOutputs(doc->store());
+    doc->store().db().exec("UPDATE tracks SET kind='instrument',name='Sender' WHERE id=2;"
+                           "UPDATE tracks SET name='Receiver' WHERE id=3");
+    doc->view().refresh(doc->store());
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(),
+                          doc->sessionState(), "mixed-routing");
+    root.afterEdit = [&] { doc->synchronise(); };
+    auto devices = std::make_shared<ParameterPublication>();
+    DevicePanelData synth;
+    synth.id = 31;
+    synth.track = 3;
+    synth.instrument = true;
+    devices->push_back(synth);
+    root.devices.publication = [devices] { return devices; };
+    root.setSize(1440, 1100);
+    if (!root.state().mixerView) root.command(AppCommands::ToggleMixerView);
+    if (!root.state().mixerInOut) root.command(AppCommands::ToggleMixerInOut);
+    root.resizeMixerView(360);
+    root.frame();
+    const auto audioChoice = [&] {
+        const auto options = root.audioOutputChoices(3);
+        return std::ranges::find(options, 2) != options.end();
+    };
+    const auto midiChoice = [&]() -> std::optional<bool> {
+        std::optional<bool> result;
+        for (const auto &strip : root.mixerView.strips()) {
+            if (strip->track() != 2 || !strip->isVisible()) continue;
+            strip->onRoutingMenu = [&](MixerStrip::RoutingChooser which, juce::PopupMenu menu) {
+                if (which != MixerStrip::RoutingChooser::MidiTo) return;
+                result = false;
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                    if (it.getItem().subMenu && it.getItem().text.contains("Receiver")) result = true;
+            };
+            strip->mouseDown(pressAt(*strip, {12.f, 110.f}, juce::ModifierKeys::leftButtonModifier));
+            strip->onRoutingMenu = {};
+        }
+        return result;
+    };
+    check(audioChoice(), "SC-277: Audio To offers the instrument track before routing");
+    check(midiChoice() == true, "SC-277: MIDI To offers the receiver before routing");
+    check(root.setTrackMidiOutput(2, {}, rows::MidiTrackOutput{3, 3}), "SC-277: send MIDI from 2 to 3");
+    root.frame();
+    check(!audioChoice(), "SC-277: Audio To excludes feedback over a MIDI To edge");
+    check(root.command(AppCommands::Undo) && root.setTrackAudioOutput(3, 2),
+          "SC-277: reverse the direction with an audio route");
+    root.frame();
+    check(midiChoice() == false, "SC-277: MIDI To excludes feedback over an Audio To edge");
+}
+
 void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = openProjectWithReturns(dir / "routing-menus.adi", error);
@@ -37350,6 +37405,27 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Hardware Synth", "No Output");
     check(!root.current()->findTrack(midiId)->midiOutput, "SC-404: No Output clears the hardware route");
+    test::installMidiTrackOutputs(document->store());
+    root.midiTrackOutputs = {};
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Channel 16");
+    const auto receiver = midiId == 2 ? 3 : 2;
+    const auto internal = rows::MidiTrackOutput{receiver, 16};
+    const auto sentToTrack = [&] {
+        const auto* source = root.current()->findTrack(midiId);
+        return source && source->midiTrackOutput == internal && !source->midiOutput;
+    };
+    check(sentToTrack(), "SC-277: choose the other MIDI track and channel 16 from MIDI To");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channel 16", "No Output");
+    check(!root.current()->findTrack(midiId)->midiTrackOutput && root.command(AppCommands::Undo) && sentToTrack(),
+          "SC-277: No Output clears a track destination and Undo restores it");
+    root.midiTrackOutputs = [] { return std::vector<MidiPortListing>{{"out:fixture", "Hardware Synth"}}; };
+    check(root.setTrackMidiOutput(midiId, midiRoute) && root.current()->findTrack(midiId)->midiOutput == midiRoute &&
+          !root.current()->findTrack(midiId)->midiTrackOutput && root.command(AppCommands::Undo) && sentToTrack() &&
+          root.command(AppCommands::Redo) && root.setTrackMidiOutput(midiId, {}, internal) && sentToTrack(),
+          "SC-277: switching between hardware and a track in either direction is one exclusive edit");
+    root.frame();
     const auto undo = root.undoTitle(false);
     choose(row(root.mixerView, mainId), {12.f, 125.f}, Chooser::MainOut, "Speakers", "Headphones", "3/4");
     check(root.current()->cue.firstMainOutputChannel == 6 && root.current()->cue.firstOutputChannel == 0 &&
@@ -51617,6 +51693,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {
         deviceOutputGrantPublication();
+        mixedRoutingChoices(commands, temp.path());
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
@@ -54326,6 +54403,47 @@ int main(int argc, char **argv) {
                           remembered[0].second == engine::RouteChoice::NoteExpression &&
                           remembered[1].second == engine::RouteChoice::Auto,
                       "and it is remembered for the plug-in's next instance");
+                {
+                    auto zoned = std::make_shared<ParameterPublication>(*plugged);
+                    (*zoned)[1].mpeZone = engine::MpeOutputZone{true, 3};
+                    integrated.devices.publication = [zoned] { return zoned; };
+                    integrated.frame();
+                    auto &zoneStore = integrated.editStore();
+                    const auto menuItems = [&] { return routesOf(integrated.devices.panels[1]->commands()); };
+                    if (!zoneStore.db().tableExists("device_mpe_zones"))
+                        check(menuItems().size() == 4, "SC-406: a plain project hides the staged zone chooser");
+                    SQLite::Transaction stage(zoneStore.db());
+                    test::installDeviceMpeZones(zoneStore);
+                    auto available = menuItems();
+                    std::function<void()> selectLower;
+                    int choicesSeen = 0, markedZones = 0;
+                    for (const auto &zoneItem : available) {
+                        if (zoneItem.text != "Output Zone" || !zoneItem.subMenu) continue;
+                        for (juce::PopupMenu::MenuItemIterator side(*zoneItem.subMenu); side.next();) {
+                            if (!side.getItem().subMenu) continue;
+                            for (juce::PopupMenu::MenuItemIterator range(*side.getItem().subMenu); range.next();) {
+                                const auto &choice = range.getItem();
+                                ++choicesSeen;
+                                if (choice.isTicked) {
+                                    ++markedZones;
+                                    check(side.getItem().text == "Upper Zone" && choice.text == "Channels 13-15",
+                                          "SC-406: the three upper members are marked on the plug-in");
+                                }
+                                if (side.getItem().text == "Lower Zone" && choice.text == "Channels 2-5")
+                                    selectLower = choice.action;
+                            }
+                        }
+                    }
+                    check(choicesSeen == 30 && markedZones == 1, "SC-406: both zones offer every legal member count");
+                    if (selectLower) selectLower();
+                    check(sent.size() == 3 && sent.back().first == "device.setMpeZone" &&
+                          sent.back().second == Payload{{"dev", 12}, {"mpeZone", "lower"}, {"mpeMembers", 4}} &&
+                          remembered.size() == 2,
+                          "SC-406: a zone choice edits only this device, keeping the route preference");
+                    integrated.devices.publication = [plugged] { return plugged; };
+                    integrated.frame();
+                    check(menuItems().size() == 4, "SC-406: a plug-in without MIDI-MPE support has no zone chooser");
+                }
                 // SC-329: its own programs and a preset file of its own format, from the same menu.
                 std::vector<std::int32_t> chosenPrograms;
                 int presetFileAsks = 0;
@@ -56070,6 +56188,7 @@ int main(int argc, char **argv) {
     trace("automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
     trace("deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
+    trace("mixedRoutingChoices", [&] { mixedRoutingChoices(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
     trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
     trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });

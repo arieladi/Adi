@@ -1,3 +1,4 @@
+#include "midi_destinations_fixture.hpp"
 #include "adi/digest.hpp"
 #include "adi/bounce_commands.hpp"
 #include "adi/clip_volume.hpp"
@@ -297,6 +298,11 @@ void lifecycle() {
 void flattenFrozenTrack(int tailFrames) {
     Project p;
     auto &db = p.store->db();
+    if (tailFrames) {
+        test::installMidiTrackOutputs(*p.store);
+        db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(81,'midi','Sender',3);"
+                "INSERT INTO midi_track_outputs VALUES(81,1,3)");
+    }
     db.exec("UPDATE clips SET name='Original Clip' WHERE id=1;"
             "UPDATE mixer_strip SET input_gain_db=6,volume_db=-9,pan=0.25 WHERE track_id=1;"
             "INSERT INTO lanes(id,track_id,name) VALUES(20,1,'Earlier Take');"
@@ -349,6 +355,9 @@ void flattenFrozenTrack(int tailFrames) {
     check(flattened.ok, flattened.error.c_str());
     if (!flattened.ok)
         return;
+    if (tailFrames)
+        check(db.execAndGet("SELECT count(*) FROM midi_track_outputs").getInt() == 0,
+              "SC-277: Flatten removes MIDI To routes targeting the converted track");
     check(db.execAndGet("SELECT kind FROM tracks WHERE id=1").getString() == "audio" &&
               freeze::state(db, 1).at("frozen") == 0 &&
               db.execAndGet("SELECT count(*) FROM devices").getInt() == 0,
@@ -390,6 +399,9 @@ void flattenFrozenTrack(int tailFrames) {
     History history(*p.store);
     check(history.undo().ok && digestProject(*p.store).text == before,
           "SC-86: one Undo restores the previous frozen instrument, media and track state");
+    if (tailFrames)
+        check(db.execAndGet("SELECT count(*) FROM midi_track_outputs WHERE track_id=81 AND destination_track_id=1 AND channel=3").getInt() == 1,
+              "SC-277: Undo Flatten restores the exact incoming channel");
     check(history.redo().ok && digestProject(*p.store).text == after,
           "SC-86: one Redo reapplies the flatten without rendering");
 }

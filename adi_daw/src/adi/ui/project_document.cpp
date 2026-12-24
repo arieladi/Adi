@@ -532,6 +532,10 @@ long double trackRenderLength(Store &store, const engine::TrackNode &track, doub
             UNION SELECT t.source_track_id FROM track_inputs t JOIN subtree ON t.track_id=subtree.id
                 WHERE t.tap='plugin_output'
         )sql";
+    if (store.db().tableExists("midi_track_outputs"))
+        subtree += R"sql(
+            UNION SELECT m.track_id FROM midi_track_outputs m JOIN subtree ON m.destination_track_id=subtree.id
+        )sql";
     SQLite::Statement ends(store.db(), subtree + R"sql(
         )
         SELECT time_base,pos_ticks,length_ticks,pos_ns,length_ns FROM clips
@@ -3124,6 +3128,9 @@ std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DeviceP
                 values.device.shellId = device.getColumn(2).getInt64();
             values.deviceName = device.getColumn(3).getString();
         }
+        const auto &zones = session_.model().deviceMpeZones;
+        if (const auto zone = zones.find(target.id); zone != zones.end())
+            values.mpeZone = zone->second;
         if (!asDefault && store_->db().tableExists("object_info")) {
             SQLite::Statement note(store_->db(), "SELECT text FROM object_info WHERE device_id=?");
             note.bind(1, target.id);
@@ -3468,6 +3475,16 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         addParam(param, normalized);
     if (presetValue.infoText && store_->db().tableExists("object_info"))
         add("info.setText", {{"kind", "device"}, {"id", device}, {"text", *presetValue.infoText}});
+    if (presetValue.mpeZone && store_->db().tableExists("device_mpe_zones"))
+        add("device.setMpeZone", {{"dev", device}, {"mpeZone", presetValue.mpeZone->upper ? "upper" : "lower"},
+                                  {"mpeMembers", presetValue.mpeZone->memberCount}});
+    else if (inPlace && store_->db().tableExists("device_mpe_zones")) {
+        // SC-406: a preset with no stored zone means the default lower/15.
+        SQLite::Statement zone(store_->db(), "SELECT 1 FROM device_mpe_zones WHERE device_id=?");
+        zone.bind(1, device);
+        if (zone.executeStep())
+            add("device.setMpeZone", {{"dev", device}});
+    }
     const bool supportsAxes = store_->db().tableExists("device_panel_axes");
     const bool hasAxes = supportsAxes && presetValue.axes != panel::Axes{};
     if (presetValue.panel || hasAxes) {
@@ -4588,7 +4605,16 @@ std::optional<std::vector<OpRequest>> kindChangeFor(Store &store, const engine::
         if (rows::decodeMidiOutput({static_cast<const std::byte *>(blob.getBlob()), static_cast<std::size_t>(blob.getBytes())}))
             midiTo.push_back(routes.getColumn(0).getInt64());
     }
-    return kindChangeOps(*to, midiTo, label);
+    auto edits = kindChangeOps(*to, midiTo, label);
+    if (isMidiTrack(*to) && db.tableExists("midi_track_outputs")) {
+        SQLite::Statement internal(db, "SELECT track_id FROM midi_track_outputs "
+                                       "WHERE track_id=?1 OR destination_track_id=?1 ORDER BY track_id");
+        internal.bind(1, track);
+        while (internal.executeStep())
+            edits.insert(edits.end() - 1, track_edits_detail::op("routing.setMidiTrackOutput",
+                         {{"id", internal.getColumn(0).getInt64()}}, label));
+    }
+    return edits;
 }
 ProjectDocument::MaterialBatchJob ProjectDocument::materialBatchJob(
         const std::vector<std::pair<std::string, std::string>> &files, std::int64_t track, std::int64_t atTicks,

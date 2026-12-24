@@ -50,6 +50,8 @@
 #include "adi/auto_fades.hpp"
 #include "adi/marker_ops.hpp"
 #include "adi/midi_output_route.hpp"
+#include "adi/engine/plan.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "adi/track_recording.hpp"
@@ -243,6 +245,11 @@ void checkKindChange(const OpContext& c, const Payload& p) {
     // What the old kind routed would be invalid on the new one, so it goes first, in the same batch:
     // the input, an audio track's Audio From, a MIDI track's MIDI To.
     bool routed = !row.getColumn(2).isNull();
+    if (old != "audio" && c.db.tableExists("midi_track_outputs")) {
+        SQLite::Statement internal(c.db, "SELECT 1 FROM midi_track_outputs WHERE track_id=?1 OR destination_track_id=?1");
+        internal.bind(1, id);
+        routed = routed || internal.executeStep();
+    }
     if (old == "audio" && c.db.tableExists("track_inputs")) {
         SQLite::Statement audioFrom(c.db, "SELECT 1 FROM track_inputs WHERE track_id=?");
         audioFrom.bind(1, id);
@@ -1145,6 +1152,94 @@ std::optional<Payload> recordedRoutingInverse(const OpContext& c, std::string_vi
     return inverse;
 }
 
+bool hasMidiDestination(SQLite::Database& db, std::int64_t source) {
+    if (!db.tableExists("midi_track_outputs")) return false;
+    SQLite::Statement route(db, "SELECT 1 FROM midi_track_outputs WHERE track_id=?");
+    route.bind(1, source);
+    return route.executeStep();
+}
+
+// The strip switches to Audio To once an instrument owns the MIDI stream.
+// Keep previously recorded operations replayable.
+void requireMidiSender(OpContext& c, std::int64_t source) {
+    if (c.replay) return;
+    SQLite::Statement instrument(c.db,
+        "WITH RECURSIVE chains(id) AS (SELECT id FROM device_chains WHERE track_id=? UNION "
+        "SELECT child.id FROM chains JOIN devices parent ON parent.chain_id=chains.id "
+        "JOIN device_chains child ON child.parent_device_id=parent.id) "
+        "SELECT 1 FROM chains JOIN devices d ON d.chain_id=chains.id "
+        "LEFT JOIN plugin_refs r ON r.id=d.plugin_ref_id "
+        "WHERE d.rack_kind IN ('instrument','drum') OR r.subtype='instrument' LIMIT 1");
+    instrument.bind(1, source);
+    if (instrument.executeStep())
+        throw std::runtime_error("A track with an instrument cannot send MIDI. Use Audio To instead.");
+}
+
+bool setMidiTrackOutput(OpContext& c, const Payload& p, std::string& error) {
+    try {
+        if (!c.db.tableExists("midi_track_outputs"))
+            throw std::runtime_error("Sending MIDI to another track requires song format 1.47.");
+        const auto source = detail::signedInteger(p.at("id"));
+        if (p.contains("destination") != p.contains("channel"))
+            throw std::runtime_error("Choose a MIDI destination and channel together.");
+        if (!p.contains("destination")) {
+            SQLite::Statement clear(c.db, "DELETE FROM midi_track_outputs WHERE track_id=?");
+            clear.bind(1, source);
+            clear.exec();
+            return true;
+        }
+        const auto target = detail::signedInteger(p.at("destination"));
+        const auto channel = detail::signedInteger(p.at("channel"));
+        SQLite::Statement endpoints(c.db,
+            "SELECT count(*) FROM tracks WHERE id IN (?,?) AND kind IN ('midi','instrument')");
+        endpoints.bind(1, source);
+        endpoints.bind(2, target);
+        if (source <= 0 || target <= 0 || !endpoints.executeStep() || endpoints.getColumn(0).getInt() != 2)
+            throw std::runtime_error("Choose two different MIDI tracks.");
+        if (channel < 1 || channel > 16)
+            throw std::runtime_error("Choose a MIDI channel from 1 to 16.");
+        requireMidiSender(c, source);
+        SQLite::Statement write(c.db,
+            "INSERT INTO midi_track_outputs(track_id,destination_track_id,channel) VALUES(?,?,?) "
+            "ON CONFLICT(track_id) DO UPDATE SET destination_track_id=excluded.destination_track_id,channel=excluded.channel");
+        write.bind(1, source);
+        write.bind(2, target);
+        write.bind(3, channel);
+        write.exec();
+        if (!c.replay) {
+            const auto model = rows::readModel(c.store);
+            for (const auto& route : model.routing)
+                if (route.enabled && route.srcId == source && route.midiOutput)
+                    throw std::runtime_error("Disconnect the hardware MIDI output first.");
+            if (engine::planGraph(model).cycle)
+                throw std::runtime_error("This MIDI destination would create a feedback loop.");
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+bool inverseMidiTrackOutput(OpContext& c, const Payload& p, Payload& inverse, std::string& error) {
+    try {
+        if (!c.db.tableExists("midi_track_outputs"))
+            throw std::runtime_error("Sending MIDI to another track requires song format 1.47.");
+        const auto source = detail::signedInteger(p.at("id"));
+        inverse = {{"id", source}};
+        SQLite::Statement row(c.db, "SELECT destination_track_id,channel FROM midi_track_outputs WHERE track_id=?");
+        row.bind(1, source);
+        if (row.executeStep()) {
+            inverse["destination"] = row.getColumn(0).getInt64();
+            inverse["channel"] = row.getColumn(1).getInt();
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
 bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const bool midiOutput = p.contains("midiPort") || p.contains("midiChannel");
@@ -1170,6 +1265,9 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
             SQLite::Statement track(c.db, "SELECT 1 FROM tracks WHERE id=? AND kind IN ('midi','instrument')");
             track.bind(1, p.at("src").get<std::int64_t>());
             if (!track.executeStep()) throw std::runtime_error("track cannot route MIDI to hardware");
+            requireMidiSender(c, detail::signedInteger(p.at("src")));
+            if (!c.replay && hasMidiDestination(c.db, detail::signedInteger(p.at("src"))))
+                throw std::runtime_error("Disconnect the MIDI track destination first.");
         }
         const bool newTrackMain = !c.replay && p.at("kind") == "main" &&
                                   p.at("srcKind") == "track" && p.at("dstKind") == "track";
@@ -1204,6 +1302,13 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
                 detail::signedInteger(row.at("dst_id")) != detail::signedInteger(p.at("dst")) ||
                 row.at("kind") != p.at("kind"))
                 throw std::runtime_error("captured routing row differs from the declared route");
+            if (!c.replay && p.at("kind") == "main" && p.at("srcKind") == "track" &&
+                p.at("dstKind") == "hw_out" && p.at("dst") == 0 && row.contains("channel_map") &&
+                row.at("channel_map").is_binary()) {
+                const auto& bytes = row.at("channel_map").get_binary();
+                if (rows::decodeMidiOutput(std::as_bytes(std::span(bytes.data(), bytes.size()))))
+                    requireMidiSender(c, detail::signedInteger(p.at("src")));
+            }
             if (newTrackMain && (!row.contains("enabled") || detail::signedInteger(row.at("enabled")) != 0) &&
                 otherMainOutput(c.db, detail::signedInteger(row.at("src_id")), id))
                 throw std::runtime_error("track already has an enabled main output");
@@ -1773,6 +1878,11 @@ constexpr Field kFSigIns[] = {{"pos", FieldType::Int, true},
 // CTL-02: the `routing` table's CHECK lists.
 constexpr std::string_view kRoutingEnds[] = {"track", "device", "hw_in", "hw_out"};
 constexpr std::string_view kRoutingKinds[] = {"main", "send", "sidechain", "vca", "cue"};
+constexpr Field kFMidiTrackOutput[] = {
+    {"id", FieldType::Int, true, "Source MIDI track"},
+    {"destination", FieldType::Int, false, "Receiving MIDI track, absent to clear MIDI To"},
+    {"channel", FieldType::Int, false, "Destination MIDI channel, 1 through 16"},
+};
 constexpr Field kFRouting[] = {
     {"id", FieldType::Int, true, "the new routing row's id; ops never allocate ids (nextIds)"},
     {"srcKind", FieldType::Text, true, "what the signal leaves", kRoutingEnds},
@@ -1826,6 +1936,8 @@ constexpr Field kFDeviceInsert[] = {{"id", FieldType::Int, true},
                                     {"params", FieldType::Array, false},
                                     {"state", FieldType::Array, false},
                                     {"route", FieldType::Text, false},
+                                    {"mpeZone", FieldType::Text, false},
+                                    {"mpeMembers", FieldType::Int, false},
                                     {"panel", FieldType::Array, false},
                                     {"axes", FieldType::Array, false},
                                     {"rackKind", FieldType::Text, false},
@@ -1866,6 +1978,9 @@ constexpr Field kFDevicePanel[] = {{"dev", FieldType::Int, true},
                                    {"params", FieldType::Array, false},
                                    {"axes", FieldType::Array, false},
                                    {"macroMappings", FieldType::Array, false}};
+constexpr Field kFDeviceMpe[] = {{"dev", FieldType::Int, true},
+                                {"mpeZone", FieldType::Text, false},
+                                {"mpeMembers", FieldType::Int, false}};
 constexpr Field kFDeviceRoute[] = {{"dev", FieldType::Int, true},
                                    {"route", FieldType::Text, false}};
 constexpr Field kFDevicePreset[] = {{"dev", FieldType::Int, true},
@@ -2876,11 +2991,123 @@ void requireDeviceMoveDestination(SQLite::Database& db, std::int64_t device, std
         throw std::runtime_error("destination chain has an ownership cycle or no valid track owner");
 }
 
+void writeDeviceZone(SQLite::Database& db, std::int64_t id, const Payload& p) {
+    if (!db.tableExists("device_mpe_zones"))
+        throw std::runtime_error("Plug-in MPE zones require song format 1.48.");
+    SQLite::Statement plugin(db, "SELECT 1 FROM devices d JOIN plugin_refs r ON d.plugin_ref_id=r.id "
+                                 "WHERE d.id=? AND r.format IN ('vst3','clap') AND d.is_rack=0");
+    plugin.bind(1, id);
+    if (!plugin.executeStep()) throw std::runtime_error("Choose a VST3 or CLAP device for an MPE zone.");
+    if (p.contains("mpeZone") != p.contains("mpeMembers"))
+        throw std::runtime_error("Choose a zone and member count together.");
+    if (!p.contains("mpeZone")) {
+        SQLite::Statement clear(db, "DELETE FROM device_mpe_zones WHERE device_id=?");
+        clear.bind(1, id);
+        clear.exec();
+        return;
+    }
+    const auto& zone = p.at("mpeZone").get_ref<const std::string&>();
+    const auto members = detail::signedInteger(p.at("mpeMembers"));
+    if ((zone != "upper" && zone != "lower") || members < 1 || members > 15)
+        throw std::runtime_error("Choose Lower or Upper and 1 to 15 MPE member channels.");
+    SQLite::Statement write(db, "INSERT INTO device_mpe_zones(device_id,zone,members) VALUES(?,?,?) "
+                                "ON CONFLICT(device_id) DO UPDATE SET zone=excluded.zone,members=excluded.members");
+    write.bind(1, id);
+    write.bind(2, zone);
+    write.bind(3, members);
+    write.exec();
+}
+
+void captureDeviceZone(SQLite::Database& db, std::int64_t id, Payload& inverse) {
+    if (!db.tableExists("device_mpe_zones")) return;
+    SQLite::Statement current(db, "SELECT zone,members FROM device_mpe_zones WHERE device_id=?");
+    current.bind(1, id);
+    if (current.executeStep()) {
+        inverse["mpeZone"] = current.getColumn(0).getString();
+        inverse["mpeMembers"] = current.getColumn(1).getInt();
+    }
+}
+
+bool setDeviceZone(OpContext& c, const Payload& p, std::string& error) {
+    try {
+        writeDeviceZone(c.db, deviceInteger(p, "dev"), p);
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+
+bool inverseDeviceZone(OpContext& c, const Payload& p, Payload& inverse, std::string& error) {
+    try {
+        const auto id = deviceInteger(p, "dev");
+        inverse = {{"dev", id}};
+        captureDeviceZone(c.db, id, inverse);
+        return true;
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+
+// An instrument takes over the track's MIDI stream. Preserve the exact
+// outgoing routes for Undo, including a hardware port's channel map (SC-277).
+Payload instrumentOutputs(SQLite::Database& db, const Payload& p) {
+    const Payload* device = &p;
+    const bool image = p.contains("contents");
+    if (image) {
+        const auto& entries = p.at("contents").at("rows");
+        const auto root = std::find_if(entries.begin(), entries.end(), [&](const auto& row) {
+            return row.at("table") == "devices" && row.at("key").at("id") == p.at("id");
+        });
+        if (root == entries.end()) return {};
+        device = &root->at("before");
+    }
+    const auto rack = device->find(image ? "rack_kind" : "rackKind");
+    if (rack == device->end() || (*rack != "instrument" && *rack != "drum")) {
+        const auto ref = device->find(image ? "plugin_ref_id" : "ref");
+        if (ref == device->end() || ref->is_null()) return {};
+        SQLite::Statement plugin(db, "SELECT 1 FROM plugin_refs WHERE id=? AND subtype='instrument'");
+        plugin.bind(1, detail::signedInteger(*ref));
+        if (!plugin.executeStep()) return {};
+    }
+    const auto track = detail::deviceChainOwner(db, deviceInteger(*device, image ? "chain_id" : "chain"));
+    Payload outputs;
+    if (hasMidiDestination(db, track))
+        outputs["internal"] = *detail::captureRow(db, "midi_track_outputs", "track_id", track);
+    SQLite::Statement routes(db, "SELECT id,channel_map FROM routing WHERE src_kind='track' AND src_id=? "
+                                 "AND dst_kind='hw_out' AND dst_id=0 AND kind='main' AND channel_map IS NOT NULL ORDER BY id");
+    routes.bind(1, track);
+    while (routes.executeStep()) {
+        const auto map = routes.getColumn(1);
+        if (!rows::decodeMidiOutput({static_cast<const std::byte*>(map.getBlob()), static_cast<std::size_t>(map.getBytes())}))
+            continue;
+        const std::int64_t id = routes.getColumn(0).getInt64();
+        outputs["hardware"].push_back({{"route", *detail::captureRow(db, "routing", "id", id)},
+                                        {"contents", detail::captureRouting(db, std::span{&id, 1}).front()}});
+    }
+    return outputs;
+}
+
+void clearInstrumentOutputs(OpContext& c, const Payload& p) {
+    // Replaying an older insertion or undoing a removal keeps its original semantics.
+    const auto recorded = recordedDeleteInverse(c, "device.insert");
+    if (c.replay && (!recorded || !recorded->contains("_midiTo"))) return;
+    const auto outputs = instrumentOutputs(c.db, p);
+    if (recorded && recorded->at("_midiTo") != outputs)
+        throw std::runtime_error("MIDI outputs no longer match the recorded instrument insertion");
+    if (outputs.contains("internal")) {
+        SQLite::Statement clear(c.db, "DELETE FROM midi_track_outputs WHERE track_id=?");
+        clear.bind(1, detail::signedInteger(outputs.at("internal").at("track_id")));
+        clear.exec();
+    }
+    if (outputs.contains("hardware"))
+        for (const auto& item : outputs.at("hardware")) {
+            const auto id = detail::signedInteger(item.at("route").at("id"));
+            detail::deleteRouting(c.db, std::span{&id, 1});
+        }
+}
+
 bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     try {
         const auto id = deviceInteger(p,"id");
         const auto chain = deviceInteger(p, "chain");
         const ReturnDeviceName title(c.db, chain);
+        clearInstrumentOutputs(c, p);
         if (p.contains("contents")) {
             detail::restoreDevice(c.db, id, p.at("contents"));
             if (!c.replay) {
@@ -2927,6 +3154,7 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
         if (p.contains("state"))  replayState(c, id, p.at("state"));
         // ADR-0154: the panel travels with the device too.
         if (p.contains("panel") && !p.at("panel").is_null()) writePanel(c, id, p.at("panel"));
+        if (p.contains("mpeZone") || p.contains("mpeMembers")) writeDeviceZone(c.db, id, p);
         if (p.contains("axes"))
             writeAxes(c, id, p.at("axes"), p.contains("panel") ? p.at("panel") : Payload(nullptr), false);
         // ADR-0149: the route travels with the device, so undoing a removal
@@ -2944,11 +3172,14 @@ bool deviceInsertApply(OpContext& c, const Payload& p, std::string& err) {
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
-bool deviceInsertInverse(OpContext&, const Payload& p, Payload& inv, std::string& err) {
+bool deviceInsertInverse(OpContext& c, const Payload& p, Payload& inv, std::string& err) {
     if (!p.contains("id")) { err = "device.insert payload has no id"; return false; }
-    inv = Payload::object();
-    inv["id"] = p.at("id");
-    return true;   // paired: device.remove
+    try {
+        inv = {{"id", p.at("id")}};
+        auto outputs = instrumentOutputs(c.db, p);
+        if (!outputs.empty()) inv["_midiTo"] = std::move(outputs);
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
 bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
@@ -2958,6 +3189,16 @@ bool deviceRemoveApply(OpContext& c, const Payload& p, std::string& err) {
         const auto inverse = recordedDeleteInverse(c, "device.remove");
         const auto* expected = inverse && detail::isRackUndoPacket(*inverse) ? &inverse->at("contents") : nullptr;
         detail::deleteDevice(c.db, id, expected);
+        if (p.contains("_midiTo")) {
+            if (!c.replay || !c.replay->asInverse || c.replay->opType != "device.insert")
+                throw std::runtime_error("MIDI output restoration requires an instrument insertion inverse");
+            const auto& outputs = p.at("_midiTo");
+            if (outputs.contains("internal"))
+                detail::restoreRow(c.db, "midi_track_outputs", outputs.at("internal"));
+            if (outputs.contains("hardware"))
+                for (const auto& item : outputs.at("hardware"))
+                    detail::restoreRouting(c.db, item.at("route"), item.at("contents"));
+        }
         title.follow(c.db);
         return true;
     }
@@ -3018,6 +3259,7 @@ bool captureDeviceSettings(OpContext& c, const Payload& p, Payload& inv, std::st
             "SELECT route FROM device_expression_routes WHERE device_id = ?");
         r.bind(1, id);
         if (r.executeStep()) inv["route"] = r.getColumn(0).getString();
+        captureDeviceZone(c.db, id, inv);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -3463,11 +3705,15 @@ const OpDescriptor kHandWritten[] = {
     // ADR-0154. No engine impact: the panel is what the UI shows.
     {"device.setPanel", "Choose the parameters a plug-in's panel shows", Scope::Edit, EngineImpact::None,
      kFDevicePanel, false, false, deviceSetPanelApply, deviceSetPanelInverse, ""},
+    {"device.setMpeZone", "Choose the plug-in MPE output zone and member count", Scope::Edit,
+     EngineImpact::Snapshot, kFDeviceMpe, false, false, setDeviceZone, inverseDeviceZone, ""},
     {"device.setExpressionRoute", "Choose how per-note expression reaches a device", Scope::Edit,
      EngineImpact::Snapshot, kFDeviceRoute, false, false, deviceSetRouteApply, deviceSetRouteInverse, ""},
     {"device.setPreset", "Set a device's preset name", Scope::Edit, EngineImpact::Snapshot, kFDevicePreset,
      false, false, deviceSetPresetApply, deviceSetPresetInverse, ""},
 
+    {"routing.setMidiTrackOutput", "Send MIDI to another track", Scope::Edit, EngineImpact::GraphRebuild,
+     kFMidiTrackOutput, false, false, setMidiTrackOutput, inverseMidiTrackOutput, ""},
     {"routing.connect", "Connect two points in the signal path", Scope::Edit, EngineImpact::GraphRebuild,
      kFRouting, false, false, routingConnectApply, routingConnectInverse, "routing.disconnect"},
     {"routing.disconnect", "Remove a connection", Scope::Edit, EngineImpact::GraphRebuild, kFId, false, false,

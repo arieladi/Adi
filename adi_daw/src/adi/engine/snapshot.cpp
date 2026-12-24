@@ -151,7 +151,8 @@ bool same(const TrackNode& a, const TrackNode& b) {
         a.kind != b.kind || a.role != b.role || a.recording != b.recording || a.controllerLayout != b.controllerLayout ||
         a.layoutEdo != b.layoutEdo || a.customLayout != b.customLayout || a.returnSendTap != b.returnSendTap || a.color != b.color || a.muted != b.muted || a.soloed != b.soloed ||
         a.recordArmed != b.recordArmed || a.monitorMode != b.monitorMode || a.inputRef != b.inputRef || a.audioOutput != b.audioOutput ||
-        a.midiOutput != b.midiOutput || a.audioInput != b.audioInput || a.audioOutputMode != b.audioOutputMode || a.outputRef != b.outputRef ||
+        a.midiOutput != b.midiOutput || a.midiTrackOutput != b.midiTrackOutput ||
+        a.audioInput != b.audioInput || a.audioOutputMode != b.audioOutputMode || a.outputRef != b.outputRef ||
         a.volumeDb != b.volumeDb || a.pan != b.pan || a.panMode != b.panMode ||
         a.panLeft != b.panLeft || a.panRight != b.panRight || a.delaySamples != b.delaySamples ||
         a.rackChains != b.rackChains ||
@@ -610,6 +611,7 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 {lanes.getColumn(1).getInt64(), lanes.getColumn(2).getString(), lanes.getColumn(3).getInt() != 0});
     }
 
+    const auto trackOutputs = rows::readMidiTrackOutputs(store);
     std::map<std::int64_t, rows::MidiOutput> midiOutputs;
     {
         const bool allowMpe = rows::midiMpeRoutingAvailable(store);
@@ -753,6 +755,8 @@ std::unique_ptr<Snapshot> SnapshotBuilder::fromStore(const Store& store,
                 t.outputRef = ref->second;
                 t.audioOutputMode = t.outputRef.empty() ? rows::TrackAudioOutputMode::SendsOnly : rows::TrackAudioOutputMode::ExtOut;
             }
+            if (const auto internal = trackOutputs.find(t.id); internal != trackOutputs.end())
+                t.midiTrackOutput = internal->second;
             if (const auto output = midiOutputs.find(t.id); output != midiOutputs.end())
                 t.midiOutput = output->second;
             if (groupRoots.contains(t.id))

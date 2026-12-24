@@ -578,6 +578,17 @@ Hearing hearing(const rows::Model& model, const GraphPlan& plan, const HearingFl
         down[e.from].push_back(e.to);
         up[e.to].push_back(e.from);
     }
+    // MIDI To is also part of the listening path. Soloing one sender
+    // needs the receiver, while soloing the receiver needs all its senders.
+    for (const auto& source : model.tracks) {
+        if (!source.midiTrackOutput) continue;
+        const auto from = plan.indexOf(source.id);
+        const auto to = plan.indexOf(source.midiTrackOutput->destination);
+        if (from && to) {
+            down[*from].push_back(*to);
+            up[*to].push_back(*from);
+        }
+    }
     // What Solo in Place keeps open through a send: a return it reaches, as
     // Live keeps a soloed track's returns; any other track (ADI's addition)
     // only through a send that carries something, so a send switched off or

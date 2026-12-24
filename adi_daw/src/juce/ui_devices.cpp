@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_devices.hpp"
+#include "ui_mpe_menu.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
 #include "ui_builtin_cards.hpp"
 #include "ui_shell.hpp"
 #include "ui_drum_pads.hpp"
@@ -3480,6 +3482,17 @@ juce::PopupMenu DevicePanelView::commands() {
                     safe->strip.rememberRoute(expected, choice);
             };
             routes.addItem(std::move(item));
+        }
+        if (expected.mpeZone && strip.root.editStore().db().tableExists("device_mpe_zones")) {
+            routes.addSeparator();
+            routes.addSubMenu("Output Zone", mpeOutputZoneMenu(expected.mpeZone, [safe, epoch, expected](auto zone) {
+                if (!safe || safe->menuEpoch_ != epoch) return;
+                safe->endInteraction(Interaction::Menu);
+                if (!safe || !safe->validTarget() || !safe->strip.validExpected(expected) || expected.mpeZone == zone)
+                    return;
+                safe->strip.action("device.setMpeZone", {{"dev", expected.id}, {"mpeZone", zone.upper ? "upper" : "lower"},
+                                                         {"mpeMembers", zone.memberCount}});
+            }));
         }
         m.addSeparator();
         m.addSubMenu("MPE", routes);

@@ -20,7 +20,7 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
         // The instance stamp includes the preparation shape and token epoch.
         return std::tie(d.id, d.track, d.chain, d.instance, d.bankB, d.rack, d.available, d.latency,
                         d.name, d.enabled, d.activatorAvailable, d.playingEnabled,
-                        d.instrument, d.plugin, d.uid, d.route, d.sidechainChannels,
+                        d.instrument, d.plugin, d.uid, d.route, d.mpeZone, d.sidechainChannels,
                         d.processingIssue, d.loadIssue,
                         d.pluginTouch, d.recentPluginTouches, d.axes,
                         d.metadata, d.cachedRecords, d.defaults, d.parameterGroups,
@@ -186,6 +186,8 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
             const bool resolved = entry && !entry->retired && !entry->parked &&
                                   entry->resolvedPluginRef == row.pluginRefId && entry->resolvedUid == data.uid;
             data.available = resolved && instance && instance->loaded();
+            if (data.available && data.plugin)
+                data.mpeZone = instance->mpeOutputZone();
             data.activatorAvailable = session.deviceActivatorAvailable(row.id);
             if (data.activatorAvailable)
                 data.playingEnabled = session.deviceActivatorPlaying(row.id);

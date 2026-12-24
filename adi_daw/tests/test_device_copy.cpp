@@ -5,6 +5,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
+#include "midi_destinations_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -65,6 +66,43 @@ void reads() {
     check(OpJournal(*f.store).commit(edit).ok && readDeviceCopy(*f.store,40).insert.at("params")[0].at("norm")==0.75 &&
           copy.insert.at("params")[0].at("norm")==0,"new read reflects journal edit while retained clipboard remains immutable");
 }
+void pluginMpeZone() {
+    Fixture f;
+    auto& db = f.store->db();
+    const auto set = [&](const char* zone, int count) {
+        OpRequest request;
+        request.opType = "device.setMpeZone";
+        request.payload = {{"dev", 40}, {"mpeZone", zone}, {"mpeMembers", count}};
+        return OpJournal(*f.store).commit(request).ok;
+    };
+    check(!set("upper", 3), "SC-406: a plain song cannot write an MPE zone");
+    test::installDeviceMpeZones(*f.store);
+    check(!set("upper", 0) && !set("lower", 16) && !set("middle", 1) && set("upper", 3),
+          "SC-406: only a legal manager and member range are stored");
+    const auto copy = readDeviceCopy(*f.store, 40);
+    const auto pasted = commitDevicePaste(*f.store, prepareDevicePaste(*f.store, copy, 70, 20, 52));
+    check(pasted.ok && db.execAndGet("SELECT count(*) FROM device_mpe_zones WHERE device_id=70 "
+                                     "AND zone='upper' AND members=3").getInt() == 1,
+          "SC-406: a copied plug-in carries its upper zone and three member channels");
+    check(History(*f.store).undo().ok && db.execAndGet("SELECT count(*) FROM device_mpe_zones").getInt() == 1 &&
+          History(*f.store).redo().ok && db.execAndGet("SELECT count(*) FROM device_mpe_zones").getInt() == 2,
+          "SC-406: the independent zone follows Undo and Redo of device paste");
+    Fixture plain;
+    check(!prepareDevicePaste(*plain.store, copy, 71, 20, 52).ok,
+          "SC-406: the device clipboard still refuses a foreign state pool");
+    check(set("lower", 15), "SC-406: change the source zone independently");
+    f.store.reset();
+    StoreError error{};
+    f.store = Store::open(f.temporary.path() / "song.adi", error);
+    if (!f.store) throw std::runtime_error(toString(error));
+    auto& reopened = f.store->db();
+    check(reopened.execAndGet("SELECT members FROM device_mpe_zones WHERE device_id=70").getInt() == 3 &&
+          reopened.execAndGet("SELECT members FROM device_mpe_zones WHERE device_id=40").getInt() == 15 &&
+          History(*f.store).undo().ok &&
+          reopened.execAndGet("SELECT count(*) FROM device_mpe_zones WHERE zone='upper' AND members=3").getInt() == 2,
+          "SC-406: the source and its copy reopen independently and Undo restores the exact prior zone");
+}
+
 void hostedAxes() {
     Fixture f;
     auto& db = f.store->db();
@@ -582,6 +620,7 @@ void rangePasteAtomicRefusals() {
 int main() {
     try {
         reads();
+        pluginMpeZone();
         hostedAxes();
         pasteAndUndo();
         deviceRolePlacement();

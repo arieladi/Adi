@@ -1140,7 +1140,8 @@ class AdiRootComponent final : public juce::Component,
     bool setTrackAudioOutput(std::int64_t track, std::int64_t destination);
     bool setTrackAudioOutputMode(std::int64_t track, rows::TrackAudioOutputMode, std::string_view ref = {});
     bool setTrackAudioInput(std::int64_t track, rows::TrackAudioInput);
-    bool setTrackMidiOutput(std::int64_t track, std::optional<rows::MidiOutput>);
+    bool setTrackMidiOutput(std::int64_t track, std::optional<rows::MidiOutput>,
+                            std::optional<rows::MidiTrackOutput> internal = {});
     bool setAudioInput(std::int64_t id, std::string_view ref);
     bool setMidiInput(std::int64_t id, std::string_view port, int channel);
     // Arrangement Record (F9, the Control Bar's Record): records every armed audio track; again,

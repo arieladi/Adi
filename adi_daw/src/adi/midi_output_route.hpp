@@ -4,6 +4,7 @@
 #include "adi/engine/mpe_output.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -11,6 +12,12 @@
 namespace adi { class Store; }
 
 namespace adi::rows {
+struct MidiTrackOutput {
+    std::int64_t destination = 0;
+    int channel = 1;
+    bool operator==(const MidiTrackOutput&) const = default;
+};
+
 struct MidiOutput {
     std::string port; // the direction-qualified identifier in MIDI Settings
     int channel = 1;

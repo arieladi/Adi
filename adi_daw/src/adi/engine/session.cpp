@@ -1229,6 +1229,15 @@ void Session::syncFlags() {
 }
 
 void Session::syncRoute(Entry& e, device::DeviceInstance& inst) {
+    const auto zone = model_.deviceMpeZones.find(e.deviceId);
+    const auto requested = zone != model_.deviceMpeZones.end() ? std::optional{zone->second} : std::nullopt;
+    if (requested != e.mpeZone) {
+        e.mpeZone = requested;
+        if (!inst.setMpeOutputZone(requested.value_or(MpeOutputZone{})) && requested)
+            sessionProblems_.push_back("devices#" + std::to_string(e.deviceId) + " (" + e.name +
+                                       "): this plug-in cannot use the saved MPE zone. The setting is kept.");
+    }
+
     // ADR-0146, ADR-0149: the project's route, and only the project's. The
     // application registry chose it once, when the device was inserted; a
     // session never asks the registry again, or a project would play
@@ -1260,6 +1269,75 @@ void Session::syncRoute(Entry& e, device::DeviceInstance& inst) {
 // ---------------------------------------------------------------------------
 // The graph
 // ---------------------------------------------------------------------------
+
+struct Session::MidiTrackNode final : MidiTrackSend {
+    MidiTrackNode(const StripNode& source, rows::MidiTrackOutput output)
+        : MidiTrackSend(output), strip(source) {}
+
+    const StripNode& strip;
+    std::shared_ptr<LiveMidiInput::Voices> liveVoices;
+    bool processesDouble() const noexcept override { return true; }
+    const char* name() const noexcept override { return "MIDI To track"; }
+    void release() override { count = 0; pedal = false; }
+
+    void process(const NodeIo& io) noexcept override {
+        for (int c = 0; c < io.channels; ++c) {
+            if (io.wide()) std::fill_n(io.out64[c] + io.blockOffset, io.frames, 0.);
+            else std::fill_n(io.out[c] + io.blockOffset, io.frames, 0.f);
+        }
+        if (!io.noteOutput) return;
+        const auto channel = static_cast<std::uint8_t>(route.channel - 1);
+        auto& out = io.noteOutput->events;
+        const auto owner = io.noteOutput->owner;
+        auto it = io.events.begin();
+        for (auto frame = io.blockOffset; frame < io.blockOffset + io.frames;) {
+            const auto run = strip.midiAudibleRun(io, frame);
+            if (!run.audible) {
+                if (pedal && out.push({frame, EventType::Controller, channel, 0, 0, 64, 0.})) pedal = false;
+                while (count) {
+                    const auto& held = voices[count - 1];
+                    if (!out.push({frame, EventType::NoteOff, channel, held.key, held.id, owner, 0.})) break;
+                    --count;
+                }
+            }
+            for (; it != io.events.end() && it->frame < run.endFrame; ++it) {
+                if (!run.audible || !isNoteStream(it->type)) continue;
+                auto e = *it;
+                e.channel = channel;
+                if (e.type == EventType::Controller) {
+                    // The controller token belongs to the original source channel.
+                    e.noteId = 0;
+                    if (out.push(e) && e.paramId == 64) pedal = e.value >= 0.5;
+                } else if (e.type == EventType::ProgramChange) {
+                    (void)out.push(e);
+                } else if (e.type == EventType::NoteOn) {
+                    e.paramId = owner;
+                    if (count < voices.size() && out.push(e))
+                        voices[count++] = {e.noteId, e.dim, it->channel};
+                } else {
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const auto& voice = voices[i];
+                        if (voice.id != e.noteId || (!voice.id && (voice.key != e.dim || voice.channel != it->channel)))
+                            continue;
+                        if (e.type == EventType::NoteOff) {
+                            e.paramId = owner;
+                            if (out.push(e)) voices[i] = voices[--count];
+                        } else {
+                            (void)out.push(e);
+                        }
+                        break;
+                    }
+                }
+            }
+            frame = run.endFrame;
+        }
+    }
+private:
+    struct Voice { std::uint64_t id; std::uint16_t key; std::uint8_t channel; };
+    std::array<Voice, HeldNotes::kCapacity> voices{};
+    std::size_t count = 0;
+    bool pedal = false;
+};
 
 struct Session::MidiHardwareNode final : Node {
     MidiHardwareNode(Session& owner, const StripNode& strip, std::int64_t track, rows::MidiOutput route,
@@ -1964,16 +2042,21 @@ std::optional<OfflineSourceInfo> Session::offlineSourceInfo(std::int64_t trackId
 std::vector<Node*> Session::graphTrackChain(std::int64_t track, const TimingView& timing,
                                              const DeviceLayout& layout) {
     auto chain = trackChain(track, layout);
-    if (const auto output = timing.midiHardware.find(track); output != timing.midiHardware.end()) {
+    Node* destination = nullptr;
+    if (const auto output = timing.midiHardware.find(track); output != timing.midiHardware.end())
+        destination = output->second.get();
+    else if (const auto internal = timing.midiTracks.find(track); internal != timing.midiTracks.end())
+        destination = internal->second.get();
+    if (destination) {
         const auto stopsMidi = std::find_if(chain.begin(), chain.end(),
             [](const Node* node) { return node->eventFlow() != EventFlow::Through; });
-        chain.insert(stopsMidi, output->second.get());
+        chain.insert(stopsMidi, destination);
     }
     return chain;
 }
 
 std::pair<std::vector<Node*>, bool> Session::trackEventPath(std::int64_t track, const DeviceLayout& layout,
-                                                            bool hardware) {
+                                                            bool routed) {
     std::vector<Node*> path;
     const auto append = [&](auto&& self, Node& node) -> bool {
         if (auto rack = rackPlacement(node, layout)) {
@@ -1993,7 +2076,7 @@ std::pair<std::vector<Node*>, bool> Session::trackEventPath(std::int64_t track, 
     };
     for (const auto* row : trackDevices(track, layout)) {
         if (auto* stage = deviceStage(*row, layout)) {
-            if (hardware && stage->eventFlow() != EventFlow::Through) break;
+            if (routed && stage->eventFlow() != EventFlow::Through) break;
             if (!append(append, *stage)) return {std::move(path), false};
         }
     }
@@ -2006,7 +2089,8 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model, const TimingView& 
     std::vector<std::pair<std::vector<Node*>, bool>> trackPaths;
     trackPaths.reserve(plan.nodes.size());
     for (const auto& track : plan.nodes)
-        trackPaths.push_back(trackEventPath(track.trackId, layout, timing.midiHardware.contains(track.trackId)));
+        trackPaths.push_back(trackEventPath(track.trackId, layout,
+            timing.midiHardware.contains(track.trackId) || timing.midiTracks.contains(track.trackId)));
     return [&timing, plan = std::move(plan), trackPaths = std::move(trackPaths)](std::int64_t track) {
         std::vector<Node*> result;
         const auto start = plan.indexOf(track);
@@ -2027,6 +2111,12 @@ DeviceChainFn Session::eventPathFor(const rows::Model& model, const TimingView& 
             if (!through) continue;
             if (output) {
                 result.push_back(output);
+                continue;
+            }
+            if (const auto internal = timing.midiTracks.find(trackId); internal != timing.midiTracks.end()) {
+                result.push_back(internal->second.get());
+                if (const auto target = plan.indexOf(internal->second->route.destination))
+                    pending.push_back(*target);
                 continue;
             }
             // Sends stop notes and sidechains carry only audio. An
@@ -2091,6 +2181,20 @@ void Session::prepareMidiHardware(TimingView& timing, const rows::Model& model, 
             output = std::make_shared<MidiHardwareNode>(*this, strip, track, route,
                                                         ++midiHardwareNodeSerial_, wireEnabled);
         timing.midiHardware.emplace(track, std::move(output));
+    }
+    for (const auto& track : model.tracks) {
+        if (!track.midiTrackOutput || track.frozen || frozenGroupChildren_.contains(track.id) ||
+            timing.midiHardware.contains(track.id)) continue;
+        const auto* strip = strips_.stripFor(track.id);
+        if (!strip) continue;
+        auto& internal = timing.midiTracks[track.id];
+        if (previous) {
+            const auto found = previous->midiTracks.find(track.id);
+            if (found != previous->midiTracks.end() && found->second->route == *track.midiTrackOutput &&
+                &found->second->strip == strip)
+                internal = found->second;
+        }
+        if (!internal) internal = std::make_shared<MidiTrackNode>(*strip, *track.midiTrackOutput);
     }
     if (timing.midiHardware.empty()) return;
 
@@ -2168,7 +2272,9 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         const auto playForgiveness = playGrid != 0 && std::isfinite(recording.playForgivenessMs)
             ? std::llround(std::clamp(recording.playForgivenessMs, 0., 1000.) * timing.sampleRate / 1000.) : 0;
         Target target{track.id, blocked, filter, playGrid, playForgiveness, track.layout};
-        if (const auto output = timing.midiHardware.find(track.id); output != timing.midiHardware.end()) {
+        const auto monitorOutput = [&](const auto& outputs) {
+            const auto output = outputs.find(track.id);
+            if (output == outputs.end()) return false;
             auto& voices = output->second->liveVoices;
             if (!voices) voices = std::make_shared<LiveMidiInput::Voices>();
             LiveMidiInput::Route route;
@@ -2177,8 +2283,9 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
             route.processes = true;
             setTarget(route, target);
             timing.midiInputRoutes.push_back(std::move(route));
-            continue;
-        }
+            return true;
+        };
+        if (monitorOutput(timing.midiHardware) || monitorOutput(timing.midiTracks)) continue;
         for (const auto* row : trackDevices(track.id, layout)) {
             auto* node = deviceStage(*row, layout);
             if (!node) continue;
@@ -2230,16 +2337,20 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
         if (target != monitored.end()) setTarget(route, target->second);
         timing.midiInputRoutes.push_back(std::move(route));
     }
-    for (const auto& [track, output] : timing.midiHardware) {
-        const auto* voice = output->liveVoices.get();
-        if (!voice || std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
-                                  [voice](const auto& route) { return route.voices.get() == voice; })) continue;
-        LiveMidiInput::Route route;
-        route.node = firstMidiEffect(track, output.get());
-        route.voices = output->liveVoices;
-        route.processes = true;
-        timing.midiInputRoutes.push_back(std::move(route));
-    }
+    const auto retainOutputs = [&](const auto& outputs) {
+        for (const auto& [track, output] : outputs) {
+            const auto* voice = output->liveVoices.get();
+            if (!voice || std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
+                                      [voice](const auto& route) { return route.voices.get() == voice; })) continue;
+            LiveMidiInput::Route route;
+            route.node = firstMidiEffect(track, output.get());
+            route.voices = output->liveVoices;
+            route.processes = true;
+            timing.midiInputRoutes.push_back(std::move(route));
+        }
+    };
+    retainOutputs(timing.midiHardware);
+    retainOutputs(timing.midiTracks);
     if (!model.keyTunings.empty() || std::any_of(timing.midiInputRoutes.begin(), timing.midiInputRoutes.end(),
                     [](const auto& route) { return route.processes && route.playGrid != 0; }))
         timing.playQuantizeClock.emplace(timing.tempo, timing.sampleRate);

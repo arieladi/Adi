@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "midi_destinations_fixture.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/engine/automation.hpp"
@@ -11,7 +12,9 @@
 #include "adi/track_audio_input.hpp"
 #include "adi/track_audio_output.hpp"
 #include "adi/track_image.hpp"
+#include "adi/row_capture.hpp"
 #include "adi/library_transfer.hpp"
+#include "adi/builtin_catalog.hpp"
 #include "adi/rack_presets.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/edit_time.hpp"
@@ -325,6 +328,204 @@ void outputModeFollowsTrackLifecycle() {
           "reopening and Undo restore the original mode row without changing the duplicate");
     check(store && History(*store).redo().ok && mode(1).empty() && mode(copyId) == "ext:stereo:3",
           "Redo cascades only the original mode again");
+}
+void instrumentClearsMidiTo() {
+    test::TempDirectory directory{"track_delete", "instrument-midi-to"};
+    for (const bool hardware : {false, true}) {
+        StoreError error{};
+        const auto path = directory.path() / (hardware ? "hardware.adi" : "track.adi");
+        auto store = Store::createEmpty(path, error);
+        if (!store) throw std::runtime_error(toString(error));
+        auto &db = store->db();
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys'),(12,'instrument','Synth'),(15,'master','Main');"
+                "INSERT INTO device_chains(id,track_id) VALUES(1,11);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument'),"
+                "(2,'clap','test.fx','FX','effect')");
+        if (hardware)
+            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
+        else
+            test::installMidiTrackOutputs(*store);
+        const auto route = hardware
+            ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
+                                     {"dst", 0}, {"kind", "main"}, {"midiPort", "out:keys"}, {"midiChannel", 7},
+                                     {"mpeZone", "upper"}, {"mpeMembers", 3}})
+            : op("routing.setMidiTrackOutput", {{"id", 11}, {"destination", 12}, {"channel", 3}});
+        const auto routed = OpJournal(*store).commit(route);
+        check(routed.ok, "SC-277: store a MIDI To before inserting an instrument. " + routed.error);
+        if (!routed.ok) continue;
+        auto captured = route;
+        if (hardware) {
+            captured.payload = {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
+                                {"dst", 0}, {"kind", "main"}, {"row", *detail::captureRow(db, "routing", "id", 81)}};
+        }
+        const auto count = [&] {
+            return db.execAndGet(hardware ? "SELECT count(*) FROM routing WHERE id=81"
+                                         : "SELECT count(*) FROM midi_track_outputs WHERE track_id=11").getInt();
+        };
+        const auto insert = [&](int id, int ref) {
+            return OpJournal(*store).commit(op("device.insert", {{"id", id}, {"chain", 1}, {"ord", id-1},
+                                                {"ref", ref}, {"name", ref == 1 ? "Keys" : "FX"}, {"latency", 0}}));
+        };
+        check(insert(1, 2).ok && count() == 1, "SC-277: an effect preserves the MIDI To route");
+        const auto before = digestProject(*store).text;
+        const auto inserted = insert(2, 1);
+        check(inserted.ok && count() == 0, hardware ? "SC-404: instrument insertion removes hardware MIDI To"
+                                                   : "SC-277: instrument insertion removes track MIDI To");
+        if (!inserted.ok) continue;
+        check(History(*store).undo().ok && count() == 1 && digestProject(*store).text == before,
+              "SC-277: one Undo restores the exact route with its channel and zone");
+        check(History(*store).redo().ok && count() == 0 && db.execAndGet("SELECT count(*) FROM devices").getInt() == 2,
+              "SC-277: one Redo inserts the instrument and clears its outgoing MIDI To");
+        const auto withInstrument = digestProject(*store).text;
+        const auto refused = OpJournal(*store).commit(route);
+        check(!refused.ok && refused.error.find("instrument") != std::string::npos &&
+                  count() == 0 && digestProject(*store).text == withInstrument,
+              hardware ? "SC-404: refuse a hardware MIDI To after instrument insertion without changing the song"
+                       : "SC-277: refuse a track MIDI To after instrument insertion without changing the song");
+        if (hardware) {
+            const auto restored = OpJournal(*store).commit(captured);
+            check(!restored.ok && restored.error.find("instrument") != std::string::npos &&
+                      count() == 0 && digestProject(*store).text == withInstrument,
+                  "SC-404: a fresh routing.connect with a captured MIDI row also checks the sender");
+        }
+    }
+}
+
+void instrumentMoveClearsMidiTo() {
+    test::TempDirectory directory{"track_delete", "instrument-move-midi-to"};
+    for (const bool hardware : {false, true}) {
+        StoreError error{};
+        auto store = Store::createEmpty(directory.path() / (hardware ? "hardware.adi" : "track.adi"), error);
+        if (!store) throw std::runtime_error(toString(error));
+        auto &db = store->db();
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys'),(12,'instrument','Synth'),"
+                "(13,'midi','Lead'),(15,'master','Main');"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument');"
+                "INSERT INTO device_chains(id,track_id) VALUES(2,13);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(5,2,0,1,'Keys')");
+        if (hardware)
+            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
+        else
+            test::installMidiTrackOutputs(*store);
+        const auto routed = OpJournal(*store).commit(hardware
+            ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
+                                     {"dst", 0}, {"kind", "main"}, {"midiPort", "out:keys"}, {"midiChannel", 7},
+                                     {"mpeZone", "upper"}, {"mpeMembers", 3}})
+            : op("routing.setMidiTrackOutput", {{"id", 11}, {"destination", 12}, {"channel", 3}}));
+        check(routed.ok, "SC-277: store a MIDI To before moving an instrument. " + routed.error);
+        if (!routed.ok) continue;
+        const auto count = [&] {
+            return db.execAndGet(hardware ? "SELECT count(*) FROM routing WHERE id=81"
+                                         : "SELECT count(*) FROM midi_track_outputs WHERE track_id=11").getInt();
+        };
+        const auto onKeys = [&] {
+            return db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                 "WHERE d.id=5 AND c.track_id=11").getInt() == 1;
+        };
+        const auto before = digestProject(*store).text;
+        const auto moved = commitDeviceMove(*store, prepareDeviceMove(*store, DeviceMoveSource{5, 13, 2}, 11, {}));
+        check(moved.ok && onKeys() && count() == 0,
+              hardware ? "SC-404: moving an instrument onto the track removes its hardware MIDI To"
+                       : "SC-277: moving an instrument onto the track removes its track MIDI To");
+        if (!moved.ok) continue;
+        check(History(*store).undo().ok && !onKeys() && count() == 1 && digestProject(*store).text == before,
+              "SC-277: one Undo of the move restores the exact route with its channel and zone");
+        check(History(*store).redo().ok && onKeys() && count() == 0,
+              "SC-277: one Redo moves the instrument and clears the MIDI To again");
+    }
+}
+
+void midiOutputFollowsTrackLifecycle() {
+    test::TempDirectory directory{"track_delete", "midi-to"};
+    StoreError error{};
+    const auto path = directory.path() / "routes.adi";
+    auto store = Store::createEmpty(path, error);
+    if (!store) throw std::runtime_error(toString(error));
+    store->db().exec("INSERT INTO tracks(id,kind,name,parent_id) VALUES"
+                     "(10,'group','Parts',NULL),(11,'midi','Keys',10),(12,'instrument','Synth',10),"
+                     "(13,'midi','Bass',NULL),(14,'audio','Audio',NULL),(15,'master','Main',NULL)");
+    const auto set = [&](int source, int target, int channel) {
+        return OpJournal(*store).commit(op("routing.setMidiTrackOutput",
+                                          {{"id", source}, {"destination", target}, {"channel", channel}}));
+    };
+    const auto count = [&] {
+        return store->db().execAndGet("SELECT count(*) FROM midi_track_outputs").getInt();
+    };
+    check(!set(11, 12, 1).ok, "SC-277: an unstaged song cannot write MIDI track destinations");
+    test::installMidiTrackOutputs(*store);
+    check(!set(11, 11, 1).ok && !set(11, 12, 0).ok && !set(11, 12, 17).ok &&
+          !set(11, 14, 1).ok && !set(14, 12, 1).ok && !set(11, 999, 1).ok && count() == 0,
+          "SC-277: reject invalid channels, self, absent and audio endpoints");
+    const auto routed = set(11, 12, 1);
+    check(routed.ok && set(13, 12, 16).ok && count() == 2 && !set(12, 11, 3).ok,
+          "SC-277: different sources can share a receiver without feedback. " + routed.error);
+    if (!routed.ok) return;
+    auto model = rows::readModel(*store);
+    const auto solo = [&](int id) {
+        for (auto& track : model.tracks) track.soloed = track.id == id;
+        return engine::audibleTracks(model, engine::planGraph(model));
+    };
+    const auto soloKeys = solo(11);
+    const auto soloSynth = solo(12);
+    check(soloKeys.at(12) && !soloKeys.at(13) && soloSynth.at(11) && soloSynth.at(13),
+          "SC-277: solo the sender to hear it alone, or the instrument to hear both inputs");
+    const auto channels = [&] {
+        return store->db().execAndGet("SELECT sum(channel) FROM midi_track_outputs WHERE destination_track_id=12").getInt();
+    };
+    check(set(11, 12, 4).ok && channels() == 20 && History(*store).undo().ok && channels() == 17,
+          "SC-277: changing the channel replaces a single source route and Undo restores it");
+    const auto duplicate = [&](int track) {
+        const auto image = detail::captureTrackForCopy(store->db(), track);
+        const auto copy = detail::copyTrackContents(store->db(), image, 0, 6);
+        return OpJournal(*store).commit(op("track.create", {{"id", copy.at("root")}, {"kind", track == 12 ? "instrument" : "midi"}, {"contents", copy}}));
+    };
+    check(duplicate(13).ok && count() == 3 && channels() == 33 && History(*store).undo().ok &&
+          duplicate(12).ok && count() == 2 && History(*store).undo().ok,
+          "SC-277: duplicating a source keeps its external destination, duplicating a receiver leaves senders alone");
+    const auto deleted = OpJournal(*store).commit(op("track.delete", {{"id", 12}}));
+    check(deleted.ok && count() == 0, "SC-277: deleting the receiver clears both routes. " + deleted.error);
+    store.reset();
+    store = Store::open(path, error);
+    if (!store) throw std::runtime_error(toString(error));
+    check(History(*store).undo().ok && count() == 2 && channels() == 17 &&
+          History(*store).redo().ok && count() == 0 && History(*store).undo().ok && count() == 2,
+          "SC-277: after reopen Undo and Redo restore and clear the exact inbound routes");
+    auto plain = Store::createEmpty(directory.path() / "plain.adi", error);
+    auto staged = Store::createEmpty(directory.path() / "staged.adi", error);
+    if (!plain || !staged) throw std::runtime_error(toString(error));
+    test::installMidiTrackOutputs(*staged);
+    test::installDeviceMpeZones(*store);
+    test::installDeviceMpeZones(*staged);
+    store->db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.mpe','Synth','instrument');"
+                     "INSERT INTO device_chains(id,track_id) VALUES(1,12);"
+                     "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,1,0,1,'Synth');"
+                     "INSERT INTO device_mpe_zones VALUES(1,'upper',3)");
+    const auto paste = [&](Store& from, Store& into, std::int64_t id) {
+        auto transfer = library::prepare(into, library::capture(from, id, std::nullopt));
+        const auto result = library::commit(into, transfer, Actor::User);
+        check(result.ok, "SC-277: transfer a track across projects. " + result.error);
+        return transfer.track;
+    };
+    const auto group = paste(*store, *plain, 10);
+    check(!plain->db().tableExists("midi_track_outputs") && plain->db().execAndGet("SELECT count(*) FROM tracks").getInt() == 3,
+          "SC-277: a plain song keeps all tracks without gaining the staged table");
+    if (group <= 0) return;
+    paste(*plain, *staged, group);
+    check(!plain->db().tableExists("device_mpe_zones") &&
+          plain->db().execAndGet("SELECT count(*) FROM devices").getInt() == 1 &&
+          staged->db().execAndGet("SELECT count(*) FROM device_mpe_zones").getInt() == 0,
+          "SC-406: library transfers retain the device and omit unsupported settings in either direction");
+    paste(*store, *staged, 13);
+    check(staged->db().execAndGet("SELECT count(*) FROM midi_track_outputs").getInt() == 0,
+          "SC-277: plain sources and a lone sender pasted into a staged song acquire no destination");
+    paste(*store, *staged, 10);
+    check(staged->db().execAndGet("SELECT count(*) FROM device_mpe_zones z JOIN devices d ON d.id=z.device_id "
+                                  "WHERE z.zone='upper' AND z.members=3 AND d.name='Synth'").getInt() == 1,
+          "SC-406: a staged library import remaps the copied device's MPE setting");
+    check(staged->db().execAndGet("SELECT count(*) FROM midi_track_outputs o JOIN tracks a ON a.id=o.track_id "
+                                  "JOIN tracks b ON b.id=o.destination_track_id WHERE a.parent_id=b.parent_id "
+                                  "AND a.name='Keys' AND b.name='Synth' AND o.channel=1").getInt() == 1,
+          "SC-277: pasting a group into a staged song remaps both endpoints inside the group");
 }
 void audioInputFollowsReceiverLifecycle() {
     test::TempDirectory directory{"track_delete", "audio-input"};
@@ -773,4 +974,4 @@ void libraryClipTransfer() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();outputModeFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

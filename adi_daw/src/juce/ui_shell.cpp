@@ -107,7 +107,7 @@ bool audioDestination(const rows::Track &track, const rows::Track &target) {
 using AudioTrackLinks = std::vector<std::vector<std::size_t>>;
 enum class AudioRouteDirection { Upstream, Downstream };
 
-AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, AudioRouteDirection direction) {
+AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, const rows::Model &model, AudioRouteDirection direction) {
     AudioTrackLinks links(plan.nodes.size());
     const auto add = [&](std::size_t from, std::size_t to) {
         if (direction == AudioRouteDirection::Upstream)
@@ -119,6 +119,13 @@ AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, AudioRouteDirecti
     for (const auto &edge : plan.edges)
         if (!edge.feedback && edge.keyDevice == 0)
             add(edge.from, edge.to);
+    // MIDI To orders the chains too, even though it passes no audio.
+    for (const auto &track : model.tracks) {
+        if (!track.midiTrackOutput) continue;
+        const auto from = plan.indexOf(track.id), to = plan.indexOf(track.midiTrackOutput->destination);
+        if (from && to)
+            add(*from, *to);
+    }
     // Audio From monitoring creates dependencies in the realised graph.
     for (const auto &[receiver, input] : plan.trackInputs) {
         const auto from = plan.indexOf(input.sourceTrack), to = plan.indexOf(receiver);
@@ -6081,7 +6088,7 @@ std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) 
     if (!plan.indexOf(id))
         return {};
     // A destination feeding an eligible source would close a loop.
-    const auto upstream = audioTrackLinks(plan, AudioRouteDirection::Upstream);
+    const auto upstream = audioTrackLinks(plan, model, AudioRouteDirection::Upstream);
     std::vector<const rows::Track *> plannedTracks(plan.nodes.size());
     for (const auto &track : model.tracks)
         if (const auto node = plan.indexOf(track.id))
@@ -6118,7 +6125,7 @@ std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t 
     if (!receiver)
         return {};
     // A source fed by the receiver would close a loop when it monitors that source.
-    const auto downstream = reachableAudioTracks(audioTrackLinks(plan, AudioRouteDirection::Downstream), *receiver);
+    const auto downstream = reachableAudioTracks(audioTrackLinks(plan, model, AudioRouteDirection::Downstream), *receiver);
     std::vector<std::int64_t> choices;
     for (const auto &source : model.tracks)
         if (const auto index = plan.indexOf(source.id);
@@ -6128,7 +6135,9 @@ std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t 
     return choices;
 }
 
-bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::MidiOutput> output) {
+bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::MidiOutput> output,
+                                          std::optional<rows::MidiTrackOutput> internal) {
+    if (output && internal) return fail("Choose a single MIDI destination.");
     if (output) {
         const auto ports = midiTrackOutputs ? midiTrackOutputs() : std::vector<MidiPortListing>{};
         if (std::ranges::find(ports, output->port, &MidiPortListing::id) == ports.end())
@@ -6145,11 +6154,19 @@ bool AdiRootComponent::setTrackMidiOutput(std::int64_t id, std::optional<rows::M
         const auto model = rows::readModel(store);
         const auto source = std::ranges::find(model.tracks, id, &rows::Track::id);
         if (source == model.tracks.end() || (source->kind != "midi" && source->kind != "instrument"))
-            return fail("Choose a MIDI track to route to hardware.");
+            return fail("Choose a MIDI track to route.");
         for (const auto& route : model.routing) {
             if (!route.enabled || route.srcId != id || !route.midiOutput) continue;
-            if (route.midiOutput == output) return true;
+            if (route.midiOutput == output && !source->midiTrackOutput) return true;
             prepared.requests.push_back(track_edits_detail::op("routing.disconnect", {{"id", route.id}}, "MIDI To"));
+        }
+        if (source->midiTrackOutput != internal) {
+            Payload change{{"id", id}};
+            if (internal) {
+                change["destination"] = internal->destination;
+                change["channel"] = internal->channel;
+            }
+            prepared.requests.push_back(track_edits_detail::op("routing.setMidiTrackOutput", std::move(change), "MIDI To"));
         }
         if (output) {
             RowIds ids(store.db());

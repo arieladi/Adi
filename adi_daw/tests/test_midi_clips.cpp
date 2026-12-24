@@ -23,6 +23,7 @@
 #include "adi/groove_edit.hpp"
 #include "adi/store_rows.hpp"
 #include "temp_directory.hpp"
+#include "midi_destinations_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <string_view>
@@ -670,11 +671,89 @@ struct HardwareTrace {
     }
 };
 
+void connectMidiTracks(Fixture& f) {
+    test::installMidiTrackOutputs(*f.store);
+    f.store->db().exec(
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Synth',2),(4,'midi','Bass',3);"
+        "INSERT INTO device_chains(id,track_id) VALUES(3,2);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(3,3,0,1,'Synth');"
+        "INSERT INTO midi_track_outputs VALUES(1,2,7),(4,2,16);");
+}
+
+void midiTrackDestinations() {
+    Fixture f(48000, 64);
+    connectMidiTracks(f);
+    f.clip(1, 0, 24024);
+    f.clip(2, 0, 24024, 5765760, 61);
+    f.store->db().exec("UPDATE clips SET track_id=4 WHERE id=2");
+    f.load();
+    f.render();
+    f.render();
+    const auto& synth = *f.otherInstrument;
+    const auto heard = [&](int key, int channel, EventType type, std::int64_t time) {
+        for (std::size_t n = 0; n < synth.count; ++n) {
+            const auto& hit = synth.heard[n];
+            if (hit.clock == time && hit.e.type == type && hit.e.dim == key && hit.e.channel == channel)
+                return true;
+        }
+        return false;
+    };
+    check(heard(60, 6, EventType::NoteOn, 0) && heard(61, 15, EventType::NoteOn, 0) &&
+          heard(60, 6, EventType::NoteOff, 100) && heard(61, 15, EventType::NoteOff, 100) &&
+          synth.balance() == 0 && f.instrument->count == 0,
+          "SC-277: two MIDI To tracks feed one instrument on separate channels, with timed releases and no local copy");
+    check(synth.heard[0].e.noteId != 0 && std::ranges::any_of(
+              std::span(synth.heard).first(synth.count), [&](const Heard& hit) {
+                  return hit.e.type == EventType::NoteOn && hit.e.noteId != synth.heard[0].e.noteId;
+              }), "SC-277: identical authored note IDs on the sources have distinct playback identities");
+
+    f.session.transport().locate(0);
+    f.render(64, {}, nullptr, true);
+    check(synth.balance() == 2, "SC-277: both MIDI sends reach the instrument during export");
+    OpRequest mute;
+    mute.opType = "track.setMute";
+    mute.payload = {{"id", 1}, {"muted", true}};
+    if (!OpJournal(*f.store).commit(mute).ok) throw std::runtime_error("mute a MIDI sender");
+    f.refresh();
+    const auto boundary = f.clock;
+    f.render();
+    check(heard(60, 6, EventType::NoteOff, boundary) && heard(61, 15, EventType::NoteOff, boundary + 36) &&
+          synth.balance() == 0, "SC-277: muting one source releases only its own voice");
+}
+
+void liveMidiTrackDestinations() {
+    Fixture f(48000, 64, Precision::Float64);
+    f.firstDeviceFlow = EventFlow::Through;
+    connectMidiTracks(f);
+    f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=1");
+    f.load();
+    f.session.transport().play(false);
+    check(f.session.enqueueMidiInput(5, {0, EventType::NoteOn, 2, 60, 7, 0, .5}) &&
+          f.session.enqueueMidiInput(8, {0, EventType::Controller, 2, 0, 0, 1, .25}) &&
+          f.session.enqueueMidiInput(33, {0, EventType::NoteOff, 2, 60, 7, 0, 0.}),
+          "SC-277: monitor MIDI through a note processor");
+    f.render();
+    const auto& synth = *f.otherInstrument;
+    check(synth.count == 3 && synth.heard[0].clock == 5 && synth.heard[0].e.channel == 6 &&
+          synth.heard[0].e.dim == 72 && synth.heard[1].clock == 8 && synth.heard[1].e.type == EventType::Controller &&
+          synth.heard[1].e.channel == 6 && synth.heard[1].e.paramId == 1 && synth.heard[2].clock == 33 &&
+          synth.heard[2].e.dim == 72 && synth.balance() == 0,
+          "SC-277: live MIDI follows the source effect, with controllers, channel and timing preserved");
+    check(f.session.enqueueMidiInput(70, {0, EventType::NoteOn, 2, 63, 8, 0, .5}),
+          "SC-277: queue a held live note");
+    f.render();
+    check(synth.balance() == 1, "SC-277: the receiver owns the live voice");
+    f.store->db().exec("DELETE FROM midi_track_outputs WHERE track_id=1");
+    f.refresh();
+    f.render();
+    check(synth.balance() == 0, "SC-277: disconnecting a live source retires the held voice");
+}
 void hardwareMidiOutput(EventFlow localFlow) {
     Fixture f(48000, 64);
     f.firstDeviceFlow = localFlow;
-    if (localFlow == EventFlow::Stop)
-        f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
+    // A local probe can consume or stop MIDI, but a new hardware sender
+    // cannot already host an instrument (SC-404).
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.clip(1, 0, 24024);
     const std::array<controllers::Point, 1> values{{{0, 0, 0.5, 0, 0, 0}}};
     const auto prepared = controllers::prepareWrite(*f.store, 1, 3, 1, values);
@@ -748,6 +827,7 @@ void hardwareMidiOutput(EventFlow localFlow) {
 
 void hardwareMidiMuteAutomation() {
     Fixture f(48000, 64);
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.store->db().exec("UPDATE tracks SET monitor_mode=1 WHERE id=1;"
         "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,time_base,value_domain) "
         "VALUES(1,'track',1,'mute',1,'real')");
@@ -795,6 +875,7 @@ void hardwareMidiMuteAutomation() {
 
 void hardwareMpeOutput() {
     Fixture f(48000, 64);
+    f.store->db().exec("UPDATE plugin_refs SET subtype='effect' WHERE id=1");
     f.clip(1, 0, 24024);
     const std::array<controllers::Point, 1> values{{{0, 0, 0.5, 0, 0, 0}}};
     const auto controller = controllers::prepareWrite(*f.store, 1, 3, 1, values);
@@ -3069,6 +3150,10 @@ void clipPrograms() {
           heard[3].clock == 100 && heard[3].e.type == EventType::NoteOn,
           "SC-56 sends bank MSB, LSB, then program before the first note at the clip frame");
     HardwareTrace trace;
+    OpRequest removeInstrument;
+    removeInstrument.opType = "device.remove";
+    removeInstrument.payload = {{"id", 1}};
+    check(OpJournal(*f.store).commit(removeInstrument).ok, "remove the local instrument before selecting hardware MIDI To");
     connectMidiHardware(*f.store);
     f.refresh();
     f.session.transport().locate(0);
@@ -3391,6 +3476,8 @@ int main(int argc,char** argv){
             hardwareMidiOutput(EventFlow::Stop);
         }
     }
+    catch (const std::exception& error) { check(false, error.what()); }
+    try { if (only == "all" || only == "destinations") { midiTrackDestinations(); liveMidiTrackDestinations(); } }
     catch (const std::exception& error) { check(false, error.what()); }
     try { if (only == "all" || only == "hardware-mute") hardwareMidiMuteAutomation(); }
     catch (const std::exception& error) { check(false, error.what()); }
