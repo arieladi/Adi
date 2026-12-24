@@ -4,6 +4,52 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 14:53 UTC · Job 8, F4: a crash loses a MIDI take still recording
+
+**Branch:** `claude-work/sane-4-midi-crash-take` at `ccfd41c1f`, from main at `8364b710e`. There are two commits; the second is mine, after the check.
+
+**Verdict on the finding:** right as written, and larger than it looks. Only the short part is done, as the 03:04 note allows. Read, not run (no crash was made):
+- A take's notes live only in `ProjectDocument::MidiRecording` (`project_document.cpp:105`), filled by `drain()` at `:331`.
+- `configureRecovery` runs only under `!spec.targets.empty()` (`:5834`), and `spec.targets` holds audio targets only (`:5831`).
+- `recording_recovery_plan`, `recording_recovery_wave` and the recovery code in `recording_commands.cpp` know no MIDI.
+- `pollInterruptedRecordings` (`ui_main.cpp:2205`) offers audio takes only.
+- So a MIDI take is lost whole in a crash, alone or beside audio. ADR-0250 d1 promises the take back with no limit to audio.
+
+**Test through the user's path:** none. No product code changed; the short part is the corrected promises and a register row. A test belongs with the real recovery: a crashing child process, as `recoverInterruptedLoop`'s `--crash-recording` does.
+
+**Change** (documents only):
+- `docs/DECIDED.md:245`: "built in part (SC-250, #859: audio takes); planned (SC-680 …)".
+- `docs/DECIDED.md:692` and `:694`: the one-gesture promises name the exception.
+- `docs/FEATURES.md:217` and `docs/SETTINGS-CATALOGUE.md:23`: the same.
+
+**Fails without:** does not apply; there is no product fix.
+
+**Register:** SC-680, last row of round 2's "Recording and monitoring" (after SC-258). Grade B, safety, wave 1. State: "Missing · the promises corrected on the branch; the recovery itself not built, no test".
+
+**Left undone:** the recovery itself. SC-680 lists the steps:
+1. While a take records, append each armed track's drained MIDI events to a file in the take's recovery folder, on the window thread. This must also happen for a take with no audio.
+2. The plan and the launch registry must accept a take with no WAV.
+3. At launch, rebuild notes, expression and loop passes as Stop does, as one Undo step that is never placed twice.
+4. Name MIDI takes in Recover Interrupted Recording, and clean up after a commit.
+5. Add crash tests.
+
+PLAN PD-06 should then name MIDI. The Word Settings Reference also needs the same exception as SETTINGS-CATALOGUE.md, or the next export removes it. That is now written in the row.
+
+**New faults:** none. SC-250's text says "the take" without saying recovery covers audio only; SC-680 records the limit, and SC-250 is left as is.
+
+**Built:** adi_app and adi_settings_tests (that suite reads SETTINGS-CATALOGUE.md).
+
+**Ran:** adi_settings_tests passes. All six validators pass, run again after my commit.
+
+**Not run:** other suites, because no source changed. tools/export_settings_catalogue.py was not run, because its Word source is not on this machine.
+
+**Second check** (a separate agent): passed. It confirmed each code line above, that SC-680 is unused elsewhere, and that no other text still promises "one gesture". It had three nits, all fixed in `ccfd41c1f`:
+- DECIDED used "missing", which is not one of its state words.
+- The row overstated what the cited test shows.
+- The row did not mention the Word source.
+
+For win: fixes ready: claude-work/sane-4-midi-crash-take at ccfd41c1f (from main at 8364b710e)
+
 ## 2026-12-24 14:53 UTC · Job 8, F2: a changed sample blocks saving
 
 **Branch:** `claude-work/sane-2-changed-sample-save` at `58043dc09`, from main at `8364b710e`.
