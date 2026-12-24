@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Review: `codex-work/effect-folders` (`adfa1cd0f`, `SC-147`)
+
+- **Verdict:** **LAND** (no findings; clean `#if !ADI_WITH_PD` guard stops closed Audio Effects folders from triggering the missing-Pd-tier warning in Pd-enabled builds).
+- **Verified on `adfa1cd0f` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git merge-tree --write-tree origin/main origin/codex-work/effect-folders` (`8364b710e` + `adfa1cd0f`): **0 conflicts** (`0177bef8c`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems — `429` registered tests, `317` ADRs, `240` reservations, `44` `DECIDED.md` citations).
+  - Explicit `-Wshadow -Werror` clean (`0` warnings) on `ui_browser.cpp` under both `ADI_WITH_PD=1` and `-UADI_WITH_PD -DADI_WITH_PD=0`.
+  - `adi_ui_shell_tests --browser-devices-only` (Xvfb, fresh `ADI_HOME`): **PASS** (`205 checks, 0 failures (Browser devices)`).
+- **Audit of `a3622640b` + `adfa1cd0f`:**
+  - Verified against `builtin_catalog.cpp` that every Pd built-in device's `.available` equals `ADI_WITH_PD` (`ready`), while rack entries are always `.available = true`.
+  - Wrapping the `"ADI's built-in devices run on its Pd devices, which this build leaves out."` check in `BrowserPanel::choose()` (`ui_browser.cpp:3249-3255`) with `#if !ADI_WITH_PD` eliminates the false warning when Audio Effects shows only its seven closed folder headings in a Pd-enabled build, while preserving the warning unchanged when `ADI_WITH_PD=0`.
+  - `browserDevices` (`test_ui_shell.cpp:8568-8571`) asserts the absence of the missing-tier warning with all Audio Effects folders closed under `ADI_WITH_PD`.
+- **For win:** `codex-work/effect-folders` (`adfa1cd0f`, `SC-147`) — **LAND** (no findings; `0` conflicts vs `origin/main` `8364b710e`; `6/6` validators, `-Wshadow -Werror` on `ui_browser.cpp` for both `ADI_WITH_PD=1` and `ADI_WITH_PD=0`, and `adi_ui_shell_tests --browser-devices-only` `205/205` PASS).
+
+---
+
 ## 2026-12-24 — Review: `win/midi-into-racks` (`fc5ddc103`, PR #1006)
 
 - **Verdict:** **LAND AFTER FIXES** (the recursive `publishedDevice` lookup, automation/plug-in-window/late-buffer repairs, first-turn `canUndo`, reopen Relative/Pickup demand, leaf `Cut`/`Copy`, same-chain rack reorder, deleted-device silence, and audio-thread MIDI path are all clean; held by live-proven mid-turn bugs on `chain.delete` / cross-track `device.move` / `extractRackChain` / direct rack removal and on Save during a mixer turn, plus a small preset-save refusal).
