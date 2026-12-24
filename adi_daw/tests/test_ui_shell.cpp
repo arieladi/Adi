@@ -74,6 +74,7 @@
 #include "groove_fixture.hpp"
 #include "adi/groove.hpp"
 #include "temp_directory.hpp"
+#include "track_render_wait.hpp"
 #include "chain_mix_fixture.hpp"
 #include "clip_ram_fixture.hpp"
 #include "warp_settings_fixture.hpp"
@@ -16485,12 +16486,9 @@ void heldEdits(const std::filesystem::path &dir) {
         check(started, (says(" starts. ") + doc->error()).c_str());
         if (!started) continue;
         input(knobs.at(81), 100);
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (doc->trackRenderRunning() && std::chrono::steady_clock::now() < until) {
-            doc->tick(++now);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        const auto told = doc->takeTrackRenderStatus().value_or("no answer");
+        const auto waited = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+                                                     std::chrono::seconds(60), std::chrono::seconds(300));
+        const auto told = doc->takeTrackRenderStatus().value_or(waited.describe());
         const bool turning = doc->hasPendingParameterGestures();
         check(!doc->trackRenderRunning() && isAt(value(81), 100) && turning != render.takesDevices &&
                   told.find(render.takesDevices ? "project changed" : "complete") != std::string::npos,
