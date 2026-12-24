@@ -30,15 +30,20 @@ export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 
 md=md                       # the extension, kept out of literal names
-notes="docs/notes.$md"      # a document no build reads
-input_doc="LAYOUT-SPEC.$md" # a document the compiled code names in quotes
+docs=adi_daw/docs
+notes="$docs/notes.$md"          # a document no build reads
+input_doc="LAYOUT-SPEC.$md"      # a document the compiled code names in quotes
+path_doc="LICENCES.$md"          # one the code names at the end of a quoted path
+cmake_doc="EXTERNAL.$md"         # one a CMake file names, unquoted
+comment_doc="REASONS.$md"        # one a CMake file names in a comment only
+validator_doc="CHECKED.$md"      # one only a validator reads (it always runs)
 
 # A repository with a base commit, then a pull request branch made by "$@"
 # (a shell function run in the work tree), then the base merged with it the
 # way GitHub merges a pull request: base first, head second.
 make_repo() {
   local dir="$work/$1"; shift
-  mkdir -p "$dir/adi_daw/src" "$dir/docs"
+  mkdir -p "$dir/adi_daw/src" "$dir/adi_daw/tools" "$dir/adi_daw/collab" "$dir/$docs/format"
   (
     cd "$dir"
     git init -q
@@ -47,7 +52,15 @@ make_repo() {
     printf 'int a = 1;\n' > adi_daw/src/a.cpp
     printf 'int b = 1;\n' > adi_daw/src/b.cpp
     printf 'notes\n' > "$notes"
-    printf 'layout\n' > "docs/$input_doc"
+    for d in "$input_doc" "$path_doc" "$cmake_doc" "$comment_doc" "$validator_doc" "format/x.$md"; do
+      printf 'layout\n' > "$docs/$d"
+    done
+    printf 'log\n' > "adi_daw/collab/log.$md"
+    printf 'read me\n' > "adi_daw/src/PROVENANCE.$md"
+    printf 'const char* kPath = "${dir}/x/%s";\n' "$path_doc" > adi_daw/src/reads_path.cpp
+    printf '# see docs/%s\ninstall(FILES LICENSE docs/%s DESTINATION x)\n' \
+      "$comment_doc" "$cmake_doc" > adi_daw/CMakeLists.txt
+    printf 'DOC = "%s"\n' "$validator_doc" > adi_daw/tools/validate_x.py
     # The compiled code reads one document by name, as a test reads SPEC.md.
     printf 'const char* kDoc = "%s";\n' "$input_doc" > adi_daw/src/reads_doc.cpp
     git add -A && git commit -q -m base
@@ -61,17 +74,35 @@ make_repo() {
 
 change_notes()    { printf 'more notes\n' >> "$notes"; }
 change_cpp()      { printf 'int a = 2;\n' > adi_daw/src/a.cpp; }
-change_input()    { printf 'more layout\n' >> "docs/$input_doc"; }
+change_input()    { printf 'more layout\n' >> "$docs/$input_doc"; }
+change_path()     { printf 'more\n' >> "$docs/$path_doc"; }
+change_cmake()    { printf 'more\n' >> "$docs/$cmake_doc"; }
+change_comment()  { printf 'more\n' >> "$docs/$comment_doc"; }
+change_validator() { printf 'more\n' >> "$docs/$validator_doc"; }
+change_format()   { printf 'more\n' >> "$docs/format/x.$md"; }
+change_log()      { printf 'more\n' >> "adi_daw/collab/log.$md"; }
+change_elsewhere() { printf 'more\n' >> "adi_daw/src/PROVENANCE.$md"; }
+change_doc_picture() { printf 'png\n' > "$docs/picture.png"; }
+delete_input()    { git rm -q "$docs/$input_doc"; }
 rename_cpp_to_md() { git mv adi_daw/src/b.cpp "adi_daw/src/b.$md"; }
 
 make_repo notes  change_notes
 make_repo cpp    change_cpp
 make_repo input  change_input
 make_repo rename rename_cpp_to_md
+make_repo path   change_path
+make_repo cmake  change_cmake
+make_repo comment change_comment
+make_repo validator change_validator
+make_repo format change_format
+make_repo log    change_log
+make_repo elsewhere change_elsewhere
+make_repo picture change_doc_picture
+make_repo delete delete_input
 
 # A HEAD that is not a merge commit at all: a push's checkout, or a pull
 # request checked out at its head.
-mkdir -p "$work/flat/docs"
+mkdir -p "$work/flat/$docs"
 (
   cd "$work/flat"
   git init -q
@@ -105,6 +136,15 @@ row "a push to main builds"                          notes push         -       
 row "Markdown no build reads, into main"             notes pull_request main     main     false
 row "C++ into main"                                  cpp   pull_request main     main     true
 row "a document the code quotes, into main"          input pull_request main     main     true
+row "a document at the end of a quoted path"         path  pull_request main     main     true
+row "a document a CMake file installs"               cmake pull_request main     main     true
+row "a document a CMake comment names"               comment pull_request main   main     false
+row "a document only a validator reads"              validator pull_request main main     false
+row "Markdown in docs/format, read as a folder"      format pull_request main    main     true
+row "a log under collab"                             log   pull_request main     main     false
+row "Markdown outside docs and collab"               elsewhere pull_request main main     true
+row "a picture under docs"                           picture pull_request main   main     true
+row "a document the code quotes, deleted"            delete pull_request main    main     true
 row "a .cpp renamed to Markdown, into main"          rename pull_request main    main     true
 row "HEAD is not a merge commit"                     flat  pull_request main     main     true
 # The stack's top (review of 19 November): its base is the pull request below
@@ -119,6 +159,24 @@ row "the two bases disagree, the other way"          notes pull_request main    
 row "no base at all"                                 notes pull_request -        -        true
 row "a branch whose name begins with main"           notes pull_request main-old main-old true
 row "C++ stacked on another branch"                  cpp   pull_request window/x window/x true
+
+# files LABEL WANT NAME...: the --files form, on the notes repository.
+files() {
+  local label=$1 want=$2 out; shift 2
+  rows=$((rows + 1))
+  out=$(cd "$work/notes" && printf '%s\n' "$@" \
+          | env -u GITHUB_EVENT_NAME bash "$script" --files HEAD 2>/dev/null) || out="exit $?"
+  if [ "$out" = "code=$want" ]; then
+    printf '  ok    --files, %s: %s\n' "$label" "$out"
+  else
+    printf '  FAIL  --files, %s: got %s, wanted code=%s\n' "$label" "${out:-nothing}" "$want"
+    fails=$((fails + 1))
+  fi
+}
+files "two documents"                false "$notes" "adi_daw/collab/log.$md"
+files "a document and a .cpp"        true  "$notes" adi_daw/src/a.cpp
+files "a document the code quotes"   true  "$docs/$input_doc"
+files "no file at all"               true  ""
 
 printf '\n%s -- %d of %d row(s) wrong\n' "$([ $fails = 0 ] && echo PASS || echo FAILED)" "$fails" "$rows"
 [ "$fails" = 0 ]

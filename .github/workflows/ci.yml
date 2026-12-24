@@ -37,15 +37,22 @@
 #
 # WHAT A PULL REQUEST COSTS (since 2026-11-19, win). The account runs about 20
 # jobs at once, and one full run of this file is about 20 jobs, so every run
-# that need not happen is a run that waits. Three rules keep the pool for work
+# that need not happen is a run that waits. Four rules keep the pool for work
 # that proves something:
 #   - main's runs are never cancelled by the next push (concurrency, below);
 #   - a DRAFT pull request runs nothing until it is marked ready (the `if`s on
 #     `plan` and `validators`; every other job needs `plan`);
-#   - a pull request INTO MAIN that changes only Markdown no leg reads runs
+#   - a pull request INTO MAIN that changes only documents no leg reads runs
 #     the validators and nothing else (`plan` decides, through
-#     .github/scripts/markdown_only.sh). A stacked pull request, whose base is
-#     another branch, always builds: its top lands with no new run.
+#     .github/scripts/markdown_only.sh), and so does main after it. A stacked
+#     pull request, whose base is another branch, always builds: its top lands
+#     with no new run;
+#   - MAIN DOES NOT REPEAT A PULL REQUEST'S RUN (since 2026-12-23). When a merge
+#     leaves main with exactly the tree the pull request's own run built, and
+#     every leg of that run passed, the heavy macOS legs included, main runs
+#     only the leg that runs nowhere else (`pd-double`) and the job "already
+#     proven", which names that run. .github/scripts/already_proven.py looks the
+#     proof up and says what it demands; without it everything runs.
 
 name: adi_daw
 
@@ -67,6 +74,8 @@ on:
       - '.github/scripts/check_spec_layout.py'
       - '.github/scripts/markdown_only.sh'
       - '.github/scripts/test_markdown_only.sh'
+      - '.github/scripts/already_proven.py'
+      - '.github/scripts/test_already_proven.py'
   pull_request:
     # GitHub's default three, plus ready_for_review: a draft runs nothing, so
     # the moment it is marked ready is the moment it has to be built.
@@ -86,6 +95,8 @@ on:
       - '.github/scripts/check_spec_layout.py'
       - '.github/scripts/markdown_only.sh'
       - '.github/scripts/test_markdown_only.sh'
+      - '.github/scripts/already_proven.py'
+      - '.github/scripts/test_already_proven.py'
   workflow_dispatch:
 
 permissions:
@@ -135,12 +146,13 @@ jobs:
   # Two more answers live here since 2026-11-19 (win), and every leg below reads
   # them by needing this job:
   #   - A DRAFT runs nothing. This job's `if` skips it, and a job whose need was
-  #     skipped is skipped too; `validators`, the one job that does not need
-  #     this one, carries the same `if`. A draft marked ready gets a fresh run
+  #     skipped is skipped too. A draft marked ready gets a fresh run
   #     (ready_for_review, in `on:` above).
   #   - `code` is 'false' for a pull request into main that changes only
-  #     Markdown no leg reads (never for a stacked one, whose base is another
-  #     branch); every leg but the validators then skips. Only an explicit
+  #     documents no leg reads (never for a stacked one, whose base is another
+  #     branch), and on main when `mode` is not empty: another run proved this
+  #     code already (already_proven.py). Every leg but the validators then
+  #     skips, and in the mode same-tree the validators too. Only an explicit
   #     'false' skips: a missing answer builds (`!= 'false'`, never
   #     `== 'true'`). The build and strict lists are still written in full:
   #     a skipped job never expands its matrix, and an empty one would be an
@@ -150,10 +162,19 @@ jobs:
     name: 'which legs run'
     runs-on: ubuntu-latest
     if: ${{ !github.event.pull_request.draft }}
+    # already_proven.py reads the runs of a commit and their notices.
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     outputs:
       build: ${{ steps.legs.outputs.build }}
       strict: ${{ steps.legs.outputs.strict }}
-      code: ${{ steps.changes.outputs.code }}
+      heavy: ${{ steps.legs.outputs.heavy }}
+      code: ${{ steps.proof.outputs.mode && 'false' || steps.changes.outputs.code }}
+      mode: ${{ steps.proof.outputs.mode }}
+      run: ${{ steps.proof.outputs.run }}
+      proof: ${{ steps.proof.outputs.proof }}
     steps:
       # Depth 2 is the whole history this needs. A pull request's checkout is
       # GitHub's merge of its head into its base, and that merge's first parent
@@ -166,11 +187,24 @@ jobs:
         with:
           fetch-depth: 2
 
+      # The tree this run builds, written down where a later run can read it. A
+      # pull request's checkout is not its head but the head merged into its
+      # base as that was when the run started; every job of every attempt checks
+      # out this same commit. already_proven.py reads the notice back.
+      - name: Write down the tree this run tests
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "::notice title=tested tree::$tree"
+
       # The rule's own test table first. A rule gone wrong fails this job,
       # every leg then skips for want of `plan`, and the gate fails: nothing
       # lands on a classifier nobody can trust.
       - name: markdown_only.sh passes its test table
         run: bash .github/scripts/test_markdown_only.sh
+
+      - name: already_proven.py passes its test table
+        run: python3 -I .github/scripts/test_already_proven.py
 
       - name: Only Markdown no leg reads?
         id: changes
@@ -179,6 +213,17 @@ jobs:
           # answers code=false only when the base is main.
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: bash .github/scripts/markdown_only.sh >> "$GITHUB_OUTPUT"
+
+      # Main only. An error of the script is a full run, never a skipped one.
+      - name: Has the pull request's own run proved this tree already?
+        id: proof
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out=$(python3 -I .github/scripts/already_proven.py ci.yml) || out='mode='
+          echo "$out" >> "$GITHUB_OUTPUT"
 
       - name: Decide
         id: legs
@@ -222,12 +267,14 @@ jobs:
               print("  " + l["name"], file=sys.stderr)
           print("build=" + json.dumps(b))
           print("strict=" + json.dumps(s))
+          print("heavy=" + json.dumps(full))
           PY
 
   research-assets:
     name: Windows research acceptance fixtures
     runs-on: ${{ vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]') || 'windows-latest' }}
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: plan
+    if: needs.plan.outputs.mode != 'same-tree' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -241,10 +288,11 @@ jobs:
   validators:
     name: validators (py${{ matrix.python }} · ${{ matrix.os }})
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MAC_LIGHT == 'self' && fromJSON('["self-hosted","macOS","mac-self"]')) || (matrix.os == 'windows-latest' && vars.WIN_RUNNER == 'self' && fromJSON('["self-hosted","Windows","salon"]')) || matrix.os }}
-    # Not `needs: plan`: the validators run for every change, Markdown
-    # included, and waiting for plan would only delay them. The draft rule is
-    # the one plan has, stated again here.
-    if: ${{ !github.event.pull_request.draft && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    # They run for every change, documents included, but not again on a main
+    # whose very tree they passed in the pull request's run. Only `plan` knows
+    # that, so since 2026-12-23 they wait the few seconds it takes.
+    needs: plan
+    if: ${{ needs.plan.outputs.mode != 'same-tree' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     strategy:
       fail-fast: false
       matrix:
@@ -1573,6 +1621,10 @@ jobs:
   # until someone built the 64-bit mode by hand -- which is how its 19 failing
   # suites were found the first time.
   #
+  # It is the one leg main runs even when the pull request's run proved the
+  # tree (`plan`'s mode same-tree): no pull request ever ran it. After a change
+  # of documents alone (mode documents) it has nothing new to build.
+  #
   # MAIN AND DISPATCH ONLY, never a pull request: one Linux leg after the
   # merge, the same bargain as the heavy macOS legs (see `plan`), so a pull
   # request does not pay for it. If it goes red on main, the fix is win's and
@@ -1584,7 +1636,7 @@ jobs:
     name: 'Pd tier at PD_FLOATSIZE=64 · ubuntu x86_64 · gcc'
     runs-on: ubuntu-latest
     needs: plan
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.plan.outputs.mode != 'documents'
     steps:
       - uses: actions/checkout@v4
 
@@ -1630,6 +1682,29 @@ jobs:
                 --no-tests=error --timeout 600 --parallel "$jobs"
 
   # ---------------------------------------------------------------------------
+  # already-proven -- the record that main skipped its legs, and why.
+  #
+  # It runs only when `plan` found the run that built and tested this very tree
+  # (or, after a change of documents alone, the code in it). Its NAME carries
+  # the reason and that run's id, because a name is all that a list of jobs
+  # shows: land_checks.py takes a main run without its legs as green only with
+  # this job in it, and land_read.py reads the run it names once more.
+  # ---------------------------------------------------------------------------
+  already-proven:
+    name: 'already proven: ${{ needs.plan.outputs.proof }}'
+    runs-on: ubuntu-latest
+    needs: plan
+    if: needs.plan.outputs.mode != ''
+    steps:
+      - name: Name the run that proved it
+        env:
+          PROOF: ${{ needs.plan.outputs.proof }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.plan.outputs.run }}
+        run: |
+          echo "Already proven: $PROOF. The legs that run passed were not run again: $RUN" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
   # gate -- the one check that says whether this run proved the change.
   #
   # land_top.sh used to count green ticks and land at 20. A count answers the
@@ -1644,13 +1719,17 @@ jobs:
   # Not on a draft. There every job skipped on purpose, and a SUCCESS here
   # would say that a draft nobody built is ready to land.
   #
+  # A GREEN GATE IS NOT "EVERY LEG RAN", so it says in words what was left out
+  # and why, in the run's summary and in its log. #951 landed with a green gate
+  # and without the two heavy macOS legs, and turned main red in both.
+  #
   # A new job goes into `needs:` below; validate_ci.py check [5] fails until it
   # does.
   # ---------------------------------------------------------------------------
   gate:
     name: gate
     runs-on: ubuntu-latest
-    needs: [plan, research-assets, validators, build, abi-ilp32, abi-big-endian, strict, provenance, fuzz, asan-new-forms, sanitizers, juce, pd-double]
+    needs: [plan, research-assets, validators, build, abi-ilp32, abi-big-endian, strict, provenance, fuzz, asan-new-forms, sanitizers, juce, pd-double, already-proven]
     if: ${{ always() && !github.event.pull_request.draft }}
     steps:
       - name: Every job passed, or was skipped on purpose
@@ -1672,5 +1751,38 @@ jobs:
                   print(f"::error::{job}: {result}")
                   bad += 1
           print(f"{len(needs)} jobs, {bad} not passed")
+
+          # What this answer covers, in words.
+          plan = needs["plan"].get("outputs") or {}
+          mode, proof = plan.get("mode") or "", plan.get("proof") or ""
+          ran = lambda job: needs[job].get("result") != "skipped"
+          warn = ""
+          if mode and needs["already-proven"].get("result") != "success":
+              print("::error::the legs were skipped and no job recorded why")
+              bad += 1
+          if mode == "same-tree":
+              said = (f"Every leg but one was left out: already proven, {proof}. "
+                      "This run built only the Pd leg at 64 bits, which runs on main alone.")
+          elif mode:
+              said = f"No leg was built: already proven, {proof}. The validators ran."
+          elif plan.get("code") == "false":
+              said = ("No leg was built: this change is documents alone, and no leg reads them. "
+                      "The validators ran. The heavy macOS legs are not owed.")
+          elif not ran("build") or not ran("strict"):
+              warn = said = ("THE BUILD LEGS DID NOT RUN: the pull request comes from a fork, or the "
+                             "job that plans them failed. This gate does not say that the change builds.")
+          elif plan.get("heavy") != "true":
+              warn = said = ("THE TWO HEAVY macOS LEGS DID NOT RUN (the universal build and the apple "
+                             "clang sweep): the pull request did not carry the label full-ci when this "
+                             "run started. This gate is not enough to land on. Give the label, then "
+                             "push an empty commit.")
+          else:
+              said = "Every leg was asked for, the two heavy macOS legs included."
+          verdict = f"NOT PASSED ({bad} of the jobs above)" if bad else "passed"
+          print(f"gate {verdict}. {said}")
+          if warn:
+              print(f"::warning title=what this gate does not cover::{warn}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"**gate {verdict}.** {said}\n")
           sys.exit(1 if bad else 0)
           PY

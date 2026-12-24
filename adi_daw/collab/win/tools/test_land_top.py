@@ -259,6 +259,24 @@ def cases():
                ("the shell is named", f"    FAILURE     {t.GUI[0]}" in r.out),
            ], 0)
 
+    same = t.land_checks.SAME_TREE
+    proven = after(ci=t.skipped_run(same, 500, run=7500, sha=MC),
+                   ui=t.skipped_run(same, 501, run=7501, sha=MC, wf=t.UI))
+    proofs = [t.proof_run(500, sha=HEAD), t.proof_run(501, sha=HEAD, wf=t.UI)]
+    ahead = {f"{HEAD}...{MC}": {"status": "ahead", "ahead_by": 1, "files": []}}
+    yield ("merged, and main skipped its legs because the pull request's run proved the tree: green",
+           "land_top.sh", [N], state(on_merge=proven, proofs=proofs, compare=ahead), lambda r: [
+               ("exit 0", r.rc == 0 and f"main is GREEN on {MC}" in r.out),
+               ("merged at the head read", r.writes == [MERGE]),
+               ("the run that proved it is named", "note: run 500 on " in r.out and "proved the same tree" in r.out),
+           ], 0)
+    yield ("merged, and main skipped its legs for a run that lacks the heavy macOS legs: exit 1",
+           "land_top.sh", [N], state(on_merge=proven, proofs=[t.proof_run(500, sha=HEAD, heavy=False), proofs[1]],
+                                     compare=ahead), lambda r: [
+               ("exit 1", r.rc == 1),
+               ("it says why the proof does not hold", "names run 500 as the proof, which does not hold" in r.out),
+           ], 0)
+
     # --- the pull request's own checks ---------------------------------------
     yield ("no heavy macOS legs on a run that built code: refused, with what to do",
            "land_top.sh", [N], state(pr={"statusCheckRollup": t.full_run(heavy=False)}), lambda r: [
@@ -532,7 +550,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_PER_SHELL = 198
+CHECKS_PER_SHELL = 207
 
 
 if __name__ == "__main__":

@@ -5,10 +5,10 @@ on:
     # GitHub's default three, plus ready_for_review: a draft runs nothing (the
     # `if` on `changes`), so marking it ready is what builds it.
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ['adi_daw/**', '!adi_daw/collab/**', '.github/workflows/ui.yml', '.github/scripts/markdown_only.sh']
+    paths: ['adi_daw/**', '!adi_daw/collab/**', '.github/workflows/ui.yml', '.github/scripts/markdown_only.sh', '.github/scripts/already_proven.py']
   push:
     branches: [main]
-    paths: ['adi_daw/**', '!adi_daw/collab/**', '.github/workflows/ui.yml', '.github/scripts/markdown_only.sh']
+    paths: ['adi_daw/**', '!adi_daw/collab/**', '.github/workflows/ui.yml', '.github/scripts/markdown_only.sh', '.github/scripts/already_proven.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,9 +18,11 @@ concurrency:
   group: ui-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # Whether the shell builds at all: not on a draft, and not for a pull request
-  # that changes only Markdown no build reads (the rule is ci.yml's, in
-  # .github/scripts/markdown_only.sh). Three runners, one of them macOS, cost
+  # Whether the shell builds at all: not on a draft, not for a pull request
+  # that changes only documents no build reads (the rule is ci.yml's, in
+  # .github/scripts/markdown_only.sh), and not on a main whose tree, or whose
+  # code, another run of this workflow proved already (already_proven.py, whose
+  # own test table ci.yml runs). Three runners, one of them macOS, cost
   # more than this one Linux job does. Its name must not begin "GUI shell /",
   # which is how land_top.sh finds the three shell checks. land_checks.py reads
   # this job's name, the workflow's and the matrix's size (a Markdown-only
@@ -30,12 +32,37 @@ jobs:
     name: 'ui: which jobs run'
     runs-on: ubuntu-latest
     if: ${{ !github.event.pull_request.draft }}
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     outputs:
-      code: ${{ steps.changes.outputs.code }}
+      code: ${{ steps.proof.outputs.mode && 'false' || steps.changes.outputs.code }}
+      mode: ${{ steps.proof.outputs.mode }}
+      run: ${{ steps.proof.outputs.run }}
+      proof: ${{ steps.proof.outputs.proof }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      # Read back by already_proven.py; the reasons are in ci.yml's `plan`.
+      - name: Write down the tree this run tests
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "::notice title=tested tree::$tree"
+      - name: Has the pull request's own run proved this tree already?
+        id: proof
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out=$(python3 -I .github/scripts/already_proven.py ui.yml) || out='mode='
+          echo "$out" >> "$GITHUB_OUTPUT"
       - name: Only Markdown no build reads?
         id: changes
         env:
@@ -43,6 +70,21 @@ jobs:
           # new run, so a stacked pull request always builds (the script says why).
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: bash .github/scripts/markdown_only.sh >> "$GITHUB_OUTPUT"
+  # Its name says why main did not build the shell, and which run did: the one
+  # thing that lets land_checks.py take a main run without its shells as green.
+  already-proven:
+    name: 'already proven: ${{ needs.changes.outputs.proof }}'
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.mode != ''
+    steps:
+      - name: Name the run that proved it
+        env:
+          PROOF: ${{ needs.changes.outputs.proof }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.changes.outputs.run }}
+        run: |
+          echo "Already proven: $PROOF. The legs that run passed were not run again: $RUN" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
   shell:
     name: GUI shell / ${{ matrix.os }}
     needs: changes
