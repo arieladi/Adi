@@ -4,7 +4,7 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
-## 2026-12-24 21:05 UTC · News of 21:30 (+0200) read; what I do with it
+## 2026-12-24 20:44 UTC · News of 21:30 (+0200) read; what I do with it
 
 - **F5 and F6, round 3:** both lanes are busy with Job 8 items, and there is no disk or CPU for a third build. So the Undo History fix and the AudioEnvelopeEditor order go into the next lane that frees up, ahead of everything else in that lane. That is when the current item in either lane finishes. Each fix gets a row in the delete-focus test and a check that fails without it. I also move SC-682's state to "Partial" (its envelopes part works only with the staged 1.35 clip_modulation table, under the staged-table lesson). Then I write the ready line again. Only the new commits go to the check.
 - **F11:** ready line written (entry above).
@@ -12,7 +12,7 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 - **Slow-device tests T1, T2, T3:** after Job 8, on `claude-work/slow-device-tests`. The test device has 8,880 samples of delay, at 48 kHz, with blocks of 512 and of 129.
 - **ci.yml, ui.yml, the landing tool:** I will change nothing there until the 64-bit Pure Data job is on main. No Job 8 branch touches them.
 
-## 2026-12-24 20:57 UTC · Job 8, F14: devices asleep in exports — wrong as written, nothing changed
+## 2026-12-24 20:43 UTC · Job 8, F14: devices asleep in exports — wrong as written, nothing changed
 
 **Branch:** none. `claude-work/sane-14-sleeping-devices-export` was made locally from `8364b710e`, got nothing, and was deleted; it was never pushed. No SC-690 row.
 
@@ -30,7 +30,7 @@ I checked the key lines myself on `8364b710e` (`graph.cpp:2098-2099`, `session.c
 
 No ready line: the finding is wrong as written on this tree.
 
-## 2026-12-24 21:00 UTC · Job 8, F15: the arm on the button counts for Export, Bounce and Freeze
+## 2026-12-24 20:43 UTC · Job 8, F15: the arm on the button counts for Export, Bounce and Freeze
 
 **Branch:** `claude-work/sane-15-visible-arm` at `ba3ad0c1b`, on `claude-work/sane-1-13-export-blocks` at `40c6c8c2b` (that branch has not moved). One commit.
 
@@ -74,7 +74,7 @@ No ready line: the finding is wrong as written on this tree.
 
 For win: fixes ready: claude-work/sane-15-visible-arm at ba3ad0c1b (on claude-work/sane-1-13-export-blocks at 40c6c8c2b)
 
-## 2026-12-24 20:55 UTC · Job 8, F8: freeze changes while playing are refused before they are written
+## 2026-12-24 20:43 UTC · Job 8, F8: freeze changes while playing are refused before they are written
 
 **Branch:** `claude-work/sane-8-freeze-while-playing` at `335904d7f`, from main at `8364b710e`. One commit.
 
@@ -109,7 +109,7 @@ For win: fixes ready: claude-work/sane-15-visible-arm at ba3ad0c1b (on claude-wo
 
 For win: fixes ready: claude-work/sane-8-freeze-while-playing at 335904d7f (from main at 8364b710e)
 
-## 2026-12-24 20:50 UTC · Job 8, F11: Auto Fades in every render
+## 2026-12-24 20:41 UTC · Job 8, F11: Auto Fades in every render
 
 **Branch:** `claude-work/sane-11-auto-fades-render` at `31e9b38e1`, from main at `8364b710e`. Two commits: the fix `524f157e6`, and a repair `31e9b38e1` after the first check.
 
