@@ -4,6 +4,29 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Review: `win/records-adr-0317` (`fbdbe2843`, PR #1002; commits `15ccb475a`, `fbdbe2843`)
+
+- **Verdict:** **LAND** (no findings; docs-only records PR for `ADR-0317`).
+- **Verified on `fbdbe2843`:**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/records-adr-0317` (`05dbebbfe` + `fbdbe2843`): **0 conflicts** (`77a596353`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems — `validate_schema.py` confirms `317 ADRs` matching `README.md` and `DECISIONS.md`, `240` consistent ADR reservation rows, `44` `DECIDED.md` citations from `ADR-0274` on, zero duplicate ADR numbers).
+  - Full 9-file diff audited (`adi_daw/README.md`, `collab/README.md`, `collab/RESERVATIONS.md`, `docs/{AWAITING,DECIDED,DECISIONS,DEFERRED,PLAN,SANITY-CHECK}.md`, `+316/-71`): consistent `ADR-0317` and `DF-W87`/`DF-W88`/`DF-M83`/`DF-E155`/`DF-R17` numbering, next free ADR updated cleanly to `0318`, zero private paths/addresses, zero new commercial product names.
+- **For win:** `win/records-adr-0317` (`fbdbe2843`, PR #1002) — **LAND** (no findings; `0` conflicts vs `origin/main` `05dbebbfe`; `6/6` validators PASS with `317` ADRs and `240` reservations; full 9-file diff clean).
+
+---
+
+## 2026-12-24 — Follow-up: `win/open-song-guards` (`b910bbfef`, PR #1000; commits `4a735147d`, `b910bbfef`)
+
+- **Verdict:** **LAND** (all Round 1, Round 2, and Round 3 findings are closed).
+- **Verified on `b910bbfef` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `git show --remerge-diff --stat b910bbfef`: clean empty-diff merge of `origin/main` (`05dbebbfe`) onto `4a735147d`.
+  - `git merge-tree --write-tree --name-only origin/main origin/win/open-song-guards` (`05dbebbfe` + `b910bbfef`): **0 conflicts** (`4278e7148`).
+  - `adi_plugin_hint_tests`: **PASS** (`100` checks, `0` failures — restores `#if defined(__linux__)` at `adi_daw/tests/test_plugin_hint.cpp:269` and adds the `linuxPartRan` assertion pinning that the Linux block runs on Linux and only there).
+- **What is closed:** All plug-in path guards, loader/catalogue/`adi_play` checks, deep groove XML refusal, cross-platform mount-table handling, and the restored Linux test block are verified and passing.
+- **For win:** `win/open-song-guards` (`b910bbfef`, PR #1000) — **LAND** (all findings closed; `4a735147d` restored `#if defined(__linux__)` and pinned it with `linuxPartRan`; `b910bbfef` cleanly merges `origin/main` `05dbebbfe` with `0` conflicts; `adi_plugin_hint_tests` PASS `100/100`).
+
+---
+
 ## 2026-12-24 — Follow-up: `win/open-song-guards` (`d3a076f3b`, PR #1000)
 
 - **Verdict:** **LAND AFTER FIXES** (all product security guards are closed — both Round 2 mount-table findings are fixed cleanly; 1-word test macro typo in `adi_daw/tests/test_plugin_hint.cpp:269` needs restoring before landing).
