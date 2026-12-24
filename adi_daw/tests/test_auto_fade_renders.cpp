@@ -4,7 +4,8 @@
 // song's Auto Fades set as the Auto Fades box commits them, then played, exported as the Export
 // page starts its render, frozen and bounced in place. Each must keep the fade in, the crossfade
 // and the fade out. Before the fix only playback had them: the file, the frozen track and the
-// bounced clip had hard edges and both clips at full level where they overlap.
+// bounced clip had hard edges and both clips at full level where they overlap. A track frozen without
+// Auto Fades shows stale once they are turned on, and its song still opens.
 #include "adi/audio/wav_file.hpp"
 #include "adi/auto_fades.hpp"
 #include "adi/engine/clip_playback.hpp"
@@ -14,6 +15,7 @@
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+#include "adi/ui/arrangement_geometry.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/export_choices.hpp"
 #include "adi/ui/project_document.hpp"
@@ -119,9 +121,18 @@ struct Song {
     }
 };
 
+// Equal-gain fade in, fade out and crossfade of 10 ms, as the Auto Fades box commits them.
+AutoFadeSettings songFades() {
+    AutoFadeSettings fades;
+    fades.fadeIn = fades.fadeOut = fades.crossfade = true;
+    fades.inMilliseconds = fades.outMilliseconds = kRampMs;
+    fades.law = AutoFadeLaw::EqualGain;
+    return fades;
+}
+
 // A new song with the program dropped twice on its audio track, at the start and a beat later, so the
-// clips overlap for half a second; and the song's Auto Fades on, as the Auto Fades box commits them.
-std::unique_ptr<Song> overlappingClips(const fs::path &folder, const std::string &name) {
+// clips overlap for half a second; and the song's Auto Fades on unless `fades` is false.
+std::unique_ptr<Song> overlappingClips(const fs::path &folder, const std::string &name, bool fades = true) {
     auto song = std::make_unique<Song>();
     song->path = folder / (name + ".adi");
     std::string error;
@@ -140,11 +151,8 @@ std::unique_ptr<Song> overlappingClips(const fs::path &folder, const std::string
     const auto overlap = song->doc().store().db().execAndGet(
         "SELECT COUNT(*) FROM clips WHERE track_id=" + std::to_string(kTrack)).getInt64();
     require(overlap == 2, "two clips on the audio track");
-    AutoFadeSettings fades;
-    fades.fadeIn = fades.fadeOut = fades.crossfade = true;
-    fades.inMilliseconds = fades.outMilliseconds = kRampMs;
-    fades.law = AutoFadeLaw::EqualGain;
-    require(song->doc().ops().submit(setAutoFades(std::nullopt, fades)).ok && song->doc().synchronise(),
+    require(!fades || (song->doc().ops().submit(setAutoFades(std::nullopt, songFades())).ok &&
+                       song->doc().synchronise()),
             "set the song's Auto Fades");
     song->tick();
     return song;
@@ -256,6 +264,68 @@ void bounceInPlace(const fs::path &folder) {
               std::to_string(overlapRatio) + " of one clip)");
     song->document->release();
 }
+// The frozen track as the Arrangement shows it: frozen, and whether its title says stale.
+bool shownStale(ui::ProjectDocument &doc) {
+    const auto current = doc.view().current();
+    const auto *track = current ? current->findTrack(kTrack) : nullptr;
+    require(track && track->frozen, "the track is frozen");
+    return track->freezeStale && ui::trackHeaderName(*track, 1).ends_with(" stale");
+}
+
+// A song frozen without Auto Fades, frozen again and closed.
+std::unique_ptr<Song> frozenWithoutFades(const fs::path &folder, const std::string &name) {
+    auto song = overlappingClips(folder, name, false);
+    song->doc().configureFreezeTail(0);
+    require(song->doc().freezeTrack(kTrack), "start Freeze: " + song->doc().error());
+    song->waitForTrackRender("Freeze the track");
+    check(!shownStale(song->doc()), name + ": a fresh freeze without Auto Fades is current");
+    return song;
+}
+
+// The song opened again, as File > Open does, with its frozen track shown stale; an export of that track
+// is refused by name until it is frozen again, and Unfreeze works.
+void reopenStale(const fs::path &path, const std::string &label) {
+    std::string error;
+    auto reopened = ui::ProjectDocument::open(path, false, {}, error);
+    check(reopened != nullptr, label + ": the song opens (" + error + ")");
+    if (!reopened) return;
+    reopened->prepare(kRate, kFrames);
+    check(shownStale(*reopened), label + ": after opening, the frozen track shows stale");
+    const std::array<render::Source, 1> sources{{{kTrack, engine::OfflineTap::PostFader}}};
+    const auto refusal = render::offlineAdmissionError(reopened->session().model(), sources);
+    check(refusal.find("stale freeze") != std::string::npos && refusal.find("Auto Fades") != std::string::npos,
+          label + ": an export of the track names the stale freeze and Auto Fades (" + refusal + ")");
+    check(reopened->unfreezeTrack(kTrack), label + ": Unfreeze the stale track: " + reopened->error());
+    reopened->release();
+}
+
+// Before this repair, a song saved by an earlier ADI with Auto Fades on and a frozen audio track could
+// not be opened, and turning Auto Fades on with a frozen track was refused. Both must keep the freeze and
+// show it stale, as a clip volume edit does.
+void staleFreeze(const fs::path &folder) {
+    // A song saved before renders had Auto Fades: its freeze left them out, as a freeze made with them
+    // off does, and the song's Auto Fades row was written while the track stayed frozen.
+    auto older = frozenWithoutFades(folder, "older");
+    const auto olderPath = older->path;
+    older->document->release();
+    older.reset();
+    {
+        SQLite::Database file(olderPath.string(), SQLite::OPEN_READWRITE);
+        file.exec("INSERT INTO auto_fade_settings VALUES(0,NULL,1,1,1,10.0,10.0,'equalGain')");
+    }
+    reopenStale(olderPath, "a song frozen before Auto Fades were rendered");
+
+    // The song's Auto Fades turned on in the Auto Fades box while the track is frozen.
+    auto song = frozenWithoutFades(folder, "turned-on");
+    const auto turnedOn = song->doc().ops().submit(setAutoFades(std::nullopt, songFades()));
+    check(turnedOn.ok && song->doc().synchronise(),
+          "the song's Auto Fades turn on with a frozen audio track (" + turnedOn.error + ")");
+    check(shownStale(song->doc()), "turning Auto Fades on shows the frozen track as stale");
+    const auto path = song->path;
+    song->document->release();
+    song.reset();
+    reopenStale(path, "Auto Fades turned on after Freeze");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -266,6 +336,7 @@ int main(int argc, char **argv) {
         if (only == "all" || only == "export") exportAudio(folder.path());
         if (only == "all" || only == "freeze") freezeTrack(folder.path());
         if (only == "all" || only == "bounce") bounceInPlace(folder.path());
+        if (only == "all" || only == "stale") staleFreeze(folder.path());
     } catch (const std::exception &error) {
         check(false, error.what());
     }

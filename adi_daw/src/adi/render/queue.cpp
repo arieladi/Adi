@@ -582,7 +582,8 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         if (std::binary_search(model.staleFrozenTracks.begin(), model.staleFrozenTracks.end(), track.id)) {
             if (!error.empty()) error.push_back('\n');
             error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
-            error += " has a stale freeze after editing clip volume. Unfreeze and freeze it again before rendering.";
+            error += " has a stale freeze after a change to clip volume or Auto Fades."
+                     " Unfreeze and freeze it again before rendering.";
             continue;
         }
         if (track.frozen) continue;

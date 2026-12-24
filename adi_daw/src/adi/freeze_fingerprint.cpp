@@ -432,11 +432,16 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     result.hash = hashSource(result.source);
     result.withoutVolumeHash = result.hash;
     auto &fingerprintRows = result.source.at("rows");
-    const auto isVolume = [](const Payload &row) { return row.at("table") == clip_volume::kTable; };
-    if (std::any_of(fingerprintRows.begin(), fingerprintRows.end(), isVolume)) {
+    // The baseline leaves out clip volume and Auto Fades. Renders made before either was
+    // fingerprinted hold neither, so a change to them only makes the freeze stale (F11).
+    const auto outsideBaseline = [](const Payload &row) {
+        return row.at("table") == clip_volume::kTable || row.at("table") == "auto_fade_settings";
+    };
+    if (std::any_of(fingerprintRows.begin(), fingerprintRows.end(), outsideBaseline)) {
         Payload withoutVolume = result.source;
         auto &baselineRows = withoutVolume.at("rows");
-        baselineRows.erase(std::remove_if(baselineRows.begin(), baselineRows.end(), isVolume), baselineRows.end());
+        baselineRows.erase(std::remove_if(baselineRows.begin(), baselineRows.end(), outsideBaseline),
+                           baselineRows.end());
         result.withoutVolumeHash = hashSource(withoutVolume);
     }
     return result;
@@ -459,8 +464,8 @@ CacheMatch cacheMatch(const Payload &render, const Fingerprint &source) {
     if (source.hash == captured)
         return CacheMatch::Current;
     const auto provenance = decodeIdentities(render);
-    // Prior renders recorded no clip volume, so their full hash already
-    // describes the exact baseline without that table.
+    // Prior renders recorded no clip volume and no Auto Fades, so their full
+    // hash already describes the exact baseline without those tables.
     const auto &baseline = provenance.is_array()
         ? captured : provenance.at("without_clip_volume").get_ref<const std::string &>();
     return source.withoutVolumeHash == baseline ? CacheMatch::VolumeStale : CacheMatch::SourceChanged;

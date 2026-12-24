@@ -1911,7 +1911,9 @@ off. Policy rows also store the two positive lengths in milliseconds and the
 gain law. Auto Fades alter Arrangement playback and every render (Export,
 Freeze, Bounce) alike, and leave clips untouched. A frozen track's source
 fingerprint holds the Auto Fades its audio clips play with when they fade
-anything, so changing them makes the freeze out of date.
+anything. Its baseline leaves them out, as it leaves clip volume out. So a
+change to them, or a freeze made before renders had them, keeps the freeze
+and marks it stale; offline renders refuse it until it is frozen again.
 
 The three tables are additive. The 1.24 migration adds them empty to an
 existing project, so no clip changes its sound, and a new project is created

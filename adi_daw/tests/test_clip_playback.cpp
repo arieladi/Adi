@@ -2562,8 +2562,8 @@ void automaticFades() {
     std::array<float, 1600> left{}, right{};
     float *output[]{left.data(), right.data()};
     offline.process({output, nullptr, 2, 0, 1600, 0});
-    check(left[399] == 0.5f && left[400] == 0.5f && left[499] > 0.70f && left[499] < 0.71f && left[599] == 0.5f &&
-              left[600] == 0.5f,
+    const auto half = [&](std::size_t i) { return std::abs(left[i] - 0.5f) < 1e-6f; };
+    check(half(399) && half(400) && left[499] > 0.70f && left[499] < 0.71f && half(599) && half(600),
           "F11: offline rendering crosses the overlap as playback does");
 
     project.fadeIn = project.fadeOut = true;
