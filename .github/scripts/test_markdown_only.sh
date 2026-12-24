@@ -112,6 +112,7 @@ mkdir -p "$work/flat/$docs"
 
 fails=0
 rows=0
+ROWS_AT_LEAST=47
 # row  LABEL  REPO  EVENT  PR_BASE_REF  GITHUB_BASE_REF  WANT
 # An empty base is written '-' and means unset.
 row() {
@@ -177,6 +178,54 @@ files "two documents"                false "$notes" "adi_daw/collab/log.$md"
 files "a document and a .cpp"        true  "$notes" adi_daw/src/a.cpp
 files "a document the code quotes"   true  "$docs/$input_doc"
 files "no file at all"               true  ""
+
+# Where a leg can read a document from, and how it can write the name (second
+# look of 23 December: single quotes, no quotes and five places were missed).
+# reader LABEL WANT FILE TEXT: FILE with TEXT, where @ stands for the document's
+# name. Each row has a document of its own, so no row answers for another.
+readers_repo="$work/readers"
+mkdir -p "$readers_repo/$docs"
+git -C "$readers_repo" init -q
+reader() {
+  local label=$1 want=$2 file=$3 name out
+  rows=$((rows + 1))
+  name="READER-$rows.$md"
+  mkdir -p "$readers_repo/$(dirname "$file")"
+  printf '%s\n' "${4//@/$name}" > "$readers_repo/$file"
+  git -C "$readers_repo" add -A
+  git -C "$readers_repo" commit -q -m "$rows"
+  out=$(cd "$readers_repo" && printf '%s\n' "$docs/$name" \
+          | bash "$script" --files HEAD 2>/dev/null) || out="exit $?"
+  if [ "$out" = "code=$want" ]; then
+    printf '  ok    named %s: %s\n' "$label" "$out"
+  else
+    printf '  FAIL  named %s: got %s, wanted code=%s\n' "$label" "${out:-nothing}" "$want"
+    fails=$((fails + 1))
+  fi
+}
+q='"'
+reader "in single quotes by a Python test"     true  adi_daw/tests/x.py        "open('@')"
+reader "in double quotes by a test"            true  adi_daw/tests/x.cpp       "open($q@$q);"
+reader "without quotes by a script"            true  adi_daw/tools/x.sh        "cat $docs/@"
+reader "without quotes, a comment after it"    true  adi_daw/tools/y.sh        "cat $docs/@ # the notes"
+reader "by the agent's tests"                  true  adi_daw/agent/tests/a.ts  "open($q@$q)"
+reader "by the packaging"                      true  adi_daw/packaging/p.sh    "cp ${q}docs/@$q x"
+reader "by the content's scripts"              true  adi_daw/content/c.py      "open('docs/@')"
+reader "by the drivers"                        true  adi_daw/drivers/d.ps1     "Get-Content docs/@"
+reader "by a step of ci.yml"                   true  .github/workflows/ci.yml  "        run: cat $docs/@"
+reader "by a step of ui.yml"                   true  .github/workflows/ui.yml  "        run: cat $docs/@"
+reader "by a workflow no leg belongs to"       false .github/workflows/other.yml "        run: cat $docs/@"
+reader "in a // comment only"                  false adi_daw/src/c.cpp         "    // the rule is in docs/@"
+reader "in a block comment only"               false adi_daw/src/d.cpp         " * see docs/@, section 2"
+reader "in a # comment only"                   false adi_daw/tools/z.py        "    # see docs/@"
+reader "in a comment of ci.yml only"           false .github/workflows/ci.yml  "      # see docs/@"
+reader "by a script, as a pattern with a star" true  adi_daw/tools/s.sh        "  */@) cat \$1 ;;"
+reader "by a longer name that ends in it"      true  adi_daw/tools/l.sh        "cat docs/OLD-@"
+reader "by nothing"                            false adi_daw/src/e.cpp         "int e;"
+if [ "$rows" -lt "$ROWS_AT_LEAST" ]; then
+  printf '  FAIL  only %d rows ran; there were %d on 23 December\n' "$rows" "$ROWS_AT_LEAST"
+  fails=$((fails + 1))
+fi
 
 printf '\n%s -- %d of %d row(s) wrong\n' "$([ $fails = 0 ] && echo PASS || echo FAILED)" "$fails" "$rows"
 [ "$fails" = 0 ]
