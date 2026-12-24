@@ -10,6 +10,7 @@ void Transport::locate(std::int64_t sample) noexcept {
     streamed_ = 0;
     firstWrap_ = -1;
     retimedLeadInWrap_ = -1;
+    forgetEdits();
     ++revision_;
 }
 void Transport::loop(std::int64_t begin, std::int64_t end, bool enabled) noexcept {
@@ -17,6 +18,7 @@ void Transport::loop(std::int64_t begin, std::int64_t end, bool enabled) noexcep
     streamed_ = 0;
     firstWrap_ = -1;
     retimedLeadInWrap_ = -1;
+    forgetEdits();
     begin_ = std::max<std::int64_t>(0, begin); end_ = end;
     loopEnabled_ = enabled && end_ > begin_;
 }
@@ -40,29 +42,71 @@ void Transport::retimeLoop(std::int64_t begin, std::int64_t end, bool enabled) n
                             std::numeric_limits<std::int64_t>::max() - streamed_);
     }
 }
+void Transport::editLoop(std::int64_t begin, std::int64_t end, bool enabled) noexcept {
+    if (!playing_) {
+        loop(begin, end, enabled);
+        return;
+    }
+    // SC-685: the playhead does not move, so the play revision and the stream stay. Laps
+    // already played stay readable for delayed readers: keep them, and forget only the laps
+    // before an older edit.
+    if (const auto played = laps(); played.looping && played.first >= 0 && played.first <= streamed_) {
+        if (hasPrior_) historyStart_ = eraStart_;
+        prior_ = played;
+        hasPrior_ = true;
+        eraStart_ = streamed_;
+    }
+    firstWrap_ = -1;
+    retimedLeadInWrap_ = -1;
+    begin_ = std::max<std::int64_t>(0, begin);
+    end_ = end;
+    loopEnabled_ = enabled && end_ > begin_;
+}
 std::int64_t Transport::delayedSample(std::int32_t offset,std::int32_t delay) const noexcept {
     const auto behind = static_cast<std::int64_t>(std::max(0, delay)) - std::max(0, offset);
-    if (behind > streamed_) return -1;
+    if (behind > streamed_ - historyStart_) return -1;
     return std::max<std::int64_t>(-1, sampleBehind(behind));
+}
+std::int32_t Transport::delayedContiguousFrames(std::int32_t offset, std::int32_t delay,
+                                                std::int32_t count) const noexcept {
+    const auto sample = delayedSample(offset, delay);
+    const auto behind = static_cast<std::int64_t>(std::max(0, delay)) - std::max(0, offset);
+    if (sample >= 0 && hasPrior_ && behind > streamed_ - eraStart_ && prior_.looping && sample < prior_.end) {
+        // In the laps before the edit, the next jump is their own wrap, if it comes before the edit.
+        const auto toEdit = behind - (streamed_ - eraStart_);
+        if (prior_.end - sample < toEdit)
+            return static_cast<std::int32_t>(std::min<std::int64_t>(count, prior_.end - sample));
+    }
+    return inputContiguousFrames(sample, count);
 }
 std::int64_t Transport::inputSample(std::int32_t offset, std::int32_t arrival) const noexcept {
     return sampleBehind(static_cast<std::int64_t>(arrival) - (playing_ ? offset : 0));
 }
+Transport::Laps Transport::laps() const noexcept {
+    return {sampleAt(0), begin_, end_, streamed_,
+            retimedLeadInWrap_ >= 0 ? retimedLeadInWrap_ : firstWrap_, looping()};
+}
+std::int64_t Transport::lapsBehind(const Laps& history, std::int64_t behind) noexcept {
+    const auto current = history.position;
+    const auto first = history.first;
+    if (!history.looping || first < 0 || first > history.streamed || current < history.begin)
+        return current - behind;
+
+    const auto sinceFirstWrap = history.streamed - first;
+    if (behind > sinceFirstWrap)
+        return history.end - (behind - sinceFirstWrap);
+    const auto length = history.end - history.begin;
+    const auto phase = current - history.begin;
+    const auto back = behind % length;
+    return history.begin + (phase >= back ? phase - back : length - (back - phase));
+}
 std::int64_t Transport::sampleBehind(std::int64_t behind) const noexcept {
     if (behind <= 0)
         return sampleAt(-behind);
-    const auto current = sampleAt(0);
-    const auto first = retimedLeadInWrap_ >= 0 ? retimedLeadInWrap_ : firstWrap_;
-    if (!looping() || first < 0 || first > streamed_ || current < begin_)
-        return current - behind;
-
-    const auto sinceFirstWrap = streamed_ - first;
-    if (behind > sinceFirstWrap)
-        return end_ - (behind - sinceFirstWrap);
-    const auto length = end_ - begin_;
-    const auto phase = current - begin_;
-    const auto back = behind % length;
-    return begin_ + (phase >= back ? phase - back : length - (back - phase));
+    // Before the last editLoop that followed a wrap, the laps of the loop as it was then.
+    if (hasPrior_ && behind > streamed_ - eraStart_)
+        return lapsBehind(prior_, behind - (streamed_ - eraStart_));
+    return lapsBehind(laps(), behind);
 }
 std::int32_t Transport::inputContiguousFrames(std::int64_t sample, std::int32_t count) const noexcept {
     if (!playing_ || !looping() || sample < end_ - count)
@@ -89,6 +133,7 @@ void Transport::countIn(std::int64_t frames) noexcept {
     streamed_ = 0;
     firstWrap_ = -1;
     retimedLeadInWrap_ = -1;
+    forgetEdits();
     ++revision_;
 }
 void Transport::advance(std::int32_t frames) noexcept {
@@ -102,6 +147,7 @@ void Transport::advance(std::int32_t frames) noexcept {
         streamed_ = 0;
         firstWrap_ = -1;
         retimedLeadInWrap_ = -1;
+        forgetEdits();
         ++revision_;
     }
     if (playing_ && frames > 0) {
