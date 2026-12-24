@@ -502,6 +502,8 @@ class DeviceChainStrip final : public juce::Component,
     bool hotSwapFocused();
     const DevicePanelData *comparisonTarget() const;
     bool compareFocused(DeviceCompare);
+    // A mapped knob still turning belongs to the side it was turned on, so it is written first.
+    bool settleAndCompare(const DevicePanelData &, DeviceCompare);
     static const char *compareLabel(bool bankB, DeviceCompare);
     bool deleteDevices(std::optional<std::int64_t> device = {});
     // The strip itself has focus when the insertion point after the last device is chosen.

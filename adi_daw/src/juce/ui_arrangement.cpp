@@ -4172,7 +4172,9 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
         menu.addItem(channel->kind == "audio" ? "Save as Default Audio Track" : "Save as Default MIDI Track",
                      static_cast<bool>(root.saveTrackDefault), false,
                      [safe = SafePointer<ArrangementView>(this), track] {
-                         if (safe && safe->root.saveTrackDefault) safe->root.saveTrackDefault(track);
+                         // The default takes a mapped knob's turn that has not rested yet.
+                         if (safe && safe->root.saveTrackDefault && safe->root.settleHeldEdits() && safe)
+                             safe->root.saveTrackDefault(track);
                      });
     }
     if (const auto *target = reader().findTrack(track); supportsTakeLanes(target)) {

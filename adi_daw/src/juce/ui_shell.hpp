@@ -1146,8 +1146,9 @@ class AdiRootComponent final : public juce::Component,
     bool armMidiMap(const AutomationTarget &);
     void remoteMidi(const std::string &port, int channel, int number, int value, bool note, double timeMs);
     void settleRemoteMidi();
-    // Before Undo, Redo, a restored step, a latch's way back or a tap's replaced step: a mapped knob still
-    // turning lands first, then the held parameter edits. False, with the reason said, when they could not.
+    // Before Undo, Redo, a restored step, a latch's way back, a tap's replaced step, Compare, and the save of
+    // a chain preset or a track default: a mapped knob still turning lands first, then the held parameter
+    // edits. False, with the reason said, when they could not.
     bool settleHeldEdits();
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);

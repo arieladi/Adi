@@ -3288,7 +3288,7 @@ juce::PopupMenu DevicePanelView::commands() {
                 if (!safe || safe->menuEpoch_ != epoch) return;
                 safe->endInteraction(Interaction::Menu);
                 if (safe && safe->canCompare() && safe->data->bankB == expected.bankB && safe->validTarget() && safe)
-                    safe->strip.compareDevice(expected, action);
+                    (void)safe->strip.settleAndCompare(expected, action);
             };
             m.addItem(std::move(item));
         }
@@ -3325,6 +3325,8 @@ juce::PopupMenu DevicePanelView::commands() {
                 if (command == ChainCommand::Info) {
                     safe->strip.root.editObjectInfo("chain", found->id);
                 } else if (command == ChainCommand::Save) {
+                    // The preset takes a mapped knob's turn that has not rested yet.
+                    if (!safe->strip.root.settleHeldEdits() || !safe) return;
                     if (auto save = safe->strip.saveChainPreset) save(expected, *found);
                 } else if (current.colors && found->color == chain.color) {
                     safe->strip.action("chain.setColor", {{"id", chain.id}, {"color", color < 0 ? Payload(nullptr) : Payload(color)}});
@@ -4361,9 +4363,12 @@ const DevicePanelData *DeviceChainStrip::comparisonTarget() const {
 bool DeviceChainStrip::compareFocused(DeviceCompare action) {
     if (const auto *target = comparisonTarget()) {
         const auto expected = *target;
-        return compareDevice(expected, action);
+        return settleAndCompare(expected, action);
     }
     return false;
+}
+bool DeviceChainStrip::settleAndCompare(const DevicePanelData &expected, DeviceCompare action) {
+    return root.settleHeldEdits() && compareDevice(expected, action);
 }
 bool DeviceChainStrip::hasHotSwapContext() const { return focusedHotSwapPanel() != nullptr; }
 bool DeviceChainStrip::hotSwapFocused() {

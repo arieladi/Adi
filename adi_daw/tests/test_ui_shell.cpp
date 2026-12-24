@@ -15573,6 +15573,158 @@ void midiDeviceLearn(const std::filesystem::path &dir) {
               History(doc->store()).head() != head && doc->ops().undo().ok && History(doc->store()).head() == head,
           "SC-59: with its view closed a device still receives one turn on the correct native parameter");
 }
+// Compare, a chain preset and a track default act at once, without the 250 ms a mapped knob rests before
+// its turn is written. The turn stays on the side it was made on, and the saved values are the heard ones.
+void midiTurnBeforeCompareAndSave(const std::filesystem::path &dir) {
+    constexpr auto uid = "org.adidaw.builtin.utility";
+    if (const auto *info = findBuiltin(uid); !info || !info->available) return;
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "midi-turn.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error), "SC-59: jump takeover for a held device turn");
+    AppCommands commands(prefs);
+    const auto path = dir / "midi-turn.adi";
+    const auto library = dir / "Turn Library";
+    auto doc = ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-59: a song for a held device turn");
+    if (!doc) return;
+    doc->store().db().exec(
+        "INSERT INTO device_chains(id,track_id) VALUES(70,4);"
+        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(80,70,1,'FX',1,'audio_effect');"
+        "INSERT INTO device_chains(id,parent_device_id,name) VALUES(71,80,'Wet');"
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype,version) VALUES"
+        "(90,'internal','org.adidaw.builtin.utility','Utility','effect','2');"
+        "INSERT INTO devices(id,chain_id,plugin_ref_id,ord,name) VALUES(79,70,90,0,'Plain'),(81,71,90,0,'Inside');");
+    doc.reset();
+    doc = ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-59: reopen the song with a device and a rack");
+    if (!doc) return;
+    doc->devicePresetLibrary = [library] { return library; };
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "midi-turn");
+    root.attachTrackRendering(*doc); // the rack menu lists its chains
+    UiPeerRoot host;
+    host.setSize(1600, 1000);
+    host.addAndMakeVisible(root);
+    host.setVisible(true);
+    host.addToDesktop(0);
+    root.devices.parameterDemand = [&](const void *consumer, const std::vector<std::int64_t> &ids) {
+        doc->setParameterDemand(consumer, ids);
+    };
+    root.devices.publication = [&] { return doc->parameterFeed().current(); };
+    root.devices.gesture = [&](std::int64_t device, const std::string &parameter, engine::ParamEventKind kind, double value) {
+        return doc->parameterGesture(device, parameter, kind, value);
+    };
+    root.devices.compareDevice = [&](const DevicePanelData &target, DeviceCompare action) {
+        return doc->compareDevice(target, action);
+    };
+    const auto head = [&] { return History(doc->store()).head(); };
+    std::filesystem::path saved;
+    auto beforeTurn = head();
+    bool turnWritten = false;
+    root.devices.saveChainPreset = [&](const DevicePanelData &rack, const rows::DeviceChain &chain) {
+        turnWritten = head() != beforeTurn;
+        (void)doc->saveChainPreset(rack, chain.id, library, "Turned", saved);
+    };
+    bool savedTrack = false;
+    root.saveTrackDefault = [&](std::int64_t track) { savedTrack = doc->saveTrackDefault(track); };
+    root.settleEdits = [&] { return doc->settleParameters(); };
+    root.setSize(1200, 800);
+    root.arrangement.geometry.selection.track = 4;
+    root.setDetailViews(false, true);
+    std::int64_t now = 0;
+    const auto refresh = [&] {
+        doc->tick(now += 1000);
+        root.frame();
+    };
+    const void *probe = &now;
+    doc->setParameterDemand(probe, {79});
+    refresh();
+    std::optional<AutomationTarget> knob;
+    const auto published = doc->parameterFeed().current();
+    for (const auto &device : *published)
+        for (const auto &parameter : device.declarations())
+            if (auto target = deviceTarget(device, parameter);
+                !knob && device.id == 79 && target && !target->stepped && parameter.modifiable)
+                knob = std::move(target);
+    check(knob.has_value(), "SC-59: the device publishes an assignable continuous control");
+    if (!knob) return;
+    const auto input = [&](int raw) {
+        root.remoteMidi("Keys", 1, 50, raw, false, juce::Time::getMillisecondCounterHiRes());
+    };
+    check(root.armMidiMap(*knob), "SC-59: arm a device control");
+    input(50);
+    root.toggleMidiMap();
+    const auto value = [&] { return root.automationCurrent(*knob); };
+    const auto is = [&](int raw) { return std::abs(value() - raw / 127.) < .001; };
+    // A turn that is heard but not yet written.
+    const auto turn = [&](int raw) {
+        beforeTurn = head();
+        input(raw - 5);
+        input(raw);
+        check(head() == beforeTurn, "SC-59: a mapped device knob still turning is not yet written");
+    };
+    const auto panel = [&](std::int64_t device) -> DevicePanelView * {
+        for (const auto &shown : root.devices.panels)
+            if (shown->id == device) return shown.get();
+        return nullptr;
+    };
+    const auto press = [](const juce::PopupMenu &menu, const char *text) {
+        for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();) {
+            const auto item = it.getItem();
+            if (item.text.startsWith(text) && item.action) {
+                item.action();
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto sideB = [&](std::int64_t device) { return panel(device) && panel(device)->title.getButtonText().endsWith("(B)"); };
+    if (!panel(79) || !panel(80)) {
+        check(false, "SC-59: show the device and the rack");
+        return;
+    }
+    const double original = value();
+    const auto start = head();
+    turn(110);
+    check(press(panel(79)->commands(), "Compare: Switch to B"), "SC-298: Compare in the device's menu");
+    refresh();
+    check(sideB(79), "SC-298: the menu switches to B with a mapped knob in mid-turn");
+    // The key, in mid-turn on B.
+    commands.activate(root);
+    turn(20);
+    panel(79)->grabKeyboardFocus();
+    check(commands.key(juce::KeyPress('p'), root, false), "SC-298: P with a mapped knob in mid-turn");
+    refresh();
+    check(!sideB(79) && is(110), "SC-298: A keeps the turn the menu's Compare came upon");
+    panel(79)->grabKeyboardFocus();
+    check(commands.key(juce::KeyPress('p'), root, false), "SC-298: P goes back to B");
+    refresh();
+    check(sideB(79) && is(20), "SC-298: B keeps the turn the key's Compare came upon");
+    // Back through the two switches, the turn on B, the first switch: the turn on A is a step of its own.
+    int steps = 0;
+    while (head() != start && steps < 8 && root.command(AppCommands::Undo)) {
+        ++steps;
+        refresh();
+        if (steps == 4) check(!sideB(79) && is(110), "SC-298: Undo of the first Compare is back at the turn on A");
+    }
+    check(steps == 5 && head() == start && std::abs(value() - original) < .001,
+          "SC-298: Undo takes back both turns and all three Compares, one step each");
+    commands.detach(root);
+
+    turn(100);
+    check(press(panel(80)->commands(), "Save Preset") && !saved.empty() && turnWritten,
+          "SC-308: a chain preset saves at the first press, after a mapped knob's turn is written");
+    refresh();
+    turn(90);
+    root.arrangement.geometry.selection.track = 4;
+    check(press(root.arrangement.contextMenuItems(true), "Save as Default Audio Track") && savedTrack,
+          "SC-281: a track default saves at the first press with a mapped knob in mid-turn");
+    if (savedTrack) {
+        const auto chain = preset::readTrackDefault(library, false);
+        check(chain && chain->size() == 2 &&
+                  std::abs(chain->front().preset.parameters.at(knob->nativeParamId) - 90 / 127.) < .001,
+              "SC-281: the track default holds the value heard at the press");
+    }
+}
 #endif
 // SC-59 review findings: an absolute knob's first message can be 1, 65 or 127, and one
 // controller can move two mapped parameters at once.
@@ -15918,6 +16070,7 @@ void midiLearnModes(const std::filesystem::path &dir) {
 void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     midiDeviceLearn(dir);
+    midiTurnBeforeCompareAndSave(dir);
 #endif
     midiLearnModes(dir);
     std::string error;

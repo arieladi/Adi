@@ -4147,6 +4147,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     }
                     std::filesystem::path saved;
                     const auto name = dialog.getTextEditorContents("name").trim().toStdString();
+                    // A mapped knob can turn while the name is typed.
+                    if (chain && !root_->settleHeldEdits()) return;
                     const auto ok = chain ? document_->saveChainPreset(target, chain->id, library, name, saved)
                                           : document_->saveDevicePreset(target, library, name, saved);
                     if (!ok) {
