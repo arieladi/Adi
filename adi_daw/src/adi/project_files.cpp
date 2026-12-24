@@ -286,15 +286,18 @@ struct UntitledMedia {
 };
 // Relocation changes path representation, not the media's hash/identity. Apply
 // the same transform to captured import/relink payloads on every history branch.
+// A file that is there with other content (another program changed it) keeps its
+// place and its stored hash, and goes into `changed`; the save names it (SC-678).
 bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFolder,
                  const std::string& original,const std::string& expectedHash,
-                 UntitledMedia* untitled=nullptr) {
+                 UntitledMedia* untitled=nullptr,std::set<std::string>* changed=nullptr) {
     if(oldFolder==newFolder)return false;
     auto before=paths;
     const bool oldIsNetwork = media::isProjectNetworkLocation(oldFolder);
     fs::path primary;
     bool relIsExternal = false;
     bool mismatched = false;
+    fs::path changedFile;
     std::error_code ec;
     const auto matchesHash = [&](const fs::path& file) {
         const auto h = media::blake3File(file);
@@ -319,7 +322,7 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
             primary = relCand;
         } else if(fs::exists(relCand, ec) && !ec) {
             if(matchesHash(relCand)) primary = relCand;
-            else mismatched = true;
+            else { mismatched = true; changedFile = relCand; }
         }
     }
     fs::path safeBasename;
@@ -352,14 +355,16 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
             if(primary.empty() || !fs::exists(primary,ec)) {
                 if(fs::exists(hint,ec) && !ec) {
                     if(matchesHash(hint)) primary=hint;
-                    else mismatched = true;
+                    else { mismatched = true; if(changedFile.empty()) changedFile = hint; }
                 } else if(!ec && primary.empty() && !mismatched) {
                     primary=hint;
                 }
             }
         }
-        if(primary.empty() && mismatched)
-            throw std::runtime_error("media hash mismatch during rebase");
+        if(primary.empty() && mismatched) {
+            primary = changedFile;
+            if(changed) changed->insert(media::pathUtf8(changedFile));
+        }
         if(primary.empty() && !safeBasename.empty())primary=oldFolder/"audio"/safeBasename;
     }
     if(!primary.empty()) {
@@ -457,14 +462,17 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
         }
     }
 }
-void rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
-                   UntitledMedia* untitled, std::stop_token stop) {
-    if(oldFolder==newFolder)return;
+// The changed files it kept, by path.
+std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
+                                    UntitledMedia* untitled, std::stop_token stop) {
+    std::set<std::string> changed;
+    if(oldFolder==newFolder)return changed;
     SQLite::Transaction transaction(db);
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
-        return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled);
+        return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
     },true,stop);
     transaction.commit();
+    return changed;
 }
 // Only the private stage is writable here. A shared project is a new identity
 // so it cannot pick up this computer's existing project/server authorization.
@@ -1150,9 +1158,10 @@ std::map<std::int64_t, MediaLink> mediaLinks(SQLite::Database& database) {
 
 // The places rebasePaths accepts: project-local relative paths, audio/ fallback,
 // or hash-verified legacy "..", absolute, and same-share network paths.
-bool mediaLinkReaches(const fs::path& folder, const MediaLink& link) {
+// `byHash`: only a file with the content the song took in counts.
+bool mediaLinkReaches(const fs::path& folder, const MediaLink& link, bool byHash = false) {
     std::error_code error;
-    const bool folderIsNetwork = media::isProjectNetworkLocation(folder);
+    const bool checkHash = byHash || media::isProjectNetworkLocation(folder);
     const auto matchesHash = [&](const fs::path& file) {
         const auto h = media::blake3File(file);
         return h && h.hex == link.hash;
@@ -1168,7 +1177,7 @@ bool mediaLinkReaches(const fs::path& folder, const MediaLink& link) {
         std::string pathErr;
         if (media::pathAllowedFromProject(folder, cand, relRaw, pathErr) &&
             fs::is_regular_file(cand, error) && !error &&
-            ((!isExternal && !folderIsNetwork) || matchesHash(cand)))
+            ((!isExternal && !checkHash) || matchesHash(cand)))
             return true;
     }
     if (!link.name.empty()) {
@@ -1180,7 +1189,7 @@ bool mediaLinkReaches(const fs::path& folder, const MediaLink& link) {
             std::string pathErr;
             if (media::pathAllowedFromProject(folder, cand, media::pathUtf8(cand), pathErr) &&
                 fs::is_regular_file(cand, error) && !error &&
-                (!folderIsNetwork || matchesHash(cand)))
+                (!checkHash || matchesHash(cand)))
                 return true;
         }
     }
@@ -1205,8 +1214,11 @@ void verifyBackupMedia(SQLite::Database& copy, const fs::path& sourceFolder, con
         checkSaveCancellation(stop);
         if (!mediaLinkReaches(sourceFolder, link)) continue;
         const auto found = copied.find(id);
-        if (found == copied.end() || !mediaLinkReaches(copyFolder, found->second))
-            throw std::runtime_error(what + " cannot reach the audio file " + link.name);
+        if (found != copied.end() && mediaLinkReaches(copyFolder, found->second)) continue;
+        // A sample another program changed is reached by the song only by its place; the copy
+        // finds files by their hash, so it cannot. That is not the copy's fault (SC-678).
+        if (found != copied.end() && !mediaLinkReaches(sourceFolder, link, true)) continue;
+        throw std::runtime_error(what + " cannot reach the audio file " + link.name);
     }
 }
 
@@ -1607,6 +1619,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                                 previous ? &previous->publishedMedia : nullptr);
         const bool recovering = major == kSchemaMajor && pending && pending->data_->recoveringBackup;
         bool backupImage = false;
+        std::set<std::string> changedMedia;
         {
             auto database = std::make_unique<SQLite::Database>(media::pathUtf8(staged),
                 SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
@@ -1654,8 +1667,8 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             // /private/var) and ".." climbs physical parents, so a path made
             // relative to fs::absolute()'s spelling climbs the wrong distance.
             if (major == kSchemaMajor) {
-                rebaseHistory(destination, sourceFolder, media::projectFolder(destination).parent_path(),
-                              mediaToMove ? &*mediaToMove : nullptr, stop);
+                changedMedia = rebaseHistory(destination, sourceFolder, media::projectFolder(destination).parent_path(),
+                                             mediaToMove ? &*mediaToMove : nullptr, stop);
                 // Save As, a sharing copy and a session fork yield ordinary projects.
                 if (pending && pending->data_->backup)
                     stampBackupImage(destination, *pending->data_->backup);
@@ -1734,6 +1747,14 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         auto warning=major==kSchemaMajor?std::string{}:std::string("newer schema copied verbatim; media paths were not relocated");
         warning=joinedWarning(std::move(warning),result.warning);
         if(!result.durabilityConfirmed && result.warning.empty())warning=joinedWarning(std::move(warning),"file published; durability could not be confirmed");
+        // A save names a changed sample. A timed backup does not: a warning there would stop
+        // the schedule's success and the rotation of old backups, every ten minutes.
+        if(!changedMedia.empty() && !backupImage) {
+            std::string files;
+            for(const auto& file:changedMedia) files += (files.empty() ? "" : ", ") + file;
+            warning=joinedWarning(std::move(warning),
+                "another program changed an audio file the song uses, and the song still points to it: "+files);
+        }
         CopyState copied{true,{},std::move(warning),result.identity};
         copied.digest=std::move(result.digest);
         copied.durable=result.durabilityConfirmed && (!mediaToMove || mediaToMove->durable);

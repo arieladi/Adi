@@ -19,6 +19,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/project_backup.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/settings/store.hpp"
@@ -11409,6 +11410,119 @@ void cancelledRepeatOfAFirstSave(const std::filesystem::path &dir) {
           "cancelled repeat: the unnamed project stays active and still reaches its sample");
 }
 
+// SC-678 (F2 of the whole-application check): a sample used where it lies, then changed by another
+// program (a tag edit is enough). Live 12 saves the set. ADI refused the first save, Save As, Save a
+// Copy and every timed backup with "media hash mismatch during rebase", naming no file. A changed
+// sample inside the song folder stopped the timed backups too. They save now; a save names the file.
+void changedSampleStillSaves(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using SaveKind = ui::ProjectDocument::SaveKind;
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    using namespace std::chrono_literals;
+    const auto staging = dir / "Untitled";
+    const auto outside = dir / "Library" / "beat.wav";
+    for (const auto &folder : {staging, outside.parent_path(), dir / "Song", dir / "Other" / "Samples"})
+        fs::create_directories(folder);
+    const auto writeWav = [](const fs::path &path, float level) {
+        std::array<float, 480> samples{};
+        samples.fill(level);
+        audio::WavWriter writer(path, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    };
+    // Another program re-tags the file: a few bytes at its end.
+    const auto retag = [](const fs::path &path) {
+        std::ofstream tag(path, std::ios::binary | std::ios::app);
+        tag << "LIST";
+        return tag.good();
+    };
+    writeWav(outside, 0.25f);
+    std::string error;
+    auto doc = ui::ProjectDocument::open(staging / "Untitled.adi", true, {}, error);
+    check(doc != nullptr, "SC-678: open an unnamed song");
+    if (!doc)
+        return;
+    const auto place = [&](const fs::path &file, std::int64_t at) {
+        ui::AudioImport import;
+        if (!doc->prepareImport(media::pathUtf8(file), 1'700'000'000'000'000, import))
+            return false;
+        auto drop = ui::dropAudio(*doc->view().current(), 4, at, media::pathUtf8(file.stem()), import);
+        return drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise();
+    };
+    check(place(outside, 0), "SC-678: the song plays a sample from outside its folder, where it lies");
+    const auto hash = doc->store().db().execAndGet("SELECT hash_blake3 FROM media_files").getString();
+    check(retag(outside), "SC-678: another program changes the sample");
+    // The window's save: startSave, then advanceSave on each tick until it ends.
+    const auto save = [&](const fs::path &path, SaveKind kind) {
+        std::optional<Phase> phase;
+        if (doc->startSave(path, kind)) {
+            const auto deadline = std::chrono::steady_clock::now() + 60s;
+            while (const auto progress = doc->saveProgress()) {
+                phase = progress->phase;
+                if (*phase == Phase::succeeded || *phase == Phase::cancelled || *phase == Phase::failed ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    break;
+                std::this_thread::sleep_for(1ms);
+                doc->advanceSave();
+            }
+        }
+        const bool saved = phase == Phase::succeeded;
+        const std::string said = saved ? doc->warning() : doc->error();
+        doc->clearSave();
+        std::printf("SC-678: %s said '%s'\n", media::pathUtf8(path.filename()).c_str(), said.c_str());
+        return std::pair{saved, said};
+    };
+    const auto namesTheFile = [](const std::string &said) {
+        return said.find("changed") != std::string::npos && said.find("beat.wav") != std::string::npos;
+    };
+    const auto named = dir / "Song" / "Song.adi";
+    const auto [firstSaved, firstSaid] = save(named, SaveKind::firstSave);
+    check(firstSaved && fs::exists(named), "SC-678: the first save saves the song");
+    check(namesTheFile(firstSaid), "SC-678: the first save says which sample changed");
+    // The song still points at the file where it lies, under the hash it was taken in with.
+    {
+        StoreError opened{};
+        auto copy = Store::open(named, opened, true);
+        bool same = false;
+        if (copy) {
+            SQLite::Statement row(copy->db(), "SELECT rel_path,abs_path_hint,hash_blake3 FROM media_files");
+            if (row.executeStep()) {
+                const auto stored = row.getColumn(0).isNull()
+                                        ? media::pathFromUtf8(row.getColumn(1).getString())
+                                        : named.parent_path() / media::pathFromUtf8(row.getColumn(0).getString());
+                std::error_code ignored;
+                same = fs::equivalent(stored, outside, ignored) && row.getColumn(2).getString() == hash;
+            }
+        }
+        check(same, "SC-678: the saved song keeps the sample's place and its hash");
+    }
+    const auto [copySaved, copySaid] = save(dir / "Copy.adi", SaveKind::copy);
+    check(copySaved && namesTheFile(copySaid), "SC-678: Save a Copy saves and names the changed sample");
+    const auto other = dir / "Other" / "Other.adi";
+    const auto [asSaved, asSaid] = save(other, SaveKind::as);
+    check(asSaved && namesTheFile(asSaid), "SC-678: Save As saves and names the changed sample");
+    // The timed backup, as the window runs it: prepare on this thread, write on a worker.
+    const auto timedBackup = [&](std::int64_t created) {
+        backup::Job job;
+        const auto pinned = backup::prepare(doc->store(), created, job);
+        if (!pinned.ok)
+            return pinned;
+        return backup::write(job).file;
+    };
+    const auto first = timedBackup(1'700'000'000'000'000);
+    std::printf("SC-678: the backup said '%s'\n", (first.ok ? first.warning : first.error).c_str());
+    // No warning: one would stop the schedule's success and the rotation of old backups.
+    check(first.ok && first.warning.empty(), "SC-678: the timed backup is saved with a changed outside sample");
+    // A changed sample inside the song folder.
+    const auto inside = other.parent_path() / "Samples" / "kick.wav";
+    writeWav(inside, 0.5f);
+    check(place(inside, 4 * 960) && doc->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
+              retag(inside),
+          "SC-678: a second sample, inside the song folder, is changed");
+    const auto second = timedBackup(1'700'000'060'000'000);
+    std::printf("SC-678: the backup said '%s'\n", (second.ok ? second.warning : second.error).c_str());
+    check(second.ok && second.warning.empty(), "SC-678: the timed backup is saved with a changed inside sample");
+}
+
 void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     using SaveKind = ui::ProjectDocument::SaveKind;
@@ -11920,6 +12034,12 @@ int main(int argc, char **argv) {
         manyTrackMemory(memoryDir.path());
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--changed-sample-save-only") {
+        test::TempDirectory changedSampleDir("ui_document", "changed-sample");
+        changedSampleStillSaves(changedSampleDir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--large-project-save-only") {
         test::TempDirectory saveDir("ui_document", "large-project-save");
         largeProjectSaveResponse(saveDir.path());
@@ -12063,6 +12183,8 @@ int main(int argc, char **argv) {
         saveWhileTheWindowIsUsed(saveInUseDir.path());
         test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");
         cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
+        test::TempDirectory changedSampleDir("ui_document", "changed-sample");
+        changedSampleStillSaves(changedSampleDir.path());
         test::TempDirectory newerDir("ui_document", "newer-project");
         newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
