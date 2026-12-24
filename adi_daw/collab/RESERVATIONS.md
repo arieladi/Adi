@@ -68,17 +68,17 @@ The reservation table stays in `collab/README.md` ("Reserved ADR numbers"), wher
 `tools/validate_schema.py` reads it. #210, win's earlier fix that makes check 8 catch stray and missing
 rows, is kept open and folded into this work.
 
-Next free: **ADR-0317** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 2 December, ADR-0281 on 3 December, ADR-0282, ADR-0283 and ADR-0284 on 6 December, ADR-0285 on 9 December, ADR-0286 to ADR-0289 on 14 December, ADR-0290 on 16 December, ADR-0291 to ADR-0295 on 18 December, ADR-0296 to ADR-0316 on 23 December for the rulings of 18 to 23 December). The three proposals of 14 December for SC-562, SC-607 and SC-628 each named ADR-0286; they became ADR-0286, ADR-0287 and ADR-0288.
+Next free: **ADR-0318** (ADR-0278 and ADR-0279 used on 30 November, ADR-0280 on 2 December, ADR-0281 on 3 December, ADR-0282, ADR-0283 and ADR-0284 on 6 December, ADR-0285 on 9 December, ADR-0286 to ADR-0289 on 14 December, ADR-0290 on 16 December, ADR-0291 to ADR-0295 on 18 December, ADR-0296 to ADR-0317 on 23 December for the rulings of 18 to 23 December). The three proposals of 14 December for SC-562, SC-607 and SC-628 each named ADR-0286; they became ADR-0286, ADR-0287 and ADR-0288.
 
 ## Register ids (`docs/DEFERRED.md`)
 
 | Prefix | Section | Who numbers in it | Last used | Next free |
 |---|---|---|---|---|
 | DF-C | Control | the control seat, through win | DF-C14 | DF-C15 |
-| DF-M | Mix View | the Mix View seat, through win | DF-M82 | DF-M83 |
-| DF-W | Window | the window lane and win | DF-W86 | DF-W87 |
-| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E154 | DF-E155 |
-| DF-R | Repository | win | DF-R16 | DF-R17 |
+| DF-M | Mix View | the Mix View seat, through win | DF-M83 | DF-M84 |
+| DF-W | Window | the window lane and win | DF-W88 | DF-W89 |
+| DF-E | Engine | the engine seat, engine-win and the devices lane; the row's owner column says which | DF-E155 | DF-E156 |
+| DF-R | Repository | win | DF-R17 | DF-R18 |
 
 Three seats share DF-E, so each DF-E id is reserved here first.
 
