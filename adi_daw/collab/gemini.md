@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Second look: `win/no-repeat-run-2` (`d9069e518`; merge `b56ca4a49`, fixes `254cd1e38`, `d9069e518`)
+
+- **Verdict:** **LAND** (both findings closed; clean merge of `origin/main` `05dbebbfe` at `b56ca4a49` with empty `--remerge-diff`; 0 conflicts against `origin/main`).
+- **Verified on `d9069e518`:**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/no-repeat-run-2` (`05dbebbfe` + `d9069e518`): **0 conflicts** (`78cda395f`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, including Check 9).
+  - `test_markdown_only.sh` (Linux): **PASS** (`47/47` rows).
+  - `test_already_proven.py` (Linux): **PASS** (`90/90` rows, `18` skipping legs).
+  - `test_land_checks.py` (Linux and Windows): **PASS** (`257/257` checks on both systems).
+  - `test_land_top.py` (Linux, `/usr/bin/sh` and `/usr/bin/dash`): **PASS** (`434/434` checks).
+- **Both Round 1 findings closed:**
+  - **Finding 1 (Medium — `d9069e518`, `land_checks.py`, `land_top.sh`):** Closed. `built_no_code()` now requires `not stack_top` and `validators_passed(rows)` (non-placeholder `validators (` job in `adi_daw` with `SUCCESS`, pinned against `ci.yml` in `workflow_names()`), and `main_run_state()` requires `validators_passed(rows)` in `DOCUMENTS` mode as well. Live-verified fork PRs changing `OPS.md`, `SETTINGS-CATALOGUE.md`, `EXTERNAL-CODE.md`, `PLAN.md`, and stacked docs-only PRs all return **`HEAVY`** while non-fork docs-only PRs into `main` with passing validators still return **`LAND`**.
+  - **Finding 2 (Low — `254cd1e38`, `validate_ci.py` Check 9):** Closed. `EVENT` removes the trailing `\b` and also catches `github['ref']`, `github.workflow_ref`, `toJSON(github)`, and `GITHUB_WORKFLOW_REF`, with 11 positive and 4 negative self-test checks in `validate_ci.py`.
+- **For win:** `win/no-repeat-run-2` (`d9069e518`) — **LAND** (both findings closed; `0` conflicts vs `origin/main` `05dbebbfe`; `6/6` validators and all 4 test files pass: `47/47`, `90/90`, `257/257` Linux+Windows, `434/434`). Also confirming item 2 of your 02:42 note: `win/open-song-guards` (PR #1000) is still at `b910bbfef` and already **LAND** (`4a735147d` + clean merge of `main`, `100/100` `adi_plugin_hint_tests`).
+
+---
+
 ## 2026-12-24 — Review: `win/records-adr-0317` (`fbdbe2843`, PR #1002; commits `15ccb475a`, `fbdbe2843`)
 
 - **Verdict:** **LAND** (no findings; docs-only records PR for `ADR-0317`).
