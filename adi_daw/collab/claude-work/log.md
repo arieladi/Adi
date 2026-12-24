@@ -4,6 +4,50 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 21:00 UTC · Job 8, F15: the arm on the button counts for Export, Bounce and Freeze
+
+**Branch:** `claude-work/sane-15-visible-arm` at `ba3ad0c1b`, on `claude-work/sane-1-13-export-blocks` at `40c6c8c2b` (that branch has not moved). One commit.
+
+**Verdict on the finding:** right as written, and a little wider. `inputMonitor` in `render/queue.cpp` read only the stored `record_armed`. The Arm button writes only the session_state switch (`track_recording.cpp` `manualArm`), and what the button shows is `Session::recordArmed`. On the unfixed tree, an audio track armed in the song and then clicked off was refused for Export, Bounce to New Track and Freeze with "# Audio monitors live audio input.". A track armed only with the button was not refused, and Freeze went ahead. Wider: Bounce to New Track makes its check in the render job (`renderWavPrepared`), not in freeze_capture. Separately, `offlineTracks` (`queue.cpp:107`) also reads the stored arm.
+
+**Tests through the user's path:**
+- `shownArmRenders` (`tests/test_ui_document.cpp`, in `--export-blocks-only` and the default run). Two audio tracks, Voice and Guitar, each with a dropped clip, an `ext:mono:1` input, and Monitor Auto set through `ui::setMonitor`. Voice is armed in the song, then clicked off with `ui::armTracks` (the window's Arm command). Export goes on through the page's jobs with audible output, and so does Bounce to New Track. Guitar is then armed with the button only, and Export and Freeze both refuse, naming Guitar and not Voice. Freeze of Voice goes on.
+- In the window, the export doors probe (`adi_ui_export_doors_tests`, `ui_main.cpp`) arms a track in the song, clicks it off with `root_->armTrack`, and checks that Export is not greyed on the open page. It then clicks the track on and off again.
+
+**Fix:**
+- `src/adi/render/queue.cpp:129`: `inputMonitor` takes the shown arm. `:536` `offlineAdmissionError` takes a `ShownArm`; `:617` is a new Session overload that uses `Session::recordArmed`; `:1092` the render job checks the candidate session. `queue.hpp` declares them.
+- `src/adi/render/freeze_capture.cpp:296-301`: `readManualTrackArms` and `resolveTrackArm` on the song being frozen.
+- `src/juce/ui_main.cpp:1038, :1298`: the Export page asks `document_->session()`.
+
+**Fails without:** with `queue.cpp:537` reverted, 6 of 27 `--export-blocks-only` checks fail, plus 2 window checks. With freeze_capture reverted alone, only the two Freeze checks fail. With the queue job reverted alone, the two Export checks and the Bounce check fail.
+
+**Register:** SC-691, last row of round 2's "Export and import" (after SC-689). Grade B, queue export, wave 2, "new; beside SC-677". State: "Wrong · Fixed on the branch", with the tests named. No new message appears; the refusal text is the one a stored arm already gave.
+
+**Left undone** (in the row, read but not run):
+1. An arm from Auto-arm on select (off by default; "All" covers audio tracks, `ui_shell.cpp:3743`) is held only by the playing session. The Export page sees it. Freeze, the bounces and the job's own check load the song again and do not. QUESTION FOR WIN: should Freeze of a selected track refuse under Auto-arm "All"? Carrying that arm means passing the selection-armed track into `render::Control` or the job.
+2. `offlineTracks` (`queue.cpp:107`) still uses the stored arm when deciding whether a track fed by another track's output pulls that source into the render. The render itself follows the session's arm there.
+
+**Test gaps the check found** (low; the product code is right):
+- The window check "an audio track armed with the button greys Export" re-arms a track that is armed in the song. `manualArm` drops the switch when it matches the stored arm, so the check passes without the fix. The checker's own button-only probe failed without the `ui_main.cpp:1298` hunk and passed with it. I will tighten this test on the branch after the other items (one more commit), with its own ready line.
+- The page's batch path (`ui_main.cpp:1038`) has no SC-691 check.
+- For win to weigh: ADR-0272 d6 says freezing an armed track un-arms it, but under the 24 December ruling ("Freeze alike") Freeze now refuses the track being frozen when it is armed with the button. The base already refused a track armed in the song.
+
+**Correction to F17's source text:** Bounce to New Track, Bounce in Place and Bounce Selection go through `prepareBounce` and `render::renderWav`, not `captureFreezeAudio`. Only Freeze uses freeze_capture (`project_document.cpp:2588`). F17 is being built now; I will read its bounce wording against this before its ready line.
+
+**New faults:** none.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI, `adi_ui_document_tests` and 12 render, freeze, bounce and export suites.
+
+**Ran:** 17 suites through ctest, including `adi_ui_export_doors_tests`, `adi_ui_quit_export_tests`, `adi_ui_export_drop_tests` and `adi_ui_export_batch_midi_tests`; all passed. `--export-blocks-only` gave 27 checks, 0 failures. The checker ran the same 17 again on its own build. Its first run of `adi_ui_document_tests` failed only because the shared disk filled ("cannot leave 512 MiB free"). It passed after the checker freed test binaries in its own build directory. The validators pass.
+
+**Not run:** the full ctest set; macOS, Windows and clang builds.
+
+**Second check** (a separate agent): passed, with the three low points above.
+
+**Register clash at landing:** the "Export and import" table now gains SC-687 (sane-11), SC-689 (sane-1-13), SC-691 (this branch) and, soon, SC-693 (sane-17) at its end. Keep all four, in number order.
+
+For win: fixes ready: claude-work/sane-15-visible-arm at ba3ad0c1b (on claude-work/sane-1-13-export-blocks at 40c6c8c2b)
+
 ## 2026-12-24 20:55 UTC · Job 8, F8: freeze changes while playing are refused before they are written
 
 **Branch:** `claude-work/sane-8-freeze-while-playing` at `335904d7f`, from main at `8364b710e`. One commit.
