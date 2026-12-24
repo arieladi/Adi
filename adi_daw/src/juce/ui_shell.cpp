@@ -93,6 +93,15 @@ bool deviceOrTrackEditCommand(int id) noexcept {
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
 constexpr bool kHoldHistoryUntilArrangementTakeLands = true;
 constexpr auto kRecordingHistoryMessage = "Undo and Redo are available after the current take finishes.";
+// SC-683: the recorders end a take when the loop or the punch window changes under it. Until they
+// can carry on across it, these edits wait for the take to finish.
+constexpr auto kRecordingLoopMessage = "Loop, Punch and the loop brace can be changed after the current take finishes.";
+bool changesRecordingWindow(const std::vector<OpRequest> &ops) {
+    return std::any_of(ops.begin(), ops.end(), [](const OpRequest &op) {
+        return op.opType == "arranger.setLoopRange" || op.opType == "transport.setLoopEnabled" ||
+               op.opType == "transport.setPunch";
+    });
+}
 constexpr int kRecentProjectLimit = 12;
 // Interface zoom steps per window. PROVISIONAL: Live's own list is to be
 // measured (ADR-0203 d26); 100 % is the start and the steps are symmetric.
@@ -7795,6 +7804,8 @@ bool AdiRootComponent::submitTransport(LoopEdit edit) {
         return fail(std::move(edit.refusal));
     if (edit.ops.empty())
         return true;
+    if (isRecording() && changesRecordingWindow(edit.ops))
+        return fail(kRecordingLoopMessage);
     if (const auto result = submitter_.submit(std::move(edit.ops)); !result)
         return fail(result.error);
     if (afterEdit)
