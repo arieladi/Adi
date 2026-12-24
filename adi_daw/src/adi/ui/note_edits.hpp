@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -66,6 +67,37 @@ inline std::vector<const engine::ClipNote *> pick(const engine::ClipDetails &cli
         if (selected.contains(n.id))
             out.push_back(&n);
     return out;
+}
+// Group numbers are clip-local. A copied group gets one new number,
+// independent of both the original group and the destination's groups.
+struct CopiedGroups {
+    std::unordered_set<std::int64_t> used;
+    std::map<std::int64_t,std::int64_t> copies;
+    std::int64_t next = 1;
+    explicit CopiedGroups(const engine::ClipDetails& clip) {
+        for (const auto& n : clip.notes)
+            if (n.variation.group) used.insert(n.variation.group);
+    }
+    std::int64_t fresh() {
+        while (used.contains(next)) ++next;
+        return next++;
+    }
+    engine::ClipNote copy(engine::ClipNote note) {
+        auto& group = note.variation.group;
+        if (group) {
+            const auto [it, inserted] = copies.try_emplace(group);
+            if (inserted) it->second = fresh();
+            group = it->second;
+        }
+        return note;
+    }
+};
+inline void carryVariation(NoteEdit& edit, std::int64_t clip, std::uint64_t id, const engine::ClipNote& note, const char* label) {
+    const auto& v = note.variation;
+    if (!v.group && !v.deviation) return;
+    edit.ops.push_back(op("note.setVariation",{{"clip",clip},{"note",id},
+        {"deviation",std::clamp(v.deviation,1-note.velocity,127-note.velocity)},{"group",v.group},
+        {"mode",v.group ? (v.playOne ? "one" : "all") : ""}},label));
 }
 } // namespace note_edits_detail
 
@@ -227,6 +259,7 @@ inline NoteEdit copyNotes(const engine::ClipDetails &clip, const std::vector<std
         high = std::max(high, static_cast<int>(n->key));
     }
     const int by = std::clamp(keys, -low, kNoteKeys - 1 - high);
+    CopiedGroups groups(clip);
     auto id = freeNoteId(clip);
     for (const auto *n : notes) {
         edit.ops.push_back(op("note.insert",
@@ -241,6 +274,7 @@ inline NoteEdit copyNotes(const engine::ClipDetails &clip, const std::vector<std
                                {"prob", n->probability},
                                {"cents", static_cast<double>(n->tuningCents)}},
                               label));
+        carryVariation(edit,clip.id,id,groups.copy(*n),label);
         if (!n->active)
             edit.ops.push_back(op("note.setMute", {{"clip", clip.id}, {"note", id}, {"muted", true}}, label));
         edit.select.push_back(id++);
@@ -256,6 +290,7 @@ inline NoteEdit pasteNotes(const engine::ClipDetails &clip, const std::vector<en
     edit.refusal = closed(clip);
     if (!edit.refusal.empty())
         return edit;
+    CopiedGroups groups(clip);
     auto id = freeNoteId(clip);
     const char *label = notes.size() == 1 ? "Paste Note" : "Paste Notes";
     for (const auto &n : notes) {
@@ -271,6 +306,7 @@ inline NoteEdit pasteNotes(const engine::ClipDetails &clip, const std::vector<en
                                {"prob", n.probability},
                                {"cents", static_cast<double>(n.tuningCents)}},
                               label));
+        if (clip.variationsAvailable) carryVariation(edit,clip.id,id,groups.copy(n),label);
         if (!n.active)
             edit.ops.push_back(op("note.setMute", {{"clip", clip.id}, {"note", id}, {"muted", true}}, label));
         edit.select.push_back(id++);
@@ -805,6 +841,7 @@ inline void piece(NoteEdit &edit, std::int64_t clip, const engine::ClipNote &n, 
                            {"prob", n.probability},
                            {"cents", static_cast<double>(n.tuningCents)}},
                           label));
+    carryVariation(edit,clip,id,n,label);
     if (!n.active)
         edit.ops.push_back(op("note.setMute", {{"clip", clip}, {"note", id}, {"muted", true}}, label));
     edit.select.push_back(id);
@@ -1214,12 +1251,13 @@ inline NoteEdit duplicateTime(const engine::ClipDetails &clip, std::int64_t from
     const auto length = to - from;
     if (!edit.refusal.empty() || length <= 0)
         return edit;
+    CopiedGroups groups(clip);
     auto id = freeNoteId(clip);
     for (const auto &n : clip.notes) {
         if (n.startTicks >= to)
             place(edit, clip.id, n, n.startTicks + length, n.key, n.durationTicks, label);
         else if (n.startTicks >= from)
-            piece(edit, clip.id, n, id++, n.startTicks + length, n.durationTicks, label);
+            piece(edit, clip.id, groups.copy(n), id++, n.startTicks + length, n.durationTicks, label);
     }
     edit.select.clear();
     return edit;

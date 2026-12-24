@@ -663,6 +663,8 @@ const std::vector<MigrationStep>& migrationSteps() {
             released.push_back({kRackChainMixSchemaUserVersion % 1000, {"rack_chain_mix"}});
         if constexpr (kUserVersion >= kDrumRackSchemaUserVersion)
             released.push_back({kDrumRackSchemaUserVersion % 1000, {"rack_drum_chains", "rack_chain_sends"}});
+        if constexpr (kUserVersion >= kNoteVariationSchemaUserVersion)
+            released.push_back({kNoteVariationSchemaUserVersion % 1000, {"note_variations"}});
         if constexpr (kUserVersion >= kPanelAxesSchemaUserVersion)
             released.push_back({kPanelAxesSchemaUserVersion % 1000, {"device_panel_axes"}});
         if constexpr (kUserVersion >= kMidiTrackOutputSchemaUserVersion)

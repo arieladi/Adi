@@ -108,6 +108,7 @@ void clearCoveredSpan(Store &store, const Payload &rows, Transfer &transfer, Id 
             clip = &row;
             ids.reserve(table, row.at("id").get<Id>());
         } else if (table == "automation_lanes" || table == "event_streams" || table == "note_expression" ||
+                   table == "note_variations" ||
                    table == "automation_data" || table == "automation_segment_ranges" || table == "extensions") {
             ids.reserve(table, row.at("id").get<Id>());
         }
@@ -203,6 +204,7 @@ void placeClip(SQLite::Database &db, const Item &item, Payload &rows, Transfer &
             if (const auto it = reuse.find(row.at("lane_id").get<Id>()); it != reuse.end())
                 row["lane_id"] = it->second;
         } else if (table != "event_streams" && table != "note_expression" && table != "audio_clips" &&
+                   table != "note_variations" &&
                    table != "automation_segment_ranges" && table != "extensions" &&
                    !table.starts_with("clip_")) {
             continue;
@@ -310,7 +312,14 @@ Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retained
     // A single allocation context prevents separate roots from receiving the same new IDs.
     RowIds ids(db);
     std::vector<detail::ClipDropTrack> copies;
+    const bool acceptsVariations = db.tableExists("note_variations");
     for (const auto &image : item.tracks) {
+        if (!acceptsVariations && !transfer.omittedVariations) {
+            const auto &rows = image.at("rows");
+            transfer.omittedVariations = std::any_of(rows.begin(), rows.end(), [](const auto &entry) {
+                return entry.at("table") == "note_variations";
+            });
+        }
         if (!copies.empty())
             index = edit::addTime(index, 1);
         copies.push_back(detail::cloneLibraryRows(db, image, item.clip, index, retainedDeviceId, ids));

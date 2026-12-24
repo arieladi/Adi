@@ -542,6 +542,9 @@ const StableEntry *stableEntry(int id) noexcept {
         {"options.speak-info-text", "Options"},
         {"options.speak-parameter-states", "Options"},
         {"options.speak-extended-midi-note-description", "Options"},
+        {"edit.group-notes-all", "Edit"},
+        {"edit.group-notes-one", "Edit"},
+        {"edit.ungroup-notes", "Edit"},
     });
     static_assert(table.size() == AppCommands::LastId - AppCommands::PlayStop + 1);
     const auto at = id - AppCommands::PlayStop;
@@ -749,6 +752,12 @@ int noteEditorItem(int id, const NoteEditor &notes) {
         return NoteEditor::kSplit;
     case C::CropClip:
         return NoteEditor::kCrop;
+    case C::GroupNotesAll:
+        return NoteEditor::kPlayAll;
+    case C::GroupNotesOne:
+        return NoteEditor::kPlayOne;
+    case C::UngroupNotes:
+        return NoteEditor::kUngroupNotes;
     case C::FitToTimeRange:
         return NoteEditor::kFitToRange;
     case C::DuplicateTime:
@@ -875,7 +884,8 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                   "Save Live Set As Default Set...", "Save Live Set As Template...",
                                   "Speak Menu Commands", "Speak Minimum and Maximum Sliders Values",
                                   "Speak Time in Seconds", "Speak Info Text", "Speak Parameter States",
-                                  "Speak Extended MIDI Note Description"};
+                                  "Speak Extended MIDI Note Description",
+                                  "Group Notes (Play All)", "Group Notes (Play One)", "Ungroup Notes"};
     static_assert(std::size(names) == LastId - PlayStop + 1);
     info.setInfo(names[id - PlayStop], names[id - PlayStop], category(id), 0);
     if (id >= ToggleFavorite && id <= ToggleCollectionGray) {
@@ -1500,6 +1510,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
     case CropClip:
         info.addDefaultKeypress('j', cmd | shift);
         info.setActive(active_ && arrangementCrop(*active_).clip != 0);
+        break;
+    case GroupNotesAll:
+    case GroupNotesOne:
+    case UngroupNotes:
+        info.setActive(false);
         break;
     case FitToTimeRange: // manual 10.5.5: the editor's, in the Edit menu too
         info.addDefaultKeypress('j', cmd | alt);
@@ -8564,7 +8579,8 @@ bool AdiRootComponent::command(int id) {
         return submitEdits(withOverlaps(clip, std::move(edit)).ops);
     }
     // The editor's own Edit commands outside it: nothing to act on.
-    if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange)
+    if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange ||
+        (id >= AppCommands::GroupNotesAll && id <= AppCommands::UngroupNotes))
         return false;
     // The application's own: files and Settings.
     // In a window of its own, the Mix View is the application's to open and close (its floating
@@ -9322,6 +9338,7 @@ const std::vector<MenuEntries> &menuBar() {
                   C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence, 0, C::RenameTrack, C::EditInfoText, C::SelectAll,
                   C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split, C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
                   C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
+                  C::GroupNotesAll, C::GroupNotesOne, C::UngroupNotes, 0,
                   C::GroupTracks, C::UngroupTracks, 0, C::CompareSwitch, C::CompareCopy}},
         // Add Locator and Delete Locator (manual 6.4) after Insert Time Signature Change, then
         // Create Fade In/Out and Delete Fades/Crossfades (6.8); their place in Live 12's Create

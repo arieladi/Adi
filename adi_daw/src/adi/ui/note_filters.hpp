@@ -99,8 +99,8 @@ inline bool noteFilterFinds(NoteFilter filter, const NoteFilters &f, const engin
         return percent >= std::min(f.chanceMin, f.chanceMax) && percent <= std::max(f.chanceMin, f.chanceMax);
     }
     case NoteFilter::Condition:
-        // Velocity deviation is not a note's field yet: no note has any.
-        return (f.conditionActive && n.active) || (f.conditionChance && n.probability < 10000);
+        return (f.conditionActive && n.active) || (f.conditionChance && n.probability < 10000) ||
+               (f.conditionDeviation && n.variation.deviation != 0);
     case NoteFilter::Count: {
         const auto every = static_cast<std::int64_t>(std::max(1, f.every));
         const auto from = count - f.offset;

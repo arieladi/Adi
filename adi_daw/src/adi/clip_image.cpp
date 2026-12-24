@@ -13,8 +13,8 @@
 namespace adi::clip_edit {
 namespace {
 constexpr char pitchExtractions[]="clip_pitch_extractions";
-constexpr std::array<ChildTable,20> children={{
-    {"event_streams","id"},{"note_expression","id"},{"audio_clips","clip_id"},{"clip_modulation","id"},{"clip_grooves","clip_id"},
+constexpr std::array<ChildTable,21> children={{
+    {"event_streams","id"},{"note_expression","id"},{"note_variations","id"},{"audio_clips","clip_id"},{"clip_modulation","id"},{"clip_grooves","clip_id"},
     {"automation_data","id"},{"automation_segment_ranges","id"},{"clip_properties","clip_id"},{"midi_clip_programs","clip_id"},{"clip_playback_details","clip_id"},{"clip_warp_fade_domains","clip_id"},{"clip_ram","clip_id"},
     {"object_info","id"},
     {"clip_warp_settings","clip_id"},{"clip_beat_origins","clip_id"},
@@ -145,12 +145,13 @@ Payload captureImage(OpContext& context,std::int64_t id) {
                     result["children"][child.table]=Payload::array({*shape});
             continue;
         }
-        if(!present && (table=="object_info" || table=="clip_grooves" || table=="clip_modulation" || table=="clip_pitch_edits" || table==pitchExtractions))continue;
+        if(!present && (table=="note_variations" || table=="object_info" || table=="clip_grooves" || table=="clip_modulation" || table=="clip_pitch_edits" || table==pitchExtractions))continue;
         auto& records=result["children"][child.table];records=Payload::array();
         if(!present)continue;
         SQLite::Statement st(context.db,"SELECT "+std::string(child.key)+" FROM "+child.table+" WHERE clip_id=? ORDER BY "+child.key);
         st.bind(1,id);
         while(st.executeStep())records.push_back(*detail::captureRow(context.db,child.table,child.key,st.getColumn(0).getInt64()));
+        if(table=="note_variations" && records.empty())result["children"].erase(child.table);
     }
     SQLite::Statement aliases(context.db,"SELECT id FROM clips WHERE alias_of=? ORDER BY id");aliases.bind(1,id);
     while(aliases.executeStep())result["alias_links"].push_back(aliases.getColumn(0).getInt64());

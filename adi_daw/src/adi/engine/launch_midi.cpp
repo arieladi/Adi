@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/engine/launch_midi.hpp"
+#include <map>
 #include "adi/engine/midi_expression_clock.hpp"
 
 #include "adi/engine/clip_details.hpp"
@@ -106,7 +107,8 @@ bool sendMidiProgram(EventList& out, std::int32_t frame, MidiProgram selectors) 
 std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     std::int64_t clipId, std::span<const rows::Note> input,
     std::span<const NoteExpressionCurve* const> expression,
-    std::span<const controllers::Lane* const> controllers, std::vector<std::string>* problems, MidiProgram selectors) {
+    std::span<const controllers::Lane* const> controllers, std::vector<std::string>* problems, MidiProgram selectors,
+    const rows::Clip* region) {
     if (clipId <= 0 || input.size() > maximumNotes)
         return std::nullopt;
 
@@ -114,6 +116,22 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     clip.id_ = clipId;
     clip.selectors_ = selectors;
     clip.notes_.reserve(input.size());
+    // The launch can start before or inside the loop. Prepare both sets of
+    // tickets here so no group scan or allocation is needed in the callback.
+    const auto launchStart = region ? region->contentOffsetTicks : -tickLimit;
+    auto limit = lastTick;
+    if (region) {
+        const auto endOf = [](std::int64_t first, std::int64_t length) {
+            return length > 0 && first <= lastTick - length ? first + length : lastTick;
+        };
+        if (region->loopEnabled) {
+            clip.loopStart_ = region->loopStartTicks;
+            limit = endOf(clip.loopStart_, region->loopLenTicks.value_or(0));
+        } else {
+            limit = region->endMarkerTicks.value_or(endOf(launchStart, region->lengthTicks.value_or(0)));
+        }
+    }
+    std::map<std::int64_t,std::size_t> sizes, loopSizes;
     for (const auto& row : input) {
         if (row.clipId != clipId || row.durTicks <= 0 || row.durTicks > tickLimit ||
             row.startTicks < -tickLimit || row.startTicks > tickLimit ||
@@ -134,6 +152,15 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
         off.value = static_cast<double>(row.velOff) / 127.0;
         const auto end = row.startTicks + row.durTicks;
         clip.notes_.push_back({row.startTicks, end, end, row.noteId, on, off, row.tuningCents});
+        auto& chance = clip.notes_.back().chance;
+        chance = {row.variation, row.probability};
+        if (chance.variation.playOne) {
+            const auto group = chance.variation.group;
+            if (row.startTicks < limit && end > launchStart)
+                chance.rank = sizes[group]++;
+            if (clip.loopStart_ >= 0 && row.startTicks < limit && end > clip.loopStart_)
+                clip.notes_.back().loopRank = loopSizes[group]++;
+        }
     }
 
     std::stable_sort(clip.notes_.begin(), clip.notes_.end(), [](const Note& a, const Note& b) {
@@ -144,6 +171,13 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
     clip.byId_.reserve(clip.notes_.size());
     for (std::size_t i = 0; i < clip.notes_.size(); ++i) {
         auto& note = clip.notes_[i];
+        if (note.chance.variation.playOne) {
+            const auto group = note.chance.variation.group;
+            if (note.start < limit && note.end > launchStart)
+                note.chance.members = sizes.at(group);
+            if (clip.loopStart_ >= 0 && note.start < limit && note.end > clip.loopStart_)
+                note.loopMembers = loopSizes.at(group);
+        }
         longest = note.longestEnd = std::max(longest, note.end);
         clip.boundaries_.push_back({note.start, i, true});
         clip.boundaries_.push_back({note.end, i, false});
@@ -242,7 +276,8 @@ bool LaunchMidiClip::Note::sameAuthored(const Note& other) const noexcept {
     return id == other.id && start == other.start && end == other.end &&
         on.channel == other.on.channel && on.dim == other.on.dim &&
         on.value == other.on.value && off.value == other.off.value && tuning == other.tuning &&
-        expressionIdentity == other.expressionIdentity;
+        expressionIdentity == other.expressionIdentity && chance == other.chance &&
+        loopRank == other.loopRank && loopMembers == other.loopMembers;
 }
 
 const std::size_t* LaunchMidiClip::stableIndex(std::uint64_t id) const noexcept {
@@ -298,7 +333,7 @@ void LaunchMidiTrack::emitOn(const Voice& item, float velocity, EventList& out, 
     auto event = item.note.on;
     event.noteId = item.runtimeId;
     event.frame = offset;
-    event.value *= velocity;
+    event.value = item.attack * velocity;
     (void)out.push(event);
     if (item.note.tuning != 0.0 && !item.note.expression[0].count) {
         event.type = EventType::NoteExpression;
@@ -323,6 +358,13 @@ void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, float
             empty = &item;
     }
     const auto& note = clip.notes_[index];
+    double attack = note.on.value;
+    auto chance = note.chance;
+    if (loopPass_) {
+        chance.rank = note.loopRank;
+        chance.members = note.loopMembers;
+    }
+    if (!chance.attack(draw_, note.id ? note.id : static_cast<std::uint64_t>(index), attack)) return;
     // In addition to the onset and optional tuning expression, leave room
     // for its own release and each release still owed in this block.
     const auto required = owed + (note.tuning == 0.0 ? 2 : 3);
@@ -336,6 +378,7 @@ void LaunchMidiTrack::start(const LaunchMidiClip& clip, std::size_t index, float
         return;
     }
     *empty = {note, id, index, clip.id(), revision_};
+    empty->attack = attack;
     empty->expressionFresh = note.expressionIdentity != 0;
     emitOn(*empty, velocity, out, offset);
 }
@@ -501,6 +544,10 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
     const bool controlsAtFirst = chaseControls && controls.send && !clip->controls_.empty();
     if (controlsAtFirst) emitControllers(first,firstOffset);
     clip_ = section.clip;
+    if (restart) {
+        draw_ = NoteChance::mix(++pass_) ^ NoteChance::mix(static_cast<std::uint64_t>(section.clip));
+        loopPass_ = section.sourceTick == clip->loopStart_;
+    }
     run_ = section.run;
     nextTick_ = section.endSourceTick;
     nextFrame_ = section.framesSinceStart + section.frames;

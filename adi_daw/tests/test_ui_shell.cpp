@@ -23,6 +23,7 @@
 #include "../src/juce/ui_midi_tools.hpp"
 #include "../src/juce/ui_midi_layout.hpp"
 #include "adi/history.hpp"
+#include "adi/library_transfer.hpp"
 #include "../src/juce/ui_project_media.hpp"
 #include "../src/juce/window_release.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -19824,13 +19825,18 @@ void noteEditorThemeRows(AppCommands &commands, const std::filesystem::path &dir
     }
 }
 // The Note Editor's time selection, the insert marker's keys and the note-selection keys (manual 10.5.2).
-void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
+void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool variations = false) {
     StoreError err{};
-    auto store = Store::createEmpty(dir / "clip-view-time.adi", err);
+    auto store = Store::createEmpty(dir / (variations ? "clip-view-variation.adi" : "clip-view-time.adi"), err);
     check(store != nullptr, "the time selection project opens");
     if (!store)
         return;
     store->db().exec("INSERT INTO project(id,name) VALUES(1,'Clip View Time')");
+    if (variations) {
+        std::ifstream staged(ADI_NOTE_VARIATION_SCHEMA);
+        if (!staged) { check(false,"SC-230: missing migration"); return; }
+        store->db().exec(std::string{std::istreambuf_iterator<char>(staged),std::istreambuf_iterator<char>()});
+    }
     engine::ProjectView view;
     view.refresh(*store);
     OpSubmitter submitter(*store, view);
@@ -19885,6 +19891,138 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir) {
     const auto key = [](int code, int mods = 0) { return juce::KeyPress(code, juce::ModifierKeys(mods), 0); };
     const int shift = juce::ModifierKeys::shiftModifier, alt = juce::ModifierKeys::altModifier, command = juce::ModifierKeys::commandModifier;
     const int left = juce::KeyPress::leftKey, right = juce::KeyPress::rightKey, up = juce::KeyPress::upKey, down = juce::KeyPress::downKey;
+    if (variations) {
+        auto& db = store->db();
+        ed.select({1,2});
+        check(ed.keyPressed(key('G',command)) &&
+              db.execAndGet("SELECT count(*) FROM note_variations WHERE clip_id=11 AND group_id IS NOT NULL").getInt() == 2,
+              "SC-230: Group Notes shares one Chance marker");
+        check(ed.keyPressed(key('G',command | shift)) &&
+              db.execAndGet("SELECT count(*) FROM note_variations").getInt() == 0,
+              "SC-230: Ungroup returns to independent markers");
+        ed.select({2});
+        const auto lane = ed.velocityArea().withTrimmedTop(1);
+        const juce::Point<float> marker(xAt(5 * beat),static_cast<float>(velocityY(100,lane.getY()+5,lane.getHeight()-10)));
+        const auto lower = marker.translated(0.f,12.f);
+        const auto before = submitter.nextUndo()->txnId;
+        ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
+        ed.mouseDrag(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
+        check(submitter.nextUndo()->txnId == before, "SC-230: deviation drag is only a preview until release");
+        ed.mouseUp(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
+        check(note(2).velocity == 100 &&
+              db.execAndGet("SELECT count(*) FROM note_variations WHERE clip_id=11 AND note_id=2 AND deviation<0").getInt() == 1,
+              "SC-230: Ctrl/Cmd drag sets signed deviation while preserving the note velocity");
+        ed.mouseDoubleClick(pressAt(ed,marker));
+        check(db.execAndGet("SELECT count(*) FROM note_variations WHERE deviation<>0").getInt() == 0,
+              "SC-230: double click on the velocity marker clears its range");
+        check(ed.chanceArea().isEmpty() && !panel.laneSelectorBox().isEmpty(), "SC-230: Chance hidden until the lane is chosen");
+        panel.setSize(1200,480);
+        ed.showNoteLanes(true,true);
+        const auto chanceLane = ed.chanceArea();
+        check(!chanceLane.isEmpty() && !ed.velocityArea().isEmpty() &&
+              chanceLane.getY() == ed.velocityArea().getBottom() && ed.notesArea().getBottom() == ed.velocityArea().getY(),
+              "SC-230: independent Chance and Velocity lanes below the notes");
+        const juce::Point<float> chance(xAt(5*beat),static_cast<float>(chanceLane.getY()+6));
+        ed.mouseDown(pressAt(ed,chance));
+        ed.mouseUp(pressAt(ed,chance));
+        check(ed.selected() == Ids{2} && ed.keyPressed(key('4')) && ed.keyPressed(key('2')) && ed.chanceReadout() == "42%" &&
+              note(2).probability == 10000 && ed.keyPressed(key(juce::KeyPress::returnKey)) && note(2).probability == 4200,
+              "SC-230: type a percentage on a marker and commit on Enter");
+        check(ed.keyPressed(key(up)) && note(2).probability == 5200 && ed.keyPressed(key(down,shift)) && note(2).probability == 5100,
+              "SC-230: ten percent or one percent with Shift");
+        const auto bottom = chance.withY(static_cast<float>(chanceLane.getBottom()-5));
+        ed.mouseDown(pressAt(ed,chance));
+        ed.mouseDrag(dragAt(ed,chance,bottom));
+        check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
+              "SC-230: dragging previews the new percentage");
+        ed.mouseUp(dragAt(ed,chance,bottom));
+        check(note(2).probability == 0 && root.command(AppCommands::Undo), "SC-230: release and undo the Chance drag");
+        root.frame();
+        check(note(2).probability == 5100, "SC-230: undo restores the prior percentage");
+        ed.select({1,2});
+        check(ed.chooseContextItem(NoteEditor::kPlayOne) && note(1).variation.playOne &&
+              note(1).variation.group == note(2).variation.group && note(1).probability == note(2).probability &&
+              submitter.nextUndo()->opCount == 1, "SC-230: Play One is a single shared group edit");
+        ed.select({1});
+        panel.randomOffset = [](int amount){return -amount;};
+        check(panel.typeField(ClipViewPanel::Field::ChanceAmount,"25%") && note(1).probability == 7500 &&
+              note(2).probability == 7500 && note(3).probability == 10000,
+              "SC-230: one random change for all notes sharing the selected marker");
+        ed.select({1,2});
+        check(ed.keyPressed(key('G',command | shift)) && ed.keyPressed(key('G',command)) && note(1).variation.playOne,
+              "SC-230: Group Notes remembers Play One");
+        check(panel.typeField(ClipViewPanel::Field::Deviation,"+90") && note(1).variation.deviation == 27 &&
+              note(2).variation.deviation == 27, "SC-230: deviation stops at velocity 127");
+        check(db.execAndGet("SELECT count(*) FROM tracks WHERE kind='group'").getInt() == 0,
+              "SC-230: Note Editor group shortcuts leave tracks alone");
+        ed.showNoteLanes(false,true);
+        check(ed.velocityArea().isEmpty() && !ed.chanceArea().isEmpty(), "SC-230: Chance can be the only lane");
+        const int height = ed.chanceArea().getHeight(), keyHeight = ed.keys.keyHeight;
+        const auto overLane = pressAt(ed,ed.chanceArea().getCentre().toFloat(),juce::ModifierKeys(alt));
+        juce::MouseWheelDetails wheel{};
+        wheel.deltaY = 0.5f;
+        ed.mouseWheelMove(overLane,wheel);
+        check(ed.chanceArea().getHeight() > height && ed.keys.keyHeight == keyHeight,
+              "SC-230: Alt-wheel over Chance resizes that lane, leaving the pitch rows alone");
+        const int bigger = ed.chanceArea().getHeight();
+        ed.mouseMagnify(overLane,1.2f);
+        check(ed.chanceArea().getHeight() > bigger, "SC-230: Alt-pinch resizes the lane");
+        ed.contextClick({10,ed.chanceArea().getCentreY()});
+        int swap = 0;
+        const auto menu = ed.contextMenu();
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == "Swap Lane") swap = it.getItem().itemID;
+        check(swap != 0 && ed.chooseContextItem(swap) && !ed.velocityArea().isEmpty() && ed.chanceArea().isEmpty(),
+              "SC-230: Swap Lane in the Chance header restores Velocity");
+        const auto item = library::capture(*store, 1, 11);
+        const auto variedRows = [&] {
+            return db.execAndGet("SELECT count(*) FROM note_variations WHERE deviation=27 AND mode='one' "
+                                 "AND note_id IN (1,2)").getInt();
+        };
+        check(variedRows() == 2, "SC-230: two grouped notes with deviation before the library drop");
+        const bool dropped = root.placeLibraryItem(item, 1, 4 * bar);
+        check(dropped && variedRows() == 4, "SC-230: a library clip keeps both deviations and Play One on an existing track");
+        if (dropped) {
+            check(root.command(AppCommands::Undo) && variedRows() == 2 && root.command(AppCommands::Redo) &&
+                      variedRows() == 4, "SC-230: the dropped variations undo and redo with the clip");
+            check(root.command(AppCommands::Undo), "SC-230: remove the dropped copy");
+        }
+        auto plain = Store::createEmpty(dir / "plain-library.adi", err);
+        if (!plain) { check(false, "SC-230: open the plain library destination"); return; }
+        auto &target = plain->db();
+        target.exec("INSERT INTO project(id,name) VALUES(1,'Plain')");
+        engine::ProjectView plainView;
+        plainView.refresh(*plain);
+        OpSubmitter plainOps(*plain, plainView);
+        TransportMailbox plainMailbox;
+        ViewStateStore plainPersistence(*plain);
+        SessionState plainSession(*plain);
+        AdiRootComponent destination(plainView, plainOps, plainMailbox, commands, plainPersistence, plainSession, "plain-drop");
+        commands.activate(destination);
+        destination.setSize(1200, 800);
+        const auto omitted = [&] {
+            return destination.status.messageText().contains("without clip settings") &&
+                   !target.tableExists("note_variations") && target.execAndGet("SELECT count(*) FROM clips").getInt() == 1;
+        };
+        const bool imported = destination.placeLibraryItem(library::capture(*store, 1, std::nullopt), 0, 0);
+        check(imported && omitted(), "SC-230: a plain track import warns when the note settings are omitted");
+        if (imported) check(destination.command(AppCommands::Undo), "SC-230: undo the plain track import");
+        check(plainOps.submit(op("track.create", {{"id", 12}, {"kind", "midi"}, {"index", 0}}, "Create track")).ok,
+              "SC-230: create a plain MIDI track for the clip");
+        destination.frame();
+        const bool placed = destination.placeLibraryItem(item, 12, 0);
+        check(placed && omitted(), "SC-230: a plain clip drop warns when the note settings are omitted");
+        if (placed) {
+            const auto copyId = target.execAndGet("SELECT id FROM clips WHERE track_id=12").getInt64();
+            const auto copied = engine::readClipDetails(*plain, copyId);
+            check(copied.clip && copied.clip->notes.size() == 4 &&
+                      copied.clip->notes.front().probability == note(1).probability &&
+                      destination.command(AppCommands::Undo) && target.execAndGet("SELECT count(*) FROM clips").getInt() == 0,
+                  "SC-230: the plain drop keeps Chance and undoes in a single step");
+        }
+        commands.activate(root);
+        return;
+    }
     check(g > 0 && beat % g == 0, "the editing grid divides the beat");
 
     // The insert marker and the arrows.
@@ -52138,6 +52276,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Mixer monitoring)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--note-variation-only") {
+        clipViewTime(commands, temp.path(), true);
+        std::printf("%d checks, %d failures (Note variation)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--note-selection-speed-only") {
         noteSelectionSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Note Editor selection)\n", checks, failures);
@@ -53641,7 +53784,9 @@ int main(int argc, char **argv) {
                       C::SpeakCommands == C::SaveTemplate + 1 && C::SpeakLimits == C::SpeakCommands + 1 &&
                       C::SpeakSeconds == C::SpeakLimits + 1 && C::SpeakInfoText == C::SpeakSeconds + 1 &&
                       C::SpeakParameterStates == C::SpeakInfoText + 1 &&
-                      C::SpeakExtendedMidiNotes == C::SpeakParameterStates + 1 && C::LastId == C::SpeakExtendedMidiNotes,
+                      C::SpeakExtendedMidiNotes == C::SpeakParameterStates + 1 &&
+                      C::GroupNotesAll == C::SpeakExtendedMidiNotes + 1 && C::GroupNotesOne == C::GroupNotesAll + 1 &&
+                      C::UngroupNotes == C::GroupNotesOne + 1 && C::LastId == C::UngroupNotes,
                   "AppCommands' tail: Solo in Place, Track Options, Mixer Track Options, Metronome, Loop Selection, "
                   "Select Loop, Save a Copy, Collect All and Save, Collect and Export, Cut, Copy, Paste, Duplicate, "
                   "Show/Hide Plug-In Windows, Split, Clip View, Insert Empty MIDI Clip(s), the …Time commands and "
@@ -53652,7 +53797,7 @@ int main(int argc, char **argv) {
                   "Hot-Swap, Manage Project Files, the Favorite and Collection commands, Reverse Clip(s), Lock Envelopes, "
                   "Open Backup, Consolidate, Audio Engine, Browser Back and Forward, Clip Volume Curve visibility, "
                   "Previous and Next Locator, Chase MIDI Notes, Clip Panels, Play Selection, the take lane commands, Performance Impact, "
-                  "Freeze, Bounce, Compare, Tap Tempo, grooves, templates and the Accessibility switches");
+                  "Freeze, Bounce, Compare, Tap Tempo, grooves, templates, Accessibility and probability groups");
             // The Note Editor's commands, the last ids: named in the table's order, each on the editor's key.
             {
                 const auto named = [&](int id) {
@@ -53717,11 +53862,12 @@ int main(int argc, char **argv) {
                                                 C::InsertSilence, 0, C::RenameTrack, C::EditInfoText,
                                                 C::SelectAll, C::InvertSelection, 0, C::LoopSelection, C::SelectLoop, 0, C::Split,
                                                 C::CropClip, C::ConsolidateMidi, 0, C::FreezeTrack, C::BounceToNewTrack, 0,
-                                                C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0, C::GroupTracks, C::UngroupTracks,
+                                                C::Quantize, C::QuantizeSettings, C::FitToTimeRange, 0,
+                                                C::GroupNotesAll, C::GroupNotesOne, C::UngroupNotes, 0, C::GroupTracks, C::UngroupTracks,
                                                 0, C::CompareSwitch, C::CompareCopy},
               "the Edit menu: Cut, Copy, Paste and Duplicate, then Delete and Delete Automation, then the …Time commands and Insert Silence "
               "(6.11), before Rename (§18.2), Select All and Invert Selection, then Loop Selection and Select Loop (§6.6), then "
-              "Split, Crop Clip and Consolidate, then Quantize, its settings (10.5.8) and Fit to Time Range (10.5.5), then Group and "
+              "Split, Crop Clip and Consolidate, then Quantize, its settings, Fit to Time Range and probability groups, then Group and "
               "Ungroup Tracks and both Compare commands");
         // The Edit menu as drawn after a Delete Track, for the picture beside Live 12's (the director's
         // LK-02 capture): its Undo item names the step, as Live's "Undo Change Value" does, and its
@@ -56835,6 +56981,7 @@ int main(int argc, char **argv) {
     trace("clipViewMore", [&] { clipViewMore(commands, temp.path()); });
     trace("noteEditorThemeRows", [&] { noteEditorThemeRows(commands, temp.path()); });
     trace("clipViewTime", [&] { clipViewTime(commands, temp.path()); });
+    trace("noteVariations", [&] { clipViewTime(commands, temp.path(), true); });
     trace("cropArrangementAudio", [&] { cropArrangementAudio(commands, temp.path()); });
     trace("clipViewClipTime", [&] { clipViewClipTime(commands, temp.path()); });
     trace("clipViewMulti", [&] { clipViewMulti(commands, temp.path()); });
