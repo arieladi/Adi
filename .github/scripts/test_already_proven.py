@@ -230,6 +230,12 @@ def rows(work: pathlib.Path):
     yield one("a heavy macOS leg was skipped", full, a_run(head, tree, **{lc.HEAVY_LEGS[0]: "skipped"}))
     yield one("a light leg was skipped", full, a_run(head, tree, **{lc.LIGHT_LEGS[3]: "skipped"}))
     yield one("a leg nobody listed here was skipped", full, a_run(head, tree, extra=[("a new leg", "skipped")]))
+    yield one("a skipped leg whose name only begins like the Pd leg's", full,
+              a_run(head, tree, extra=[(PD + " again", "skipped")]))
+    yield one("a skipped job whose name only begins like the proof's", full,
+              a_run(head, tree, extra=[(lc.PROOF_PREFIX + " bogus", "skipped"), (lc.PROOF_PREFIX + ":", "skipped")]))
+    yield one("a skipped job named like the Pd leg in the GUI workflow", full,
+              a_run(head, tree, wf=UI, extra=[(PD, "skipped")]), wf=UI)
     yield one("a leg was cancelled though the run says success", full,
               a_run(head, tree, **{"dependency provenance": "cancelled"}))
     yield one("no gate", full, a_run(head, tree, drop=(lc.GATE,)))

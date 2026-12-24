@@ -567,7 +567,8 @@ def not_everything(run: dict, workflow: str) -> list[str]:
         name, state = j.get("name") or "", (j.get("conclusion") or "none").lower()
         if state == "success":
             passed.add(name)
-        elif not (state == "skipped" and name.startswith((PD_LEG, PROOF_PREFIX))):
+        elif not (state == "skipped" and (
+                (workflow == GATE_WORKFLOW and name == PD_LEG) or name.startswith(PROOF_PREFIX + ":"))):
             problems.append(f"{name!r} is {state}, not success")
     if workflow == GATE_WORKFLOW:
         owed = (PLAN, *HEAVY_LEGS, *LIGHT_LEGS, GATE)
