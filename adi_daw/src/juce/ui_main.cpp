@@ -3503,7 +3503,8 @@ class AdiApplication final : public juce::JUCEApplication,
         // only, as one undo step (stale when the project moved meanwhile).
         root->importMaterial = [this](const std::vector<std::pair<std::string, std::string>> &files,
                                       std::int64_t track, std::int64_t pos, bool separate,
-                                      const ImportChoices &choices, AdiRootComponent::MaterialDone done) {
+                                      const ImportChoices &choices, AdiRootComponent::AppendMidi appendMidi,
+                                      AdiRootComponent::MaterialDone done) {
             if (importing_ && importing_->load())
                 return false;
             const auto now = juce::Time::currentTimeMillis() * 1000;
@@ -3528,20 +3529,21 @@ class AdiApplication final : public juce::JUCEApplication,
             // pointer, never by an address a later document could reuse.
             const auto installed = installGeneration_;
             const auto asker = juce::Component::SafePointer<AdiRootComponent>(root_);
-            import_ = std::thread([this, job = std::move(job), finished = std::move(done), installed, asker, running = importing_,
+            import_ = std::thread([this, job = std::move(job), finished = std::move(done), installed, asker, appendMidi, running = importing_,
                                    stop = importStop_.get_token()] {
                 auto prepared =
                     std::make_shared<adi::clip_edit::MaterialEdit>(ProjectDocument::prepareMaterialBatch(job, stop));
                 running->store(false);
-                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared] {
+                juce::MessageManager::callAsync([this, job, finished, installed, asker, prepared, appendMidi, stop] {
                     if (juce::JUCEApplicationBase::getInstance() != this || installGeneration_ != installed ||
                         asker == nullptr || asker.getComponent() != root_ || !document_)
                         return;
-                    const bool committed = document_->commitMaterialBatch(*prepared, job);
-                    if (committed && !document_->synchronise())
+                    const auto landed = document_->landMaterialBatch(*prepared, job, appendMidi,
+                                                                     [&asker] { return asker->error(); },
+                                                                     stop.stop_requested());
+                    if (landed.committed && !document_->synchronise())
                         report(document_->error());
-                    const auto &first = job.batch.imports.front();
-                    finished(committed ? first.clipId : 0, first.track, committed ? std::string{} : document_->error());
+                    finished(landed.clip, landed.track, landed.why);
                 });
             });
             return true;
@@ -3673,7 +3675,17 @@ class AdiApplication final : public juce::JUCEApplication,
         // Undo and Redo commit the knob edits still held first (DF-W29).
         root->editsHeld = [this] { return document_->hasPendingParameterGestures(); };
         root->pluginEditorStateHeld = [this] { return document_->hasPluginEditorState(); };
-        root->beforeDeleteTrack = [this](std::string &reason) {
+        root->copyTrackDevices = [this](Payload &contents, OpTransactionInputs &inputs, std::string &reason) {
+            if (document_->copyTrackDevices(contents, inputs)) return true;
+            reason = document_->error();
+            return false;
+        };
+        root->beforeDeleteTrack = [this](std::span<const std::int64_t> tracks, std::string &reason) {
+            if (document_->requireTrackPluginState(tracks)) return true;
+            reason = document_->error();
+            return false;
+        };
+        root->beforeClipTrackDrop = [this](std::string &reason) {
             if (document_->requirePluginState())
                 return true;
             reason = document_->error();

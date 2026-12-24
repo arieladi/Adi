@@ -240,6 +240,11 @@ bool installOpResources(Store& store, std::span<const OpRequest> requests,
         std::set<std::string> referenced, seen;
         std::vector<const OpStateBlob*> missing;
         for (const auto& request : requests) {
+            if (!inputs.stateBlobs.empty() && request.opType == "track.create" && request.payload.contains("contents")) {
+                for (const auto& row : request.payload.at("contents").at("rows"))
+                    if (row.at("table") == "plugin_state" && row.at("after").is_null())
+                        referenced.insert(row.at("before").at("state_hash").get<std::string>());
+            }
             if (request.opType != "device.loadState") continue;
             for (const auto* key : {"hash", "undoLiveHash"}) {
                 const auto field = request.payload.find(key);

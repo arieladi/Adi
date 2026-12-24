@@ -38,6 +38,7 @@
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/interchange/smf.hpp"
+#include "adi/interchange/midi_clip_file.hpp"
 #include "adi/warp_commands.hpp"
 #include "adi/engine/clip_fade.hpp"
 #include "adi/engine/curves.hpp"
@@ -11422,12 +11423,16 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     commands.clipClipboard().held = std::monostate{};
     int captures = 0;
     bool allowCapture = false;
-    root.beforeDeleteTrack = [&](std::string &reason) {
+    const auto capture = [&](std::string &reason) {
         ++captures;
         if (!allowCapture)
             reason = "Plug-in state capture refused.";
         return allowCapture;
     };
+    root.beforeDeleteTrack = [&](std::span<const std::int64_t> ids, std::string &reason) {
+        return ids.size() == 1 && ids.front() == arrangement.geometry.selection.track && capture(reason);
+    };
+    root.copyTrackDevices = [&](Payload &, OpTransactionInputs &, std::string &reason) { return capture(reason); };
     const auto head = OpJournal(document->store()).headSeq();
     for (const auto command : {AppCommands::Copy, AppCommands::Cut, AppCommands::Duplicate})
         check(!root.command(command) && root.error() == "Plug-in state capture refused." &&
@@ -12147,6 +12152,27 @@ void plainDropReadsOffTheWindow(AppCommands &commands, settings::AppSettings &se
 }
 // E5: ADI's import prompt (Live 12 manual 9.2; ADR-0132 d6): a drop asks while
 // `editing.importOptions` is "ask", its choices all off by default and kept as the last ones.
+// `cancelled`: the import's stop is requested before it is prepared, as Esc or a closing document does.
+void installMaterialImport(AdiRootComponent &root, ProjectDocument &document, AppCommands &commands,
+                           std::vector<ImportChoices> &asked, bool cancelled = false) {
+    root.importMaterial = [&, cancelled](const std::vector<std::pair<std::string, std::string>> &files,
+                                         std::int64_t track, std::int64_t pos, bool separate, const ImportChoices &choices,
+                                         AdiRootComponent::AppendMidi appendMidi, AdiRootComponent::MaterialDone done) {
+        asked.push_back(choices);
+        const auto job = document.materialBatchJob(files, track, pos, separate, choices,
+                                                     commands.recordingDefaults(), 1'700'000'000'000'000);
+        std::stop_source stop;
+        if (cancelled)
+            stop.request_stop();
+        auto prepared = ProjectDocument::prepareMaterialBatch(job, stop.get_token());
+        const auto landed = document.landMaterialBatch(prepared, job, appendMidi, [&root] { return root.error(); },
+                                                       stop.stop_requested());
+        document.synchronise();
+        done(landed.clip, landed.track, landed.why);
+        return true;
+    };
+}
+
 void importPrompt(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "import-prompt.adi", true, {}, error);
@@ -12170,19 +12196,7 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
     };
     // As the app's worker does, here on the spot.
     std::vector<ImportChoices> asked;
-    root.importMaterial = [&](const std::vector<std::pair<std::string, std::string>> &files,
-                              std::int64_t track, std::int64_t pos, bool separate, const ImportChoices &choices,
-                              AdiRootComponent::MaterialDone done) {
-        asked.push_back(choices);
-        const auto job = document->materialBatchJob(files, track, pos, separate, choices,
-                                                     commands.recordingDefaults(), 1'700'000'000'000'000);
-        auto prepared = ProjectDocument::prepareMaterialBatch(job);
-        const bool committed = document->commitMaterialBatch(prepared, job);
-        document->synchronise();
-        const auto &first = job.batch.imports.front();
-        done(committed ? first.clipId : 0, first.track, committed ? std::string{} : document->error());
-        return true;
-    };
+    installMaterialImport(root, *document, commands, asked);
     root.setSize(1440, 900);
     root.frame();
     commands.activate(root);
@@ -12293,7 +12307,7 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
     auto material = root.importMaterial;
     root.importMaterial = [](const std::vector<std::pair<std::string, std::string>> &,
                              std::int64_t, std::int64_t, bool, const ImportChoices &,
-                             AdiRootComponent::MaterialDone) { return false; };
+                             AdiRootComponent::AppendMidi, AdiRootComponent::MaterialDone) { return false; };
     root.dropAudio(media::pathUtf8(wav), audioTrack, 20 * textproj::kWhole, "Prompted");
     check(!root.importing() && root.error().find("still being prepared") != std::string::npos && clipsOn() == 4,
           "a worker still busy: the drop says to drop it again");
@@ -12849,8 +12863,7 @@ void deviceDropInstructions(AppCommands &commands, const std::filesystem::path &
     check(shortName > 18 && shortName < 36 && longName > shortName + 25,
           "SC-296: renaming the same track extends its name upwards");
 }
-void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
-    const auto path = dir / "Scale.mid";
+void writeDropMidi(const std::filesystem::path &path) {
     constexpr std::array<unsigned char, 35> bytes{
         'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 0, 96,
         'M', 'T', 'r', 'k', 0, 0, 0, 13,
@@ -12860,6 +12873,216 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
         file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         check(file.good(), "make a MIDI file to drop");
     }
+}
+
+void mixedFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
+    auto &settings = commands.writableSettings();
+    const auto savedOptions = settings.get("editing.importOptions");
+    const auto savedCopy = settings.get("files.copyImportedMedia");
+    const auto savedChoices = importChoicesFrom(settings);
+    std::string why;
+    const auto midi = dir / "Mixed.mid", wav = dir / "Mixed.wav";
+    writeDropMidi(midi);
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    }
+    const juce::StringArray files{juce::String(media::pathUtf8(wav)), juce::String(media::pathUtf8(midi))};
+    for (int path = 0; path < 3; ++path) {
+        const bool worker = path == 1, prompted = path == 2;
+        std::string error;
+        auto doc = ProjectDocument::open(dir / ("mixed-" + std::to_string(path) + ".adi"), true, {}, error);
+        check(doc != nullptr, "DF-E108: open a mixed drop project");
+        if (!doc) continue;
+        AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "mixed");
+        root.setSize(1400, 900);
+        root.mark(DirtySet::All);
+        root.frame();
+        auto &db = doc->store().db();
+        const auto tracks = [&] { return db.execAndGet("SELECT count(*) FROM tracks").getInt(); };
+        const auto original = tracks();
+        const auto head = OpJournal(doc->store()).headSeq();
+        const auto empty = [&] { return tracks() == original && db.execAndGet("SELECT count(*) FROM clips").getInt() == 0; };
+        const auto both = [&] {
+            return tracks() == original + 1 &&
+                   db.execAndGet("SELECT count(DISTINCT c.kind) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                 "WHERE c.kind=t.kind AND c.kind IN ('audio','midi')").getInt() == 2;
+        };
+        AdiRootComponent::CaptureDone pending;
+        std::vector<ImportChoices> asked;
+        if (prompted) {
+            settings.set("editing.importOptions", std::string("ask"), {}, why);
+            keepImportChoices(settings, ImportChoices{}, why);
+            installMaterialImport(root, *doc, commands, asked);
+        } else if (worker)
+            root.captureAudio = [&](auto, auto done) { pending = std::move(done); return true; };
+        else
+            root.importAudio = [&](const std::string &name, AudioImport &out, std::string &) {
+                return doc->prepareImport(name, 1, out);
+            };
+        const auto drop = [&] {
+            const int x = static_cast<int>(root.arrangement.geometry.x(textproj::kPPQ));
+            root.arrangement.canvas.filesDropped(files, x, laneTop(root, worker ? 2 : 4) + 10);
+        };
+        if (worker) {
+            drop();
+            check(pending && empty(), "DF-E108: MIDI waits while audio is being read");
+            if (pending) std::exchange(pending, nullptr)({}, "Cancelled.");
+            check(empty() && OpJournal(doc->store()).headSeq() == head,
+                  "DF-E108: cancelling a mixed drop publishes neither file");
+            root.frame();
+        }
+        if (prompted) {
+            drop();
+            check(root.importPrompt() && empty(), "DF-E108: both files wait for the import prompt");
+            if (auto *prompt = root.importPrompt()) prompt->answer(false);
+            root.frame();
+            check(empty() && OpJournal(doc->store()).headSeq() == head,
+                  "DF-E108: cancelling the prompt also cancels MIDI");
+        }
+        drop();
+        if (prompted) {
+            if (auto *prompt = root.importPrompt()) {
+                prompt->copy.setToggleState(true, juce::dontSendNotification);
+                prompt->answer(true);
+            }
+            check(asked.size() == 1 && asked.front().copyIn, "DF-E108: a mixed drop honours Copy on import");
+        }
+        if (worker) {
+            AudioImport audio;
+            check(pending && ProjectDocument::captureImport(doc->projectPath(), media::pathUtf8(wav), 1, audio, error),
+                  "DF-E108: the mixed drop reaches the audio worker");
+            if (pending) std::exchange(pending, nullptr)({{std::move(audio), {}}}, "");
+        }
+        root.frame();
+        check(both(), "DF-E108: one mixed drop places both files on compatible tracks");
+        check(root.command(AppCommands::Undo) && empty(), "DF-E108: one Undo removes both clips and the new track");
+        check(root.command(AppCommands::Redo) && both(), "DF-E108: one Redo restores the complete mixed drop");
+    }
+    // SC-389: a damaged MIDI file beside a readable WAV is named, and the WAV still lands as one undo
+    // step, on the plain path and with Copy on import alike.
+    const auto damaged = dir / "Damaged.mid";
+    {
+        std::ofstream out(damaged, std::ios::binary);
+        out.write("MThd\0\0\0", 7);
+    }
+    const auto midiError = interchange::readMidiClipFile(damaged).error;
+    check(!midiError.empty(), "DF-E108: a seven-byte MIDI file does not read");
+    const juce::StringArray withDamaged{juce::String(media::pathUtf8(wav)), juce::String(media::pathUtf8(damaged))};
+    for (const bool copied : {false, true}) {
+        std::string error;
+        auto doc = ProjectDocument::open(dir / (copied ? "damaged-copied.adi" : "damaged-plain.adi"), true, {}, error);
+        check(doc != nullptr, "DF-E108: open a project for the damaged MIDI file");
+        if (!doc) continue;
+        AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "damaged");
+        root.setSize(1400, 900);
+        root.mark(DirtySet::All);
+        root.frame();
+        auto &db = doc->store().db();
+        const auto count = [&](const std::string &sql) { return db.execAndGet(sql).getInt(); };
+        const auto tracks = count("SELECT count(*) FROM tracks");
+        const auto audioOnly = [&] {
+            return count("SELECT count(*) FROM clips") == 1 &&
+                   count("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                         "WHERE c.kind='audio' AND t.kind='audio'") == 1;
+        };
+        const auto empty = [&] {
+            return count("SELECT count(*) FROM tracks") == tracks && count("SELECT count(*) FROM clips") == 0;
+        };
+        std::vector<ImportChoices> asked;
+        if (copied) {
+            settings.set("editing.importOptions", std::string("ask"), {}, why);
+            keepImportChoices(settings, ImportChoices{}, why);
+            installMaterialImport(root, *doc, commands, asked);
+        } else
+            root.importAudio = [&](const std::string &name, AudioImport &out, std::string &) {
+                return doc->prepareImport(name, 1, out);
+            };
+        root.arrangement.canvas.filesDropped(withDamaged, static_cast<int>(root.arrangement.geometry.x(textproj::kPPQ)),
+                                             laneTop(root, 4) + 10);
+        if (copied) {
+            if (auto *prompt = root.importPrompt()) {
+                prompt->copy.setToggleState(true, juce::dontSendNotification);
+                prompt->answer(true);
+            }
+            check(asked.size() == 1 && asked.front().copyIn, "DF-E108: the damaged drop is copied on import");
+        }
+        root.frame();
+        const auto where = std::string(copied ? " with Copy on import" : " on the plain path");
+        check(audioOnly(), ("DF-E108: the readable WAV lands beside a damaged MIDI file" + where).c_str());
+        check(root.error() == midiError, ("DF-E108: the damaged MIDI file is named" + where).c_str());
+        check(root.command(AppCommands::Undo) && empty(), ("DF-E108: one Undo removes the WAV" + where).c_str());
+        check(root.command(AppCommands::Redo) && audioOnly(), ("DF-E108: one Redo restores the WAV" + where).c_str());
+    }
+    // SC-389, the mirror image: a damaged WAV beside a readable MIDI file is named, and the MIDI file still
+    // lands as one undo step, on the plain path and with Copy on import alike; a cancelled import lands neither.
+    const auto broken = dir / "Broken.wav";
+    {
+        std::ofstream out(broken, std::ios::binary);
+        out.write("RIFF\0\0\0\0WAVE", 12);
+    }
+    const juce::StringArray withBroken{juce::String(media::pathUtf8(broken)), juce::String(media::pathUtf8(midi))};
+    for (const int run : {0, 1, 2}) {
+        const bool copied = run > 0, cancelled = run == 2;
+        std::string error;
+        auto doc = ProjectDocument::open(dir / ("broken-" + std::to_string(run) + ".adi"), true, {}, error);
+        check(doc != nullptr, "DF-E108: open a project for the damaged WAV");
+        if (!doc) continue;
+        AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(), "broken");
+        root.setSize(1400, 900);
+        root.mark(DirtySet::All);
+        root.frame();
+        auto &db = doc->store().db();
+        const auto count = [&](const std::string &sql) { return db.execAndGet(sql).getInt(); };
+        const auto tracks = count("SELECT count(*) FROM tracks");
+        const auto head = OpJournal(doc->store()).headSeq();
+        const auto midiOnly = [&] {
+            return count("SELECT count(*) FROM tracks") == tracks + 1 && count("SELECT count(*) FROM clips") == 1 &&
+                   count("SELECT count(*) FROM clips c JOIN tracks t ON t.id=c.track_id "
+                         "WHERE c.kind='midi' AND t.kind='midi'") == 1;
+        };
+        const auto empty = [&] {
+            return count("SELECT count(*) FROM tracks") == tracks && count("SELECT count(*) FROM clips") == 0;
+        };
+        std::vector<ImportChoices> asked;
+        if (copied) {
+            settings.set("editing.importOptions", std::string("ask"), {}, why);
+            keepImportChoices(settings, ImportChoices{}, why);
+            installMaterialImport(root, *doc, commands, asked, cancelled);
+        } else
+            root.importAudio = [&](const std::string &name, AudioImport &out, std::string &) {
+                return doc->prepareImport(name, 1, out);
+            };
+        root.arrangement.canvas.filesDropped(withBroken, static_cast<int>(root.arrangement.geometry.x(textproj::kPPQ)),
+                                             laneTop(root, 4) + 10);
+        if (copied) {
+            if (auto *prompt = root.importPrompt()) {
+                prompt->copy.setToggleState(true, juce::dontSendNotification);
+                prompt->answer(true);
+            }
+            check(asked.size() == 1 && asked.front().copyIn, "DF-E108: the damaged WAV's drop is copied on import");
+        }
+        root.frame();
+        if (cancelled) {
+            check(empty() && OpJournal(doc->store()).headSeq() == head &&
+                      root.error().find("came in") == std::string::npos,
+                  "DF-E108: a cancelled Copy-on-import drop imports neither the damaged WAV nor the MIDI file");
+            continue;
+        }
+        const auto where = std::string(copied ? " with Copy on import" : " on the plain path");
+        check(midiOnly(), ("DF-E108: the readable MIDI file lands beside a damaged WAV" + where).c_str());
+        check(root.error().find("Broken") != std::string::npos && root.error().find("came in") != std::string::npos,
+              ("DF-E108: the damaged WAV is named and the MIDI file said to have come in" + where).c_str());
+        check(root.command(AppCommands::Undo) && empty(), ("DF-E108: one Undo removes the MIDI clip" + where).c_str());
+    }
+    keepImportChoices(settings, savedChoices, why);
+    settings.set("files.copyImportedMedia", savedCopy, {}, why);
+    settings.set("editing.importOptions", savedOptions, {}, why);
+}
+void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
+    const auto path = dir / "Scale.mid";
+    writeDropMidi(path);
     std::string error;
     auto document = ProjectDocument::open(dir / "midi-file-drop.adi", true, {}, error);
     check(document != nullptr, "a project for the MIDI file drop");
@@ -51897,6 +52120,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Strip readouts)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--mixed-drop-only") {
+        mixedFileDrop(commands, temp.path());
+        std::printf("%d checks, %d failures (Mixed drop)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mixer-menus-only") {
         mixerDragLive(commands, temp.path());
         mixerAutomationMenus(commands, temp.path());
@@ -56516,6 +56744,7 @@ int main(int argc, char **argv) {
     trace("audioDrop", [&] { audioDrop(commands, temp.path()); });
     trace("deviceDropInstructions", [&] { deviceDropInstructions(commands, temp.path()); });
     trace("midiFileDrop", [&] { midiFileDrop(commands, temp.path()); });
+    trace("mixedFileDrop", [&] { mixedFileDrop(commands, temp.path()); });
     trace("importPrompt", [&] { importPrompt(commands, settings, temp.path()); });
     trace("plainDropReadsOffTheWindow", [&] { plainDropReadsOffTheWindow(commands, settings, temp.path()); });
     trace("browserDefaultPresetStatus", [&] { browserDefaultPresetStatus(commands, temp.path()); });

@@ -254,6 +254,9 @@ public:
     [[nodiscard]] SnapshotAllResult snapshotDeviceState(std::int64_t deviceId, std::int64_t nowMs,
                                                         SnapshotGestures, EditorCapture = EditorCapture::Settle,
                                                         const EditorClone& = {});
+    /// Track removal: obtain every selected device image before publishing any of them.
+    [[nodiscard]] SnapshotAllResult snapshotForRemoval(std::span<const std::int64_t> devices,
+                                                      std::int64_t nowMs, SnapshotGestures, const EditorClone&);
     [[nodiscard]] std::vector<std::int64_t> openPluginEditors() const;
     [[nodiscard]] bool hasPluginEditorState(std::optional<std::int64_t> deviceId = {}) const noexcept;
     void abandonPluginEditor(std::int64_t deviceId) noexcept;

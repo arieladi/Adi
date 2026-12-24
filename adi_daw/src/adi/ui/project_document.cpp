@@ -1919,6 +1919,36 @@ bool ProjectDocument::requirePluginState() {
     if (refuseDuringExport()) return false;
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
+bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
+    if (refuseDuringExport() || !synchronise()) return false;
+    try {
+        // Both group descendants and rack chains disappear with their owner.
+        SQLite::Statement read(store_->db(),
+            "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
+            "UNION SELECT t.id FROM tracks t JOIN removed r ON t.parent_id=r.id),"
+            "chains(id) AS (SELECT id FROM device_chains WHERE track_id IN (SELECT id FROM removed) "
+            "UNION SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+            "JOIN chains p ON p.id=d.chain_id) SELECT d.id FROM devices d JOIN chains c ON d.chain_id=c.id");
+        std::set<std::int64_t> selected;
+        for (const auto track : tracks) {
+            read.reset();
+            read.bind(1, track);
+            while (read.executeStep()) {
+                const auto id = read.getColumn(0).getInt64();
+                const auto *entry = session_.entryFor(id);
+                if (entry && !entry->placeholder && !entry->parked && !entry->retired &&
+                    !mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+                    selected.insert(id);
+            }
+        }
+        if (selected.empty()) return true;
+        const std::vector<std::int64_t> ids(selected.begin(), selected.end());
+        return capturePluginStateImpl({}, false, nullptr, engine::ParamOps::EditorCapture::Settle, ids);
+    } catch (const std::exception &error) {
+        error_ = error.what();
+        return false;
+    }
+}
 bool ProjectDocument::refuseDuringExport() {
     if (!exporting()) return false;
     error_ = kExportEditRefusal;
@@ -2021,7 +2051,8 @@ std::unique_ptr<device::DeviceInstance> ProjectDocument::clonePluginEditorDevice
 }
 bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
                                             std::vector<engine::ParamOps::PluginEditorState> *fileEditors,
-                                            engine::ParamOps::EditorCapture editorCapture) {
+                                            engine::ParamOps::EditorCapture editorCapture,
+                                            std::span<const std::int64_t> removal) {
     pluginStateWarning_.clear();
     if (store_->readOnly())
         return true;
@@ -2037,24 +2068,29 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
             return true;
     }
-    if (!deviceId && mixerDrag_ && !endMixerDrag())
+    if (!deviceId && removal.empty() && mixerDrag_ && !endMixerDrag())
         return false;
     // Observe hosted touches already queued for the owner. A recorded touch
     // must close as an envelope edit before ParamOps finishes ordinary knobs.
     if (recording_ && session_.automationArmed() && !drainParameterEdits(256))
         return false;
-    if (!closeAutomationWrites(deviceId))
-        return false;
+    if (removal.empty()) {
+        if (!closeAutomationWrites(deviceId)) return false;
+    } else {
+        for (const auto id : removal)
+            if (!closeAutomationWrites(id)) return false;
+    }
     const auto now = captureNowMs();
     // State capture keeps a global pending FIFO. A targeted request can
     // refuse an unrelated open touch, but must not finish it as a static edit.
     using Gestures = engine::ParamOps::SnapshotGestures;
-    const auto finish = deviceId && (!parameterWrites_.empty() || !nativeWrites_.empty())
+    const auto finish = (deviceId || !removal.empty()) && (!parameterWrites_.empty() || !nativeWrites_.empty())
                             ? Gestures::Completed : Gestures::FinishOpen;
     using Policy = engine::ParamOps::SnapshotPolicy;
     const auto policy = bestEffort ? Policy::UseStoredOnCaptureFailure : Policy::RequireAll;
     const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
-    auto captured = deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish, editorCapture, clone)
+    auto captured = !removal.empty() ? parameterOps_.snapshotForRemoval(removal, now, finish, clone)
+                  : deviceId ? parameterOps_.snapshotDeviceState(*deviceId, now, finish, editorCapture, clone)
                              : parameterOps_.snapshotAll(now, finish, policy, clone);
     // Several independently committed devices may precede a refusal. Publish those writes too.
     if (captured.journalOps != 0) {
@@ -2081,6 +2117,8 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         error_ += captured.status.message.empty() ? "." : ": " + captured.status.message;
         return false;
     }
+    if (!removal.empty() && captured.stateOps != 0)
+        for (const auto id : removal) clearOpenPluginEditorSave(id);
     if (deviceId && (editorCapture == engine::ParamOps::EditorCapture::Close || captured.stateOps != 0)) {
         try {
             clearOpenPluginEditorSave(*deviceId);
@@ -2800,7 +2838,7 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     return followed;
 }
 namespace {
-bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::string &error) {
+bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::string &error, bool inTrack = false) {
     auto copy = readDeviceCopy(store, id);
     if (!copy.ok) {
         error = copy.error.empty() ? "The device could not be copied." : copy.error;
@@ -2808,7 +2846,7 @@ bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::st
     }
     // A rack with nested chains reads, but the engine cannot paste it (no nested chain image yet):
     // refused here, so a Cut never removes what could not come back.
-    if (copy.hasNestedChains) {
+    if (copy.hasNestedChains && !inTrack) {
         error = "A rack with chains inside it cannot be copied yet (rack paste needs a nested chain image).";
         return false;
     }
@@ -2870,12 +2908,16 @@ void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &ins
 } // namespace
 
 bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
+    return copyDeviceImage(id, out, false);
+}
+
+bool ProjectDocument::copyDeviceImage(std::int64_t id, DeviceCopy &out, bool inTrack) {
     if (refuseDuringExport()) return false;
     try {
         const auto source = appliedSource(*store_);
         const auto sequence = source.sequence();
         DeviceCopy copy;
-        if (!readClipboardDevice(*store_, id, copy, error_))
+        if (!readClipboardDevice(*store_, id, copy, error_, inTrack))
             return false;
         const auto *entry = session_.entryFor(id);
         if (!store_->readOnly() && entry && !entry->placeholder && !entry->parked && !entry->retired &&
@@ -2896,6 +2938,57 @@ bool ProjectDocument::copyDevice(std::int64_t id, DeviceCopy &out) {
         if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
             throw std::runtime_error("The source project changed while the device was being copied.");
         out = std::move(copy);
+        return true;
+    } catch (const std::exception &error) {
+        error_ = error.what();
+        return false;
+    }
+}
+
+// DF-E108: Copy and Duplicate borrow the device clipboard reader. A complete
+// track image already includes rack children. Keep the blobs private until
+// the destination track and its rows commit together.
+bool ProjectDocument::copyTrackDevices(Payload &contents, OpTransactionInputs &inputs) {
+    if (refuseDuringExport()) return false;
+    try {
+        const auto source = appliedSource(*store_);
+        const auto sequence = source.sequence();
+        std::set<std::int64_t> captured;
+        std::set<std::string> included;
+        auto replacements = Payload::array();
+        auto &rows = contents.at("rows");
+        for (const auto &entry : rows) {
+            if (entry.at("table") != "devices" || !entry.at("after").is_null()) continue;
+            const auto id = entry.at("before").at("id").get<std::int64_t>();
+            const auto *live = session_.entryFor(id);
+            if (!live || live->placeholder || live->parked || live->retired ||
+                mix::functionForReference(live->resolvedFormat, live->resolvedUid)) continue;
+            DeviceCopy copy;
+            if (!copyDeviceImage(id, copy, true)) return false;
+            captured.insert(id);
+            const auto replace = [&](const char *table, Payload key, Payload row) {
+                row.update(key);
+                replacements.push_back({{"table", table}, {"key", std::move(key)},
+                                        {"before", std::move(row)}, {"after", nullptr}});
+            };
+            for (const auto &p : copy.insert.at("params"))
+                replace("plugin_params", {{"device_id", id}, {"param_id", p.at("param")}},
+                        {{"name", p.at("name")}, {"normalized_value", p.at("norm")}, {"real_value", p.at("real")},
+                         {"display", p.at("display")}, {"unit", p.at("unit")}, {"flags", p.at("flags")}});
+            for (const auto &p : copy.insert.at("state"))
+                replace("plugin_state", {{"device_id", id}, {"stream_role", p.at("role")}},
+                        {{"state_hash", p.at("hash")}, {"format_hint", p.at("hint")}});
+            for (auto &blob : copy.stateBlobs)
+                if (included.insert(blob.hash).second)
+                    inputs.stateBlobs.push_back(std::move(blob));
+        }
+        if (!source.alive() || source.sequence() != sequence || !source.sameConnection(appliedSource(*store_)))
+            throw std::runtime_error("The source project changed while the track was being copied.");
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const Payload &entry) {
+            return (entry.at("table") == "plugin_state" || entry.at("table") == "plugin_params") &&
+                   captured.contains(entry.at("before").at("device_id").get<std::int64_t>());
+        }), rows.end());
+        for (auto &row : replacements) rows.push_back(std::move(row));
         return true;
     } catch (const std::exception &error) {
         error_ = error.what();
@@ -4744,6 +4837,28 @@ bool ProjectDocument::commitMaterialBatch(clip_edit::MaterialEdit &material, con
     }
     error_.clear();
     return true;
+}
+ProjectDocument::MaterialLanding ProjectDocument::landMaterialBatch(
+    clip_edit::MaterialEdit &material, const MaterialBatchJob &job,
+    const std::function<bool(std::vector<OpRequest> &)> &appendMidi, const std::function<std::string()> &midiError,
+    bool stopRequested) {
+    std::string midiWarning;
+    if (material.edit.ok && appendMidi && !appendMidi(material.edit.requests))
+        midiWarning = midiError();
+    MaterialLanding landed;
+    landed.committed = commitMaterialBatch(material, job);
+    const auto &first = job.batch.imports.front();
+    landed.clip = landed.committed ? first.clipId : 0;
+    landed.track = first.track;
+    landed.why = landed.committed ? std::move(midiWarning) : error_;
+    // SC-389: an audio file that could not be read keeps no readable MIDI file out, as on the plain path.
+    if (!landed.committed && material.refusedImport && !stopRequested && appendMidi) {
+        std::vector<OpRequest> alone;
+        if (appendMidi(alone))
+            landed.why += (landed.why.ends_with('.') || landed.why.ends_with(".)") ? " " : ". ") +
+                          std::string("The MIDI file came in.");
+    }
+    return landed;
 }
 bool ProjectDocument::deviceTargetCurrent(std::int64_t id, const engine::DeviceRuntimeToken &expected,
                                           std::uint64_t stamp) {

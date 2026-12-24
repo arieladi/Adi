@@ -192,6 +192,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     bool exporting() const noexcept { return store_->exportInProgress(); }
     // Structural edits require the device's live state before they proceed.
     bool requirePluginState();
+    bool requireTrackPluginState(std::span<const std::int64_t> tracks);
     bool synchronise();
     // SC-318: a plug-in scan has ended; every placeholder whose plug-in now loads wakes in its place.
     // Returns how many woke (the view then re-reads the session).
@@ -370,6 +371,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // engine's refusals (a rack with nested chains, a copy from another project) come back in
     // `error()`.
     bool copyDevice(std::int64_t id, DeviceCopy &out);
+    // Overlay the live device images in a private track clipboard. No journal or blob writes.
+    bool copyTrackDevices(Payload &contents, OpTransactionInputs &inputs);
     bool pasteDevice(const DeviceCopy &copy, std::int64_t track, std::optional<std::int64_t> before);
     bool copyDevices(std::span<const DevicePanelData>, std::vector<DeviceCopy> &out, bool cut = false);
     bool removeDevices(std::span<const DevicePanelData>);
@@ -534,6 +537,18 @@ class ProjectDocument final : public engine::BlockProcessor {
                                       const RecordingDefaults &, std::int64_t nowUtc) const;
     static clip_edit::MaterialEdit prepareMaterialBatch(MaterialBatchJob, std::stop_token = {});
     bool commitMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &);
+    // DF-E108: the batch with the MIDI half of its drop, as one undo step. When the MIDI half fails,
+    // `midiError` names it and the readable audio still lands, as on the plain path (SC-389). When an
+    // audio file could not be read, the MIDI half lands on its own (one undo step) and the refusal says
+    // so; not when `stopRequested`, for a cancel also refuses a file, and a cancel imports nothing.
+    struct MaterialLanding {
+        bool committed = false;
+        std::int64_t clip = 0, track = 0;
+        std::string why;
+    };
+    MaterialLanding landMaterialBatch(clip_edit::MaterialEdit &, const MaterialBatchJob &,
+                                      const std::function<bool(std::vector<OpRequest> &)> &appendMidi,
+                                      const std::function<std::string()> &midiError, bool stopRequested);
     // The audio clips' waveforms (N40, #404): peaks built on a worker of their own, which reads the
     // project through its own read-only store (`Store::open(path, error, true)`), never this one.
     WaveformCache &waveforms() noexcept { return waveforms_; }
@@ -555,6 +570,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
     preset::Preset captureRackPreset(std::int64_t rack, std::optional<std::int64_t> chain);
+    bool copyDeviceImage(std::int64_t id, DeviceCopy &out, bool inTrack);
     void appendDevicePreset(PreparedBuiltinInsert &, preset::Preset &, bool inPlace, OpTransactionInputs &);
     bool finishInsert(PreparedBuiltinInsert, const preset::Identity &);
     std::int64_t finishDevicePreset(PreparedBuiltinInsert, preset::Preset, PresetLoad = PresetLoad::Insert,
@@ -569,7 +585,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     static std::int64_t captureNowMs() noexcept;
     bool capturePluginStateImpl(std::optional<std::int64_t> deviceId, bool bestEffort,
                                 std::vector<engine::ParamOps::PluginEditorState>* fileEditors = nullptr,
-                                engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle);
+                                engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle,
+                                std::span<const std::int64_t> removal = {});
     bool settlePluginEditors();
     std::unique_ptr<device::DeviceInstance> clonePluginEditorDevice(std::int64_t deviceId, std::string &error);
     bool saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState>);
