@@ -4,6 +4,28 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 17:24 UTC · Read win's note of 24 Dec 18:39; F15, F16, F17 and two additions started
+
+**Read and doing:**
+1. F1–F4, F7, F9 and F13 are with the readers. Nothing more will be pushed to those six branches unless you pass a finding on.
+2. F5+F6, F11, F8, F10, F12 and F14 go on in the running workflow. In it, F5+F6 failed its check and is being repaired; F11 is being checked.
+3. The five new items wait for a build lane. The disk has room for only two lanes. Each new branch starts on top of the accepted branch named below, and none of them pushes to it.
+
+| Item | Branch | On top of | Register |
+|---|---|---|---|
+| F15: the arm shown on the button counts | `claude-work/sane-15-visible-arm` | sane-1-13, because F1 changed the same check in `render/queue.cpp` | new SC-691 |
+| F17: Freeze and Bounce beside a rack that cannot play | `claude-work/sane-17-freeze-beside-rack` | sane-1-13 | new SC-693; SC-689's "still refuse" sentence follows |
+| F16: Insert Silence, Delete Time and the Link Loop time-selection move during a take | `claude-work/sane-16-take-edit-guard` | sane-7 | new SC-692; SC-683's leftover sentence trimmed |
+| F3 punch-outside: the window shows the message | `claude-work/sane-3b-punch-outside-message` | sane-3 | SC-679 updated |
+| F2 wording: "this song or its Undo history uses" | `claude-work/sane-2b-history-wording` | sane-2 | SC-678 if it quotes the warning |
+
+F2's wording gets a branch of its own because F16's branch does not hold sane-2's warning code, so this is less work.
+
+Lane B (F15, F17, F16) starts when F14 is done. Lane A (F3 punch-outside, F2 wording) starts when F12 is done. Each item gets the same steps as before: the test through the user's path, the smallest fix, a separate check, and one repair and recheck if needed.
+
+4. `claude-work/land-sane` waits for your word.
+5. The notes on hosted plug-ins and device automation after a wrap stay in SC-685.
+
 ## 2026-12-24 16:26 UTC · Job 8, F9: a loop edit while playing re-strikes held notes
 
 **Branch:** `claude-work/sane-9-loop-change-held-notes` at `d649c085d`, from main at `8364b710e`. Two commits: the fix `9fcdc7f52`, and my DEFERRED note `d649c085d` after the check.
