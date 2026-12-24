@@ -403,6 +403,7 @@ subject, say so in your log instead of writing it twice.
 | 0314 | win | `win/records-23-December-2026` | a drum chain's preset waits for a reading of Live 12; Save Preset stays off for drum chains until then (SC-308) | used |
 | 0315 | win | `win/records-23-December-2026` | the register marks a behaviour that works only with a staged format step as partly on main | used |
 | 0316 | win | `win/records-23-December-2026` | a rack's zone fades follow Live 12's level law; songs saved before keep their zones and play at the new levels | used |
+| 0317 | win | `win/records-adr-0317` | the old work that never joined ADI: what comes along after the move, in which order, and what stays in the archive; the plug-ins get a new clean public repository now | used |
 
 `tools/validate_schema.py` check 8 enforces it: a number that exists in
 `DECISIONS.md` while its row still says `reserved` is a row someone forgot, a
