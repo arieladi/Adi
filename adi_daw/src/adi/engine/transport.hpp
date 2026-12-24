@@ -20,6 +20,13 @@ struct RecordingPunchWindow {
     friend bool operator==(const RecordingPunchWindow&,const RecordingPunchWindow&)=default;
 };
 
+// The loop as a transport's stream history sees it: the position, the bounds and the first
+// wrap. At namespace scope so that a Transport member can be brace-initialised (clang).
+struct TransportLaps {
+    std::int64_t position = 0, begin = 0, end = 0, streamed = 0, first = -1;
+    bool looping = false;
+};
+
 // Single driver-thread state. Commands execute BETWEEN callbacks (or with the
 // driver stopped). A UI must marshal commands to that driver, never mutate this
 // concurrently. Nodes read the same block origin; Session advances it once.
@@ -39,6 +46,7 @@ public:
               streamed_ = 0;
           firstWrap_ = -1;
           retimedLeadInWrap_ = -1;
+          forgetEdits();
           ++revision_;
       }
   }
@@ -55,6 +63,10 @@ public:
     /// revision and elapsed stream history; shortened bounds can cause a real
     /// wrap, exactly as advancing through the loop end would.
     void retimeLoop(std::int64_t begin, std::int64_t end, bool enabled = true) noexcept;
+    /// An authored Loop switch or brace edit (SC-685). Stopped, it is loop(). Playing, the
+    /// position stays, so the play revision and stream history stay too: nothing is heard.
+    /// The laps played before the edit are kept for delayed readers.
+    void editLoop(std::int64_t begin, std::int64_t end, bool enabled = true) noexcept;
     // A one-shot selection follows the linear timeline while the authored loop stays in place.
     void setPlaybackEnd(std::int64_t sample) noexcept { playbackEnd_ = sample > position_ ? sample : -1; }
     [[nodiscard]] std::int64_t playbackRemaining() const noexcept {
@@ -75,6 +87,10 @@ public:
     /// zero. Unlike delayedSample, it describes time even before audio arrives.
     [[nodiscard]] std::int64_t inputSample(std::int32_t offset, std::int32_t arrival) const noexcept;
     [[nodiscard]] std::int32_t inputContiguousFrames(std::int64_t sample, std::int32_t count) const noexcept;
+    /// Consecutive frames from delayedSample(offset, delay) before that timeline jumps,
+    /// including a wrap of the laps played before an editLoop.
+    [[nodiscard]] std::int32_t delayedContiguousFrames(std::int32_t offset, std::int32_t delay,
+                                                       std::int32_t count) const noexcept;
     // Number of consecutive timeline samples before the next wrap. Used to
     // request ranges without walking every sample of the read-ahead horizon.
     [[nodiscard]] std::int64_t contiguousFrames(std::int64_t offset, std::int64_t count) const noexcept;
@@ -83,7 +99,14 @@ public:
     /// Timeline frames advanced since this run started (play, locate, loop or
     /// the end of a count-in); saturates rather than wrapping.
     [[nodiscard]] std::int64_t streamedFrames() const noexcept { return streamed_; }
+    /// Frames of this run a delayed reader can look back on. Equal to streamedFrames()
+    /// unless editLoop had to forget laps from before an earlier edit.
+    [[nodiscard]] std::int64_t historyFrames() const noexcept { return streamed_ - historyStart_; }
 private:
+    using Laps = TransportLaps;
+    [[nodiscard]] Laps laps() const noexcept;
+    [[nodiscard]] static std::int64_t lapsBehind(const Laps&, std::int64_t behind) noexcept;
+    void forgetEdits() noexcept { hasPrior_ = false; eraStart_ = historyStart_ = 0; }
     [[nodiscard]] std::int64_t sampleBehind(std::int64_t behind) const noexcept;
     std::int64_t position_ = 0, begin_ = 0, end_ = 0;
     std::uint64_t revision_ = 0;
@@ -91,6 +114,10 @@ private:
     std::int64_t streamed_ = 0;
     std::int64_t firstWrap_ = -1; ///< stream offset of this run's first wrap
     std::int64_t retimedLeadInWrap_ = -1; ///< first wrap after a newly projected lead-in
+    Laps prior_{};             ///< the laps before the last editLoop that followed a wrap
+    bool hasPrior_ = false;
+    std::int64_t eraStart_ = 0;     ///< stream offset of that edit
+    std::int64_t historyStart_ = 0; ///< stream offset before which history is forgotten
     std::int64_t countInTotal_ = 0, countInLeft_ = 0;
     bool (*playbackBlocker_)() noexcept = nullptr;
     std::int64_t playbackEnd_ = -1;

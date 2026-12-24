@@ -260,14 +260,15 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 // for callback offsets, loop arithmetic and conversion guards.
 constexpr std::int64_t limit = std::int64_t{1} << 50;
 std::int32_t delayLeadIn(const Transport& transport, std::int32_t delay) noexcept {
-    return static_cast<std::int32_t>(std::max<std::int64_t>(0,delay-transport.streamedFrames()));
+    return static_cast<std::int32_t>(std::max<std::int64_t>(0,delay-transport.historyFrames()));
 }
 std::int64_t playbackSample(const Transport& transport, std::int32_t offset, std::int32_t delay) noexcept {
     return delay ? transport.delayedSample(offset,delay) : transport.sampleAt(offset);
 }
 std::int32_t contiguousPlayback(const Transport& transport,std::int32_t offset,std::int32_t frames,
                                 std::int32_t delay) noexcept {
-    return transport.inputContiguousFrames(playbackSample(transport,offset,delay),frames);
+    return delay ? transport.delayedContiguousFrames(offset,delay,frames)
+                 : transport.inputContiguousFrames(transport.sampleAt(offset),frames);
 }
 // SC-211. Both Arrangement and Session use the clip's own parameters. Grid
 // Preserve divides musical time, then projects back through the saved AWRP map.

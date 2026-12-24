@@ -499,9 +499,10 @@ void loopClockProjection() {
     check(session.refresh(*project.store), "publish an actual saved loop edit");
     {
         auto block = session.beginRender();
+        // SC-685: the playhead does not move, so the play revision and the delay history stay.
         check(block.loopBeginTick() == 2000 && block.loopEndTick() == 500000 &&
-              session.transport().revision() != playRevision && session.transport().delayedSample(0, 20) == -1,
-              "different authored ticks retain the existing explicit loop-edit revision semantics");
+              session.transport().revision() == playRevision && session.transport().delayedSample(0, 20) >= 0,
+              "an authored loop edit while playing keeps the play revision and the delay history");
     }
 }
 

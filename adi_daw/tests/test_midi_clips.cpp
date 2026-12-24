@@ -12,6 +12,8 @@
 #include "adi/store.hpp"
 #include "adi/ui/midi_output_feed.hpp"
 #include "adi/ui/note_edits.hpp"
+#include "adi/ui/loop_edits.hpp"
+#include "adi/transport_settings.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
@@ -2215,6 +2217,40 @@ void chaseNotesSwitch(){
         }
     }
 }
+// SC-685: the window's Loop switch and brace (ui::setLoop, committed and synchronised as the
+// document does) while a note is held. The playing position does not move, so nothing is heard:
+// no note-off and no new note-on, with Chase MIDI Notes on or off. Live 12 plays on.
+void loopEditKeepsHeldNotes(){
+    constexpr auto quarter=textproj::kPPQ; // 24,000 samples at 120 BPM and 48 kHz
+    enum class Change{On,OffAfterWrap,Moved,MovedAfterWrap};
+    const auto setLoop=[](Fixture& f,bool on,ui::LoopRange range){
+        const auto edit=ui::setLoop(readTransportSettings(*f.store),on,range);
+        if(!edit.refusal.empty() || edit.ops.empty() || !OpJournal(*f.store).commit(edit.ops).ok)
+            throw std::runtime_error("commit the loop edit");
+    };
+    for(const bool chase:{true,false})for(const auto change:{Change::On,Change::OffAfterWrap,Change::Moved,Change::MovedAfterWrap}) {
+        Fixture f;f.clip(1,0,8*quarter,8*quarter);
+        const bool wraps=change==Change::OffAfterWrap || change==Change::MovedAfterWrap;
+        if(change!=Change::On)setLoop(f,true,{0,wraps?quarter:2*quarter});
+        f.load();f.session.setChaseMidiNotes(chase);
+        const std::int64_t editAt=wraps?24000+512:10240;
+        while(f.clock<editAt)f.render();
+        check(f.instrument->balance()==1,"SC-685: the long note sounds before the loop edit");
+        const auto before=f.instrument->count;
+        switch(change){
+        case Change::On:setLoop(f,true,{0,4*quarter});break;
+        case Change::OffAfterWrap:setLoop(f,false,{0,quarter});break;
+        case Change::Moved:setLoop(f,true,{quarter/4,3*quarter});break;
+        case Change::MovedAfterWrap:setLoop(f,true,{0,2*quarter});break;
+        }
+        f.refresh();
+        while(f.clock<editAt+8192)f.render();
+        const char* name[]={"Loop switched on","Loop switched off just after a wrap","the brace moved","the brace moved after a wrap"};
+        const auto label=std::string("SC-685: ")+name[static_cast<int>(change)]+(chase?" (Chase on)":" (Chase off)")+
+                         " neither releases nor strikes the held note again";
+        check(f.instrument->count==before && f.instrument->balance()==1,label.c_str());
+    }
+}
 void loopEntry(){
     Fixture f;f.clip(1,0,240240,240240);
     f.store->db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=24024,loop_len_ticks=48048,content_offset_ticks=12012");
@@ -3807,7 +3843,7 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "pitch-bend") livePitchBendOwnership(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="chase-notes")chaseNotesSwitch();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
+    try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="chase-notes")chaseNotesSwitch();if(only=="all"||only=="loop-edit")loopEditKeepsHeldNotes();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
     try { if (only == "all" || only == "knot-clock") expressionKnotFollowsNoteClock(); }
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only == "all" || only == "session-slots") storedSessionSlots(); }

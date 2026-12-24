@@ -18,6 +18,7 @@
 #include <limits>
 #include <numeric>
 #include <string>
+#include <vector>
 
 namespace {
 using adi::engine::Transport;
@@ -227,6 +228,77 @@ void authoredRamps() {
               "a private tempo step keeps the integrated ramp prefix and takes effect at its boundary");
     }
 }
+// SC-685: an authored Loop switch or brace edit while playing (editLoop) keeps the position, the
+// revision and the stream. A delayed reader then reads exactly what was played `delay` frames ago,
+// across wraps before and after the edit, and its runs end where that history jumps. History from
+// before an older edit that followed a wrap is forgotten: the reader is told -1 there, never a
+// sample that was not played.
+void authoredLoopEdits() {
+    struct Edit { std::int64_t at, begin, end; bool on; };
+    struct Script { const char* name; std::int64_t begin, end; bool on; std::int64_t start; std::vector<Edit> edits; };
+    const std::vector<Script> scripts{
+        {"Loop switched off just after a wrap", 100, 400, true, 150, {{260, 100, 400, false}}},
+        {"the brace moved just after a wrap", 100, 400, true, 150, {{260, 50, 600, true}}},
+        {"the brace shortened just after a wrap", 100, 400, true, 150, {{260, 100, 300, true}}},
+        {"Loop switched on, then wrapping", 0, 300, false, 200, {{40, 0, 300, true}}},
+        {"two edits after wraps forget the older laps", 100, 200, true, 100,
+         {{250, 100, 300, true}, {700, 100, 300, false}}},
+        {"a quick second edit before any new wrap", 100, 400, true, 150,
+         {{260, 100, 500, true}, {270, 100, 450, true}}},
+    };
+    for (const auto& script : scripts) {
+        Transport t;
+        t.loop(script.begin, script.end, script.on);
+        t.locate(script.start);
+        t.play();
+        std::vector<std::int64_t> played; // the timeline sample at each stream frame
+        std::int64_t forgotten = 0;       // stream frames before this are no longer readable
+        std::int64_t lastEraStart = 0;
+        bool kept = true, exact = true, runs = true;
+        std::size_t next = 0;
+        constexpr std::int32_t block = 7;
+        while (played.size() < 1200) {
+            if (next < script.edits.size() && static_cast<std::int64_t>(played.size()) >= script.edits[next].at) {
+                const auto& edit = script.edits[next++];
+                const auto revision = t.revision();
+                const auto position = t.position();
+                const auto wrapped = t.looping() && std::adjacent_find(played.begin() + lastEraStart, played.end(),
+                    [](std::int64_t a, std::int64_t b) { return b != a + 1; }) != played.end();
+                if (wrapped) {
+                    if (next > 1) forgotten = lastEraStart;
+                    lastEraStart = static_cast<std::int64_t>(played.size());
+                }
+                t.editLoop(edit.begin, edit.end, edit.on);
+                kept = kept && t.revision() == revision && t.position() == position &&
+                       t.streamedFrames() == static_cast<std::int64_t>(played.size());
+            }
+            for (std::int32_t i = 0; i < block; ++i) played.push_back(t.sampleAt(i));
+            t.advance(block);
+            const auto streamed = static_cast<std::int64_t>(played.size());
+            for (std::int32_t delay = 1; delay <= 600 && delay <= streamed; ++delay) {
+                const auto index = streamed - delay;
+                const auto expected = index < forgotten ? -1 : played[static_cast<std::size_t>(index)];
+                exact = exact && t.delayedSample(0, delay) == expected;
+                if (index < forgotten) continue;
+                const auto count = t.delayedContiguousFrames(0, delay, delay);
+                bool linear = count > 0;
+                for (std::int32_t j = 1; linear && j < count; ++j)
+                    linear = played[static_cast<std::size_t>(index + j)] == expected + j;
+                const bool ends = count == delay || played[static_cast<std::size_t>(index + count)] != expected + count;
+                runs = runs && linear && ends;
+            }
+        }
+        check(kept, std::string("SC-685: ") + script.name + " keeps the position, the revision and the stream");
+        check(exact, std::string("SC-685: ") + script.name + " leaves every delayed sample as it was played");
+        check(runs, std::string("SC-685: ") + script.name + " ends each delayed run where the played history jumps");
+    }
+    Transport stopped;
+    stopped.loop(0, 100);
+    const auto revision = stopped.revision();
+    stopped.editLoop(0, 200);
+    check(stopped.revision() != revision && stopped.loopEnd() == 200,
+          "SC-685: stopped, a loop edit is the plain loop() it always was");
+}
 }  // namespace
 
 int main() {
@@ -240,6 +312,7 @@ int main() {
     againstTheModel();
     advanceComposes();
     authoredRamps();
+    authoredLoopEdits();
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

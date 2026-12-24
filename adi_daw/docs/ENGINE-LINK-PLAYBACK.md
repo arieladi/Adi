@@ -47,8 +47,9 @@ The driver compares the tempo at the actual pinned position as well as the
 selected external BPM. After a backward seek or return to an earlier loop
 segment, repair replaces the future from the exact seek/loop boundary. The old
 valid generation can continue while the owner prepares that change. Retimed
-sample bounds of an unchanged musical loop preserve transport identity; an
-authored loop edit remains a discontinuity.
+sample bounds of an unchanged musical loop preserve transport identity. An
+authored loop edit while playing keeps it too, because the position does not
+move (SC-685); stopped, it starts a fresh history.
 
 Phase tracking counts fractional performed beats across loop wraps. A deliberate
 locate establishes a new local position. Errors of up to two frames are treated

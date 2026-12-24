@@ -28,6 +28,8 @@
 #include "adi/ops.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/tempo_edits.hpp"
+#include "adi/ui/loop_edits.hpp"
+#include "adi/transport_settings.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -1362,6 +1364,72 @@ void twoPointSplitSourceClocks() {
         (void)twoSplitAudioRoundTrip(f,width,1024,73,873,130,816,{1,ns(130)},{1,ns(816)});
     }
 }
+// SC-685: a Complex-warped clip plays on through the window's Loop switch and brace edits
+// (ui::setLoop, committed and synchronised as the document does): Loop switched on, switched off
+// just after a wrap, and the brace moved before and after a wrap. The playing position does not
+// move, so every sample matches a run without the edit; before the fix the stretcher's delayed
+// reader started its lead-in again and the track fell silent.
+void loopEditKeepsWarpReader() {
+    constexpr auto quarter=textproj::kPPQ; // 24,000 samples at 120 BPM and 48 kHz
+    constexpr int block=512;
+    enum class Change{None,On,OffAfterWrap,Moved,MovedAfterWrap};
+    const auto setLoop=[](Fixture& f,bool on,ui::LoopRange range){
+        const auto edit=ui::setLoop(readTransportSettings(*f.store),on,range);
+        if(!edit.refusal.empty() || edit.ops.empty() || !OpJournal(*f.store).commit(edit.ops).ok)
+            throw std::runtime_error("commit the loop edit");
+    };
+    // `wraps`: the song loop is one quarter long and the edit comes 576 samples after its first wrap.
+    const auto run=[&](bool wraps,Change change,std::int32_t& delay){
+        Fixture f(48000,2,12000,440);f.add(1,0,48000,0,12000);
+        auto& db=f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0);"
+            "UPDATE clips SET time_base=0,pos_ticks=0,length_ticks=46126080,pos_ns=NULL,length_ns=NULL,"
+            "loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760;"
+            "UPDATE audio_clips SET warp_enabled=1,warp_mode='complex'");
+        const std::array<WarpMarker,2> markers{{{0,0},{12000,quarter}}};
+        const auto map=audio::writeWarpMap(markers,12000);
+        if(!map)throw std::runtime_error("prepare the Warp marker map");
+        SQLite::Statement setMap(db,"UPDATE audio_clips SET warp_markers=? WHERE clip_id=1");
+        setMap.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));setMap.exec();
+        if(change!=Change::On)setLoop(f,true,{0,wraps?quarter:2*quarter});
+        f.load(block);
+        delay=f.session.clips()->warpLatencyFor(1);
+        const std::int64_t editAt=wraps?48*block:20*block; // 576 samples after the wrap at 24,000
+        std::vector<float> left;
+        for(std::int64_t at=0;at<editAt+8192;at+=block) {
+            if(at==editAt)switch(change){
+            case Change::None:break;
+            case Change::On:setLoop(f,true,{0,4*quarter});break;
+            case Change::OffAfterWrap:setLoop(f,false,{0,quarter});break;
+            case Change::Moved:setLoop(f,true,{quarter/4,3*quarter});break;
+            case Change::MovedAfterWrap:setLoop(f,true,{0,2*quarter});break;
+            }
+            if(at==editAt && change!=Change::None && !f.session.refresh(*f.store))throw std::runtime_error(f.session.error());
+            const auto out=f.render(block);
+            left.insert(left.end(),out.begin(),out.begin()+block);
+        }
+        return left;
+    };
+    for(const bool wraps:{false,true}) {
+        std::int32_t delay=0;
+        const auto reference=run(wraps,Change::None,delay);
+        const auto loud=std::count_if(reference.begin(),reference.end(),[](float v){return std::abs(v)>1e-3f;});
+        check(delay>block && loud>static_cast<std::ptrdiff_t>(reference.size()*3/4),
+              "SC-685: the Complex clip has a stretcher delay and sounds through the reference run");
+        const std::array changes=wraps?std::array{Change::OffAfterWrap,Change::MovedAfterWrap}:std::array{Change::On,Change::Moved};
+        for(const auto change:changes) {
+            const auto edited=run(wraps,change,delay);
+            const char* name[]={"","Loop switched on","Loop switched off just after a wrap","the brace moved","the brace moved after a wrap"};
+            const auto label=std::string("SC-685: ")+name[static_cast<int>(change)]+
+                             " plays the Complex clip on, sample for sample, with no gap for the stretcher's delay";
+            if(edited!=reference) {
+                std::size_t first=0;while(first<edited.size() && edited[first]==reference[first])++first;
+                std::printf("  first difference at %zu of %zu (delay %d)\n",first,edited.size(),delay);
+            }
+            check(edited==reference,label.c_str());
+        }
+    }
+}
 void twoPointSplitWarpFades() {
     constexpr auto quarter=textproj::kPPQ;
     for(const auto width:{Precision::Float32,Precision::Float64}) {
@@ -2677,6 +2745,7 @@ int main(int argc,char** argv) {
     test::TempDirectory home{"clip_playback","home"};setHome(home.path());
     try {
         if(only=="all" || only=="placement")placement();
+        if(only=="all" || only=="loop-edit-warp")loopEditKeepsWarpReader();
         if(only=="all" || only=="unwarped-tempo")unwarpedTempoChanges();
         if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
         if(only=="all" || only=="monitor-input")liveInputMonitoring();
