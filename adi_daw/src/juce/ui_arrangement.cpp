@@ -4212,10 +4212,8 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
                                    touchSource = t.lastTouched ? publication : nullptr] {
                                       if (!safe) return;
                                       if (touchSource) {
-                                          const auto captured = std::find_if(touchSource->begin(), touchSource->end(),
-                                              [&](const auto &d) { return d.id == t.ownerId; });
-                                          if (captured == touchSource->end() ||
-                                              !safe->root.devices.addLastTouchedParameter(*captured))
+                                          const auto *captured = publishedDevice(*touchSource, t.ownerId);
+                                          if (!captured || !safe->root.devices.addLastTouchedParameter(*captured))
                                               return;
                                       }
                                       if (safe) safe->root.showAutomation(track, t);

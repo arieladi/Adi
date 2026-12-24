@@ -205,6 +205,25 @@ inline double writtenAutomationValue(const AutomationTarget &t, double v) {
 inline double automationFloor(const AutomationTarget &t) noexcept {
     return engine::automationFloor(t.ownerKind, t.paramRef, t.valueDomain);
 }
+// One device's targets as the chooser lists them: the parameter last touched in a plug-in's own window,
+// its Device Activator, then the others in the order it declares them.
+inline void appendDeviceTargets(const DevicePanelData &d, std::vector<AutomationTarget> &out) {
+    const auto &parameters = d.declarations();
+    const auto touched = d.pluginTouch
+        ? std::find_if(parameters.begin(), parameters.end(), [&](const auto &p) { return p.id == d.pluginTouch->parameter; })
+        : parameters.end();
+    if (touched != parameters.end())
+        if (auto target = deviceTarget(d, *touched)) {
+            target->lastTouched = true;
+            out.push_back(std::move(*target));
+        }
+    if (d.activatorAvailable)
+        out.push_back(deviceActivatorTarget(d));
+    for (auto p = parameters.begin(); p != parameters.end(); ++p)
+        if (p != touched)
+            if (auto target = deviceTarget(d, *p))
+                out.push_back(std::move(*target));
+}
 // Live's lane chooser for a track (manual 25.2): the mixer's Speaker On, Panning and Volume,
 // and each send that has its row (a send without one has no lane to own yet); then each device on the
 // track, in its chain's order, with its automatable parameters. `devices` is the feed's publication.
@@ -235,24 +254,8 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
             out.push_back(sendTarget(send->id, sendLevelName(snapshot.tracks, destination)));
     }
     if (devices != nullptr) {
-        for (const auto &d : *devices) {
-            if (d.track != track) continue;
-            const auto &parameters = d.declarations();
-            const auto touched = d.pluginTouch
-                ? std::find_if(parameters.begin(), parameters.end(), [&](const auto &p) { return p.id == d.pluginTouch->parameter; })
-                : parameters.end();
-            if (touched != parameters.end())
-                if (auto target = deviceTarget(d, *touched)) {
-                    target->lastTouched = true;
-                    out.push_back(std::move(*target));
-                }
-            if (d.activatorAvailable)
-                out.push_back(deviceActivatorTarget(d));
-            for (auto p = parameters.begin(); p != parameters.end(); ++p)
-                if (p != touched)
-                    if (auto target = deviceTarget(d, *p))
-                        out.push_back(std::move(*target));
-        }
+        for (const auto &d : *devices)
+            if (d.track == track) appendDeviceTargets(d, out);
     }
     return out;
 }

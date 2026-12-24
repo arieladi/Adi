@@ -692,7 +692,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = clipView.hasToolPreview() || (editsHeld && editsHeld());
+        const bool held = clipView.hasToolPreview() || editHeld();
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -1150,6 +1150,8 @@ class AdiRootComponent final : public juce::Component,
     // a chain preset or a track default: a mapped knob still turning lands first, then the held parameter
     // edits. False, with the reason said, when they could not.
     bool settleHeldEdits();
+    // Whether settleHeldEdits has something to write: Undo can take it back at once.
+    bool editHeld() const;
     bool writeControllerPoint(const controllers::Address &, const controllers::Point &,
                               const std::optional<std::int64_t> &expectedHead);
     bool deleteControllerPoints(const controllers::Lane &, std::span<const std::uint64_t>);
@@ -1218,6 +1220,8 @@ class AdiRootComponent final : public juce::Component,
     // Window state, kept while the window lives.
     AutomationTarget automationTarget(std::int64_t track) const;
     std::vector<AutomationTarget> automationChoices(std::int64_t track) const;
+    // One device's choices, at any depth in its track's racks.
+    std::vector<AutomationTarget> deviceAutomationChoices(std::int64_t track, std::int64_t device) const;
     // The chooser reads its track's declarations on demand, independently
     // of Device View's subscriptions for live control values.
     std::function<std::shared_ptr<const ParameterPublication>(std::int64_t track)> automationParameters;

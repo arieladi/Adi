@@ -1162,14 +1162,14 @@ juce::String lateBlockText(AdiRootComponent &root, const engine::LateBlock &bloc
     const auto track = name(peaks.track.track);
     if (peaks.device.nanoseconds && root.devices.publication)
         if (const auto devices = root.devices.publication())
-            for (const auto &device : *devices)
-                if (device.id == peaks.device.device && device.track == peaks.device.track) {
-                    const auto effect = juce::String::fromUTF8(device.name.c_str());
-                    if (device.track == peaks.track.track)
-                        return "In the late buffer, " + track + " took the most time and " + effect + " was its slowest device.";
-                    return "In the late buffer, " + track + " took the most time and the slowest device was " +
-                           effect + " on " + name(device.track) + ".";
-                }
+            if (const auto *device = publishedDevice(*devices, peaks.device.device);
+                device && device->track == peaks.device.track) {
+                const auto effect = juce::String::fromUTF8(device->name.c_str());
+                if (device->track == peaks.track.track)
+                    return "In the late buffer, " + track + " took the most time and " + effect + " was its slowest device.";
+                return "In the late buffer, " + track + " took the most time and the slowest device was " +
+                       effect + " on " + name(device->track) + ".";
+            }
     return track + " took the most time in the late buffer.";
 }
 } // namespace

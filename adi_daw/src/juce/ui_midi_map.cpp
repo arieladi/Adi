@@ -215,18 +215,17 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
                     return sendTarget(id, snapshot->tracks, send->destinationId);
         if (b.at("target_kind") == "device" && root.devices.publication)
             if (const auto devices = root.devices.publication())
-                for (const auto &device : *devices)
-                    if (device.id == id) {
-                        if (b.at("target_param").get_ref<const std::string &>() == kDeviceActivatorParamRef)
-                            return deviceActivatorTarget(device);
-                        for (const auto &declaration : device.declarations())
-                            if (auto choice = deviceTarget(device, declaration); choice && assigned(b, *choice))
+                if (const auto *device = publishedDevice(*devices, id)) {
+                    if (b.at("target_param").get_ref<const std::string &>() == kDeviceActivatorParamRef)
+                        return deviceActivatorTarget(*device);
+                    for (const auto &declaration : device->declarations())
+                        if (auto choice = deviceTarget(*device, declaration); choice && assigned(b, *choice))
+                            return choice;
+                    if (device->declarations().empty())
+                        for (const auto &choice : root.deviceAutomationChoices(device->track, id))
+                            if (assigned(b, choice))
                                 return choice;
-                        if (device.declarations().empty())
-                            for (const auto &choice : root.automationChoices(device.track))
-                                if (assigned(b, choice))
-                                    return choice;
-                    }
+                }
         return {};
     }
 
@@ -320,7 +319,9 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         turns.erase(found);
         const auto &target = last.target;
         if (target.ownerKind == "device") {
-            if (root.devices.gesture)
+            // A device deleted in mid-turn took its edit with it: there is nothing to end, and nothing to say.
+            const auto devices = root.devices.publication ? root.devices.publication() : nullptr;
+            if (root.devices.gesture && (!devices || publishedDevice(*devices, target.ownerId)))
                 root.devices.gesture(target.ownerId, target.nativeParamId, Message::End, last.value);
         } else if (root.endBoundDrag) {
             root.endBoundDrag(binding);
@@ -524,6 +525,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
     void settle() {
         settleWhere([](const Turn &) { return true; });
     }
+    bool turning() const noexcept { return !turns.empty(); }
     void sync() {
         const auto now = juce::Time::getMillisecondCounterHiRes();
         settleWhere([now](const Turn &item) { return now - item.moved >= 250.; });
@@ -624,6 +626,9 @@ void AdiRootComponent::remoteMidi(const std::string &port, int channel, int numb
 }
 void AdiRootComponent::settleRemoteMidi() {
     if (midiMap_) midiMap_->settle();
+}
+bool AdiRootComponent::editHeld() const {
+    return (midiMap_ && midiMap_->turning()) || (editsHeld && editsHeld());
 }
 bool AdiRootComponent::settleHeldEdits() {
     settleRemoteMidi();
