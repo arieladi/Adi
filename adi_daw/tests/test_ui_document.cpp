@@ -6727,8 +6727,9 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
 }
 // SC-679: audio and MIDI recorded in one pass. The audio cannot be placed, as with a full drive, so it
 // stays in the recording folder. The played notes are still added where they were played, and the
-// message says so. Both the plain take and the loop take.
-void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop) {
+// message says so. Both the plain take and the loop take. With nothing played, the plain take adds an
+// empty MIDI clip, as a take whose audio is added does, and the loop take is refused as before.
+void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool played = true) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
     check(doc != nullptr, "SC-679: a project for a mixed take whose audio cannot be added");
@@ -6775,10 +6776,15 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop) {
         doc->tick(io.streamTimeSamples);
     };
     block();
-    check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
-              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
-          "SC-679: one note is played while the take records");
-    for (int i = 0; i < (loop ? 6 : 2); ++i)
+    if (played)
+        check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
+                  doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+              "SC-679: one note is played while the take records");
+    // The device loses one block of input, so the kept WAV has a silent stretch the message must name.
+    io.unmeasuredInputGap = true;
+    block();
+    io.unmeasuredInputGap = false;
+    for (int i = 0; i < (loop ? 5 : 1); ++i)
         block();
     doc->stopRecording();
     block();
@@ -6795,6 +6801,26 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop) {
     const auto midiClips = [&] {
         return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND kind='midi'").getInt();
     };
+    check(landed && landed->warns() &&
+              landed->message.find("64 frames of audio lost at take frame") != std::string::npos,
+          "SC-679: the window is told to show the message, and it names the silence in the kept WAV");
+    if (!played) {
+        if (loop)
+            check(landed && !landed->ok && landed->message.starts_with("Could not add the recorded take. ") &&
+                      midiClips() == 0,
+                  "SC-679: a loop take with nothing played is refused as before");
+        else
+            check(landed && landed->ok &&
+                      landed->message.find("The MIDI was added. The audio could not be added") != std::string::npos &&
+                      midiClips() == 1 &&
+                      engine::readClipDetails(doc->store(),
+                                              db.execAndGet("SELECT id FROM clips WHERE track_id=2 AND kind='midi'")
+                                                  .getInt64(),
+                                              true, true)
+                          .clip->notes.empty(),
+                  "SC-679: a plain take with nothing played adds an empty MIDI clip");
+        return;
+    }
     check(landed && landed->ok && midiClips() == 1 && !landed->clips.empty(),
           loop ? "SC-679: the loop take adds its MIDI though its audio cannot be added"
                : "SC-679: the take adds its MIDI though its audio cannot be added");
@@ -11914,6 +11940,10 @@ int main(int argc, char **argv) {
             test::TempDirectory looped("ui_document", "loop-publication-refused-midi");
             refusedRecordingKeepsMidi(plain.path(), false);
             refusedRecordingKeepsMidi(looped.path(), true);
+            test::TempDirectory silent("ui_document", "recording_publication_refused_silent_midi");
+            test::TempDirectory loopedSilent("ui_document", "loop-publication-refused-silent-midi");
+            refusedRecordingKeepsMidi(silent.path(), false, false);
+            refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
         } catch (const std::exception &error) {
             check(false, error.what());
         }
@@ -12130,6 +12160,8 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsAudio(refusedPublicationDir.path());
         test::TempDirectory refusedMidiDir{"ui_document", "recording_publication_refused_midi"};
         refusedRecordingKeepsMidi(refusedMidiDir.path(), false);
+        test::TempDirectory refusedSilentMidiDir{"ui_document", "recording_publication_refused_silent_midi"};
+        refusedRecordingKeepsMidi(refusedSilentMidiDir.path(), false, false);
         test::TempDirectory loopClockDir("ui_document", "loop-clock-admission");
         loopClockAdmission(loopClockDir.path());
         test::TempDirectory xrunDir("ui_document", "recording-gap-xrun");
@@ -12148,6 +12180,8 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsAudio(refusedLoopDir.path(), true);
         test::TempDirectory refusedLoopMidiDir("ui_document", "loop-publication-refused-midi");
         refusedRecordingKeepsMidi(refusedLoopMidiDir.path(), true);
+        test::TempDirectory refusedLoopSilentMidiDir("ui_document", "loop-publication-refused-silent-midi");
+        refusedRecordingKeepsMidi(refusedLoopSilentMidiDir.path(), true, false);
         test::TempDirectory countInDir("ui_document", "count-in");
         countInPositionFeedback(countInDir.path());
         test::TempDirectory guardDir("ui_document", "guard");

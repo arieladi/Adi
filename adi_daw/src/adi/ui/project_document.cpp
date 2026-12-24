@@ -5966,7 +5966,7 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
             const auto message = recovered.status == recording::RecoveryStatus::AlreadyPlaced
                 ? "The interrupted take has already been recovered."
                 : "Could not recover the interrupted take. " + recovered.error;
-            landed_ = TakeLanded{false, {}, message};
+            landed_ = TakeLanded{false, {}, message, false};
         }
         return;
     }
@@ -6170,7 +6170,7 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
                                                             const std::string &audioLocation) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
-        return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation};
+        return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation, false};
     };
     TakeLanded outcome;
     try {
@@ -6210,8 +6210,10 @@ ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording 
     const auto location = retainedCaptureLocation(recorded);
     auto outcome = commitMidiTake(midi, {}, location);
     if (!outcome.ok)
-        return {false, {}, attachmentFailure(recorded, reason)};
-    outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." + location;
+        return {false, {}, attachmentFailure(recorded, reason), false};
+    outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
+                       recordingGapNotice(recorded) + recordingGaps(recorded) + location;
+    outcome.audioRefused = true;
     return outcome;
 }
 bool ProjectDocument::canCaptureMidi() const noexcept {
@@ -6326,7 +6328,7 @@ void ProjectDocument::landTake() {
         if (audio) {
             const auto kept = discardTake(*audio);
             if (!kept.empty())
-                landed_ = TakeLanded{false, {}, "The cancelled take was not kept." + kept};
+                landed_ = TakeLanded{false, {}, "The cancelled take was not kept." + kept, false};
         }
         return;
     }
@@ -6349,7 +6351,7 @@ void ProjectDocument::landTake() {
         bool unplacedTrack = false, committedTake = false;
         const auto refuse = [&](const std::string &reason) {
             landed_ = hasMidi && !committedTake ? keepMidiWithoutAudio(*midi, *audio, reason)
-                                                : TakeLanded{false, {}, attachmentFailure(*audio, reason)};
+                                                : TakeLanded{false, {}, attachmentFailure(*audio, reason), false};
         };
         try {
             RowIds rows(store_->db());
@@ -6457,7 +6459,7 @@ void ProjectDocument::landTake() {
             auto *played = publication && publication->midi ? publication->midi.get() : hasMidi ? midi.get() : nullptr;
             landing_ = false;
             landed_ = played ? keepMidiWithoutAudio(*played, recorded, error.what())
-                             : TakeLanded{false, {}, attachmentFailure(recorded, error.what())};
+                             : TakeLanded{false, {}, attachmentFailure(recorded, error.what()), false};
         }
         return;
     }
@@ -6474,7 +6476,7 @@ void ProjectDocument::landTake() {
     }
     const auto reason = !audioProblem.empty() ? audioProblem : !midiProblem.empty() ? midiProblem : "nothing was recorded";
     landed_ = TakeLanded{false, {}, (retainAudio ? "Recording stopped because " : "The take was not kept: ") +
-                                  reason + "." + audioLocation};
+                                  reason + "." + audioLocation, false};
 }
 void ProjectDocument::pollTakePublication() {
     auto &take = *takePublication_;
@@ -6485,7 +6487,7 @@ void ProjectDocument::pollTakePublication() {
     };
     const auto refuse = [&](const std::string &error) {
         finish(take.midi ? keepMidiWithoutAudio(*take.midi, take.recorded, error)
-                         : TakeLanded{false, {}, attachmentFailure(take.recorded, error)});
+                         : TakeLanded{false, {}, attachmentFailure(take.recorded, error), false});
     };
     const auto keepPlaceableMidi = [&](const std::string &reason) {
         const auto location = retainedCaptureLocation(take.recorded);

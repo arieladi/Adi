@@ -326,6 +326,9 @@ class ProjectDocument final : public engine::BlockProcessor {
         bool ok = false;
         std::vector<std::int64_t> clips;
         std::string message;
+        // SC-679: the MIDI was added and the audio was refused. The message still has to be seen.
+        bool audioRefused = false;
+        [[nodiscard]] bool warns() const noexcept { return !ok || audioRefused; }
     };
     [[nodiscard]] bool canCaptureMidi() const noexcept;
     TakeLanded captureRecentMidi(std::int64_t positionTick, bool playing);
@@ -724,8 +727,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollRecording(bool deviceStopped);
     void landTake();
     TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation);
-    // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says where the
-    // audio stayed. With no MIDI to add, the audio's refusal as before.
+    // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says why and
+    // where the audio stayed. A plain take with no notes adds an empty MIDI clip, as a take whose audio is
+    // added does. When the MIDI is refused too, or a loop take has no notes, the audio's refusal as before.
     TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason);
     void finishMidiTake(const MidiRecording &, const recording::RecordingEdit &, const SubmitResult &, TakeLanded &);
     void pollTakePublication();
