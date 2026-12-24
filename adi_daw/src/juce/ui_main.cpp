@@ -2789,7 +2789,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (document_ && !afterHistoryReload) {
             if (!takeSettled)
                 report("The last take was still being saved and could not be kept; the new project opened.");
-            else if (auto landed = document_->takeLanded(); landed && !landed->ok)
+            else if (auto landed = document_->takeLanded(); landed && landed->warns())
                 report(landed->message);
         }
         mainMeterSource_.reset();
@@ -6088,7 +6088,7 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->transport.capture.setEnabled(document_->canCaptureMidi());
             // A take landed (MX-09): its outcome in the Status Bar, its clips selected.
             if (auto landed = document_->takeLanded()) {
-                if (projectSave_ && !ProjectDocument::savesCopy(projectSave_->kind) && !landed->ok)
+                if (projectSave_ && !ProjectDocument::savesCopy(projectSave_->kind) && landed->warns())
                     projectSave_->takeWarning = landed->message + " ";
                 root_->say(withWarning(std::exchange(startupTakeOpeningNotice_, {}), landed->message));
                 if (landed->ok && !landed->clips.empty())
