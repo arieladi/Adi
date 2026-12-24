@@ -1345,6 +1345,9 @@ public:
     std::int32_t adoptBypassHistory(const Graph& old) noexcept;
     /// Transfer mapped queued events and settled silence for unchanged processors.
     std::int32_t adoptNodeHistory(const Graph& old) noexcept;
+    /// SC-686: an instrument that was not in `old`, or was there on another
+    /// track, lets go of the notes it still holds at this graph's first block.
+    std::int32_t releaseArrivedNotes(const Graph& old) noexcept;
 
 private:
     void writeNodeOutput(NodeId, const AudioIo&) const noexcept;
@@ -1458,6 +1461,7 @@ private:
         bool measuredTail = false;
         bool transportPlaying = false;
         bool silent = true;
+        bool releaseHeld = false; ///< SC-686: release every held note next block
 
         /// The WHOLE audio buffer -- every channel, to maxFrames -- is known to
         /// hold zeros. True after `prepare` and after a suspension clear; false
