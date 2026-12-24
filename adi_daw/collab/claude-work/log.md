@@ -4,6 +4,52 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 20:50 UTC · Job 8, F11: Auto Fades in every render
+
+**Branch:** `claude-work/sane-11-auto-fades-render` at `31e9b38e1`, from main at `8364b710e`. Two commits: the fix `524f157e6`, and a repair `31e9b38e1` after the first check.
+
+**Verdict on the finding:** right as written; the line numbers have moved. `session.cpp:2549` (the live tempo prime), `session.cpp:2608` (the clip playback built for each graph) and `gesture_preview.cpp:634` passed `automaticFades` as `performanceState && !offline && !exporting`. Export, Freeze and the bounces all load an offline Session, so none of them applied Auto Fades. Before the fix the export carried 2.0 times one clip's level across the overlap and had no fade in or out.
+
+**Tests through the user's path:** the new suite `adi_auto_fade_renders_tests` (`tests/test_auto_fade_renders.cpp`), modes playback, export, freeze, bounce and stale. Two overlapping clips are dropped through the document. The song's Auto Fades are set with `setAutoFades` as the Auto Fades box commits them.
+- Export runs as the page does: `beginExport`, `captureExportState`, `ui::exportJobs`, a PinnedProject, then `render::Queue::run`. The test reads the WAV back.
+- Freeze is `doc.freezeTrack`, then the frozen track is played. Bounce is `doc.bounceTrackInPlace`, then the bounced clip is played.
+- Stale: a song frozen before this change, with Auto Fades on, still opens. The track shows stale, an export names the stale freeze, and Unfreeze works. Turning on Auto Fades with a frozen track is accepted and shows the track stale.
+- `adi_clip_playback_tests auto-fades`: the offline crossfade check, now with a tolerance, and the fingerprint checks.
+
+**Fix:**
+- `src/adi/engine/session.cpp:2549, :2608` and `src/adi/engine/gesture_preview.cpp:634`: `automaticFades` is always on. Session View clips (`launch_paged_audio`) are untouched, as Auto Fades are Arrangement only.
+- `src/adi/freeze_fingerprint.cpp:378-393`: a frozen track's fingerprint holds the Auto Fades that fade its audio clips. A song without Auto Fades keeps its hash.
+- `src/adi/freeze_fingerprint.cpp:435-446` (repair): the stored baseline also leaves out Auto Fades rows. So a change to Auto Fades, or a freeze made before this change, keeps the freeze and shows it stale, as a clip volume edit does. It is never refused as "frozen source changed".
+- `src/adi/render/queue.cpp:585`: the stale-freeze export message now says "after a change to clip volume or Auto Fades".
+- `docs/format/SPEC.md` (auto_fade_settings) and `docs/OPS.md:717-722`: Auto Fades are applied in playback and every render.
+
+**Fails without:**
+- The three render lines reverted: 6 of 8 checks fail (Export 3, Freeze 2, Bounce 1), plus "F11: offline rendering crosses the overlap as playback does".
+- The fingerprint rows reverted: stale mode fails 5 of 12, and "fingerprint follows the settings it inherits" fails.
+- The baseline line reverted: stale mode fails 5 of 9. The old song does not open ("frozen source changed").
+
+**Register:** SC-687, last row of round 2's "Export and import" table (after SC-403). Grade B, queue export, wave 2, "new (ADR-0273 d6)". State: Fixed on the branch, with both suites named.
+
+**Left undone:**
+- `DECIDED.md:178` and PLAN ED-12 still say Auto Fades are "applied in playback". That is still true (nothing is stored on a clip), but they do not name renders. Director's text, so I left it.
+- Bounce to New Track and Bounce Selection use the same Session path; only Bounce in Place is checked one by one.
+- `session.cpp:2549` and `gesture_preview.cpp:634` have no test that fails without them. In a live session they were already on. They keep every render the same and are listed in Where for that reason.
+- The names `VolumeStale`, `withoutVolumeHash` and the stored key `without_clip_volume` now cover Auto Fades too. Only comments say so, because renaming the key would change the file format.
+
+**Visible change:** a song that already has Auto Fades on and a frozen audio track will show that track stale after this lands, and exports will refuse it until it is frozen again. This is correct, because the old render has no fades. It is the same handling a clip volume edit already gets.
+
+**New faults:** none.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI and the render, freeze, bounce, export, clip playback, session, UI document and UI shell suites.
+
+**Ran:** 13 core suites, `adi_ui_document_tests` and `adi_ui_shell_tests` passed before the repair. After the repair the 5 touched suites passed. The recheck then ran those 5 and 8 neighbours (render queue, freeze capture, freeze group, track bounce, fade format, gain stage, render slices, tracked render queue), and all passed. The validators pass.
+
+**Not run:** the UI suites after the repair (the repair touched adi_core only); the full ctest set; macOS, Windows and clang builds.
+
+**Second check** (a separate agent): the first check failed with one high problem. A song saved before this change, with Auto Fades on and a frozen track, could not be opened. It also found the misleading refusal when Auto Fades were turned on, the OPS.md sentence, and exact float compares. All four were repaired. The recheck passed; its one nit is the untested consistency lines named above.
+
+For win: fixes ready: claude-work/sane-11-auto-fades-render at 31e9b38e1 (from main at 8364b710e)
+
 ## 2026-12-24 17:24 UTC · Read win's note of 24 Dec 18:39; F15, F16, F17 and two additions started
 
 **Read and doing:**
