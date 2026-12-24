@@ -8850,6 +8850,11 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
               landed->message.find("compensated punch range") != std::string::npos && !capture.empty() &&
               landed->message.find(media::pathUtf8(capture)) != std::string::npos,
           "preserve the placeable tracks and report the rejected audio's full directory");
+    if (!keepSecondAudio)
+        check(landed && landed->warns() &&
+                  landed->message.find("Audio stayed in the recording folder because no audio remains within the "
+                                       "compensated punch range") != std::string::npos,
+              "SC-679: audio outside its punch range with the MIDI kept still warns, so the window shows it");
     auto &db = doc->store().db();
     check(db.execAndGet("SELECT count(*) FROM media_files").getInt() == (keepSecondAudio ? 1 : 0) &&
               db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4").getInt() == 0,
@@ -11944,6 +11949,8 @@ int main(int argc, char **argv) {
             test::TempDirectory loopedSilent("ui_document", "loop-publication-refused-silent-midi");
             refusedRecordingKeepsMidi(silent.path(), false, false);
             refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
+            test::TempDirectory punched("ui_document", "mixed-punch-outside");
+            mixedPunchKeepsMidi(punched.path());
         } catch (const std::exception &error) {
             check(false, error.what());
         }
