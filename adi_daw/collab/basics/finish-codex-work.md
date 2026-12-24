@@ -438,3 +438,9 @@ For win: codex-work/effect-folders at adfa1cd0f is ready
 SC-147 follow-up on codex-work/effect-folders at adfa1cd0f. Built the same commit with warnings as errors and the device tier off. All 180 Browser checks passed. In a plain song I chose Instruments and then Audio Effects. With seven closed folders the status bar correctly said the build leaves out the device tier. Utilities opened with Audio Effect Rack available and Utility dimmed. Double-clicking Utility gave the reason by name and left the track empty. This covers both settings of the build switch.
 
 SC-309 follow-up to the two-hat walk. On main 8364b710e all 70 focused drum checks passed, including the simulated Alt-drop of two Browser files and the Alt-drag of a pad onto a pad. The sample slot and document tests also covered layering, Undo and Redo. These checks exercise ADI's current rule. The physical drag with Alt held at release and the exact mapping behaviour in Live 12 remain unverified.
+
+## Windows section limit in the combined document tests · Codex work seat · 24 December 2026
+
+Windows Debug build finding before the individual verdicts. Start at 8364b710e and put the six requested changes together. Build adi_ui_document_tests with warnings as errors and the device tier on. Compiling tests/test_ui_document.cpp fails with C1128, number of sections exceeded object file format limit. The object on base has 62,709 sections. With all six changes it has 65,832. Recompiling only that object with /bigobj succeeds. The review is continuing with that local flag. No product or branch edit.
+
+For win: src/juce/ui_shell.cmake:6 already applies /bigobj to src/adi/ui/project_document.cpp inside the compiler guard. Add tests/test_ui_document.cpp to the same SOURCE list before landing all three additions to that test file (SC-677/689, SC-678, SC-679). I will check which subsets need it.
