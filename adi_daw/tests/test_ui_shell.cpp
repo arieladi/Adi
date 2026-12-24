@@ -41926,6 +41926,19 @@ void exportAdvanced(const std::filesystem::path &dir) {
     side.addFormat.onClick();
     check(side.editing() == 1 && side.cardName.isVisible() && !side.cardView.isVisible() && b.formats.size() == 2,
           "+ Add a format adds a card and edits it in place");
+    side.cardType.setChoice(1, juce::sendNotificationSync);
+    check(side.cardName.getText() == "AIFF 24 bit", "SC-398: a new card's suggested name follows its file type");
+    side.cardType.setChoice(2, juce::sendNotificationSync);
+    side.cardDepth.setChoice(0, juce::sendNotificationSync);
+    check(side.cardName.getText() == "FLAC 16 bit", "SC-398: the suggested name follows the chosen bit depth");
+    side.cardType.setChoice(3, juce::sendNotificationSync);
+    side.name.clickAdd(4); // Format
+    check(side.cardName.getText() == "MP3" && std::ranges::any_of(side.preview(8), [](const auto &file) {
+              return file.first == "Norway_Intro_Drums_MP3.mp3";
+          }), "SC-398: the MP3 card and its Format token drop the PCM depth");
+    side.name.clickPart(side.name.pattern().size() - 1);
+    side.cardType.setChoice(0, juce::sendNotificationSync);
+    side.cardDepth.setChoice(1, juce::sendNotificationSync);
     side.cardName.setText("AIFF to send", false);
     side.cardName.onTextChange();
     side.cardType.setChoice(1, juce::sendNotificationSync);

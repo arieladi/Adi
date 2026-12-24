@@ -659,7 +659,7 @@ void ExportPage::seedBatch() {
         f.dither = choices_.dither;
         f.normalize = choices_.normalize;
         f.normalization = choices_.normalization;
-        f.name = f.container + (f.container == "MP3" ? "" : " " + std::to_string(f.bitDepth) + " bit");
+        f.name = defaultExportFormatName(f);
         b.formats.push_back(std::move(f));
     }
     if (b.pattern.empty())
