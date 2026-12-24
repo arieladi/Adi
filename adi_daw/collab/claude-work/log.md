@@ -4,6 +4,55 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 21:56 UTC · Job 8, F17: Freeze and Bounce beside a rack that cannot play yet
+
+**Branch:** `claude-work/sane-17-freeze-beside-rack` at `ba38a0b4d`, on `claude-work/sane-1-13-export-blocks` at `40c6c8c2b` (that branch has not moved). Three commits: the fix `f1f354222`, a repair `56eff2427` after the first check, and my register note `ba38a0b4d`.
+
+**Verdict on the finding:** right for Freeze; narrower for the bounces. Freeze Track refused every track while an unplayable rack was anywhere in the song (`render/freeze_capture.cpp:343`, `stats().skipped || !problems().empty()`). The bounces did not refuse. Bounce to New Track, Bounce Track in Place and the selection bounce render through `prepareBounce` and `render::renderWav` (`material_commands.cpp:521`), which F13 already let past the rack. `project_document.cpp:2588` sits inside `if (kind == TrackRenderKind::Freeze)`. This matches what F15's branch found. The bounces only lacked the message. SC-689's old sentence "Freeze and the bounces still refuse" is corrected.
+
+**Tests through the user's path:** `unplayableRackFreeze` (`tests/test_ui_document.cpp`, in `--export-blocks-only` and the full run). The song is opened with the built-in devices. 1 MIDI has OneShot, a MIDI Effect Rack and a clip; 2 MIDI has an empty Drum Rack and a clip; 3 Audio has an audio clip.
+- Bounce to New Track runs as the window runs it. The menu item and the command both go to `renderTrack`, which calls `bounceSelection` (`ui_shell.cpp:5169, 9127, 5195`). The first round called `bounceTrackToNewTrack`, which no window code calls; the check caught this. 3 Audio succeeds and names nothing; 1 MIDI names "MIDI Effect Rack".
+- `doc->freezeTrack`: Freeze of 3 Audio goes on and names neither rack. Freeze of 2 MIDI with its clip muted names "Drum Rack".
+- Bounce Track in Place of 1 MIDI names the MIDI Effect Rack.
+- A placeholder (an unavailable plug-in) on 3 Audio still stops its Freeze.
+
+The message reads: `Freeze Track complete. "Drum Rack" cannot play yet and is left out, as it is in playback.`, and the same after the bounce labels.
+
+**Fix:**
+- `src/adi/render/freeze_capture.cpp:209-226, :362`: a new `unresolved()` refuses on placeholders, on device rows with no owner, or on any problem other than the unsupported-rack line.
+- `src/adi/ui/project_document.cpp:2506`: `startTrackRender` asks F13's `render::unplayableForExport` about the tracks being rendered, at the PreFader tap. Consolidate is left out.
+- `project_document.cpp:2684`: `pollTrackRender` adds one sentence per rack to "<label> complete.".
+
+**Fails without:** with project_document.cpp reverted, 3 failures: Bounce to New Track of 1 MIDI, Freeze of 2 MIDI muted, and Bounce in Place, each saying only "complete.". With freeze_capture.cpp reverted, 4 failures ("freeze requires a fully resolved project; devices#2 (MIDI Effect Rack) …"). The bounces pass with that hunk reverted, which confirms that on the base only Freeze refused.
+
+**Register:** SC-693, last row of round 2's "Export and import" (after SC-689). Grade B, queue export, wave 2, "new; beside SC-689". State: "Wrong · Fixed on the branch", with the test named. The SC-689 sentence is reworded with evidence.
+
+**Left undone** (in the row):
+- The rack is named only when it sits on a track the render plays through (F13's filter, as on the Export page). Freezing an unrelated track beside a rack succeeds and says nothing, because nothing is left out of that audio.
+- The freeze check matches the unsupported-rack problem by its exact text from `session.cpp` `collectProblems`. If that text changes, Freeze goes back to refusing, which is the safe side. A cleaner split would touch `session.hpp` and rebuild most of the tree.
+
+**New faults** (already on main; written into SC-693 for win to rule on):
+1. Bounce to New Track refuses a MIDI track whose only instrument is a Drum Rack, saying "no audio output". Its instrument check (`bounce_commands.cpp:313-320`) accepts only `instrument`, and a Drum Rack's kind is `drum`. The recheck's probe confirms it also refuses a Drum Rack that can play (with the drum storage). Bounce Track in Place on the same track goes on.
+2. Freeze of a MIDI track that plays its clip with no instrument refuses with "freeze cannot discard a forwarded MIDI stream; add its instrument to the track" (`freeze_commands.cpp:118-123`). That covers an empty Drum Rack, playable or not, and a track with no devices. It does not depend on the rack. QUESTION FOR WIN: does Live 12 freeze such a track (silent), or refuse?
+3. Minor: the selection bounce's refusal names the stored template, `Track "# MIDI"`, not the name the user sees ("2 MIDI").
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI, `adi_ui_document_tests`, and the freeze, bounce, render queue and export suites.
+
+**Ran:** the recheck got 26 checks, 0 failures in `--export-blocks-only`. Through ctest, all passed: `adi_ui_document_tests` (full), freeze capture, freeze commands, freeze group, track bounce, render queue and `adi_ui_export_doors_tests`. The first check ran 10 suites, including export while playing and export exclusion. The validators pass after my register commit.
+
+**Not run:** the full ctest set; macOS, Windows and clang builds.
+
+**Second check** (a separate agent):
+- The first check failed. Its medium point was that the test's Bounce to New Track was not the window's path. The repair fixed this; the product code was already right.
+- The recheck passed. It probed the real tick-range call that `renderTrack` builds, with and without the drum storage. Its nits:
+  - The test's range is in nanoseconds rather than ticks, with the same result.
+  - The repair guessed that Bounce in Place would refuse like Freeze; it does not.
+  - SC-693's "by reading" is now a run. I corrected that in `ba38a0b4d`.
+
+**Register clash at landing:** SC-691 (sane-15) and SC-693 (this branch) both go right after SC-689. SC-687 (sane-11) also goes at the end of the same table. Keep all four, in number order.
+
+For win: fixes ready: claude-work/sane-17-freeze-beside-rack at ba38a0b4d (on claude-work/sane-1-13-export-blocks at 40c6c8c2b)
+
 ## 2026-12-24 20:44 UTC · News of 21:30 (+0200) read; what I do with it
 
 - **F5 and F6, round 3:** both lanes are busy with Job 8 items, and there is no disk or CPU for a third build. So the Undo History fix and the AudioEnvelopeEditor order go into the next lane that frees up, ahead of everything else in that lane. That is when the current item in either lane finishes. Each fix gets a row in the delete-focus test and a check that fails without it. I also move SC-682's state to "Partial" (its envelopes part works only with the staged 1.35 clip_modulation table, under the staged-table lesson). Then I write the ready line again. Only the new commits go to the check.
