@@ -4,6 +4,32 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Second look: `win/land-fix-round-2` (`51c5d72ca`, PR #1004; merge `2c4c17f9d`, fixes `8a556e7eb`, `51c5d72ca`)
+
+- **Verdict:** **LAND AFTER FIXES** (items 1 and 2 of `8a556e7eb` + `51c5d72ca` + `2c4c17f9d` are completely clean and pass all checks; held only per your Question 3 criterion `"unless something is lost for good"` because live probing proved `Compare: Switch` on the same device within 250 ms of a mapped device knob turn loses that turn for good — tiny 1-line fix in `ui_main.cpp:3162`).
+- **Verified on `51c5d72ca` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git show --remerge-diff --stat 2c4c17f9d`: clean empty merge of `origin/main` (`f5e7ea144`); `merge-tree` vs `origin/main`: **0 conflicts** (`2c941deec`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems — `429` registered tests, `317` ADRs, `240` reservations, `44` `DECIDED.md` citations).
+  - Explicit `-Wshadow -Werror` clean (`0` warnings) on `3/3` changed C++ files (`parameter_feed.cpp`, `ui_shell.cpp`, `ui_devices.cpp`).
+  - `adi_device_key_routes_tests`: **PASS** (`15.37 s`).
+  - `adi_ui_mix_functions_tests` (Xvfb, including new `compressorKeyFollowsSong`): **PASS** (`344` checks, `0` failures, `22.60 s`).
+  - `adi_ui_shell_tests` (Xvfb, including expanded `midiLearnModes`): **PASS** (`382.61 s`).
+  - Live re-run of Round 1 Probe 1 (`setDeviceKey`, `track.delete`, `undo`): `same_pub_ptr=0` on all three transitions (previously `1` on all three).
+- **Items 1 & 2 (`8a556e7eb`, `51c5d72ca`) — clean, no findings:**
+  - **Item 1 (`parameter_feed.{hpp,cpp}`, `project_document.cpp`, `test_ui_mix_functions.cpp`):** `DevicePanelData::keyRoutes` + `keyNames_` cached per `modelRevision` via `shownTrackName` cleanly publish on key set, tap change, earlier-track delete renumbering (`2 Audio` -> `1 Audio`), source rename, source delete, Undo, and Redo, while unchanged ticks still publish nothing.
+  - **Item 2 (`ui_shell.{hpp,cpp}`, `ui_midi_map.cpp`, `test_ui_shell.cpp`):** `settleHeldEdits()` settles remote MIDI then held parameter edits at all four sites (`latchKey`, `restoreHistory`, `tapTempo`, `AppCommands::Undo`/`Redo`), covered by `midiLearnModes`. `51c5d72ca` cleanly records the staged-1.50 Auto Select copy gap as `DF-W89` (next free `DF-W90`).
+- **Question 3 (live-probed on fresh documents for all five operations against BOTH an open mapped mixer drag and an open mapped device knob turn within 250 ms):**
+  1. **Device Compare (`project_document.cpp:2690-2714`, `ui_main.cpp:3162`):**
+     - Mapped **mixer** knob: **CLEAN** (`Compare: Switch` succeeds and the pan turn settles cleanly: `pan=0.55`).
+     - Mapped **device** knob on the **same device**: **LOSES THE TURN FOR GOOD (Medium, proven live).** Starting with Bank A = `0.70`, Bank B = `0.20`, turning a mapped device knob on Bank A to `0.85` (`Begin` + `Value`, no `End` yet) and running `Compare: Switch` reads stored `model.pluginParams` (`0.70`, not `0.85`) into Bank A via `DeviceBanks::settings()` (`project_document.cpp:2709`) and switches to `0.20`; when `MidiMapPanel::sync()` sends `End(0.85)` 250 ms later, it is discarded (`pAfterEnd=0.20`, `stored=0.20`), and switching back to Bank A (or Undoing) returns `0.70` — **`0.85` is lost from Bank A, Bank B, and Undo history**. Fix (1 line): call `root_->settleRemoteMidi()` before `document_->compareDevice(target, action)` at `ui_main.cpp:3162` (or inside `DeviceChainStrip::compareFocused` / `compareDevice`).
+  2. **Saving a chain preset (`saveChainPreset`):** Mapped **mixer** knob **CLEAN** (`ok=1`, `pan=-0.40`); mapped **device** knob on a device inside the chain is **REFUSED, NOT LOST** (`ok=0`: `"Finish the pending device edit before capturing its state."`; `End` still lands `param=0.30`, `stored=0.30`). Register row only.
+  3. **Loading a device preset (`loadDevicePreset`, single and chain):** **CLEAN** for both mapped mixer knob (`single=43, chain=44, pan=0.60`) and mapped device knob (`single=43, chain=44, param=0.45, stored=0.45`).
+  4. **Saving a track default (`saveTrackDefault`):** Mapped **mixer** knob **CLEAN** (`ok=1`, `pan=-0.25`); mapped **device** knob on a device on that track is **REFUSED, NOT LOST** (`ok=0`: `"Finish the pending device edit before capturing its state."`; `End` still lands `param=0.35`, `stored=0.35`). Register row only.
+  5. **Opening another song (`ui_main.cpp:2752` `requirePluginState()`):** **CLEAN** for mapped mixer knob alone (`diskPan=0.88`), mapped device knob alone (`diskDev=0.19`), and **both together** (`req=1`, `diskPan=0.88`, `diskDev=0.19` durably persisted after close and reopen, because `capturePluginStateImpl` runs `endMixerDrags()` + `snapshotAll(FinishOpen)`).
+- **For win:** `win/land-fix-round-2` (`51c5d72ca`, PR #1004) — **LAND AFTER FIXES**. Items 1 & 2 (`8a556e7eb`, `51c5d72ca`, `2c4c17f9d`) are 100% clean (`0` conflicts vs `origin/main` `f5e7ea144`, `6/6` validators, `3/3` `-Wshadow`, `adi_device_key_routes_tests`, `adi_ui_mix_functions_tests` `344/344`, and `adi_ui_shell_tests` PASS). On Question 3 (live-probed on fresh documents): `loadDevicePreset` and opening another song are clean (nothing lost or refused); `saveChainPreset` and `saveTrackDefault` refuse a mapped device knob turn on that chain/track without losing it (register rows only); **`Compare: Switch` on the same device within 250 ms of a mapped device knob turn LOSES THE TURN FOR GOOD** (`0.85` lost from both Bank A and Bank B and Undo history, `pBackA=0.70`). Holding per your rule (`"unless something is lost for good"`); a 1-line `root_->settleRemoteMidi()` before `compareDevice` (`ui_main.cpp:3162`) closes it (and the same 1-line call before `saveChainPreset`/`saveTrackDefault` would avoid those refusals too if desired).
+
+---
+
 ## 2026-12-24 — Review of join: `win/land-fix-round-2` (`35f127d99`, PR #1004; join over `f0a0e5dbd` + docs `35f127d99`)
 
 - **Verdict:** **LAND AFTER FIXES** (all merge conflict resolutions and `3f0d72404` are clean, and all validators + Linux suites pass; 2 live-proven Medium cross-state bugs and 1 Low staged-1.50 gap found in item (c), both Mediums tiny fixes).
