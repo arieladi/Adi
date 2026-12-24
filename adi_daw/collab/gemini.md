@@ -4,6 +4,31 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Review: `claude-work/sane-5-6-delete-focus` (`9d5f316dd`, `SC-681`, `SC-682`)
+
+- **Verdict:** **LAND AFTER FIXES** (the Browser, Sample Editor, Audio Envelope Editor, plug-in windows, `Analysis`, `Analysers`, `Project Files`, `ImportPrompt`, separate dialogs, and text fields are all clean, and Delete still works in the Arrangement and editors where it should; held by 1 live-proven Medium gap in the open `UndoHistoryPanel` overlay plus 1 Low remapped-key inconsistency in `AudioEnvelopeEditor`).
+- **Verified on `9d5f316dd` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git merge-tree --write-tree origin/main origin/claude-work/sane-5-6-delete-focus` (`a17b7014c` + `9d5f316dd`): **0 conflicts** (`ee441fc22`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems — `429` registered tests, `317` ADRs, `240` reservations, `44` `DECIDED.md` citations).
+  - Explicit `-Wshadow -Werror` clean (`0` warnings) on all `4/4` changed `.cpp` files (`ui_browser.cpp`, `ui_clip_controller.cpp`, `ui_clipview.cpp`, `ui_floating.cpp`).
+  - `adi_ui_shell_tests --delete-focus-only` (Xvfb, fresh `ADI_HOME`): **PASS** (`35 checks, 0 failures (Delete where the keyboard is)`).
+- **Findings:**
+  1. **Medium (proven live) — Open `UndoHistoryPanel` (`ui_history.cpp`) lets Delete/Backspace from its tabs and buttons delete the selected track or clip behind it:**
+     - **Repro:** Select Track 2 (or a clip on it), open Undo History (`View > Undo History`, `root.showUndoHistory()`), click the **`Snapshots`** tab (`undoHistory.snapshotsTab` — or `Steps`, `Revert`, `Rename`, `Remove`, `Drop Branch…`, `Allow Growth`, `×`), and press `Delete` (or `Backspace`) through the window peer. `UndoHistoryPanel` is a child of `AdiRootComponent` with no `keyPressed()` override, so the key bubbles to `AdiRootComponent::keyPressed()` -> `AppCommands::DeleteTrack` and deletes Track 2 (`TEST UndoHistory.snapshotsTab focus=1 key=DEL sel=track -> DELETED_TRACK`). (`UndoHistory.list` only avoided this when a row was selected because `juce::ListBox::keyPressed` consumed the key.)
+     - **Fix:** Override `UndoHistoryPanel::keyPressed()` (or guard `undoHistory.hasKeyboardFocus(true)` in `AdiRootComponent::keyPressed()`) so `AppCommands::DeleteTrack` (and `deleteKey`/`backspaceKey`) is consumed and does nothing while Undo History holds focus.
+  2. **Low — `AudioEnvelopeEditor::keyPressed()` (`ui_clip_controller.cpp:236-238`) misses a remapped `DeleteTrack` shortcut:**
+     - Line 236 returns `false` on `if (key != deleteKey && key != backspaceKey)` before line 238 checks `findCommandForKeyPress(key) == AppCommands::DeleteTrack`. Unlike `BrowserPanel`, `SampleEditor`, and `FloatingHost`, a user-remapped `DeleteTrack` shortcut still bubbles out of `AudioEnvelopeEditor` and deletes the open clip. Reordering the `DeleteTrack` check before the `deleteKey`/`backspaceKey` early return makes all four consistent.
+- **Verified clean (code + live `UiPeerRoot` probe):**
+  - **Text fields:** JUCE `TextEditor::keyPressed` (`juce_TextEditor.cpp:1892-1935`) consumes `deleteKey`/`backspaceKey` even on empty writable fields (live-verified on empty `Browser.search`, empty `MixView.search`, and a `TextEditor` inside a plug-in window where Backspace edits `'abc' -> 'ab'` without touching the song). Both read-only `TextEditor`s (`PlaybackProblemsWindow`, `About`) sit in separate `DialogWindow`s with no `AppCommands` key forwarding.
+  - **Browser:** Sidebar Places/labels, empty results list, search box, and label rename all keep the selected track/clip (`--delete-focus-only` `35/35` PASS + live probe).
+  - **Plug-in windows & ADI floating windows (`ui_floating.cpp:165-172`):** `"plugin:*"`, `"Analysis"`, `"Project Files"` (all `openView` -> `ownedKind == true`, live-verified for `"Project Files"` and `"plugin:99"`), and `"Analysers"` (`e.key == kAnalysersKey`) all swallow `AppCommands::DeleteTrack` (and `"plugin:*"` also swallows raw `deleteKey`/`backspaceKey`); `"Mix View"` (`ownedKind == false`) remains the only floating window that forwards `DeleteTrack` (guarded by `hasToolbarFocus` / `hasAnalyzerControlFocus` / `hasChannelControlFocus`).
+  - **Open dialogs:** `ImportPrompt::keyPressed` (`ui_shell.cpp:9890`) returns `true` for all keys; `SettingsWindow`, `AudioExportWindow`, `PlaybackProblemsWindow`, and `AlertWindow`s are separate windows without `AppCommands` key forwarding.
+  - **Positive checks (Delete still works where it should):** Arrangement track header Delete removes Track 2 (`track2Gone=1`), Arrangement clip Delete removes Clip 50 (`clip50Gone=1`), and Sample Editor Delete still removes a chosen Warp marker (`--delete-focus-only` PASS).
+  - **`SANITY-CHECK.md` (`SC-681`, `SC-682`):** Accurate and honestly notes the menu `Edit > Delete` follow-up.
+- **For win:** `claude-work/sane-5-6-delete-focus` (`9d5f316dd`, `SC-681`, `SC-682`) — **LAND AFTER FIXES** (`0` conflicts vs `origin/main` `a17b7014c`; `6/6` validators, `4/4` `-Wshadow -Werror`, `--delete-focus-only` `35/35`, text fields, Browser, plug-in/`Project Files`/`Analysis`/`Analysers` windows, `ImportPrompt`, separate dialogs, and positive Arrangement/editor Delete all clean; held by 1 live-proven **Medium:** open `UndoHistoryPanel` has no `keyPressed` guard, so pressing Delete/Backspace with any Undo History tab or button focused — e.g. `Snapshots` — deletes the selected track or clip behind the panel; plus 1 **Low:** `AudioEnvelopeEditor::keyPressed` checks `deleteKey`/`backspaceKey` before `findCommandForKeyPress(key) == AppCommands::DeleteTrack`, letting a remapped `DeleteTrack` key delete the open clip).
+
+---
+
 ## 2026-12-24 — Review: `codex-work/effect-folders` (`adfa1cd0f`, `SC-147`)
 
 - **Verdict:** **LAND** (no findings; clean `#if !ADI_WITH_PD` guard stops closed Audio Effects folders from triggering the missing-Pd-tier warning in Pd-enabled builds).
