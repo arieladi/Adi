@@ -8306,6 +8306,31 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
                                                "Pitch & Modulation", "Reverb & Resonance", "Utilities"} &&
               dimmedRight && find("Auto Filter") >= 0 && find("Chord Comb") < 0,
           "Audio Effects lists Live's seven folders with their effects, each dimmed when this build cannot load it");
+    check(find("Glue Compressor") >= 0, "SC-88: the Audio Effects Browser shows Glue Compressor");
+    check(find("Gate") >= 0, "SC-88: the Audio Effects Browser shows Gate");
+    check(find("Limiter") >= 0, "SC-88: the Audio Effects Browser shows Limiter");
+    const int compressorRow = find("Compressor");
+    check(compressorRow >= 0 && browser.rows()[static_cast<std::size_t>(compressorRow)].device->group == "Dynamics",
+          "SC-88: opening Dynamics in the Audio Effects Browser shows Compressor");
+#if ADI_WITH_PD
+    if (compressorRow >= 0) {
+        const auto &effect = *browser.rows()[static_cast<std::size_t>(compressorRow)].device;
+        const juce::DragAndDropTarget::SourceDetails drag(BrowserPanel::deviceDescription(effect), &browser, {});
+        const bool loaded = browser.acceptsDeviceDrop(drag) && browser.loadDroppedDevice(drag, 4);
+        refresh();
+        const auto count = [&] {
+            return value(document->store(), "SELECT count(*) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                            "JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE c.track_id=4 "
+                                            "AND p.format='internal' AND p.uid='org.adidaw.builtin.compressor'");
+        };
+        check(loaded && count() == "1", "SC-88: drag Compressor from the Browser to an audio track");
+        if (loaded) {
+            check(document->ops().undo().ok && document->synchronise() && count() == "0",
+                  "SC-88: undo the Browser drop in one step");
+            refresh();
+        }
+    }
+#endif
     const auto emptyRack = [&](const char *name, const char *kind, std::int64_t track) {
         const auto index = find(name);
         if (index < 0) {

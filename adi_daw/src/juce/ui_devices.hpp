@@ -264,7 +264,8 @@ class DevicePanelView final : public juce::Component,
     void configure();
     // The title bar's menu, in Live's order: the editing commands, then the device's own.
     juce::PopupMenu commands();
-    juce::PopupMenu sidechainMenu();
+    enum class KeyMenu { All, Source, Tap };
+    juce::PopupMenu sidechainMenu(KeyMenu = KeyMenu::All);
     void contextMenu(juce::Point<int>);
     // Rename (Ctrl/Cmd+R, the menu): edit the name in the title bar, as Live does.
     bool beginRename();
@@ -427,6 +428,9 @@ class DevicePanelView final : public juce::Component,
     std::unique_ptr<LimiterPreview> limiterPreview_;
     struct BuiltinCard;
     std::shared_ptr<BuiltinCard> builtinCard_;
+    void presentCompressorKey(const DevicePanelData &);
+    std::unique_ptr<juce::TextButton> keySource_, keyTap_;
+    static constexpr int keyWidth = 2 * ParameterControl::kWidth;
     void presentBuiltinCard();
     const builtin_card::View *builtinCardView() const noexcept;
     int builtinCardWidth(int height) const noexcept;

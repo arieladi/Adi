@@ -2294,18 +2294,98 @@ void keyMenus(AppCommands& commands,const std::filesystem::path& directory){
     items=menuItems(submenu(strip.panels.front()->commands(),"Sidechain Input"));
     if(!items.empty() && items[0].action)items[0].action();
     check(actions==2 && !source,"None delegates a route removal through the same command");
+    {
+        DevicePanelData compressor;
+        compressor.id=44;
+        compressor.instance=publication->front().instance;
+        compressor.uid="org.adidaw.builtin.compressor";
+        compressor.format="internal";
+        compressor.available=true;
+        compressor.sidechainChannels=2;
+        compressor.records={{.id="12", .name="Sidechain", .text={}, .shape=panel::Shape::Switch},
+                            {.id="9", .name="Makeup", .text={}, .shape=panel::Shape::Switch},
+                            {.id="13", .name="S/C Gain", .text={}},
+                            {.id="14", .name="S/C Mix", .text={}},
+                            {.id="15", .name="S/C Listen", .text={}, .shape=panel::Shape::Switch}};
+        for(const auto& r:compressor.records) {
+            compressor.declared.push_back({r.id,r.name});
+            compressor.resolved.entries.push_back({r.id});
+        }
+        DevicePanelView view(strip,compressor);
+        view.setSize(view.widthFor(168),168);
+        const auto button=[&](const juce::String& title) -> juce::TextButton* {
+            for(auto* child:view.getChildren())
+                if(auto* b=dynamic_cast<juce::TextButton*>(child); b && b->getTitle()==title && b->isVisible()) return b;
+            return nullptr;
+        };
+        const auto keyControls=[&](bool active) {
+            int found=0;
+            for(const auto& c:view.controls) {
+                if(c->parameter!="13" && c->parameter!="14" && c->parameter!="15") continue;
+                ++found;
+                if(!c->isVisible() || !view.getLocalBounds().contains(c->getBounds()) ||
+                   c->isEnabled()!=(active || c->parameter=="15")) return false;
+                for(const auto& other:view.controls)
+                    if(c!=other && c->getBounds().intersects(other->getBounds())) return false;
+            }
+            return found==3;
+        };
+        check(keyControls(false),"SC-302: Gain and Mix wait for Sidechain while Listen stays available");
+        auto* from=button("Sidechain Input");
+        check(from && !from->isEnabled(), "SC-293: Compressor shows its inactive external input");
+        compressor.records[0].playing=1.;
+        view.present(compressor);
+        from=button("Sidechain Input");
+        auto* point=button("Sidechain Tap");
+        check(keyControls(true) && point && std::all_of(view.controls.begin(),view.controls.end(),[&](const auto& c){
+            return (c->parameter!="13" && c->parameter!="14") || (c->getY()>=point->getBottom() &&
+                   c->getRight()<=point->getRight());
+        }), "SC-302: enabled Gain and Mix fit directly below the tap");
+        check(from && from->isEnabled() && from->getButtonText()=="Kick" &&
+              point && point->isEnabled() && point->getButtonText()=="Pre FX",
+              "SC-293: Compressor names the connected track and its tap");
+        check(from && point && point->getY()>=from->getBottom() && !from->getBounds().isEmpty() &&
+              view.getLocalBounds().contains(point->getBounds()) &&
+              std::none_of(view.controls.begin(),view.controls.end(),[&](const auto& c){
+                  return c->isVisible() && (c->getBounds().intersects(from->getBounds()) ||
+                                            c->getBounds().intersects(point->getBounds()));
+              }), "SC-293: tap under source and both clear of knobs");
+        check(std::any_of(view.controls.begin(),view.controls.end(),[](const auto& c){
+            return c->parameter=="9" && !c->isEnabled();
+        }), "SC-293: automatic Makeup is unavailable with the external detector");
+        const auto inputs=menuItems(view.sidechainMenu(DevicePanelView::KeyMenu::Source));
+        const auto taps=menuItems(view.sidechainMenu(DevicePanelView::KeyMenu::Tap));
+        check(inputs.size()==2 && inputs[0].name=="None" && inputs[1].name=="Kick" && inputs[1].ticked &&
+              taps.size()==3 && taps[0].ticked && taps[1].name=="Post FX" && taps[2].name=="Post Mixer",
+              "SC-293: source lists a track once and tap offers its three routing points");
+        if(taps.size()==3 && taps[1].action) taps[1].action();
+        check(actions==3 && source==2 && tap=="post_fx", "SC-293: selecting a tap retains the key track");
+        if(inputs.size()==2 && inputs[0].action) inputs[0].action();
+        check(actions==4 && !source, "SC-293: on-device None removes the key");
+        view.setSize(view.widthFor(90),90);
+        check(from && point && view.getLocalBounds().contains(point->getBounds()) &&
+              std::all_of(view.controls.begin(), view.controls.end(), [&](const auto &c) {
+                  return c->getX() >= from->getRight() && view.getLocalBounds().contains(c->getBounds());
+              }), "SC-293: short strips leave room for both the key choosers and the Sidechain switch");
+        compressor.records[0].playing=0.;
+        view.present(compressor);
+        check(from && !from->isEnabled() && from->getButtonText()=="Kick" &&
+              std::any_of(view.controls.begin(),view.controls.end(),[](const auto& c){
+                  return c->parameter=="9" && c->isEnabled();
+              }), "SC-293: disabling Sidechain retains the connection and restores Makeup");
+    }
     auto old=menuItems(submenu(submenu(strip.panels.front()->commands(),"Sidechain Input"),"Kick"));
     publication=std::make_shared<ParameterPublication>(*publication);
     publication->front().instance++;
     if(!old.empty() && old[0].action)old[0].action();
-    check(actions==2,"retained stale sidechain menu cannot reroute a replacement runtime");
+    check(actions==4,"retained stale sidechain menu cannot reroute a replacement runtime");
     publication=std::make_shared<ParameterPublication>(*publication);
     publication->front().sidechainChannels=0;strip.frame(2);
     check(menuItems(submenu(strip.panels.front()->commands(),"Sidechain Input")).empty(),"internal-only devices expose no invented external key control");
     invalidStoredRoute=true;
     auto recovery=menuItems(submenu(strip.panels.front()->commands(),"Sidechain Input"));
     if(recovery.size()==1 && recovery[0].action)recovery[0].action();
-    check(recovery.size()==1 && recovery[0].name=="None" && actions==3 && !source,"an unavailable stored key exposes only its recovery removal, never fabricated source choices");
+    check(recovery.size()==1 && recovery[0].name=="None" && actions==5 && !source,"an unavailable stored key exposes only its recovery removal, never fabricated source choices");
 }
 } // namespace
 int main() {

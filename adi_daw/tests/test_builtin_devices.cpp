@@ -72,10 +72,281 @@ struct Project {
         store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio'),(9,'master','Main')");
     }
 };
+void browserDynamics(const char* uid, const char* name, const char* control, int samples) {
+    const auto* info = findBrowserDevice(uid);
+    check(info && info->name == name && info->category == "Audio Effects" &&
+              info->group == "Dynamics" && !info->instrument && !info->midi,
+          (std::string("SC-88: Audio Effects, Dynamics lists ") + name).c_str());
+#if ADI_WITH_PD
+    if (!info) return;
+    Project project;
+    const auto insert = prepareBuiltinInsert(*project.store, uid, 1);
+    check(info->available && commitBuiltinInsert(*project.store,insert).ok,
+          "SC-88: insert the dynamics device on an audio track");
+    const auto original = load(uid);
+    if (!original) return;
+    check(original->setParam(control, ParamValue::fromNormalized(1.)) &&
+              original->setParam("1", ParamValue::fromNormalized(.25)), "SC-88: set two independent controls");
+    const auto restored = load(uid);
+    check(restored && restored->loadState("state",original->saveState("state")) &&
+              std::abs(restored->getParam("1").normalized-.25)<1.e-6 &&
+              restored->getParam(control).normalized==1., "SC-88: reopen both dynamics controls");
+    if (!restored) return;
+    restored->prepare(48000,64);
+    check(restored->latencySamples()==samples, "SC-88: report restored latency at 48 kHz");
+    DeviceNode node(*restored);
+    check(node.latencySamples()==samples, "DEV-22: the active node reports the restored latency");
+    node.setBypassed(true);
+    check(node.latencySamples()==samples, "DEV-22: bypass keeps the restored latency");
+#else
+    (void)control; (void)samples;
+    check(info && !info->available, "SC-88: the Browser reports an unavailable dynamics device without Pd");
+#endif
+}
+#if ADI_WITH_PD
+// DEV-22: Live's Limiter as a device. Its latency for each Lookahead and
+// mode (1.5, 3 and 6 ms are 72, 144 and 288 samples at 48 kHz, 10 more in
+// True Peak mode), and its ceiling held on +12 dB noise in every link (in
+// M/S on mid and side, where a mid-side limiter holds it).
+void limiterDevice() {
+    const auto idOf=[](DeviceInstance& d,const char* name){
+        for(std::int32_t i=0;i<d.paramCount();++i){
+            if(d.paramAt(i)->name==name){
+                return d.paramAt(i)->id;
+            }
+        }
+        return std::string{};
+    };
+    std::array<std::array<float,64>,2> input{},output{};float* in[]={input[0].data(),input[1].data()};float* out[]={output[0].data(),output[1].data()};
+    NodeIo io;io.in=in;io.out=out;io.channels=2;io.frames=64;
+    const int lookahead[3]={72,144,288};
+    for(int mode=0;mode<3;++mode){
+        for(int choice=0;choice<3;++choice){
+            auto limiter=load("org.adidaw.builtin.limiter");
+            limiter->prepare(48000,64);
+            check(limiter->setParam(idOf(*limiter,"Lookahead"),ParamValue::fromNormalized(choice/2.0)) &&
+                  limiter->setParam(idOf(*limiter,"Mode"),ParamValue::fromNormalized(mode/2.0)),"the Limiter's Lookahead and Mode are controls");
+            for(int block=0;block<8;++block){
+                limiter->process(io);
+                limiter->pumpMainThread();
+            }
+            DeviceNode node(*limiter);
+            const int want=lookahead[choice]+(mode==2?10:0);
+            const auto active=node.latencySamples();
+            node.setBypassed(true);
+            check(active==want && node.latencySamples()==want,"the Limiter reports each lookahead (plus 10 in True Peak) and keeps it while bypassed");
+        }
+    }
+    const double ceiling=std::pow(10.0,-1.0/20.0);
+    for(int link=0;link<3;++link){
+        auto limiter=load("org.adidaw.builtin.limiter");
+        limiter->prepare(48000,64);
+        check(limiter->setParam(idOf(*limiter,"Gain"),ParamValue::fromNormalized((12.0+24.0)/60.0)), "set Limiter Gain");
+        check(limiter->setParam(idOf(*limiter,"Ceiling"),ParamValue::fromNormalized((-1.0+36.0)/36.0)), "set Limiter Ceiling");
+        check(limiter->setParam(idOf(*limiter,"Link"),ParamValue::fromNormalized(link/2.0)), "set Limiter Link");
+        std::uint32_t seed=2026u;double worst=0;
+        for(int block=0;block<400;++block){
+            for(auto& channel:input){
+                for(auto& v:channel){
+                    seed=seed*1664525u+1013904223u;v=static_cast<float>(2.0*(static_cast<double>(seed>>8)/16777216.0-0.5));
+                }
+            }
+            limiter->process(io);
+            for(std::size_t i=0;i<64;++i){
+                const double l=output[0][i],r=output[1][i];
+                worst=std::max(worst,link==2?std::max(std::abs(0.5*(l+r)),std::abs(0.5*(l-r))):std::max(std::abs(l),std::abs(r)));
+            }
+        }
+        check(worst>0.5*ceiling && worst<=ceiling*(1+1e-6),"the Limiter holds a -1 dB ceiling on +12 dB noise in every link");
+    }
+}
+// A dynamics device with saved controls, reopened into a new instance,
+// prepared at 48 kHz and fed a constant left and right from its first frame:
+// its first 512 output frames, left and right.
+std::array<std::vector<float>,2> reopenedRun(const char* uid,const std::vector<std::pair<const char*,double>>& controls,
+                                            float left,float right) {
+    std::array<std::vector<float>,2> result;
+    const auto original=load(uid);
+    for(const auto& [name,normalized]:controls){
+        std::string id;
+        for(std::int32_t i=0;i<original->paramCount();++i){
+            if(original->paramAt(i)->name==name){
+                id=original->paramAt(i)->id;
+            }
+        }
+        check(!id.empty() && original->setParam(id,ParamValue::fromNormalized(normalized)),"SC-88: set a saved dynamics control");
+    }
+    const auto restored=load(uid);
+    check(restored->loadState("state",original->saveState("state")),"SC-88: reopen the saved dynamics controls");
+    restored->prepare(48000,64);
+    std::array<std::array<float,64>,2> input{},output{};
+    input[0].fill(left);
+    input[1].fill(right);
+    float* in[]={input[0].data(),input[1].data()};float* out[]={output[0].data(),output[1].data()};
+    NodeIo io;io.in=in;io.out=out;io.channels=2;io.frames=64;
+    for(int block=0;block<8;++block){
+        restored->process(io);
+        for(std::size_t c=0;c<2;++c){
+            result[c].insert(result[c].end(),output[c].begin(),output[c].end());
+        }
+    }
+    return result;
+}
+// DEV-22: a reopened Compressor's Output and Dry/Wet hold from the first
+// sample (a found defect: both glided from their defaults, so at Output -36 dB
+// sample 479 was 0.094 instead of 0.0040, and 0% wet fell to 0.19 instead of
+// passing 0.25).
+void compressorReopened() {
+    const double wetWant=0.25*std::pow(10.0,-36.0/20.0);
+    for(const double wet:{1.0,0.0}){
+        const auto y=reopenedRun("org.adidaw.builtin.compressor",{{"Threshold",1.0},{"Output",0.0},{"Dry/Wet",wet}},.25f,.25f);
+        const double want=wet>0?wetWant:0.25;
+        double worst=0;
+        for(std::size_t c=0;c<2;++c){
+            for(std::size_t i=0;i<480;++i){
+                worst=std::max(worst,std::abs(static_cast<double>(y[c][i])-want));
+            }
+        }
+        check(std::abs(y[0][0]-want)<1e-6 && std::abs(y[1][0]-want)<1e-6 && worst<1e-6,
+              wet>0?"DEV-22: a reopened Compressor at Output -36 dB, 100% wet, is 0.0040 from sample 0 through 479"
+                   :"DEV-22: a reopened Compressor at 0% wet passes 0.25 from sample 0 through 479");
+    }
+}
+// DEV-22: a reopened Limiter's saved L/R or M/S link limits from the first
+// audible frame (a found defect: it started in Stereo and faded the saved
+// link in, so a quiet right channel came out 0.0077 instead of 0.03).
+void limiterReopened() {
+    const double ceiling=std::pow(10.0,-18.0/20.0);
+    // Standard, 3 ms Lookahead (144 samples), Ceiling -18 dB, default Gain;
+    // left 0.5, right 0.03.
+    const auto leftRight=reopenedRun("org.adidaw.builtin.limiter",
+        {{"Ceiling",(-18.0+36.0)/36.0},{"Lookahead",.5},{"Mode",0.0},{"Link",.5}},.5f,.03f);
+    double worst=0;
+    for(std::size_t i=144;i<512;++i){
+        worst=std::max(worst,std::abs(static_cast<double>(leftRight[1][i])-.03));
+    }
+    check(std::abs(leftRight[1][144]-.03)<1e-6 && worst<1e-6 && std::abs(leftRight[0][144])<=ceiling*(1+1e-6),
+          "DEV-22: a reopened L/R Limiter passes a 0.03 right channel from its first audible frame");
+    const auto midSide=reopenedRun("org.adidaw.builtin.limiter",
+        {{"Ceiling",(-18.0+36.0)/36.0},{"Lookahead",.5},{"Mode",0.0},{"Link",1.0}},.5f,.03f);
+    check(std::abs(midSide[0][144]-2*ceiling)<1e-5 && std::abs(midSide[1][144])<1e-5,
+          "DEV-22: a reopened M/S Limiter's first audible pair is mid and side at the ceiling, 0.2518 and 0");
+}
+#endif
+#if ADI_WITH_PD
+void compressorKeyMix() {
+    const auto device = load("org.adidaw.builtin.compressor");
+    const auto set = [&](const char* id, double value) {
+        return device->setParam(id, ParamValue::fromNormalized(value));
+    };
+    check(set("12",1.) && set("13",.625) && set("14",.25) && set("15",1.),
+          "SC-302: select +6 dB, 25 percent external and Listen");
+    check(set("6",.5) && set("10",0.) && set("11",0.), "SC-302: 1 ms lookahead, output down and completely dry");
+    const auto restored = load("org.adidaw.builtin.compressor");
+    check(restored->loadState("state",device->saveState("state")) &&
+          restored->getParam("13").normalized==.625 && restored->getParam("14").normalized==.25 &&
+          restored->getParam("15").normalized==1., "SC-302: reopen the key controls");
+    device->prepare(48000,64);
+    std::array<float,64> signal{}, left{}, right{}, keyL{}, keyR{};
+    signal.fill(.04f); keyL.fill(.2f); keyR.fill(-.3f);
+    float* input[]{signal.data(),signal.data()};
+    float* side[]{keyL.data(),keyR.data()};
+    float* output[]{left.data(),right.data()};
+    NodeIo io;
+    io.in=input; io.out=output; io.channels=2; io.sidechain=side; io.frames=64;
+    device->process(io);
+    const double gain=std::pow(10.,6./20.);
+    check(device->latencySamples()==48 && left[47]==0.f && right[47]==0.f &&
+          std::abs(left[48]-(.03+.05*gain))<1.e-6 && std::abs(right[48]-(.03-.075*gain))<1.e-6,
+          "SC-302: hear the stereo trigger delayed by lookahead, independent of main Output and Dry/Wet");
+    check(set("14",0.), "SC-302: use only the track");
+    device->process(io);
+    check(left.back()==.04f && right.back()==.04f, "SC-302: zero sidechain mix ignores key gain");
+    check(set("14",1.), "SC-302: use only the external key");
+    device->process(io);
+    check(std::abs(left.back()-.2*gain)<1.e-6 && std::abs(right.back()+.3*gain)<1.e-6,
+          "SC-302: full mix uses the gained external signal alone");
+    // The main Output and Dry/Wet smooth for 10 ms even while listening.
+    for(int i=0;i<256;++i) device->process(io);
+    check(set("15",0.), "SC-302: stop monitoring");
+    device->process(io);
+    check(left.front()==.04f && right.front()==.04f && left.back()==.04f && right.back()==.04f,
+          "SC-302: no delayed key leaks into the dry track when Listen stops");
+    check(set("10",.5) && set("11",1.) && set("13",0.), "SC-302: reduce the key to -24 dB");
+    // Allow the previous gain reduction to release.
+    for(int i=0;i<512;++i) device->process(io);
+    check(std::abs(left.back()-.04f)<1.e-6f, "SC-302: quiet key leaves the programme alone");
+    check(set("13",.625), "SC-302: raise the key to +6 dB");
+    for(int i=0;i<64;++i) device->process(io);
+    check(left.back()>.005f && left.back()<.015f && right.back()==left.back(),
+          "SC-302: key gain drives compression without amplifying the programme");
+}
+void compressorKey() {
+    const auto compressor = load("org.adidaw.builtin.compressor");
+    check(compressor->sidechainInputChannels() == 2 && compressor->configureSidechain(true),
+          "SC-293: Compressor accepts a stereo device key");
+    for (const char* uid : {"org.adidaw.builtin.auto-filter", "org.adidaw.builtin.multiband-dynamics",
+                            "org.adidaw.builtin.vocoder"}) {
+        const auto other = load(uid);
+        check(other->sidechainInputChannels() == 0 && !other->configureSidechain(true),
+              "SC-293: other four-input built-ins offer no device key");
+    }
+    check(compressor->setParam("12", ParamValue::fromNormalized(1.)),
+          "SC-293: switch the detector to the external sidechain");
+    compressor->prepare(48000, 64);
+    std::array<float,64> signal{}, left{}, right{}, zero{}, key{};
+    float* input[]{signal.data(),signal.data()};
+    float* side[]{zero.data(),key.data()};
+    float* output[]{left.data(),right.data()};
+    NodeIo io;
+    io.in=input; io.out=output; io.channels=2; io.sidechain=side; io.frames=64;
+    key.fill(1.f);
+    compressor->process(io);
+    check(left.back()==0.f && right.back()==0.f, "SC-293: the key alone stays silent");
+    signal.fill(.05f);
+    for(int i=0;i<64;++i) compressor->process(io);
+    check(left.back()>0.f && left.back()<.02f && right.back()==left.back(),
+          "SC-293: the right key channel ducks both output channels");
+    key.fill(0.f);
+    for(int i=0;i<512;++i) compressor->process(io);
+    check(std::abs(left.back()-.05f)<1.e-5f, "SC-293: release when the key falls silent");
+    signal.fill(.8f);
+    compressor->process(io);
+    check(std::abs(left.back()-.8f)<1.e-5f, "SC-293: a silent external key stays distinct from the track");
+    check(compressor->setParam("12", ParamValue::fromNormalized(0.)), "SC-293: turn off external detection");
+    for(int i=0;i<64;++i) compressor->process(io);
+    check(left.back()<.3f, "SC-293: internal detection follows the track again");
+    check(compressor->setParam("12", ParamValue::fromNormalized(1.)) &&
+          compressor->setParam("9", ParamValue::fromNormalized(1.)), "SC-293: recall Makeup with an external key");
+    const auto reopened = load("org.adidaw.builtin.compressor");
+    check(reopened->loadState("state",compressor->saveState("state")) &&
+          reopened->getParam("12").normalized==1., "SC-293: reopen with external detection");
+    reopened->prepare(48000,64);
+    io.sidechain=nullptr;
+    reopened->process(io);
+    check(left.back()==.8f, "SC-293: no automatic Makeup or internal fallback when the key is absent");
+    const Payload prior{{"version",1},{"uid","org.adidaw.builtin.compressor"},{"params",Payload::object()}};
+    check(reopened->loadState("state",Payload::to_cbor(prior)) && reopened->getParam("12").normalized==0.,
+          "SC-293: presets without Sidechain revert to the original internal detector");
+}
+#endif
 void catalogueAndHost() {
+#if ADI_WITH_PD
+    compressorKey();
+    compressorKeyMix();
+#endif
+#if ADI_WITH_PD
+    if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterDevice();
+    if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterReopened();
+    if (findBrowserDevice("org.adidaw.builtin.compressor")) compressorReopened();
+#endif
+    browserDynamics("org.adidaw.builtin.limiter", "Limiter", "4", 288);
+    browserDynamics("org.adidaw.builtin.gate", "Gate", "8", 480);
+    browserDynamics("org.adidaw.builtin.glue-compressor", "Glue Compressor", "8", 0);
+    browserDynamics("org.adidaw.builtin.compressor", "Compressor", "6", 480);
     const auto midiEffects = std::count_if(builtinCatalog().begin(), builtinCatalog().end(),
         [](const auto& info) { return info.category == "MIDI Effects"; });
-    check(builtinCatalog().size()==21 + static_cast<std::size_t>(midiEffects) && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
+    check(builtinCatalog().size()==25 + static_cast<std::size_t>(midiEffects) && !findBuiltin("unregistered"),"catalogue has stable known entries and rejects unknown UID");
     std::set<std::string_view> identities;int available=0;
     for(const auto& info:builtinCatalog()) {
         check(identities.insert(info.uid).second && !info.name.empty() && !info.category.empty() && !info.group.empty(),"catalogue identities are unique and labels/category/folder are present");
@@ -97,7 +368,7 @@ void catalogueAndHost() {
         check(allocations.load(std::memory_order_relaxed)==0,"canonical built-in processing allocates nothing");
     }
 #if ADI_WITH_PD
-    check(available==21 + midiEffects,"all registered native canonical factories are available");
+    check(available==25 + midiEffects,"all registered native canonical factories are available");
 #else
     check(available==midiEffects,"PD-disabled build loads native MIDI effects");
 #endif
