@@ -242,7 +242,7 @@ backlog; ADR-0064's six rules above apply to every item.
 - A take is recorded at the device's rate. ADR-0271 d5. State: planned (CT-09).
 - A take shows its waveform as it records. ADR-0257 d3. State: built.
 - Before recording ADI checks free space; a gap is written into the take rather than lost. ADR-0271 d13. State: in work (recording chain).
-- An interrupted recording comes back at the next launch. ADR-0250 d1. State: planned (PD-06).
+- An interrupted recording comes back at the next launch. ADR-0250 d1. State: built for audio takes (SC-250, #859); missing for MIDI: a MIDI take still recording, alone or beside audio, is lost whole in a crash and nothing says so (SC-680).
 - A recorded take follows the tempo. ADR-0258 d11. State: planned (SC-248).
 - MIDI is recorded in a loop as Live does, each pass adding notes. ADR-0272 d4. State: in work (built on `basics/midi-chain`, not yet landed).
 - Take lanes as Live 12's: the main lane on top, a lane per take, Insert Take Lane both ways; one main lane plays and comps are copies. ADR-0225, ADR-0247 d1. State: in work (takes chain).
@@ -689,9 +689,9 @@ backlog; ADR-0064's six rules above apply to every item.
 
 ## Project and saving
 
-- The project is a database that saves every change as it happens: no save-on-timer and no lost work beyond one gesture. ADR-0001 d1, ADR-0203 d13. State: built.
+- The project is a database that saves every change as it happens: no save-on-timer and no lost work beyond one gesture. ADR-0001 d1, ADR-0203 d13. State: built, with one exception: a MIDI take still recording lives only in memory, so a crash before Stop loses all of it (SC-680).
 - ADI projects use the `.adi` extension. ADR-0002 d1. State: built.
-- Every change is written with its op in one transaction, so a crash loses at most the gesture in progress. ADR-0003, ADR-0047 §3. State: built (data side); planned (PD-05).
+- Every change is written with its op in one transaction, so a crash loses at most the gesture in progress. ADR-0003, ADR-0047 §3. State: built (data side); planned (PD-05). A MIDI take still recording is lost whole (SC-680).
 - The first Ctrl/Cmd+S asks for a name and a place; the Untitled work is taken along. ADR-0258 d3, d4. State: planned (SC-149, SC-152).
 - Projects live under the user's documents by default, once the engine keeps an open project whole in a synced folder; PD-08 lands before the default folder moves. ADR-0258 d7. State: planned (SC-100, SC-159); in work (project chain, no seat continues it).
 - A song may sit in a synced folder or on a network drive; ADI refuses nothing there and warns only on a real fault. ADR-0271 d7, ADR-0273 d24 (amend ADR-0182, ADR-0263 d4 and PLAN PD-08 as far as they forbid it). State: planned (PD-08).
