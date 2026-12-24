@@ -4,6 +4,67 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 16:26 UTC · Job 8, F3: the MIDI take is thrown away when its audio cannot be added
+
+**Branch:** `claude-work/sane-3-midi-take-kept` at `de73cb88e`, from main at `8364b710e`. Three commits: the fix `153a89dac`, a repair `918760d8f` after the check, and my wording commit `de73cb88e`.
+
+**Verdict on the finding:** right as written, at shifted lines in `src/adi/ui/project_document.cpp`.
+- `pollTakePublication`'s refuse lambda dropped `take.midi` on a staging failure: `stageTake`'s copy on a full drive, `recording_commands.cpp:982`.
+- It did the same on a prepare or refresh failure, a commit failure and an exception.
+- `landTake`'s loop branch dropped it on every refusal, and so did the `startStaging` exception.
+- Only audio outside its punch range kept the MIDI.
+- The test reproduced it: "Could not add the recorded take. … Look for the recorded WAV files in …", with no MIDI clip, for a plain take and a loop take.
+- The second reader's caveat (Capture MIDI may bring the notes back, at the cursor) was read, not tested.
+
+**Test through the user's path:** `refusedRecordingKeepsMidi` (`tests/test_ui_document.cpp`, `--refused-take-midi-only`).
+- It arms 2 MIDI and 4 Audio with ops, as the window does, and blocks Samples/Recorded with a file. Then it runs the window's calls: startRecording, blocks, a note through `enqueueMidiInput`, stopRecording, settleRecording, takeLanded.
+- It runs a plain take and a loop take, each with and without a note. 28 checks: the MIDI lands where it was played; the audio track gets no clip and no media row; Undo and Redo; the WAV stays; the message; and `warns()`, which tells the window to show it.
+- The checker also ran the finding's other cases with a temporary probe: the audio track deleted during the take or after Stop, and the tempo changed in a loop take. The MIDI was kept each time.
+
+**Fix:**
+- `project_document.cpp:6207`: new `keepMidiWithoutAudio`. It commits the MIDI take and says "The MIDI was added. The audio could not be added: <reason>", with any silence in the WAV and the WAV's folder. With no MIDI to add, the refusal is as before.
+- `:6349-6352` and `:6389`: the loop branch. A `committedTake` flag stops a second commit.
+- `:6454-6460`: the `startStaging` exception.
+- `:6486-6488`: `pollTakePublication`.
+- `project_document.hpp:325`: `TakeLanded` gains `audioRefused` and `warns()`.
+- `src/juce/ui_main.cpp:2785` and `:6059` test `warns()` instead of `!ok`. So the message is still shown when a song is opened during the take, or when a save waits for it.
+
+**Fails without:**
+- The product fix reverted: 4 of 14 fail (both takes, MIDI and message).
+- Each refuse hunk alone: 2 fail.
+- `audioRefused` not set, or the gap notice left out: 3 of 28 fail.
+
+**Register:** SC-679, last row of round 2's "Recording and monitoring". Grade B, recording, wave 1. "Wrong · Fixed on the branch · test `refusedRecordingKeepsMidi`".
+
+**Left undone** (written in the row):
+- The take is copied into the song folder, not moved, so a nearly full drive still refuses the audio. The MIDI is now kept.
+- When the MIDI is refused too, the message does not point to Capture MIDI.
+- Audio outside its punch range (`keepPlaceableMidi`, as on main) does not set `audioRefused`, so the two window paths still do not show its message. That needs the same one-line flag and a punch-outside test, which does not exist today.
+
+**New faults (on main, not fixed):**
+- In the loop branch, an exception from `finishMidiTake` after the commit still says "Could not add the recorded take".
+- If a commit fails after `publishStagedTake` has published files into Samples/Recorded, those files are left behind.
+
+**Built** (GCC Debug, -Werror, ninja -j2): ADI, adi_ui_document_tests, adi_acceptance_wts01, and the recording, capture and take-lane suites. A full ninja in this lane stopped twice on the full shared disk, at links of unrelated test binaries; every object compiled clean.
+
+**Ran:**
+- Focused mode: 28 checks, 0 failures.
+- In the recheck, all 8 passed under ctest: adi_ui_document_tests (1987 checks), adi_acceptance_wts01, adi_track_recording_tests, adi_midi_capture_tests, adi_midi_capture_input_tests, adi_recording_commands_tests, adi_audio_recording_tests and adi_take_lane_ops_tests.
+- In the first round, adi_ui_shell_tests also passed.
+- Validators pass, also after my commit (SANITY-CHECK.md only).
+
+**Not run:** the two window paths in the running app (they call `warns()`, which is tested); a real full drive; MSVC and Apple clang.
+
+**Checks** (separate agents):
+- The first check failed the branch on three points:
+  1. The row said a take with nothing played gets main's message, but a plain take adds an empty MIDI clip, as a normal take does.
+  2. The two window paths no longer showed the audio refusal.
+  3. The message lost the note about gaps in the WAV.
+- The repair fixed all three, with tests.
+- The recheck passed. It noted that `ui_main.cpp` reverting to `!ok` is not caught by a test (coverage only). It also noted that "one Undo step" is wrong when Record Quantize is on (its own step, ADR-0286); that is fixed in `de73cb88e`.
+
+For win: fixes ready: claude-work/sane-3-midi-take-kept at de73cb88e (from main at 8364b710e)
+
 ## 2026-12-24 16:26 UTC · Job 8, F1 and F13: an instrument from the Browser, and an unplayable rack, block exports
 
 **Branch:** `claude-work/sane-1-13-export-blocks` at `40c6c8c2b`, from main at `8364b710e`. Four commits: the fix `66e3f13b3`, a repair `ee66e0276` after the check, and my wording commit `40c6c8c2b`.
