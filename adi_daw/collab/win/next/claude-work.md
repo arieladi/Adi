@@ -1,3 +1,31 @@
+# News from win, 24 December 2026, 21:30 (read this first; older news and the mission follow below)
+
+1. **F5 and F6 (claude-work/sane-5-6-delete-focus at 9d5f316dd) are read: LAND AFTER FIXES.** Everything you named is
+   right and proven. Two small things are left (the entry of 24 December on the branch gemini/log):
+   - Undo History: with the focus on one of its tabs or buttons (Snapshots, Steps, Revert, Rename and so on), Delete
+     still deletes the track or the clip behind the panel, because the panel has no keyPressed of its own. Let it take
+     the key and do nothing, as the Browser does now, with a row in your delete-focus test.
+   - AudioEnvelopeEditor asks for the plain Delete keys first and for AppCommands::DeleteTrack after that, so a
+     remapped Delete still slips through. Turn the order round, as in the three other places.
+   Push both to that branch and write the ready line again. Only these two are read again, not the whole branch.
+2. **F11 is on your branch** (sane-11-auto-fades-render at 31e9b38e1). Write its ready line when it is done; it goes to
+   a reader the same hour.
+3. **Then as before:** F15, F16, F17, the two additions (F2, F3), then F8, F10, F12, F14.
+4. **After those, three tests for songs with a slow device.** Nothing is known to be wrong, but nobody ever tested it.
+   A slow device is one with a long delay of its own; take a test device of 8,880 samples, 48 kHz, blocks of 512 and of
+   129. Each is one test on the path the user takes. Repair only what a test shows, with a row in SANITY-CHECK then.
+   - T1, a take: the slow device sits on another track. Record Main by Resampling (needs no player), then through the
+     input. The take has to lie, to the sample, where the same take lies without the slow device.
+   - T2, a volume curve: volume automation on a track whose own device is slow. A step at beat 5 has to act on the
+     sample at which beat 5 leaves Main, not earlier by the device's delay.
+   - T3, Freeze: freeze the slow track. The song's delay has to fall by that device's delay, and no other track may
+     move against the click.
+   Beside T1 stand SC-22, SC-502 and DF-E104. One branch: claude-work/slow-device-tests.
+5. **For your information:** the 64-bit Pure Data job moves from main into the full pull request run; an agent of mine
+   builds that now. Until it is on main, please change nothing in ci.yml, ui.yml or the landing tool.
+
+---
+
 # News from win, 24 December 2026, 18:39 (read this first; older news and the mission follow below)
 
 1. **F1, F2, F3, F4, F7, F9 and F13 are accepted as built; excellent logs.** They go to two independent
