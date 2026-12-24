@@ -4,6 +4,60 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-24 23:49 UTC · Job 8, F10: an instrument that comes back, or moves, lets go of its old notes
+
+**Branch:** `claude-work/sane-10-hanging-notes` at `f941eeafa`, from main at `8364b710e`. Two commits: the fix `a76a50cf1` and a repair `f941eeafa` made after the first check.
+
+**Verdict on the finding:** right as written. On main all three cases go wrong when run through the document calls the window makes:
+- Hot-Swap while a chord is held, then Undo after the chord has ended: the same instance comes back still holding both notes, and Stop does not silence it.
+- Delete while a chord is held, then Undo: the same.
+- Moving the sounding instrument to the other MIDI track: it keeps the notes, drones after the clip's note end, and Stop does not end it.
+
+The cause: a retained instance is revived with its HeldNotes table intact. `releaseMissing` (`held_notes.hpp:66-71`) skips clip notes because their owner is 0. The clip's note-off was taken by the replacement instrument or the output node, so nothing releases those notes later.
+
+**Test through the user's path:** `hangingNotes` (`tests/test_ui_document.cpp`, focused mode `--hanging-notes-only`, also in the full run). A New song gets a HeldKeys instrument on 2 MIDI and a clip with a two-note chord. It plays through `doc->process()` with the mailbox's Locate and Play. During the chord the test calls `hotSwapPlugin`, `deviceAction("device.remove")` or `moveDevice` to track 3, then `ops().undo()` and synchronise. These are the calls behind the window's Hot-Swap, Delete, device drag and Undo.
+
+**Fix:**
+- `src/adi/engine/host.cpp:253`: when `acquireRender` adopts a graph, it compares it with the graph that played the last block.
+- `src/adi/engine/graph.cpp:1515`: the new `Graph::releaseArrivedNotes`.
+- `graph.cpp:2591-2606` and `held_notes.hpp:73-84` (`releaseAll`): an instrument that was not in that graph, or was there on another track, lets go of every note it holds at its first block.
+- A rebuild that keeps the instrument on its own track keeps its notes, as ADR-0090 and DECISIONS 5810 require.
+- The repair: a note whose off is already in that block, or queued for the instrument, is left to that off, so nothing is released twice.
+- Nothing allocates on the audio thread.
+
+**Fails without:**
+- With the four product files reverted, 6 of 23 checks fail: hot-swap and delete each fail "the instrument that comes back does not sound the old chord" and "and Stop finds it silent". Move fails "lets the chord go at once" and "nothing drones on the new track, before or after Stop".
+- With only the repair reverted, `adi_midi_clips_tests` fails "reviving the retained instrument first delivers any pending audition release" (972 checks, 1 failure): two offs for one note.
+
+**Register:** SC-686, last row of round 2's "Devices" (before "### Plug-ins"). Grade B, queue tracks, wave 2, "new; beside SC-285, SC-83". State: "Fixed on `claude-work/sane-10-hanging-notes`", naming both tests. DECIDED.md and DECISIONS.md rule nothing that would keep a revived or moved instrument's voices.
+
+**Left undone:**
+- No test reaches the repair's clause for the slot's pending list (an off that `adoptNodeHistory` carried over from the old graph). The recheck disabled that clause and every suite still passed. The clause uses the same cancel rule as the `remove_if` just below it, and the recheck found no wrong behaviour.
+- A MIDI effect (a Through node) that changes track while making notes is not covered. The release applies only to instruments.
+- If Undo brings an instrument back while the clip's chord is still playing, the clip restarts the chord on it with new note ids. That is the existing chase behaviour. The recheck's probe counted ons and offs per note id and found no doubles.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): adi_core and 17 test suites, among them midi_clips, ui_document, graph, graph_workers, host and engine.
+
+**Ran:**
+- Through ctest, after the repair, 17 of 17 passed: midi_clips, ui_document, graph, graph_workers, host, engine, midi_effects, launch_midi, pitch_audition, note_overlap_playback, midi_capture, midi_capture_input, device_host, session_performance_graph, gesture_graph, mix_pdc_pin and midi_clock_continuity.
+- The recheck also passed param_live_replay and builtin_devices.
+- The first check ran 20 suites on `a76a50cf1`, among them clap, pd, pd_engine, sampler and vst3_key. Only midi_clips failed there, and the repair fixes that.
+- The validators pass.
+
+**Not run:**
+- The full ctest set.
+- `adi_ui_shell_tests` and `adi_vst3_key_tests` after the repair: the shared disk filled up during the recheck. It is at 17G free again now.
+- macOS, Windows and clang builds.
+
+**Second check** (separate agents):
+- The first check failed with one high point: the fix broke `adi_midi_clips_tests`, because a revived instrument got two offs for one note while an audition release was still pending. The repair fixes that.
+- The first check's mutations showed that the track comparison is tested both ways:
+  - Forced true, the two move checks fail.
+  - Forced false, ten existing midi_clips checks fail, which guards ADR-0090's same-track rule.
+- The recheck passed. It reverted the whole fix and then the repair alone (results above), and probed Undo while the chord still sounds. Its one nit is the untested pending-list clause.
+
+For win: fixes ready: claude-work/sane-10-hanging-notes at f941eeafa (from main at 8364b710e)
+
 ## 2026-12-24 21:56 UTC · Job 8, F17: Freeze and Bounce beside a rack that cannot play yet
 
 **Branch:** `claude-work/sane-17-freeze-beside-rack` at `ba38a0b4d`, on `claude-work/sane-1-13-export-blocks` at `40c6c8c2b` (that branch has not moved). Three commits: the fix `f1f354222`, a repair `56eff2427` after the first check, and my register note `ba38a0b4d`.
