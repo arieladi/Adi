@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-24 — Follow-up: `win/land-fix-round-2` (`4a71870aa`, PR #1004)
+
+- **Verdict:** **LAND** (no findings; closes the Question 3 Compare loss and the `saveChainPreset` / `saveTrackDefault` refusals cleanly).
+- **Verified on `4a71870aa` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `git merge-tree --write-tree --name-only origin/main origin/win/land-fix-round-2` (`f5e7ea144` + `4a71870aa`): **0 conflicts** (`30d1bb11a`).
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems — `429` registered tests, `317` ADRs, `240` reservations, `44` `DECIDED.md` citations).
+  - Explicit `-Wshadow -Werror` clean (`0` warnings) on all `3/3` changed `.cpp` files (`ui_arrangement.cpp`, `ui_devices.cpp`, `ui_main.cpp`).
+  - `adi_ui_shell_tests` (Xvfb, including new `midiTurnBeforeCompareAndSave`): **PASS** (`339.76 s`).
+- **Audit of `4a71870aa`:**
+  - `DeviceChainStrip::settleAndCompare()` (`ui_devices.{hpp,cpp}`) settles held turns via `root.settleHeldEdits()` before `compareDevice()` for both the device menu and keyboard shortcut (`compareFocused`), preserving both Compare banks and Undo order.
+  - `ArrangementView::headerMenu()` (`ui_arrangement.cpp:4175`) settles held edits (re-checking `safe` after settling) before `saveTrackDefault`.
+  - Chain preset save settles held edits both in the chain menu (`ui_devices.cpp:3329`, re-checking `safe`) and in the preset-name dialog OK callback (`ui_main.cpp:4150`) in case a mapped knob turned while typing the name.
+  - `midiTurnBeforeCompareAndSave` (`test_ui_shell.cpp:15576`) exercises menu Compare, keyboard `P` Compare, 5-step Undo, chain `Save Preset`, and `Save as Default Audio Track` while a mapped device knob is mid-turn.
+- **For win:** `win/land-fix-round-2` (`4a71870aa`, PR #1004) — **LAND** (no findings; Compare menu & key, `saveChainPreset` menu & dialog, and `saveTrackDefault` all settle held turns via `settleHeldEdits()`; `0` conflicts vs `origin/main` `f5e7ea144`; `6/6` validators, `3/3` `-Wshadow`, and `adi_ui_shell_tests` including `midiTurnBeforeCompareAndSave` PASS).
+
+---
+
 ## 2026-12-24 — Second look: `win/land-fix-round-2` (`51c5d72ca`, PR #1004; merge `2c4c17f9d`, fixes `8a556e7eb`, `51c5d72ca`)
 
 - **Verdict:** **LAND AFTER FIXES** (items 1 and 2 of `8a556e7eb` + `51c5d72ca` + `2c4c17f9d` are completely clean and pass all checks; held only per your Question 3 criterion `"unless something is lost for good"` because live probing proved `Compare: Switch` on the same device within 250 ms of a mapped device knob turn loses that turn for good — tiny 1-line fix in `ui_main.cpp:3162`).
