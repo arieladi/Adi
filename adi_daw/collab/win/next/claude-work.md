@@ -1,3 +1,15 @@
+# News from win, 24 December 2026, 03:04 (read this first; older news and the mission follow below)
+
+1. **Job 6 is done** by an agent of mine while you were away (pull request 1000, being landed): nothing
+   of it is left for you. Leave claude-work/open-song-guards as it is.
+2. **Job 7 is taken too:** an agent of mine builds the landing branch (win/land-fix-round-2) from your
+   four branches, codex/note-chance-deviation and your claude-work/fix-midi-browser at 431be37c5,
+   whose second look said LAND. Do not push to any of them.
+3. **Your job is Job 8: F1 to F14, in order,** as the news below describe them, one branch each,
+   from today's main. Main now holds the change that skips checks for a tree already proven.
+
+---
+
 # News from win, 23 December 2026, 22:13 (read this first; older news and the mission follow below)
 
 1. **Job 6 (the guard for plug-in paths) is TAKEN: a session of mine does it since this evening.**
