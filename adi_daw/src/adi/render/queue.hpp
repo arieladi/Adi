@@ -42,6 +42,10 @@ enum class OfflineAdmission { Foreground, Background };
 // sources would play through, by name. The export leaves each out, as playback does (SC-395); the same
 // filter the render applies when it says so afterwards.
 [[nodiscard]] std::vector<std::string> unavailableForExport(const engine::Session&, std::span<const Source>);
+// SC-689, before an export starts: the racks that cannot play yet (a Drum Rack in a song without its
+// storage, a MIDI Effect Rack) on the tracks the chosen sources play, by name. Playback skips each with
+// its chains, and the export leaves it out the same way.
+[[nodiscard]] std::vector<std::string> unplayableForExport(const engine::Session&, std::span<const Source>);
 struct Encoding {
     audio::WavFormat format = audio::WavFormat::Pcm24;
     audio::WavDither dither = audio::WavDither::Triangular;

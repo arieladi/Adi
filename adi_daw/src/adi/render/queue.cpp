@@ -122,11 +122,15 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
     return tracks;
 }
 
+// A track whose live input would reach the file. A MIDI or instrument track counts only on Monitor In,
+// where playback hears its input and not its clips. On Auto its clips play, armed or not, and offline
+// no live notes arrive, so the render goes on (SC-677).
 bool inputMonitor(const rows::Track& track) {
     if (track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput) return false;
-    return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && !track.frozen &&
-        ((track.kind == "audio" && (!track.inputRef || track.inputRef->starts_with("ext:"))) ||
-         track.kind == "midi" || track.kind == "instrument");
+    if (track.frozen) return false;
+    if (track.kind == "midi" || track.kind == "instrument") return track.monitorMode == 1;
+    return (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)) && track.kind == "audio" &&
+        (!track.inputRef || track.inputRef->starts_with("ext:"));
 }
 
 void appendAdmissionError(Result& result, const std::string& message) {
@@ -614,6 +618,31 @@ std::vector<std::string> unavailableForExport(const engine::Session& session, st
     return names;
 }
 
+namespace {
+// Playback skips a row with no valid owner and an unsupported rack with all inside it (ADR-0253). Only
+// the first stops an export; the second is left out, as playback leaves it out (SC-689).
+bool skipsOwnerlessRow(const engine::Session& session) {
+    if (!session.stats().skipped) return false;
+    const engine::DeviceLayout layout(session.model());
+    return std::ranges::any_of(session.model().devices, [&](const rows::Device& row) { return !layout.trackOf(row.id); });
+}
+} // namespace
+
+std::vector<std::string> unplayableForExport(const engine::Session& session, std::span<const Source> sources) {
+    std::vector<std::string> names;
+    if (!session.stats().skipped) return names;
+    const auto& model = session.model();
+    const engine::DeviceLayout layout(model);
+    const auto tracks = offlineTracks(model, sources);
+    for (const auto& row : model.devices) {
+        if (!row.isRack || layout.unsupportedRack(row.id) != &row) continue;
+        const auto track = layout.trackOf(row.id);
+        if (track && tracks.contains(*track) && std::find(names.begin(), names.end(), row.name) == names.end())
+            names.push_back(row.name);
+    }
+    return names;
+}
+
 const char* pcmSuffix(PcmContainer container) {
     switch (container) {
     case PcmContainer::Wav: return ".wav";
@@ -1070,7 +1099,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 }
             }
             unavailableDevices(session, job, control, blockingProblems, result);
-            if (session.stats().skipped || !blockingProblems.empty()) {
+            if (skipsOwnerlessRow(session) || !blockingProblems.empty()) {
                 std::string why = "Some parts of this song cannot be exported";
                 for (const auto& problem : blockingProblems) why += "\n" + problem;
                 throw std::runtime_error(why);

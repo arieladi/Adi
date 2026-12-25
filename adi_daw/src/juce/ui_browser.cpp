@@ -1469,6 +1469,13 @@ void BrowserPanel::appendContextFavorites(juce::PopupMenu &menu, const Row &row)
     }
     menu.addSubMenu("Collection Colors", colours);
 }
+namespace {
+// SC-689: a rack that cannot play yet leaves the Browser until it plays: the MIDI Effect Rack always, and
+// the empty Drum Rack in a song without the drum storage. Playback skips such a rack with its chains.
+bool rackPlays(const BuiltinInfo &device, bool drumRackAvailable) {
+    return device.rackKind != "midi_effect" && (device.rackKind != "drum" || drumRackAvailable);
+}
+} // namespace
 void BrowserPanel::refillFavorites(const LibraryQuery &query) {
     rows_.clear();
     for (const auto *sample : markedSamples_)
@@ -1485,7 +1492,7 @@ void BrowserPanel::refillFavorites(const LibraryQuery &query) {
     }
     for (const auto &device : browserCatalog()) {
         Row row{nullptr, &device, {}};
-        if (favoriteMarks(row) && query.matches(device.name))
+        if (rackPlays(device, drumRackAvailable_) && favoriteMarks(row) && query.matches(device.name))
             rows_.push_back(row);
     }
     for (const auto &plugin : pluginScan_.listing.plugins) {
@@ -1723,7 +1730,8 @@ void BrowserPanel::refillRows() {
     };
     const auto addBuiltin = [&](const BuiltinInfo &d, int depth, const char *heading = nullptr) {
         const auto role = d.instrument ? Role::Instrument : d.category == "MIDI Effects" ? Role::MidiEffect : Role::AudioEffect;
-        if (swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role))
+        if ((swappingDevices && (!d.rackKind.empty() || !d.available || swapRole != role)) ||
+            !rackPlays(d, drumRackAvailable_))
             return false;
         const bool ownMatch = all ? std::ranges::binary_search(hits.builtins, &d) : query.matches(d.name);
         const auto presets = visiblePresets("internal", d.uid, std::nullopt, ownMatch);
@@ -3246,11 +3254,13 @@ void BrowserPanel::choose(int i) {
             }
         }
         if (entry.glyph == Instruments || entry.glyph == AudioFx || entry.glyph == Pd) {
-            // The catalogue's (D4): with Pd off, every entry is dimmed and the Status Bar says why.
+#if !ADI_WITH_PD
+            // Closed folders can hide all the available devices. Only a build without Pd can give this warning.
             if (!rows_.empty() && std::none_of(rows_.begin(), rows_.end(), [](const Row &r) {
                     return r.device != nullptr && unavailable(*r.device).empty();
                 }))
                 root_.say("ADI's built-in devices run on its Pd devices, which this build leaves out.");
+#endif
         } else if (plugIns) {
             if (!scanPlugins)
                 root_.say("Plug-ins list in the application, from its plug-in scan.");
@@ -3267,12 +3277,17 @@ void BrowserPanel::choose(int i) {
     }
 }
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
+    const auto command = root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
     if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
         (favoritesShown() || !sidebar_[static_cast<std::size_t>(selected_)].userLabel.empty()) &&
-        root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k) == AppCommands::RenameTrack) {
+        command == AppCommands::RenameTrack) {
         beginLabelRename(selected_);
         return true;
     }
+    // SC-681: Delete is the Browser's while it has the keyboard. The Browser deletes nothing, and
+    // the key never reaches the song's selected track or clip.
+    if (command == AppCommands::DeleteTrack)
+        return true;
     if (k == juce::KeyPress::escapeKey && cancelHotSwap())
         return true;
     if (k == juce::KeyPress::returnKey && addFolderFocused_ && !hotSwap_) {

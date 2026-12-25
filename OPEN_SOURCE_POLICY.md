@@ -141,7 +141,9 @@ own, and it changes nothing about keeping them out of every repository:
   AdiGuard's `Wavetable/`. These stay local and gitignored.
 - **Other companies' names and trademarks.** "Pro-Q 3", "Pro-L 2", "EQ Eight",
   "K-Clip" and the like are working titles at most; a shipped plugin carries our
-  own name. We clone behaviour, never branding.
+  own name. We clone behaviour, never branding. One exception, ruled by Adi on
+  24 December 2026 (ADR-0318 d7): Live's devices keep Live's names in ADI, except
+  the two he named himself, OneShot and EQ.
 
 ## 6. Applying this to existing projects
 

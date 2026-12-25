@@ -43,7 +43,7 @@ import test_land_checks as t  # noqa: E402
 R = "arieladi/Adi"
 N = "900"
 HEAD, MC = t.HEAD, fake.MERGE_COMMIT
-HEAVY, LEGS = t.HEAVY, t.LEGS
+HEAVY, LEGS, PD_LEG = t.HEAVY, t.LEGS, t.PD_LEG
 MERGE = ["pr", "merge", N, "--repo", R, "--merge", "--delete-branch=false",
          "--match-head-commit", HEAD]
 SCRIPT_TIMEOUT = 600
@@ -269,6 +269,21 @@ def cases():
                ("exit 0", r.rc == 0 and f"main is GREEN on {MC}" in r.out),
                ("merged at the head read", r.writes == [MERGE]),
                ("the run that proved it is named", "note: run 500 on " in r.out and "proved the same tree" in r.out),
+               ("main did not build the Pd leg again", f"    skipped     {PD_LEG}" in r.out),
+           ], 0)
+    # A pull request's run from before 24 December has no green Pd leg: main owes that one.
+    lacks = [t.proof_run(500, sha=HEAD, **{PD_LEG: "skipped"}), proofs[1]]
+    built = after(ci=t.skipped_run(same, 500, run=7500, sha=MC, **{PD_LEG: "success"}),
+                  ui=proven["runs"]["ui.yml"])
+    yield ("merged, the run that proved the tree lacks the Pd leg, and main built it: green",
+           "land_top.sh", [N], state(on_merge=built, proofs=lacks, compare=ahead), lambda r: [
+               ("exit 0", r.rc == 0 and f"main is GREEN on {MC}" in r.out),
+               ("the leg main built is printed", f"    success     {PD_LEG}" in r.out),
+           ], 0)
+    yield ("merged, the run that proved the tree lacks the Pd leg, and main skipped it too: exit 1",
+           "land_top.sh", [N], state(on_merge=proven, proofs=lacks, compare=ahead), lambda r: [
+               ("exit 1", r.rc == 1),
+               ("it names the leg nobody built", f"{PD_LEG!r} is green neither there nor here" in r.out),
            ], 0)
     yield ("merged, and main skipped its legs for a run that lacks the heavy macOS legs: exit 1",
            "land_top.sh", [N], state(on_merge=proven, proofs=[t.proof_run(500, sha=HEAD, heavy=False), proofs[1]],
@@ -285,6 +300,16 @@ def cases():
                ("both legs are named", all(f"    {n}\n" in r.out for n in HEAVY)),
                ("it says what to do", "the label full-ci" in r.out
                 and "push an empty commit to win/topic" in r.out),
+           ], 1)
+
+    rollup = t.full_run(gate="FAILURE", **{PD_LEG: "FAILURE"})
+    st = state(pr={"statusCheckRollup": rollup})
+    explain(st, url_of(rollup, PD_LEG), PD_LEG, t.LOG_ONE, steps=["Every suite, at 64"])
+    yield ("the Pd leg failed in the pull request's own run: stops before the merge, and names the test",
+           "land_top.sh", [N], st, lambda r: [
+               ("exit 1", r.rc == 1), ("no call changed anything", r.writes == []),
+               ("the leg and its failing test are named", f"failure: {PD_LEG}" in r.out
+                and "failing test: adi_warp_playback_tests (Failed)" in r.out),
            ], 1)
 
     yield ("a fork's pull request that changes C++, its gate green: refused, no leg built it",
@@ -564,7 +589,7 @@ def main() -> int:
     return 1 if fails else 0
 
 
-CHECKS_PER_SHELL = 217
+CHECKS_PER_SHELL = 231
 
 
 if __name__ == "__main__":

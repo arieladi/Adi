@@ -31,6 +31,7 @@ jobs:
   changes:
     name: 'ui: which jobs run'
     runs-on: ubuntu-latest
+    timeout-minutes: 15   # the longest took 0.3
     if: ${{ !github.event.pull_request.draft }}
     permissions:
       contents: read
@@ -75,6 +76,7 @@ jobs:
   already-proven:
     name: 'already proven: ${{ needs.changes.outputs.proof }}'
     runs-on: ubuntu-latest
+    timeout-minutes: 10   # the longest took 0.1
     needs: changes
     if: needs.changes.outputs.mode != ''
     steps:

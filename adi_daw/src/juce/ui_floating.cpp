@@ -165,6 +165,9 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
                 (k.isKeyCode(juce::KeyPress::deleteKey) || k.isKeyCode(juce::KeyPress::backspaceKey)))
                 return true;
             const auto id = h.commands_.manager.getKeyMappings()->findCommandForKeyPress(k);
+            // SC-681: ADI's own windows, the Analysers among them, delete nothing of the song either.
+            if (e.ownedKind && id == AppCommands::DeleteTrack)
+                return true;
             if (e.ownedKind && !e.scaled) {
                 // SC-323: a preset field may receive a key before its text is committed.
                 auto *focused = juce::Component::getCurrentlyFocusedComponent();

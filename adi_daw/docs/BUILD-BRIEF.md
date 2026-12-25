@@ -11,8 +11,8 @@ Master Reference v1.0 closed (ADR-0203). Dated statements of "built" and "not bu
 
 ADI is an arrangement-first DAW in C++ with JUCE, AGPLv3, whose project is a SQLite file of
 undoable ops (`.adi`), whose devices are Pure Data patches and native DSP, and whose parity base
-is **Ableton Live**: Live's layout, gestures and defaults, with the editing and mixing depth of
-Cubase and a short list of things no DAW has (a built-in scope that compares any two tracks, the
+is **Ableton Live**: Live's layout, gestures and defaults, with the best of Cubase, Bitwig, REAPER
+and Reason, and a short list of things no DAW has (a built-in scope that compares any two tracks, the
 Loudness Drive, projects that stay local with branching history, collaboration through the user's
 own storage, an AI agent that works through the same ops). The format, the op vocabulary, the store,
 the engine, both plug-in hosts, the Settings registry and most of Live's devices are built and
@@ -21,6 +21,7 @@ exists, and the director's remarks R1 to R7 on build `add5102` (2 November) pass
 first-window gate. The next things, in order: make sends and returns play (closes step 6); the
 first window, purely as Live (step 7); the P0 editing set; the P1 set; then the Mac and Linux
 builds immediately, then P2. Since 5 November the order of work is the plan's milestones (§6.0).
+*[24 December: the order of the work is `docs/ROAD.md` (ADR-0318 d15).]*
 
 ## 1. The documents, and which one wins
 
@@ -33,6 +34,7 @@ builds immediately, then P2. Since 5 November the order of work is the plan's mi
 | `docs/STEP-7-PLAN.md`, `docs/UI-ARCHITECTURE.md` | the first window: build order, seams, tests, the parity gate | |
 | `docs/SETTINGS.md`, `docs/SETTINGS-CATALOGUE.md` | every setting, generated from the registry | |
 | `docs/AWAITING.md` | what only the director can measure or hear; rows 6 to 15 are the Live readings the rulings wait for | |
+| `docs/ROAD.md` | the order of the work until ADI is out (ADR-0318) | every other page on the order of the work |
 | `docs/LANES.md` | who builds what from 25 October: the win, engine and clones lanes, their queues, the director's gates (ADR-0207) | this file on the order of work |
 | `collab/README.md` | the rules of work: roster, branches, claims, ADR reservations, the build, what "done" means | |
 | `OPEN_SOURCE_POLICY.md` (repo root) | licensing, closed: §4a | |
@@ -141,7 +143,7 @@ media, MIDI in and safe files; M4 signal paths as Live, one meter, the Mix View'
 export, crash safety, DAWproject; M6 notes, pitch, takes, automation passes, warp; M7 the device
 platform; Track C, the control core, on the director's timing (Q-C: now, on a seat of its own);
 then P2 by priority. The phases below stay the scope map; where their order differs, the
-milestones win.
+milestones win. *[24 December: the order of the work is `docs/ROAD.md` (ADR-0318 d15).]*
 
 ### Phase A — close step 6: sends and returns play (P0)
 

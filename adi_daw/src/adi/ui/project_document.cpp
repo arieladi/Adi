@@ -495,6 +495,7 @@ struct ProjectDocument::TrackRenderWork {
     std::shared_ptr<render::HostDispatch> host = std::make_shared<render::HostDispatch>();
     std::future<Result> completion;
     std::optional<Result> ready;
+    bool takesDevices = false;
     bool cancelledForSaveAs = false;
     std::jthread worker;
 };
@@ -770,6 +771,11 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
     };
     ops_.prepareProjectUndo([this](std::string &reason) {
         if (settlePluginEditors()) return true;
+        reason = error_;
+        return false;
+    });
+    ops_.landHeldEdits([this](std::string &reason) {
+        if (landHeldEdits()) return true;
         reason = error_;
         return false;
     });
@@ -1890,6 +1896,19 @@ bool ProjectDocument::settleParameters() {
     constexpr std::int64_t kQuietMs = 150;
     return drainParameterEdits(256, kQuietMs);
 }
+bool ProjectDocument::landHeldEdits() {
+    if (endWindowTurns) endWindowTurns();
+    // As before every state capture: a touch that is being recorded closes as an envelope edit, not as a turn.
+    if (recording_ && session_.automationArmed() && !drainParameterEdits(256)) return false;
+    if (!closeAutomationWrites()) return false;
+    for (const auto &held : parameterOps_.pendingGestures()) {
+        // A pair ends with its surface. A device that is gone has nothing left to land.
+        if (held.parameterId.empty() || !held.pairedParameterId.empty() || !session_.instanceFor(held.deviceId))
+            continue;
+        if (!parameterGesture(held.deviceId, held.parameterId, engine::ParamEventKind::End, 0.)) return false;
+    }
+    return settleParameters();
+}
 void ProjectDocument::pollParameterEdits() {
     if (exporting()) return;
     // Configure can follow several completed native gestures from one window update.
@@ -1898,6 +1917,10 @@ void ProjectDocument::pollParameterEdits() {
 }
 bool ProjectDocument::capturePluginState(std::optional<std::int64_t> deviceId) {
     if (refuseDuringExport()) return false;
+    // One device is captured when it is about to go. A rack has no state of its own: what Undo brings back with it is
+    // that of the plug-ins in it.
+    if (deviceId && !requirePluginStateOn("SELECT id FROM device_chains WHERE parent_device_id=?", {&*deviceId, 1}))
+        return false;
     return capturePluginStateImpl(deviceId, !deviceId);
 }
 bool ProjectDocument::beginPluginEditorState(std::int64_t deviceId) {
@@ -1924,24 +1947,27 @@ bool ProjectDocument::requirePluginState() {
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
 bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
-    if (refuseDuringExport() || !synchronise()) return false;
+    // Both group descendants and rack chains disappear with their owner.
+    return requirePluginStateOn("SELECT id FROM device_chains WHERE track_id IN ("
+        "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
+        "UNION SELECT t.id FROM tracks t JOIN removed r ON t.parent_id=r.id) SELECT id FROM removed)", tracks);
+}
+bool ProjectDocument::requirePluginStateOn(const char *chains, std::span<const std::int64_t> owners) {
+    // What is still held on a device lands before its state is read.
+    if (refuseDuringExport() || !landHeldEdits() || !synchronise()) return false;
     try {
-        // Both group descendants and rack chains disappear with their owner.
-        SQLite::Statement read(store_->db(),
-            "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
-            "UNION SELECT t.id FROM tracks t JOIN removed r ON t.parent_id=r.id),"
-            "chains(id) AS (SELECT id FROM device_chains WHERE track_id IN (SELECT id FROM removed) "
-            "UNION SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
+        SQLite::Statement read(store_->db(), "WITH RECURSIVE chains(id) AS (" + std::string(chains) +
+            " UNION SELECT c.id FROM device_chains c JOIN devices d ON d.id=c.parent_device_id "
             "JOIN chains p ON p.id=d.chain_id) SELECT d.id FROM devices d JOIN chains c ON d.chain_id=c.id");
         std::set<std::int64_t> selected;
-        for (const auto track : tracks) {
+        for (const auto owner : owners) {
             read.reset();
-            read.bind(1, track);
+            read.bind(1, owner);
             while (read.executeStep()) {
                 const auto id = read.getColumn(0).getInt64();
                 const auto *entry = session_.entryFor(id);
                 if (entry && !entry->placeholder && !entry->parked && !entry->retired &&
-                    !mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+                    entry->resolvedFormat != "internal") // as for one device, in capturePluginStateImpl
                     selected.insert(id);
             }
         }
@@ -2066,14 +2092,16 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
         const auto *entry = session_.entryFor(*deviceId);
         if (!entry || entry->placeholder || entry->parked || entry->retired)
             return true;
-        // Native mix controls already write their edits through the journal.
-        // Saving their derived stream here would put a second Undo step before
-        // Remove. A document-wide save still captures the full state.
-        if (mix::functionForReference(entry->resolvedFormat, entry->resolvedUid))
+        // A built-in device writes every edit through the journal. Saving its
+        // derived stream here would put a second Undo step before Remove
+        // (ADR-0313). A document-wide save still captures the full state.
+        if (entry->resolvedFormat == "internal")
             return true;
     }
-    if (!deviceId && removal.empty() && !endMixerDrags())
-        return false;
+    if (!deviceId && removal.empty()) {
+        if (endWindowTurns && !exporting()) endWindowTurns();
+        if (!endMixerDrags()) return false;
+    }
     // Observe hosted touches already queued for the owner. A recorded touch
     // must close as an envelope edit before ParamOps finishes ordinary knobs.
     if (recording_ && session_.automationArmed() && !drainParameterEdits(256))
@@ -2495,6 +2523,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         work->source = appliedSource(*store_);
         work->generation = work->source.editSequence();
         work->label = label;
+        work->takesDevices = kind == TrackRenderKind::Freeze || kind == TrackRenderKind::BounceInPlace;
         work->lease = std::move(lease);
         render::Job job;
         job.project = store_->path();
@@ -2629,6 +2658,11 @@ void ProjectDocument::pollTrackRender() {
             finish(work.cancelledForSaveAs ? "Track render cancelled for Save As." : work.label + " cancelled.");
             return;
         }
+        // When the devices go, what is still held on one lands first, and is seen as a change below.
+        if (work.takesDevices && !landHeldEdits()) {
+            finish(work.label + " failed. " + error_);
+            return;
+        }
         const auto source = appliedSource(*store_);
         if (!source.sameConnection(work.source) || source.editSequence() != work.generation ||
             OpJournal(*store_).headSeq() != work.head || recording_ || landing_ ||
@@ -2692,7 +2726,7 @@ std::optional<std::string> ProjectDocument::takeTrackRenderStatus() {
 }
 
 bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare action) {
-    if (refuseDuringExport() || !settleParameters()) return false;
+    if (refuseDuringExport() || !landHeldEdits()) return false;
     if (!target.available || target.format != "internal" || !findBuiltin(target.uid) ||
         !deviceTargetCurrent(target.id, target.runtime, target.instance)) {
         error_ = "The device is no longer available for comparison.";
@@ -2797,6 +2831,10 @@ bool ProjectDocument::compareDevice(const DevicePanelData &target, DeviceCompare
 bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     if (op == "device.remove" && !capturePluginState(payload.value("id", std::int64_t{})))
         return false;
+    if (op == "chain.delete") {
+        const auto chain = payload.value("id", std::int64_t{});
+        if (!requirePluginStateOn("SELECT id FROM device_chains WHERE id=?", {&chain, 1})) return false;
+    }
     OpRequest r;
     r.opType = op;
     r.payload = std::move(payload);
@@ -3141,7 +3179,7 @@ bool ProjectDocument::editDeviceRange(std::span<const DevicePanelData> selected,
         if (remove) {
             const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
                 return OpJournal(store).commitCaptured(requests, source, options, inputs);
-            });
+            }, &options);
             error_ = result.error;
             if (!result.ok)
                 return false;
@@ -3246,7 +3284,7 @@ bool ProjectDocument::loadPlugin(const rows::PluginRef &ref, std::int64_t track,
 }
 
 std::optional<preset::Preset> ProjectDocument::captureDevicePreset(const DevicePanelData &target, bool asDefault) {
-    if (refuseDuringExport()) return std::nullopt;
+    if (refuseDuringExport() || !landHeldEdits()) return std::nullopt;
     error_.clear();
     if (!deviceTargetCurrent(target.id, target.runtime, target.instance)) {
         if (error_.empty()) error_ = "The device is no longer current.";
@@ -3327,7 +3365,7 @@ preset::Preset ProjectDocument::captureRackPreset(std::int64_t rack, std::option
 bool ProjectDocument::saveChainPreset(const DevicePanelData &rack, std::int64_t chain,
                                       const std::filesystem::path &library, const std::string &name,
                                       std::filesystem::path &saved) {
-    if (refuseDuringExport() || !settleParameters()) return false;
+    if (refuseDuringExport() || !landHeldEdits()) return false;
     try {
         if (!deviceTargetCurrent(rack.id, rack.runtime, rack.instance))
             throw std::runtime_error("The rack changed. Open its menu again.");
@@ -3679,7 +3717,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
 
         const auto result = ops_.commitPrepared(prepared.requests, [&](Store &store, Actor) {
             return OpJournal(store).commitCaptured(prepared.requests, source, prepared.options, inputs);
-        });
+        }, &prepared.options);
         error_ = result.error;
         if (!result || !synchronise())
             return 0;
@@ -3699,7 +3737,7 @@ std::int64_t ProjectDocument::finishDevicePreset(PreparedBuiltinInsert prepared,
 }
 
 bool ProjectDocument::saveTrackDefault(std::int64_t track) {
-    if (!settleParameters() || !synchronise()) return false;
+    if (!landHeldEdits() || !synchronise()) return false;
     error_.clear();
     try {
         auto &db = store_->db();
@@ -4089,7 +4127,7 @@ std::int64_t ProjectDocument::extractRackChain(std::int64_t track, std::int64_t 
         }
         const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
             return OpJournal(store).commitCaptured(requests, source, options, inputs);
-        });
+        }, &options);
         error_ = result.error;
         if (!result.ok || !synchronise()) return 0;
         feed_.publish(session_, realisedGeneration_);
@@ -4259,7 +4297,7 @@ bool ProjectDocument::swapDrumPads(std::int64_t track, std::int64_t rack, int fr
         }
         const auto result = ops_.commitPrepared(requests, [&](Store &store, Actor) {
             return OpJournal(store).commitCaptured(requests, source, options, inputs);
-        });
+        }, &options);
         error_ = result.error;
         if (!result.ok || !synchronise()) return false;
         feed_.publish(session_, realisedGeneration_);
@@ -5966,7 +6004,7 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
             const auto message = recovered.status == recording::RecoveryStatus::AlreadyPlaced
                 ? "The interrupted take has already been recovered."
                 : "Could not recover the interrupted take. " + recovered.error;
-            landed_ = TakeLanded{false, {}, message};
+            landed_ = TakeLanded{false, {}, message, false};
         }
         return;
     }
@@ -6170,7 +6208,7 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
                                                             const std::string &audioLocation) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
-        return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation};
+        return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation, false};
     };
     TakeLanded outcome;
     try {
@@ -6202,6 +6240,18 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
     }
     outcome.ok = true;
     synchronise();
+    return outcome;
+}
+ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording &midi,
+                                                                  const engine::AudioRecordingResult &recorded,
+                                                                  const std::string &reason) {
+    const auto location = retainedCaptureLocation(recorded);
+    auto outcome = commitMidiTake(midi, {}, location);
+    if (!outcome.ok)
+        return {false, {}, attachmentFailure(recorded, reason), false};
+    outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
+                       recordingGapNotice(recorded) + recordingGaps(recorded) + location;
+    outcome.audioRefused = true;
     return outcome;
 }
 bool ProjectDocument::canCaptureMidi() const noexcept {
@@ -6316,7 +6366,7 @@ void ProjectDocument::landTake() {
         if (audio) {
             const auto kept = discardTake(*audio);
             if (!kept.empty())
-                landed_ = TakeLanded{false, {}, "The cancelled take was not kept." + kept};
+                landed_ = TakeLanded{false, {}, "The cancelled take was not kept." + kept, false};
         }
         return;
     }
@@ -6336,9 +6386,10 @@ void ProjectDocument::landTake() {
         std::vector<std::int64_t> lastPassClips;
         const auto capturedPasses = audio->passes();
         std::vector<bool> heardPasses(capturedPasses.size());
-        bool unplacedTrack = false;
+        bool unplacedTrack = false, committedTake = false;
         const auto refuse = [&](const std::string &reason) {
-            landed_ = TakeLanded{false, {}, attachmentFailure(*audio, reason)};
+            landed_ = hasMidi && !committedTake ? keepMidiWithoutAudio(*midi, *audio, reason)
+                                                : TakeLanded{false, {}, attachmentFailure(*audio, reason), false};
         };
         try {
             RowIds rows(store_->db());
@@ -6375,6 +6426,7 @@ void ProjectDocument::landTake() {
                 refuse(committed.error);
                 return;
             }
+            committedTake = true;
             if (hasMidi)
                 finishMidiTake(*midi, edit, committed, outcome);
         } catch (const std::exception &error) {
@@ -6440,10 +6492,12 @@ void ProjectDocument::landTake() {
             take.midiProblem = std::move(midiProblem);
             take.startStaging(media::projectFolder(*store_));
         } catch (const std::exception &error) {
-            const auto &recorded = takePublication_ ? takePublication_->recorded : *audio;
-            landed_ = TakeLanded{false, {}, attachmentFailure(recorded, error.what())};
-            takePublication_.reset();
+            const auto publication = std::move(takePublication_);
+            const auto &recorded = publication ? publication->recorded : *audio;
+            auto *played = publication && publication->midi ? publication->midi.get() : hasMidi ? midi.get() : nullptr;
             landing_ = false;
+            landed_ = played ? keepMidiWithoutAudio(*played, recorded, error.what())
+                             : TakeLanded{false, {}, attachmentFailure(recorded, error.what()), false};
         }
         return;
     }
@@ -6460,7 +6514,7 @@ void ProjectDocument::landTake() {
     }
     const auto reason = !audioProblem.empty() ? audioProblem : !midiProblem.empty() ? midiProblem : "nothing was recorded";
     landed_ = TakeLanded{false, {}, (retainAudio ? "Recording stopped because " : "The take was not kept: ") +
-                                  reason + "." + audioLocation};
+                                  reason + "." + audioLocation, false};
 }
 void ProjectDocument::pollTakePublication() {
     auto &take = *takePublication_;
@@ -6470,7 +6524,8 @@ void ProjectDocument::pollTakePublication() {
         landing_ = false;
     };
     const auto refuse = [&](const std::string &error) {
-        finish({false, {}, attachmentFailure(take.recorded, error)});
+        finish(take.midi ? keepMidiWithoutAudio(*take.midi, take.recorded, error)
+                         : TakeLanded{false, {}, attachmentFailure(take.recorded, error), false});
     };
     const auto keepPlaceableMidi = [&](const std::string &reason) {
         const auto location = retainedCaptureLocation(take.recorded);

@@ -19,8 +19,10 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/project_backup.hpp"
 #include "adi/recording_commands.hpp"
 #include "adi/render/heavy_job.hpp"
+#include "adi/render/queue.hpp"
 #include "adi/settings/store.hpp"
 #include "adi/track_audio_input.hpp"
 #include "adi/ui/playback_problems.hpp"
@@ -2889,7 +2891,7 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
     };
 
     // SC-09: change only the opaque chunk, without opening an editor or notifying the host.
-    enum class Edit { Duplicate, Paste, Remove, CopyTrack, DeleteTrack };
+    enum class Edit { Duplicate, Paste, Remove, RemoveRack, DeleteChain, CopyTrack, DeleteTrack };
     const auto unannouncedDeviceEdits = [&](const char *name, Edit edit) {
         auto doc = start(name);
         if (!doc) return;
@@ -2941,6 +2943,38 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
                       storedPatch() == -1, "SC-09: removing the selected device removes its row");
             check(undo(*doc) && patch(*doc, id) == 44 && storedPatch() == 44,
                   "SC-09: Undo after device deletion restores the unannounced patch");
+        } else if (edit == Edit::RemoveRack || edit == Edit::DeleteChain) {
+            // Outer { Inner { the device } }. Neither a rack nor a chain has a state of its own to save.
+            const auto submit = [&](const char *type, Payload payload) {
+                OpRequest request;
+                request.opType = type;
+                request.payload = std::move(payload);
+                return doc->ops().submit(std::move(request)).ok;
+            };
+            const auto chain = doc->store().db().execAndGet(
+                "SELECT chain_id FROM devices WHERE id=" + std::to_string(id)).getInt64();
+            const bool nested =
+                submit("device.insert", {{"id", 900}, {"chain", chain}, {"name", "Outer"}, {"rack", true}, {"rackKind", "audio_effect"}}) &&
+                submit("chain.create", {{"id", 910}, {"device", 900}, {"name", "First"}}) &&
+                submit("device.insert", {{"id", 901}, {"chain", 910}, {"name", "Inner"}, {"rack", true}, {"rackKind", "audio_effect"}}) &&
+                submit("chain.create", {{"id", 911}, {"device", 901}, {"name", "Second"}}) &&
+                submit("device.move", {{"id", id}, {"chain", 911}, {"ord", 0}}) && doc->synchronise();
+            check(nested && patch(*doc, id) == 1, ("SC-09: put the device into a rack in a rack. " + doc->error()).c_str());
+            const auto remove = [&] {
+                return edit == Edit::RemoveRack ? doc->deviceAction("device.remove", {{"id", 900}})
+                                                : doc->deviceAction("chain.delete", {{"id", 910}});
+            };
+            if (!nested || !change(66)) return;
+            const auto head = OpJournal(doc->store()).headSeq();
+            live(*doc, id)->refuseSave = true;
+            const bool refused = !remove() && doc->error().find("Could not save plug-in state") != std::string::npos;
+            check(refused && storedPatch() == 1 && OpJournal(doc->store()).headSeq() == head,
+                  "SC-09: a plug-in in a rack that cannot be read keeps its rack and its chain");
+            if (!refused) (void)undo(*doc);
+            if (auto *plugin = live(*doc, id)) plugin->refuseSave = false;
+            check(change(66) && remove() && storedPatch() == -1, "SC-09: a removed rack or chain takes its device along");
+            check(undo(*doc) && patch(*doc, id) == 66 && storedPatch() == 66,
+                  "SC-09: Undo brings the rack or the chain back with the unannounced patch");
         } else if (edit == Edit::CopyTrack) {
             auto &store = doc->store();
             const auto previous = OpJournal(store).headSeq();
@@ -2989,6 +3023,8 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
     unannouncedDeviceEdits("silent-duplicate.adi", Edit::Duplicate);
     unannouncedDeviceEdits("silent-paste.adi", Edit::Paste);
     unannouncedDeviceEdits("silent-device-delete.adi", Edit::Remove);
+    unannouncedDeviceEdits("silent-rack-delete.adi", Edit::RemoveRack);
+    unannouncedDeviceEdits("silent-chain-delete.adi", Edit::DeleteChain);
     unannouncedDeviceEdits("silent-track-copy.adi", Edit::CopyTrack);
     unannouncedDeviceEdits("silent-track-delete.adi", Edit::DeleteTrack);
     // DF-E108: one descendant, a second device that can refuse, and a
@@ -6725,6 +6761,127 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
         check(exact, "the saved but unplaced WAV still holds all captured PCM");
     }
 }
+// SC-679: audio and MIDI recorded in one pass. The audio cannot be placed, as with a full drive, so it
+// stays in the recording folder. The played notes are still added where they were played, and the
+// message says so. Both the plain take and the loop take. With nothing played, the plain take adds an
+// empty MIDI clip, as a take whose audio is added does, and the loop take is refused as before.
+void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool played = true) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
+    check(doc != nullptr, "SC-679: a project for a mixed take whose audio cannot be added");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr int frames = 64;
+    const auto end = doc->view().current()->tempo->secondsToTicks(4.0 * frames / 48000.0);
+    if (!set("track.setArm", {{"id", 2}, {"armed", true}}) || !set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) ||
+        !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) ||
+        (loop && !set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", end}})) || !doc->synchronise())
+        throw std::runtime_error("could not configure the mixed take");
+    doc->prepare(48000, frames);
+    // Placing the audio needs Samples/Recorded. A file in its place refuses the audio, as a full drive does.
+    const auto project = media::projectFolder(doc->store());
+    std::filesystem::create_directories(project / "Samples");
+    {
+        std::ofstream file(project / "Samples" / "Recorded");
+        if (!(file << "not a directory"))
+            throw std::runtime_error("could not obstruct recording publication");
+    }
+    const auto recovery = dir / "recordings";
+    if (!doc->startRecording(0, 1, false, 0, media::pathUtf8(recovery)))
+        throw std::runtime_error(doc->error());
+    std::array<float, frames> in{}, left{}, right{};
+    in.fill(.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    if (played)
+        check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
+                  doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+              "SC-679: one note is played while the take records");
+    // The device loses one block of input, so the kept WAV has a silent stretch the message must name.
+    io.unmeasuredInputGap = true;
+    block();
+    io.unmeasuredInputGap = false;
+    for (int i = 0; i < (loop ? 5 : 1); ++i)
+        block();
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-679: the mixed take settles");
+    std::filesystem::path capture;
+    for (const auto &entry : std::filesystem::directory_iterator(recovery))
+        if (entry.is_directory() && media::pathUtf8(entry.path().filename()).starts_with(".adi-record-"))
+            capture = entry.path();
+    const auto landed = doc->takeLanded();
+    if (landed && !landed->ok)
+        std::printf("SC-679 %s take: %s\n", loop ? "loop" : "plain", landed->message.c_str());
+    auto &db = doc->store().db();
+    const auto midiClips = [&] {
+        return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=2 AND kind='midi'").getInt();
+    };
+    check(landed && landed->warns() &&
+              landed->message.find("64 frames of audio lost at take frame") != std::string::npos,
+          "SC-679: the window is told to show the message, and it names the silence in the kept WAV");
+    if (!played) {
+        if (loop)
+            check(landed && !landed->ok && landed->message.starts_with("Could not add the recorded take. ") &&
+                      midiClips() == 0,
+                  "SC-679: a loop take with nothing played is refused as before");
+        else
+            check(landed && landed->ok &&
+                      landed->message.find("The MIDI was added. The audio could not be added") != std::string::npos &&
+                      midiClips() == 1 &&
+                      engine::readClipDetails(doc->store(),
+                                              db.execAndGet("SELECT id FROM clips WHERE track_id=2 AND kind='midi'")
+                                                  .getInt64(),
+                                              true, true)
+                          .clip->notes.empty(),
+                  "SC-679: a plain take with nothing played adds an empty MIDI clip");
+        return;
+    }
+    check(landed && landed->ok && midiClips() == 1 && !landed->clips.empty(),
+          loop ? "SC-679: the loop take adds its MIDI though its audio cannot be added"
+               : "SC-679: the take adds its MIDI though its audio cannot be added");
+    check(landed && landed->message.find("The MIDI was added. The audio could not be added") != std::string::npos &&
+              !capture.empty() && landed->message.find(media::pathUtf8(capture)) != std::string::npos,
+          "SC-679: the message says the MIDI was added and where the audio stayed");
+    check(db.execAndGet("SELECT count(*) FROM media_files").getInt() == 0 &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4").getInt() == 0,
+          "SC-679: the audio track gets no clip and no media row");
+    if (landed && landed->ok && midiClips() == 1) {
+        const auto clip = db.execAndGet("SELECT id FROM clips WHERE track_id=2 AND kind='midi'").getInt64();
+        const auto detail = engine::readClipDetails(doc->store(), clip, true, true);
+        check(detail.clip && detail.clip->posTicks == 0 && detail.clip->notes.size() == 1 &&
+                  detail.clip->notes.front().key == 64,
+              "SC-679: the note lands where it was played");
+        // Record Quantize, on in a new song, is its own Undo step after a plain take (ADR-0286).
+        const auto step = doc->ops().nextUndo();
+        const bool quantized = step && step->label == "Record Quantize";
+        check((!quantized || doc->ops().undo().ok) && doc->ops().undo().ok && midiClips() == 0 &&
+                  doc->ops().redo().ok && midiClips() == 1,
+              "SC-679: Undo removes the kept MIDI and Redo brings it back");
+    }
+    check(!capture.empty() && std::filesystem::is_regular_file(capture / "take-0.wav"),
+          "SC-679: the WAV stays in the recording folder");
+}
 // SC-502: measure a click sent through a software cable with Loop and Monitor off.
 // At 48 kHz the reported 114 ms spans eleven full callbacks and 192 more frames.
 void calibratedOverdub(const std::filesystem::path &dir) {
@@ -9738,6 +9895,187 @@ void exportDocumentGate(const std::filesystem::path &dir) {
     doc->cancelSave();
 }
 
+// The export the Export page starts once playback stops (ui_main.cpp startRender): the document's
+// export lease, its pinned copy of the song, one job for Main or one track, the real Queue.
+render::Result exportThroughPage(ui::ProjectDocument &doc, const std::filesystem::path &dir, const std::string &name,
+                                 render::Source source = {}) {
+    render::Result refused;
+    refused.state = render::JobState::Failed;
+    if (!doc.beginExport()) {
+        refused.error = doc.error();
+        return refused;
+    }
+    if (!doc.exportReady() || !doc.captureExportState()) {
+        refused.error = doc.error();
+        doc.endExport();
+        return refused;
+    }
+    render::Job job;
+    job.project = doc.store().path();
+    job.directory = dir;
+    job.nameTemplate = name;
+    job.source = source;
+    job.session.channels = 2;
+    job.session.sampleRate = 48000;
+    job.session.maxFrames = 64;
+    job.endSample = 48000;
+    job.encoding.format = audio::WavFormat::Float32;
+    const auto lease = doc.exportLease();
+    render::Control control;
+    control.stop = lease->stopToken();
+    control.heavyJob = lease;
+    control.pinnedProject = render::PinnedProject::capture(doc.store());
+    render::Queue queue;
+    queue.add(job);
+    queue.run(device::withBuiltinDevices(), control);
+    const auto entries = queue.snapshot();
+    doc.endExport();
+    return entries.size() == 1 ? entries.front().result : refused;
+}
+
+bool audibleWav(const std::filesystem::path &file) {
+    if (!std::filesystem::exists(file))
+        return false;
+    audio::WavReader wav(file);
+    std::vector<float> samples(static_cast<std::size_t>(wav.channels()) * 48000);
+    const auto read = wav.read(samples.data(), 48000);
+    return read > 0 && std::ranges::any_of(samples, [](float value) { return std::abs(value) > .02f; });
+}
+
+// SC-677: OneShot double-clicked in the Browser onto 1 MIDI, as the window loads it (ui_main.cpp
+// loadBuiltin, Exclusive Arm on as Live's default), arms the track; New's MIDI tracks monitor on Auto.
+// Offline no live notes arrive and the clips play, so Export, Bounce to New Track and Freeze go on, also
+// after the Arm button is clicked off (which changes only the session's arm, not the stored one).
+// On Monitor In the clips are silent in playback, so the render still refuses there.
+void browserInstrumentRenders(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "browser-instrument.adi", true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-677: a new song");
+    if (!doc)
+        return;
+    constexpr std::int64_t track = 2; // 1 MIDI
+    auto &db = doc->store().db();
+    const bool loaded = doc->insertBuiltin("org.adidaw.builtin.oneshot", track, std::nullopt, nullptr, true, false);
+    const auto device = db.execAndGet("SELECT MAX(id) FROM devices").getInt64();
+    check(loaded && db.execAndGet("SELECT record_armed FROM tracks WHERE id=2").getInt() == 1 &&
+              db.execAndGet("SELECT monitor_mode FROM tracks WHERE id=2").getInt() == 2,
+          "SC-677: OneShot from the Browser arms 1 MIDI with Exclusive Arm, monitoring on Auto");
+    const auto tone = dir / "tone.wav";
+    {
+        std::vector<float> sine(48000);
+        for (std::size_t i = 0; i < sine.size(); ++i)
+            sine[i] = static_cast<float>(.5 * std::sin(2 * 3.14159265358979 * 440 * static_cast<double>(i) / 48000));
+        audio::WavWriter writer(tone, 48000, 1, audio::WavFormat::Float32);
+        writer.write(sine.data(), static_cast<std::uint32_t>(sine.size()));
+        writer.close();
+    }
+    std::vector<OpRequest> notes(2);
+    notes[0].opType = "clip.create";
+    notes[0].payload = {{"id", 60}, {"track", track}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    notes[1].opType = "note.insert";
+    notes[1].payload = {{"clip", 60}, {"note", 1}, {"start", 0}, {"dur", textproj::kWhole / 2}, {"key", 60}};
+    check(loaded && doc->assignSample(device, 1, tone, 1) && doc->ops().submit(std::move(notes)).ok &&
+              doc->synchronise(),
+          "SC-677: a sample in OneShot and a note drawn on 1 MIDI");
+    auto disarm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), track, {track}, true, false);
+    check(disarm.refusal.empty() && doc->ops().submit(std::move(disarm.ops)).ok && doc->synchronise() &&
+              !doc->recordStates().at(track).armed,
+          "SC-677: the Arm button clicks 1 MIDI off");
+    const std::array main{render::Source{}};
+    const auto admission = render::offlineAdmissionError(doc->session().model(), main);
+    check(admission.empty(), ("SC-677: Export is not greyed by the MIDI track's monitoring: " + admission).c_str());
+    // On Monitor In playback hears only live notes and leaves the clips silent, so a render still refuses.
+    const auto monitorMode = [&](int mode) {
+        OpRequest monitor;
+        monitor.opType = "track.setMonitorMode";
+        monitor.payload = {{"id", track}, {"mode", mode}};
+        return doc->ops().submit(monitor).ok && doc->synchronise();
+    };
+    const bool monitorIn = monitorMode(1);
+    const auto refusal = render::offlineAdmissionError(doc->session().model(), main);
+    check(monitorIn && refusal.find(" MIDI monitors live MIDI input.") != std::string::npos,
+          ("SC-677: on Monitor In Export is still greyed: " + refusal).c_str());
+    check(monitorMode(2) && render::offlineAdmissionError(doc->session().model(), main).empty(),
+          "SC-677: back on Monitor Auto Export is not greyed");
+    const auto exported = exportThroughPage(*doc, dir, "instrument export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "instrument export.wav"),
+          ("SC-677: Export renders the MIDI clip through OneShot: " + exported.error).c_str());
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+    const bool bouncing = doc->bounceTrackToNewTrack(track);
+    const auto bounced = bouncing ? finish() : doc->error();
+    check(bouncing && bounced == "Bounce to New Track complete." &&
+              db.execAndGet("SELECT count(*) FROM tracks").getInt() == tracks + 1,
+          ("SC-677: Bounce to New Track renders the armed MIDI track: " + bounced).c_str());
+    const bool freezing = doc->freezeTrack(track);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=2").getInt() == 1,
+          ("SC-677: Freeze renders the armed MIDI track: " + frozen).c_str());
+    doc->release();
+#else
+    (void)dir;
+#endif
+}
+
+// SC-689: a Drum Rack in a song without the drum storage, and a MIDI Effect Rack, cannot play yet.
+// Playback skips each with its chains and says so; the export leaves it out the same way, and the
+// Export page names it first (ui_main.cpp beforeItStarts asks unplayableForExport).
+void unplayableRackExport(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "unplayable-rack.adi", true, {}, error);
+    check(doc != nullptr, "SC-689: a new song");
+    if (!doc)
+        return;
+    const auto wav = dir / "loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    bool placed = doc->prepareImport(media::pathUtf8(wav), 1, import);
+    if (placed) {
+        auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Loud", import);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise();
+    }
+    // Racks the Browser offered before this change, as a song made then holds them.
+    const bool racks = doc->insertBuiltin("org.adidaw.rack.drum", 2, std::nullopt) &&
+                       doc->insertBuiltin("org.adidaw.rack.midi-effect", 3, std::nullopt);
+    check(placed && racks && !doc->store().db().tableExists("rack_drum_chains"),
+          "SC-689: a clip on 3 Audio, an empty Drum Rack on 1 MIDI and a MIDI Effect Rack on 2 MIDI");
+    const auto &problems = doc->session().problems();
+    const auto says = [&](const char *kind) {
+        return std::ranges::any_of(problems, [&](const std::string &line) {
+            return line.find("unsupported rack kind") != std::string::npos && line.find(kind) != std::string::npos;
+        });
+    };
+    check(says("drum") && says("midi_effect"), "SC-689: playback skips both racks and says so");
+    const std::array main{render::Source{}};
+    const auto named = render::unplayableForExport(doc->session(), main);
+    check(named == std::vector<std::string>{"Drum Rack", "MIDI Effect Rack"},
+          "SC-689: before Main's export starts, both racks are named");
+    const std::array audioOnly{render::Source{4, engine::OfflineTap::PostFader}};
+    check(render::unplayableForExport(doc->session(), audioOnly).empty(),
+          "SC-689: a track the racks do not feed names neither");
+    const auto exported = exportThroughPage(*doc, dir, "rack export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "rack export.wav"),
+          ("SC-689: Main exports without the racks, as it plays: " + exported.error).c_str());
+    const auto alone = exportThroughPage(*doc, dir, "audio alone", audioOnly.front());
+    check(alone.state == render::JobState::Completed && audibleWav(dir / "audio alone.wav"),
+          ("SC-689: one other track exports while the racks are in the song: " + alone.error).c_str());
+    doc->release();
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -11409,6 +11747,119 @@ void cancelledRepeatOfAFirstSave(const std::filesystem::path &dir) {
           "cancelled repeat: the unnamed project stays active and still reaches its sample");
 }
 
+// SC-678 (F2 of the whole-application check): a sample used where it lies, then changed by another
+// program (a tag edit is enough). Live 12 saves the set. ADI refused the first save, Save As, Save a
+// Copy and every timed backup with "media hash mismatch during rebase", naming no file. A changed
+// sample inside the song folder stopped the timed backups too. They save now; a save names the file.
+void changedSampleStillSaves(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    using SaveKind = ui::ProjectDocument::SaveKind;
+    using Phase = ui::ProjectDocument::SaveProgress::Phase;
+    using namespace std::chrono_literals;
+    const auto staging = dir / "Untitled";
+    const auto outside = dir / "Library" / "beat.wav";
+    for (const auto &folder : {staging, outside.parent_path(), dir / "Song", dir / "Other" / "Samples"})
+        fs::create_directories(folder);
+    const auto writeWav = [](const fs::path &path, float level) {
+        std::array<float, 480> samples{};
+        samples.fill(level);
+        audio::WavWriter writer(path, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    };
+    // Another program re-tags the file: a few bytes at its end.
+    const auto retag = [](const fs::path &path) {
+        std::ofstream tag(path, std::ios::binary | std::ios::app);
+        tag << "LIST";
+        return tag.good();
+    };
+    writeWav(outside, 0.25f);
+    std::string error;
+    auto doc = ui::ProjectDocument::open(staging / "Untitled.adi", true, {}, error);
+    check(doc != nullptr, "SC-678: open an unnamed song");
+    if (!doc)
+        return;
+    const auto place = [&](const fs::path &file, std::int64_t at) {
+        ui::AudioImport import;
+        if (!doc->prepareImport(media::pathUtf8(file), 1'700'000'000'000'000, import))
+            return false;
+        auto drop = ui::dropAudio(*doc->view().current(), 4, at, media::pathUtf8(file.stem()), import);
+        return drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise();
+    };
+    check(place(outside, 0), "SC-678: the song plays a sample from outside its folder, where it lies");
+    const auto hash = doc->store().db().execAndGet("SELECT hash_blake3 FROM media_files").getString();
+    check(retag(outside), "SC-678: another program changes the sample");
+    // The window's save: startSave, then advanceSave on each tick until it ends.
+    const auto save = [&](const fs::path &path, SaveKind kind) {
+        std::optional<Phase> phase;
+        if (doc->startSave(path, kind)) {
+            const auto deadline = std::chrono::steady_clock::now() + 60s;
+            while (const auto progress = doc->saveProgress()) {
+                phase = progress->phase;
+                if (*phase == Phase::succeeded || *phase == Phase::cancelled || *phase == Phase::failed ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    break;
+                std::this_thread::sleep_for(1ms);
+                doc->advanceSave();
+            }
+        }
+        const bool saved = phase == Phase::succeeded;
+        const std::string said = saved ? doc->warning() : doc->error();
+        doc->clearSave();
+        std::printf("SC-678: %s said '%s'\n", media::pathUtf8(path.filename()).c_str(), said.c_str());
+        return std::pair{saved, said};
+    };
+    const auto namesTheFile = [](const std::string &said) {
+        return said.find("changed") != std::string::npos && said.find("beat.wav") != std::string::npos;
+    };
+    const auto named = dir / "Song" / "Song.adi";
+    const auto [firstSaved, firstSaid] = save(named, SaveKind::firstSave);
+    check(firstSaved && fs::exists(named), "SC-678: the first save saves the song");
+    check(namesTheFile(firstSaid), "SC-678: the first save says which sample changed");
+    // The song still points at the file where it lies, under the hash it was taken in with.
+    {
+        StoreError opened{};
+        auto copy = Store::open(named, opened, true);
+        bool same = false;
+        if (copy) {
+            SQLite::Statement row(copy->db(), "SELECT rel_path,abs_path_hint,hash_blake3 FROM media_files");
+            if (row.executeStep()) {
+                const auto stored = row.getColumn(0).isNull()
+                                        ? media::pathFromUtf8(row.getColumn(1).getString())
+                                        : named.parent_path() / media::pathFromUtf8(row.getColumn(0).getString());
+                std::error_code ignored;
+                same = fs::equivalent(stored, outside, ignored) && row.getColumn(2).getString() == hash;
+            }
+        }
+        check(same, "SC-678: the saved song keeps the sample's place and its hash");
+    }
+    const auto [copySaved, copySaid] = save(dir / "Copy.adi", SaveKind::copy);
+    check(copySaved && namesTheFile(copySaid), "SC-678: Save a Copy saves and names the changed sample");
+    const auto other = dir / "Other" / "Other.adi";
+    const auto [asSaved, asSaid] = save(other, SaveKind::as);
+    check(asSaved && namesTheFile(asSaid), "SC-678: Save As saves and names the changed sample");
+    // The timed backup, as the window runs it: prepare on this thread, write on a worker.
+    const auto timedBackup = [&](std::int64_t created) {
+        backup::Job job;
+        const auto pinned = backup::prepare(doc->store(), created, job);
+        if (!pinned.ok)
+            return pinned;
+        return backup::write(job).file;
+    };
+    const auto first = timedBackup(1'700'000'000'000'000);
+    std::printf("SC-678: the backup said '%s'\n", (first.ok ? first.warning : first.error).c_str());
+    // No warning: one would stop the schedule's success and the rotation of old backups.
+    check(first.ok && first.warning.empty(), "SC-678: the timed backup is saved with a changed outside sample");
+    // A changed sample inside the song folder.
+    const auto inside = other.parent_path() / "Samples" / "kick.wav";
+    writeWav(inside, 0.5f);
+    check(place(inside, 4 * 960) && doc->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 2 &&
+              retag(inside),
+          "SC-678: a second sample, inside the song folder, is changed");
+    const auto second = timedBackup(1'700'000'060'000'000);
+    std::printf("SC-678: the backup said '%s'\n", (second.ok ? second.warning : second.error).c_str());
+    check(second.ok && second.warning.empty(), "SC-678: the timed backup is saved with a changed inside sample");
+}
+
 void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
     namespace fs = std::filesystem;
     using SaveKind = ui::ProjectDocument::SaveKind;
@@ -11813,6 +12264,22 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--refused-take-midi-only") {
+        try {
+            test::TempDirectory plain("ui_document", "recording_publication_refused_midi");
+            test::TempDirectory looped("ui_document", "loop-publication-refused-midi");
+            refusedRecordingKeepsMidi(plain.path(), false);
+            refusedRecordingKeepsMidi(looped.path(), true);
+            test::TempDirectory silent("ui_document", "recording_publication_refused_silent_midi");
+            test::TempDirectory loopedSilent("ui_document", "loop-publication-refused-silent-midi");
+            refusedRecordingKeepsMidi(silent.path(), false, false);
+            refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
+        } catch (const std::exception &error) {
+            check(false, error.what());
+        }
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--refused-block-only") {
         test::TempDirectory dir("ui_document", "refused-block");
         refusedDeviceBlockKeepsTakeTime(dir.path());
@@ -11874,6 +12341,13 @@ int main(int argc, char **argv) {
         devicePresetExportGate(directory.path());
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--export-blocks-only") {
+        test::TempDirectory directory("ui_document", "export-blocks");
+        browserInstrumentRenders(directory.path());
+        unplayableRackExport(directory.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--track-render-only") {
         test::TempDirectory directory("ui_document", "track-render");
         trackRenderLifecycle(directory.path());
@@ -11918,6 +12392,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--many-track-memory-only") {
         test::TempDirectory memoryDir("ui_document", "many-track-memory");
         manyTrackMemory(memoryDir.path());
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--changed-sample-save-only") {
+        test::TempDirectory changedSampleDir("ui_document", "changed-sample");
+        changedSampleStillSaves(changedSampleDir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--large-project-save-only") {
@@ -12021,6 +12501,10 @@ int main(int argc, char **argv) {
         mixedRecordingLatency(mixedLatencyDir.path());
         test::TempDirectory refusedPublicationDir{"ui_document", "recording_publication_refused"};
         refusedRecordingKeepsAudio(refusedPublicationDir.path());
+        test::TempDirectory refusedMidiDir{"ui_document", "recording_publication_refused_midi"};
+        refusedRecordingKeepsMidi(refusedMidiDir.path(), false);
+        test::TempDirectory refusedSilentMidiDir{"ui_document", "recording_publication_refused_silent_midi"};
+        refusedRecordingKeepsMidi(refusedSilentMidiDir.path(), false, false);
         test::TempDirectory loopClockDir("ui_document", "loop-clock-admission");
         loopClockAdmission(loopClockDir.path());
         test::TempDirectory xrunDir("ui_document", "recording-gap-xrun");
@@ -12037,6 +12521,10 @@ int main(int argc, char **argv) {
         loopRecord(changedLoopClockDir.path(), true);
         test::TempDirectory refusedLoopDir("ui_document", "loop-publication-refused");
         refusedRecordingKeepsAudio(refusedLoopDir.path(), true);
+        test::TempDirectory refusedLoopMidiDir("ui_document", "loop-publication-refused-midi");
+        refusedRecordingKeepsMidi(refusedLoopMidiDir.path(), true);
+        test::TempDirectory refusedLoopSilentMidiDir("ui_document", "loop-publication-refused-silent-midi");
+        refusedRecordingKeepsMidi(refusedLoopSilentMidiDir.path(), true, false);
         test::TempDirectory countInDir("ui_document", "count-in");
         countInPositionFeedback(countInDir.path());
         test::TempDirectory guardDir("ui_document", "guard");
@@ -12063,6 +12551,8 @@ int main(int argc, char **argv) {
         saveWhileTheWindowIsUsed(saveInUseDir.path());
         test::TempDirectory cancelledRepeatDir("ui_document", "cancelled-repeat");
         cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
+        test::TempDirectory changedSampleDir("ui_document", "changed-sample");
+        changedSampleStillSaves(changedSampleDir.path());
         test::TempDirectory newerDir("ui_document", "newer-project");
         newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
@@ -12085,6 +12575,9 @@ int main(int argc, char **argv) {
         manualArmHistory(armDir.path() / "manual-arm.adi");
         test::TempDirectory exportDir("ui_document", "export-gate");
         exportDocumentGate(exportDir.path());
+        test::TempDirectory exportBlocksDir("ui_document", "export-blocks");
+        browserInstrumentRenders(exportBlocksDir.path());
+        unplayableRackExport(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

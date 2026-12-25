@@ -93,6 +93,15 @@ bool deviceOrTrackEditCommand(int id) noexcept {
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
 constexpr bool kHoldHistoryUntilArrangementTakeLands = true;
 constexpr auto kRecordingHistoryMessage = "Undo and Redo are available after the current take finishes.";
+// SC-683: the recorders end a take when the loop or the punch window changes under it. Until they
+// can carry on across it, these edits wait for the take to finish.
+constexpr auto kRecordingLoopMessage = "Loop, Punch and the loop brace can be changed after the current take finishes.";
+bool changesRecordingWindow(const std::vector<OpRequest> &ops) {
+    return std::any_of(ops.begin(), ops.end(), [](const OpRequest &op) {
+        return op.opType == "arranger.setLoopRange" || op.opType == "transport.setLoopEnabled" ||
+               op.opType == "transport.setPunch";
+    });
+}
 constexpr int kRecentProjectLimit = 12;
 // Interface zoom steps per window. PROVISIONAL: Live's own list is to be
 // measured (ADR-0203 d26); 100 % is the start and the steps are symmetric.
@@ -2463,11 +2472,8 @@ bool AdiRootComponent::togglePluginWindow(std::int64_t device, bool several) {
     }
     std::string title;
     if (const auto feed = devices.publication ? devices.publication() : nullptr)
-        for (const auto &d : *feed)
-            if (d.id == device) {
-                title = pluginWindowTitle(d);
-                break;
-            }
+        if (const auto *d = publishedDevice(*feed, device))
+            title = pluginWindowTitle(*d);
     auto frameEditor = std::move(editor.frame);
     auto gone = std::move(editor.gone);
     const bool resizable = editor.resizable;
@@ -2517,9 +2523,8 @@ void AdiRootComponent::followPluginWindows() {
         const auto feed = devices.publication ? devices.publication() : nullptr;
         bool known = false;
         if (feed)
-            for (const auto &d : *feed)
-                if (d.id == autoOpen_)
-                    known = d.plugin;
+            if (const auto *d = publishedDevice(*feed, autoOpen_))
+                known = d->plugin;
         if (known || --autoOpenFrames_ <= 0) {
             const auto device = std::exchange(autoOpen_, 0);
             if (known && pluginHost != nullptr && !pluginHost->contains(pluginWindowKey(device)))
@@ -2539,15 +2544,13 @@ void AdiRootComponent::followPluginWindows() {
         const auto id = std::stoll(key.substr(7));
         std::int64_t track = 0;
         if (feed)
-            for (const auto &d : *feed)
-                if (d.id == id) {
-                    track = d.track;
-                    if (auto *window = pluginHost->window(key)) {
-                        const juce::String title(pluginWindowTitle(d));
-                        if (window->getName() != title) window->setName(title);
-                    }
-                    break;
+            if (const auto *d = publishedDevice(*feed, id)) {
+                track = d->track;
+                if (auto *window = pluginHost->window(key)) {
+                    const juce::String title(pluginWindowTitle(*d));
+                    if (window->getName() != title) window->setName(title);
                 }
+            }
         const bool show = pluginWindowsShown_ && (!commands_.autoHidePluginWindows() || track == selected);
         if (pluginHost->shown(key) != show)
             pluginHost->show(key, show);
@@ -2866,7 +2869,7 @@ void AdiRootComponent::refreshMidiControls() {
 void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
-                                    !recordingHeld && editsHeld && editsHeld(),
+                                    !recordingHeld && editHeld(),
                                     !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld()};
     if (historyControlState_ == state)
         return;
@@ -5252,7 +5255,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (recordingHoldsHistory())
         return {verb, false};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (clipView.hasToolPreview() || (editsHeld && editsHeld()))
+    if (clipView.hasToolPreview() || editHeld())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -6592,7 +6595,23 @@ std::vector<AutomationTarget> AdiRootComponent::automationChoices(std::int64_t t
         return {};
     const auto published = automationParameters ? automationParameters(track)
                                                 : devices.publication ? devices.publication() : nullptr;
-    return ::adi::ui::automationChoices(*current, track, published.get());
+    auto choices = ::adi::ui::automationChoices(*current, track, published.get());
+    // The chooser lists the track's own devices. One inside a rack joins them while its lane is the one shown.
+    if (const auto shown = state_.automationChoices.find(track);
+        published && shown != state_.automationChoices.end() && shown->second.ownerKind == "device" &&
+        std::ranges::find(*published, shown->second.ownerId, &DevicePanelData::id) == published->end())
+        if (const auto *device = publishedDevice(*published, shown->second.ownerId); device && device->track == track)
+            appendDeviceTargets(*device, choices);
+    return choices;
+}
+std::vector<AutomationTarget> AdiRootComponent::deviceAutomationChoices(std::int64_t track, std::int64_t id) const {
+    const auto published = automationParameters ? automationParameters(track)
+                                                : devices.publication ? devices.publication() : nullptr;
+    std::vector<AutomationTarget> choices;
+    if (published)
+        if (const auto *device = publishedDevice(*published, id); device && device->track == track)
+            appendDeviceTargets(*device, choices);
+    return choices;
 }
 AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
     const auto selection = state_.automationChoices.find(track);
@@ -6622,14 +6641,13 @@ AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
     }
     if (chosen.ownerKind == "device")
         if (const auto published = devices.publication ? devices.publication() : nullptr)
-            for (const auto &device : *published) {
-                if (device.id != chosen.ownerId || device.track != track)
-                    continue;
+            if (const auto *found = publishedDevice(*published, chosen.ownerId); found && found->track == track) {
+                const auto &device = *found;
                 if (chosen.paramRef == kDeviceActivatorParamRef) {
                     auto target = deviceActivatorTarget(device);
                     if (device.activatorAvailable || envelopeOf(*current, target).lane)
                         return target;
-                    break;
+                    return volumeTarget(track);
                 }
                 const auto cached = automationTargets_.find(track);
                 if (device.metadata || !device.declarations().empty()) {
@@ -6640,7 +6658,7 @@ AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
                         if (auto target = deviceTarget(device, parameter); target && matches(*target))
                             return std::move(*target);
                     }
-                    break;
+                    return volumeTarget(track);
                 }
                 if (cached != automationTargets_.end() && matches(cached->second)) {
                     auto target = cached->second;
@@ -6654,7 +6672,6 @@ AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
                         automationTargets_.insert_or_assign(track, target);
                         return std::move(target);
                     }
-                break;
             }
     return volumeTarget(track);
 }
@@ -6742,7 +6759,11 @@ bool sameAutomationLaneOwners(const ParameterPublication *a, const ParameterPubl
         return true;
     return a && b && std::equal(a->begin(), a->end(), b->begin(), b->end(), [](const auto &left, const auto &right) {
         return left.id == right.id && left.track == right.track && left.instance == right.instance &&
-               left.name == right.name && left.available == right.available && left.metadata == right.metadata;
+               left.name == right.name && left.available == right.available && left.metadata == right.metadata &&
+               std::equal(left.rackChains.begin(), left.rackChains.end(), right.rackChains.begin(), right.rackChains.end(),
+                          [](const auto &one, const auto &other) {
+                              return sameAutomationLaneOwners(&one.devices, &other.devices);
+                          });
     });
 }
 
@@ -6774,10 +6795,8 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
             return std::pair{track, sendTarget(lane.ownerId, lane.paramName.empty() ? "Send" : lane.paramName)};
         }
     } else if (lane.ownerKind == "device" && devices) {
-        const auto dev = std::find_if(devices->begin(), devices->end(), [&](const auto &entry) {
-            return entry.id == lane.ownerId;
-        });
-        if (dev == devices->end())
+        const auto *dev = publishedDevice(*devices, lane.ownerId);
+        if (!dev)
             return std::nullopt;
         track = dev->track;
         if (lane.paramRef == kDeviceActivatorParamRef)
@@ -6794,12 +6813,9 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
             return std::pair{track, std::move(*candidate)};
         if (dev->available && !dev->metadata && dev->declarations().empty() && catalogForTrack)
             if (const auto *catalog = catalogForTrack(track))
-                for (const auto &description : *catalog)
-                    if (description.id == dev->id && description.track == track) {
-                        if (auto candidate = findParameter(description))
-                            return std::pair{track, std::move(*candidate)};
-                        break;
-                    }
+                if (const auto *description = publishedDevice(*catalog, dev->id); description && description->track == track)
+                    if (auto candidate = findParameter(*description))
+                        return std::pair{track, std::move(*candidate)};
         target.device = dev->name;
     } else
         return std::nullopt;
@@ -6921,6 +6937,7 @@ bool AdiRootComponent::addAutomationLane(std::int64_t track, const AutomationTar
     if (chosen != target || target.ownerKind == "routing") {
         const auto choices = target.ownerKind == "routing"
             ? ::adi::ui::automationChoices(*snapshot, track, nullptr, target.ownerId)
+            : target.ownerKind == "device" ? deviceAutomationChoices(track, target.ownerId)
             : automationChoices(track);
         const auto found = std::find(choices.begin(), choices.end(), target);
         if (found == choices.end())
@@ -7054,22 +7071,17 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> AdiRootComponent::devic
             }
         return std::nullopt;
     };
-    for (const auto &entry : *published) {
-        if (entry.id != device || !current->findTrack(entry.track))
-            continue;
-        if (parameter == kDeviceActivatorParamRef) {
-            if (entry.activatorAvailable)
-                return std::pair{entry.track, deviceActivatorTarget(entry)};
-            break;
-        }
-        if (entry.metadata || !entry.declarations().empty() || !automationParameters)
-            return find(entry);
-        if (const auto declarations = automationParameters(entry.track))
-            for (const auto &meta : *declarations)
-                if (meta.id == device)
-                    return find(meta);
-        break;
-    }
+    const auto *entry = publishedDevice(*published, device);
+    if (!entry || !current->findTrack(entry->track))
+        return std::nullopt;
+    if (parameter == kDeviceActivatorParamRef)
+        return entry->activatorAvailable ? std::optional{std::pair{entry->track, deviceActivatorTarget(*entry)}}
+                                         : std::nullopt;
+    if (entry->metadata || !entry->declarations().empty() || !automationParameters)
+        return find(*entry);
+    if (const auto declarations = automationParameters(entry->track))
+        if (const auto *meta = publishedDevice(*declarations, device))
+            return find(*meta);
     return std::nullopt;
 }
 bool AdiRootComponent::showDeviceAutomation(std::int64_t device, const std::string &parameter) {
@@ -7102,15 +7114,13 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
     // A visible control can supply its current value. Other choices keep
     // their declared default from the metadata that built the chooser.
     if (const auto published = devices.publication ? devices.publication() : nullptr)
-        for (const auto &d : *published)
-            if (d.id == target.ownerId) {
-                if (target.paramRef == kDeviceActivatorParamRef)
-                    return d.enabled ? 1.0 : 0.0;
-                for (const auto &r : d.parameters())
-                    if (r.id == target.nativeParamId)
-                        return r.playing;
-                break;
-            }
+        if (const auto *d = publishedDevice(*published, target.ownerId)) {
+            if (target.paramRef == kDeviceActivatorParamRef)
+                return d->enabled ? 1.0 : 0.0;
+            for (const auto &r : d->parameters())
+                if (r.id == target.nativeParamId)
+                    return r.playing;
+        }
     return target.defaultValue;
 }
 // SC-547: Main displays the tempo map. Replace only touched rows and keep the row id on a move.
@@ -7795,6 +7805,8 @@ bool AdiRootComponent::submitTransport(LoopEdit edit) {
         return fail(std::move(edit.refusal));
     if (edit.ops.empty())
         return true;
+    if (isRecording() && changesRecordingWindow(edit.ops))
+        return fail(kRecordingLoopMessage);
     if (const auto result = submitter_.submit(std::move(edit.ops)); !result)
         return fail(result.error);
     if (afterEdit)
@@ -8794,8 +8806,14 @@ bool AdiRootComponent::command(int id) {
     case AppCommands::Redo: {
         // A knob's last edit, still held for its quiet interval, is the step the user sees last: it
         // commits first, so Undo takes it back and nothing commits on top of a Redo (DF-W29).
-        if (!settleHeldEdits())
+        bool empty = false;
+        if (!settleHeldEdits(&empty))
             return false;
+        // Turned away and back to where it was, it left no step: the edit before it is not this Undo's to take.
+        if (empty && id == AppCommands::Undo) {
+            commands_.manager.commandStatusChanged();
+            return true;
+        }
         const auto result = id == AppCommands::Undo ? submitter_.undo() : submitter_.redo();
         if (result.sessionReloadRequired && restoreStoredHistory) {
             const bool undo = id == AppCommands::Undo;

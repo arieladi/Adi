@@ -83,12 +83,29 @@ std::shared_ptr<const ParameterPublication> ParameterFeed::describeForAutomation
                                                                                  std::int64_t track) const {
     auto result = std::make_shared<ParameterPublication>();
     const auto &model = session.model();
-    for (const auto &chain : model.deviceChains) {
-        if (chain.trackId != track)
-            continue;
+    const auto describeChain = [&](const auto &self, const rows::DeviceChain &chain,
+                                   ParameterPublication &destination) -> void {
         for (const auto &row : model.devices) {
             if (row.chainId != chain.id)
                 continue;
+            if (row.isRack) {
+                DevicePanelData rack;
+                rack.track = track;
+                rack.id = row.id;
+                rack.chain = chain.id;
+                rack.name = row.name;
+                rack.rack = true;
+                for (const auto &child : model.deviceChains)
+                    if (child.parentDeviceId == row.id) {
+                        DevicePanelData::RackChain nested;
+                        nested.id = child.id;
+                        nested.name = child.name;
+                        self(self, child, nested.devices);
+                        if (!nested.devices.empty()) rack.rackChains.push_back(std::move(nested));
+                    }
+                if (!rack.rackChains.empty()) destination.push_back(std::move(rack));
+                continue;
+            }
             const auto *entry = session.entryFor(row.id);
             const auto *instance = session.instanceFor(row.id);
             if (!entry || entry->retired || entry->parked || entry->resolvedPluginRef != row.pluginRefId || !instance)
@@ -106,11 +123,8 @@ std::shared_ptr<const ParameterPublication> ParameterFeed::describeForAutomation
             const auto identity = identities_.find(row.id);
             if (identity != identities_.end() && identity->second.touchSequence != 0 &&
                 data.available && session.resolveDevice(identity->second.runtime) == instance) {
-                const auto prior = std::find_if(current_->begin(), current_->end(), [&](const auto &device) {
-                    return device.id == row.id && device.track == track && device.chain == chain.id &&
-                           device.instance == identity->second.stamp;
-                });
-                if (prior != current_->end() && prior->pluginTouch) {
+                const auto *prior = publishedDevice(*current_, row.id, identity->second.stamp);
+                if (prior && prior->track == track && prior->chain == chain.id && prior->pluginTouch) {
                     data.plugin = prior->plugin;
                     data.instance = prior->instance;
                     data.runtime = prior->runtime;
@@ -129,9 +143,12 @@ std::shared_ptr<const ParameterPublication> ParameterFeed::describeForAutomation
             }
             if (data.pluginTouch)
                 data.resolved = panel::resolve(model, row.id, data.declarations());
-            result->push_back(std::move(data));
+            destination.push_back(std::move(data));
         }
-    }
+    };
+    for (const auto &chain : model.deviceChains)
+        if (chain.trackId == track)
+            describeChain(describeChain, chain, *result);
     return result;
 }
 

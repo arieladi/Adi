@@ -80,9 +80,11 @@
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
 
+#include <algorithm>
 #include <concepts>
 #include <variant>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <set>
 #include <span>
@@ -159,6 +161,7 @@ public:
     /// One op, one undo step.
     SubmitResult submit(OpRequest request) {
         if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
+        if (const auto refused = landHeld({&request, 1})) return *refused;
         stamp(request);
         const auto edit = view_.prepareLocalEdit(store_, request);
         return run(OpJournal(store_).commit(request), edit);
@@ -184,6 +187,11 @@ public:
     }
 
     void prepareProjectUndo(std::function<bool(std::string&)> prepare) { prepareUndo_ = std::move(prepare); }
+
+    /// Runs before a batch that takes a device out of its place is written, whoever sends it: a control still
+    /// held on a device lands first. Undo then brings the device back as it was heard, and no gesture stays open
+    /// on a device that is gone, which would refuse every Undo after it.
+    void landHeldEdits(std::function<bool(std::string&)> land) { landHeld_ = std::move(land); }
 
     History::Result redo() {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
@@ -336,6 +344,7 @@ public:
         }
         if (requests.size() == 1) return submit(std::move(requests.front()));
         if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
+        if (const auto refused = landHeld(requests)) return *refused;
         for (auto& r : requests) stamp(r);
         if (auto gesture = notes::commitScalarGesture(store_, requests)) return run(std::move(*gesture));
         return run(OpJournal(store_).commit(std::span<const OpRequest>(requests)));
@@ -373,6 +382,9 @@ public:
             stamp(*appended);
             prepared.requests.push_back(std::move(*appended));
         }
+        CommitOptions* options = nullptr;
+        if constexpr (requires { { prepared.options } -> std::same_as<CommitOptions&>; }) options = &prepared.options;
+        if (const auto refused = landHeld(prepared.requests, options)) return *refused;
         std::optional<engine::ProjectView::LocalEdit> edit;
         if constexpr (requires { prepared.options.beforeCommit; }) {
             if (prepared.requests.size() == 1 && prepared.requests.front().opType == "arranger.splice" &&
@@ -394,10 +406,13 @@ public:
     /// The engine's helpers set the actor on every request and leave the
     /// detail alone, so the stamp survives the commit. Nothing to append to:
     /// an import or a bounce is the whole of what its batch is about.
+    /// `options` are the ones the helper commits with, named here when the
+    /// batch may take a device away (`landHeldEdits`).
     template <class Helper>
         requires std::is_invocable_r_v<CommitResult, Helper&, Store&, Actor>
-    SubmitResult commitPrepared(std::vector<OpRequest>& requests, Helper helper) {
+    SubmitResult commitPrepared(std::vector<OpRequest>& requests, Helper helper, CommitOptions* options = nullptr) {
         if (store_.exportInProgress()) return exportRefusal<SubmitResult>();
+        if (const auto refused = landHeld(requests, options)) return *refused;
         for (auto& r : requests) stamp(r);
         return run(helper(store_, actor_));
     }
@@ -437,6 +452,23 @@ private:
         if (r.actorDetail.empty()) r.actorDetail = actorDetail_;
     }
 
+    /// Empty when the batch can be written. The landing is a step of its own, so a batch read at the head before
+    /// it now expects the head after it: the landing wrote values only, and the rows a batch relies on have
+    /// their own guards.
+    std::optional<SubmitResult> landHeld(std::span<const OpRequest> batch, CommitOptions* options = nullptr) {
+        const auto takesDevice = [](const OpRequest& r) {
+            return r.opType == "device.remove" || r.opType == "device.move" || r.opType == "chain.delete" ||
+                   r.opType == "track.delete";
+        };
+        if (!landHeld_ || std::none_of(batch.begin(), batch.end(), takesDevice)) return std::nullopt;
+        const auto head = OpJournal(store_).headSeq();
+        SubmitResult refused;
+        if (!landHeld_(refused.error)) return refused;
+        if (options && options->expectHead && *options->expectHead == head)
+            options->expectHead.emplace(OpJournal(store_).headSeq());
+        return std::nullopt;
+    }
+
     SubmitResult run(CommitResult c, std::optional<engine::ProjectView::LocalEdit> edit = {}) {
         SubmitResult s;
         s.ok = c.ok;
@@ -473,6 +505,7 @@ private:
     std::string actorDetail_;
     std::string root_;
     std::function<bool(std::string&)> prepareUndo_;
+    std::function<bool(std::string&)> landHeld_;
     std::function<bool(std::int64_t)> allowUndo_;
     const std::set<std::int64_t>* overridden_ = nullptr;
 };

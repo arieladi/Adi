@@ -2783,7 +2783,8 @@ std::vector<std::string> Session::collectProblems(bool includeUnavailable) {
         else c->appendExportBlockingProblems(problems);
     }
     append(sessionProblems_);
-    if (deviceLayout_) {
+    // SC-689: an export leaves out an unsupported rack, as playback does; the Export page names it first.
+    if (deviceLayout_ && includeUnavailable) {
         for (const auto& row : model_.devices) {
             if (row.isRack && deviceLayout_->unsupportedRack(row.id) == &row)
                 problems.push_back(deviceRef(row) + ": unsupported rack kind " + *row.rackKind +
@@ -4937,7 +4938,7 @@ bool Session::TimingView::projectLoop(Transport& transport) const noexcept {
                           session->loopStartTick_ == settings.loopStartTicks && session->loopEndTick_ == settings.loopEndTicks;
     if (!settings.hasLoop || (sameLoop && session->loopBegin_==loopBegin && session->loopEnd_==loopEnd)) return false;
     if (sameLoop) transport.retimeLoop(loopBegin,loopEnd,settings.loopEnabled);
-    else transport.loop(loopBegin,loopEnd,settings.loopEnabled);
+    else transport.editLoop(loopBegin,loopEnd,settings.loopEnabled); // SC-685: playing, the position stays
     return true;
 }
 

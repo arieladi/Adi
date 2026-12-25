@@ -1052,12 +1052,19 @@ class AdiApplication final : public juce::JUCEApplication,
                 for (const auto &name : render::unavailableForExport(document_->session(), sources))
                     notices.push_back({"\"" + name + "\" could not be loaded and is left out of the files, as it is in playback.",
                                        false, std::nullopt});
+                for (const auto &name : render::unplayableForExport(document_->session(), sources))
+                    notices.push_back({"\"" + name + "\" cannot play yet and is left out of the files, as it is in playback.",
+                                       false, std::nullopt});
                 return notices;
             }
             // What keeps Export back on the Simple side is the admission's (below); this says what is left out.
             const auto sources = exportSources(c);
             for (const auto &name : render::unavailableForExport(document_->session(), sources))
                 notices.push_back({"\"" + name + "\" could not be loaded and is left out of the file, as it is in playback.",
+                                   false, std::nullopt});
+            // SC-689: a rack that cannot play yet, left out as playback leaves it out.
+            for (const auto &name : render::unplayableForExport(document_->session(), sources))
+                notices.push_back({"\"" + name + "\" cannot play yet and is left out of the file, as it is in playback.",
                                    false, std::nullopt});
             return notices;
         };
@@ -2782,7 +2789,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (document_ && !afterHistoryReload) {
             if (!takeSettled)
                 report("The last take was still being saved and could not be kept; the new project opened.");
-            else if (auto landed = document_->takeLanded(); landed && !landed->ok)
+            else if (auto landed = document_->takeLanded(); landed && landed->warns())
                 report(landed->message);
         }
         mainMeterSource_.reset();
@@ -3708,6 +3715,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 return true;
             reason = document_->error();
             return false;
+        };
+        document_->endWindowTurns = [window = juce::Component::SafePointer<AdiRootComponent>(root.get())] {
+            if (window) window->settleRemoteMidi();
         };
         root->settleEdits = [this] {
             const bool ok = document_->settleParameters();
@@ -5179,6 +5189,31 @@ class AdiApplication final : public juce::JUCEApplication,
                 check(false, "the former output can be created");
             }
 
+            {
+                // SC-677: OneShot loaded as the Browser loads it, with Exclusive Arm on, arms the MIDI track,
+                // which monitors on Auto; that does not grey Export. SC-689: an empty Drum Rack, as a song made
+                // while the Browser offered it holds it, cannot play: it is named under "Before it starts" and
+                // Export goes on. The export below renders both.
+#if ADI_WITH_PD
+                const bool oneShot = root_->loadBuiltin &&
+                                     root_->loadBuiltin("org.adidaw.builtin.oneshot", DeviceLoadTarget{815, std::nullopt, false});
+                const bool armed = document_->store().db().execAndGet(
+                                       "SELECT record_armed=1 AND monitor_mode=2 FROM tracks WHERE id=815").getInt() == 1;
+                check(oneShot && armed, "SC-677: OneShot from the Browser arms its MIDI track, monitoring on Auto");
+#endif
+                const bool rack = document_->insertBuiltin("org.adidaw.rack.drum", 2, std::nullopt);
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                const auto said = [this](const std::string &line) {
+                    return exportPage_ && std::ranges::find(exportPage_->notes(), line) != exportPage_->notes().end();
+                };
+                check(exportPage_ && exportPage_->refusals().empty() && exportAdmissionError(exportPage_->choices()).empty(),
+                      "SC-677, SC-689: Export is not greyed by the armed MIDI track or the rack");
+                check(rack && said("\"Drum Rack\" cannot play yet and is left out of the file, as it is in playback."),
+                      "SC-689: the rack that cannot play is named under Before it starts");
+            }
+
             accept();
             pollAudioExport();
             if (render_.joinable()) {
@@ -6056,7 +6091,7 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->transport.capture.setEnabled(document_->canCaptureMidi());
             // A take landed (MX-09): its outcome in the Status Bar, its clips selected.
             if (auto landed = document_->takeLanded()) {
-                if (projectSave_ && !ProjectDocument::savesCopy(projectSave_->kind) && !landed->ok)
+                if (projectSave_ && !ProjectDocument::savesCopy(projectSave_->kind) && landed->warns())
                     projectSave_->takeWarning = landed->message + " ";
                 root_->say(withWarning(std::exchange(startupTakeOpeningNotice_, {}), landed->message));
                 if (landed->ok && !landed->clips.empty())

@@ -138,6 +138,16 @@ inline const DevicePanelData *publishedDevice(const ParameterPublication &list, 
     }
     return nullptr;
 }
+// A device by its row alone, at any depth: on its track, in any chain of a rack or a rack inside one.
+// What addresses a device by id (a MIDI mapping, an automation lane) keeps it wherever it is moved.
+inline const DevicePanelData *publishedDevice(const ParameterPublication &list, std::int64_t id) {
+    for (const auto &entry : list) {
+        if (entry.id == id) return &entry;
+        for (const auto &branch : entry.rackChains)
+            if (const auto *match = publishedDevice(branch.devices, id)) return match;
+    }
+    return nullptr;
+}
 // One document-owned message-thread publication, shared by every window/surface.
 class ParameterFeed {
   public:
@@ -148,7 +158,8 @@ class ParameterFeed {
     explicit ParameterFeed(const engine::ParamOps &parameterOps) : parameterOps_(&parameterOps) {}
     void publish(engine::Session &, std::uint64_t modelRevision);
     // Read declarations and defaults for an explicit lane chooser on one
-    // track. This does not subscribe to live parameter values.
+    // track. This does not subscribe to live parameter values. A rack is listed only for the
+    // devices its chains hold, and has no parameters of its own.
     std::shared_ptr<const ParameterPublication> describeForAutomation(engine::Session &, std::int64_t track) const;
     // Each surface owns its demand. Releasing one must not silence another.
     // Empty demand removes the consumer; identity/mixer rows remain published.

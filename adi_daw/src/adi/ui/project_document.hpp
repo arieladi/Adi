@@ -206,6 +206,9 @@ class ProjectDocument final : public engine::BlockProcessor {
     // be, without waiting for its quiet interval: what Undo, Redo and the Undo History do first, so the
     // step they undo is the one the user sees last (DF-W29). A held drag (Begin with no End) stays.
     bool settleParameters();
+    // The window ends its own held turns, mapped MIDI controls, before the document lands what is held or saves
+    // (`landHeldEdits`), so the next message of the same control starts a new turn.
+    std::function<void()> endWindowTurns;
     // Installed by the audio device owner before attaching its callback. Evaluated on the
     // message thread when the driver supplies the granted size to prepare.
     void configureGraphWorkers(std::function<std::uint32_t(std::int32_t)> count,
@@ -326,6 +329,9 @@ class ProjectDocument final : public engine::BlockProcessor {
         bool ok = false;
         std::vector<std::int64_t> clips;
         std::string message;
+        // SC-679: the MIDI was added and the audio was refused. The message still has to be seen.
+        bool audioRefused = false;
+        [[nodiscard]] bool warns() const noexcept { return !ok || audioRefused; }
     };
     [[nodiscard]] bool canCaptureMidi() const noexcept;
     TakeLanded captureRecentMidi(std::int64_t positionTick, bool playing);
@@ -591,6 +597,11 @@ class ProjectDocument final : public engine::BlockProcessor {
                                 engine::ParamOps::EditorCapture = engine::ParamOps::EditorCapture::Settle,
                                 std::span<const std::int64_t> removal = {});
     bool settlePluginEditors();
+    // The state of the plug-ins on some chains and in the racks on them, before they go. `chains` selects the first
+    // ones by one owner's id.
+    bool requirePluginStateOn(const char *chains, std::span<const std::int64_t> owners);
+    // What is still held on a device ends now, at the value it is heard at.
+    bool landHeldEdits();
     std::unique_ptr<device::DeviceInstance> clonePluginEditorDevice(std::int64_t deviceId, std::string &error);
     bool saveOpenPluginEditorStates(std::span<const engine::ParamOps::PluginEditorState>);
     bool recoverOpenPluginEditorStates();
@@ -724,6 +735,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollRecording(bool deviceStopped);
     void landTake();
     TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation);
+    // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says why and
+    // where the audio stayed. A plain take with no notes adds an empty MIDI clip, as a take whose audio is
+    // added does. When the MIDI is refused too, or a loop take has no notes, the audio's refusal as before.
+    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason);
     void finishMidiTake(const MidiRecording &, const recording::RecordingEdit &, const SubmitResult &, TakeLanded &);
     void pollTakePublication();
     bool waitForTake(bool forceDetached);
