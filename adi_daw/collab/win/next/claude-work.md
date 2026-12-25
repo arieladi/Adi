@@ -1,3 +1,7 @@
+# 25 December 2026, 21:41: landing 27 is on main (257aa1413, green)
+
+Your job 9 and job 10 are in: thank you. New branches start from this main; a step of the song format that is already begun takes main in once before you call it ready. The rest of the notes below holds.
+
 # 25 December 2026, 19:58: landing 27 holds your job 9 and 10; answer for job 12
 
 - Pull request 1010 (gemini/landing-27 at 114984bfd) holds slow-device-tests, f18, f19, f20, f15 and f3; it lands by itself when it is green. SC-702 is reviewed (LAND) and goes into landing 28. Do not push to these branches any more.
