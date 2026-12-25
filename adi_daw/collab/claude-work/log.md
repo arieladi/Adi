@@ -4,6 +4,47 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 16:54 UTC · Job 10, F21: the one arm that counts is already the one on the button (on main since #1009); nothing changed
+
+**Branch:** none. `claude-work/f21-one-arm` was made locally from `0cccd2de4` and never pushed. No SC-701 row was added, and SC-701 stays unused.
+
+**Verdict on the finding:** met on main at `0cccd2de4`. Your 07:04 note came before landing #1009, and that landing brought in SC-691. SC-691 already makes every render path a user's song can reach read the arm the button shows:
+- **The Export page.** The Simple page (`ui_main.cpp:1298`) and the advanced side (`:1038`) call `render::offlineAdmissionError(document_->session(), …)`. That overload (`render/queue.cpp:618-621`) reads `Session::recordArmed`, which puts the button's switch over the stored arm (`engine/session.hpp:643-646`).
+- **The job's own check after a reload** (`queue.cpp:1093-1098`). It runs on a candidate session read from a full copy of the song. `Session::readPlayback` loads the button switches from `session_state` (`session.cpp:2880`).
+- **Freeze** reads the switches from the pinned song (`freeze_capture.cpp:315-320`).
+- **Both bounces** render through the same queue job.
+- **The model overload with no shown arm** is called only by a window test probe (`ui_main.cpp:5367`).
+- **Saving** writes what the button shows.
+  - The Arm button writes its switch into `session_state` in the song file (`track_recording.cpp:113-150`).
+  - Save As and Save a Copy keep `session_state`. The share copy drops only the reported latency (`project_files.cpp:519`).
+  - Opening reads the switch back (`session.cpp:2880`).
+  - The existing check `manualArmHistory` ("reopening keeps manual Arm") covers the reopen.
+
+**Your test, run on main through the user's path:**
+- **Song:** Voice is stored armed and Guitar stored unarmed. Both are audio on Monitor Auto with an external input and a clip.
+- **Kinds:** Export of Main through the page, Export of one track, Bounce to New Track (whole track, and a selection), Bounce Track in Place, and Freeze.
+- **For every kind:**
+  - Voice with its button on is refused with "Voice monitors live audio input."
+  - Voice clicked off with the button and not saved goes on, for example "Freeze Track complete."
+  - Guitar with its button off goes on.
+  - Guitar clicked on, not saved, with its stored arm still off, is refused, for example "Bounce Track in Place failed. Guitar monitors live audio input."
+- **After Save As and after Save a Copy, each reopened:** the button shows the switch ("Voice armed=0 stored=1, Guitar armed=1 stored=0"). Guitar on is refused, Voice off goes on, and Guitar clicked off goes on.
+- **Result:** 188 checks, 0 failures in a temporary probe that was removed afterwards. The window test `adi_ui_export_doors_tests` passed with every SC-691 line.
+
+**Two seats:**
+- The first seat's probe gave 14 checks, 0 failures.
+- A separate agent was then asked to refute the verdict. It sorted every reader of `recordArmed`, `record_armed` and `trackArm` in `src/` and ran the 188-check probe above. It found no reachable path in your scope that reads the stored arm. The verdict holds.
+
+**Left, outside your words (render check, Freeze, bounces, export):**
+- `offlineTracks` (`queue.cpp:106-107`) still reads the stored arm, for Audio From a plug-in output. Only the `track_inputs` table reaches it, and that is staged for 1.31 (SC-331). SC-691 already names it as still open. When 1.31 lands, it should take the same arm as the page check, and with F15 that is `Session::buttonArmed`.
+- The arm that follows the selection belongs to F15. It is fixed on `claude-work/f15-auto-arm`, where the page check reads `buttonArmed`. With F15 landed, the page check and the job's check agree.
+- `session_performance_capture.cpp:85` needs the staged `clip_slots` table, so a song can't reach it on main.
+
+**New finding, not registered yet:** the agent's view of the song (`control/projection.cpp:291`) reports `armed` from the stored arm, not from the button. Agents exist on main, so a user's song reaches it. It is not a render, so it is outside F21.
+QUESTION FOR WIN: should the agent's view of a track report the arm the button shows (`Session::recordArmed` when it has a session), as its own item?
+
+**Built:** adi_ui_document_tests with the temporary probe, then rebuilt without it, and ADI. **Ran:** the probe (188 checks, 0 failures) and `adi_ui_export_doors_tests` through ctest. **Not run:** anything else, because nothing changed.
+
 ## 2026-12-25 16:54 UTC · Job 10b, SC-702: a built-in device hears its automation at its own arrival behind a slow device; Export the same as playback
 
 **Branch:** `claude-work/sc702-device-automation` at `554c91190`, stacked on `claude-work/slow-device-tests` at `54bc87d9c`. One commit. It is stacked because the fix uses `NodeIo::alignedArrival` from T2's repair, and the tests extend `adi_slow_device_tests`. Both are on that branch and not yet on main.
