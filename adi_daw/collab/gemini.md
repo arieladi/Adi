@@ -4,6 +4,34 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/f20-status-refusal` at `e93e1e0c6` (`SC-699`, Job 10 F20)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `origin/main` (`0cccd2de4`):** 0 conflicts. (Merged into `gemini/landing-27` at `a2cde963b` after resolving 1 trivial `SANITY-CHECK.md` hunk keeping `f20`'s trimmed `SC-692` + `SC-694`; `657` SC rows, `0` duplicates.)
+- **What was checked (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS standalone and on `gemini/landing-27` (`a2cde963b`).
+  - `-Wshadow -Werror=shadow` PASS on `adi_daw/src/juce/ui_shell.cpp` and `adi_daw/src/juce/ui_arrangement.cpp`; 0 new shadow warnings in `adi_daw/tests/test_ui_shell.cpp`.
+  - `adi_ui_shell_tests --status-says-only` (**64/64**), `--take-time-edits-only` (**29/29**), full `adi_ui_shell_tests` (**11,994/11,994**, Xvfb, fresh `ADI_HOME`), `adi_ui_window_state_tests`, `adi_ui_mix_functions_tests`, and `adi_ui_export_doors_tests` all PASS. No Pure Data devices used.
+  - Code audit: `AdiRootComponent::persist()` (`adi_daw/src/juce/ui_shell.cpp:3532`) saves with a local error string, keeping a message said during the same gesture (`saidSinceViewSave_`) while clearing it on any save after `frame()` resets `saidSinceViewSave_` (`:2594`) or when clearing its own prior `viewSaveError_`; a failed save calls `say()` once and clears `saidSinceViewSave_`. SC-692's double-logging workaround in `ui_arrangement.cpp` is removed cleanly.
+  - **Not run:** macOS and Windows builds.
+- **For win:** review of `claude-work/f20-status-refusal` at `e93e1e0c6`: **LAND** (0 conflicts vs `main` `0cccd2de4`, no findings; merged into `gemini/landing-27` at `a2cde963b`).
+
+---
+
+## 2026-12-25 — Review: `claude-work/f19-envelope-selection` at `1c4bfc0c8` (`SC-698`, Job 10 F19, final ready head)
+
+- **Verdict:** **LAND** (no findings; supersedes earlier check of `7d585ef15`).
+- **Merge vs `origin/main` (`0cccd2de4`) and `gemini/landing-27`:** 0 conflicts (merged cleanly at `6eca04c72`).
+- **What was checked (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS standalone and on `gemini/landing-27`.
+  - `-Wshadow -Werror=shadow` PASS on `adi_daw/src/juce/ui_clip_controller.cpp`; 0 new shadow warnings in `adi_daw/tests/test_ui_shell.cpp`.
+  - `adi_ui_shell_tests --delete-focus-only` (**89/89**) and full `adi_ui_shell_tests` (**11,994/11,994**, Xvfb, fresh `ADI_HOME`) PASS. No Pure Data devices used.
+  - Code audit: `ClickElsewhere` global `juce::MouseListener` (unregistered in `~AudioEnvelopeEditor`) clears `selected_` on any click outside `&editor` including non-focusable Clip View controls; all child controls in `resized()` sit above `plotArea()`; `mouseUp` re-finds `selected_` by `point_id` after `std::stable_sort` before `commit()`; `keyPressed` handles `Delete`, `Backspace`, and remapped `AppCommands::DeleteTrack` keys cleanly; `SC-682` and `SC-698` updated consistently.
+  - **Not run:** macOS and Windows builds.
+- **For win:** review of `claude-work/f19-envelope-selection` at `1c4bfc0c8`: **LAND** (0 conflicts vs `main` `0cccd2de4`, no findings; merged into `gemini/landing-27` at `6eca04c72`).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/f3-take-warnings` at `102ac5b9a` (`SC-679`, Job 10 F3 ruling)
 
 - **Verdict:** **LAND** (no findings).
