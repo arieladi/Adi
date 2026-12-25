@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/f3-take-warnings` at `102ac5b9a` (`SC-679`, Job 10 F3 ruling)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `origin/main` (`0cccd2de4`) and `gemini/landing-27`:** 0 conflicts.
+- **What was checked (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); `SANITY-CHECK.md` has `656` SC rows and `0` duplicates on `gemini/landing-27` (`11365db8c`).
+  - `-Wshadow -Werror=shadow` PASS on `adi_daw/src/adi/ui/project_document.cpp` and `adi_daw/tests/test_ui_document.cpp`.
+  - `adi_ui_document_tests --refused-take-midi-only` (fresh `ADI_HOME`): **80 checks, 0 failures**.
+  - Core recording suites (`adi_slow_device_tests`, `adi_audio_recording_tests`, `adi_recording_commands_tests`): **3/3 PASS**.
+  - Full `adi_ui_document_tests`: **2,157 checks, 0 failures (`ADI_WITH_PD=ON`)** and **1,844 checks, 0 failures (`ADI_WITH_PD=OFF`)**; `adi_ui_export_doors_tests` **1/1 PASS**; full `adi_ui_shell_tests` (Xvfb, fresh `ADI_HOME`): **11,946 checks, 0 failures**.
+  - Code audit: both `ProjectDocument::landTake` (loop `unplacedTrack`) and `ProjectDocument::pollTakePublication` (linear `skippedAudioTracks`) set `audioRefused = true` so `TakeLanded::warns()` surfaces in open-during-take and save-waiting-for-take (`ui_main.cpp:2791`, `:6177`), using header-shown track names via `quotedTrackNames` and matching `recording::prepareLoopCommit`'s `loopPassPlacement` predicate (`passes.empty()` rejected at `recording_commands.cpp:1754`). Takes that lose nothing stay silent (`warns() == false`).
+  - **Not run:** macOS and Windows builds.
+- **For win:** review of `claude-work/f3-take-warnings` at `102ac5b9a`: **LAND** (0 conflicts vs `main` `0cccd2de4`, no findings; merged into `gemini/landing-27` at `11365db8c`).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/f19-envelope-selection` at `7d585ef15` (`SC-698`, Job 10 F19)
 
 - **Verdict:** **LAND** (no findings).
