@@ -599,6 +599,45 @@ WaveformCache::BuildSource peaksFrom(std::shared_ptr<WaveformSource> source) {
         }
     };
 }
+// SC-684. The engine keeps the frozen tracks it plays until Stop, so an edit that changes them
+// is refused before it is written.
+constexpr char kStopPlaybackFirst[] = "Stop playback first.";
+// `track`, or a track it holds, plays frozen audio.
+bool holdsFrozenTrack(SQLite::Database &db, std::int64_t track) {
+    SQLite::Statement read(db, "WITH RECURSIVE held(id) AS (SELECT ? UNION "
+                               "SELECT t.id FROM tracks t JOIN held h ON t.parent_id=h.id) "
+                               "SELECT EXISTS(SELECT 1 FROM frozen_renders WHERE track_id IN (SELECT id FROM held))");
+    read.bind(1, track);
+    return read.executeStep() && read.getColumn(0).getInt() != 0;
+}
+// Undoing or redoing the step changes which tracks play frozen: a freeze, an unfreeze, or a track
+// deleted or brought back with its frozen audio. An entry that cannot be read counts as one.
+bool stepChangesFreeze(SQLite::Database &db, std::int64_t txnId) {
+    SQLite::Statement read(db, "SELECT op_type, payload, inverse FROM ops WHERE txn_id=? AND tags<>'ephemeral'");
+    read.bind(1, txnId);
+    while (read.executeStep()) {
+        const auto type = read.getColumn(0).getString();
+        if (type == "track.setFreeze" || type == "group.setFreezeScope")
+            return true;
+        if (type != "track.create" && type != "track.delete")
+            continue;
+        for (const int column : {1, 2}) {
+            const auto blob = read.getColumn(column);
+            if (blob.isNull())
+                continue;
+            std::string error;
+            const auto *bytes = static_cast<const std::byte *>(blob.getBlob());
+            const auto payload =
+                decodeFromLog(std::span<const std::byte>(bytes, static_cast<std::size_t>(blob.getBytes())), error);
+            if (!payload || payload->dump().find("\"frozen_renders\"") != std::string::npos)
+                return true;
+            const auto id = payload->find("id");
+            if (id != payload->end() && id->is_number_integer() && holdsFrozenTrack(db, id->get<std::int64_t>()))
+                return true;
+        }
+    }
+    return false;
+}
 } // namespace
 // SC-166. The journal is shared. Only this connection publishes to this observer.
 // A discontinuity before a local commit catches even a writer that slipped in
@@ -770,10 +809,12 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         return shown ? shownTrackName(SnapshotReader(shown), id) : std::string{};
     };
     ops_.prepareProjectUndo([this](std::string &reason) {
+        if (!freezeStepAllowed(false, reason)) return false;
         if (settlePluginEditors()) return true;
         reason = error_;
         return false;
     });
+    ops_.prepareProjectRedo([this](std::string &reason) { return freezeStepAllowed(true, reason); });
     ops_.landHeldEdits([this](std::string &reason) {
         if (landHeldEdits()) return true;
         reason = error_;
@@ -1947,6 +1988,18 @@ bool ProjectDocument::requirePluginState() {
     return settlePluginEditors() && capturePluginStateImpl({}, false);
 }
 bool ProjectDocument::requireTrackPluginState(std::span<const std::int64_t> tracks) {
+    // Asked before what is held lands, so that a refused command changes nothing (SC-684).
+    if (refuseDuringExport()) return false;
+    try {
+        if (playbackHoldsFreeze() &&
+            std::ranges::any_of(tracks, [&](std::int64_t track) { return holdsFrozenTrack(store_->db(), track); })) {
+            error_ = kStopPlaybackFirst;
+            return false;
+        }
+    } catch (const std::exception &error) {
+        error_ = error.what();
+        return false;
+    }
     // Both group descendants and rack chains disappear with their owner.
     return requirePluginStateOn("SELECT id FROM device_chains WHERE track_id IN ("
         "WITH RECURSIVE removed(id) AS (SELECT id FROM tracks WHERE id=? "
@@ -1983,6 +2036,20 @@ bool ProjectDocument::refuseDuringExport() {
     if (!exporting()) return false;
     error_ = kExportEditRefusal;
     return true;
+}
+bool ProjectDocument::playbackHoldsFreeze() const noexcept {
+    return !deviceStopped_.load(std::memory_order_acquire) && (mailbox_.playing() || mailbox_.desiredPlaying());
+}
+bool ProjectDocument::freezeStepAllowed(bool redo, std::string &reason) const {
+    if (!playbackHoldsFreeze()) return true;
+    try {
+        const auto step = redo ? ops_.nextRedo() : ops_.nextUndo();
+        if (!step || !stepChangesFreeze(store_->db(), step->txnId)) return true;
+        reason = kStopPlaybackFirst;
+    } catch (const std::exception &error) {
+        reason = error.what();
+    }
+    return false;
 }
 bool ProjectDocument::beginExport() {
     if (refuseDuringExport()) return false;
@@ -2438,6 +2505,10 @@ bool ProjectDocument::freezeTrack(std::int64_t track) {
 }
 
 bool ProjectDocument::unfreezeTrack(std::int64_t track) {
+    if (playbackHoldsFreeze()) {
+        error_ = kStopPlaybackFirst;
+        return false;
+    }
     const auto result = ops_.commitPrepared([&](Store &s, Actor) {
         return freeze::unfreeze(s, std::span<const std::int64_t>(&track, 1));
     });

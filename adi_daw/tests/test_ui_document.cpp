@@ -10462,10 +10462,97 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
         check(doc->mailbox().playing() && !doc->bounceTrackInPlace(2) &&
                   doc->error().find("playback") != std::string::npos && doc->view().current()->findTrack(2)->frozen,
               "Bounce in Place applies the stopped-transport rule even when it reuses frozen audio");
+        // SC-684 (F8). The engine keeps the frozen tracks it plays until Stop. Unfreeze, Delete Track
+        // on a frozen track, and an Undo or Redo that freezes or unfreezes are refused before the
+        // commit, with one sentence, and the next edit is still heard.
+        const auto stillFrozen = [&] {
+            const auto shown = doc->view().current();
+            const auto *node = shown ? shown->findTrack(2) : nullptr;
+            return node && node->frozen &&
+                   db.execAndGet("SELECT count(*) FROM frozen_renders WHERE track_id=2").getInt() == 1;
+        };
+        const auto playingHead = OpJournal(doc->store()).headSeq();
+        check(!doc->unfreezeTrack(2) && doc->error() == "Stop playback first." && stillFrozen() &&
+                  OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: Unfreeze Track while playing is refused before it is written");
+        OpRequest volume;
+        volume.opType = "mixer.setVolume";
+        volume.payload = {{"id", 2}, {"db", -3.0}};
+        volume.label = "Change Track Volume";
+        const auto shownVolume = [&] { return doc->view().current()->findTrack(2)->volumeDb; };
+        check(doc->ops().submit(volume).ok && doc->synchronise() && doc->error().empty() &&
+                  std::abs(shownVolume() + 3.0) < 1e-9,
+              "SC-684: after a refused Unfreeze the engine takes the next edit while playing");
+        check(doc->ops().undo().ok && doc->synchronise() && std::abs(shownVolume()) < 1e-9 && stillFrozen(),
+              "SC-684: an Undo that leaves the frozen tracks alone still runs while playing");
+        OpRequest extra;
+        extra.opType = "track.create";
+        extra.payload = {{"id", 30}, {"kind", "audio"}, {"name", "Extra"}, {"index", 1}};
+        extra.label = "Create Track";
+        OpRequest dropExtra;
+        dropExtra.opType = "track.delete";
+        dropExtra.payload = {{"id", 30}};
+        dropExtra.label = "Delete Track";
+        const std::array<std::int64_t, 1> extraTrack{30};
+        check(doc->ops().submit(extra).ok && doc->synchronise() && doc->requireTrackPluginState(extraTrack) &&
+                  doc->ops().submit(dropExtra).ok && doc->synchronise() && doc->ops().undo().ok &&
+                  doc->synchronise() && doc->view().current()->findTrack(30) && doc->ops().undo().ok &&
+                  doc->synchronise() && !doc->view().current()->findTrack(30) && stillFrozen() &&
+                  OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: a track without frozen audio is still deleted and brought back while playing");
+        const std::array<std::int64_t, 1> frozenTrack{2};
+        check(!doc->requireTrackPluginState(frozenTrack) && doc->error() == "Stop playback first." &&
+                  stillFrozen() && OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: Delete Track on a frozen track while playing is refused before it is written");
+        const auto undone = doc->ops().undo();
+        check(!undone.ok && undone.error == "Stop playback first." && stillFrozen() &&
+                  OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: an Undo that unfreezes while playing is refused before it is written");
         check(command(ui::TransportMailbox::Command::Stop, "transport.stop"), "stop the frozen track");
         drive();
+        const auto playFrozen = [&] {
+            if (!command(ui::TransportMailbox::Command::Play, "transport.play")) return false;
+            for (int block = 0; block != 16 && !doc->mailbox().playing(); ++block) {
+                drive();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return doc->mailbox().playing();
+        };
+        const auto stopFrozen = [&] {
+            const bool stopped = command(ui::TransportMailbox::Command::Stop, "transport.stop");
+            drive();
+            return stopped && !doc->mailbox().playing();
+        };
+        OpRequest removal;
+        removal.opType = "track.delete";
+        removal.payload = {{"id", 2}};
+        removal.label = "Delete Track";
+        check(doc->ops().submit(removal).ok && doc->synchronise() && !doc->view().current()->findTrack(2),
+              "SC-684: a stopped song deletes its frozen track");
+        const auto deletedHead = OpJournal(doc->store()).headSeq();
+        if (playFrozen()) {
+            const auto restored = doc->ops().undo();
+            check(!restored.ok && restored.error == "Stop playback first." && !doc->view().current()->findTrack(2) &&
+                      OpJournal(doc->store()).headSeq() == deletedHead && doc->synchronise(),
+                  "SC-684: an Undo that brings a frozen track back while playing is refused before it is written");
+        } else {
+            check(false, "SC-684: play the song without its frozen track");
+        }
+        check(stopFrozen() && doc->ops().undo().ok && doc->synchronise() && stillFrozen(),
+              "SC-684: after Stop, Undo brings the frozen track back");
         check(doc->ops().undo().ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
               "one Undo gives back the original unfrozen track");
+        const auto unfrozenHead = OpJournal(doc->store()).headSeq();
+        if (playFrozen()) {
+            const auto redone = doc->ops().redo();
+            check(!redone.ok && redone.error == "Stop playback first." &&
+                      !doc->view().current()->findTrack(2)->frozen &&
+                      OpJournal(doc->store()).headSeq() == unfrozenHead && doc->synchronise(),
+                  "SC-684: a Redo that freezes while playing is refused before it is written");
+        } else {
+            check(false, "SC-684: play the unfrozen track");
+        }
+        check(stopFrozen(), "stop the unfrozen track");
         auto arm = OpRequest{};
         arm.opType = "session.setTrackArm";
         arm.payload = {{"id", 2}, {"armed", true}};
