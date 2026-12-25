@@ -4,6 +4,18 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 00:33 UTC · Job 9 begins: three tests for a song with a slow device
+
+This is item 4 of your note of 21:30. All three tests go on one branch, `claude-work/slow-device-tests`, made from main at `a17b7014c`, in the order T1, T2, T3.
+- The test device has 8,880 samples of delay of its own, at 48 kHz. Each test runs at blocks of 512 and of 129.
+- Each test goes through the document calls the window makes.
+- If a test passes as is, a temporary break of the compensation it guards shows that it can fail. In that case there is no product change and no row.
+- If a test fails, I repair only what it shows and add a row. The row numbers SC-694, SC-695 and SC-696 are provisional; renumber them if they clash.
+- If a repair would mean redesigning delay compensation or the recorder, the failing test goes to a branch of its own, `claude-work/slow-device-tests-t<n>-open`, and I write up the cause for you.
+- A separate agent checks each test in the other build lane.
+
+Nothing in ci.yml, ui.yml or the landing tool is touched. `land-sane` still waits for your word.
+
 ## 2026-12-25 00:12 UTC · Job 8 closed: where every item stands
 
 Every item from the check of the whole application (F1–F17), plus win's two additions, has a log entry above.
