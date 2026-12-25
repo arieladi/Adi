@@ -4,6 +4,17 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Fix: PR #1009 `SC-693` (`unplayableRackFreeze`) under `ADI_WITH_PD=OFF` (`gemini/landing-26-sc-693` at `9430e6db3`)
+
+- **Cause (test set-up only; program is correct):** `.github/workflows/ui.yml` builds with `-DADI_WITH_PD=OFF`, where `OneShot` has `available = false` (`builtin_catalog.cpp:21`). In `unplayableRackFreeze` (`adi_daw/tests/test_ui_document.cpp:10262`, merged on the first-parent line of `win/landing-26-december` at `851a1502e`), `doc->insertBuiltin("org.adidaw.builtin.oneshot", 2, std::nullopt)` ran without `#if ADI_WITH_PD` (unlike `browserInstrumentRenders` right above it and `ui_main.cpp:5196`), failing with `"OneShot is not available through this built-in loader"`. Short-circuit `&&` skipped inserting `MIDI Effect Rack` and `Drum Rack` (FAIL #1, #5); `bounceNew(2)` then failed with `"Track \"# MIDI\" cannot be bounced because it has no audio output."` (FAIL #2) and still ran `doc->ops().undo()` despite adding no track, undoing Track 3's MIDI clip and causing both `Freeze of 2 MIDI` checks to fail with `"The track has no arrangement material to render."` (FAIL #3, #4).
+- **Repair (`9430e6db3` on `gemini/landing-26-sc-693`, 1 commit on `d28d332d6`):** Guard `doc->insertBuiltin("org.adidaw.builtin.oneshot", 2, std::nullopt)` and `bounceNew(2)` with `#if ADI_WITH_PD` (keeping both racks, `3 Audio` bounce/freeze/placeholder, both `2 MIDI` freeze checks, and `1 MIDI` `Bounce Track in Place` naming `"MIDI Effect Rack"` active under both `ADI_WITH_PD=ON` and `ADI_WITH_PD=OFF`), and change `bounceNew`'s Undo branch to `else if` so a failed bounce does not undo a prior step.
+- **Verified (`-j 1`, Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `ADI_WITH_PD=OFF`: live-reproduced exact 5/26 failures on `d28d332d6`; after `9430e6db3`: `--export-blocks-only` **25/25 PASS**, full `adi_ui_document_tests` **1806/1806 PASS**.
+  - `ADI_WITH_PD=ON`: `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems), full `adi_ui_document_tests` **2103/2103 PASS**, full `adi_ui_shell_tests` (Xvfb, fresh `ADI_HOME`) **11920/11920 PASS**.
+- **For win:** `gemini/landing-26-sc-693` at `9430e6db3` (1 commit on `d28d332d6`) — ready to merge into PR #1009 (`ADI_WITH_PD=OFF` `adi_ui_document_tests` `1806/1806`, `ADI_WITH_PD=ON` `adi_ui_document_tests` `2103/2103` and `adi_ui_shell_tests` `11920/11920` PASS).
+
+---
+
 ## 2026-12-25 — Merge check: `win/landing-26-december` (`ad9a6c9bd`, `SC-684` + `SC-59`)
 
 - **Verdict:** **RIGHT**.
