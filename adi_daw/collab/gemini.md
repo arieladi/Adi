@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/f15-auto-arm` at `7d563649c` (`SC-700`, Job 10 F15 ruling)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `origin/main` (`0cccd2de4`):** 0 conflicts. (Merged into `gemini/landing-27` at `273112e66`, keeping both `f18`'s `ShownNames` and `f15`'s `buttonArmed` in `queue.hpp`/`queue.cpp`, both `test_ui_document.cpp` tests, and `SC-697` + `SC-700` in `SANITY-CHECK.md`.)
+- **What was checked (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `-Wshadow -Werror=shadow` PASS on `queue.cpp`, `ui_main.cpp`, and `test_ui_document.cpp`.
+  - `adi_ui_document_tests --export-blocks-only` (`61/61` with `ADI_WITH_PD=ON`, `34/34` with `ADI_WITH_PD=OFF`), `adi_render_queue_tests` (`579/579`), and `adi_ui_export_doors_tests` (offscreen, `9.39s`) all PASS.
+  - Code audit: `Session::buttonArmed` (`adi_daw/src/adi/engine/session.hpp:649`) cleanly isolates manual/stored arms from `selectionArmedTrack_` while preserving `Session::recordArmed` identically; both Simple (`ui_main.cpp:1298`) and Advanced (`ui_main.cpp:1038`) Export page checks route through `render::offlineAdmissionError(const engine::Session&, ...)`, which now calls `session.buttonArmed(track)`.
+  - **Not run:** macOS and Windows builds.
+- **For win:** review of `claude-work/f15-auto-arm` at `7d563649c`: **LAND** (0 conflicts vs `main` `0cccd2de4`, no findings; merged into `gemini/landing-27`).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/f18-drum-rack-bounce` at `840ff60d1` (`SC-697`, Job 10 F18)
 
 - **Verdict:** **LAND** (no findings).
