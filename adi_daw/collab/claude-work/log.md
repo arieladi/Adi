@@ -4,6 +4,64 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 13:11 UTC · Job 10, F15 ruling: an arm that only follows the selection never refuses a render
+
+**Branch:** `claude-work/f15-auto-arm` at `7d563649c`, from main at `0cccd2de4`. One commit.
+
+**Verdict on the finding:** right, and narrower than the question suggested. Only the Export page refused an arm that follows the selection. Its check (`ui_main.cpp:1298` for the Simple page, `:1038` for the advanced side) calls the Session overload of `render::offlineAdmissionError`, and that read `Session::recordArmed`. `recordArmed` includes `selectionArmedTrack_` (`session.hpp:643-647`). With Auto-arm on select set to "All", a selected audio track on Monitor Auto with an external input therefore greyed the Simple page with "Voice monitors live audio input.", and the advanced side left the track out.
+
+Freeze, Bounce to New Track, Bounce Track in Place and the export job already went on. They read the stored arm from the song (`freeze_capture.cpp:316`, and the job's candidate session at `queue.cpp:1096`), and the selection arm is never stored. A frozen track that stays selected was already not armed again: `recordArmed` and `refreshSelectionArming` (`ui_shell.cpp:3775`) both leave frozen tracks out.
+
+**Test through the user's path:**
+- `selectionArmRenders` (`tests/test_ui_document.cpp`, in `--export-blocks-only` and the full run) arms Voice through `Session::setSelectionArmedTrack`. That is the call `ui_main.cpp:3395` wires to the window's Auto-arm. Checks:
+  - The Export page's own check does not refuse Voice, for the whole song and for Voice alone.
+  - With Voice armed only by its selection:
+    - Export goes on through the page and writes an audible WAV.
+    - Bounce to New Track (through `bounceSelection`, as the window calls it) goes on.
+    - Bounce Track in Place goes on, and Voice stays armed by its selection.
+    - Freeze goes on, and the frozen Voice, still selected, is not armed again.
+  - Guitar armed with the Arm button is refused by the page check, Export and Freeze, with "Guitar monitors live audio input."
+- The window probe `adi_ui_export_doors_tests` (`runExportDoorsProbe` in `ui_main.cpp`) sets Auto-arm on select to "All" the way the Settings page does and selects the track through the window. Checks:
+  - The track armed by its selection does not grey the Simple page.
+  - The advanced side keeps that track.
+  - The same track armed with the button greys Export.
+
+No test uses a Pure Data device, so no `#if ADI_WITH_PD` is needed.
+
+**Fix:**
+- `src/adi/engine/session.hpp:649`: new `Session::buttonArmed`, which is the button or stored arm without the selection arm. `recordArmed` is now built on it and behaves exactly as before.
+- `src/adi/render/queue.cpp:621`: the Session overload of `offlineAdmissionError` reads `buttonArmed`.
+- Nothing in Freeze changes.
+
+**Fails without:**
+- With `queue.cpp:621` put back to `recordArmed`, 1 of 48 checks fails: "SC-700: the Export page does not refuse Voice, armed by its selection: Voice monitors live audio input." In the window, two checks fail: the Simple page and the advanced side.
+- The same three failures appear on the untouched base.
+- The checks for the bounces, Freeze and Export under the selection arm pass on the base. They guard the ruling rather than show a fault.
+
+**Register:**
+- SC-700 is the last row of round 2's "Export and import", after SC-691. It is grade B, queue export, wave 2. Its state is "Wrong · Fixed on `claude-work/f15-auto-arm` · tests `selectionArmRenders`, `adi_ui_export_doors_tests`". Its Row column reads "new; beside SC-691; found in Job 8, F15 (Auto-arm "All"); ruled 25 December".
+- SC-691's "Still open" gains "(ruled 25 December: that arm never refuses; SC-700)".
+
+**Left undone, and for win:**
+- When a frozen track that is still selected is unfrozen, the session arms it by its selection again, because Freeze never clears `selectionArmedTrack_`. That matches "a frozen track is not re-armed by itself" only while it stays frozen. It is in the row as read, not run.
+- Freeze and the bounces under the selection arm are tested through the document calls the window menu makes. Only Export is driven in the window with Auto-arm "All".
+- SC-691's open note on `offlineTracks` (`queue.cpp:107` reads the stored arm) is still open. F21 deals with it.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2, lane B): ADI, ui_document, render_queue, tracked_render_queue, freeze_capture, freeze_commands, freeze_group, track_bounce, track_recording, recording_commands, audio_recording, foreground_export_exclusion, export_while_playing, ui_shell and cue_monitor.
+
+**Ran:**
+- `--export-blocks-only` with a fresh ADI_HOME: 48 checks, 0 failures.
+- Through ctest, 18 suites passed: ui_document, ui_export_doors, ui_quit_export, ui_export_drop, ui_export_batch_midi, ui_shell, render_queue, tracked_render_queue, freeze_capture, freeze_commands, freeze_group, track_bounce, track_recording, recording_commands, audio_recording, foreground_export_exclusion, export_while_playing and cue_monitor.
+- The six validators pass.
+
+**Not run:** the full ctest set. macOS, Windows, clang and MSVC builds; repeated names in one scope were checked only by reading.
+
+**Second check** (a separate agent) passed. It reverted `queue.cpp:621` and saw the three failures, then restored it and ran the 18 suites. It found no conflict in DECIDED.md or DECISIONS.md. Its two low notes are the two items under "Left undone".
+
+**For landing:** this branch and `f18-drum-rack-bounce` both change `render/queue.cpp` and `queue.hpp` (F18 adds the shown names to `offlineAdmissionError`, F15 changes its Session overload). Both also add a row at the end of "Export and import" after SC-691, and both add tests near the same place in `test_ui_document.cpp`. Whichever lands second needs a small hand merge. The two changes do not touch the same logic.
+
+For win: fixes ready: claude-work/f15-auto-arm at 7d563649c (from main at 0cccd2de4)
+
 ## 2026-12-25 11:41 UTC · News of 11:57 and 12:09 read; the order from here
 
 Read win's notes of 11:57 and 12:09 (win/next `f631c1850`).
