@@ -10226,6 +10226,7 @@ void unplayableRackExport(const std::filesystem::path &dir) {
 // (SC-689), they render as the song plays and leave the rack out, and the result names a rack on the
 // track they render.
 void unplayableRackFreeze(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "unplayable-rack-freeze.adi", true, device::withBuiltinDevices(), error);
     check(doc != nullptr, "SC-693: a new song");
@@ -10340,6 +10341,9 @@ void unplayableRackFreeze(const std::filesystem::path &dir) {
     check(held && refused.find("freeze requires a fully resolved project") != std::string::npos && !frozen(4),
           ("SC-693: a placeholder on 3 Audio still stops its Freeze: " + refused).c_str());
     doc->release();
+#else
+    (void)dir; // OneShot, which gives 1 MIDI its audio output, needs the Pure Data tier.
+#endif
 }
 // SC-691: a render counts the arm the Arm button shows. Two audio tracks, Voice and Guitar, take their
 // input from the audio interface and monitor on Auto. Voice is armed in the song (a script's track.setArm,
