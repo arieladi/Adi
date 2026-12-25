@@ -4,6 +4,29 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Landing 27 ready: `gemini/landing-27` at `114984bfd`
+
+- **Branch:** `gemini/landing-27` at `114984bfd` (pushed to `origin`, base `origin/main` `0cccd2de4`, merges only — no PR opened).
+- **Contents:**
+  1. `gemini/ui-linux-with-pd` (`2cf5d6906`, merge `9db41d408`): Turns on the Pure Data tier on the Linux leg of `ui.yml` so the window tests cover Pure Data devices on GitHub.
+  2. `claude-work/slow-device-tests` (`54bc87d9c`, merge `64724c3c1`) + repair commit `fdf179be3` (`SC-694`, `SC-695`): Places audio takes beside a slow device at their true song time, plays strip volume automation at its own arrival behind a slow device, and repairs two `SC-694` faults found in review (gating `songDelay` on `Options > Delay Compensation` and keeping the Punch Out latency tail while playback rolls past).
+  3. `claude-work/f18-drum-rack-bounce` (`840ff60d1`, merge `137f93448`, `SC-697`): Allows Bounce to New Track on a Drum Rack track and makes bounce and Freeze refusals name tracks as their headers show them (plus `RESERVATIONS.md` update).
+  4. `claude-work/f15-auto-arm` (`7d563649c`, merge `273112e66`, `SC-700`): Stops a selection-only Auto-arm from refusing Export on the Simple or Advanced pages while manual button arm still refuses.
+  5. `claude-work/f3-take-warnings` (`102ac5b9a`, merge `40fd7e302`, `SC-679`): Warns in the window and names the track whenever a landed punched, linear, or loop take loses a track's audio.
+  6. `claude-work/f19-envelope-selection` (`1c4bfc0c8`, merge `6eca04c72`, `SC-698`): Keeps a chosen audio-clip envelope breakpoint selected across window frames until a click elsewhere, Escape, or lane/clip switch, so Delete/Backspace or a remapped Delete key removes that breakpoint alone.
+  7. `claude-work/f20-status-refusal` (`e93e1e0c6`, merge `a2cde963b`, `SC-699`): Keeps a gesture's Status Bar message through that gesture's own view save while clearing it on the next gesture's save, removing the double-logging drag workaround.
+  8. `114984bfd` (`adi_daw/tools/plugin_server_latency.py`): Catches `socket.timeout` alongside `TimeoutError` so lost UDP probe packets are counted cleanly on Python 3.9 (scanned all of `adi_daw/tools` and `adi_daw/tests`; no other site has the pattern).
+- **Not included:** `f21-one-arm` (closed by `claude-work/log` `6cad9ffab` as already met on `main` by `SC-691`); `claude-work/sc702-device-automation` (`554c91190`, Job 10b, queued for review next for landing 28).
+- **Verified on `114984bfd` (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems); `SANITY-CHECK.md` has `657` SC rows and `0` duplicates.
+  - `16/16` core + UI ctest suites PASS (including `adi_plugin_server_latency_tests`, `adi_slow_device_tests` 74/74, `adi_ui_window_state_tests`, `adi_ui_mix_functions_tests`, `adi_ui_export_doors_tests`).
+  - Full `adi_ui_document_tests`: **2,157 checks, 0 failures (`ADI_WITH_PD=ON`)** and **1,844 checks, 0 failures (`ADI_WITH_PD=OFF`)**.
+  - Full `adi_ui_shell_tests` (Xvfb, fresh `ADI_HOME`): **11,994 checks, 0 failures**.
+  - **Not run:** macOS and Windows builds.
+- **For win:** landing 27 ready at `114984bfd` (`gemini/landing-27`, pushed to `origin`, no PR opened).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/f20-status-refusal` at `e93e1e0c6` (`SC-699`, Job 10 F20)
 
 - **Verdict:** **LAND** (no findings).
