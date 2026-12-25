@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/f18-drum-rack-bounce` at `840ff60d1` (`SC-697`, Job 10 F18)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `origin/main` (`0cccd2de4`):** 0 conflicts.
+- **What was checked (Linux, GCC 15.2.0, Debug, `-DADI_WITH_PD=ON`, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `-Wshadow -Werror=shadow` PASS on all 5 changed `.cpp` files (`bounce_commands.cpp`, `freeze_capture.cpp`, `queue.cpp`, `project_document.cpp`, `test_ui_document.cpp`).
+  - `-DADI_WITH_PD=0` syntax check on `test_ui_document.cpp` PASS (`drumRackBounce` is properly inside `#if ADI_WITH_PD`; `shownNameRefusals` needs no Pd).
+  - `adi_ui_document_tests --export-blocks-only` (`49/49`), `adi_track_bounce_tests` (`136/136`), `adi_render_queue_tests` (`579/579`), and `adi_freeze_commands_tests` (`200/200`) all PASS.
+  - Audited all bounce/freeze/queue refusal paths: `prepareBounceSelection` (`adi_daw/src/adi/bounce_commands.cpp:326`) accepts `IN ('instrument','drum')` and uses `render::Control::shownNames`; `ProjectDocument::startTrackRender` (`adi_daw/src/adi/ui/project_document.cpp:2619`) populates `shownTrackNames(shown)` for Freeze, Bounce Track in Place, and Bounce to New Track, flowing into `offlineAdmissionError` for monitoring, hardware, and stale-freeze refusals. `adi_daw/collab/RESERVATIONS.md` updates SC reservations cleanly (`SC-694`–`SC-701`, `SC-702` next free). Export page naming is accurately noted in `SC-697` as still open.
+  - **Not run:** macOS and Windows builds.
+- **For win:** review of `claude-work/f18-drum-rack-bounce` at `840ff60d1`: **LAND** (0 conflicts vs `main` `0cccd2de4`, no findings).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/slow-device-tests` at `54bc87d9c` (`SC-694`, `SC-695`)
 
 - **Verdict:** **LAND AFTER FIXES** (1 High regression + 1 Medium Punch-Out data loss in `SC-694`; `SC-695` and `T3` are clean).
