@@ -16,7 +16,7 @@ struct FingerprintSpec {
 };
 struct Fingerprint {
     std::string hash;
-    std::string withoutVolumeHash;
+    std::string withoutVolumeHash; // without clip volume and Auto Fades
     Payload source;
     std::vector<std::int64_t> tracks, dependencies;
 };
@@ -25,8 +25,9 @@ struct Fingerprint {
 [[nodiscard]] Fingerprint fingerprint(Store &, const FingerprintSpec &);
 
 enum class CacheMatch { Current, VolumeStale, SourceChanged };
-// New captures with clip volume retain the original source hash without
-// clip volume alongside the captured device identities.
+// New captures with clip volume or Auto Fades retain the source hash without
+// them alongside the captured device identities. A change to them alone makes
+// the cache VolumeStale: kept, shown as stale, refused by offline renders.
 [[nodiscard]] Payload cacheIdentities(Payload devices, const Fingerprint &);
 [[nodiscard]] Payload cachedDeviceIdentities(const Payload &render);
 [[nodiscard]] CacheMatch cacheMatch(const Payload &render, const Fingerprint &);

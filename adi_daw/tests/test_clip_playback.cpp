@@ -2596,11 +2596,13 @@ void automaticFades() {
     const auto originalFingerprint = freeze::fingerprint(*f.store, source).hash;
     AutoFadeSettings project;
     project.crossfade = true;
-    check(journal.commit(setAutoFades({}, project)).ok, "enable the project's playback-only crossfade");
+    check(journal.commit(setAutoFades({}, project)).ok, "enable the project's crossfade");
+    check(freeze::fingerprint(*f.store, source).hash != originalFingerprint,
+          "F11: Auto Fades are rendered, so a frozen track's fingerprint follows the settings it inherits");
     check(journal.commit(setAutoFades(1, AutoFadeSettings{})).ok &&
               !readAutoFades(*f.store).forTrack(1).enabled(), "an explicit Off track overrides project settings");
     check(freeze::fingerprint(*f.store, source).hash == originalFingerprint,
-          "live Auto Fades settings leave the offline freeze fingerprint unchanged");
+          "F11: Auto Fades that fade nothing leave the freeze fingerprint as without them");
     check(history.undo().ok && readAutoFades(*f.store).forTrack(1) == project && history.redo().ok &&
               !readAutoFades(*f.store).forTrack(1).enabled(), "Undo and Redo keep absence distinct from an Off override");
     check(journal.commit(setAutoFades(1, {})).ok && readAutoFades(*f.store).forTrack(1) == project,
@@ -2628,8 +2630,9 @@ void automaticFades() {
     std::array<float, 1600> left{}, right{};
     float *output[]{left.data(), right.data()};
     offline.process({output, nullptr, 2, 0, 1600, 0});
-    check(left[400] == 1.0f && left[499] == 1.0f && left[599] == 1.0f,
-          "offline rendering leaves the overlap unmixed by Auto Fades");
+    const auto half = [&](std::size_t i) { return std::abs(left[i] - 0.5f) < 1e-6f; };
+    check(half(399) && half(400) && left[499] > 0.70f && left[499] < 0.71f && half(599) && half(600),
+          "F11: offline rendering crosses the overlap as playback does");
 
     project.fadeIn = project.fadeOut = true;
     project.law = AutoFadeLaw::EqualGain;

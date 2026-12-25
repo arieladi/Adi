@@ -2546,7 +2546,7 @@ std::shared_ptr<ClipPlayback> Session::pollExternalSources(const std::shared_ptr
                 const auto& format = timing->spec;
                 job.clips = std::make_shared<ClipPlayback>(project, transport_, format.sampleRate,
                     format.channels, format.maxFrames, format.progressiveDecoder, false,
-                    ClipPlayback::WarpPlayback::Streaming, format.performanceState && !format.offline && !format.exporting);
+                    ClipPlayback::WarpPlayback::Streaming, true);
                 for (const auto track : monitored) job.clips->useMonitoredInput(track);
             }
             if (const auto* failure = primeExternalSources(*job.clips, *timing, tick, follow,
@@ -2605,7 +2605,7 @@ bool Session::rebuild() {
         } else {
             nextClips = std::make_shared<ClipPlayback>(clipProject_, transport_, spec_.sampleRate,
                 spec_.channels, spec_.maxFrames, spec_.progressiveDecoder, spec_.synchronousClipReads,
-                ClipPlayback::WarpPlayback::Streaming, spec_.performanceState && !spec_.offline && !spec_.exporting);
+                ClipPlayback::WarpPlayback::Streaming, true); // Auto Fades in playback and every render
         }
         prepareInputMonitors(*timing, model_, *nextClips);
         prepareLaunchAudio(*timing, model_, *nextClips);
