@@ -6,6 +6,8 @@
 // same song without the device: a switched-off device keeps its delay (ADR-0203 d4).
 //
 // T1: a take beside a slow device on another track lies where the same take lies without it.
+// T2: a step in a track's volume curve acts on the sample at which its beat leaves Main, when the
+//     track's own device is slow: not earlier by the device's delay.
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/media/media_ops.hpp"
@@ -14,6 +16,7 @@
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/ui/audio_drop.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/ui/project_document.hpp"
 #include "juce/device_core.hpp"
 #include "temp_directory.hpp"
@@ -241,9 +244,131 @@ void takeBesideSlowDevice(const fs::path &folder, std::int32_t frames) {
     }
 }
 
+// The window's Play (transport.play, then Locate and Play through the mailbox), and `frames` of Main
+// from the first rolling block on, both channels.
+struct Heard {
+    std::vector<float> left, right;
+};
+Heard playFromStart(ui::ProjectDocument &doc, device::DeviceCore &driver, std::int32_t frames, std::int64_t length) {
+    OpRequest request;
+    request.opType = "transport.play";
+    request.payload = Payload::object();
+    require(doc.ops().submit(std::move(request)).ok, "transport.play");
+    require(doc.mailbox().post(ui::TransportMailbox::Command::Locate, 0) &&
+                doc.mailbox().post(ui::TransportMailbox::Command::Play),
+            "post Locate and Play");
+    Heard heard;
+    heard.left.reserve(static_cast<std::size_t>(length + frames));
+    heard.right.reserve(static_cast<std::size_t>(length + frames));
+    std::vector<float> left(static_cast<std::size_t>(frames)), right(static_cast<std::size_t>(frames));
+    auto &transport = doc.session().transport();
+    for (int waited = 0; static_cast<std::int64_t>(heard.left.size()) < length; ++waited) {
+        require(waited < 20000, "the song never started playing");
+        if (auto *clips = doc.session().clips()) (void)clips->prime(std::chrono::seconds(5));
+        float *out[]{left.data(), right.data()};
+        driver.process(out, 2, nullptr, 0, frames, engine::OutputChannelMap{3});
+        if (heard.left.empty() && !transport.playing()) continue;
+        heard.left.insert(heard.left.end(), left.begin(), left.end());
+        heard.right.insert(heard.right.end(), right.begin(), right.end());
+    }
+    return heard;
+}
+
+// The first index of `audio` whose size is over `threshold`, or -1.
+std::int64_t firstOver(const std::vector<float> &audio, float threshold) {
+    for (std::size_t i = 0; i < audio.size(); ++i)
+        if (std::abs(audio[i]) > threshold) return static_cast<std::int64_t>(i);
+    return -1;
+}
+
+// T2. Track 4 plays a steady level through its own slow device, panned hard left. Its volume curve,
+// drawn as Automation Mode draws it, is silence up to beat 5 and 0 dB from beat 5 on: a step, two
+// breakpoints at the same time. Track 5 plays an impulse exactly at beat 5, with no device, panned
+// hard right: it leaves Main where beat 5 leaves Main, the song's delay after the transport. The
+// step must open track 4 there too. The strip reads its curve on a grid of 32 frames counted from
+// each callback (StripNode::kControlFrames), so the first sound of track 4 may follow the impulse by
+// up to 31 frames, never come before it. The same song without the device is the reference.
+void volumeStepOnSlowTrack(const fs::path &folder, std::int32_t frames) {
+    constexpr std::int64_t beat5 = 4 * kBeat;            // 2.1.1: sample 96000
+    constexpr std::int64_t beat5Ticks = 4 * textproj::kPPQ;
+    const auto block = std::to_string(frames);
+    const auto steady = folder / "steady.wav";
+    {
+        audio::WavWriter writer(steady, kRate, 1, audio::WavFormat::Float32);
+        std::vector<float> samples(static_cast<std::size_t>(4 * kBar), .1f);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto beat = writeImpulse(folder, "beat5.wav", 4 * kBar, beat5);
+    const auto heardStep = [&](bool slow) {
+        const auto label = std::string("T2 volume step, blocks of ") + block +
+                           (slow ? ", slow device on the track" : ", no slow device");
+        auto doc = openSong(folder / ((slow ? "slow-volume-" : "plain-volume-") + block + ".adi"));
+        require(!readTransportSettings(doc->store()).metronome, label + ": the metronome is off");
+        if (slow) loadSlowDevice(*doc, 4);
+        dropFile(*doc, steady, 4, 0);
+        dropFile(*doc, beat, 5, 0);
+        require(edit(*doc, "mixer.setPan", {{"id", 4}, {"pan", -1.0}}) &&
+                    edit(*doc, "mixer.setPan", {{"id", 5}, {"pan", 1.0}}),
+                label + ": pan track 4 left and track 5 right");
+        // AdiRootComponent::addAutomationPoint: the next free lane and data ids, point 1; one
+        // Add Breakpoint batch for each click.
+        const std::array<std::pair<std::int64_t, double>, 3> points{
+            {{0, ui::kAutomationSilenceDb}, {beat5Ticks, ui::kAutomationSilenceDb}, {beat5Ticks, 0.0}}};
+        for (const auto &[tick, db] : points) {
+            const auto snap = doc->view().current();
+            const auto *track = snap->findTrack(4);
+            ui::AutomationIds ids;
+            ids.lane = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_lanes").getInt64();
+            ids.data = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_data").getInt64();
+            ids.point = 1;
+            require(track != nullptr, label + ": track 4");
+            auto ops = ui::addAutomationPoint(ui::trackEnvelope(*snap, 4), 4, "volume", tick, db, track->volumeDb, ids);
+            require(!ops.empty() && doc->ops().submit(std::move(ops)).ok && doc->synchronise(),
+                    label + ": add a breakpoint");
+        }
+        {
+            const auto snap = doc->view().current();
+            const auto env = ui::trackEnvelope(*snap, 4);
+            require(env.data != nullptr && env.data->points.size() == 3, label + ": the curve has three breakpoints");
+            const auto before = ui::envelopeValue(*env.data, beat5Ticks - 1);
+            const auto at = ui::envelopeValue(*env.data, beat5Ticks);
+            require(before && at && *before <= ui::kAutomationSilenceDb + 1e-9 && std::abs(*at) < 1e-9,
+                    label + ": the curve steps from silence to 0 dB at beat 5");
+        }
+
+        device::DeviceCore driver;
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open the software device");
+        const auto latency = graphLatency(*doc);
+        check(latency == (slow ? kSlow : 0), label + ": the song's delay is " + std::to_string(latency) + " samples");
+        const auto heard = playFromStart(*doc, driver, frames, beat5 + 2 * kSlow);
+        check(driver.oversizeRefusals() == 0, label + ": every block was taken");
+        driver.close();
+        const auto impulse = firstOver(heard.right, .25f);
+        const auto opened = firstOver(heard.left, 1e-5f);
+        require(impulse >= 0, label + ": Main holds track 5's impulse");
+        require(opened >= 0, label + ": Main holds track 4 after the step");
+        std::printf("T2 blocks of %d, %s: beat 5 leaves Main at %lld; track 4 is first heard at %lld (%+lld)\n", frames,
+                    slow ? "slow device on track 4" : "no slow device", static_cast<long long>(impulse),
+                    static_cast<long long>(opened), static_cast<long long>(opened - impulse));
+        check(impulse == beat5 + (slow ? kSlow : 0),
+              label + ": beat 5 leaves Main the song's delay after the transport, at " + std::to_string(impulse));
+        return std::make_pair(impulse, opened);
+    };
+    for (const bool slow : {false, true}) {
+        const auto [impulse, opened] = heardStep(slow);
+        const auto where = std::string(slow ? "with a slow device on the track" : "without a slow device");
+        check(opened - impulse >= 0 && opened - impulse < 32,
+              "T2: " + where + " a volume step at beat 5 (blocks of " + block +
+                  ") acts where beat 5 leaves Main, within the 32-frame control grid: " +
+                  std::to_string(opened - impulse) + " samples from it");
+    }
+}
+
 void runAll(const fs::path &folder, std::string_view only) {
     for (const auto frames : kBlocks) {
         if (only.empty() || only == "T1") takeBesideSlowDevice(folder, frames);
+        if (only.empty() || only == "T2") volumeStepOnSlowTrack(folder, frames);
     }
 }
 } // namespace

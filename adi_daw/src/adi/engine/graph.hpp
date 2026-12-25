@@ -199,6 +199,10 @@ struct NodeIo {
     // Physical input arrival from this callback's latency plan, including
     // when alignment is off. Subtract two arrivals to time a branch-local cue.
     std::int32_t inputArrival = 0;
+    // The same arrival as the graph aligns it: 0 when alignment is off. The audio handed to this
+    // node is this far behind the transport, so a lane read on the transport is read this far
+    // back, as device automation is (ADR-0091 d3, SC-695).
+    std::int32_t alignedArrival = 0;
 
     /// This call is at full width: `out64` is the buffer to write.
     [[nodiscard]] bool wide() const noexcept { return out64 != nullptr; }
