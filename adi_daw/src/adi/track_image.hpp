@@ -19,8 +19,9 @@ Payload captureTrackForCopy(SQLite::Database &, std::int64_t);
 // Re-key a captured track and its owned rows for an ordinary track.create op.
 // All referenced pooled assets belong to the same project. The source may have
 // been cut since capture, so new identities also skip every captured identity.
+// Several copies made for one batch share `ids`, so no two take the same identity.
 Payload copyTrackContents(SQLite::Database &, const Payload &capture, std::int64_t parent, std::int64_t index,
-                          std::int64_t retainedDeviceId = 0);
+                          std::int64_t retainedDeviceId = 0, RowIds *ids = nullptr);
 struct ClipDropTrack {
     Payload contents;
     std::int64_t id = 0, clip = 0;

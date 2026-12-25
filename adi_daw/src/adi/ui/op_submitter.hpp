@@ -187,6 +187,7 @@ public:
     }
 
     void prepareProjectUndo(std::function<bool(std::string&)> prepare) { prepareUndo_ = std::move(prepare); }
+    void prepareProjectRedo(std::function<bool(std::string&)> prepare) { prepareRedo_ = std::move(prepare); }
 
     /// Runs before a batch that takes a device out of its place is written, whoever sends it: a control still
     /// held on a device lands first. Undo then brings the device back as it was heard, and no gesture stays open
@@ -195,6 +196,8 @@ public:
 
     History::Result redo() {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareRedo_ && !prepareRedo_(refused.error)) return refused;
         auto r = History(store_).redo();
         if (r.ok) view_.refresh(store_, overrides());
         return r;
@@ -504,7 +507,7 @@ private:
     Actor actor_;
     std::string actorDetail_;
     std::string root_;
-    std::function<bool(std::string&)> prepareUndo_;
+    std::function<bool(std::string&)> prepareUndo_, prepareRedo_;
     std::function<bool(std::string&)> landHeld_;
     std::function<bool(std::int64_t)> allowUndo_;
     const std::set<std::int64_t>* overridden_ = nullptr;

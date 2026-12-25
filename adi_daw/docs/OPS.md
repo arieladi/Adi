@@ -718,7 +718,8 @@ Delete captures full native rows, opaque children and external alias links.
 or track scope. Omit `track` for the project and omit `settings` to clear the row.
 An absent track inherits the project. An absent project row leaves all three
 switches off. The op captures the previous row for Undo. Its automatic gains
-are computed at playback without changing any clip's stored fades or render.
+are applied in playback and every render, without changing any clip's stored
+fades. A frozen audio track that uses them shows stale until it is frozen again.
 
 The arranger.splice op applies arrangement-only captured row deltas; its inverse
 swaps them. Project changes are limited to length_ticks. Before-image mismatch,

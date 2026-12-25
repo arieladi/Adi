@@ -71,6 +71,18 @@ public:
         }
     }
 
+    // SC-686: an instrument that comes back by Undo, or moves to another track,
+    // was handed these notes where nothing will release them any more. A note
+    // whose off is already on its way to the node is left to that off.
+    template<class Releasing>
+    void releaseAll(EventList& events, Releasing releasing) const noexcept {
+        for (std::int32_t i = 0; i < count_; ++i) {
+            const auto k = static_cast<std::size_t>(i);
+            if (!releasing(ids_[k], keys_[k]))
+                events.push({0, EventType::NoteOff, channels_[k], keys_[k], ids_[k], owners_[k], 0.});
+        }
+    }
+
     // A quiescent driver releases all instruments when the audio device closes.
     void clear() noexcept {
         count_ = untracked_ = 0;

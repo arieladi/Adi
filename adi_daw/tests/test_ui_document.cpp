@@ -2843,6 +2843,144 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
     }
 }
 
+// SC-686 (F10): an instrument sounds only what it is still handed. One that comes back by Undo
+// after a Hot-Swap or a delete, or that is dragged to another track, while a clip's chord sounds
+// must not drone. The instrument here sounds a constant level while it holds any note.
+class HeldKeys final : public SurfaceKnobs {
+  public:
+    HeldKeys() : SurfaceKnobs(0, engine::EventFlow::Consume) {}
+    std::int64_t tailSamples() const noexcept override { return 0; }
+    void process(const engine::NodeIo &io) noexcept override {
+        for (const auto &e : io.events) {
+            if (e.type == engine::EventType::NoteOn) {
+                if (count_ < static_cast<int>(ids_.size()))
+                    ids_[static_cast<std::size_t>(count_++)] = e.noteId;
+            } else if (e.type == engine::EventType::NoteOff) {
+                for (int i = 0; i < count_; ++i)
+                    if (ids_[static_cast<std::size_t>(i)] == e.noteId) {
+                        ids_[static_cast<std::size_t>(i)] = ids_[static_cast<std::size_t>(--count_)];
+                        break;
+                    }
+            } else if (e.type == engine::EventType::Controller && (e.paramId == 120 || e.paramId == 123)) {
+                count_ = 0;
+            }
+        }
+        held.store(count_);
+        const float level = count_ > 0 ? .25f : 0.f;
+        for (std::int32_t c = 0; c < io.channels; ++c)
+            if (io.out && io.out[c])
+                std::fill_n(io.out[c], io.frames, level);
+    }
+    std::atomic<int> held{0};
+  private:
+    std::array<std::uint64_t, 16> ids_{};
+    int count_ = 0;
+};
+
+void hangingNotes(const std::filesystem::path &dir) {
+    enum class Kind { HotSwap, Remove, Move };
+    constexpr std::array<std::pair<Kind, const char *>, 3> cases{{
+        {Kind::HotSwap, "hot-swap"}, {Kind::Remove, "delete"}, {Kind::Move, "move"}}};
+    for (const auto &[kind, name] : cases) {
+        const auto loader = [](const engine::DeviceRequest &request, std::string &)
+            -> std::unique_ptr<device::DeviceInstance> {
+            return request.ref && (request.ref->uid == "test.held-keys" || request.ref->uid == "test.held-keys-2")
+                ? std::make_unique<HeldKeys>() : nullptr;
+        };
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / (std::string("hanging-") + name + ".adi"), true, loader, error);
+        check(doc != nullptr, "SC-686: open a new song");
+        if (!doc)
+            continue;
+        doc->session().graph().setFadeFrames(0);
+        doc->prepare(48000, 64);
+        rows::PluginRef synth;
+        synth.format = "clap";
+        synth.uid = "test.held-keys";
+        synth.name = "Held synth";
+        synth.subtype = "instrument";
+        std::vector<OpRequest> clip(3);
+        clip[0].opType = "clip.create";
+        clip[0].payload = {{"id", 1}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+        for (int note = 1; note <= 2; ++note) {
+            clip[static_cast<std::size_t>(note)].opType = "note.insert";
+            clip[static_cast<std::size_t>(note)].payload = {{"clip", 1}, {"note", note}, {"start", 0},
+                {"dur", textproj::kPPQ / 4}, {"key", 56 + 4 * note}, {"vel", 100}};
+        }
+        const bool made = doc->loadPlugin(synth, 2) && doc->ops().submit(std::move(clip)).ok && doc->synchronise();
+        check(made, "SC-686: a MIDI clip with a chord and an instrument on its track");
+        if (!made)
+            continue;
+        const auto publication = doc->parameterFeed().current();
+        const auto panel = publication ? std::find_if(publication->begin(), publication->end(),
+                                                      [](const auto &entry) { return entry.track == 2; })
+                                       : decltype(publication->end()){};
+        auto *instrument = dynamic_cast<HeldKeys *>(publication && panel != publication->end()
+                                                         ? doc->session().instanceFor(panel->id) : nullptr);
+        check(instrument != nullptr, "SC-686: the instrument is live");
+        if (!instrument)
+            continue;
+        const auto target = *panel;
+        std::array<float, 64> left{}, right{};
+        float *outputs[]{left.data(), right.data()};
+        std::int64_t stream = 0;
+        const auto play = [&](int blocks) {
+            float peak = 0;
+            for (int block = 0; block < blocks; ++block) {
+                engine::AudioIo io;
+                io.out = outputs;
+                io.numOut = 2;
+                io.frames = 64;
+                io.streamTimeSamples = stream;
+                doc->process(io);
+                stream += 64;
+                for (const float sample : left)
+                    peak = std::max(peak, std::abs(sample));
+            }
+            return peak;
+        };
+        doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        doc->mailbox().post(ui::TransportMailbox::Command::Play);
+        check(play(20) > .01f && instrument->held.load() == 2, "SC-686: the chord sounds");
+        const std::string label = std::string("SC-686: ") + name;
+        if (kind == Kind::Move) {
+            check(doc->moveDevice(target, 3, {}) && doc->session().instanceFor(target.id) == instrument,
+                  (label + ": the sounding instrument moves to the other MIDI track").c_str());
+            play(2);
+            check(instrument->held.load() == 0, (label + ": the moved instrument lets the chord go at once").c_str());
+            // The chord's end, then Stop. Before the fix the moved instrument still droned here.
+            const float after = play(150);
+            doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+            const float stopped = play(4);
+            check(instrument->held.load() == 0 && after < 1e-6f && stopped < 1e-6f,
+                  (label + ": nothing drones on the new track, before or after Stop").c_str());
+        } else {
+            bool edited = false;
+            if (kind == Kind::HotSwap) {
+                auto replacement = synth;
+                replacement.uid = "test.held-keys-2";
+                replacement.name = "Other synth";
+                const auto swapped = doc->hotSwapPlugin(target, replacement);
+                edited = swapped != 0 && swapped != target.id;
+            } else {
+                edited = doc->deviceAction("device.remove", {{"id", target.id}});
+            }
+            check(edited, (label + ": the sounding instrument leaves the track").c_str());
+            // The chord ends while the instrument is out of the song. Then Undo brings it back.
+            play(150);
+            check(doc->ops().undo().ok && doc->synchronise() &&
+                      doc->session().instanceFor(target.id) == instrument,
+                  (label + ": Undo brings back the same instrument").c_str());
+            const float revived = play(4);
+            check(instrument->held.load() == 0 && revived < 1e-6f,
+                  (label + ": the instrument that comes back does not sound the old chord").c_str());
+            doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+            check(play(4) < 1e-6f && instrument->held.load() == 0, (label + ": and Stop finds it silent").c_str());
+        }
+        doc->release();
+    }
+}
+
 void pluginWindowStateUndo(const std::filesystem::path &dir) {
     const auto loader = [](const engine::DeviceRequest &request, std::string &)
         -> std::unique_ptr<device::DeviceInstance> {
@@ -8886,6 +9024,11 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
               landed->message.find("compensated punch range") != std::string::npos && !capture.empty() &&
               landed->message.find(media::pathUtf8(capture)) != std::string::npos,
           "preserve the placeable tracks and report the rejected audio's full directory");
+    if (!keepSecondAudio)
+        check(landed && landed->warns() &&
+                  landed->message.find("Audio stayed in the recording folder because no audio remains within the "
+                                       "compensated punch range") != std::string::npos,
+              "SC-679: audio outside its punch range with the MIDI kept still warns, so the window shows it");
     auto &db = doc->store().db();
     check(db.execAndGet("SELECT count(*) FROM media_files").getInt() == (keepSecondAudio ? 1 : 0) &&
               db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4").getInt() == 0,
@@ -10076,6 +10219,225 @@ void unplayableRackExport(const std::filesystem::path &dir) {
     doc->release();
 }
 
+// SC-693: Freeze and the bounces beside a rack that cannot play yet, as the window starts them. Freeze
+// Track and Bounce Track in Place call the document's freezeTrack and bounceTrackInPlace; Bounce to New
+// Track, from the track menu or the command, calls bounceSelection with the selected range
+// (AdiRootComponent::renderTrack). The window says the status the document gives back. As the export does
+// (SC-689), they render as the song plays and leave the rack out, and the result names a rack on the
+// track they render.
+void unplayableRackFreeze(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "unplayable-rack-freeze.adi", true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-693: a new song");
+    if (!doc)
+        return;
+    const auto wav = dir / "freeze-loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    bool placed = doc->prepareImport(media::pathUtf8(wav), 1, import);
+    if (placed) {
+        auto drop = ui::dropAudio(*doc->view().current(), 4, 0, "Loud", import);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise();
+    }
+    auto &db = doc->store().db();
+    const auto clip = db.execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM clips").getInt64();
+    std::vector<OpRequest> notes(2);
+    notes[0].opType = "clip.create";
+    notes[0].payload = {{"id", clip}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    notes[1].opType = "note.insert";
+    notes[1].payload = {{"clip", clip}, {"note", 1}, {"start", 0}, {"dur", textproj::kWhole / 2}, {"key", 36}};
+    std::vector<OpRequest> second(notes);
+    second[0].payload["id"] = second[1].payload["clip"] = clip + 1;
+    second[0].payload["track"] = 3;
+    placed = placed && doc->ops().submit(std::move(notes)).ok && doc->ops().submit(std::move(second)).ok &&
+             doc->synchronise();
+    // Racks the Browser offered before SC-689, as a song made then holds them. 1 MIDI also has an
+    // instrument, so the selection bounce has an audio output. A Drum Rack replaces an instrument, so 2
+    // MIDI has the rack alone.
+    const bool racks = doc->insertBuiltin("org.adidaw.builtin.oneshot", 2, std::nullopt) &&
+                       doc->insertBuiltin("org.adidaw.rack.midi-effect", 2, std::nullopt) &&
+                       doc->insertBuiltin("org.adidaw.rack.drum", 3, std::nullopt);
+    check(placed && racks && !db.tableExists("rack_drum_chains"),
+          "SC-693: a clip on 3 Audio, OneShot and a MIDI Effect Rack on 1 MIDI, an empty Drum Rack on 2 MIDI, "
+          "a MIDI clip on each MIDI track");
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto frozen = [&](std::int64_t track) {
+        return db.execAndGet("SELECT frozen FROM tracks WHERE id=" + std::to_string(track)).getInt() == 1;
+    };
+    const auto trackCount = [&] { return db.execAndGet("SELECT count(*) FROM tracks").getInt(); };
+    // Bounce to New Track of the whole range of one track, as renderTrack asks it; then Undo, so the
+    // source clips play again for the steps below.
+    const auto bounceNew = [&](std::int64_t track) {
+        const auto before = trackCount();
+        const bool started = doc->bounceSelection({{track}, {1, 0}, {1, 1000000000}}, {});
+        auto said = started ? finish() : doc->error();
+        if (started && trackCount() != before + 1)
+            said += " (no new track)";
+        if (started && !(doc->ops().undo().ok && doc->synchronise() && trackCount() == before))
+            said += " (Undo did not remove the new track)";
+        return said;
+    };
+    const auto audioBounced = bounceNew(4);
+    check(audioBounced == "Bounce to New Track complete.",
+          ("SC-693: Bounce to New Track of 3 Audio goes on beside the racks, and names neither: " + audioBounced).c_str());
+    const auto bounced = bounceNew(2);
+    check(bounced == "Bounce to New Track complete. \"MIDI Effect Rack\" cannot play yet and is left out, as it is in playback.",
+          ("SC-693: Bounce to New Track of 1 MIDI renders as it plays and names its rack: " + bounced).c_str());
+    const bool freezing = doc->freezeTrack(4);
+    const auto audioFrozen = freezing ? finish() : doc->error();
+    check(freezing && audioFrozen == "Freeze Track complete." && frozen(4),
+          ("SC-693: Freeze of 3 Audio goes on beside the racks, and names neither: " + audioFrozen).c_str());
+    // 2 MIDI plays its clip with no instrument, and Freeze refuses that as on a MIDI track with no devices.
+    const bool forwarding = doc->freezeTrack(3);
+    const auto forwarded = forwarding ? finish() : doc->error();
+    check(forwarded == "Freeze Track failed. freeze cannot discard a forwarded MIDI stream; add its instrument to the track",
+          ("SC-693: Freeze of 2 MIDI with a clip and no instrument refuses as without the rack: " + forwarded).c_str());
+    OpRequest mute;
+    mute.opType = "clip.setMute";
+    mute.payload = {{"id", clip + 1}, {"muted", true}};
+    mute.label = "Mute Clip";
+    const bool muted = doc->ops().submit(mute).ok && doc->synchronise();
+    const bool freezingRack = muted && doc->freezeTrack(3);
+    const auto rackFrozen = freezingRack ? finish() : doc->error();
+    check(freezingRack &&
+              rackFrozen == "Freeze Track complete. \"Drum Rack\" cannot play yet and is left out, as it is in playback." &&
+              frozen(3),
+          ("SC-693: Freeze of 2 MIDI with its clip muted renders as it plays and names its rack: " + rackFrozen).c_str());
+    const bool inPlace = doc->bounceTrackInPlace(2);
+    const auto placedBack = inPlace ? finish() : doc->error();
+    check(inPlace && placedBack == "Bounce Track in Place complete. \"MIDI Effect Rack\" cannot play yet and is left out, as it is in playback.",
+          ("SC-693: Bounce Track in Place of 1 MIDI renders as it plays and names its rack: " + placedBack).c_str());
+    // A placeholder still refuses, as before.
+    const auto next = [&](const char *table) {
+        return db.execAndGet(std::string("SELECT COALESCE(MAX(id),0)+1 FROM ") + table).getInt64();
+    };
+    const auto ref = next("plugin_refs"), chain = next("device_chains"), device = next("devices");
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(" + std::to_string(ref) +
+            ",'clap','test.unavailable','Unavailable')");
+    std::vector<OpRequest> missing(2);
+    missing[0].opType = "chain.create";
+    missing[0].payload = {{"id", chain}, {"track", 4}, {"ord", 0}, {"name", "Devices"}};
+    missing[1].opType = "device.insert";
+    missing[1].payload = {{"id", device}, {"chain", chain}, {"ord", 0}, {"ref", ref}, {"name", "Unavailable"},
+                          {"latency", 0}};
+    const bool held = doc->unfreezeTrack(4) && doc->ops().submit(std::move(missing)).ok && doc->synchronise() &&
+                      doc->session().stats().placeholders == 1;
+    const bool refreezing = doc->freezeTrack(4);
+    const auto refused = refreezing ? finish() : doc->error();
+    check(held && refused.find("freeze requires a fully resolved project") != std::string::npos && !frozen(4),
+          ("SC-693: a placeholder on 3 Audio still stops its Freeze: " + refused).c_str());
+    doc->release();
+#else
+    (void)dir; // OneShot, which gives 1 MIDI its audio output, needs the Pure Data tier.
+#endif
+}
+// SC-691: a render counts the arm the Arm button shows. Two audio tracks, Voice and Guitar, take their
+// input from the audio interface and monitor on Auto. Voice is armed in the song (a script's track.setArm,
+// or a song saved that way) and the Arm button clicks it off: Export, Bounce to New Track and Freeze go on.
+// Guitar is armed only with the button: playback hears its live input and a render cannot, so Export and
+// Freeze refuse with its name.
+void shownArmRenders(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "shown-arm.adi", true, {}, error);
+    check(doc != nullptr, "SC-691: a new song");
+    if (!doc)
+        return;
+    constexpr std::int64_t stored = 4, button = 5; // Voice, Guitar
+    auto &db = doc->store().db();
+    const auto wav = dir / "arm-loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto edit = [&](std::string type, Payload payload) {
+        OpRequest request;
+        request.opType = std::move(type);
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok && doc->synchronise();
+    };
+    bool placed = true;
+    for (const auto track : {stored, button}) {
+        ui::AudioImport import;
+        placed = placed && doc->prepareImport(media::pathUtf8(wav), 1, import);
+        if (!placed)
+            break;
+        auto drop = ui::dropAudio(*doc->view().current(), track, 0, "Loud", import);
+        auto monitor = ui::setMonitor(doc->view().current()->tracks, doc->recordStates(), track, {track},
+                                      ui::Monitor::Auto);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise() &&
+                 edit("track.rename", {{"id", track}, {"name", track == stored ? "Voice" : "Guitar"}}) &&
+                 edit("track.setInput", {{"id", track}, {"input", "ext:mono:1"}}) && monitor.refusal.empty() &&
+                 doc->ops().submit(std::move(monitor.ops)).ok && doc->synchronise();
+    }
+    placed = placed && edit("track.setArm", {{"id", stored}, {"armed", true}}) &&
+             doc->recordStates().at(stored).armed && !doc->recordStates().at(button).armed;
+    check(placed, "SC-691: a clip on Voice and Guitar, both on Monitor Auto, Voice armed in the song");
+    if (!placed)
+        return;
+    const auto click = [&](std::int64_t track) {
+        auto arm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), track, {track}, true, false);
+        return arm.refusal.empty() && doc->ops().submit(std::move(arm.ops)).ok && doc->synchronise();
+    };
+    check(click(stored) && !doc->recordStates().at(stored).armed &&
+              db.execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 1,
+          "SC-691: the Arm button clicks Voice off; the song still stores it armed");
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto exported = exportThroughPage(*doc, dir, "shown arm export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "shown arm export.wav"),
+          ("SC-691: Export goes on with Voice's Arm button off: " + exported.error).c_str());
+    const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+    const bool bouncing = doc->bounceTrackToNewTrack(stored);
+    const auto bounced = bouncing ? finish() : doc->error();
+    check(bouncing && bounced == "Bounce to New Track complete." &&
+              db.execAndGet("SELECT count(*) FROM tracks").getInt() == tracks + 1,
+          ("SC-691: Bounce to New Track goes on with Voice's Arm button off: " + bounced).c_str());
+
+    check(click(button) && doc->recordStates().at(button).armed && !doc->recordStates().at(stored).armed &&
+              db.execAndGet("SELECT record_armed FROM tracks WHERE id=5").getInt() == 0,
+          "SC-691: the Arm button arms Guitar; the song stores it unarmed");
+    const auto names = [](const std::string &message) {
+        return message.find("Guitar monitors live audio input.") != std::string::npos &&
+               message.find("Voice") == std::string::npos;
+    };
+    const auto refused = exportThroughPage(*doc, dir, "button arm export");
+    check(refused.state != render::JobState::Completed && names(refused.error),
+          ("SC-691: Export refuses Guitar, armed with the button: " + refused.error).c_str());
+    const bool freezingButton = doc->freezeTrack(button);
+    const auto frozenButton = freezingButton ? finish() : doc->error();
+    check(names(frozenButton) && db.execAndGet("SELECT frozen FROM tracks WHERE id=5").getInt() == 0,
+          ("SC-691: Freeze refuses Guitar, armed with the button: " + frozenButton).c_str());
+    check(click(button) && !doc->recordStates().at(button).armed, "SC-691: the Arm button clicks Guitar off");
+    const bool freezing = doc->freezeTrack(stored);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
+          ("SC-691: Freeze goes on with Voice's Arm button off: " + frozen).c_str());
+    doc->release();
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -10324,10 +10686,97 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
         check(doc->mailbox().playing() && !doc->bounceTrackInPlace(2) &&
                   doc->error().find("playback") != std::string::npos && doc->view().current()->findTrack(2)->frozen,
               "Bounce in Place applies the stopped-transport rule even when it reuses frozen audio");
+        // SC-684 (F8). The engine keeps the frozen tracks it plays until Stop. Unfreeze, Delete Track
+        // on a frozen track, and an Undo or Redo that freezes or unfreezes are refused before the
+        // commit, with one sentence, and the next edit is still heard.
+        const auto stillFrozen = [&] {
+            const auto shown = doc->view().current();
+            const auto *node = shown ? shown->findTrack(2) : nullptr;
+            return node && node->frozen &&
+                   db.execAndGet("SELECT count(*) FROM frozen_renders WHERE track_id=2").getInt() == 1;
+        };
+        const auto playingHead = OpJournal(doc->store()).headSeq();
+        check(!doc->unfreezeTrack(2) && doc->error() == "Stop playback first." && stillFrozen() &&
+                  OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: Unfreeze Track while playing is refused before it is written");
+        OpRequest volume;
+        volume.opType = "mixer.setVolume";
+        volume.payload = {{"id", 2}, {"db", -3.0}};
+        volume.label = "Change Track Volume";
+        const auto shownVolume = [&] { return doc->view().current()->findTrack(2)->volumeDb; };
+        check(doc->ops().submit(volume).ok && doc->synchronise() && doc->error().empty() &&
+                  std::abs(shownVolume() + 3.0) < 1e-9,
+              "SC-684: after a refused Unfreeze the engine takes the next edit while playing");
+        check(doc->ops().undo().ok && doc->synchronise() && std::abs(shownVolume()) < 1e-9 && stillFrozen(),
+              "SC-684: an Undo that leaves the frozen tracks alone still runs while playing");
+        OpRequest extra;
+        extra.opType = "track.create";
+        extra.payload = {{"id", 30}, {"kind", "audio"}, {"name", "Extra"}, {"index", 1}};
+        extra.label = "Create Track";
+        OpRequest dropExtra;
+        dropExtra.opType = "track.delete";
+        dropExtra.payload = {{"id", 30}};
+        dropExtra.label = "Delete Track";
+        const std::array<std::int64_t, 1> extraTrack{30};
+        check(doc->ops().submit(extra).ok && doc->synchronise() && doc->requireTrackPluginState(extraTrack) &&
+                  doc->ops().submit(dropExtra).ok && doc->synchronise() && doc->ops().undo().ok &&
+                  doc->synchronise() && doc->view().current()->findTrack(30) && doc->ops().undo().ok &&
+                  doc->synchronise() && !doc->view().current()->findTrack(30) && stillFrozen() &&
+                  OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: a track without frozen audio is still deleted and brought back while playing");
+        const std::array<std::int64_t, 1> frozenTrack{2};
+        check(!doc->requireTrackPluginState(frozenTrack) && doc->error() == "Stop playback first." &&
+                  stillFrozen() && OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: Delete Track on a frozen track while playing is refused before it is written");
+        const auto undone = doc->ops().undo();
+        check(!undone.ok && undone.error == "Stop playback first." && stillFrozen() &&
+                  OpJournal(doc->store()).headSeq() == playingHead,
+              "SC-684: an Undo that unfreezes while playing is refused before it is written");
         check(command(ui::TransportMailbox::Command::Stop, "transport.stop"), "stop the frozen track");
         drive();
+        const auto playFrozen = [&] {
+            if (!command(ui::TransportMailbox::Command::Play, "transport.play")) return false;
+            for (int block = 0; block != 16 && !doc->mailbox().playing(); ++block) {
+                drive();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return doc->mailbox().playing();
+        };
+        const auto stopFrozen = [&] {
+            const bool stopped = command(ui::TransportMailbox::Command::Stop, "transport.stop");
+            drive();
+            return stopped && !doc->mailbox().playing();
+        };
+        OpRequest removal;
+        removal.opType = "track.delete";
+        removal.payload = {{"id", 2}};
+        removal.label = "Delete Track";
+        check(doc->ops().submit(removal).ok && doc->synchronise() && !doc->view().current()->findTrack(2),
+              "SC-684: a stopped song deletes its frozen track");
+        const auto deletedHead = OpJournal(doc->store()).headSeq();
+        if (playFrozen()) {
+            const auto restored = doc->ops().undo();
+            check(!restored.ok && restored.error == "Stop playback first." && !doc->view().current()->findTrack(2) &&
+                      OpJournal(doc->store()).headSeq() == deletedHead && doc->synchronise(),
+                  "SC-684: an Undo that brings a frozen track back while playing is refused before it is written");
+        } else {
+            check(false, "SC-684: play the song without its frozen track");
+        }
+        check(stopFrozen() && doc->ops().undo().ok && doc->synchronise() && stillFrozen(),
+              "SC-684: after Stop, Undo brings the frozen track back");
         check(doc->ops().undo().ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
               "one Undo gives back the original unfrozen track");
+        const auto unfrozenHead = OpJournal(doc->store()).headSeq();
+        if (playFrozen()) {
+            const auto redone = doc->ops().redo();
+            check(!redone.ok && redone.error == "Stop playback first." &&
+                      !doc->view().current()->findTrack(2)->frozen &&
+                      OpJournal(doc->store()).headSeq() == unfrozenHead && doc->synchronise(),
+                  "SC-684: a Redo that freezes while playing is refused before it is written");
+        } else {
+            check(false, "SC-684: play the unfrozen track");
+        }
+        check(stopFrozen(), "stop the unfrozen track");
         auto arm = OpRequest{};
         arm.opType = "session.setTrackArm";
         arm.payload = {{"id", 2}, {"armed", true}};
@@ -11858,6 +12307,27 @@ void changedSampleStillSaves(const std::filesystem::path &dir) {
     const auto second = timedBackup(1'700'000'060'000'000);
     std::printf("SC-678: the backup said '%s'\n", (second.ok ? second.warning : second.error).c_str());
     check(second.ok && second.warning.empty(), "SC-678: the timed backup is saved with a changed inside sample");
+    // Drop a sample into a new song, change it, undo the import, then save. Only the Undo
+    // history still holds the file, so the warning must not say that the song uses it.
+    const auto undone = dir / "Undone";
+    const auto loop = dir / "Library" / "loop.wav";
+    fs::create_directories(undone / "Untitled");
+    writeWav(loop, 0.75f);
+    doc = ui::ProjectDocument::open(undone / "Untitled" / "Untitled.adi", true, {}, error);
+    check(doc != nullptr, "SC-678: open a second unnamed song");
+    if (!doc)
+        return;
+    check(place(loop, 0) && retag(loop), "SC-678: drop a sample into the second song, then change it");
+    check(doc->ops().undo().ok && doc->synchronise() &&
+              doc->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0,
+          "SC-678: Undo takes the import back");
+    const auto [undoneSaved, undoneSaid] = save(undone / "Song.adi", SaveKind::firstSave);
+    check(undoneSaved && undoneSaid.find("loop.wav") != std::string::npos,
+          "SC-678: after Undo, the first save saves and names the changed sample");
+    check(undoneSaid.find("another program changed an audio file this song or its Undo history uses") !=
+                  std::string::npos &&
+              undoneSaid.find("the song uses") == std::string::npos,
+          "SC-678: after Undo, the warning says this song or its Undo history uses the file");
 }
 
 void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
@@ -12225,6 +12695,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--hanging-notes-only") {
+        test::TempDirectory dir("ui_document", "hanging-notes");
+        hangingNotes(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
@@ -12274,6 +12750,8 @@ int main(int argc, char **argv) {
             test::TempDirectory loopedSilent("ui_document", "loop-publication-refused-silent-midi");
             refusedRecordingKeepsMidi(silent.path(), false, false);
             refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
+            test::TempDirectory punched("ui_document", "mixed-punch-outside");
+            mixedPunchKeepsMidi(punched.path());
         } catch (const std::exception &error) {
             check(false, error.what());
         }
@@ -12345,6 +12823,8 @@ int main(int argc, char **argv) {
         test::TempDirectory directory("ui_document", "export-blocks");
         browserInstrumentRenders(directory.path());
         unplayableRackExport(directory.path());
+        unplayableRackFreeze(directory.path());
+        shownArmRenders(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -12578,6 +13058,8 @@ int main(int argc, char **argv) {
         test::TempDirectory exportBlocksDir("ui_document", "export-blocks");
         browserInstrumentRenders(exportBlocksDir.path());
         unplayableRackExport(exportBlocksDir.path());
+        unplayableRackFreeze(exportBlocksDir.path());
+        shownArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;
@@ -13645,6 +14127,10 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());
+    }
+    {
+        test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
+        hangingNotes(hangingNotesDir.path());
     }
     {
         test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");

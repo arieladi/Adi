@@ -218,6 +218,10 @@ void UndoHistoryPanel::refresh() {
     updateActions();
     repaint();
 }
+// SC-681: Delete is the panel's while it has the keyboard, as in the Browser. The panel deletes
+// nothing, and the key never reaches the song's selected track or clip. Its list and name field take
+// their keys first; the Undo and Redo keys go on to the song.
+bool UndoHistoryPanel::keyPressed(const juce::KeyPress &key) { return isDeleteKey && isDeleteKey(key); }
 void UndoHistoryPanel::paint(juce::Graphics &g) {
     g.fillAll(look::frame);
     if (!error_.empty()) {

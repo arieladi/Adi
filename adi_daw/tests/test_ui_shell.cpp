@@ -8802,6 +8802,10 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             });
             const bool listedPreset = entry != browser.rows().end();
             if (listedPreset) {
+                const auto presetIndex = static_cast<int>(entry - browser.rows().begin());
+                check(browser.list.getListBoxModel()->getNameForRow(presetIndex) ==
+                          juce::String::fromUTF8(entry->savedPreset->name.c_str()),
+                      "SC-369: the saved chain preset exposes its name in the Browser");
                 std::ifstream input(saved, std::ios::binary);
                 const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
                 check(contents.find("Bright parallel") != std::string::npos &&
@@ -8885,6 +8889,9 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     check(browser.rows().size() == 3 && find("Instrument Rack") == 0 && oneShotRow == 1 && find("Sampler") == 2 &&
               root.error().find("wait for the devices lane") == std::string::npos,
           "Instruments lists the Instrument Rack, OneShot and Sampler by name");
+    const auto instrumentName = [&](int index) { return browser.list.getListBoxModel()->getNameForRow(index); };
+    check(instrumentName(0) == "Instrument Rack" && instrumentName(1) == "OneShot" && instrumentName(2) == "Sampler",
+          "SC-369: the Instruments list exposes the three visible names to a screen reader");
 #if ADI_WITH_PD
     if (oneShotRow >= 0) {
         const auto head = OpJournal(document->store()).headSeq();
@@ -9058,6 +9065,8 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             juce::SparseSet<int> failureSelection;
             failureSelection.addRange({failedRow, failedRow + 1});
             auto *model = browser.list.getListBoxModel();
+            check(model->getNameForRow(2) == expected[2].first, "SC-369: the Browser exposes the plug-in name");
+            check(model->getNameForRow(failedRow) == expected.back().first, "SC-369: the Browser exposes the scan failure text");
             check(model->getTooltipForRow(failedRow).contains("The plug-in crashed during scanning.") &&
                       !browser.load(failedRow) && model->getDragSourceDescription(failureSelection).isVoid(),
                   "SC-89: the scan failure has a reason and cannot be loaded or dragged");
@@ -11533,25 +11542,86 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(sel.clip == 50 && clickPlace(), "SC-681: the clip is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected clip");
-    // The results list with no row chosen passes its keys to the Browser.
+    // The results list with no row chosen passes its keys to the Browser. A click below its rows
+    // gives it the keyboard.
     browser.list.deselectAllRows();
-    browser.list.grabKeyboardFocus();
-    check(browser.list.hasKeyboardFocus(true) && press(juce::KeyPress::deleteKey),
+    clickThroughPeer(peer, browser.list, {browser.list.getWidth() / 2, browser.list.getHeight() - 4});
+    root.frame();
+    check(browser.list.getNumSelectedRows() == 0 && browser.list.hasKeyboardFocus(true) &&
+              press(juce::KeyPress::deleteKey),
           "SC-681: Delete in the Browser's results list leaves the selected clip");
-    // ADI's own Analysers window passes no Delete on to the song.
+    // The Undo History, opened as the window opens it, with one of its tabs clicked: Delete and
+    // Backspace delete neither the selected track nor the selected clip behind it.
+    root.showUndoHistory();
+    root.frame();
+    auto &history = root.undoHistory;
+    for (auto *tab : {&history.snapshotsTab, &history.stepsTab}) {
+        const auto what = "the Undo History's " + tab->getButtonText().toStdString() + " tab";
+        for (const bool clip : {false, true}) {
+            if (clip) {
+                arrangement.selectClip(2, 50);
+            } else {
+                sel = {};
+                sel.track = 2;
+                root.publishSelection();
+            }
+            root.frame();
+            clickThroughPeer(peer, *tab, tab->getLocalBounds().getCentre());
+            root.frame();
+            check(history.isShowing() && tab->hasKeyboardFocus(false) && sel.track == 2 &&
+                      sel.clip == (clip ? 50 : 0),
+                  ("SC-681: the " + std::string(clip ? "clip" : "track") + " is selected and a click gives the keyboard to " + what).c_str());
+            for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
+                check(press(code), ("SC-681: Delete or Backspace with " + what + " leaves the selected " +
+                                    (clip ? "clip" : "track")).c_str());
+        }
+    }
+    // The panel keeps the Undo and Redo keys for the song.
+    {
+        auto *mappings = commands.manager.getKeyMappings();
+        const auto undoKeys = mappings->getKeyPressesAssignedToCommand(AppCommands::Undo);
+        const auto redoKeys = mappings->getKeyPressesAssignedToCommand(AppCommands::Redo);
+        check(!undoKeys.isEmpty() && !redoKeys.isEmpty() && history.stepsTab.hasKeyboardFocus(false),
+              "SC-681: Undo and Redo have keys, and the Steps tab has the keyboard");
+        if (!undoKeys.isEmpty() && !redoKeys.isEmpty()) {
+            peer.getPeer()->handleKeyPress(undoKeys[0]);
+            root.frame();
+            check(trackOf(2) && trackOf(2)->clips.empty(), "SC-681: Undo's key with the Steps tab focused undoes the clip");
+            peer.getPeer()->handleKeyPress(redoKeys[0]);
+            root.frame();
+            check(songKept(), "SC-681: Redo's key with the Steps tab focused puts the clip back");
+        }
+    }
+    history.setVisible(false);
+    root.frame();
+    // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
+    // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
-    check(showAnalyzerWindow(host, root, 0) && host.window("Analysis") && host.content("Analysis"),
-          "SC-681: the Analysers window opens");
-    if (auto *window = host.window("Analysis"); window && host.content("Analysis")) {
+    root.pluginHost = &host;
+    root.sharedAnalysis = document->analysis();
+    // Delete and Backspace with the window in a peer of its own, after a click on its title bar, or on
+    // one of its controls.
+    const auto deleteInWindow = [&](const std::string &key, const std::function<juce::Component *()> &control,
+                                    const std::string &what) {
+        auto *window = host.window(key);
+        if (!window || !host.content(key))
+            return;
         UiPeerRoot windowPeer;
-        windowPeer.setSize(800, 480);
+        windowPeer.setSize(900, 600);
         windowPeer.addAndMakeVisible(window);
         windowPeer.setVisible(true);
         windowPeer.addToDesktop(0);
-        // A click on the title bar: the window, not one of its controls, has the keyboard. (With a
-        // control focused the commands that edit tracks are already off.)
-        const auto *frame = dynamic_cast<juce::DocumentWindow *>(window);
-        clickThroughPeer(windowPeer, *window, {window->getWidth() / 3, frame ? frame->getTitleBarHeight() / 2 : 8});
+        auto *on = control ? control() : nullptr;
+        if (on) {
+            clickThroughPeer(windowPeer, *on, on->getLocalBounds().getCentre());
+            if (auto *box = dynamic_cast<juce::ComboBox *>(on))
+                box->hidePopup();
+        } else {
+            const auto *frame = dynamic_cast<juce::DocumentWindow *>(window);
+            clickThroughPeer(windowPeer, *window, {window->getWidth() / 3, frame ? frame->getTitleBarHeight() / 2 : 8});
+        }
+        juce::Component *focused = on ? on : window;
+        check(focused->hasKeyboardFocus(false), ("SC-681: the click gives the keyboard to " + what).c_str());
         sel = {};
         sel.track = 2;
         root.publishSelection();
@@ -11560,17 +11630,37 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             const auto head = OpJournal(document->store()).headSeq();
             windowPeer.getPeer()->handleKeyPress(juce::KeyPress(code));
             root.frame();
-            const bool kept = window->hasKeyboardFocus(false) && songKept() &&
-                              OpJournal(document->store()).headSeq() == head;
-            check(kept, "SC-681: Delete or Backspace in the Analysers window leaves the selected track");
+            const bool kept = songKept() && OpJournal(document->store()).headSeq() == head;
+            check(kept, ("SC-681: Delete or Backspace with " + what + " leaves the selected track").c_str());
             if (!kept) {
                 root.command(AppCommands::Undo);
                 root.frame();
             }
         }
         windowPeer.removeChildComponent(window);
+    };
+    check(showAnalyzerWindow(host, root, 0) && host.window("Analysis") && host.content("Analysis"),
+          "SC-681: the single-channel Analysis window opens");
+    // (With one of its controls focused the commands that edit tracks are already off.)
+    deleteInWindow("Analysis", {}, "the title bar of the Analysis window");
+    check(!root.infoArea().isEmpty(), "SC-681: the Info spectrum is shown");
+    {
+        const auto now = juce::Time::getCurrentTime();
+        const auto point = root.infoArea().getCentre().toFloat();
+        const juce::MouseEvent event{juce::Desktop::getInstance().getMainMouseSource(), point,
+                                     juce::ModifierKeys::leftButtonModifier, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                     &root, &root, now, point, now, 2, false};
+        root.mouseDoubleClick(event);
     }
+    check(host.window("Analysers") && dynamic_cast<MixAnalysers *>(host.content("Analysers")),
+          "SC-681: a double-click on the Info spectrum opens the Analysers window");
+    deleteInWindow("Analysers", {}, "the title bar of the Analysers window");
+    deleteInWindow("Analysers", [&]() -> juce::Component * {
+        auto *panels = dynamic_cast<MixAnalysers *>(host.content("Analysers"));
+        return panels ? &panels->pageBox : nullptr;
+    }, "the Analysers window's page box");
     host.closeAll(false);
+    root.pluginHost = nullptr;
     commands.detach(root);
 }
 // SC-682. Delete in the Clip View's Sample Editor, or in an audio clip's envelopes, with nothing
@@ -11628,9 +11718,9 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         return id != 0 && audio != nullptr && audio->clips.size() == 1 && audio->clips.front()->id == id;
     };
     // A wrong deletion is undone, so the next check starts from the same song.
-    const auto press = [&]() {
+    const auto press = [&](juce::KeyPress key = juce::KeyPress(juce::KeyPress::deleteKey)) {
         const auto head = OpJournal(document->store()).headSeq();
-        peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+        peer.getPeer()->handleKeyPress(key);
         root.frame();
         const bool kept = clipKept() && OpJournal(document->store()).headSeq() == head;
         if (!kept) {
@@ -11699,6 +11789,21 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         root.frame();
         check(clipKept() && points() == 0, "SC-682: a right-click deletes the breakpoint");
         check(envelopes.hasKeyboardFocus(true) && press(), "SC-682: Delete once more in the envelopes leaves the open clip");
+        // A key the user gave to Delete instead: after a breakpoint is drawn, and with none chosen.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                      juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+        check(mappings->findCommandForKeyPress(remapped) == 0, "SC-682: a free key for Delete");
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapped);
+        clickThroughPeer(peer, envelopes, spot);
+        root.frame();
+        check(envelopes.hasKeyboardFocus(true) && points() == 1 && press(remapped) && points() == 1,
+              "SC-682: the remapped Delete key after drawing a breakpoint leaves the open clip");
+        clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::rightButtonModifier);
+        root.frame();
+        check(clipKept() && points() == 0 && press(remapped),
+              "SC-682: the remapped Delete key with no breakpoint chosen leaves the open clip");
+        mappings->removeKeyPress(remapped);
     }
     panel.showEnvelopes(false);
     settings.set("record.shortSampleMode", previousMode, {}, error);
@@ -11772,6 +11877,123 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
               shortcut('v') && selectedCopy() && arrangement.geometry.selection.track != cut,
           "SC-80: cut removes a track and paste restores its content under new identities");
     check(captures == 6, "SC-80: each source operation captures once and Paste uses the held state");
+
+    // SC-688: with two track titles picked, Ctrl+D, Ctrl+C and Ctrl+X take both tracks, as Delete
+    // does, and one Undo takes each command back.
+    std::vector<std::int64_t> deleting;
+    root.beforeDeleteTrack = [&](std::span<const std::int64_t> ids, std::string &) {
+        deleting.assign(ids.begin(), ids.end());
+        return true;
+    };
+    root.copyTrackDevices = {};
+    const auto tracks = [&] { return document->view().current()->tracks.size(); };
+    const auto topOrder = [&] {
+        std::vector<std::int64_t> out;
+        for (const auto *track : track_edits_detail::children(document->view().current()->tracks, 0))
+            if (track->kind != "master" && track->kind != "return")
+                out.push_back(track->id);
+        return out;
+    };
+    const auto pressTitle = [&](std::int64_t track, juce::ModifierKeys mods) {
+        const juce::Point<float> at{42.f, static_cast<float>(laneTop(root, track) + 9)};
+        headers.mouseDown(pressAt(headers, at, mods.withFlags(juce::ModifierKeys::leftButtonModifier)));
+        headers.mouseUp(pressAt(headers, at));
+    };
+    const auto pickTwo = [&](std::int64_t first, std::int64_t second) {
+        root.frame();
+        pressTitle(first, {});
+        pressTitle(second, juce::ModifierKeys(juce::ModifierKeys::commandModifier));
+        return headers.hasKeyboardFocus(false) &&
+               arrangement.geometry.selectedTracks(root.reader()) == std::vector<std::int64_t>{first, second};
+    };
+    // A copy of `source`: a new track of its kind and name, holding as many clips.
+    const auto copyOf = [&](std::int64_t id, std::int64_t source) {
+        const auto *made = document->view().current()->findTrack(id);
+        const auto *from = document->view().current()->findTrack(source);
+        return made != nullptr && from != nullptr && id != source && made->kind == from->kind &&
+               made->name == from->name && made->clips.size() == from->clips.size();
+    };
+    // Tracks 2 and 3 with one track between them (the copy the checks above left below 2).
+    const auto start = topOrder();
+    const auto placeOf = [](const std::vector<std::int64_t> &order, std::int64_t id) {
+        return static_cast<std::size_t>(std::ranges::find(order, id) - order.begin());
+    };
+    const auto at2 = placeOf(start, 2), at3 = placeOf(start, 3);
+    check(at3 < start.size() && at3 == at2 + 2 && pickTwo(2, 3), "SC-688: Ctrl+click on a second title selects 2 and 3");
+    // The tracks `order` holds that `start` does not, in their order, and whether the rest kept theirs.
+    const auto added = [&](const std::vector<std::int64_t> &order) {
+        std::vector<std::int64_t> fresh, kept;
+        for (const auto id : order)
+            (std::ranges::find(start, id) == start.end() ? fresh : kept).push_back(id);
+        return kept == start ? fresh : std::vector<std::int64_t>{};
+    };
+    const auto before = tracks();
+    {
+        const bool duplicated = shortcut('d');
+        root.frame();
+        const auto order = topOrder();
+        const auto made = added(order);
+        check(duplicated && tracks() == before + 2 && made.size() == 2 && copyOf(made[0], 2) && copyOf(made[1], 3) &&
+                  placeOf(order, made[0]) == at3 + 1 && placeOf(order, made[1]) == at3 + 2 &&
+                  arrangement.geometry.selectedTracks(root.reader()) == made &&
+                  root.undoTitle(false) == "Undo Duplicate Track",
+              "SC-688: Ctrl+D duplicates both selected tracks below the last one and selects the copies");
+        check(root.command(AppCommands::Undo) && tracks() == before && topOrder() == start,
+              "SC-688: one Undo removes both duplicates");
+    }
+    {
+        const bool copied = pickTwo(2, 3) && shortcut('c');
+        root.frame();
+        pressTitle(2, {});
+        const bool pasted = copied && shortcut('v');
+        const auto order = topOrder();
+        const auto made = added(order);
+        check(pasted && tracks() == before + 2 && made.size() == 2 && copyOf(made[0], 2) && copyOf(made[1], 3) &&
+                  placeOf(order, made[0]) == at2 + 1 && placeOf(order, made[1]) == at2 + 2 &&
+                  root.undoTitle(false) == "Undo Paste Track",
+              "SC-688: Ctrl+C copies both selected tracks and Ctrl+V pastes both below the chosen track");
+        check(root.command(AppCommands::Undo) && tracks() == before && topOrder() == start,
+              "SC-688: one Undo removes both pasted tracks");
+    }
+    {
+        const auto *source3 = document->view().current()->findTrack(3);
+        const auto name3 = source3 != nullptr ? source3->name : std::string{};
+        const bool cutBoth = pickTwo(2, 3) && shortcut('x');
+        check(cutBoth && !document->view().current()->findTrack(2) && !document->view().current()->findTrack(3) &&
+                  tracks() == before - 2 && deleting == std::vector<std::int64_t>{2, 3} &&
+                  root.undoTitle(false) == "Undo Cut Track",
+              "SC-688: Ctrl+X cuts both selected tracks in one step");
+        root.frame();
+        const bool pasted = shortcut('v');
+        root.frame();
+        const auto order = topOrder();
+        const auto *back2 = order.size() == start.size() ? document->view().current()->findTrack(order[at2]) : nullptr;
+        const auto *back3 = order.size() == start.size() ? document->view().current()->findTrack(order[at3]) : nullptr;
+        check(pasted && tracks() == before && back2 != nullptr && back3 != nullptr && back2->id != 2 &&
+                  back2->clips.size() == 1 && back3->id != 3 && back3->name == name3 &&
+                  arrangement.geometry.selectedTracks(root.reader()) == std::vector<std::int64_t>{back2->id, back3->id},
+              "SC-688: Ctrl+V puts both cut tracks back in their places");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && tracks() == before &&
+                  topOrder() == start,
+              "SC-688: one Undo removes the pasted pair and one more brings both cut tracks back");
+    }
+    {
+        // A group and its own child are one subtree, as Delete takes them.
+        const bool grouped =
+            root.submitEdit("track.create", {{"id", 70}, {"kind", "group"}, {"name", "Group"}}, "Create Group") &&
+            root.submitEdit("track.setParent", {{"id", 2}, {"parent", 70}}, "Group Track");
+        root.frame();
+        auto &sel = arrangement.geometry.selection;
+        sel = {};
+        sel.track = 70;
+        sel.picked = {2};
+        root.publishSelection();
+        headers.grabKeyboardFocus();
+        const auto withGroup = tracks();
+        check(grouped && shortcut('d') && tracks() == withGroup + 2,
+              "SC-688: a group picked with its child is duplicated once, its child inside it");
+        check(root.command(AppCommands::Undo) && tracks() == withGroup, "SC-688: one Undo removes the group copy");
+    }
     commands.clipClipboard().held = std::monostate{};
 }
 // SC-183. Live 12.4 keeps the pasted range selected. A second paste replaces it.
@@ -41224,6 +41446,157 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     }
     document->release();
 }
+// SC-692: Insert Silence, Delete Time and a time-selection move with Link Loop to Selection on carry
+// the loop brace in the arrangement edit itself. While a take runs, an edit that would move the brace
+// is refused whole, with the sentence SC-683 uses, and the take goes on.
+void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings &settings,
+                                    const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "take-keeps-brace.adi", true, {}, error);
+    check(document != nullptr, "SC-692: a project to record in while editing time");
+    if (!document)
+        return;
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "take-keeps-brace");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.readRecordStates = [&] { return document->recordStates(); };
+    root.startRecording = [&](std::int64_t insertTick, bool playing, bool overdub) {
+        const bool ok = document->startRecording(insertTick, 2, playing, 0, {}, audio::WavFormat::Float32, overdub);
+        if (!ok)
+            root.say(document->error());
+        return ok;
+    };
+    root.stopRecording = [&] { document->stopRecording(); };
+    root.recording = [&] { return document->recording(); };
+    root.landingRecording = [&] { return document->landingTake(); };
+    root.setSize(1440, 900);
+    const auto bar = textproj::kWhole;
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 24.;
+    geo.grid.snap = geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 4.;
+    for (std::int64_t id = 2; id <= 5; ++id)
+        geo.resizeTrack(id, 48);
+    std::int64_t now = 0;
+    const auto frame = [&] {
+        document->tick(++now);
+        root.setRecordStates(document->recordStates());
+        root.frame();
+    };
+    std::array<float, 64> left{}, right{}, outL{}, outR{};
+    left.fill(.25f);
+    const float *inputs[]{left.data(), right.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 2;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto block = [&] {
+        document->process(io);
+        io.streamTimeSamples += io.frames;
+    };
+    // A MIDI clip on 2 MIDI in the third bar, and the brace on it: with Link Loop to Selection on, a time
+    // selection over the clip on 1 MIDI and 2 MIDI moves the brace to it before the take. A second clip
+    // lies in the seventh bar, after the brace.
+    constexpr std::int64_t clipId = 9001, laterId = 9002;
+    check(root.submitEdit("clip.create", {{"id", clipId}, {"track", 3}, {"kind", "midi"}, {"pos", 2 * bar}, {"length", bar}},
+                          "Create Clip") &&
+              root.submitEdit("clip.create",
+                              {{"id", laterId}, {"track", 3}, {"kind", "midi"}, {"pos", 6 * bar}, {"length", bar}},
+                              "Create Clip"),
+          "SC-692: MIDI clips in the third and the seventh bar");
+    check(root.armTrack(4, false) && root.armTrack(2, true), "SC-692: arm 3 Audio and 1 MIDI");
+    root.mark(DirtySet::All);
+    frame();
+    const auto wasLinked = commands.linkLoopToSelection();
+    std::string refusal;
+    check(settings.set("editing.linkLoopToSelection", true, {}, refusal), "SC-692: Link Loop to Selection on");
+    commands.reload();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geo.x(tick)); };
+    const auto selectTime = [&](std::int64_t from, std::int64_t to) {
+        const juce::Point<float> a{x(from) + 1.f, static_cast<float>(laneTop(root, 2) + 30)};
+        const juce::Point<float> b{x(to) - 1.f, static_cast<float>(laneTop(root, 3) + 30)};
+        canvas.mouseDown(pressAt(canvas, a));
+        canvas.mouseDrag(dragAt(canvas, a, b));
+        canvas.mouseUp(dragAt(canvas, a, b));
+        frame();
+        return geo.selection.clip == 0 && std::min(geo.selection.start, geo.selection.end) == from &&
+               std::max(geo.selection.start, geo.selection.end) == to &&
+               geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{2, 3};
+    };
+    check(selectTime(2 * bar, 3 * bar), "SC-692: a time selection over the clip on two MIDI tracks");
+    const auto brace = [&] {
+        const auto &t = root.current()->transport;
+        return std::tuple{t.loopEnabled, t.loopStartTicks, t.loopEndTicks};
+    };
+    const auto kept = brace();
+    check(std::get<1>(kept) == 2 * bar && std::get<2>(kept) == 3 * bar, "SC-692: the brace follows the selection");
+    const auto clipAt = [&](std::int64_t id) {
+        for (const auto &clip : root.reader().findTrack(3)->clips)
+            if (clip && clip->id == id)
+                return clip->posTicks;
+        return std::int64_t{-1};
+    };
+    // The take: Record from stopped, 3 Audio and 1 MIDI armed before the selection is made.
+    check(root.command(AppCommands::ArrangementRecord) && document->recording(), "SC-692: Record records");
+    for (int b = 0; b < 8; ++b)
+        block();
+    frame();
+    const auto refused = [&](const char *what, auto &&press) {
+        const auto history = document->ops().nextUndo();
+        root.say({});
+        press();
+        for (int b = 0; b < 4; ++b)
+            block();
+        frame();
+        const auto after = document->ops().nextUndo();
+        check(brace() == kept && clipAt(clipId) == 2 * bar && clipAt(laterId) == 6 * bar && history && after && history->txnId == after->txnId,
+              (std::string("SC-692: ") + what + " changes nothing while a take runs").c_str());
+        check(root.error() == "Loop, Punch and the loop brace can be changed after the current take finishes.",
+              (std::string("SC-692: ") + what + " says why in one sentence").c_str());
+        check(document->recording(), (std::string("SC-692: the take goes on after ") + what).c_str());
+    };
+    check(geo.selection.clip == 0 && std::min(geo.selection.start, geo.selection.end) == 2 * bar,
+          "SC-692: the time selection stays while the take runs");
+    // The selection's material dragged by the clip's title, two bars on: the linked brace would follow.
+    refused("moving the time selection with the brace linked", [&] {
+        const juce::Point<float> title{x(2 * bar) + 6.f, static_cast<float>(laneTop(root, 3) + 5)};
+        const juce::Point<float> drop{x(4 * bar) + 6.f, title.y};
+        canvas.mouseDown(pressAt(canvas, title));
+        canvas.mouseDrag(dragAt(canvas, title, drop));
+        canvas.mouseUp(dragAt(canvas, title, drop));
+    });
+    check(std::min(geo.selection.start, geo.selection.end) == 2 * bar, "SC-692: the refused move keeps the selection");
+    check(settings.set("editing.linkLoopToSelection", false, {}, refusal), "SC-692: Link Loop to Selection off");
+    commands.reload();
+    // The bar before the brace: deleting it pulls the brace back, inserting it pushes the brace on.
+    check(selectTime(bar, 2 * bar), "SC-692: a time selection in the bar before the brace");
+    refused("Delete Time", [&] { root.command(AppCommands::DeleteTime); });
+    refused("Insert Silence", [&] { root.command(AppCommands::InsertSilence); });
+    // After the brace the loop window stays: the edit goes in and the take goes on.
+    check(selectTime(5 * bar, 6 * bar), "SC-692: a time selection after the brace");
+    const auto before = document->ops().nextUndo();
+    root.say({});
+    check(root.command(AppCommands::InsertSilence) && root.error().empty(), "SC-692: Insert Silence after the brace");
+    for (int b = 0; b < 4; ++b)
+        block();
+    frame();
+    const auto inserted = document->ops().nextUndo();
+    check(brace() == kept && clipAt(laterId) == 7 * bar && before && inserted && before->txnId != inserted->txnId &&
+              document->recording(),
+          "SC-692: an edit that leaves the loop window is not refused, and the take goes on");
+    check(root.command(AppCommands::Stop), "SC-692: stop the take");
+    block();
+    check(document->settleRecording() && !document->recording(), "SC-692: the take settles");
+    (void)document->takeLanded();
+    settings.set("editing.linkLoopToSelection", wasLinked, {}, refusal);
+    commands.reload();
+    document->release();
+}
 void captureMidiButton(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "capture-midi-button.adi", true, {}, error);
@@ -54004,6 +54377,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--take-time-edits-only") {
+        takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
+        std::printf("%d checks, %d failures (time edits during a take)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-crop-only") {
         cropArrangementAudio(commands, temp.path());
         std::printf("%d checks, %d failures (audio crop)\n", checks, failures);
@@ -54193,6 +54571,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--arrangement-take-lanes-only") {
         arrangementTakeLanes(commands, temp.path());
         std::printf("%d checks, %d failures (Arrangement take lanes)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--track-clipboard-only") {
+        trackClipboard(commands, temp.path());
+        std::printf("%d checks, %d failures (track clipboard)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--note-editor-time-only") {
@@ -58731,6 +59114,7 @@ int main(int argc, char **argv) {
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
     trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });
+    trace("takeKeepsBraceThroughTimeEdits", [&] { takeKeepsBraceThroughTimeEdits(commands, settings, temp.path()); });
     trace("recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });
     trace("captureMidiButton", [&] { captureMidiButton(commands, temp.path()); });
     trace("midiTakePreview", [&] { midiTakePreview(commands, temp.path()); });

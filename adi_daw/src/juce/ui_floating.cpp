@@ -91,6 +91,7 @@ struct Zoomed final : juce::Component {
 // A floating window's name in `window.zoom` (N4): "floating:" and its key.
 std::string zoomKey(const std::string &key) { return "floating:" + key; }
 constexpr auto kPluginWindowPrefix = "plugin:";
+constexpr auto kAnalysersKey = "Analysers";
 } // namespace
 struct FloatingHost::Entry final : juce::AsyncUpdater {
     std::string key;
@@ -165,8 +166,9 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
                 (k.isKeyCode(juce::KeyPress::deleteKey) || k.isKeyCode(juce::KeyPress::backspaceKey)))
                 return true;
             const auto id = h.commands_.manager.getKeyMappings()->findCommandForKeyPress(k);
-            // SC-681: ADI's own windows, the Analysers among them, delete nothing of the song either.
-            if (e.ownedKind && id == AppCommands::DeleteTrack)
+            // SC-681: ADI's own windows delete nothing of the song either. The Analysers window is a
+            // normal one, like the Mix View, but only the Mix View deletes its selected tracks.
+            if ((e.ownedKind || e.key == kAnalysersKey) && id == AppCommands::DeleteTrack)
                 return true;
             if (e.ownedKind && !e.scaled) {
                 // SC-323: a preset field may receive a key before its text is committed.
@@ -735,7 +737,7 @@ void syncMixView(FloatingHost &host, AdiRootComponent &root, bool restore) {
 bool FloatingHost::openAnalysers() {
     // This window has a place of its own, like Mix View. The single-channel
     // detach button keeps its existing "Analysis" window and key.
-    constexpr auto key = "Analysers";
+    constexpr auto key = kAnalysersKey;
     if (const auto existing = entries_.find(key); existing != entries_.end()) {
         auto &entry = *existing->second;
         if (entry.installing || entry.finalizing || !entry.window) return false;

@@ -1908,11 +1908,16 @@ owner and optional track rows with `id=track_id`. The primary key allows one
 row per owner. Deleting a track removes its row. An absent track row inherits
 the project. Without a project row, fade in, fade out, and crossfade are all
 off. Policy rows also store the two positive lengths in milliseconds and the
-gain law. Auto Fades alter live Arrangement playback and leave clips and
-rendered audio untouched.
+gain law. Auto Fades alter Arrangement playback and every render (Export,
+Freeze, Bounce) alike, and leave clips untouched. A frozen track's source
+fingerprint holds the Auto Fades its audio clips play with when they fade
+anything. Its baseline leaves them out, as it leaves clip volume out. So a
+change to them, or a freeze made before renders had them, keeps the freeze
+and marks it stale; offline renders refuse it until it is frozen again.
 
 The three tables are additive. The 1.24 migration adds them empty to an
 existing project, so no clip changes its sound, and a new project is created
-with them. Auto Fades carry no marker: they change live playback only, and a
-reader without them plays the clips as stored. The fade system was staged for
+with them. Auto Fades carry no marker: they change what is played and
+rendered, never a stored clip, and a reader without them plays the clips as
+stored. The fade system was staged for
 1.29 and took 1.24 on 30 November 2026 (ADR-0278).

@@ -250,8 +250,10 @@ const PublishedGraph* GraphHost::acquireRender() noexcept {
         }
         // Pending MIDI and measured device silence belong to the retained
         // node, independently of the optional audio ring history policy.
-        if (previous != nullptr)
+        if (previous != nullptr) {
             (void)snap->graph().graph().adoptNodeHistory(previous->graph().graph());
+            (void)snap->graph().graph().releaseArrivedNotes(previous->graph().graph());
+        }
         if (previous != nullptr && keepHistory())
             stats_.historyCarried.fetch_add(handover(*previous, *snap), std::memory_order_relaxed);
 

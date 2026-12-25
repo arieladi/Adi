@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/freeze_fingerprint.hpp"
+#include "adi/auto_fades.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/engine/plan.hpp"
 #include "adi/media/blake3.hpp"
@@ -374,6 +375,22 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
             continue;
         add(source, store.db(), row.table, value);
     }
+    // Auto Fades shape the audio clips of every render (F11), so a track's own or inherited settings are
+    // part of what it plays. Only settings that fade anything count: songs without them keep their hash.
+    std::set<std::int64_t> audioTracks;
+    for (const auto &[identity, row] : source) {
+        (void)identity;
+        if (row.table == "clips" && row.value.value("kind", std::string()) == "audio")
+            audioTracks.insert(id(row.value, "track_id"));
+    }
+    const auto autoFades = readAutoFades(store);
+    for (const auto track : audioTracks)
+        if (const auto &fades = autoFades.forTrack(track); fades.enabled())
+            add(source, store.db(), "auto_fade_settings",
+                {{"id", track}, {"track_id", track}, {"fade_in", fades.fadeIn}, {"fade_out", fades.fadeOut},
+                 {"crossfade", fades.crossfade}, {"in_milliseconds", fades.inMilliseconds},
+                 {"out_milliseconds", fades.outMilliseconds},
+                 {"law", fades.law == AutoFadeLaw::EqualGain ? "equalGain" : "equalPower"}});
     for (const auto *table :
          {"project", "tempo_map", "time_signature_map", "key_map", "key_map_tunings", "key_map_degrees"})
         all(source, store.db(), table);
@@ -415,11 +432,16 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     result.hash = hashSource(result.source);
     result.withoutVolumeHash = result.hash;
     auto &fingerprintRows = result.source.at("rows");
-    const auto isVolume = [](const Payload &row) { return row.at("table") == clip_volume::kTable; };
-    if (std::any_of(fingerprintRows.begin(), fingerprintRows.end(), isVolume)) {
+    // The baseline leaves out clip volume and Auto Fades. Renders made before either was
+    // fingerprinted hold neither, so a change to them only makes the freeze stale (F11).
+    const auto outsideBaseline = [](const Payload &row) {
+        return row.at("table") == clip_volume::kTable || row.at("table") == "auto_fade_settings";
+    };
+    if (std::any_of(fingerprintRows.begin(), fingerprintRows.end(), outsideBaseline)) {
         Payload withoutVolume = result.source;
         auto &baselineRows = withoutVolume.at("rows");
-        baselineRows.erase(std::remove_if(baselineRows.begin(), baselineRows.end(), isVolume), baselineRows.end());
+        baselineRows.erase(std::remove_if(baselineRows.begin(), baselineRows.end(), outsideBaseline),
+                           baselineRows.end());
         result.withoutVolumeHash = hashSource(withoutVolume);
     }
     return result;
@@ -442,8 +464,8 @@ CacheMatch cacheMatch(const Payload &render, const Fingerprint &source) {
     if (source.hash == captured)
         return CacheMatch::Current;
     const auto provenance = decodeIdentities(render);
-    // Prior renders recorded no clip volume, so their full hash already
-    // describes the exact baseline without that table.
+    // Prior renders recorded no clip volume and no Auto Fades, so their full
+    // hash already describes the exact baseline without those tables.
     const auto &baseline = provenance.is_array()
         ? captured : provenance.at("without_clip_volume").get_ref<const std::string &>();
     return source.withoutVolumeHash == baseline ? CacheMatch::VolumeStale : CacheMatch::SourceChanged;

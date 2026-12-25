@@ -1033,10 +1033,9 @@ class AdiApplication final : public juce::JUCEApplication,
             if (c.batch.advanced) {
                 // Each source alone: one that cannot be rendered is left out, by name, with its files.
                 const auto files = exportPartsOn(c.batch).size() * exportFormatsOn(c.batch).size();
-                const auto &model = document_->session().model();
                 for (const auto id : c.batch.sources) {
                     const render::Source source{id, engine::OfflineTap::PostFader};
-                    const auto why = render::offlineAdmissionError(model, std::span(&source, 1));
+                    const auto why = render::offlineAdmissionError(document_->session(), std::span(&source, 1));
                     if (why.empty())
                         continue;
                     // The line left out by its own name, then why: a group or Main is left out for the track
@@ -1296,7 +1295,7 @@ class AdiApplication final : public juce::JUCEApplication,
         return sources;
     }
     std::string exportAdmissionError(const ExportChoices &c) {
-        auto error = render::offlineAdmissionError(document_->session().model(), exportSources(c));
+        auto error = render::offlineAdmissionError(document_->session(), exportSources(c));
         if (error.empty() && !c.batch.advanced && c.tracks != ExportTracks::One && c.stemTracks.empty())
             return kExportNoAudioTracks;
         return error;
@@ -5212,6 +5211,90 @@ class AdiApplication final : public juce::JUCEApplication,
                       "SC-677, SC-689: Export is not greyed by the armed MIDI track or the rack");
                 check(rack && said("\"Drum Rack\" cannot play yet and is left out of the file, as it is in playback."),
                       "SC-689: the rack that cannot play is named under Before it starts");
+            }
+
+            {
+                // SC-691: the arm the Arm button shows is the one Export counts. An audio track on Monitor Auto
+                // with its input from the audio interface, armed in the song and clicked off, does not grey
+                // Export. Unarmed in the song and armed only with the button, it greys Export, and the advanced
+                // side leaves it out. Clicked off again for the export below.
+                const auto audio = [this] {
+                    for (const auto &track : document_->session().model().tracks)
+                        if (track.kind == "audio") return track.id;
+                    return std::int64_t{0};
+                }();
+                std::vector<OpRequest> fixture(3);
+                fixture[0].opType = "track.setInput";
+                fixture[0].payload = {{"id", audio}, {"input", "ext:mono:1"}};
+                fixture[1].opType = "track.setMonitorMode";
+                fixture[1].payload = {{"id", audio}, {"mode", 2}};
+                fixture[2].opType = "track.setArm";
+                fixture[2].payload = {{"id", audio}, {"armed", true}};
+                const bool prepared = audio != 0 && root_->submitEdits(std::move(fixture)) && document_->synchronise();
+                root_->frame();
+                const auto shown = [this, audio] { return ::adi::ui::recordState(document_->recordStates(), audio).armed; };
+                const bool clickedOff = prepared && shown() && root_->armTrack(audio, false) && document_->synchronise();
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                check(clickedOff && !shown() && exportPage_ && exportAdmissionError(exportPage_->choices()).empty(),
+                      "SC-691: an audio track armed in the song, clicked off with Arm, does not grey Export");
+                const bool clickedOn = root_->armTrack(audio, false) && document_->synchronise();
+                root_->frame();
+                check(clickedOn && shown() && exportAdmissionError(exportPage_->choices()).find(" monitors live audio input.") != std::string::npos,
+                      "SC-691: clicked on again, the track armed in the song greys Export");
+                const bool clickedAgain = root_->armTrack(audio, false) && document_->synchronise();
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                check(clickedAgain && !shown() && exportAdmissionError(exportPage_->choices()).empty(),
+                      "SC-691: clicked off again, Export is not greyed");
+                // Unarmed in the song, then armed only with the button: the Arm button's switch alone.
+                const auto stored = [this, audio] {
+                    return document_->store().db().execAndGet(
+                               "SELECT record_armed FROM tracks WHERE id=" + std::to_string(audio)).getInt() != 0;
+                };
+                std::vector<OpRequest> unarm(1);
+                unarm[0].opType = "track.setArm";
+                unarm[0].payload = {{"id", audio}, {"armed", false}};
+                const bool unarmed = root_->submitEdits(std::move(unarm)) && document_->synchronise();
+                root_->frame();
+                const bool buttonOn = unarmed && !shown() && !stored() && root_->armTrack(audio, false) &&
+                                      document_->synchronise();
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                const auto monitoring = [](const std::string &line) {
+                    return line.find(" monitors live audio input.") != std::string::npos;
+                };
+                check(buttonOn && shown() && !stored() && exportPage_ && !exportPage_->exportButton.isEnabled() &&
+                          std::ranges::any_of(exportPage_->refusals(), monitoring) &&
+                          monitoring(exportAdmissionError(exportPage_->choices())),
+                      "SC-691: an audio track armed only with the button greys Export, monitoring live input");
+                if (exportPage_) {
+                    // The advanced side leaves the track out by its name, for the same reason.
+                    exportPage_->setAdvanced(true);
+                    auto &side = exportPage_->advanced();
+                    side.none.onClick();
+                    const auto &lines = side.sourceList.lines();
+                    for (std::size_t line = 0; line < lines.size(); ++line)
+                        if (lines[line].id == audio)
+                            side.sourceList.onToggle(line, true);
+                    const auto advanced = exportPage_->choices();
+                    const bool leftOut = std::ranges::any_of(exportPage_->notes(), [&](const std::string &note) {
+                        return note.find(" is left out (") != std::string::npos && monitoring(note);
+                    });
+                    check(advanced.batch.advanced && advanced.batch.leftOut == std::vector<std::int64_t>{audio} && leftOut,
+                          "SC-691: the advanced side leaves out the track armed only with the button");
+                    exportPage_->setAdvanced(false);
+                }
+                const bool buttonOff = root_->armTrack(audio, false) && document_->synchronise();
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                check(buttonOff && !shown() && !stored() && exportPage_ && exportPage_->refusals().empty() &&
+                          exportAdmissionError(exportPage_->choices()).empty(),
+                      "SC-691: clicked off, the track armed only with the button does not grey Export");
             }
 
             accept();

@@ -28,6 +28,8 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     std::function<void(juce::PopupMenu)> onDropBranchMenu;
     std::function<bool(std::int64_t snapshotId)> revertSnapshot, removeSnapshot;
     std::function<bool(std::int64_t snapshotId, const std::string &)> renameSnapshot;
+    // Whether a key is the one that deletes the song's selected track or clip (SC-681).
+    std::function<bool(const juce::KeyPress &)> isDeleteKey;
     // The last row, as Live lists "Open Live Set" first in its history ("Creating or opening a Set is
     // treated as the first action in the Undo History and therefore cannot be undone"). ADI still
     // lists earlier edits. This row returns to the state the window installed. The app names the file.
@@ -41,6 +43,7 @@ class UndoHistoryPanel final : public juce::Component, private juce::ListBoxMode
     void refresh();
     void paint(juce::Graphics &) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress &) override;
     // A step, opening point, or kept Redo line in the Steps tab.
     struct Row {
         std::int64_t txnId = 0;

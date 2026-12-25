@@ -631,8 +631,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 throw std::runtime_error("structural preview of frozen playback requires retained readers");
             out->clips=std::make_shared<ClipPlayback>(image->clips,owner->transport_,owner->spec_.sampleRate,
                 owner->spec_.channels,owner->spec_.maxFrames,owner->spec_.progressiveDecoder, false,
-                ClipPlayback::WarpPlayback::Streaming,
-                owner->spec_.performanceState && !owner->spec_.offline && !owner->spec_.exporting);
+                ClipPlayback::WarpPlayback::Streaming, true);
             out->midi=std::make_shared<MidiClips>(playback,owner->transport_,owner->spec_.sampleRate,owner->midiState_,
                                                  owner->eventPathFor(image->model, *timing),clipNoteExpressions(*image->clips),
                                                  owner->spec_.performanceState && !owner->spec_.exporting, &clipGrooves(*image->clips));

@@ -4,6 +4,7 @@
 #include "adi/render/background_budget.hpp"
 #include "adi/render/disk_admission.hpp"
 #include "adi/render/heavy_job.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/engine/timeline_clips.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -205,6 +206,24 @@ struct Sink {
     std::uint64_t written = 0;
     std::unique_ptr<audio::WavWriter> writer;
 };
+// SC-693: playback skips a rack that cannot play yet with all inside it (ADR-0253), and so does an export
+// (SC-689). A freeze or bounce leaves it out the same way. A placeholder, a row with no owner and any
+// other problem still refuse.
+bool unresolved(const engine::Session &session) {
+    if (session.stats().placeholders)
+        return true;
+    const engine::DeviceLayout layout(session.model());
+    std::set<std::string> leftOut;
+    for (const auto &row : session.model().devices) {
+        if (!layout.trackOf(row.id))
+            return true;
+        // The words session.cpp collectProblems gives the rack.
+        if (row.isRack && row.rackKind && layout.unsupportedRack(row.id) == &row)
+            leftOut.insert("devices#" + std::to_string(row.id) + (row.name.empty() ? "" : " (" + row.name + ")") +
+                           ": unsupported rack kind " + *row.rackKind + ", rack and children skipped");
+    }
+    return !std::ranges::all_of(session.problems(), [&](const std::string &line) { return leftOut.contains(line); });
+}
 } // namespace
 bool FreezeAudioCapture::ready() const noexcept {
     return data_ && error_.empty() && !cancelled();
@@ -293,7 +312,12 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             sources.reserve(spec.tracks.size());
             for (const auto track : spec.tracks)
                 sources.push_back({track, engine::OfflineTap::PreFader});
-            if (auto admissionError = offlineAdmissionError(model, sources, control.offlineAdmission);
+            // SC-691: each track armed as its Arm button shows it, the switch the song keeps over the stored arm.
+            const auto arms = readManualTrackArms(source.db());
+            const auto armed = [&arms](const rows::Track& track) {
+                return resolveTrackArm(arms, track.id, track.recordArmed);
+            };
+            if (auto admissionError = offlineAdmissionError(model, sources, control.offlineAdmission, armed);
                 !admissionError.empty())
                 throw std::runtime_error(std::move(admissionError));
             const auto imageBytes = background ? detail::backgroundImageBytes(source) : 0;
@@ -340,7 +364,7 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             detail::loadOfflineSession(session, *snapshot, std::move(loader), offlineSpec, control);
             pinned.commit();
         }
-        if (session.stats().placeholders || session.stats().skipped || !session.problems().empty()) {
+        if (unresolved(session)) {
             std::string why = "freeze requires a fully resolved project";
             for (const auto &problem : session.problems())
                 why += "; " + problem;

@@ -257,6 +257,11 @@ void hostilePaths() {
     check(linked({{away, "\\\\?\\GLOBALROOT\\Device\\Mup\\adi-test.invalid\\share"}}, x), "a link to the kernel's name of a share");
     check(linked({{away, "..\\..\\song\\on"}, {song / "on", share}}, x), "a relative link to a link to a share");
     check(linked({{away, "\\on"}, {"C:\\on", share}}, x), "a link from the top of the drive");
+    // Windows takes dots off as text before it follows a link: they go up from where the link stands.
+    check(linked({{song / "deep", maker / "deep"}, {song / "away", share}}, song / "deep" / ".." / "away" / "x.vst3"), "dots after a link");
+    disk.links = {{away, share}};
+    const auto past = disk.open(text(away / ".." / "x.vst3"), allowed);
+    check(past && *past == maker / "x.vst3" && std::ranges::count(disk.looked, away) == 0, "a link that the dots take off again");
 #else
     check(linked({{away, "../../../net/adi-test.invalid/share"}}, x), "a relative link to a share");
     check(linked({{maker, server / ".." / "x"}}, maker / "x.vst3"), "a link into the user's server and out of its folder by dots");
@@ -290,6 +295,8 @@ void hostilePaths() {
                   std::ranges::all_of(disk.looked, [](const fs::path& path) { return !reachesOut(path) || text(path).starts_with(text(server)); }),
               std::string("a link that leaves it: ") + name);
     }
+    disk.links = {{song / "in", fs::path("..") / local.filename()}};
+    check(opens(song / "in" / "x.vst3", local / "x.vst3"), "a relative link into the user's folder on this computer");
     // One of the user's folders on this computer can itself be a link to a share; that share is then the user's.
     disk.links = {{local, share}};
     check(opens(local / "x.vst3", share / "x.vst3") && opens(share / "x.vst3", share / "x.vst3"), "a configured folder that is a link to a share");
@@ -428,6 +435,18 @@ void drives() {
         check(!isNetworkPath(substituted.folder()) && disk.refuses(text(substituted.folder() / "x.vst3"), {text(plugins)}),
               "a substituted drive is followed with its whole path, and a link in that is seen");
     }
+    {
+        // Dots stop at the top of a drive before Windows looks up what the letter stands for.
+        const DriveLetter substituted(LR"(\??\)" + (plugins / "deep").native());
+        disk.links = {{plugins / "deep" / "away", share}};
+        check(disk.refuses(text(substituted.folder() / ".." / "away" / "x.vst3"), {text(plugins)}), "dots do not lead out of a substituted drive");
+    }
+    {
+        const DriveLetter first(LR"(\??\)" + (plugins / "deep").native());
+        const DriveLetter second(LR"(\??\)" + (first.folder() / "in").native());
+        disk.links = {{plugins / "deep" / "in" / "away", share}};
+        check(disk.refuses(text(second.folder() / "away" / "x.vst3"), {text(plugins)}), "a drive that stands for a folder on another such drive");
+    }
 }
 
 /// Makes a folder into a junction with exactly these two names: the one Windows follows, the one it shows.
@@ -489,8 +508,13 @@ void junctions() {
         const auto mounted = usablePluginHint(text(outer / "disk" / inside.relative_path()), {text(plugins)});
         check(mounted && *mounted == inside, "a disk mounted in a folder is one of this computer's");
         check(!usablePluginHint(text(outer / "disk" / (outer / "outside.vst3").relative_path()), {text(plugins)}), "and is no way out");
+        resolved.clear();
+        check(junction(plugins / "nas", LR"(\??\UNC\adi-test.invalid\share\)", plugins.native()) &&
+                  !usablePluginHint(text(outer / "disk" / (plugins / "nas" / "inside.vst3").relative_path()), {text(plugins)}, disk) &&
+                  resolved.empty(),
+              "a link on it to a share is seen through that folder");
     }
-    for (const auto& name : {outer / "in", outer / "disk", plugins / "far"}) RemoveDirectoryW(name.c_str());
+    for (const auto& name : {outer / "in", outer / "disk", plugins / "far", plugins / "nas"}) RemoveDirectoryW(name.c_str());
 }
 #endif
 } // namespace
