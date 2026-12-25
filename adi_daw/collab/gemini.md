@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-15-visible-arm` (`ba3ad0c1b`, `SC-691`)
+
+- **Verdict:** **LAND** (no blocking findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **0 conflicts** (clean auto-merge).
+- **Verified on `ba3ad0c1b` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `3/3` changed `.cpp` files (`queue.cpp`, `freeze_capture.cpp`, `ui_main.cpp`).
+  - `adi_ui_document_tests --export-blocks-only`: **PASS** (`27 checks, 0 failures` — `shownArmRenders` verifies both directions: stored-armed clicked off via Arm button passes Export, Bounce to New Track, and Freeze; stored-unarmed clicked on via Arm button refuses Export and Freeze with `"Guitar monitors live audio input."`).
+- **Audit & non-blocking notes:** All production `offlineAdmissionError` callers (`ui_main.cpp:1038, 1298`, `queue.cpp:1095`, `freeze_capture.cpp:297-301`) resolve the visible Arm button switch (`session.recordArmed(track)` / `readManualTrackArms`). `SANITY-CHECK.md` (`SC-691`) already records the two remaining open edge cases (`offlineTracks` at `queue.cpp:104-105` reading stored `recordArmed` for a `Tap::PluginOutput` receive track on Monitor Auto, and Auto-arm on select). Minor non-blocking test note: `ui_main.cpp:5238` re-arms a track whose stored `tracks.record_armed` is still `1`, while `ui_main.cpp:5234` proves the button-off override on the Export page and `shownArmRenders` covers both directions cleanly.
+- **For win:** `claude-work/sane-15-visible-arm` (`ba3ad0c1b`, `SC-691`) — **LAND** (no blocking findings; `0` conflicts vs `win/landing-24-december` `dd532277c`; `6/6` validators, `3/3` `-Wshadow`, and `adi_ui_document_tests --export-blocks-only` `27/27` PASS).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-11-auto-fades-render` (`31e9b38e1`, `SC-687`)
 
 - **Verdict:** **LAND** (no findings).
