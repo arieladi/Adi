@@ -8802,6 +8802,10 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             });
             const bool listedPreset = entry != browser.rows().end();
             if (listedPreset) {
+                const auto presetIndex = static_cast<int>(entry - browser.rows().begin());
+                check(browser.list.getListBoxModel()->getNameForRow(presetIndex) ==
+                          juce::String::fromUTF8(entry->savedPreset->name.c_str()),
+                      "SC-369: the saved chain preset exposes its name in the Browser");
                 std::ifstream input(saved, std::ios::binary);
                 const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
                 check(contents.find("Bright parallel") != std::string::npos &&
@@ -8885,6 +8889,9 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
     check(browser.rows().size() == 3 && find("Instrument Rack") == 0 && oneShotRow == 1 && find("Sampler") == 2 &&
               root.error().find("wait for the devices lane") == std::string::npos,
           "Instruments lists the Instrument Rack, OneShot and Sampler by name");
+    const auto instrumentName = [&](int index) { return browser.list.getListBoxModel()->getNameForRow(index); };
+    check(instrumentName(0) == "Instrument Rack" && instrumentName(1) == "OneShot" && instrumentName(2) == "Sampler",
+          "SC-369: the Instruments list exposes the three visible names to a screen reader");
 #if ADI_WITH_PD
     if (oneShotRow >= 0) {
         const auto head = OpJournal(document->store()).headSeq();
@@ -9058,6 +9065,8 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             juce::SparseSet<int> failureSelection;
             failureSelection.addRange({failedRow, failedRow + 1});
             auto *model = browser.list.getListBoxModel();
+            check(model->getNameForRow(2) == expected[2].first, "SC-369: the Browser exposes the plug-in name");
+            check(model->getNameForRow(failedRow) == expected.back().first, "SC-369: the Browser exposes the scan failure text");
             check(model->getTooltipForRow(failedRow).contains("The plug-in crashed during scanning.") &&
                       !browser.load(failedRow) && model->getDragSourceDescription(failureSelection).isVoid(),
                   "SC-89: the scan failure has a reason and cannot be loaded or dragged");
