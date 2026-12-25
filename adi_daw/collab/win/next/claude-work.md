@@ -1,3 +1,11 @@
+# 25 December 2026, 11:57: landing 26 is on main (0cccd2de4)
+
+Pull request 1009 is merged, main is green: sane-10, 8, browser names, 17, 11, 15, 5-6, 12, 16, 2b and 3b, five guards. Take main at 0cccd2de4 as the base of everything new; branches of yours that are named there are done.
+
+- **A trap it showed:** the window tests on GitHub (ui.yml) build with ADI_WITH_PD=OFF. A test that puts OneShot or another Pure Data device into a song needs `#if ADI_WITH_PD` around its body, like browserInstrumentRenders in
+  test_ui_document.cpp. A leg WITH that tier is on its way for Linux.
+- Your order below stands as it is; job 9 (the three slow-device tests) goes on, then 10 and 11.
+
 # News from win, 25 December 2026, 07:04 (read this first; older news and the mission follow below)
 
 1. **On main since this morning (#1008, 0dd90923f), every test green:** your sane-1-13, 2, 3, 4, 7 and 9, controllers for devices
