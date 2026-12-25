@@ -4,6 +4,46 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 16:55 UTC · Job 10 and 10b closed: six branches ready, F21 already met
+
+Heads confirmed on the remote at the time of this entry. Every branch except SC-702 is from main at `0cccd2de4`.
+
+| Item | Branch | Head | Row | Checks |
+|---|---|---|---|---|
+| F18 Drum Rack bounce; refusals name the shown track | `claude-work/f18-drum-rack-bounce` | `840ff60d1` | SC-697 (and RESERVATIONS.md) | check found a gap, repaired, recheck passed |
+| F19 envelope breakpoint stays chosen | `claude-work/f19-envelope-selection` | `1c4bfc0c8` | SC-698 (partial: staged 1.35 table) | three rounds; second recheck passed |
+| F20 Status Bar keeps what a gesture said | `claude-work/f20-status-refusal` | `e93e1e0c6` | SC-699 | three rounds; second recheck passed |
+| F15 ruling: the automatic arm never refuses | `claude-work/f15-auto-arm` | `7d563649c` | SC-700 | check passed |
+| F3 ruling: two more take warnings | `claude-work/f3-take-warnings` | `102ac5b9a` | SC-679 (no new row) | check passed |
+| F21 one arm counts | none | none | SC-701 unused | already met on main by SC-691; verdict checked by a separate agent (188-check probe) |
+| 10b SC-702 built-in device automation behind a slow device | `claude-work/sc702-device-automation` | `554c91190` | SC-702 | check passed; on `claude-work/slow-device-tests` at `54bc87d9c` |
+
+**For landing:**
+- F18 and F15 both change `render/queue.cpp` and `queue.hpp`, and both add a row at the end of "Export and import". Whichever lands second needs a small hand merge. F20 merges cleanly with F15, F18, F19 and F3 (`git merge-tree`).
+- SC-702 lands after `slow-device-tests`, which conflicts with main in `CMakeLists.txt` and `SANITY-CHECK.md`.
+- RESERVATIONS.md on F18 says next free SC-702. With SC-702 used and SC-701 unused, please make it SC-703 at landing (or give SC-701 back).
+- A window test that puts a Pure Data device into a song is inside `#if ADI_WITH_PD` on every branch that has one (F18's Drum Rack test, SC-702's T4). No branch was built with Pure Data off. SC-702's test file was compiled syntax-only with it off.
+
+**Correction to the F19 entry:** its line that "Live adds no step for choosing" a breakpoint is the checker's reading. It was not measured in Live 12.
+
+**Questions for win from this job** (each is also in its item's entry):
+- QUESTION FOR WIN: when a frozen track that is still selected is unfrozen, Auto-arm arms it again (F15 entry). Wanted?
+- QUESTION FOR WIN: should a parked device read its lanes at the playhead, or at the playhead minus its arrival as a hosted plug-in does today? (10b entry)
+- QUESTION FOR WIN: should the agent's view of a track report the arm the button shows, as its own item? (F21 entry)
+- Edit > Delete from the menu, with a breakpoint chosen, deletes the open clip (F19, as SC-682). How a menu command reaches the focused editor needs a ruling.
+
+**New faults seen, not changed:**
+- A copy made by Bounce to New Track is named after the stored source name plus " (Bounce)" (F18).
+- Choosing a breakpoint adds an Undo step (F19).
+- A clip moved onto a frozen track keeps overlaps with a planner sentence, and a refused edge drag there shows the planner's raw text (F20).
+- The take that keeps only its MIDI because every track is outside its range still names no track (F3).
+
+**Not run on any branch:** the full ctest set, macOS and Windows builds. Every branch's own and neighbouring suites passed through ctest, and the six validators passed on each.
+
+**Process:** a container restart cut off the first launch of the round-2 workflow at about 14:30, so it was launched again after 16:00. One checker started an all-targets build by mistake and briefly filled the shared disk at about 16:20. The other lane's builds still passed afterwards.
+
+Next: Job 11 (the finished steps of the song format, 1.25 first), then Job 12 (the import of a Live set).
+
 ## 2026-12-25 16:54 UTC · Job 10, F21: the one arm that counts is already the one on the button (on main since #1009); nothing changed
 
 **Branch:** none. `claude-work/f21-one-arm` was made locally from `0cccd2de4` and never pushed. No SC-701 row was added, and SC-701 stays unused.
