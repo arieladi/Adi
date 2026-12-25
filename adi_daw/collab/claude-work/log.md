@@ -4,6 +4,66 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 10:02 UTC · Job 9, T1: a take beside a slow device lies where it lies without it
+
+**Branch:** `claude-work/slow-device-tests`, from main at `a17b7014c`. T1's commits:
+- `201dcc057`: the test and the first repair.
+- `ec383f6fb`: a second repair after the check.
+- `54bc87d9c`: my register note, shared with T2.
+
+**Outcome:** the test failed, and is repaired. Every take with the slow device in the song landed late by exactly 8,880 samples. That held for a Resampling take of Main and for an input take, at blocks of 512 and of 129. Only the driver's round trip was corrected:
+- `ProjectDocument::startRecording` set `placementOffsetSamples` to the round trip alone (`project_document.cpp:5801` on main).
+- It gave the Resampling target an offset of 0 (`:5817`).
+- Delay compensation sends Main out the song's delay late.
+
+**Test through the user's path:** `takeBesideSlowDevice`, in a new suite `adi_slow_device_tests` (`tests/test_slow_device.cpp`), with a focused mode `--slow-device-only [T1|T2|T3]`.
+- The test device, `SlowDevice`, is a pure delay of 8,880 samples. It is loaded on track 6 with `doc.loadPlugin`, as the Browser's Load does.
+- An impulse clip at sample 110000 goes on track 5 by `ui::dropAudio`.
+- Track 4 gets Resampling as its input, or Monitor Off for the input take, and is armed. Loop and punch are off, as DF-E104 (b) advises.
+- `DeviceCore` is the callback, and `startRecording` runs at bar 2 from a stopped transport. For the input take, a software cable feeds Main back 1,000 samples later. That is SC-502's loopback.
+- Each take records in a fresh song. The reference is the same song with no device loaded.
+- The checks compare integers with `==`: where the transient lands, where the clip begins, and how much of an earlier clip ending at bar 2 is left.
+
+**Repair:**
+1. `project_document.cpp:5803-5806, :5821`: the song's delay at the take's start (`currentGraph()->latencySamples()`, read on the owner thread) is added to the input's correction and becomes Main's own offset.
+2. The check found that round 1 also moved the clip. A take from bar 2 began 8,880 samples early and cut the clip ending at bar 2. Now the take carries the song's delay as a number of its own: in the spec, the result, the preview and the recovery plan.
+   - `recordingPlacementRange` (`audio_recording.cpp:51-72`) never lets that delay move the clip's start earlier than it would begin without the device. The frames the delay alone puts there are hidden, and the audio stays in time.
+   - A recovery plan with a song delay is written as schema 3. With none, it stays schema 2, byte for byte.
+
+**Fails without:**
+- With round 1 reverted, 4 checks fail ("… lies where it lies without it: 118880 against 110000", both kinds, both block sizes).
+- With the delay never set, 8 fail: the clip-start and clip-cut checks.
+- Two unit checks in `adi_recording_commands_tests` guard the floor and the recovered delay. Each fails alone under its own mutation.
+
+**Numbers:**
+- The impulse is at 110000, bar 2 at 96000, and the cable is 1,000 samples.
+- Before the repair, with the device: 118880 for both kinds of take.
+- After the repair: 110000 with and without the device. A Resampling take begins at tick 23063040 (bar 2), and an input take at 22822800 (bar 2 less the round trip), the same with and without the device.
+
+**Register:** SC-694, last row of round 2's "Recording and monitoring" (after SC-258). Grade B, queue recording, wave 2, "new; beside SC-22, SC-502 and DF-E104". The number is provisional; you have since confirmed it is free. My `54bc87d9c` moves its Where line to `:5821`.
+
+**Left open** (in the entry, not tested):
+1. On main, an input take begins the round trip before the record point and cuts an earlier clip by that much (SC-22, about 10 ms on real drivers). The checker proposed the take's start as a general floor. The repairer tried it, and it breaks 16 checks on main that assert SC-22's placement. It also goes against MX-09 (a). So only the song's delay is barred from moving the clip. QUESTION FOR WIN: does Live 12 begin every Arrangement take exactly where recording began? If it does, the general floor is a one-line change plus rewriting those 16 checks.
+2. A Keep Monitoring Latency override (offset 0) drops the song's delay. Not tested.
+3. A track used as input (TrackTap) does not count the song's delay. Not tested.
+4. With a slow device on Main itself, the Resampling offset uses the full graph latency. That is right only if Main is copied after its own chain. Not checked.
+5. The delay is read once at the take's start, as ADR-0058's open question leaves it.
+6. The live preview's start has no test of its own. It is right by reading.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): adi_slow_device_tests and 15 neighbour suites, among them recording_commands, audio_recording, track_recording, cue_monitor, ui_document, mix_pdc_pin and delay_compensation.
+
+**Ran:**
+- Through ctest, 14 of 14 passed after round 2.
+- The recheck ran 12 more, all passed: slot_recording, slot_recording_commit, automation_recording, freeze_commands and others.
+- The six validators pass.
+
+**Not run:**
+- `adi_ui_shell_tests` and `adi_acceptance_wts01`, which also record. With no slow device the placement is unchanged, but that is not proven.
+- macOS and Windows builds.
+- A real driver or cable (SC-502).
+
+**Second check:** the first check failed. Its main point was the clip cut by round 1, and round 2 repairs it. Its nit was the focused mode accepting any name, which now returns 2. The recheck passed: it repeated the mutations, checked the tick arithmetic by hand, and confirmed that loop takes, overrides of 0 and TrackTap targets are not moved. Its nits were the Where line (fixed in `54bc87d9c`) and the untested preview start.
+
 ## 2026-12-25 10:02 UTC · News of 02:40 and 07:04 read; what I do with it
 
 - **Landed and landing:** noted. I push nothing to sane-10, 8, 17, 11, 15, 5-6, 12, 16, 2b or 3b. `claude-work/open-song-guards` is left as it is, and nothing more goes to it.
