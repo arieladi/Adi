@@ -5923,7 +5923,12 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         }
     }
     // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
-    spec.placementOffsetSamples = deviceLatencySamples;
+    // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
+    // plays to what they hear: the input arrives that much later too (SC-694).
+    const auto *graph = session_.graph().currentGraph();
+    const std::int64_t songDelay = graph ? graph->latencySamples() : 0;
+    spec.placementOffsetSamples = deviceLatencySamples + songDelay;
+    spec.songDelaySamples = songDelay; // it moves the audio, never the clip's start (recordingPlacementRange)
     spec.sampleRate = static_cast<std::uint32_t>(std::lround(engineRate_));
     spec.maxFrames = static_cast<std::uint32_t>(std::max<std::int32_t>(1, engineFrames_));
     spec.format = format;
@@ -5936,9 +5941,9 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         }
         const auto *track = current->findTrack(id);
         if (track && track->inputRef == kResamplingInput) {
-            // Main is already on the project's callback clock. The hardware
+            // Main is on the project's callback clock, the song's delay late. The hardware
             // input's round-trip correction does not apply to this stereo bus.
-            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::MainMix});
+            spec.targets.push_back({id, {0, 1}, songDelay, engine::RecordingSource::MainMix});
             continue;
         }
         const auto channels = track ? channelsForInput(track->inputRef, inputs) : std::span<const std::uint32_t>{};

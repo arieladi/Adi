@@ -339,7 +339,7 @@ private:
         float g[5] = {1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
         double w[5] = {1.0, 1.0, 1.0, 0.0, 0.0};
     };
-    [[nodiscard]] Gains desired(const StripLanes* lanes, std::int32_t frame) noexcept;
+    [[nodiscard]] Gains desired(const StripLanes* lanes, std::int32_t frame, std::int32_t arrival) noexcept;
 
     /// The five-millisecond ramp toward a target, at one width. A strip runs
     /// one of the two in any graph. The strip outlives every graph, so at a

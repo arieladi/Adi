@@ -6425,7 +6425,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
                 const auto offset = mapping ? mapping->placementOffsetSamples : std::nullopt;
                 if (const auto &punch = preview->punchedPlacement; !preview->loop && punch) {
                     const auto frames = std::max(preview->peaks.frames, live->capturedFrames);
-                    const auto range = punchedPreviewRange(*punch, frames, preview->peaks.sampleRate, *tempo, offset);
+                    const auto range = punchedPreviewRange(*punch, frames, preview->peaks.sampleRate, *tempo, offset,
+                                                             preview->songDelaySamples);
                     if (range) {
                         start = range->startTicks;
                         end = range->endTicks;

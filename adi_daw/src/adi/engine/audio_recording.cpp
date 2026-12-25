@@ -45,8 +45,18 @@ std::int64_t recordingLatencyCorrection(std::int64_t driverSamples, double sampl
     return driverSamples + errorSamples;
 }
 
+// The song's delay moves the audio, not the clip: the clip begins where it would without that
+// delay, and never before the take's own start. A slow device on any track would otherwise cut
+// the clip that ends where recording began by its whole delay (SC-694). 0 when there is none.
+static std::int64_t songDelayFloor(std::int64_t startSample,std::int64_t offsetSamples,
+                                   std::int64_t songDelaySamples) noexcept {
+    if(songDelaySamples <= 0 || startSample < 0)
+        return 0;
+    return songDelaySamples <= offsetSamples ? startSample-(offsetSamples-songDelaySamples) : startSample;
+}
+
 std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,std::uint64_t frames,
-    std::int64_t offsetSamples,const RecordingPunchWindow& punch) noexcept {
+    std::int64_t offsetSamples,const RecordingPunchWindow& punch,std::int64_t songDelaySamples) noexcept {
     constexpr auto ceiling = std::numeric_limits<std::int64_t>::max();
     const auto placed = recordingPlacementStart(startSample,offsetSamples);
     if(!placed || frames > static_cast<std::uint64_t>(ceiling))
@@ -59,7 +69,8 @@ std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,std
     if(start > ceiling-count)
         return {};
     const auto end = start+count;
-    const auto keptStart = std::max({start,std::int64_t{0},punch.in ? punch.in->sample : std::int64_t{0}});
+    const auto keptStart = std::max({start,std::int64_t{0},songDelayFloor(startSample,offsetSamples,songDelaySamples),
+                                     punch.in ? punch.in->sample : std::int64_t{0}});
     const auto keptEnd = punch.out ? std::min(end,punch.out->sample) : end;
     if(keptStart >= keptEnd)
         return {};
@@ -115,7 +126,7 @@ AudioRecordingPreview::Range AudioRecordingPreview::latestPass(std::uint64_t acc
     const auto offset = trackOffsetSamples.value_or(placementOffsetSamples);
     if (!loop) {
         // The same range the landed clip will play, hidden frames before song zero included.
-        const auto placed = recordingPlacementRange(rawStartSample, frames, offset, {});
+        const auto placed = recordingPlacementRange(rawStartSample, frames, offset, {}, songDelaySamples);
         return placed ? Range{placed->timelineStartSample, placed->sourceStartFrame, placed->frames}
                       : Range{startSample, 0, 0};
     }
@@ -490,9 +501,11 @@ struct Job {
                 const auto offset = spec.placementOffsetSamples;
                 accumulatingPreview.rawStartSample = start;
                 accumulatingPreview.placementOffsetSamples = offset;
+                accumulatingPreview.songDelaySamples = spec.songDelaySamples;
                 // A loop pass keeps its timeline and reads the file later (loopPassPlacement).
-                accumulatingPreview.startSample =
-                    spec.loop ? start : recordingPlacementStart(start, offset).value_or(start);
+                accumulatingPreview.startSample = spec.loop ? start
+                    : std::max(recordingPlacementStart(start, offset).value_or(start),
+                               songDelayFloor(start, offset, spec.songDelaySamples));
                 if (punchWindow.active())
                     accumulatingPreview.punchedPlacement = AudioRecordingPreview::PunchedPlacement{start, offset, punchWindow};
                 accumulatingPreview.loop = spec.loop;
@@ -818,6 +831,7 @@ AudioRecordingResult AudioRecordingResult::fromInterrupted(recording_recovery::O
     const auto start=recording_recovery::readStart(directory,plan.recordingId);
     result.startSample=start.sample;
     result.placementOffsetSamples=plan.placementOffsetSamples;
+    result.songDelaySamples=plan.songDelaySamples;
     result.punchWindow_=start.punch;
     result.sampleRate=plan.sampleRate;
     result.loop_=plan.loop;
@@ -1037,6 +1051,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
     AudioRecordingResult result;result.failure=job->failure.load(std::memory_order_acquire);result.sampleRate=job->spec.sampleRate;
     result.frames=job->logicalWritten.load(std::memory_order_acquire);result.startSample=job->firstSample.load(std::memory_order_acquire);result.tracks=job->tracks;
     result.placementOffsetSamples=job->spec.placementOffsetSamples;
+    result.songDelaySamples=job->spec.songDelaySamples;
     result.finalizedPrefix_=job->finalized;
     result.sourceProject_=job->spec.sourceProject;
     result.loop_=job->spec.loop;

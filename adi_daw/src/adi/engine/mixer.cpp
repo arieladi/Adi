@@ -151,7 +151,7 @@ StripNode::MidiAudibleRun StripNode::midiAudibleRun(const NodeIo& io, std::int32
     return {audible, frame + static_cast<std::int32_t>(remaining)};
 }
 
-StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame) noexcept {
+StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame, std::int32_t arrival) noexcept {
     double vol = volumeDb_.load(std::memory_order_relaxed);
     double pan = pan_.load(std::memory_order_relaxed);
     const int law = law_.load(std::memory_order_relaxed);
@@ -164,7 +164,11 @@ StripNode::Gains StripNode::desired(const StripLanes* lanes, std::int32_t frame)
         // A parked playhead is ONE position. sampleAt answers position + offset
         // whether the transport is playing or not, and reading a block ahead
         // of a stopped playhead made a sloped lane saw at the block rate.
-        const std::int64_t at = transport->sampleAt(transport->playing() ? frame : 0);
+        // Playing, the audio here is `arrival` behind the transport (a slow device before the
+        // strip), so the lane is read that far back, on device automation's clock (SC-695).
+        // Parked, it is read at the playhead (ADR-0164 d1).
+        const bool playing = transport->playing();
+        const std::int64_t at = playing ? transport->inputSample(frame, arrival) : transport->sampleAt(0);
         if (lanes->volume != nullptr) vol = valueAt(*lanes->volume, at);
         if (lanes->pan != nullptr) pan = valueAt(*lanes->pan, at);
         if (lanes->panLeft != nullptr) left = valueAt(*lanes->panLeft, at);
@@ -302,7 +306,7 @@ void StripNode::silenceTaps(const NodeIo& io) noexcept {
     // fader or a send pulled down, a mute -- is landed now, where nobody can
     // hear it. Woken, the strip starts at it, rather than ramping away from
     // the gain it fell asleep at and playing that gain's first 5 ms.
-    const Gains d = desired(lanesFor(io), io.blockOffset);
+    const Gains d = desired(lanesFor(io), io.blockOffset, io.alignedArrival);
     if (lastWidth_ == 32) ramp32_.land(d.g);
     else if (lastWidth_ == 64) ramp64_.land(d.w);
 }
@@ -421,7 +425,7 @@ void StripNode::processGains(const NodeIo& io, const T* const* in, T* const* out
     Ramp<T>& r = ramp<T>();
     const std::int32_t frames = rampFrames_.load(std::memory_order_relaxed);
     auto retargetAt = [&](std::int32_t frame) {
-        const Gains d = desired(lanes, frame);
+        const Gains d = desired(lanes, frame, io.alignedArrival);
         if constexpr (std::is_same_v<T, float>) r.retarget(d.g, frames);
         else r.retarget(d.w, frames);
     };

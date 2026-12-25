@@ -1516,7 +1516,8 @@ RecordingEdit RecordingEdit::prepareLinear(Store& store, const engine::AudioReco
             sourceIndices.reserve(ids.size());
             for (std::size_t index = 0; index < ids.size(); ++index) {
                 const auto offset = recorded.tracks[index].placementOffsetSamples.value_or(placementOffsetSamples);
-                const auto range = engine::recordingPlacementRange(recorded.startSample, recorded.frames, offset, punch);
+                const auto range = engine::recordingPlacementRange(recorded.startSample, recorded.frames, offset, punch,
+                                                                   recorded.songDelaySamples);
                 if (!range) {
                     // A corrected start the song clock can hold, with no frame left to place: every
                     // frame fell outside the punch, or before the song's start.

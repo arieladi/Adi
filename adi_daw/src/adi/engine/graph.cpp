@@ -2156,6 +2156,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         silence.configuredLatency = configuredLatency;
         silence.sampleRate = sampleRate_;
         silence.inputArrival = physicalArrival;
+        silence.alignedArrival = arrival;
         silence.exporting = exporting_;
         s.node->silenceTaps(silence);
         ++r.stats.nodesSuspended;
@@ -2259,6 +2260,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         nio.pluginOutputs = s.pluginOutputs;
         nio.configuredLatency = configuredLatency;
         nio.inputArrival = physicalArrival;
+        nio.alignedArrival = arrival;
         nio.exporting = exporting_;
         nio.deviceTransport = deviceTiming ? &devicePosition : nullptr;
 
