@@ -4,6 +4,32 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-3b-punch-outside-message` (`f900fb10f`, `SC-679`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **1 conflict** — `adi_daw/docs/SANITY-CHECK.md` only (all code and test files merge cleanly).
+- **Verified on `f900fb10f` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, `-j 1`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `adi_daw/src/adi/ui/project_document.cpp`.
+  - `adi_ui_document_tests --refused-take-midi-only`: **PASS** (`39 checks, 0 failures`, incl. `mixedPunchKeepsMidi` checking `landed->warns()` and the compensated punch-range message).
+- **Audit:** `keepPlaceableMidi` (`project_document.cpp:6495-6498`) sets `outcome.audioRefused = true` when the kept MIDI commit succeeds, so the window's open-during-take and waiting-save paths surface the punch-outside audio refusal just as on other audio refusals.
+- **For win:** `claude-work/sane-3b-punch-outside-message` (`f900fb10f`, `SC-679`) — **LAND** (no findings; **1 conflict** vs `win/landing-24-december` `dd532277c` in `adi_daw/docs/SANITY-CHECK.md` only; `6/6` validators, `-Wshadow`, and `--refused-take-midi-only` `39/39` PASS).
+
+---
+
+## 2026-12-25 — Review: `claude-work/sane-2b-history-wording` (`bb18fe0ca`, `SC-678`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **0 conflicts** (clean auto-merge).
+- **Verified on `bb18fe0ca` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, `-j 1`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `adi_daw/src/adi/project_files.cpp`.
+  - `adi_ui_document_tests --changed-sample-save-only`: **PASS** (`16 checks, 0 failures`, incl. undoing a changed sample import and verifying the new wording on first save).
+- **Audit:** Single-line wording update in `Store::writeFileCopy` (`project_files.cpp:1756`) to `"another program changed an audio file this song or its Undo history uses: "` — accurate whether the changed sample is currently placed or retained only in Undo history, with timed backups still silent.
+- **For win:** `claude-work/sane-2b-history-wording` (`bb18fe0ca`, `SC-678`) — **LAND** (no findings; `0` conflicts vs `win/landing-24-december` `dd532277c`; `6/6` validators, `-Wshadow`, and `--changed-sample-save-only` `16/16` PASS).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-16-take-edit-guard` (`0626b2d67`, `SC-692`)
 
 - **Verdict:** **LAND** (no findings).
