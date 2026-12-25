@@ -4,6 +4,63 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 15:37 UTC · Job 10, F3 ruling: two more takes that lost a track's audio now warn
+
+**Branch:** `claude-work/f3-take-warnings` at `102ac5b9a`, from main at `0cccd2de4`. One commit.
+
+**Verdict on the finding:** right, and a little wider than written.
+- **Punched take:** in `pollTakePublication`, the `skippedAudioTracks` branch (`project_document.cpp:6698-6708` on main) added "Audio on one track fell outside its compensated punch range." but left `audioRefused` unset, so `warns()` was false. The same branch also covers a take with no punch, where a track's audio fell before the song's start after latency compensation. That case was silent too, and the fix covers it.
+- **Loop take:** in `landTake`'s loop path, `unplacedTrack` added only "Some tracks had no audio in a corrected pass.", with `audioRefused` unset. That includes the MIDI-only fallback.
+- **One narrowing:** `prepareLoopCommit` marks a track only when it has no audio in *any* pass (`recording_commands.cpp:1790-1814`). A track placed in passes 1 and 2 but with nothing in a short last pass loses nothing: that tail was never captured, as at the end of any take. So it gets no warning, which follows "nothing at all when nothing was lost". For a track with nothing in any pass, every captured pass is missing, and the sentence names them all.
+
+**Test through the user's path:** the document calls the window makes (`startRecording` with the device correction the window passes, blocks with a note, `stopRecording`, `settleRecording`, `takeLanded`). The tests check `warns()`, which is what the window's two paths read: a song opened during the take (`ui_main.cpp:2791`) and a save waiting for it (`:6177`). Focused mode `--refused-take-midi-only`. Checks:
+- `mixedPunchKeepsMidi(keepSecondAudio=true)`: a punched take that lost one track's audio warns with 'A piece of the take is missing: the audio of "3 Audio" fell outside its compensated punch range.'
+- `lostTakeAudioWarns`, a plain take with a round trip longer than the take: it warns with 'A piece of the take is missing: the audio of "3 Audio" fell before the song's start after latency compensation.'
+- A loop take with two passes and one track with nothing in either: it warns with 'The sound of passes 1 and 2 on "3 Audio" is missing: after latency compensation, none of it lies within the take.'
+- A loop take that keeps only its MIDI warns too. Its message starts "Recorded MIDI in the loop." and ends with the same sentence.
+- A plain take and a loop take that lose nothing do not warn, and have no "is missing" in the message.
+
+No test uses a Pure Data device: takes record without an instrument.
+
+**Fix:**
+- `project_document.cpp:6720-6729`: the linear branch collects the names of the tracks whose clip was not placed, as their headers show them, and sets `take.outcome.audioRefused`. The new helper `quotedTrackNames` is at `:6221`.
+- `:6487`, `:6511`, `:6570-6581`: the loop path collects the unplaced tracks, writes one sentence naming the passes and tracks, and sets `outcome.audioRefused`.
+- The comment on `TakeLanded::audioRefused` (`project_document.hpp:332`) is updated.
+- The new sentences replace the old ones in the Status Bar rather than adding to them.
+
+**Fails without:**
+- Before the fix: 80 checks, 4 failures, the four warning checks. The two no-loss checks passed.
+- With only the linear `audioRefused` line removed: 2 failures (the punched take, and the take before the song's start).
+- With only the loop line removed: 2 failures (the loop take, and the take that kept only its MIDI).
+
+**Register:** SC-679 (Recording and monitoring), no new row.
+- The body gains a passage on the two takes, quoting both sentences. It says a take that lost nothing does not warn.
+- The state gains "Fixed on `claude-work/f3-take-warnings` · tests `mixedPunchKeepsMidi` … and `lostTakeAudioWarns` …".
+- The source gains "two more take warnings found in Job 8, F3 addition; ruled 25 December".
+
+**For win:** a lone "pass 3", as in your example, can never come out. Losing only the last pass never loses captured audio, so a warning comes only when a track has nothing in any pass, and then it names every captured pass.
+
+**Left undone:** the take where every track is outside its range and only the MIDI is kept (warned since sane-3b) still says "Audio stayed in the recording folder because no audio remains within the compensated punch range" without naming the track. The ruling's two cases did not include it.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2, lane A): ADI, ui_document, ui_shell, ui_mix_functions, track_recording, recording_commands and acceptance_wts01.
+
+**Ran:**
+- `--refused-take-midi-only` with a fresh ADI_HOME: 80 checks, 0 failures.
+- Through ctest, all passed: ui_document, track_recording, recording_commands, ui_mix_functions, ui_quit_export, acceptance_wts01 and ui_shell.
+- The six validators pass.
+
+**Not run:**
+- The full ctest set, and acceptance_wts01_vst3 (not built).
+- The window driven by hand.
+- macOS and Windows builds; repeated names in one scope were checked only by reading.
+
+**Second check** (a separate agent) passed with no problems.
+- It confirmed the warning is set in exactly the two places the ruling names, and that `unplacedNames` uses the same test as `prepareLoopCommit`, so the names match the tracks that were skipped.
+- It reproduced the narrowing with a temporary 300-sample round trip: the loop track was placed in pass 1 only, and no warning came, as ruled.
+- Both revert runs gave 2 failures each.
+
+For win: fixes ready: claude-work/f3-take-warnings at 102ac5b9a (from main at 0cccd2de4)
+
 ## 2026-12-25 13:11 UTC · Job 10, F15 ruling: an arm that only follows the selection never refuses a render
 
 **Branch:** `claude-work/f15-auto-arm` at `7d563649c`, from main at `0cccd2de4`. One commit.
