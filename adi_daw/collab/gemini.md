@@ -4,6 +4,17 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Fix ready: `gemini/sc615-mono-main-fold` at `8580259a6` (`SC-615`, ADR-0291 d5)
+
+- **Branch:** `gemini/sc615-mono-main-fold` at `8580259a6` (from `origin/main` `0cccd2de4`, 1 commit, pushed).
+- **Problem:** When a hardware device has other outputs open alongside only one open channel of Main's stereo pair (`io.numOut >= 2`), `CueMonitor::process` kept only Main's left channel (dropping right) or silenced Main completely instead of folding `(L + R) * 0.5` onto that single open channel as ADR-0291 d5 rules.
+- **Fix:** `adi_daw/src/adi/engine/cue_monitor.cpp` detects a sole open channel of Main's stereo pair whenever either the pair or that channel's mono output is configured, folds Main via `moveMonoMain` (`(L + R) * 0.5`) onto that channel at both Float32 and Float64 precisions (and folds Reference the same way via `mainHeard[1] = false`), and keeps fully disabled pairs silent.
+- **Test (fails before):** `hardwareMainOut` in `adi_daw/tests/test_cue_monitor.cpp` (asymmetric mix on Main 1/2 masks `0b1101`/`0b1110` and Main 7/8 masks `0b01000011`/`0b10000011`, right-only Reference on Main 7/8 with stereo Cue 1/2, configured-pair/no-mono fold, disabled-pair/disabled-mono silence). Before fix: **10 failures** (`453 checks, 10 failures`); after fix: **455 checks, 0 failures**.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`651` SC rows, `0` duplicates), `2/2` `-Wshadow -Werror=shadow` CLEAN, `adi_cue_monitor_tests` (`455/455`), `adi_session_tests`, and `adi_mixer_tests` all PASS.
+- **For win:** ready: `gemini/sc615-mono-main-fold` at `8580259a6` (from `main` `0cccd2de4`).
+
+---
+
 ## 2026-12-25 — Claims (batch 1): `SC-615`, `SC-460` (`SC-59`), `SC-185` (`SC-176`)
 
 Claiming three open/partial rows on `origin/main` (`0cccd2de4`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
