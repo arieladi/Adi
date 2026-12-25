@@ -65,10 +65,16 @@ AudioEnvelopeEditor::AudioEnvelopeEditor(ClipViewPanel& panel) : panel_(panel) {
     }
 }
 void AudioEnvelopeEditor::sync() {
+    // SC-698: a chosen breakpoint stays chosen when the clip is read again, until the user clicks
+    // elsewhere, chooses another lane or clip, or presses Escape.
+    std::optional<std::uint64_t> chosen;
+    if(selected_ && *selected_<data_.points.size())chosen=data_.points[*selected_].point_id;
+    const auto lane=lane_;
     dragging_=false;
     selected_.reset();
     const auto* details=panel_.details();
     if(!details || !details->modulation) {clip_=0;return;}
+    if(clip_!=details->id)chosen.reset();
     clip_=details->id;
     const auto* node=panel_.node();
     const bool beats=node && node->audio && node->audio->warpMode=="beats";
@@ -78,6 +84,9 @@ void AudioEnvelopeEditor::sync() {
     if(!chooser_.isItemEnabled(static_cast<int>(lane_)+1))lane_=clip_mod::Gain;
     chooser_.setSelectedId(static_cast<int>(lane_)+1,juce::dontSendNotification);
     data_=(*details->modulation)[lane_];
+    if(lane_!=lane)chosen.reset();
+    for(std::size_t i=0;chosen && i<data_.points.size();++i)
+        if(data_.points[i].point_id==*chosen)selected_=i;
     const auto end=std::max<std::int64_t>(1,details->endMarkerTicks.value_or(details->lengthTicks.value_or(textproj::kWhole)));
     if(data_.points.empty()) {
         data_.start=std::min(details->contentOffsetTicks,end-1);
@@ -102,6 +111,7 @@ void AudioEnvelopeEditor::sync() {
 }
 bool AudioEnvelopeEditor::choose(clip_mod::Lane lane) {
     if(!chooser_.isItemEnabled(static_cast<int>(lane)+1))return false;
+    if(lane!=lane_)selected_.reset();
     lane_=lane;sync();return true;
 }
 bool AudioEnvelopeEditor::commit() {
@@ -203,6 +213,7 @@ void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
     }
     if(selected_ && (e.mods.isRightButtonDown() || e.getNumberOfClicks()>1)) {
         data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+        selected_.reset();
         commit();return;
     }
     if(!selected_) {
@@ -232,9 +243,10 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
         if(data_.points[i].point_id==id)selected_=i;
 }
 bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
-    if(key==juce::KeyPress::escapeKey){sync();return true;}
+    if(key==juce::KeyPress::escapeKey){selected_.reset();sync();return true;}
     if(selected_ && (key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey)){
         data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+        selected_.reset();
         return commit();
     }
     // SC-682: Delete is the editor's while it has the keyboard, as in the Sample Editor. With no

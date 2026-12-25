@@ -11784,7 +11784,13 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
             return clip_mod::read(document->store().db(), id)[id][clip_mod::Gain].points.size();
         };
         check(envelopes.hasKeyboardFocus(true) && points() == 1, "SC-682: a click draws a breakpoint");
-        check(press() && points() == 1, "SC-682: Delete after drawing a breakpoint leaves the open clip");
+        // SC-698: the drawn breakpoint stays chosen, so Delete removes it and only it.
+        peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+        root.frame();
+        check(clipKept() && points() == 0, "SC-682: Delete after drawing a breakpoint removes it and leaves the open clip");
+        clickThroughPeer(peer, envelopes, spot);
+        root.frame();
+        check(points() == 1, "SC-682: a click draws the breakpoint again");
         clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::rightButtonModifier);
         root.frame();
         check(clipKept() && points() == 0, "SC-682: a right-click deletes the breakpoint");
@@ -11805,6 +11811,167 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
               "SC-682: the remapped Delete key with no breakpoint chosen leaves the open clip");
         mappings->removeKeyPress(remapped);
     }
+    panel.showEnvelopes(false);
+    settings.set("record.shortSampleMode", previousMode, {}, error);
+    commands.detach(root);
+    document->release();
+}
+// SC-698. A breakpoint of an audio clip's envelope stays chosen after the click, while the window
+// runs its frames, until the user clicks elsewhere. Delete then removes that breakpoint and nothing
+// else. (The envelopes need the staged 1.35 clip_modulation table.)
+void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "envelope-choice.adi", true, {}, error);
+    check(document != nullptr, "SC-698: a project for the envelope breakpoints");
+    if (!document)
+        return;
+    test::applyClipModulation(document->store().db());
+    test::applyGrooves(document->store().db());
+    if (!document->store().db().tableExists("clip_beat_origins")) {
+        std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
+        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+    }
+    test::applyWarpSettings(document->store().db());
+    test::applyClipRamSchema(document->store());
+    const auto wav = dir / "envelope-choice.wav";
+    {
+        std::vector<float> frames(96000, .3f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+        writer.write(frames.data(), static_cast<std::uint32_t>(frames.size()));
+    }
+    AudioImport import;
+    if (!document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import)) {
+        check(false, "SC-698: read the file");
+        return;
+    }
+    auto drop = dropAudio(*document->view().current(), 4, 0, "Loop", import);
+    if (!drop.refusal.empty() || !document->ops().submit(std::move(drop.ops)).ok || !document->synchronise()) {
+        check(false, "SC-698: place a sample on the audio track");
+        return;
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "envelope-choice");
+    UiPeerRoot peer;
+    peer.setSize(1440, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    root.frame();
+    const auto *track = root.reader().findTrack(4);
+    const auto id = track && !track->clips.empty() ? track->clips.front()->id : 0;
+    root.arrangement.selectClip(4, id);
+    if (!root.state().clipView)
+        root.command(AppCommands::ToggleClipView);
+    root.frame();
+    auto &panel = root.clipView;
+    // Warp on, as a short sample warped as a loop, so the clip has envelopes.
+    auto &settings = commands.writableSettings();
+    const auto previousMode = settings.get("record.shortSampleMode");
+    check(settings.set("record.shortSampleMode", "warpedLoop", {}, error), "SC-698: Warp a short sample as a loop");
+    panel.mouseDown(pressAt(panel, panel.warpBox().getCentre().toFloat(), juce::ModifierKeys::leftButtonModifier));
+    root.frame();
+    check(panel.envelopesTab().isVisible(), "SC-698: the warped clip has an Envelopes tab");
+    clickThroughPeer(peer, panel.envelopesTab(), panel.envelopesTab().getLocalBounds().getCentre());
+    root.frame();
+    auto &envelopes = panel.audioEnvelopes;
+    check(panel.envelopesShown() && envelopes.isShowing() && envelopes.choose(clip_mod::Gain),
+          "SC-698: a click on the Envelopes tab shows the Gain envelope");
+    if (!envelopes.isShowing()) {
+        settings.set("record.shortSampleMode", previousMode, {}, error);
+        commands.detach(root);
+        document->release();
+        return;
+    }
+    const auto clipKept = [&] {
+        const auto *audio = document->view().current()->findTrack(4);
+        return id != 0 && audio != nullptr && audio->clips.size() == 1 && audio->clips.front()->id == id;
+    };
+    const auto points = [&] { return clip_mod::read(document->store().db(), id)[id][clip_mod::Gain].points; };
+    // The window draws several frames between the user's click and the key.
+    const auto runFrames = [&] {
+        for (int i = 0; i < 4; ++i)
+            root.frame();
+    };
+    const auto plot = envelopes.plotArea();
+    const juce::Point<int> first{plot.getX() + plot.getWidth() / 4, plot.getCentreY()};
+    const juce::Point<int> second{plot.getX() + plot.getWidth() * 3 / 4, plot.getY() + plot.getHeight() / 4};
+    const juce::Point<int> third{plot.getCentreX(), plot.getY() + plot.getHeight() * 3 / 4};
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    const auto drawn = points();
+    check(drawn.size() == 2 && envelopes.hasKeyboardFocus(true), "SC-698: two clicks draw two breakpoints");
+    if (drawn.size() != 2) {
+        settings.set("record.shortSampleMode", previousMode, {}, error);
+        commands.detach(root);
+        document->release();
+        return;
+    }
+    const auto keep = drawn[1].point_id;
+    const auto seq = [&] { return OpJournal(document->store()).headSeq().value_or(0); };
+    const auto has = [](const std::vector<AutomationPoint> &list, std::uint64_t pointId) {
+        return std::any_of(list.begin(), list.end(), [&](const auto &p) { return p.point_id == pointId; });
+    };
+    // A click on the first breakpoint chooses it; frames pass; Delete removes it alone.
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    auto head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    auto now = points();
+    check(clipKept() && now.size() == 1 && has(now, keep) && seq() == head + 1,
+          "SC-698: Delete, frames after the click, removes the chosen breakpoint and nothing else");
+    // Nothing is chosen any more: a second Delete removes nothing.
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    now = points();
+    check(clipKept() && now.size() == 1 && has(now, keep) && seq() == head,
+          "SC-698: a second Delete, with no breakpoint chosen, removes nothing");
+    // A click elsewhere moves the choice: Backspace removes the new breakpoint and keeps the other.
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    clickThroughPeer(peer, envelopes, third);
+    runFrames();
+    check(points().size() == 2, "SC-698: a click on an empty spot draws a breakpoint");
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::backspaceKey));
+    runFrames();
+    now = points();
+    check(clipKept() && now.size() == 1 && has(now, keep) && seq() == head + 1,
+          "SC-698: after a click elsewhere, Backspace removes the breakpoint clicked last and keeps the other");
+    // Escape lets go of the chosen breakpoint.
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey));
+    runFrames();
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    check(points().size() == 1 && seq() == head, "SC-698: after Escape, Delete removes nothing");
+    // Another lane lets go of the choice, also where a breakpoint there has the same number.
+    const auto pitched = [&] { return clip_mod::read(document->store().db(), id)[id][clip_mod::Transpose].points; };
+    check(envelopes.choose(clip_mod::Transpose), "SC-698: the Transposition envelope is offered");
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    const auto pitchedIds = pitched();
+    check(pitchedIds.size() == 2 && has(pitchedIds, keep), "SC-698: two Transposition breakpoints, one with the same number");
+    check(envelopes.choose(clip_mod::Gain), "SC-698: back to the Gain envelope");
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    envelopes.choose(clip_mod::Transpose);
+    runFrames();
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    check(pitched().size() == 2 && points().size() == 1 && seq() == head,
+          "SC-698: after another lane is chosen, Delete removes nothing");
+    envelopes.choose(clip_mod::Gain);
     panel.showEnvelopes(false);
     settings.set("record.shortSampleMode", previousMode, {}, error);
     commands.detach(root);
@@ -54619,6 +54786,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--delete-focus-only") {
         browserDeleteKeepsSong(commands, temp.path());
         clipViewDeleteKeepsClip(commands, temp.path());
+        envelopeBreakpointStaysChosen(commands, temp.path());
         std::printf("%d checks, %d failures (Delete where the keyboard is)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -59213,6 +59381,7 @@ int main(int argc, char **argv) {
     trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
     trace("browserDeleteKeepsSong", [&] { browserDeleteKeepsSong(commands, temp.path()); });
     trace("clipViewDeleteKeepsClip", [&] { clipViewDeleteKeepsClip(commands, temp.path()); });
+    trace("envelopeBreakpointStaysChosen", [&] { envelopeBreakpointStaysChosen(commands, temp.path()); });
     trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
     trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
     trace("pasteAudioTwice", [&] { pasteAudioTwice(commands, temp.path()); });
