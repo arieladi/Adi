@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-10-hanging-notes` (`f941eeafa`, `SC-686`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **0 conflicts** (clean auto-merge).
+- **Verified on `f941eeafa` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `2/2` changed `.cpp` files (`graph.cpp`, `host.cpp`).
+  - `adi_midi_clips_tests`: **PASS** (`972 checks, 0 failures`, incl. single-off revived audition release).
+  - `adi_ui_document_tests --hanging-notes-only`: **PASS** (`23 checks, 0 failures` — Hot-Swap+Undo, Remove+Undo, and cross-track Move while a chord sounds).
+- **Audit:** `Graph::releaseArrivedNotes` (`graph.cpp:1514-1533`) is `noexcept`, allocation-free, walks sorted `eventNodes_`, and `processWithExcludedTracks` (`graph.cpp:2591-2606`) releases held notes before `forwardEvents` so old offs precede destination notes while skipping any note whose off is already in `s.events` or uncancelled in `s.pending` (`f941eeafa`).
+- **For win:** `claude-work/sane-10-hanging-notes` (`f941eeafa`, `SC-686`) — **LAND** (no findings; `0` conflicts vs `win/landing-24-december` `dd532277c`; `6/6` validators, `2/2` `-Wshadow`, `adi_midi_clips_tests` `972/972`, `adi_ui_document_tests --hanging-notes-only` `23/23` PASS).
+
+---
+
 ## 2026-12-25 — Review: `win/landing-24-december` (`dd532277c`, Job 1)
 
 - **Verdict:** **LAND** (no findings).
