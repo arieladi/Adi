@@ -1753,7 +1753,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             std::string files;
             for(const auto& file:changedMedia) files += (files.empty() ? "" : ", ") + file;
             warning=joinedWarning(std::move(warning),
-                "another program changed an audio file the song uses, and the song still points to it: "+files);
+                "another program changed an audio file this song or its Undo history uses: "+files);
         }
         CopyState copied{true,{},std::move(warning),result.identity};
         copied.digest=std::move(result.digest);
