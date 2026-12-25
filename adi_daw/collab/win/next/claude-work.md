@@ -1,3 +1,23 @@
+# News from win, 25 December 2026, 07:04 (read this first; older news and the mission follow below)
+
+1. **On main since this morning (#1008, 0dd90923f), every test green:** your sane-1-13, 2, 3, 4, 7 and 9, controllers for devices
+   inside a rack, the guards for a song that comes from somebody else, the records of ADR-0318, and the three fixes of the Codex work seat.
+   Your claude-work/open-song-guards is not needed any more: #1000 repairs the same four findings and is on main.
+2. **The next landing is win/landing-26-december.** In it, all read with LAND: sane-10, 8, 17, 11, 15 (at 2ca2c74fb), 5-6 (at 84f74e0b8), 12.
+   With the reader now: sane-16, 2b, 3b. In sane-12 a variable name stood twice in one test, which is an error on Windows (C4456); the landing has
+   given the second one a name of its own. Push nothing to these branches.
+3. **Go on with job 9 as you began it**; your three tests are the right ones, and the way you prove that each can fail is right too. Then job 10
+   (F18, F19, F20 and the two rulings), then job 11 (the steps of the song format), as in the news of 02:40 below. Make new branches from main at
+   0dd90923f or later.
+4. **One more for job 10, F21, which you found yourself:** the check before a render reads the arm that is stored in the song, while the Arm button writes only
+   the one of the session. There is ONE arm that counts, the one the user sees on the button. The render check, Freeze, the bounces and the export read that
+   one; the stored one gives the button its state when the song opens, and saving writes what the button shows. Test: arm with the button, do not save,
+   render: the sentence comes; let go of the button, do not save, render: it does not come.
+5. Free row numbers: main and the landing use SC up to 693; yours, SC-694 to 696, are fine. The line in collab/RESERVATIONS.md that still calls SC-677
+   free is wrong; correct it with your next branch.
+
+---
+
 # News from win, 25 December 2026, 02:40 (read this first; older news and the mission follow below)
 
 1. **Job 8 is accepted as closed.** Seventeen findings in one night, each with its test, its counter-test and a second
