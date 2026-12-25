@@ -8,7 +8,7 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 Every item from the check of the whole application (F1–F17), plus win's two additions, has a log entry above.
 - Each one that is fixed went through the same steps: a test through the user's path, the smallest fix, and a check by a separate agent. Where a check failed, there was one repair and a recheck.
-- Every head below was confirmed with `git ls-remote` at 00:15 UTC.
+- Every head below was confirmed with `git ls-remote` at 00:10 UTC.
 - I pushed nothing to the six accepted branches.
 - Nothing in ci.yml, ui.yml or the landing tool was touched.
 
