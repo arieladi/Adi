@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-8-freeze-while-playing` (`335904d7f`, `SC-684`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **2 conflicts** — `adi_daw/src/adi/ui/op_submitter.hpp` and `adi_daw/src/adi/ui/project_document.cpp` (both sit right beside `e49b24181`'s `prepareUndo_`/`landHeld_` hooks; straightforward resolution keeping both `prepareRedo_`/`freezeStepAllowed` and `landHeld_`).
+- **Verified on `335904d7f` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `adi_daw/src/adi/ui/project_document.cpp`.
+  - `adi_ui_document_tests --track-render-only`: **PASS** (`0` failures — covers Unfreeze, Delete Track on a frozen track, Undo/Redo across freeze/unfreeze/delete-frozen-track while playing, and confirms non-freeze edits/deletes/Undos continue working while playing).
+- **Audit:** Checked against `engine/session.cpp:2889-2895` (`before != after` on `frozen_renders` track IDs while playing). `playbackHoldsFreeze()` matches `startTrackRender`; `unfreezeTrack`, `requireTrackPluginState` (called by both Delete Track at `ui_shell.cpp:5409` and Cut Track at `ui_shell.cpp:4248`, recursively checking descendant tracks via `holdsFrozenTrack`), and `prepareProjectUndo` / `prepareProjectRedo` (`stepChangesFreeze` covering `track.setFreeze` including Flatten, `group.setFreezeScope`, and `track.create`/`track.delete` payload+inverse checks with fail-safe decode) all refuse before writing with `"Stop playback first."`. Duplicate/Paste Track omits `frozen_renders` (`track_image.cpp:495`), `ui_shell.cpp:8799-8808` surfaces Undo/Redo refusals cleanly, and `SANITY-CHECK.md` (`SC-684`) accurately notes multi-step Undo History window jumps as not done yet.
+- **For win:** `claude-work/sane-8-freeze-while-playing` (`335904d7f`, `SC-684`) — **LAND** (no findings; **2 conflicts** vs `win/landing-24-december` `dd532277c` in `op_submitter.hpp` and `project_document.cpp`; `6/6` validators, `-Wshadow`, and `adi_ui_document_tests --track-render-only` PASS).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-10-hanging-notes` (`f941eeafa`, `SC-686`)
 
 - **Verdict:** **LAND** (no findings).
