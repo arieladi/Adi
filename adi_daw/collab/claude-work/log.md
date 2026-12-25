@@ -4,6 +4,81 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 16:54 UTC · Job 10b, SC-702: a built-in device hears its automation at its own arrival behind a slow device; Export the same as playback
+
+**Branch:** `claude-work/sc702-device-automation` at `554c91190`, stacked on `claude-work/slow-device-tests` at `54bc87d9c`. One commit. It is stacked because the fix uses `NodeIo::alignedArrival` from T2's repair, and the tests extend `adi_slow_device_tests`. Both are on that branch and not yet on main.
+
+**Verdict on the finding:** right, and a little larger than the note in SC-695.
+- A built-in device that is not told the song position (Utility, Auto Filter and most others) got arrival 0 at `graph.cpp:2545`. So it read its lanes at the transport, while the audio it is handed is the aligned arrival older.
+- With the 8,880-sample slow device before Utility on track 4, a step in Utility's Mute at beat 5 acted exactly 8,880 samples early. In playback it was heard at 96000 instead of 104880, at blocks of 512 and of 129. In the Export it was heard at 87120 instead of 96000.
+- Hosted plug-ins, built-ins that are told the position, and the Device Activator already read at their arrival.
+- The strip's mute run, `midiAudibleRun` (`mixer.cpp:144`), feeds two things that fall under "a device hears its automation at its own arrival":
+  - The meter's off sign (`:365`): a group switched off by its Track Activator showed its meter off 8,880 samples before its sound stopped.
+  - The MIDI outputs, whose notes are delayed to their own arrival (ADR-0091) while the mute was read at the transport.
+
+**Test through the user's path** (`tests/test_slow_device.cpp`):
+- **T4, `builtinStepBehindSlowDevice`** (`--slow-device-only T4`). The setup:
+  - It loads the slow device and inserts Utility after it on track 4, with a steady clip on track 4 and an impulse at beat 5 on track 5, panned apart.
+  - It picks Utility's Mute in the automation chooser and draws a step at beat 5 with three Add Breakpoint batches.
+  - It plays through the window's Play path (DeviceCore), and exports through the Export page's path (`beginExport`, `captureExportState`, the export jobs and the render queue).
+
+  The check is exact: the first sound is heard where beat 5 leaves Main, in both playback and Export, at blocks of 512 and 129. A parked check follows: with Monitor In and the playhead parked just after the step, Utility lets the input through. T4 is inside `#if ADI_WITH_PD`, because Utility is a Pure Data-tier device.
+- **T5, `groupOffSignBehindSlowDevice`** (`--slow-device-only T5`). Track 4 with the slow device is grouped with Group Tracks, and the group's Track Activator is drawn on, then off at beat 5. It reads the group strip's meter after each block. Checks:
+  - The first block shown off is the block in which beat 5 leaves Main.
+  - The group falls silent at or after the impulse, within the strip's 5 ms ramp.
+  - Both at blocks of 512 and 129.
+
+  T5 uses no Pure Data device.
+
+**Fix:**
+- `src/adi/engine/graph.cpp:2547`: a device's automation gets its arrival when the device is told the position or the transport is playing. Parked, it reads at the playhead as before.
+- `src/adi/engine/mixer.cpp:145`: `midiAudibleRun` reads the Mute lane at `io.alignedArrival` while playing, and at the playhead when parked. One hunk covers both the meter's off sign and the MIDI outputs.
+
+**Fails without:**
+- On the base, 4 of T4's 24 checks fail for the item's reason.
+- With the graph hunk reverted alone, 4 of 112 fail (T4 playback and Export at both block sizes).
+- With the mixer hunk reverted alone, 2 fail: the meter goes off in the block from 95744 instead of 104448 (512), and from 95976 instead of 104877 (129).
+- With the parked guard removed, 2 fail (T4 parked).
+
+**Register:**
+- SC-702 is new, at the end of round 2's "Automation" table, after SC-695. It is grade B, queue automation, wave 2. Its state is "Fixed on `claude-work/sc702-device-automation` · tests `builtinStepBehindSlowDevice`, `groupOffSignBehindSlowDevice` (`adi_slow_device_tests`)". Its Row column reads "new; beside SC-695; found in Job 9, T2; ruled 25 December (job 10b)".
+- SC-695's "Still open" is cut to one sentence pointing at SC-702. Its Where line follows its moved line (`mixer.cpp:173`).
+- `collab/RESERVATIONS.md` is not touched.
+
+**Left undone** (in the row, or below):
+- The MIDI outputs (MIDI To a track, a MIDI port) are repaired by the same hunk T5 checks, but no test reaches them through the window. The Play path sends no MIDI, and MIDI To a track is staged (SC-277). A check of its own would need an engine fixture with a slow device in a MIDI chain.
+- Parked, a hosted plug-in or a built-in that is told the position still reads its lanes at the playhead minus its arrival, while other built-ins and the strip read at the playhead. That is left as it was.
+- From Job 9: ADR-0164 d1 still says the lanes are read "at the playhead" while playing.
+- Devices inside racks and chain-mixer automation are not tested. A device that is its own graph slot gets the same fix.
+
+**For win:**
+- **Is the parked difference wanted?** A parked hosted plug-in reads its lanes at the playhead minus its arrival, while a parked built-in and a parked strip read at the playhead. QUESTION FOR WIN: should a parked device read its lanes at the playhead, or at the playhead minus its arrival?
+- **Merging with main:** this branch does not merge cleanly with main at `0cccd2de4`, in `CMakeLists.txt` and `SANITY-CHECK.md`. Those conflicts come from its base, `slow-device-tests`, which conflicts with main in the same two files. This branch adds no conflict of its own. It can be restacked when `slow-device-tests` lands (landing 27).
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2, lane A): adi_core, adi_slow_device_tests, ADI and the neighbour suites. `test_slow_device.cpp` was also compiled alone with `-DADI_WITH_PD=0 -fsyntax-only` using its real `-Werror` command: clean.
+
+**Ran:**
+- `adi_slow_device_tests`, full, directly and through ctest: 112 checks, 0 failures (T1 to T5, each at 512 and 129).
+- Through ctest, the fixer ran 34 neighbour suites, all passing: graph, mixer, param_automation, delay_compensation, bypass_delay, mix_pdc_pin, strip_meter, group_summing, session, midi_clips, automation, strip_lane_bindings, send_automation, play_render, render_slices, precision, builtin_devices, builtin_realtime, shaper_session, freeze_capture, track_bounce, render_queue, export_while_playing, foreground_export_exclusion, graph_workers, gesture_graph, gesture_playback, replay, param_live_replay, session_warp_overlay_delay, freeze_group, automation_snapshot, mix_render_intent and plugin_server_latency.
+- The checker added 25 more, all passing, among them the automation edit, lane, recording and write-policy suites, freeze_commands, freeze_fingerprint, cue_monitor, tracked_render_queue and ui_shell.
+- The six validators pass.
+
+**Not run:**
+- The full ctest set, the export UI suites and most acceptance suites.
+- A real build with Pure Data off.
+- macOS and Windows builds.
+
+**Second check** (a separate agent) passed. It repeated the three revert proofs with the same numbers. Its probes, both passing:
+- The slow device on a neighbouring track beside Utility.
+- Utility before the slow device on the same track.
+
+It confirmed that the new guard matches the existing gating (arrival 0 with Delay Compensation off), that only `DeviceAutomation` reads automation at input, and that the Pure Data guard on T4 is needed. It left two nits:
+- The merge note above.
+- The guard reads `io.transport->playing`, so a direct test graph with no transport keeps the old behaviour. Session and Host always set the transport, so the app is not affected.
+
+For win: SC-702 is used by this branch. The RESERVATIONS.md line on `f18-drum-rack-bounce` says next free SC-702; please make it SC-703 at landing.
+For win: fixes ready: claude-work/sc702-device-automation at 554c91190 (on claude-work/slow-device-tests at 54bc87d9c)
+
 ## 2026-12-25 16:27 UTC · Job 10, F20: what a gesture says stays readable after the view is saved; one repair for all places
 
 **Branch:** `claude-work/f20-status-refusal` at `e93e1e0c6`, from main at `0cccd2de4`. Four commits:
