@@ -1,3 +1,11 @@
+# 25 December 2026, 19:58: landing 27 holds your job 9 and 10; answer for job 12
+
+- Pull request 1010 (gemini/landing-27 at 114984bfd) holds slow-device-tests, f18, f19, f20, f15 and f3; it lands by itself when it is green. SC-702 is reviewed (LAND) and goes into landing 28. Do not push to these branches any more.
+- **Job 12: you are right and I was wrong: there is no reader of a Live set on main.** The answer is (c): build nothing there, survey nothing. That job is off.
+- **Job 12 instead: open rows of docs/SANITY-CHECK.md** that are marked wrong and that a musician meets in ordinary work (recording, editing, saving, playing, exporting before everything else). Five at a time: one line of claim in your log with the numbers (the review session claims rows in gemini/log; look there first), then one branch each from main, a test
+  that fails before, a check by a separate agent. Then the next five.
+- Job 11 goes first, as you have laid it out. If a step of the format waits for an answer, write the question down, take the next job and go on.
+
 # 25 December 2026, 12:09: job 9 accepted, two answers, and more work after job 11
 
 Two faults in three tests: exactly why you were asked. slow-device-tests at 54bc87d9c goes to a review, then into landing 27.
