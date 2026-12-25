@@ -4,6 +4,67 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 11:41 UTC · Job 10, F18: Bounce to New Track of a Drum Rack track; refusals name the track as its header shows it
+
+**Branch:** `claude-work/f18-drum-rack-bounce` at `840ff60d1`, from main at `0cccd2de4`. Two commits:
+- `3c3891b50`: the Drum Rack fix, the first naming fix and the RESERVATIONS.md correction.
+- `840ff60d1`: the repair after the check, which extends the naming to every sentence the check before a render writes.
+
+**Verdict on the finding:** right as written. `prepareBounceSelection` (`src/adi/bounce_commands.cpp:326` on main) accepted only `COALESCE(subtype, rack_kind)='instrument'`, and a Drum Rack's rack kind is `drum`. Three cases were refused with "Track "# MIDI" cannot be bounced because it has no audio output.": an empty Drum Rack without the drum storage, an empty one with it, and one with a sample on a pad. That sentence named the stored template, not the header.
+
+**Test through the user's path:** two tests in `tests/test_ui_document.cpp`. Both run in `--export-blocks-only` and in the full run, and both are inside `#if ADI_WITH_PD` where a song uses OneShot (win's 11:57 note).
+- `drumRackBounce` calls `bounceSelection` with a range, which is what the window's Bounce to New Track calls (`ui_shell.cpp:5322`). Checks:
+  - An empty Drum Rack goes on, and the notice says the rack "cannot play yet and is left out, as it is in playback".
+  - An empty Drum Rack that can play goes on.
+  - A sample on pad 60 renders audible audio to the new track.
+  - A MIDI track with no instrument is refused with the name "2 MIDI", as the header shows it.
+- `shownNameRefusals` drops a clip on an audio track and renames it "# Voice" (the header reads "3 Voice"). It sets input ext:mono:1 and Monitor Auto, and arms the track with the Arm button. Then it runs Bounce to New Track, Bounce Track in Place and Freeze. Each refusal must read "… failed. 3 Voice monitors live audio input."
+
+**Fix:**
+- `bounce_commands.cpp:326`: the check accepts `('instrument','drum')`. That is the list `builtin_insert.cpp:103`, `snapshot.cpp:643` and `ops_catalog.cpp:1173` already use.
+- `render/queue.hpp`, `queue.cpp:536-539`: `offlineAdmissionError` takes the shown names. They are used by the monitoring, hardware and stale-freeze sentences (`:597`, `:608`) and passed from `:1100`.
+- `render::Control::shownNames` carries the names, so every sentence gets them one way.
+- `project_document.cpp:2616-2619`: `startTrackRender` fills the names from `shownTrackNames(view_.current())`. That covers both bounces and Freeze.
+- `freeze_capture.cpp:320`: Freeze passes the names.
+- `bounce_commands.cpp:329-332`: the "no audio output" sentence reads `control.shownNames`.
+
+**Fails without:**
+- With the rack check put back to `='instrument'`, 3 of 49 checks fail: all three Drum Rack cases.
+- With the name filling in `project_document.cpp` left out, 4 of 49 fail: "# MIDI" in the no-instrument sentence, and "# Voice" for both bounces and Freeze.
+- With only the queue's naming reverted, 3 fail.
+
+**Register:**
+- SC-697 is the last row of round 2's "Export and import", after SC-691. It is grade B, queue export, wave 2. Its state is "Wrong · Fixed on `claude-work/f18-drum-rack-bounce` · tests `drumRackBounce`, `shownNameRefusals`". Its Row column reads "new; beside SC-693; found in Job 8, F17's new faults 1 and 3; ruled 25 December (F18)".
+- SC-693 now ends its finding with "SC-697 repairs it".
+- `collab/RESERVATIONS.md`, as win asked: the line that called SC-677 free is replaced by two rows. SC-694 to 696 go to `claude-work/slow-device-tests`, and SC-697 to 701 to Job 10 (all five branches named). The highest row on main is SC-693, and SC-702 is next free. SC-702 is now taken by job 10b (win's 12:09 note), so the next branch moves the next free number to SC-703.
+
+**Left undone** (in the row):
+- A Drum Rack that can play, and a sample on its pad, are proven only with the drum storage. The test installs it by hand from the staged `rack-drums-1.44.sql`. By the lesson about staged tables, that part counts as partly done until the 1.44 format step is on.
+- The Export page still names the stored template: its notices on the advanced side (`ui_main.cpp:1038`), the check that greys Export (`:1298`), and a render it starts, which runs the queue check with no shown names. That is outside win's words, which cover the bounces.
+
+**New faults seen, not changed:**
+- Bounce to New Track names the new track after the stored source name plus " (Bounce)". So the copy of a "# MIDI" source is stored as "# MIDI (Bounce)" and shows its own number, not the source's. Not compared with Live 12.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI, adi_ui_document_tests, render_queue, freeze_commands, track_bounce, auto_fade_renders, foreground_export_exclusion, control_projection, metronome_clicks, vst3_key and background_render_budget.
+
+**Ran:**
+- `--export-blocks-only` with a fresh ADI_HOME: 49 checks, 0 failures.
+- Through ctest, all passed: ui_document (full), render_queue, freeze_commands, track_bounce, auto_fade_renders, ui_export_doors (the real ADI probe), control_projection, metronome_clicks, vst3_key, background_render_budget and foreground_export_exclusion.
+- The six validators pass on the first commit. The repair touches no file they read.
+
+**Not run:**
+- The full ctest set.
+- macOS, Windows and clang builds. The lessons were checked by reading: no name declared twice in one scope, and no 64-to-32 narrowing.
+- A window click test. The tests go in at `bounceSelection`, `bounceTrackInPlace` and `freezeTrack`, the calls the menu makes.
+
+**Check and recheck** (separate agents):
+- The first check found the fix incomplete. win's words cover every bounce refusal, but the check before a render still named "# Audio" in three sentences: monitoring, hardware and stale freeze. These also reach Freeze. The row's line "the only bounce refusal that names a track" was false. `840ff60d1` repairs this, adds `shownNameRefusals`, corrects the Where column and adds the SC-693 note.
+- The recheck passed. Its probe through `bounceSelection` printed "3 Voice", and "# Voice" with the fill removed. It confirmed that `queue.cpp:1168` (no audio at the selected tap) never reaches a bounce. Two nits in test code were left as they are:
+  - `drumRackBounce` returns quietly if the staged drum storage cannot be installed. This follows the habit at `:2079` and `:2218`. On CI the file is present, and the counter-test showed that half runs.
+  - `shownNameRefusals` starts Bounce to New Track with `bounceTrackToNewTrack`, not `bounceSelection`. The probe showed the window's call takes the same fix.
+
+For win: fixes ready: claude-work/f18-drum-rack-bounce at 840ff60d1 (from main at 0cccd2de4)
+
 ## 2026-12-25 10:08 UTC · Job 10 begins: F18, F19, F20, the two rulings, F21
 
 Each item gets its own branch from main at `0cccd2de4`, which holds the landing of 26 December. They run in two build lanes, highest first.
