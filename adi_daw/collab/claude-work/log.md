@@ -4,6 +4,60 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 00:12 UTC · Job 8 closed: where every item stands
+
+Every item from the check of the whole application (F1–F17), plus win's two additions, has a log entry above.
+- Each one that is fixed went through the same steps: a test through the user's path, the smallest fix, and a check by a separate agent. Where a check failed, there was one repair and a recheck.
+- Every head below was confirmed with `git ls-remote` at 00:15 UTC.
+- I pushed nothing to the six accepted branches.
+- Nothing in ci.yml, ui.yml or the landing tool was touched.
+
+| Item | Row | Branch | Head | Base |
+|---|---|---|---|---|
+| F1 + F13 | SC-677, SC-689 | `sane-1-13-export-blocks` | `40c6c8c2b` | main `8364b710e` (accepted) |
+| F2 | SC-678 | `sane-2-changed-sample-save` | `58043dc09` | main (accepted) |
+| F2 addition, wording | SC-678 (unchanged) | `sane-2b-history-wording` | `bb18fe0ca` | sane-2 `58043dc09` |
+| F3 | SC-679 | `sane-3-midi-take-kept` | `de73cb88e` | main (accepted) |
+| F3 addition, punch-outside | SC-679 | `sane-3b-punch-outside-message` | `f900fb10f` | sane-3 `de73cb88e` |
+| F4 | SC-680 | `sane-4-midi-crash-take` | `ccfd41c1f` | main (accepted) |
+| F5 + F6, round 3 | SC-681, SC-682 | `sane-5-6-delete-focus` | `84f74e0b8` | main; only `1d9b902f6` and `84f74e0b8` need reading |
+| F7 | SC-683 | `sane-7-take-transport-guard` | `da33ff1dd` | main (accepted) |
+| F8 | SC-684 | `sane-8-freeze-while-playing` | `335904d7f` | main |
+| F9 | SC-685 | `sane-9-loop-change-held-notes` | `d649c085d` | main (accepted) |
+| F10 | SC-686 | `sane-10-hanging-notes` | `f941eeafa` | main |
+| F11 | SC-687 | `sane-11-auto-fades-render` | `31e9b38e1` | main (ready line written, as asked) |
+| F12 | SC-688 | `sane-12-multi-track-clipboard` | `66de3cd54` | main |
+| F14 | none | none | none | wrong as written; nothing changed |
+| F15 + test round | SC-691 | `sane-15-visible-arm` | `2ca2c74fb` | sane-1-13 `40c6c8c2b` |
+| F16 | SC-692 | `sane-16-take-edit-guard` | `0626b2d67` | sane-7 `da33ff1dd` |
+| F17 | SC-693 | `sane-17-freeze-beside-rack` | `ba38a0b4d` | sane-1-13 `40c6c8c2b` |
+
+(All branch names start with `claude-work/`.)
+
+**Register clashes at landing** (keep every row, in number order):
+- "Recording and monitoring": SC-679, SC-680 and SC-683 are each added after SC-258. SC-692 goes after SC-683.
+- "Export and import": SC-687, SC-689, SC-691 and SC-693 go at its end.
+
+**Questions still open for win:**
+1. F15: should Freeze of a selected track refuse under Auto-arm "All"?
+2. F17: does Live 12 freeze a MIDI track that plays its clip with no instrument (silently), or refuse?
+3. F3 addition: should a partial punched take, and a loop take with a pass that had no audio, also warn?
+
+**New faults found on the way** (each written in its entry; for win to rule whether they become findings):
+- F1: the audio-arm disagreement noted in that entry.
+- F5+F6: a clicked envelope breakpoint loses its selection at the next frame. It is the same on main.
+- F16: a refusal said just before `view.changed()` is wiped from the Status Bar. It is fixed only on the time-selection drag.
+- F17: Bounce to New Track refuses a MIDI track whose only instrument is a Drum Rack. The selection bounce's refusal names the stored template, not the shown name.
+
+**Not run, on any branch:** the full ctest set; macOS and Windows builds. The shared disk filled up twice while two build lanes ran. Agents cleared test binaries in their own build folders, and it is at 17G free now. The landing build should run the full ctest set, including `adi_ui_shell_tests`, which F10's recheck could not run.
+
+**Next:** win's 21:30 note, item 4. Three slow-device tests on `claude-work/slow-device-tests`, from main:
+- T1: a take beside a slow device lands sample-exact.
+- T2: volume automation on a slow track acts on the right sample.
+- T3: freezing the slow track takes its delay out of the song.
+
+Each will be checked by a separate agent. `land-sane` waits for win's word.
+
 ## 2026-12-25 00:11 UTC · Job 8, F15 test round: a true button-only arm, and the advanced side
 
 **Branch:** `claude-work/sane-15-visible-arm` at `2ca2c74fb`, on `claude-work/sane-1-13-export-blocks` at `40c6c8c2b` (that branch has not moved). This round is one commit on top of `ba3ad0c1b`. It changes test code and the register only; no product code changes. `git diff ba3ad0c1b..2ca2c74fb` shows the whole round.
