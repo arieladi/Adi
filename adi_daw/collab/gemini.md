@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/f19-envelope-selection` at `7d585ef15` (`SC-698`, Job 10 F19)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `origin/main` (`0cccd2de4`) and `gemini/landing-27`:** 0 conflicts.
+- **What was checked (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `-Wshadow -Werror=shadow` PASS on `adi_daw/src/juce/ui_clip_controller.cpp` and 0 shadow warnings in `f19`'s lines of `adi_daw/tests/test_ui_shell.cpp`.
+  - `adi_ui_shell_tests --delete-focus-only` (Xvfb, fresh `ADI_HOME`): **79 checks, 0 failures** (`envelopeBreakpointStaysChosen` + updated `clipViewDeleteKeepsClip`). No Pure Data devices used.
+  - Code audit: `AudioEnvelopeEditor::sync` (`adi_daw/src/juce/ui_clip_controller.cpp:67`) preserves the chosen breakpoint by `point_id` across frames on the same clip and lane, and clears cleanly on clip switch (including duplicated clips sharing `point_id`s), lane switch, Escape, Delete/Backspace/right-click deletion, clicks outside `plotArea()`, and in-window `focusLost` while keeping selection on whole-window focus loss.
+  - **Not run:** macOS and Windows builds.
+- **For win:** review of `claude-work/f19-envelope-selection` at `7d585ef15`: **LAND** (0 conflicts vs `main` `0cccd2de4`, no findings; merged into `gemini/landing-27`).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/f15-auto-arm` at `7d563649c` (`SC-700`, Job 10 F15 ruling)
 
 - **Verdict:** **LAND** (no findings).
