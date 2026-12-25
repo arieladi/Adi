@@ -4,6 +4,40 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 10:02 UTC · Job 9, T3: Freeze of the slow track takes its delay out of the song
+
+**Branch:** `claude-work/slow-device-tests`. T3 is one commit, `145b48c75`, and changes the test only.
+
+**Outcome:** the test passed as is. Nothing is wrong, so there is no product change and no row.
+
+**Test through the user's path:** `freezeSlowTrack` (`--slow-device-only T3`).
+- The 8,880-sample device goes on track 4 with `doc.loadPlugin`. A 1,000-sample device goes on Main, so the check reads "falls by 8,880" and not just "falls to 0".
+- Impulse clips go on track 4 (at 62000) and track 5 (at 60000, no device). They are panned hard left and hard right, with the metronome on.
+- The song plays with the window's Play and stops with its Stop. Then `doc.freezeTrack(4)` runs, the same call as the window's Freeze. The test waits for "complete.", checks that the track is frozen, and plays again.
+- Every comparison is an exact integer.
+
+**Numbers** (the same at blocks of 512 and of 129):
+- The song's delay went from 9880 to 1000, in the graph and as rendered.
+- The click moved from 9881 to 1001.
+- Track 4's impulse moved from 71880 to 63000, and track 5's from 69880 to 61000.
+- Impulse minus click stayed at 61999 and 59999, so no track moved against the click.
+
+**Can it fail:**
+- The writer moved the post-FX sink of `freeze_capture.cpp:523-524` 480 samples early. "the frozen track keeps its place against the click" failed (62479 against 61999).
+- The writer could not make the delay checks fail with one change, because a frozen track's devices are dropped in more than one place.
+- The check did make them fail: it kept the frozen track's device live in `session.cpp` (`parkedDevice` plus the frozen branch of `trackChain`). The delay then stayed at 9880 and the click did not move, giving 4 failures.
+
+**Built and ran:**
+- adi_slow_device_tests, delay_compensation and mix_pdc_pin through ctest, all passed.
+- `--slow-device-only` gives 54 checks, 0 failures at this commit, and 64 at the branch head.
+- The six validators pass.
+
+**Not run:**
+- The other freeze suites, since there is no product change.
+- macOS and Windows builds.
+
+**Second check:** passed. It confirmed the arithmetic and the user's path, and it closed the gap above.
+
 ## 2026-12-25 10:02 UTC · Job 9, T2: a volume step on a slow track acts where its beat leaves Main
 
 **Branch:** `claude-work/slow-device-tests`. T2's commits:
