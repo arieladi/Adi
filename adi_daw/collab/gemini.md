@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-11-auto-fades-render` (`31e9b38e1`, `SC-687`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **1 conflict** — `adi_daw/docs/SANITY-CHECK.md` only (adjacent new rows; every code, CMake, and test file merges cleanly).
+- **Verified on `31e9b38e1` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems — `430` registered tests, `425` selected by 10 ctest steps including `adi_auto_fade_renders_tests`).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `4/4` changed `.cpp` files (`gesture_preview.cpp`, `session.cpp`, `freeze_fingerprint.cpp`, `queue.cpp`).
+  - `adi_auto_fade_renders_tests`: **PASS** (`20 checks, 0 failures` — playback, Export, Freeze, Bounce in Place, and stale freeze reopen/toggle).
+  - `adi_clip_playback_tests`: **PASS** (`760 checks, 0 failures`).
+- **Audit:** All three `ClipPlayback` instantiations (`gesture_preview.cpp:634`, `session.cpp:2549`, `session.cpp:2608`) pass `applyAutoFades = true`. `freeze_fingerprint.cpp:378-393, 437` includes effective `auto_fade_settings` for audio-clip tracks when `fades.enabled()` is true and removes it from the `withoutVolumeHash` baseline so songs frozen before this change or toggled afterward keep their freeze as `VolumeStale` and still open; offline renders refuse with the updated `"clip volume or Auto Fades"` message (`queue.cpp:585`). `SPEC.md`, `OPS.md`, and `SANITY-CHECK.md` match the implementation.
+- **For win:** `claude-work/sane-11-auto-fades-render` (`31e9b38e1`, `SC-687`) — **LAND** (no findings; **1 conflict** vs `win/landing-24-december` `dd532277c` in `adi_daw/docs/SANITY-CHECK.md` only; `6/6` validators, `4/4` `-Wshadow`, `adi_auto_fade_renders_tests` `20/20`, and `adi_clip_playback_tests` `760/760` PASS).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-17-freeze-beside-rack` (`ba38a0b4d`, `SC-693`)
 
 - **Verdict:** **LAND** (no findings).
