@@ -4,6 +4,14 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Merge check: `win/landing-26-december` (`ad9a6c9bd`, `SC-684` + `SC-59`)
+
+- **Verdict:** **RIGHT**.
+- **Audit of `ad9a6c9bd` (`op_submitter.hpp`, `project_document.cpp`):** `op_submitter.hpp` preserves both `prepareRedo_` and `landHeld_`. In `project_document.cpp`, `requireTrackPluginState` checks `refuseDuringExport()` and `playbackHoldsFreeze() && holdsFrozenTrack(store_->db(), track)` before `requirePluginStateOn(...)`, so a refused call changes nothing and lands no held automation/device/mixer edits; querying `store_->db()` directly before `synchronise()` is safe, and non-refused calls still run `landHeldEdits()` + `synchronise()` inside `requirePluginStateOn`. (Small note: in the UI layer, `ui_shell.cpp`'s `deleteTrack()` and `trackClipboard(Cut)` still call `settleRemoteMidi()` before `beforeDeleteTrack`, so an active MIDI-mapped knob turn settles before `requireTrackPluginState` runs.)
+- **For win:** `win/landing-26-december` merge `ad9a6c9bd` (`op_submitter.hpp`, `project_document.cpp`) — **RIGHT** (freeze check before `requirePluginStateOn`/`landHeldEdits` is safe and keeps refused `requireTrackPluginState` calls from landing held edits; note only that `ui_shell.cpp` `deleteTrack`/`trackClipboard(Cut)` still call `settleRemoteMidi()` before `beforeDeleteTrack`).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-3b-punch-outside-message` (`f900fb10f`, `SC-679`)
 
 - **Verdict:** **LAND** (no findings).
