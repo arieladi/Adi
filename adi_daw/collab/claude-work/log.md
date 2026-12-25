@@ -4,6 +4,67 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 00:11 UTC · Job 8, F16: time edits during a take leave the loop brace alone
+
+**Branch:** `claude-work/sane-16-take-edit-guard` at `0626b2d67`, on `claude-work/sane-7-take-transport-guard` at `da33ff1dd` (that branch has not moved). Two commits: the fix `f75818e6d` and my register note `0626b2d67`.
+
+**Verdict on the finding:** right, and a little wider than written.
+- Insert Silence (`clip_commands.cpp:1282`) and Delete Time (`:1419`) write the brace's row inside their `arranger.splice` packet. Delete Time also adds `transport.setLoopEnabled` off.
+- The window runs both through `commitEdit` (`ui_shell.cpp` `timeCommand` and `insertSilence`), not through `submitEdits` as the F7 note said.
+- The linked time-selection drag (`ui_arrangement.cpp:12630`) adds `arranger.setLoopRange` as `commitEdit`'s appended op.
+- `commitEdit` had no recording check, so all three moved the brace and ended a running MIDI take and the audio take beside it.
+- Wider: Cut Time, Paste Time, Duplicate Time and the fragmentary-bar commands use the same code and the same `commitEdit`, so the one guard holds them too. This is read, not run.
+- Also wider: a refused drag never showed its message. `mouseUp` calls `view.changed()`, and saving the view clears the error.
+
+**Test through the user's path:** `takeKeepsBraceThroughTimeEdits` (`tests/test_ui_shell.cpp`, in the full suite and in `--take-time-edits-only`).
+- Setup: a song with MIDI clips in bars 3 and 7, with 3 Audio and 1 MIDI armed. With Link Loop to Selection on, a mouse time selection moves the brace over the clip. Arrangement Record starts and real audio blocks run.
+- The test drags the clip title by mouse with the brace linked, then runs Delete Time and Insert Silence through `root.command` on a mouse selection in the bar before the brace.
+- Each case checks three things:
+  - that nothing changes: the brace, both clips and the Undo history;
+  - that the Status Bar shows SC-683's sentence, "Loop, Punch and the loop brace can be changed after the current take finishes.";
+  - that the take goes on.
+- Control: Insert Silence after the brace is not refused, and the take goes on.
+
+**Fix:**
+- `src/juce/ui_shell.cpp:109`: a new `editMovesRecordingWindow` notices a write to the loop row, an `arranger.splice` loop payload, a Loop switch that actually changes, or a brace or punch op.
+- `ui_shell.cpp:3980`: while a take runs, `commitEdit` refuses the whole edit with SC-683's sentence. This covers the prepared requests and the appended op.
+- `src/juce/ui_arrangement.cpp:11264-11280`: `ArrangementCanvas::mouseUp` keeps a refused move's message and says it again after `view.changed()`.
+
+**Fails without:**
+- With `ui_shell.cpp` reverted, 11 of 26 checks fail: the three checks for each of the three edits, "the refused move keeps the selection", and the control.
+- With `ui_arrangement.cpp` reverted, 1 fails: "moving the time selection with the brace linked says why in one sentence".
+- The check reverted the guard and ran each edit on its own: Delete Time alone gives 7 failures and Insert Silence alone gives 4, each including "the take goes on after …". So each edit ends the take by itself.
+
+**Register:** SC-692, last row of round 2's "Recording and monitoring" (after SC-683). Grade B, queue recording, wave 1, "new; beside SC-683". State: "Wrong · Fixed on the branch", with the test named.
+- SC-683's "Read, not run" sentence is trimmed to hand these three edits to SC-692, and its Where line follows the shifted code (`ui_shell.cpp:7832`).
+- My `0626b2d67` adds the check's two notes on the drag's message: it now keeps any refusal from the move, not only the take sentence; and the diagnostic log gets the sentence twice.
+
+**Left undone** (in the row):
+- The lasting repair stays SC-683's (N73): recorders that carry a take across a loop or punch change.
+- Ops that a script or MCP sends straight to the document skip both window guards. Not checked.
+- Cut, Paste and Duplicate Time and the fragmentary-bar commands are held by the same guard, by reading only. No test covers them.
+
+**New fault** (wider than F16, partly fixed): `ArrangementView::changed()` saves the view by default, and `persist()` passes the error to `ViewStateStore::save`, which clears it on success. So any refusal said just before `view.changed()` is wiped from the Status Bar, and only the diagnostic log keeps it. Only the time-selection drag is fixed here. The other places were not audited. For win: should this become a finding of its own?
+
+**Built** (GCC Debug, -Werror, ninja -j2, in the second build folder): ADI, adi_ui_shell_tests, ui_shared_spectrum, ui_mix_functions, ui_eq_pages and the ui_document fixture. A full build stopped when the shared disk filled up. The fix agent cleared test binaries in its own build folder only, then rebuilt the touched targets.
+
+**Ran:**
+- `--take-time-edits-only` with a fresh ADI_HOME: 26 checks, 0 failures.
+- Through ctest, 8 of 8 passed: ui_shell (full, 11,649 checks), appearance_settings, shared_spectrum, mix_functions, eq_pages, quit_export, export_drop and export_doors.
+- The six validators pass, also after `0626b2d67`.
+
+**Not run:**
+- The rest of the ctest set and a complete full build.
+- macOS and Windows builds.
+- ADI with a live audio device.
+
+**Second check** (a separate agent) passed. It read every path the guard touches and repeated both reverts. Its nits:
+- The double log line. Now noted in the row.
+- The drag now shows every refusal from the move. All of them are messages the code already meant to show.
+- The revert run does not prove each edit separately. Its own probe did.
+
+For win: fixes ready: claude-work/sane-16-take-edit-guard at 0626b2d67 (on claude-work/sane-7-take-transport-guard at da33ff1dd)
+
 ## 2026-12-24 23:51 UTC · Job 8, F12: Cut, Copy and Duplicate take every selected track
 
 **Branch:** `claude-work/sane-12-multi-track-clipboard` at `66de3cd54`, from main at `8364b710e`. Two commits: the fix `d775785df`, and my register note `66de3cd54`, which moves the source note into the Row column as in the sibling rows.
