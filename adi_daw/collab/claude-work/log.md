@@ -4,6 +4,46 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 00:11 UTC · Job 8, F15 test round: a true button-only arm, and the advanced side
+
+**Branch:** `claude-work/sane-15-visible-arm` at `2ca2c74fb`, on `claude-work/sane-1-13-export-blocks` at `40c6c8c2b` (that branch has not moved). This round is one commit on top of `ba3ad0c1b`. It changes test code and the register only; no product code changes. `git diff ba3ad0c1b..2ca2c74fb` shows the whole round.
+
+**Why:** the F15 entry promised two test gaps would be closed.
+1. The doors probe's check "an audio track armed with the button greys Export" clicked Arm on a track already armed in the song. That click only deletes the button's switch (`track_recording.cpp:136`), so the check passed without the fix.
+2. The advanced side's batch path (`ui_main.cpp:1038`) had no check.
+
+**Tests** (both in `runExportDoorsProbe`, ctest `adi_ui_export_doors_tests`, through the real window):
+- The old check is renamed to what it tests: "clicked on again, the track armed in the song greys Export".
+- New button-only arm:
+  - The probe submits `track.setArm` armed=false, then calls `root_->armTrack`, the Arm button's own path. It checks that the button shows armed while the song stores 0.
+  - It reopens Export. "SC-691: an audio track armed only with the button greys Export, monitoring live input" needs the Export button disabled, " monitors live audio input." in the refusals, and the same from `exportAdmissionError`.
+  - Clicked off and reopened: "SC-691: clicked off, the track armed only with the button does not grey Export".
+- New advanced-side check: with the track still armed only with the button, the probe opens the advanced side, chooses None, then ticks the audio track, as `runExportBatchProbe` does. "SC-691: the advanced side leaves out the track armed only with the button" needs `batch.advanced` set, `batch.leftOut == {audio}`, and a note reading " is left out (" with " monitors live audio input.".
+
+**Fails without:**
+- With only `ui_main.cpp:1298` reverted to `document_->session().model()`, the new Simple-page check fails, and so do the two checks for an arm stored in the song and then clicked off.
+- With only `ui_main.cpp:1038` reverted, the advanced-side check fails and nothing else.
+- The check repeated both reverts with the same results.
+
+**Register:** SC-691 stays in place. Its state now names what the doors probe proves: a track armed only with the button greys the Simple page and is left out on the advanced side. Its Where line adds `ui_main.cpp:1298` (the Simple page) and `ui_main.cpp:1038` (the advanced side).
+
+**Built** (GCC Debug, -Werror, ninja -j2, in the second build folder): ADI and adi_ui_document_tests, rebuilt for each revert run and after the restore.
+
+**Ran:**
+- Through ctest, both passed: export_doors (all six SC-691 checks) and ui_document (which holds `shownArmRenders`).
+- The six validators pass.
+
+**Not run:**
+- The full ctest set.
+- Freeze and the bounces beyond `adi_ui_document_tests`.
+- macOS and Windows builds.
+
+**Second check** (a separate agent) passed with no problems. It confirmed that the arm is button-only: `manualArm` writes a session switch set to true because the click differs from the stored 0. It also confirmed that both Where line numbers are right.
+
+My QUESTION FOR WIN in the F15 entry, on Auto-arm "All" with Freeze, still stands.
+
+For win: fixes ready: claude-work/sane-15-visible-arm at 2ca2c74fb (on claude-work/sane-1-13-export-blocks at 40c6c8c2b)
+
 ## 2026-12-25 00:11 UTC · Job 8, F2 addition: the changed-sample warning names the Undo history
 
 **Branch:** `claude-work/sane-2b-history-wording` at `bb18fe0ca`, on `claude-work/sane-2-changed-sample-save` at `58043dc09` (that branch has not moved). One commit.
