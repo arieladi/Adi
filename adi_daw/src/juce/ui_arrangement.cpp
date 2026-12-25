@@ -6083,7 +6083,6 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
         view.geometry.selection.picked.clear();
     }
     view.changed();
-    // After the window's state is kept, which clears the Status Bar: a refusal stays on it.
     if (moved) {
         repaint();
         // SC-144. Dropping a title into a Browser folder saves the track at its original positions.
@@ -11260,23 +11259,16 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (const auto drag = std::exchange(rangeDrag_, std::nullopt)) {
         if (drag->cancelled)
             return;
-        std::string refusal;
         if (view.geometry.selection == drag->from) {
             if (!draggingTimeRange_) {
                 view.select(pressedAt_.x, pressedAt_.y, view.snaps(e.mods));
                 return;
             }
-            if (drag->to != std::min(drag->from.start, drag->from.end)) {
-                if (moveTimeSelection(drag->to, view.root.commands().linkLoopToSelection()))
-                    view.locate();
-                else
-                    refusal = view.root.error();
-            }
+            if (drag->to != std::min(drag->from.start, drag->from.end) &&
+                moveTimeSelection(drag->to, view.root.commands().linkLoopToSelection()))
+                view.locate();
         }
         view.changed(); // Clear the destination outline even if the range stayed where it was.
-        // Saving the view clears the Status Bar: a refused move says why after it (SC-692).
-        if (!refusal.empty())
-            view.root.say(std::move(refusal));
         return;
     }
     if (moving_ && clipMoveStarted_ &&
@@ -11596,7 +11588,6 @@ bool ArrangementCanvas::rangeEdit(bool deactivate) {
     }
     if (!view.root.submitEdits(std::move(edit.ops)))
         return false;
-    // After the view is told: locating the playhead to the selection clears the Status Bar.
     view.changed();
     if (!note.empty())
         view.root.say(note);
