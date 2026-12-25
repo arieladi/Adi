@@ -10,16 +10,24 @@
 //     track's own device is slow: not earlier by the device's delay.
 // T3: Freeze of the slow track: the song's delay falls by the device's delay, and no track moves
 //     against the click.
+// T4: a step in a built-in device's automation acts where its beat leaves Main, when a slow device
+//     is before it on the track, in playback and in an Export of the same song (SC-702).
+// T5: a group switched off by its automation shows its meter as off where its beat leaves Main, when
+//     a slow device is in the group (SC-702).
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/ops.hpp"
+#include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "adi/transport_settings.hpp"
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/automation_mode.hpp"
+#include "adi/ui/export_choices.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/track_edits.hpp"
+#include "juce/builtin_host.hpp"
 #include "juce/device_core.hpp"
 #include "temp_directory.hpp"
 #include "track_render_wait.hpp"
@@ -32,7 +40,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -105,9 +115,9 @@ std::unique_ptr<device::DeviceInstance> loadSlow(const engine::DeviceRequest &re
     return {};
 }
 
-std::unique_ptr<ui::ProjectDocument> openSong(const fs::path &path) {
+std::unique_ptr<ui::ProjectDocument> openSong(const fs::path &path, const engine::DeviceLoader &loader = loadSlow) {
     std::string error;
-    auto doc = ui::ProjectDocument::open(path, true, loadSlow, error);
+    auto doc = ui::ProjectDocument::open(path, true, loader, error);
     require(doc != nullptr, "open " + path.filename().string() + ": " + error);
     return doc;
 }
@@ -296,7 +306,9 @@ void takeBesideSlowDevice(const fs::path &folder, std::int32_t frames) {
 struct Heard {
     std::vector<float> left, right;
 };
-Heard playFromStart(ui::ProjectDocument &doc, device::DeviceCore &driver, std::int32_t frames, std::int64_t length) {
+// `afterBlock`, when given, is called after each kept block with the index of its first sample.
+Heard playFromStart(ui::ProjectDocument &doc, device::DeviceCore &driver, std::int32_t frames, std::int64_t length,
+                    const std::function<void(std::int64_t)> &afterBlock = {}) {
     OpRequest request;
     request.opType = "transport.play";
     request.payload = Payload::object();
@@ -315,8 +327,10 @@ Heard playFromStart(ui::ProjectDocument &doc, device::DeviceCore &driver, std::i
         float *out[]{left.data(), right.data()};
         driver.process(out, 2, nullptr, 0, frames, engine::OutputChannelMap{3});
         if (heard.left.empty() && !transport.playing()) continue;
+        const auto first = static_cast<std::int64_t>(heard.left.size());
         heard.left.insert(heard.left.end(), left.begin(), left.end());
         heard.right.insert(heard.right.end(), right.begin(), right.end());
+        if (afterBlock) afterBlock(first);
     }
     return heard;
 }
@@ -527,27 +541,265 @@ void freezeSlowTrack(const fs::path &folder, std::int32_t frames) {
     driver.close();
 }
 
+// T4. Track 4 plays a steady level through its slow device and then Utility, a built-in effect with
+// no song position, panned hard left. Utility's Mute is drawn as Automation Mode draws it: on up to
+// beat 5, off from beat 5 on, a step. Track 5 plays an impulse exactly at beat 5, with no device,
+// panned hard right. Utility takes a lane's value at its frame (DF-E50) and its gain rises from the
+// first sample after it, so track 4 must be first heard exactly where beat 5 leaves Main: not earlier
+// by the slow device's delay. The same holds in an Export of the same song, through the export's own
+// steps (beginExport, captureExportState, exportJobs, a pinned project and the queue). The same song
+// without the slow device is the reference (SC-702).
+void builtinStepBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
+#if ADI_WITH_PD
+    constexpr std::int64_t beat5 = 4 * kBeat;
+    constexpr std::int64_t beat5Ticks = 4 * textproj::kPPQ;
+    const auto block = std::to_string(frames);
+    const auto steady = folder / "builtin-steady.wav";
+    {
+        audio::WavWriter writer(steady, kRate, 1, audio::WavFormat::Float32);
+        std::vector<float> samples(static_cast<std::size_t>(4 * kBar), .1f);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto beat = writeImpulse(folder, "builtin-beat5.wav", 4 * kBar, beat5);
+    const engine::DeviceLoader loader = device::withBuiltinDevices(loadSlow);
+    for (const bool slow : {false, true}) {
+        const auto label = std::string("T4 Utility's Mute, blocks of ") + block +
+                           (slow ? ", slow device before it" : ", no slow device");
+        const auto song = std::string(slow ? "slow-utility-" : "plain-utility-") + block;
+        auto doc = openSong(folder / (song + ".adi"), loader);
+        require(!readTransportSettings(doc->store()).metronome, label + ": the metronome is off");
+        if (slow) loadSlowDevice(*doc, 4);
+        require(doc->insertBuiltin("org.adidaw.builtin.utility", 4, {}) && doc->synchronise(),
+                label + ": load Utility after it: " + doc->error());
+        dropFile(*doc, steady, 4, 0);
+        dropFile(*doc, beat, 5, 0);
+        require(edit(*doc, "mixer.setPan", {{"id", 4}, {"pan", -1.0}}) &&
+                    edit(*doc, "mixer.setPan", {{"id", 5}, {"pan", 1.0}}),
+                label + ": pan track 4 left and track 5 right");
+        // Automation Mode's chooser on track 4, then three Add Breakpoint batches on Utility's Mute.
+        std::optional<ui::AutomationTarget> mute;
+        {
+            const auto parameters = doc->automationParameters(4);
+            for (const auto &choice : ui::automationChoices(*doc->view().current(), 4, parameters.get()))
+                if (choice.ownerKind == "device" && choice.device == "Utility" && choice.paramName == "Mute")
+                    mute = choice;
+        }
+        require(mute.has_value() && mute->stepped, label + ": the chooser offers Utility's Mute, a switch");
+        const std::array<std::pair<std::int64_t, double>, 3> points{{{0, 1.0}, {beat5Ticks, 1.0}, {beat5Ticks, 0.0}}};
+        for (const auto &[tick, value] : points) {
+            const auto snap = doc->view().current();
+            ui::AutomationIds ids;
+            ids.lane = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_lanes").getInt64();
+            ids.data = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_data").getInt64();
+            ids.point = 1;
+            auto ops = ui::addAutomationPoint(ui::envelopeOf(*snap, *mute), *mute, tick, value, mute->defaultValue, ids);
+            require(!ops.empty() && doc->ops().submit(std::move(ops)).ok && doc->synchronise(),
+                    label + ": add a breakpoint");
+        }
+
+        device::DeviceCore driver;
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open the software device");
+        const auto latency = graphLatency(*doc);
+        check(latency == (slow ? kSlow : 0), label + ": the song's delay is " + std::to_string(latency) + " samples");
+        const auto heard = playFromStart(*doc, driver, frames, beat5 + 2 * kSlow);
+        check(driver.oversizeRefusals() == 0, label + ": every block was taken");
+        stopPlaying(*doc, driver, frames);
+        driver.close();
+        const auto impulse = firstOver(heard.right, .25f);
+        const auto opened = firstOver(heard.left, 1e-5f);
+        require(impulse >= 0 && opened >= 0, label + ": Main holds track 5's impulse and track 4 after the step");
+        std::printf("T4 blocks of %d, %s, playback: beat 5 leaves Main at %lld; track 4 is first heard at %lld (%+lld)\n",
+                    frames, slow ? "slow device before Utility" : "no slow device", static_cast<long long>(impulse),
+                    static_cast<long long>(opened), static_cast<long long>(opened - impulse));
+        check(impulse == beat5 + (slow ? kSlow : 0),
+              label + ": beat 5 leaves Main the song's delay after the transport, at " + std::to_string(impulse));
+        check(opened == impulse, label + ": in playback Utility's Mute step at beat 5 acts where beat 5 leaves Main, " +
+                                     std::to_string(impulse) + ": first heard at " + std::to_string(opened) + ", " +
+                                     std::to_string(opened - impulse) + " samples from beat 5");
+
+        // Export: Main, two bars, 32-bit float, no dither, no normalization.
+        require(doc->beginExport() && doc->exportReady() && doc->captureExportState(),
+                label + ": start the export: " + doc->error());
+        ui::ExportChoices choices;
+        choices.lengthTicks = 2 * kBarTicks;
+        choices.bitDepth = 32;
+        choices.dither = "No Dither";
+        const auto file = folder / (song + ".wav");
+        auto jobs = ui::exportJobs(choices, doc->store().path(), file, *doc->view().current()->tempo);
+        require(jobs.size() == 1, label + ": one export job");
+        jobs.front().session.precision = doc->session().graph().precision();
+        jobs.front().session.delayCompensation = doc->session().graph().delayCompensation();
+        render::Control control;
+        control.heavyJob = doc->exportLease();
+        control.stop = control.heavyJob->stopToken();
+        control.pinnedProject = render::PinnedProject::capture(doc->store());
+        render::Queue queue;
+        queue.add(std::move(jobs.front()));
+        queue.run(loader, control);
+        const auto delivered = queue.snapshot();
+        doc->endExport();
+        require(delivered.size() == 1 && delivered.front().result.state == render::JobState::Completed,
+                label + ": the export completes: " + (delivered.empty() ? std::string() : delivered.front().result.error));
+        audio::WavReader wav(file);
+        const auto length = static_cast<std::size_t>(wav.frames());
+        std::vector<float> interleaved(length * wav.channels());
+        require(wav.channels() == 2 && wav.read(interleaved.data(), static_cast<std::uint32_t>(length)) == length,
+                label + ": read the export");
+        std::vector<float> left(length), right(length);
+        for (std::size_t i = 0; i < length; ++i) {
+            left[i] = interleaved[2 * i];
+            right[i] = interleaved[2 * i + 1];
+        }
+        const auto exportedImpulse = firstOver(right, .25f);
+        const auto exportedOpened = firstOver(left, 1e-5f);
+        std::printf("T4 blocks of %d, %s, Export: beat 5 at %lld; track 4 is first heard at %lld (%+lld)\n", frames,
+                    slow ? "slow device before Utility" : "no slow device", static_cast<long long>(exportedImpulse),
+                    static_cast<long long>(exportedOpened), static_cast<long long>(exportedOpened - exportedImpulse));
+        check(exportedImpulse == beat5, label + ": the Export holds beat 5 at sample " + std::to_string(beat5) +
+                                            ", at " + std::to_string(exportedImpulse));
+        check(exportedOpened == exportedImpulse,
+              label + ": in the Export Utility's Mute step at beat 5 acts at beat 5, " + std::to_string(exportedImpulse) +
+                  ": first heard at " + std::to_string(exportedOpened));
+
+        // Parked: Monitor In on track 4, the playhead parked 100 samples after the step, and a steady
+        // level at the input. Parked, Utility reads its lane at the playhead, where Mute is off, as the
+        // strip does (ADR-0164 d1): the input is heard once it has passed the slow device. Read the
+        // slow device's delay back from the playhead, Mute would still be on and nothing would be heard.
+        require(edit(*doc, "track.setMonitorMode", {{"id", 4}, {"mode", 1}}), label + ": Monitor In on track 4");
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open the software device again");
+        doc->setInputChannels(1);
+        require(doc->mailbox().post(ui::TransportMailbox::Command::Locate, beat5 + 100), label + ": park after the step");
+        std::vector<float> input(static_cast<std::size_t>(frames), .1f), monitorLeft(static_cast<std::size_t>(frames)),
+            monitorRight(static_cast<std::size_t>(frames));
+        std::int64_t monitored = -1;
+        for (std::int64_t done = 0; done < 3 * kSlow && monitored < 0; done += frames) {
+            const float *in[]{input.data()};
+            float *out[]{monitorLeft.data(), monitorRight.data()};
+            driver.process(out, 2, in, 1, frames, engine::OutputChannelMap{3});
+            const auto at = firstOver(monitorLeft, 1e-5f);
+            if (at >= 0) monitored = done + at;
+        }
+        const bool parked = !doc->session().transport().playing() &&
+                            doc->session().transport().position() == beat5 + 100;
+        driver.close();
+        check(parked && monitored >= 0, label + ": parked after the step, Utility lets the monitored input through" +
+                                            (monitored >= 0 ? ", first heard " + std::to_string(monitored) +
+                                                                  " samples after the input began"
+                                                            : std::string(", but nothing was heard")));
+    }
+#else
+    (void)folder;
+    (void)frames;
+#endif
+}
+
+// T5. Track 4 plays a steady level through its slow device, inside a group panned hard left. The
+// group's Track Activator is drawn as Automation Mode draws it: on up to beat 5, off from beat 5 on.
+// Track 5 plays an impulse exactly at beat 5, panned hard right. A group switched off shows its meter
+// as off (SC-622). The sign follows the sound: it is first shown in the block in which beat 5 leaves
+// Main, not earlier by the slow device's delay. The meter is published once per block, from the
+// block's last sample, so the check is the block (SC-702).
+void groupOffSignBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
+    constexpr std::int64_t beat5 = 4 * kBeat;
+    constexpr std::int64_t beat5Ticks = 4 * textproj::kPPQ;
+    const auto block = std::to_string(frames);
+    const auto steady = folder / "group-steady.wav";
+    {
+        audio::WavWriter writer(steady, kRate, 1, audio::WavFormat::Float32);
+        std::vector<float> samples(static_cast<std::size_t>(4 * kBar), .1f);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto beat = writeImpulse(folder, "group-beat5.wav", 4 * kBar, beat5);
+    for (const bool slow : {false, true}) {
+        const auto label = std::string("T5 group's off sign, blocks of ") + block +
+                           (slow ? ", slow device in the group" : ", no slow device");
+        auto doc = openSong(folder / ((slow ? "slow-group-" : "plain-group-") + block + ".adi"));
+        require(!readTransportSettings(doc->store()).metronome, label + ": the metronome is off");
+        if (slow) loadSlowDevice(*doc, 4);
+        dropFile(*doc, steady, 4, 0);
+        dropFile(*doc, beat, 5, 0);
+        // Group Tracks on track 4, as the window's command makes it.
+        auto grouped = ui::groupTrack(doc->view().current()->tracks, 4);
+        const auto group = grouped.select;
+        require(grouped.refusal.empty() && doc->ops().submit(std::move(grouped.ops)).ok && doc->synchronise(),
+                label + ": group track 4");
+        require(edit(*doc, "mixer.setPan", {{"id", group}, {"pan", -1.0}}) &&
+                    edit(*doc, "mixer.setPan", {{"id", 5}, {"pan", 1.0}}),
+                label + ": pan the group left and track 5 right");
+        // Three Add Breakpoint batches on the group's Track Activator: on (Mute 0), then off (Mute 1).
+        const auto activator = ui::activatorTarget(group);
+        const std::array<std::pair<std::int64_t, double>, 3> points{{{0, 0.0}, {beat5Ticks, 0.0}, {beat5Ticks, 1.0}}};
+        for (const auto &[tick, value] : points) {
+            const auto snap = doc->view().current();
+            ui::AutomationIds ids;
+            ids.lane = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_lanes").getInt64();
+            ids.data = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_data").getInt64();
+            ids.point = 1;
+            auto ops = ui::addAutomationPoint(ui::envelopeOf(*snap, activator), activator, tick, value, 0.0, ids);
+            require(!ops.empty() && doc->ops().submit(std::move(ops)).ok && doc->synchronise(),
+                    label + ": add a breakpoint");
+        }
+
+        device::DeviceCore driver;
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open the software device");
+        const auto latency = graphLatency(*doc);
+        check(latency == (slow ? kSlow : 0), label + ": the song's delay is " + std::to_string(latency) + " samples");
+        const auto *strip = doc->session().strips().stripFor(group);
+        require(strip != nullptr, label + ": the group has a strip");
+        std::int64_t offFrom = -1;
+        const auto heard = playFromStart(*doc, driver, frames, beat5 + 2 * kSlow, [&](std::int64_t first) {
+            if (offFrom < 0 && strip->meter().off.load(std::memory_order_relaxed)) offFrom = first;
+        });
+        check(driver.oversizeRefusals() == 0, label + ": every block was taken");
+        stopPlaying(*doc, driver, frames);
+        driver.close();
+        const auto impulse = firstOver(heard.right, .25f);
+        require(impulse >= 0, label + ": Main holds track 5's impulse");
+        std::int64_t quiet = -1;
+        for (auto i = static_cast<std::size_t>(impulse); i < heard.left.size() && quiet < 0; ++i)
+            if (std::abs(heard.left[i]) < 1e-6f) quiet = static_cast<std::int64_t>(i);
+        std::printf("T5 blocks of %d, %s: beat 5 leaves Main at %lld; the group falls silent at %lld; its meter is "
+                    "first off in the block from %lld\n",
+                    frames, slow ? "slow device in the group" : "no slow device", static_cast<long long>(impulse),
+                    static_cast<long long>(quiet), static_cast<long long>(offFrom));
+        check(impulse == beat5 + (slow ? kSlow : 0),
+              label + ": beat 5 leaves Main the song's delay after the transport, at " + std::to_string(impulse));
+        // The strip ramps a mute over 5 ms (240 samples) from its next control point.
+        check(quiet >= impulse && quiet < impulse + 1000,
+              label + ": the group falls silent where beat 5 leaves Main, at " + std::to_string(quiet));
+        const auto expected = impulse / frames * frames;
+        check(offFrom == expected, label + ": the group's meter is first shown off in the block in which beat 5 "
+                                           "leaves Main, from " + std::to_string(expected) + ": from " +
+                                           std::to_string(offFrom));
+    }
+}
+
 void runAll(const fs::path &folder, std::string_view only) {
     for (const auto frames : kBlocks) {
         if (only.empty() || only == "T1") takeBesideSlowDevice(folder, frames);
         if (only.empty() || only == "T2") volumeStepOnSlowTrack(folder, frames);
         if (only.empty() || only == "T3") freezeSlowTrack(folder, frames);
+        if (only.empty() || only == "T4") builtinStepBehindSlowDevice(folder, frames);
+        if (only.empty() || only == "T5") groupOffSignBehindSlowDevice(folder, frames);
     }
 }
 } // namespace
 
-// No argument runs every test. --slow-device-only runs them too, alone, and takes T1, T2 or T3 to run one;
+// No argument runs every test. --slow-device-only runs them too, alone, and takes T1 to T5 to run one;
 // any other name is refused, so a typo never passes with no checks.
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string_view only;
     if (argc >= 2 && std::string_view(argv[1]) != "--slow-device-only") {
-        std::printf("usage: %s [--slow-device-only [T1|T2|T3]]\n", argv[0]);
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5]]\n", argv[0]);
         return 2;
     }
     if (argc >= 3) only = argv[2];
-    if (argc > 3 || (argc == 3 && only != "T1" && only != "T2" && only != "T3")) {
-        std::printf("usage: %s [--slow-device-only [T1|T2|T3]]\n", argv[0]);
+    if (argc > 3 || (argc == 3 && only != "T1" && only != "T2" && only != "T3" && only != "T4" &&
+                       only != "T5")) {
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5]]\n", argv[0]);
         return 2;
     }
     try {

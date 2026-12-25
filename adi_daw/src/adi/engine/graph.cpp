@@ -2541,8 +2541,12 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
                                              : s.node->eventFlow();
         }
         s.node->sourceEvents(s.events, frames);
+        // A device hears its automation at its own arrival, on the clock of the audio it is handed,
+        // whether or not it is told the song position (SC-702). Parked, a device that is not told it
+        // reads at the playhead, as the strip does (SC-695).
+        const bool atArrival = s.node->wantsDeviceTransport() || (io.transport && io.transport->playing);
         if (source)
-            source->emitAtInput(s.events, frames, s.node->wantsDeviceTransport() ? arrival : 0);
+            source->emitAtInput(s.events, frames, atArrival ? arrival : 0);
         if(!s.events.empty())std::fill_n(s.eventOrigins.data(),s.events.size(),nullptr);
     }
     // A surviving consumer owns the releases even if the producer is no longer in this graph.
