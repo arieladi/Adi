@@ -233,11 +233,13 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
 }
 bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
     if(key==juce::KeyPress::escapeKey){sync();return true;}
-    if(key!=juce::KeyPress::deleteKey && key!=juce::KeyPress::backspaceKey)return false;
-    // SC-682: with no breakpoint chosen Delete does nothing, and never deletes the open clip.
-    if(!selected_)return panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key)==AppCommands::DeleteTrack;
-    data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
-    return commit();
+    if(selected_ && (key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey)){
+        data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+        return commit();
+    }
+    // SC-682: Delete is the editor's while it has the keyboard, as in the Sample Editor. With no
+    // breakpoint chosen it does nothing, and never deletes the open clip, whatever key it is on.
+    return panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key)==AppCommands::DeleteTrack;
 }
 
 ClipControllerEditor::ClipControllerEditor(ClipViewPanel& panel) : panel_(panel) {

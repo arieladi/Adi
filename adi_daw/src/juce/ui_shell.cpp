@@ -2186,6 +2186,9 @@ AdiRootComponent::AdiRootComponent(engine::ProjectView &view, OpSubmitter &submi
         store.retainOpeningHistory(undoHistory.openingHead);
     undoHistory.openedUtc = juce::Time::currentTimeMillis() * 1000;
     undoHistory.read = [this] { return submitter_.timeline(); };
+    undoHistory.isDeleteKey = [this](const juce::KeyPress &key) {
+        return commands_.manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
+    };
     undoHistory.restore = [this](std::int64_t txn) {
         return txn == 0 ? restoreHistoryHead(std::nullopt) : restoreStep(txn);
     };
