@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-12-multi-track-clipboard` (`66de3cd54`, `SC-688`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **0 conflicts** (clean auto-merge).
+- **Verified on `66de3cd54` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, `-j 1`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `2/2` changed `.cpp` files (`track_image.cpp`, `ui_shell.cpp`).
+  - `adi_ui_shell_tests --track-clipboard-only` (Xvfb, fresh `ADI_HOME`): **PASS** (`22 checks, 0 failures` — multi-track Ctrl+D Duplicate, Ctrl+C/Ctrl+V Paste, Ctrl+X Cut/Paste back to original positions, single-step Undo for each, and group+child deduplication).
+- **Audit:** `TrackCopyImage` (`track_image.cpp:530-541`) shares one `RowIds` allocator across a batch while reserving captured identities so no two copies collide; `track.setParent` preserves `index_in_parent`; `ui_shell.cpp:4246-4292` resolves fresh track order, deduplicates covered group descendants, passes all selected tracks to `beforeDeleteTrack` on Cut, and deduplicates captured plug-in state blobs across copied tracks.
+- **For win:** `claude-work/sane-12-multi-track-clipboard` (`66de3cd54`, `SC-688`) — **LAND** (no findings; `0` conflicts vs `win/landing-24-december` `dd532277c`; `6/6` validators, `2/2` `-Wshadow`, and `--track-clipboard-only` `22/22` PASS).
+
+---
+
 ## 2026-12-25 — Second look: `claude-work/sane-5-6-delete-focus` (`84f74e0b8`, `SC-681`, `SC-682`)
 
 - **Verdict:** **LAND** (both 21:07 findings closed cleanly; no remaining findings).
