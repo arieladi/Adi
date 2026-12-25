@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Claims (batch 1): `SC-615`, `SC-460` (`SC-59`), `SC-185` (`SC-176`)
+
+Claiming three open/partial rows on `origin/main` (`0cccd2de4`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
+1. **`SC-615`** (`gemini/sc615-mono-main-fold`): Playing — Main stereo-to-mono fold (`(L + R) * 0.5`, ADR-0291 d5) when only one channel of Main's pair is open while other device outputs are open (`src/adi/engine/cue_monitor.cpp`).
+2. **`SC-460` / `SC-59`** (`gemini/sc460-mixer-midi-map`): Playing / live control — Mixer right-click menu `Edit MIDI Map` (Volume, Pan, Sends, Track Activator; DF-W85) currently greyed as "unavailable in this build" (`src/juce/ui_mixer.cpp`).
+3. **`SC-185` / `SC-176`** (`gemini/sc185-crop-clips`): Arrangement editing — `Crop Clip(s)` for multiple picked clips and looped MIDI clip time-selection crop across repeated passes (`src/juce/ui_shell.cpp`).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sc702-device-automation` at `554c91190` (`SC-702`, Job 10b)
 
 - **Verdict:** **LAND** (no findings).
