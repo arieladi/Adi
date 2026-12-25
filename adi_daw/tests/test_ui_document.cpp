@@ -10536,6 +10536,78 @@ void shownArmRenders(const std::filesystem::path &dir) {
     doc->release();
 }
 
+// SC-697: the check before a render names each track as its header shows it, not its stored template.
+// The new song's first audio track holds a clip and is renamed "# Voice", which its header shows as
+// "3 Voice" (Live 12 manual 18.2). It takes its input from the audio interface, monitors on Auto and is
+// armed with the button. Bounce to New Track, Bounce Track in Place and Freeze each refuse it, as SC-691
+// rules, and the sentence names "3 Voice".
+void shownNameRefusals(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "shown-name-refusals.adi", true, {}, error);
+    check(doc != nullptr, "SC-697: a new song for the shown names");
+    if (!doc)
+        return;
+    constexpr std::int64_t audioTrack = 4;
+    auto &db = doc->store().db();
+    const auto wav = dir / "shown-name.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    bool placed = doc->prepareImport(media::pathUtf8(wav), 1, import);
+    if (placed) {
+        auto drop = ui::dropAudio(*doc->view().current(), audioTrack, 0, "Loud", import);
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", audioTrack}, {"name", "# Voice"}};
+        OpRequest input;
+        input.opType = "track.setInput";
+        input.payload = {{"id", audioTrack}, {"input", "ext:mono:1"}};
+        auto monitor = ui::setMonitor(doc->view().current()->tracks, doc->recordStates(), audioTrack, {audioTrack},
+                                      ui::Monitor::Auto);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise() &&
+                 doc->ops().submit(rename).ok && doc->synchronise() && doc->ops().submit(input).ok && doc->synchronise() && monitor.refusal.empty() &&
+                 doc->ops().submit(std::move(monitor.ops)).ok && doc->synchronise();
+    }
+    if (placed) {
+        auto arm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), audioTrack, {audioTrack}, true,
+                                 false);
+        placed = arm.refusal.empty() && doc->ops().submit(std::move(arm.ops)).ok && doc->synchronise() &&
+                 doc->recordStates().at(audioTrack).armed;
+    }
+    const ui::SnapshotReader shown(doc->view().current());
+    check(placed && db.execAndGet("SELECT name FROM tracks WHERE id=4").getString() == "# Voice" && shown.get() &&
+              ui::shownTrackName(shown, audioTrack) == "3 Voice",
+          "SC-697: a clip on 3 Voice (stored \"# Voice\"), its input from the interface, Monitor Auto, armed with the button");
+    if (!placed)
+        return;
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const bool bouncingNew = doc->bounceTrackToNewTrack(audioTrack);
+    const auto toNew = bouncingNew ? finish() : doc->error();
+    check(toNew == "Bounce to New Track failed. 3 Voice monitors live audio input.",
+          ("SC-697: Bounce to New Track names 3 Voice as its header shows it: " + toNew).c_str());
+    const bool bouncingInPlace = doc->bounceTrackInPlace(audioTrack);
+    const auto inPlace = bouncingInPlace ? finish() : doc->error();
+    check(inPlace == "Bounce Track in Place failed. 3 Voice monitors live audio input.",
+          ("SC-697: Bounce Track in Place names 3 Voice as its header shows it: " + inPlace).c_str());
+    const bool freezing = doc->freezeTrack(audioTrack);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(frozen == "Freeze Track failed. 3 Voice monitors live audio input.",
+          ("SC-697: Freeze names 3 Voice as its header shows it: " + frozen).c_str());
+    doc->release();
+}
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -12924,6 +12996,7 @@ int main(int argc, char **argv) {
         unplayableRackFreeze(directory.path());
         drumRackBounce(directory.path());
         shownArmRenders(directory.path());
+        shownNameRefusals(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -13160,6 +13233,7 @@ int main(int argc, char **argv) {
         unplayableRackFreeze(exportBlocksDir.path());
         drumRackBounce(exportBlocksDir.path());
         shownArmRenders(exportBlocksDir.path());
+        shownNameRefusals(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

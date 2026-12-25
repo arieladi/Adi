@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/material_commands.hpp"
-#include <map>
-#include <string>
 namespace adi::clip_edit {
 struct TrackBounceOptions {
     render::Job job; // explicit range/format/precision; source and paths are captured
@@ -15,8 +13,6 @@ struct TrackBounceOptions {
     // Post-FX wet audio with the source's live mixer and sends reapplied.
     bool copyMixerSettings = false;
     std::int64_t priorSiblings = 0; // earlier insertions in the same selection
-    // Each track's name as its header shows it, for the refusals; a track not in it is named as stored.
-    std::map<std::int64_t, std::string> shownNames;
 };
 struct InPlaceBounceOptions {
     render::Job job; // whole track from sample zero, with explicit tail/end

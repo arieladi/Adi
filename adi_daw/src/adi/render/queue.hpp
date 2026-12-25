@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,15 +37,19 @@ struct Source {
 enum class OfflineAdmission { Foreground, Background };
 // SC-691: whether a track is armed as its Arm button shows it.
 using ShownArm = std::function<bool(const rows::Track&)>;
+// SC-697: each track's name as its header shows it, by id. A track not in it is named as stored.
+using ShownNames = std::map<std::int64_t, std::string>;
 // Name live hardware outputs and monitored inputs that feed the requested taps.
 // The same dependency check applies to foreground and background renders. An audio track on Monitor Auto
 // counts when `armed` says so; without it, the stored arm, which ignores the Arm button's switch.
+// Each track is named as `shown` holds it.
 [[nodiscard]] std::string offlineAdmissionError(const rows::Model&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground,
-                                                 const ShownArm& armed = {});
+                                                 const ShownArm& armed = {}, const ShownNames& shown = {});
 // The same check with each track armed as the session shows it on the Arm button (Session::recordArmed).
 [[nodiscard]] std::string offlineAdmissionError(const engine::Session&, std::span<const Source>,
-                                                 OfflineAdmission = OfflineAdmission::Foreground);
+                                                 OfflineAdmission = OfflineAdmission::Foreground,
+                                                 const ShownNames& shown = {});
 // ADR-0270 d2, before an export starts: the plug-ins the playing engine could not load that the chosen
 // sources would play through, by name. The export leaves each out, as playback does (SC-395); the same
 // filter the render applies when it says so afterwards.
@@ -255,6 +260,8 @@ struct Control {
     // An already pinned batch source. The Job keeps its authored project path.
     std::shared_ptr<const PinnedProject> pinnedProject{};
     OfflineAdmission offlineAdmission = OfflineAdmission::Foreground;
+    // SC-697: the tracks as their headers show them, for the check before a render.
+    ShownNames shownNames{};
     // Called on the render worker before it starts PCM for a delivery.
     // Foreground export may bypass an unavailable device after reporting it
     // here. With no observer a missing participating device fails admission.

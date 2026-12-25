@@ -2613,6 +2613,10 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         job.session.delayCompensation = session_.graph().delayCompensation();
         job.encoding.format = audio::WavFormat::Float32;
 
+        // SC-697: a refusal names each track as its header shows it, not its stored template.
+        render::ShownNames shownNames;
+        if (const SnapshotReader shown(view_.current()); shown.get())
+            shownNames = shownTrackNames(shown);
         render::FreezeCaptureSpec freezeSpec;
         clip_edit::TrackBounceOptions newTrack;
         clip_edit::InPlaceBounceOptions inPlace;
@@ -2647,9 +2651,6 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
                 newTrack.routingId = rows.next("routing");
                 newTrack.documentGeneration = work->generation;
                 newTrack.copyMixerSettings = true;
-                // SC-697: a refusal names the track as its header shows it, not its stored template.
-                if (const SnapshotReader shown(view_.current()); shown.get())
-                    newTrack.shownNames = shownTrackNames(shown);
             } else if (kind == TrackRenderKind::BounceInPlace) {
                 inPlace.job = job;
                 inPlace.sourceTrack = track;
@@ -2669,7 +2670,8 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
              path = std::move(job.project), head = work->head, host = work->host, lease = work->lease,
              pinned = std::move(pinned), post = postTrackRenderHost_,
              loader = renderLoader_, freezeSpec = std::move(freezeSpec), newTrack = std::move(newTrack),
-             inPlace = std::move(inPlace), mediaId, now](std::stop_token stop) mutable -> TrackRenderWork::Result {
+             inPlace = std::move(inPlace), shownNames = std::move(shownNames), mediaId,
+             now](std::stop_token stop) mutable -> TrackRenderWork::Result {
                 std::stop_callback stopWork(stop, [&] { lease->requestStop(); });
                 if (!render::lowerCurrentWorkerPriority())
                     return "Could not lower the background render's priority.";
@@ -2686,6 +2688,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
                 control.heavyJob = lease;
                 control.offlineAdmission = render::OfflineAdmission::Background;
                 control.pinnedProject = std::move(pinned);
+                control.shownNames = std::move(shownNames);
                 control.onHost = [host, post](std::function<void()> action) {
                     host->invoke(std::move(action), [&] {
                         if (post)

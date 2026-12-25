@@ -326,8 +326,9 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
                 "AND COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') IN ('instrument','drum')");
             instrument.bind(1,track.id);
             if (!instrument.executeStep()) {
-                const auto shown = settings.shownNames.find(track.id);
-                throw std::runtime_error("Track \""+(shown == settings.shownNames.end() ? track.name : shown->second)+
+                // SC-697: named as its header shows it (render::Control::shownNames).
+                const auto shown = control.shownNames.find(track.id);
+                throw std::runtime_error("Track \""+(shown == control.shownNames.end() ? track.name : shown->second)+
                                          "\" cannot be bounced because it has no audio output.");
             }
         }
