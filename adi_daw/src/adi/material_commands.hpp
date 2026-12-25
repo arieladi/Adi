@@ -6,6 +6,7 @@
 #include "adi/audio/warp.hpp"
 #include "adi/library/sample_warp_policy.hpp"
 #include "adi/render/queue.hpp"
+#include <span>
 namespace adi::library {class Index;}
 namespace adi::media {struct MediaResult;}
 namespace adi::clip_edit {
@@ -62,10 +63,17 @@ struct BounceOptions {
 /// Captures a private SQLite backup (including WAL) before rendering; the live
 /// Session is never processed. The output becomes media+clip in one undo step.
 [[nodiscard]] MaterialEdit prepareBounce(Store&,const BounceOptions&,engine::DeviceLoader={},render::Control={});
+struct AudioCropTarget {
+    std::int64_t clipId = 0;
+    std::optional<std::pair<std::int64_t, std::int64_t>> range;
+};
 /// Crop one independent Arrangement audio clip. A selection uses absolute song ticks.
 [[nodiscard]] MaterialEdit prepareAudioCrop(Store&, std::int64_t clipId,
                                             std::optional<std::pair<std::int64_t, std::int64_t>> range,
                                             std::stop_token stop = {});
+/// Crop one or more independent Arrangement audio clips in one atomic undo step.
+[[nodiscard]] MaterialEdit prepareAudioCrops(Store&, std::span<const AudioCropTarget> targets,
+                                             std::stop_token stop = {});
 /// Write an independent, unwarped Arrangement clip's active fades into owned audio.
 /// Existing placement, trim, source transforms, channel settings and clip gain stay editable.
 [[nodiscard]] MaterialEdit prepareWriteFadesIntoAudio(Store&, std::int64_t clipId, std::int64_t mediaId,
