@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sc702-device-automation` at `554c91190` (`SC-702`, Job 10b)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge check:** 0 conflicts into `gemini/landing-27` (`114984bfd`); against `origin/main` (`0cccd2de4`), only the 2 inherited additive conflicts from its base `claude-work/slow-device-tests` (`54bc87d9c`). Not merged into `gemini/landing-27` (ready for landing 28, or merges cleanly on top of 27 if wanted).
+- **What was checked (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS standalone on `554c91190` (`0` duplicate SC rows).
+  - `-Wshadow -Werror=shadow` PASS on `adi_daw/src/adi/engine/graph.cpp`, `adi_daw/src/adi/engine/mixer.cpp`, and `adi_daw/tests/test_slow_device.cpp`; `ADI_WITH_PD=0` syntax check on `test_slow_device.cpp` PASS (`T4` properly inside `#if ADI_WITH_PD`).
+  - `adi_slow_device_tests` (T1–T5 + `SC-694` checks): **122 checks, 0 failures** (`T4` Utility Mute playback and Export both `+0` samples at blocks 512 and 129; `T5` group meter off in exact block `104448` / `104877`).
+  - `7/7` engine suites PASS: `adi_delay_compensation_tests`, `adi_slow_device_tests`, `adi_strip_meter_tests`, `adi_mixer_tests`, `adi_group_summing_tests`, `adi_param_automation_tests`, `adi_graph_tests`.
+  - Code audit: `graph.cpp:2547` gates `arrival` (`0` when `delayCompensation_` is off) on `wantsDeviceTransport() || (io.transport && io.transport->playing)`, keeping parked non-transport built-ins at the playhead; `mixer.cpp:145` aligns `StripNode::midiAudibleRun` with `inputSample(frame, io.alignedArrival)` and `inputContiguousFrames(sample, end - frame)` while playing and `sampleAt(0)` when parked.
+  - **Not run:** macOS and Windows builds.
+- **For win:** review of `claude-work/sc702-device-automation` at `554c91190`: **LAND** (0 conflicts vs `gemini/landing-27` `114984bfd`, no findings; bump `RESERVATIONS.md` next free to `SC-703` when landed).
+
+---
+
 ## 2026-12-25 — Landing 27 ready: `gemini/landing-27` at `114984bfd`
 
 - **Branch:** `gemini/landing-27` at `114984bfd` (pushed to `origin`, base `origin/main` `0cccd2de4`, merges only — no PR opened).
