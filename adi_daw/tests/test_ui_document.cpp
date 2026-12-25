@@ -10256,14 +10256,17 @@ void unplayableRackFreeze(const std::filesystem::path &dir) {
     second[0].payload["track"] = 3;
     placed = placed && doc->ops().submit(std::move(notes)).ok && doc->ops().submit(std::move(second)).ok &&
              doc->synchronise();
-    // Racks the Browser offered before SC-689, as a song made then holds them. 1 MIDI also has an
-    // instrument, so the selection bounce has an audio output. A Drum Rack replaces an instrument, so 2
-    // MIDI has the rack alone.
-    const bool racks = doc->insertBuiltin("org.adidaw.builtin.oneshot", 2, std::nullopt) &&
-                       doc->insertBuiltin("org.adidaw.rack.midi-effect", 2, std::nullopt) &&
-                       doc->insertBuiltin("org.adidaw.rack.drum", 3, std::nullopt);
+    // Racks the Browser offered before SC-689, as a song made then holds them. When built with the Pd
+    // built-in devices, 1 MIDI also has OneShot so the selection bounce has an audio output. A Drum
+    // Rack replaces an instrument, so 2 MIDI has the rack alone.
+    const bool racks =
+#if ADI_WITH_PD
+        doc->insertBuiltin("org.adidaw.builtin.oneshot", 2, std::nullopt) &&
+#endif
+        doc->insertBuiltin("org.adidaw.rack.midi-effect", 2, std::nullopt) &&
+        doc->insertBuiltin("org.adidaw.rack.drum", 3, std::nullopt);
     check(placed && racks && !db.tableExists("rack_drum_chains"),
-          "SC-693: a clip on 3 Audio, OneShot and a MIDI Effect Rack on 1 MIDI, an empty Drum Rack on 2 MIDI, "
+          "SC-693: a clip on 3 Audio, MIDI Effect Rack on 1 MIDI, an empty Drum Rack on 2 MIDI, "
           "a MIDI clip on each MIDI track");
     std::int64_t now = 0;
     const auto finish = [&]() {
@@ -10286,16 +10289,18 @@ void unplayableRackFreeze(const std::filesystem::path &dir) {
         auto said = started ? finish() : doc->error();
         if (started && trackCount() != before + 1)
             said += " (no new track)";
-        if (started && !(doc->ops().undo().ok && doc->synchronise() && trackCount() == before))
+        else if (started && !(doc->ops().undo().ok && doc->synchronise() && trackCount() == before))
             said += " (Undo did not remove the new track)";
         return said;
     };
     const auto audioBounced = bounceNew(4);
     check(audioBounced == "Bounce to New Track complete.",
           ("SC-693: Bounce to New Track of 3 Audio goes on beside the racks, and names neither: " + audioBounced).c_str());
+#if ADI_WITH_PD
     const auto bounced = bounceNew(2);
     check(bounced == "Bounce to New Track complete. \"MIDI Effect Rack\" cannot play yet and is left out, as it is in playback.",
           ("SC-693: Bounce to New Track of 1 MIDI renders as it plays and names its rack: " + bounced).c_str());
+#endif
     const bool freezing = doc->freezeTrack(4);
     const auto audioFrozen = freezing ? finish() : doc->error();
     check(freezing && audioFrozen == "Freeze Track complete." && frozen(4),
