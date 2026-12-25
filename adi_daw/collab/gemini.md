@@ -4,6 +4,38 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/slow-device-tests` at `54bc87d9c` (`SC-694`, `SC-695`)
+
+- **Verdict:** **LAND AFTER FIXES** (1 High regression + 1 Medium Punch-Out data loss in `SC-694`; `SC-695` and `T3` are clean).
+- **Merge vs `origin/main` (`0cccd2de4`):** 2 trivial additive conflicts (`adi_daw/CMakeLists.txt` — `adi_slow_device_tests` beside `adi_auto_fade_renders_tests`; `adi_daw/docs/SANITY-CHECK.md` — new rows `SC-694`, `SC-695`).
+- **What was run (Linux, GCC 15.2.0, Debug, `-DADI_WITH_PD=ON`, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - `-Wshadow -Werror=shadow` PASS (`0` failures across all 9 modified `.cpp` files, including `adi_daw/src/juce/ui_arrangement.cpp`).
+  - `adi_slow_device_tests` (`64/64`), `adi_recording_commands_tests` (`435/435`), `adi_audio_recording_tests` (`288/288`), `adi_delay_compensation_tests` (`119/119`), `adi_mixer_tests` (`250/250`), `adi_automation_tests` (`52/52`), and `adi_send_automation_tests` (`45/45`) all PASS.
+  - Standalone live probes against `adi_core`, `DeviceCore`, and `render::renderWav` covering Delay Compensation off, loop recording (2-pass, 2.5-pass, short 6,000-sample loop), Punch In / Punch Out, interface latency (`0`, `1000`, `-500`), recording mid-playback, slow device on the armed track itself, volume steps and ramps at block sizes `512`, `129`, and `64`, loop-wrapped volume automation, Main slow device + Main volume step, and Main/stem Export vs live playback.
+  - **Not run:** macOS and Windows builds.
+- **Findings (both live-reproduced):**
+  1. **High (regression against `main`) — With `Options > Delay Compensation` off, takes beside a slow device now land `songDelay` samples early:**
+     - **Steps:** Put an 8,880-sample slow device on Track 6 and an impulse at sample `110,000` on Track 5; switch `Options > Delay Compensation` off (`doc->setDelayCompensation(false)`); record Track 4 from Bar 2 (`96,000`) by Resampling or through the input (`cable = 1,000`), at blocks of `512` or `129`.
+     - **Observed:** With Delay Compensation off, Track 5 leaves Main at `110,000` (`0` delay), yet `graph->latencySamples()` still reports `8,880` (`9,880` if Main also holds a `1,000`-sample device). Both Resampling and input takes land at `101,120` (**`-8,880` samples / 185 ms early**; `0` error on `main`), and any take shorter than `8,880` samples is refused (`"the take ended before its latency-corrected start"`).
+     - **Cause:** `ProjectDocument::startRecording` (`adi_daw/src/adi/ui/project_document.cpp:5803-5806`) reads `graph->latencySamples()` without checking `graph->delayCompensation()`, whereas `Graph::prepare` and `Graph::computePdcOwner` (`adi_daw/src/adi/engine/graph.cpp:905`, `:983`) always store the physical maximum path latency in `graphLatency_` even when `!delayCompensation_` sets every compensation ring to `0` (`graph.cpp:873`, `:973`).
+     - **Fix:** Gate `songDelay` on `graph && graph->delayCompensation() ? graph->latencySamples() : 0` (matching `graph.cpp:2000`, `:2532` and `session.cpp:4401`) and add a regression check in `test_slow_device.cpp` with `doc->setDelayCompensation(false)`.
+  2. **Medium (audio loss in Punch Out beside a slow device) — Punch Out stops capture at `punchOut` instead of waiting `offset` samples while playback continues:**
+     - **Steps:** Put an 8,880-sample slow device on Track 6 (Delay Compensation on), impulse at `110,000` on Track 5, enable Punch In + Punch Out, start recording at Bar 1 (`0`), and let playback continue half a bar past Punch Out.
+     - **Observed:** For a 1-bar punch (`[96,000, 192,000)`), Resampling without the slow device lands `[96,000, 192,000)`, but with the slow device Resampling lands `[96,000, 183,120)` (missing the last **`8,880` samples / 185 ms**) and input (`cable = 1,000`) lands `[96,000, 182,120)` (missing **`9,880` samples / 206 ms**); those frames are never written to disk and the Punch Out crossfade (`adi_daw/src/adi/recording_commands.cpp:1557`) is skipped. For a 16th-note punch (`[96,000, 102,000)`, `6,000` samples), Resampling succeeds without the slow device (`[96,000, 102,000)`) and **fails completely** with it (`"no audio remains within the compensated punch range"`), even when playback continues a full beat past Punch Out.
+     - **Cause:** `recordingDriverSlice` (`adi_daw/src/adi/engine/session.cpp:5294`) emits `RecordingPunch::After` as soon as `transport.sampleAt(0) >= punchWindow.out->sample`, and `Job::prepareCapture` (`adi_daw/src/adi/engine/audio_recording.cpp:679`) stops capture immediately. Pre-existing on `main` for small hardware round trips, but adding `songDelay` to both input and Resampling makes Punch Out lose hundreds of milliseconds and drop short punches altogether.
+     - **Fix:** Allow capture to run `max(0, maxTargetOffset)` frames past `punchOut` while playback stays rolling (`recordingPlacementRange` already clamps `keptEnd` strictly at `punch.out->sample`, keeping punch protection intact).
+  3. **Low (non-blocking note):** With negative net interface latency (`devLat = -500`, negative Driver Error Compensation exceeding driver round trip), `songDelayFloor` (`adi_daw/src/adi/engine/audio_recording.cpp:55`) returns `startSample` (`96,000`) when `offset < songDelay` (`8,380 < 8,880`) instead of `96,500`; the clip starts 500 samples earlier than without the slow device, though its audio timing is exact (`delta = 0`) and clips ending at `96,000` are untouched.
+- **Verified clean across the remaining focus areas:**
+  - **Delay Compensation on (recording):** Resampling, input (`cable = 1,000` and `0`), mid-playback punch-in (`playing = true`), slow device on the armed track itself, and crash-recovery schema 3 (`recoverSongDelay`) all land at `delta = 0` samples without cutting prior clips.
+  - **Loop recording:** 2-pass, 2.5-pass, and short 16th-note (`6,000`-sample `< 8,880`) loops land every pass at `delta = 0` samples for both Resampling and input at blocks `512` and `129`.
+  - **Punch In only (without Punch Out):** Lands at exact `96,000` with `delta = 0` samples.
+  - **Automation with ramps, loop wraps, Main slow device, and block sizes (`512`, `129`, `64`):** `SC-695` (`StripNode::desired` + `silenceTaps` reading `transport->inputSample(frame, io.alignedArrival)`, which covers `SendNode` as well) matches plain ramp midpoint `92,006` (`dt = 0`) across blocks `512`, `129`, and `64` with and without a `1,000`-sample Main device; loop-wrapped volume steps align on both passes; a Main volume step behind an `8,880`-sample Main device fires at `104,896` (`+16` on the 32-frame grid).
+  - **Export the same as playback:** `render::renderWav` matches live playback bit-for-bit (`maxDiff = 0.0000000` on L and R) for volume steps, volume ramps, Main + Track slow devices, mid-song `beginSample = 48,000`, blocks `512`, `129`, and `64`, and Stem Export (`track 4`) vs Main Export (`maxDiff = 0.0000000`).
+- **For win:** review of `claude-work/slow-device-tests` at `54bc87d9c`: **LAND AFTER FIXES** (High: Delay Compensation off shifts takes `-8,880` samples early; Medium: Punch Out stops capture at `punchOut` and loses the last `songDelay` samples / short punches; `SC-695` incl. ramps & Export==Playback and `T3` Freeze are clean; 2 trivial additive conflicts vs `main` `0cccd2de4` in `CMakeLists.txt` and `SANITY-CHECK.md`).
+
+---
+
 ## 2026-12-25 — CI: Linux `ui.yml` leg with Pure Data tier (`gemini/ui-linux-with-pd` at `2cf5d6906`)
 
 - **Branch:** `gemini/ui-linux-with-pd` at `2cf5d6906` (1 commit on `main` `0dd90923f`, `.github/workflows/ui.yml` only, `+5/-1` lines).
