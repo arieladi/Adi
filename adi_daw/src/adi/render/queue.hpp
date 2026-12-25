@@ -42,7 +42,8 @@ using ShownArm = std::function<bool(const rows::Track&)>;
 [[nodiscard]] std::string offlineAdmissionError(const rows::Model&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground,
                                                  const ShownArm& armed = {});
-// The same check with each track armed as the session shows it on the Arm button (Session::recordArmed).
+// The same check with each track armed as the session shows it on the Arm button (Session::buttonArmed).
+// An arm that only follows the selection (Auto-arm on select) never refuses (SC-700).
 [[nodiscard]] std::string offlineAdmissionError(const engine::Session&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground);
 // ADR-0270 d2, before an export starts: the plug-ins the playing engine could not load that the chosen

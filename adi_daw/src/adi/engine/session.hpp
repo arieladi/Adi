@@ -641,9 +641,14 @@ public:
     // Selection arming is a live session choice; manual arms are stored performance state.
     bool setSelectionArmedTrack(std::int64_t track);
     [[nodiscard]] bool recordArmed(const rows::Track& track) const noexcept {
+        return buttonArmed(track) || (selectionArmedTrack_ != 0 && track.id == selectionArmedTrack_ &&
+                                      !track.frozen && !frozenGroupChildren_.contains(track.id));
+    }
+    // The arm the user set with the Arm button (or the song stores), without the one that follows the
+    // selection. Only this arm refuses a render (SC-700).
+    [[nodiscard]] bool buttonArmed(const rows::Track& track) const noexcept {
         return !track.frozen && !frozenGroupChildren_.contains(track.id) &&
-               (resolveTrackArm(manualTrackArms_, track.id, track.recordArmed) ||
-                (selectionArmedTrack_ != 0 && track.id == selectionArmedTrack_));
+               resolveTrackArm(manualTrackArms_, track.id, track.recordArmed);
     }
     /// The one rule for which tracks an input monitor may serve. The live Link
     /// worker's candidate and prepareInputMonitors must agree on it.
