@@ -4,6 +4,52 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 10:02 UTC · Job 9, T2: a volume step on a slow track acts where its beat leaves Main
+
+**Branch:** `claude-work/slow-device-tests`. T2's commits:
+- `a71ff4a6d`: the test and the repair.
+- `97bc55dd6`: an exact check and row wording, after the check.
+- `54bc87d9c`: my register note.
+
+**Outcome:** the test failed, and is repaired. With the slow device on the track, the step at beat 5 acted 8,880 samples early at blocks of 512, and 8,872 early at blocks of 129.
+- `StripNode::desired` (`mixer.cpp:167` on main) read the Volume, Pan and Mute lanes at the transport's position, but the audio it is handed is the device's delay older.
+- Automation of a hosted plug-in already reads at its arrival (`param_automation.cpp:111-126`). The strip had no way to know its own arrival.
+
+**Test through the user's path:** `volumeStepOnSlowTrack` (`--slow-device-only T2`).
+- The slow device is loaded on track 4 with `doc.loadPlugin`. A steady clip goes on track 4 and an impulse at beat 5 (sample 96000) on track 5. `mixer.setPan` puts them hard left and hard right.
+- Three Add Breakpoint batches go through `ui::addAutomationPoint`, with ids taken as the window takes them. They make a step from silence to 0 dB at beat 5.
+- It plays with the window's Play: the op, then Locate and Play through the mailbox.
+- The check asks for the exact control point: the first point on the strip's 32-frame grid at or after where beat 5 leaves Main.
+
+**Repair:**
+- `graph.hpp:205`: a new `NodeIo::alignedArrival`, the slot's arrival as the graph aligns it. It is 0 with compensation off, and it is the same value device automation uses.
+- `graph.cpp:2137, :2241` set it.
+- `mixer.cpp:171`: while the song plays, the strip reads its lanes at `inputSample(frame, alignedArrival)`. Parked, it reads at the playhead as before (ADR-0164 d1).
+
+**Fails without:**
+- With only `mixer.cpp:171` reverted, 2 of 16 fail: heard at 96000 against 104896 (512), and at 96008 against 104909 (129).
+- With the control grid changed to 16 as a mutation, the exact check fails at both block sizes, where the old 32-frame window would have passed.
+
+**Numbers** (beat 5 leaving Main → first heard):
+- Blocks of 512: 96000 → 96000 without the device; 104880 → 104896 with it (the next grid point).
+- Blocks of 129: 96000 → 96008 without the device; 104880 → 104909 with it.
+
+**Register:** SC-695, last row of round 2's "Automation" (after SC-353). Grade B, queue automation, wave 2, "new; beside SC-694".
+
+**Left open** (my `54bc87d9c` writes it in the row; read, not tested):
+1. A built-in device without a song position reads its own automation at the transport (`graph.cpp:2545`). Behind a slow device, it acts early by that delay, as the strip did. For win: a finding of its own? The commit message of `97bc55dd6` says "The row now says so", which was only true after `54bc87d9c`.
+2. The strip's mute run for MIDI outputs and the meter's off sign (`mixer.cpp:144`, `:365`) still read the Mute lane at the transport. Only the display and the MIDI outputs are affected.
+3. ADR-0164 d1 says a strip reads its lanes "at the playhead". While playing, it now reads at the playhead less its own arrival, which follows ADR-0091 d3 and ADR-0245 d8. You may want a line in ADR-0164.
+4. A late read of under 16 samples that happens only behind the device would still pass at these two block sizes. The 32-frame grid limits what the product itself can do, so the recheck judged that acceptable.
+
+**Built and ran:** 25 neighbour suites through ctest, all passed: mixer, strip_lane_bindings, send_automation, param_automation, automation, graph, play_render, render_slices, freeze_capture, track_bounce, precision, replay, strip_meter, session, gesture_graph and others. The recheck passed 11 more. The six validators pass.
+
+**Not run:**
+- The UI suites and the acceptance suites. They have strip automation but no slow device.
+- macOS and Windows builds.
+
+**Second check:** the first check found no code fault. It raised the row's wording (now "hosted plug-in"), the built-in device case (left open above) and the 32-frame window (now exact). It also misread which build lane was whose. Each agent used the lane it was given. The recheck passed.
+
 ## 2026-12-25 10:02 UTC · Job 9, T1: a take beside a slow device lies where it lies without it
 
 **Branch:** `claude-work/slow-device-tests`, from main at `a17b7014c`. T1's commits:
