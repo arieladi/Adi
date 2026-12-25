@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Songs with a slow device: a device with a long delay of its own (8,880 samples at 48 kHz), loaded
+// as the Browser loads a plug-in. Each test goes through the document the window uses: its ops, its
+// loadPlugin, its startRecording and a software audio device (DeviceCore) as its callback. Each runs
+// at blocks of 512 and of 129, and compares sample positions exactly. The reference is always the
+// same song without the device: a switched-off device keeps its delay (ADR-0203 d4).
+//
+// T1: a take beside a slow device on another track lies where the same take lies without it.
+#include "adi/audio/wav_file.hpp"
+#include "adi/engine/session.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/ops.hpp"
+#include "adi/store.hpp"
+#include "adi/textproj.hpp"
+#include "adi/transport_settings.hpp"
+#include "adi/ui/audio_drop.hpp"
+#include "adi/ui/project_document.hpp"
+#include "juce/device_core.hpp"
+#include "temp_directory.hpp"
+#include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace adi;
+namespace fs = std::filesystem;
+constexpr int kRate = 48000;
+constexpr std::int32_t kSlow = 8880;              // the slow device's own delay
+constexpr std::array<std::int32_t, 2> kBlocks{512, 129};
+constexpr std::int64_t kBeat = kRate / 2;         // 120 BPM, the new song's tempo
+constexpr std::int64_t kBar = 4 * kBeat;          // 4/4
+constexpr std::int64_t kBarTicks = 4 * textproj::kPPQ; // bar 2, sample 96000
+constexpr std::int64_t kSlowTrack = 6;            // a new audio track that holds only the slow device
+int checks = 0, failures = 0;
+
+void check(bool condition, const std::string &message) {
+    ++checks;
+    if (!condition) {
+        ++failures;
+        std::printf("FAIL %s\n", message.c_str());
+    }
+}
+
+void require(bool condition, const std::string &message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+// A device that plays its input `delay` frames later and reports that delay, as a look-ahead
+// limiter or a linear-phase EQ does. The ring is allocated here, never on the audio thread.
+struct SlowDevice final : device::DeviceInstance {
+    device::DeviceIdentity identity_;
+    std::int32_t delay;
+    std::array<std::vector<float>, 2> ring;
+    std::size_t at = 0;
+    explicit SlowDevice(std::int32_t frames) : delay(frames) {
+        identity_.format = "clap";
+        identity_.uid = "test.slow-8880";
+        identity_.name = "Slow";
+        for (auto &lane : ring) lane.assign(static_cast<std::size_t>(frames), 0.f);
+    }
+    const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    std::int32_t latencySamples() const noexcept override { return delay; }
+    void prepare(double, std::int32_t) override {
+        for (auto &lane : ring) std::fill(lane.begin(), lane.end(), 0.f);
+        at = 0;
+    }
+    void process(const engine::NodeIo &io) noexcept override {
+        for (int i = io.blockOffset; i < io.blockOffset + io.frames; ++i) {
+            for (int c = 0; c < io.channels; ++c) {
+                auto &cell = ring[static_cast<std::size_t>(std::min(c, 1))][at];
+                const float input = io.in && io.in[c] ? io.in[c][i] : 0.f;
+                io.out[c][i] = cell;
+                if (c < 2) cell = input;
+            }
+            at = (at + 1) % ring[0].size();
+        }
+    }
+};
+
+// The host's loader. Freeze calls it again on a worker, so it makes a new device each time.
+std::unique_ptr<device::DeviceInstance> loadSlow(const engine::DeviceRequest &request, std::string &error) {
+    if (request.ref && request.ref->uid == "test.slow-8880") return std::make_unique<SlowDevice>(kSlow);
+    error = "not a test device";
+    return {};
+}
+
+std::unique_ptr<ui::ProjectDocument> openSong(const fs::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, loadSlow, error);
+    require(doc != nullptr, "open " + path.filename().string() + ": " + error);
+    return doc;
+}
+
+bool edit(ui::ProjectDocument &doc, const char *type, Payload payload) {
+    OpRequest request;
+    request.opType = type;
+    request.payload = std::move(payload);
+    const auto result = doc.ops().submit(std::move(request));
+    if (!result.ok) std::printf("op %s refused: %s\n", type, result.error.c_str());
+    return result.ok && doc.synchronise();
+}
+
+// The Browser's Load on an effect.
+void loadSlowDevice(ui::ProjectDocument &doc, std::int64_t track) {
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.slow-8880";
+    ref.name = "Slow";
+    ref.subtype = "effect";
+    require(doc.loadPlugin(ref, track) && doc.synchronise(), "load the slow device: " + doc.error());
+}
+
+std::int32_t graphLatency(ui::ProjectDocument &doc) {
+    const auto graph = doc.session().graph().currentGraph();
+    return graph ? graph->latencySamples() : -1;
+}
+
+// A mono file of `frames` frames, silent but for one sample of 0.5 at `impulse`.
+fs::path writeImpulse(const fs::path &folder, const char *name, std::int64_t frames, std::int64_t impulse) {
+    const auto wav = folder / name;
+    audio::WavWriter writer(wav, kRate, 1, audio::WavFormat::Float32);
+    std::vector<float> samples(static_cast<std::size_t>(frames), 0.f);
+    samples[static_cast<std::size_t>(impulse)] = .5f;
+    writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    writer.close();
+    return wav;
+}
+
+// Drag a file from the Browser onto `track` at `tick`, as the window drops it: Warp off, the whole file.
+void dropFile(ui::ProjectDocument &doc, const fs::path &file, std::int64_t track, std::int64_t tick) {
+    ui::AudioImport import;
+    require(doc.prepareImport(media::pathUtf8(file), 1, import), doc.error());
+    auto dropped = ui::dropAudio(*doc.view().current(), track, tick, "Click", import);
+    require(dropped.refusal.empty() && doc.ops().submit(std::move(dropped.ops)).ok && doc.synchronise(),
+            "drop " + file.filename().string());
+}
+
+// Where the landed take's first sample above half the impulse sounds on the timeline: the clip
+// plays file frame f at its start less its source start plus f.
+std::int64_t takeTransient(ui::ProjectDocument &doc, const std::string &label) {
+    const bool settled = doc.settleRecording();
+    const auto landed = doc.takeLanded();
+    require(settled && landed && landed->ok && landed->clips.size() == 1, label + ": one take lands");
+    SQLite::Statement row(doc.store().db(),
+                          "SELECT c.pos_ticks,a.src_start_frames,m.rel_path FROM clips c JOIN audio_clips a "
+                          "ON a.clip_id=c.id JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+    row.bind(1, landed->clips.front());
+    require(row.executeStep(), label + ": the take has a clip and a file");
+    audio::WavReader file(media::projectFolder(doc.store()) / media::pathFromUtf8(row.getColumn(2).getString()));
+    const auto frames = static_cast<std::size_t>(file.frames());
+    std::vector<float> samples(frames * file.channels());
+    require(frames > 0 && file.read(samples.data(), static_cast<std::uint32_t>(frames)) == frames,
+            label + ": read the take");
+    std::int64_t onset = -1;
+    for (std::size_t f = 0; f < frames && onset < 0; ++f)
+        if (std::abs(samples[f * file.channels()]) > .25f) onset = static_cast<std::int64_t>(f);
+    require(onset >= 0, label + ": the take holds the impulse");
+    const auto tempo = doc.view().current()->tempo;
+    const auto placed = std::llround(tempo->ticksToSeconds(row.getColumn(0).getInt64()) * kRate);
+    return placed - row.getColumn(1).getInt64() + onset;
+}
+
+// T1. An impulse clip on track 5 at a known sample. Track 4 records it twice, each in a song of its
+// own: (a) Audio From Resampling, which takes Main; (b) through the input, with Monitor Off, from a
+// software cable that returns the device's output `cable` frames later (SC-502's loopback), the
+// round trip the window passes to startRecording. Each take starts at bar 2 from a stopped
+// transport, with Loop off, and is longer than the slow device's delay and the cable together
+// (SC-22, DF-E104 b). The slow device sits on track 6, which plays nothing.
+void takeBesideSlowDevice(const fs::path &folder, std::int32_t frames) {
+    constexpr std::int64_t impulse = 110000;   // inside bar 2, off the grid
+    constexpr std::int32_t cable = 1000;       // at least one block of 512, so the cable never reads ahead
+    constexpr std::int64_t takeFrames = 57600; // 1.2 s: under the 2 s ring
+    const auto clipFile = writeImpulse(folder, "impulse.wav", 4 * kBar, impulse);
+    const auto block = std::to_string(frames);
+    const auto record = [&](bool slow, bool resampling) {
+        const auto label = std::string("T1 ") + (resampling ? "Resampling" : "input") + " take, blocks of " + block +
+                           (slow ? ", slow device on another track" : ", no slow device");
+        auto doc = openSong(folder / ((slow ? "slow-" : "plain-") + std::string(resampling ? "main-" : "input-") +
+                                      block + ".adi"));
+        require(edit(*doc, "track.create", {{"id", kSlowTrack}, {"kind", "audio"}, {"name", "Slow"}}),
+                label + ": add a track for the slow device");
+        if (slow) loadSlowDevice(*doc, kSlowTrack);
+        dropFile(*doc, clipFile, 5, 0);
+        if (resampling)
+            require(edit(*doc, "track.setInput", {{"id", 4}, {"input", "resampling"}}),
+                    label + ": choose Resampling under Audio From");
+        else
+            require(edit(*doc, "track.setMonitorMode", {{"id", 4}, {"mode", 0}}), label + ": Monitor Off");
+        require(edit(*doc, "track.setArm", {{"id", 4}, {"armed", true}}), label + ": arm track 4");
+        require(!readTransportSettings(doc->store()).loopEnabled, label + ": Loop is off");
+
+        device::DeviceCore driver;
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open the software device");
+        const auto latency = graphLatency(*doc);
+        check(latency == (slow ? kSlow : 0),
+              label + ": the song's delay is " + std::to_string(latency) + " samples");
+        const int inputs = resampling ? 0 : 1;
+        doc->setInputChannels(inputs);
+        require(doc->startRecording(kBarTicks, inputs, false, cable),
+                label + ": start recording: " + doc->error());
+        const auto blocks = (takeFrames + frames - 1) / frames;
+        std::vector<float> wire(static_cast<std::size_t>(blocks * frames + cable), 0.f);
+        std::vector<float> right(static_cast<std::size_t>(frames));
+        for (std::int64_t b = 0; b < blocks; ++b) {
+            if (auto *clips = doc->session().clips()) (void)clips->prime(std::chrono::seconds(5));
+            const auto at = static_cast<std::size_t>(b * frames);
+            const float *in[]{wire.data() + at};
+            float *out[]{wire.data() + at + cable, right.data()};
+            driver.process(out, 2, resampling ? nullptr : in, inputs, frames, engine::OutputChannelMap{3});
+        }
+        check(driver.oversizeRefusals() == 0, label + ": every block was taken");
+        driver.close();
+        return takeTransient(*doc, label);
+    };
+    for (const bool resampling : {true, false}) {
+        const auto kind = std::string(resampling ? "a Resampling take" : "an input take");
+        const auto plain = record(false, resampling);
+        const auto slow = record(true, resampling);
+        std::printf("T1 blocks of %d, %s: impulse at %lld; take's transient %lld without, %lld with the slow device\n",
+                    frames, kind.c_str(), static_cast<long long>(impulse), static_cast<long long>(plain),
+                    static_cast<long long>(slow));
+        // Main holds no hardware offset (SC-269), and the cable's round trip is corrected (SC-502).
+        check(plain == impulse, "T1: without a slow device " + kind + " (blocks of " + block +
+                                    ") lies on the clip's impulse, at " + std::to_string(plain));
+        check(slow == plain, "T1: with a slow device on another track " + kind + " (blocks of " + block +
+                                 ") lies where it lies without it: " + std::to_string(slow) + " against " +
+                                 std::to_string(plain));
+    }
+}
+
+void runAll(const fs::path &folder, std::string_view only) {
+    for (const auto frames : kBlocks) {
+        if (only.empty() || only == "T1") takeBesideSlowDevice(folder, frames);
+    }
+}
+} // namespace
+
+// No argument runs every test. --slow-device-only runs them too, alone, and takes T1, T2 or T3 to run one.
+int main(int argc, char **argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::string_view only;
+    if (argc >= 2 && std::string_view(argv[1]) != "--slow-device-only") {
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3]]\n", argv[0]);
+        return 2;
+    }
+    if (argc >= 3) only = argv[2];
+    try {
+        test::TempDirectory folder("slow_device", "songs");
+        runAll(folder.path(), only);
+    } catch (const std::exception &error) {
+        check(false, error.what());
+    }
+    std::printf("%s -- %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}

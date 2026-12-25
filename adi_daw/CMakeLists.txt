@@ -1487,6 +1487,11 @@ add_executable(adi_metronome_clicks_tests tests/test_metronome_clicks.cpp)
 target_link_libraries(adi_metronome_clicks_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_metronome_clicks_tests COMMAND adi_metronome_clicks_tests)
 
+# Songs with a slow device (a long delay of its own), through the window's document path.
+add_executable(adi_slow_device_tests tests/test_slow_device.cpp)
+target_link_libraries(adi_slow_device_tests PRIVATE adi_core adi_warnings)
+add_test(NAME adi_slow_device_tests COMMAND adi_slow_device_tests)
+
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
 target_compile_definitions(adi_session_tests PRIVATE ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql")
