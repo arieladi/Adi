@@ -11521,6 +11521,27 @@ void changedSampleStillSaves(const std::filesystem::path &dir) {
     const auto second = timedBackup(1'700'000'060'000'000);
     std::printf("SC-678: the backup said '%s'\n", (second.ok ? second.warning : second.error).c_str());
     check(second.ok && second.warning.empty(), "SC-678: the timed backup is saved with a changed inside sample");
+    // Drop a sample into a new song, change it, undo the import, then save. Only the Undo
+    // history still holds the file, so the warning must not say that the song uses it.
+    const auto undone = dir / "Undone";
+    const auto loop = dir / "Library" / "loop.wav";
+    fs::create_directories(undone / "Untitled");
+    writeWav(loop, 0.75f);
+    doc = ui::ProjectDocument::open(undone / "Untitled" / "Untitled.adi", true, {}, error);
+    check(doc != nullptr, "SC-678: open a second unnamed song");
+    if (!doc)
+        return;
+    check(place(loop, 0) && retag(loop), "SC-678: drop a sample into the second song, then change it");
+    check(doc->ops().undo().ok && doc->synchronise() &&
+              doc->store().db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0,
+          "SC-678: Undo takes the import back");
+    const auto [undoneSaved, undoneSaid] = save(undone / "Song.adi", SaveKind::firstSave);
+    check(undoneSaved && undoneSaid.find("loop.wav") != std::string::npos,
+          "SC-678: after Undo, the first save saves and names the changed sample");
+    check(undoneSaid.find("another program changed an audio file this song or its Undo history uses") !=
+                  std::string::npos &&
+              undoneSaid.find("the song uses") == std::string::npos,
+          "SC-678: after Undo, the warning says this song or its Undo history uses the file");
 }
 
 void saveWhileTheWindowIsUsed(const std::filesystem::path &dir) {
