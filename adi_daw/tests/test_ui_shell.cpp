@@ -11971,6 +11971,90 @@ void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem:
     runFrames();
     check(pitched().size() == 2 && points().size() == 1 && seq() == head,
           "SC-698: after another lane is chosen, Delete removes nothing");
+    // A right-click removes the breakpoint under it and leaves nothing chosen, so Delete then removes
+    // nothing, not the breakpoint that took its place in the list.
+    check(envelopes.choose(clip_mod::Gain), "SC-698: the Gain envelope again");
+    runFrames();
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    clickThroughPeer(peer, envelopes, third);
+    runFrames();
+    check(points().size() == 3, "SC-698: three Gain breakpoints");
+    clickThroughPeer(peer, envelopes, third, juce::ModifierKeys::rightButtonModifier);
+    runFrames();
+    const auto erased = points();
+    check(erased.size() == 2 && has(erased, keep), "SC-698: a right-click removes the breakpoint under it");
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    now = points();
+    check(clipKept() && now.size() == 2 && has(now, keep) && seq() == head,
+          "SC-698: after a right-click removes a breakpoint, Delete removes nothing");
+    // A click beside the plot, on the editor's empty strip, is a click elsewhere.
+    const juce::Point<int> strip{envelopes.getWidth() - 6, 12};
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    clickThroughPeer(peer, envelopes, strip);
+    runFrames();
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    check(envelopes.getComponentAt(strip) == &envelopes && envelopes.hasKeyboardFocus(true) &&
+              points().size() == 2 && seq() == head,
+          "SC-698: after a click on the editor's empty strip, Delete removes nothing");
+    // A click on the Arrangement is a click elsewhere: the breakpoint is no longer drawn as chosen.
+    // The line to the next breakpoint crosses the dot, so count the dot's pixels in the chosen colour.
+    const auto chosenPixels = [&] {
+        const auto image = envelopes.createComponentSnapshot(envelopes.getLocalBounds(), true, 1.f);
+        int count = 0;
+        for (int dy = -4; dy <= 4; ++dy)
+            for (int dx = -4; dx <= 4; ++dx) {
+                const auto c = image.getPixelAt(first.x + dx, first.y + dy);
+                const auto b = look::textBright;
+                count += std::abs(c.getRed() - b.getRed()) + std::abs(c.getGreen() - b.getGreen()) +
+                             std::abs(c.getBlue() - b.getBlue()) <= 6;
+            }
+        return count;
+    };
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    check(chosenPixels() >= 6, "SC-698: the clicked breakpoint is drawn as chosen");
+    clickThroughPeer(peer, root.arrangement, {root.arrangement.getWidth() - 10, root.arrangement.getHeight() - 10});
+    runFrames();
+    check(!envelopes.hasKeyboardFocus(true) && panel.clip() == id && envelopes.isShowing(),
+          "SC-698: a click on the Arrangement takes the keyboard and keeps the clip shown");
+    check(chosenPixels() == 0, "SC-698: after a click on the Arrangement the breakpoint is not drawn as chosen");
+    // A copy of the clip has breakpoints with the same numbers. A breakpoint chosen in one clip is not
+    // chosen in the other when the Clip View shows it.
+    const auto *before = document->view().current()->findTrack(4);
+    const auto copies = before ? before->clips.size() : 0;
+    root.arrangement.selectClip(4, id);
+    runFrames();
+    check(root.command(AppCommands::Duplicate), "SC-698: Duplicate the clip");
+    runFrames();
+    std::int64_t copy = 0;
+    if (const auto *after = document->view().current()->findTrack(4))
+        for (const auto &clip : after->clips)
+            if (clip->id != id)
+                copy = clip->id;
+    const auto copied = [&] { return clip_mod::read(document->store().db(), copy)[copy][clip_mod::Gain].points; };
+    check(copy != 0 && copies == 1 && copied().size() == 2 && has(copied(), keep),
+          "SC-698: the copy has the same breakpoints, with the same numbers");
+    root.arrangement.selectClip(4, id);
+    runFrames();
+    if (!panel.envelopesShown())
+        clickThroughPeer(peer, panel.envelopesTab(), panel.envelopesTab().getLocalBounds().getCentre());
+    runFrames();
+    envelopes.choose(clip_mod::Gain);
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    root.arrangement.selectClip(4, copy);
+    runFrames();
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    check(panel.clip() == copy && envelopes.hasKeyboardFocus(true) && copied().size() == 2 && seq() == head,
+          "SC-698: after the Clip View shows the copy, Delete removes nothing there");
     envelopes.choose(clip_mod::Gain);
     panel.showEnvelopes(false);
     settings.set("record.shortSampleMode", previousMode, {}, error);

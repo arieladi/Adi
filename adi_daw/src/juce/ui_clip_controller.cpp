@@ -203,7 +203,8 @@ void AudioEnvelopeEditor::paint(juce::Graphics& g) {
     if(prev.x<static_cast<float>(plot.getRight()))g.drawLine(prev.x,prev.y,static_cast<float>(plot.getRight()),prev.y,1.5f);
 }
 void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
-    if(!plotArea().contains(e.getPosition()) || !clip_)return;
+    // SC-698: a click beside the plot is a click elsewhere, so it lets go of the chosen breakpoint.
+    if(!plotArea().contains(e.getPosition()) || !clip_){selected_.reset();repaint();return;}
     if(isShowing())grabKeyboardFocus();
     selected_.reset();
     std::uint64_t id=1;
@@ -241,6 +242,14 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
     dragging_=false;
     if(commit())for(std::size_t i=0;i<data_.points.size();++i)
         if(data_.points[i].point_id==id)selected_=i;
+}
+void AudioEnvelopeEditor::focusLost(FocusChangeType) {
+    // SC-698: the keyboard going to another part of the window, by a click there, lets go of the
+    // chosen breakpoint. When the whole window loses the keyboard, nothing has the focus, and the
+    // choice stays.
+    if(dragging_ || !selected_ || juce::Component::getCurrentlyFocusedComponent()==nullptr)return;
+    selected_.reset();
+    repaint();
 }
 bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
     if(key==juce::KeyPress::escapeKey){selected_.reset();sync();return true;}

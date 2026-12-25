@@ -29,6 +29,7 @@ public:
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
     bool keyPressed(const juce::KeyPress&) override;
+    void focusLost(FocusChangeType) override;
 private:
     ClipViewPanel& panel_;
     clip_mod::Lane lane_=clip_mod::Gain;
