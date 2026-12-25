@@ -2843,6 +2843,144 @@ void hotSwapLiveState(const std::filesystem::path &dir) {
     }
 }
 
+// SC-686 (F10): an instrument sounds only what it is still handed. One that comes back by Undo
+// after a Hot-Swap or a delete, or that is dragged to another track, while a clip's chord sounds
+// must not drone. The instrument here sounds a constant level while it holds any note.
+class HeldKeys final : public SurfaceKnobs {
+  public:
+    HeldKeys() : SurfaceKnobs(0, engine::EventFlow::Consume) {}
+    std::int64_t tailSamples() const noexcept override { return 0; }
+    void process(const engine::NodeIo &io) noexcept override {
+        for (const auto &e : io.events) {
+            if (e.type == engine::EventType::NoteOn) {
+                if (count_ < static_cast<int>(ids_.size()))
+                    ids_[static_cast<std::size_t>(count_++)] = e.noteId;
+            } else if (e.type == engine::EventType::NoteOff) {
+                for (int i = 0; i < count_; ++i)
+                    if (ids_[static_cast<std::size_t>(i)] == e.noteId) {
+                        ids_[static_cast<std::size_t>(i)] = ids_[static_cast<std::size_t>(--count_)];
+                        break;
+                    }
+            } else if (e.type == engine::EventType::Controller && (e.paramId == 120 || e.paramId == 123)) {
+                count_ = 0;
+            }
+        }
+        held.store(count_);
+        const float level = count_ > 0 ? .25f : 0.f;
+        for (std::int32_t c = 0; c < io.channels; ++c)
+            if (io.out && io.out[c])
+                std::fill_n(io.out[c], io.frames, level);
+    }
+    std::atomic<int> held{0};
+  private:
+    std::array<std::uint64_t, 16> ids_{};
+    int count_ = 0;
+};
+
+void hangingNotes(const std::filesystem::path &dir) {
+    enum class Kind { HotSwap, Remove, Move };
+    constexpr std::array<std::pair<Kind, const char *>, 3> cases{{
+        {Kind::HotSwap, "hot-swap"}, {Kind::Remove, "delete"}, {Kind::Move, "move"}}};
+    for (const auto &[kind, name] : cases) {
+        const auto loader = [](const engine::DeviceRequest &request, std::string &)
+            -> std::unique_ptr<device::DeviceInstance> {
+            return request.ref && (request.ref->uid == "test.held-keys" || request.ref->uid == "test.held-keys-2")
+                ? std::make_unique<HeldKeys>() : nullptr;
+        };
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / (std::string("hanging-") + name + ".adi"), true, loader, error);
+        check(doc != nullptr, "SC-686: open a new song");
+        if (!doc)
+            continue;
+        doc->session().graph().setFadeFrames(0);
+        doc->prepare(48000, 64);
+        rows::PluginRef synth;
+        synth.format = "clap";
+        synth.uid = "test.held-keys";
+        synth.name = "Held synth";
+        synth.subtype = "instrument";
+        std::vector<OpRequest> clip(3);
+        clip[0].opType = "clip.create";
+        clip[0].payload = {{"id", 1}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+        for (int note = 1; note <= 2; ++note) {
+            clip[static_cast<std::size_t>(note)].opType = "note.insert";
+            clip[static_cast<std::size_t>(note)].payload = {{"clip", 1}, {"note", note}, {"start", 0},
+                {"dur", textproj::kPPQ / 4}, {"key", 56 + 4 * note}, {"vel", 100}};
+        }
+        const bool made = doc->loadPlugin(synth, 2) && doc->ops().submit(std::move(clip)).ok && doc->synchronise();
+        check(made, "SC-686: a MIDI clip with a chord and an instrument on its track");
+        if (!made)
+            continue;
+        const auto publication = doc->parameterFeed().current();
+        const auto panel = publication ? std::find_if(publication->begin(), publication->end(),
+                                                      [](const auto &entry) { return entry.track == 2; })
+                                       : decltype(publication->end()){};
+        auto *instrument = dynamic_cast<HeldKeys *>(publication && panel != publication->end()
+                                                         ? doc->session().instanceFor(panel->id) : nullptr);
+        check(instrument != nullptr, "SC-686: the instrument is live");
+        if (!instrument)
+            continue;
+        const auto target = *panel;
+        std::array<float, 64> left{}, right{};
+        float *outputs[]{left.data(), right.data()};
+        std::int64_t stream = 0;
+        const auto play = [&](int blocks) {
+            float peak = 0;
+            for (int block = 0; block < blocks; ++block) {
+                engine::AudioIo io;
+                io.out = outputs;
+                io.numOut = 2;
+                io.frames = 64;
+                io.streamTimeSamples = stream;
+                doc->process(io);
+                stream += 64;
+                for (const float sample : left)
+                    peak = std::max(peak, std::abs(sample));
+            }
+            return peak;
+        };
+        doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        doc->mailbox().post(ui::TransportMailbox::Command::Play);
+        check(play(20) > .01f && instrument->held.load() == 2, "SC-686: the chord sounds");
+        const std::string label = std::string("SC-686: ") + name;
+        if (kind == Kind::Move) {
+            check(doc->moveDevice(target, 3, {}) && doc->session().instanceFor(target.id) == instrument,
+                  (label + ": the sounding instrument moves to the other MIDI track").c_str());
+            play(2);
+            check(instrument->held.load() == 0, (label + ": the moved instrument lets the chord go at once").c_str());
+            // The chord's end, then Stop. Before the fix the moved instrument still droned here.
+            const float after = play(150);
+            doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+            const float stopped = play(4);
+            check(instrument->held.load() == 0 && after < 1e-6f && stopped < 1e-6f,
+                  (label + ": nothing drones on the new track, before or after Stop").c_str());
+        } else {
+            bool edited = false;
+            if (kind == Kind::HotSwap) {
+                auto replacement = synth;
+                replacement.uid = "test.held-keys-2";
+                replacement.name = "Other synth";
+                const auto swapped = doc->hotSwapPlugin(target, replacement);
+                edited = swapped != 0 && swapped != target.id;
+            } else {
+                edited = doc->deviceAction("device.remove", {{"id", target.id}});
+            }
+            check(edited, (label + ": the sounding instrument leaves the track").c_str());
+            // The chord ends while the instrument is out of the song. Then Undo brings it back.
+            play(150);
+            check(doc->ops().undo().ok && doc->synchronise() &&
+                      doc->session().instanceFor(target.id) == instrument,
+                  (label + ": Undo brings back the same instrument").c_str());
+            const float revived = play(4);
+            check(instrument->held.load() == 0 && revived < 1e-6f,
+                  (label + ": the instrument that comes back does not sound the old chord").c_str());
+            doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+            check(play(4) < 1e-6f && instrument->held.load() == 0, (label + ": and Stop finds it silent").c_str());
+        }
+        doc->release();
+    }
+}
+
 void pluginWindowStateUndo(const std::filesystem::path &dir) {
     const auto loader = [](const engine::DeviceRequest &request, std::string &)
         -> std::unique_ptr<device::DeviceInstance> {
@@ -12225,6 +12363,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--hanging-notes-only") {
+        test::TempDirectory dir("ui_document", "hanging-notes");
+        hangingNotes(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--drum-kit-only") {
         test::TempDirectory dir("ui_document", "kit");
         playDrumKit(dir.path());
@@ -13645,6 +13789,10 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
         hotSwapLiveState(hotSwapStateDir.path());
+    }
+    {
+        test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
+        hangingNotes(hangingNotesDir.path());
     }
     {
         test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");

@@ -14,6 +14,7 @@
 #include <map>
 #include <random>
 #include <type_traits>
+#include <utility>
 
 namespace adi::engine {
 
@@ -1510,6 +1511,27 @@ std::int32_t Graph::adoptNodeHistory(const Graph& old) noexcept {
     return carried;
 }
 
+std::int32_t Graph::releaseArrivedNotes(const Graph& old) noexcept {
+    // A retained instrument comes back by Undo as it was, held notes and all,
+    // and a moved one keeps them. The source that started them has been
+    // answered by another node, or plays on another track, so no off is coming.
+    std::int32_t released = 0;
+    std::size_t j = 0;
+    for (const auto& [node, id] : eventNodes_) {
+        while (j < old.eventNodes_.size() && std::less<Node*>{}(old.eventNodes_[j].first, node)) ++j;
+        if (node->eventFlow() != EventFlow::Consume || !node->heldNotes().any()) continue;
+        auto& slot = slots_[static_cast<std::size_t>(id)];
+        bool stayed = false;
+        for (auto k = j; k < old.eventNodes_.size() && old.eventNodes_[k].first == node; ++k)
+            stayed = stayed || old.slots_[static_cast<std::size_t>(old.eventNodes_[k].second)].track == slot.track;
+        if (!stayed) {
+            slot.releaseHeld = true;
+            ++released;
+        }
+    }
+    return released;
+}
+
 // ---------------------------------------------------------------------------
 // process
 // ---------------------------------------------------------------------------
@@ -2566,7 +2588,22 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
                 return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
             });
         };
-        if (s.node->heldNotes().any()) s.node->heldNotes().releaseMissing(s.events, connected);
+        if (std::exchange(s.releaseHeld, false)) {
+            // An off already in this block's list, or queued into this slot and
+            // not cancelled below, is on its way. Doubling it would release twice.
+            const auto releasing = [&](std::uint64_t id, std::uint16_t key) {
+                const auto same = [&](const Event& e) {
+                    return e.type == EventType::NoteOff && e.noteId == id && (id != 0 || e.dim == key);
+                };
+                return std::any_of(s.events.begin(), s.events.end(), same) ||
+                       std::any_of(s.pending.begin(), s.pending.begin() + s.pendingCount,
+                                   [&](const Slot::Pending& p) {
+                                       return same(p.e) &&
+                                           !(p.e.paramId && !s.producers.empty() && !connected(p.e.paramId));
+                                   });
+            };
+            s.node->heldNotes().releaseAll(s.events, releasing);
+        } else if (s.node->heldNotes().any()) s.node->heldNotes().releaseMissing(s.events, connected);
         // Cancel both halves of a delayed note before its onset can escape a retired route.
         if (s.pendingCount && !s.producers.empty()) {
             const auto last = std::remove_if(s.pending.begin(), s.pending.begin() + s.pendingCount,
