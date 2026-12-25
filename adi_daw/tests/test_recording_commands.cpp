@@ -144,6 +144,14 @@ void latencyCompensatedPlacement() {
           same(recordingPlacementRange(192,512,192,{}),0,512,0) && same(recordingPlacementRange(1000,512,192,{}),0,512,808) &&
           same(recordingPlacementRange(0,512,-48,{}),0,512,48) && !recordingPlacementRange(0,192,192,{}),
           "an unpunched take keeps its sample mapping when the correction crosses the song's start");
+    // SC-694: the song's delay, counted in the correction, moves the audio and never the clip. The
+    // clip begins where it would without it (808: the round trip of 192 alone), never before the take's
+    // own start (Main's offset is the delay alone), and a track that does not count it is not moved.
+    check(same(recordingPlacementRange(1000,512,292,{},100),100,412,808) &&
+          same(recordingPlacementRange(1000,512,100,{},100),100,412,1000) &&
+          same(recordingPlacementRange(1000,512,0,{},100),0,512,1000) &&
+          same(recordingPlacementRange(50,512,292,{},100),242,270,0) && !recordingPlacementRange(1000,100,292,{},100),
+          "SC-694: the song's delay hides the frames it alone puts before where the clip begins without it");
     constexpr auto ceiling=std::numeric_limits<std::int64_t>::max();
     RecordingPunchWindow punch;
     punch.in=RecordingPunchWindow::Boundary{10,2402};
@@ -2436,6 +2444,36 @@ void recoverRf64() {
     }
     check(media::blake3File(file).hex==sourceHash.hex,"RF64 header repair leaves original bytes unchanged");
 }
+// SC-694: a take recovered after a crash keeps the song's delay its plan was made with, so it
+// lands where it would have.
+void recoverSongDelay() {
+    namespace fs=std::filesystem;
+    Fixture fixture;
+    const auto root=fixture.temporary.path()/"recordings";
+    fs::create_directories(root/"delayed");
+    const auto directory=fs::canonical(root)/"delayed";
+    {
+        const std::array<float,4> samples{0.25f,-0.25f,0.5f,0.0f};
+        audio::WavWriter writer(directory/"take-0.wav",48000,1,audio::WavFormat::Float32);
+        writer.write(samples.data(),static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    AudioRecordingSpec spec;
+    spec.sampleRate=48000;
+    spec.targets={{21,{0}}};
+    spec.placementOffsetSamples=300;
+    spec.songDelaySamples=100;
+    std::string error;
+    if(!recording::configureRecovery(*fixture.store,spec,error))throw std::runtime_error(error);
+    {
+        const auto plan=recording_recovery::begin(spec,directory,spec.recoveryProjectUuid);
+        (void)recording_recovery::writeStart(directory,plan.plan.recordingId,512);
+    }
+    auto recovered=recording::recoverInterrupted(*fixture.store,root,directory);
+    check(recovered.status==recording::RecoveryStatus::Ready && recovered.capture.placementOffsetSamples==300 &&
+              recovered.capture.songDelaySamples==100,
+          recovered.error.empty()?"SC-694: a recovered take keeps the song's delay of its plan":recovered.error.c_str());
+}
 void refuseReboundRecoveryFile() {
     namespace fs=std::filesystem;
     Fixture fixture;
@@ -2635,7 +2673,7 @@ int main(int argc,char** argv){try{
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
     mixedAudioAndMidiLoopUndo();mixedAudioAndMidiLoopUndo(-128);mixedAudioAndMidiLoopUndo(128);mixedAudioAndMidiLoopUndo(256);
     loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
-    recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();refuseReboundRecoveryFile();
+    recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();recoverSongDelay();refuseReboundRecoveryFile();
     ordinaryStopUsesTheSameRecordingReceipt();
     stagedStopUsesTheSameRecordingReceipt();
     recoverAfterProcessExit(media::pathFromUtf8(argv[0]));

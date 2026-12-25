@@ -136,12 +136,13 @@ std::int32_t graphLatency(ui::ProjectDocument &doc) {
     return graph ? graph->latencySamples() : -1;
 }
 
-// A mono file of `frames` frames, silent but for one sample of 0.5 at `impulse`.
-fs::path writeImpulse(const fs::path &folder, const char *name, std::int64_t frames, std::int64_t impulse) {
+// A mono file of `frames` frames, silent but for one sample of `level` at `impulse`.
+fs::path writeImpulse(const fs::path &folder, const char *name, std::int64_t frames, std::int64_t impulse,
+                      float level = .5f) {
     const auto wav = folder / name;
     audio::WavWriter writer(wav, kRate, 1, audio::WavFormat::Float32);
     std::vector<float> samples(static_cast<std::size_t>(frames), 0.f);
-    samples[static_cast<std::size_t>(impulse)] = .5f;
+    samples[static_cast<std::size_t>(impulse)] = level;
     writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
     writer.close();
     return wav;
@@ -157,8 +158,8 @@ void dropFile(ui::ProjectDocument &doc, const fs::path &file, std::int64_t track
 }
 
 // Where the landed take's first sample above half the impulse sounds on the timeline: the clip
-// plays file frame f at its start less its source start plus f.
-std::int64_t takeTransient(ui::ProjectDocument &doc, const std::string &label) {
+// plays file frame f at its start less its source start plus f. `startTick` gets the clip's start.
+std::int64_t takeTransient(ui::ProjectDocument &doc, const std::string &label, std::int64_t &startTick) {
     const bool settled = doc.settleRecording();
     const auto landed = doc.takeLanded();
     require(settled && landed && landed->ok && landed->clips.size() == 1, label + ": one take lands");
@@ -176,6 +177,7 @@ std::int64_t takeTransient(ui::ProjectDocument &doc, const std::string &label) {
     for (std::size_t f = 0; f < frames && onset < 0; ++f)
         if (std::abs(samples[f * file.channels()]) > .25f) onset = static_cast<std::int64_t>(f);
     require(onset >= 0, label + ": the take holds the impulse");
+    startTick = row.getColumn(0).getInt64();
     const auto tempo = doc.view().current()->tempo;
     const auto placed = std::llround(tempo->ticksToSeconds(row.getColumn(0).getInt64()) * kRate);
     return placed - row.getColumn(1).getInt64() + onset;
@@ -186,13 +188,19 @@ std::int64_t takeTransient(ui::ProjectDocument &doc, const std::string &label) {
 // software cable that returns the device's output `cable` frames later (SC-502's loopback), the
 // round trip the window passes to startRecording. Each take starts at bar 2 from a stopped
 // transport, with Loop off, and is longer than the slow device's delay and the cable together
-// (SC-22, DF-E104 b). The slow device sits on track 6, which plays nothing.
+// (SC-22, DF-E104 b). The slow device sits on track 6, which plays nothing. A silent clip on track 4
+// ends at bar 2. The slow device moves the take's audio, never its clip: the take begins where it
+// begins without the device and cuts that clip no further (SC-694). A Resampling take begins at bar 2.
 void takeBesideSlowDevice(const fs::path &folder, std::int32_t frames) {
     constexpr std::int64_t impulse = 110000;   // inside bar 2, off the grid
     constexpr std::int32_t cable = 1000;       // at least one block of 512, so the cable never reads ahead
     constexpr std::int64_t takeFrames = 57600; // 1.2 s: under the 2 s ring
     const auto clipFile = writeImpulse(folder, "impulse.wav", 4 * kBar, impulse);
+    const auto earlierFile = writeImpulse(folder, "earlier.wav", kBar, 0, 0.f);
     const auto block = std::to_string(frames);
+    struct Take {
+        std::int64_t transient, startTick, earlierLength;
+    };
     const auto record = [&](bool slow, bool resampling) {
         const auto label = std::string("T1 ") + (resampling ? "Resampling" : "input") + " take, blocks of " + block +
                            (slow ? ", slow device on another track" : ", no slow device");
@@ -202,6 +210,14 @@ void takeBesideSlowDevice(const fs::path &folder, std::int32_t frames) {
                 label + ": add a track for the slow device");
         if (slow) loadSlowDevice(*doc, kSlowTrack);
         dropFile(*doc, clipFile, 5, 0);
+        dropFile(*doc, earlierFile, 4, 0);
+        std::int64_t earlier = 0;
+        {
+            SQLite::Statement row(doc->store().db(), "SELECT id,length_ticks FROM clips WHERE track_id=4");
+            require(row.executeStep() && row.getColumn(1).getInt64() == kBarTicks,
+                    label + ": a clip on track 4 ends at bar 2");
+            earlier = row.getColumn(0).getInt64();
+        }
         if (resampling)
             require(edit(*doc, "track.setInput", {{"id", 4}, {"input", "resampling"}}),
                     label + ": choose Resampling under Audio From");
@@ -231,21 +247,47 @@ void takeBesideSlowDevice(const fs::path &folder, std::int32_t frames) {
         }
         check(driver.oversizeRefusals() == 0, label + ": every block was taken");
         driver.close();
-        return takeTransient(*doc, label);
+        Take take{};
+        take.transient = takeTransient(*doc, label, take.startTick);
+        SQLite::Statement row(doc->store().db(), "SELECT pos_ticks,length_ticks FROM clips WHERE id=?");
+        row.bind(1, earlier);
+        require(row.executeStep() && row.getColumn(0).getInt64() == 0,
+                label + ": the clip on track 4 still begins at the song's start");
+        take.earlierLength = row.getColumn(1).getInt64();
+        return take;
     };
     for (const bool resampling : {true, false}) {
         const auto kind = std::string(resampling ? "a Resampling take" : "an input take");
-        const auto plain = record(false, resampling);
-        const auto slow = record(true, resampling);
-        std::printf("T1 blocks of %d, %s: impulse at %lld; take's transient %lld without, %lld with the slow device\n",
+        const auto plainTake = record(false, resampling);
+        const auto slowTake = record(true, resampling);
+        const auto plain = plainTake.transient, slow = slowTake.transient;
+        std::printf("T1 blocks of %d, %s: impulse at %lld; take's transient %lld without, %lld with the slow device;"
+                    " clip at tick %lld without, %lld with; the clip before keeps %lld ticks without, %lld with\n",
                     frames, kind.c_str(), static_cast<long long>(impulse), static_cast<long long>(plain),
-                    static_cast<long long>(slow));
+                    static_cast<long long>(slow), static_cast<long long>(plainTake.startTick),
+                    static_cast<long long>(slowTake.startTick), static_cast<long long>(plainTake.earlierLength),
+                    static_cast<long long>(slowTake.earlierLength));
         // Main holds no hardware offset (SC-269), and the cable's round trip is corrected (SC-502).
         check(plain == impulse, "T1: without a slow device " + kind + " (blocks of " + block +
                                     ") lies on the clip's impulse, at " + std::to_string(plain));
         check(slow == plain, "T1: with a slow device on another track " + kind + " (blocks of " + block +
                                  ") lies where it lies without it: " + std::to_string(slow) + " against " +
                                  std::to_string(plain));
+        // The take's clip: where it begins, and how much of the clip that ends at bar 2 it leaves.
+        check(slowTake.startTick == plainTake.startTick,
+              "T1: with a slow device on another track " + kind + " (blocks of " + block +
+                  ") begins where it begins without it: tick " + std::to_string(slowTake.startTick) + " against " +
+                  std::to_string(plainTake.startTick));
+        check(slowTake.earlierLength == plainTake.earlierLength,
+              "T1: with a slow device on another track " + kind + " (blocks of " + block +
+                  ") cuts the clip that ends at bar 2 no further than without it: " +
+                  std::to_string(slowTake.earlierLength) + " ticks left against " +
+                  std::to_string(plainTake.earlierLength));
+        if (resampling)
+            check(plainTake.startTick == kBarTicks && plainTake.earlierLength == kBarTicks,
+                  "T1: without a slow device a Resampling take (blocks of " + block +
+                      ") begins at bar 2 and leaves the clip that ends there whole: tick " +
+                      std::to_string(plainTake.startTick));
     }
 }
 
@@ -483,7 +525,8 @@ void runAll(const fs::path &folder, std::string_view only) {
 }
 } // namespace
 
-// No argument runs every test. --slow-device-only runs them too, alone, and takes T1, T2 or T3 to run one.
+// No argument runs every test. --slow-device-only runs them too, alone, and takes T1, T2 or T3 to run one;
+// any other name is refused, so a typo never passes with no checks.
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string_view only;
@@ -492,6 +535,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (argc >= 3) only = argv[2];
+    if (argc > 3 || (argc == 3 && only != "T1" && only != "T2" && only != "T3")) {
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3]]\n", argv[0]);
+        return 2;
+    }
     try {
         test::TempDirectory folder("slow_device", "songs");
         runAll(folder.path(), only);

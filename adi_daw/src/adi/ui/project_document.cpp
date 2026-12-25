@@ -5803,6 +5803,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     const auto *graph = session_.graph().currentGraph();
     const std::int64_t songDelay = graph ? graph->latencySamples() : 0;
     spec.placementOffsetSamples = deviceLatencySamples + songDelay;
+    spec.songDelaySamples = songDelay; // it moves the audio, never the clip's start (recordingPlacementRange)
     spec.sampleRate = static_cast<std::uint32_t>(std::lround(engineRate_));
     spec.maxFrames = static_cast<std::uint32_t>(std::max<std::int32_t>(1, engineFrames_));
     spec.format = format;

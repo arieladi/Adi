@@ -65,9 +65,13 @@ struct AudioRecordingSpec;
                                                                  std::int64_t offsetSamples) noexcept;
 [[nodiscard]] std::int64_t recordingLatencyCorrection(std::int64_t driverSamples, double sampleRate,
                                                       double errorMilliseconds) noexcept;
-// Intersect a latency-corrected linear take with its captured punch bounds.
+// Intersect a latency-corrected linear take with its captured punch bounds. `songDelaySamples`
+// is the song's delay at the take's start, counted in the correction. It never moves the clip's
+// start earlier than the take would begin without it, nor before the take's own start: the
+// frames it alone puts there are hidden, and the rest stays in time (SC-694).
 [[nodiscard]] std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,
-    std::uint64_t frames,std::int64_t offsetSamples,const RecordingPunchWindow&) noexcept;
+    std::uint64_t frames,std::int64_t offsetSamples,const RecordingPunchWindow&,
+    std::int64_t songDelaySamples = 0) noexcept;
 // The part of one loop pass the clip plays after the round-trip correction. What was heard
 // at the pass's timeline reached the input `offsetSamples` later, so the pass reads the shared
 // file that much further on (into the next pass, or past the end of the last). Empty when
@@ -82,6 +86,7 @@ struct AudioRecordingSpec {
     std::vector<RecordingTarget> targets;
     std::optional<AudioRecordingLoop> loop; // absent retains linear capture
     std::int64_t placementOffsetSamples = 0; // captured with the device settings, for linear and loop takes
+    std::int64_t songDelaySamples = 0; // the song's delay at the take's start, part of the correction
     // The document owner supplies this through recording::configureRecovery.
     // Empty keeps transient callers and custom recorder sinks unchanged.
     std::string recoveryProjectUuid{};
@@ -108,6 +113,7 @@ struct AudioRecordingPreview {
     std::int64_t startSample=0; // clip position on the timeline after the default placement correction
     std::int64_t rawStartSample=0; // captured start, before any placement correction
     std::int64_t placementOffsetSamples=0; // the linear take's default correction; a track may override it
+    std::int64_t songDelaySamples=0; // the song's delay counted in it (recordingPlacementRange)
     media::MediaPeaks peaks; // in file-frame order, shared by tracks with the same input
     std::vector<Track> tracks;
     struct PunchedPlacement {
@@ -133,6 +139,7 @@ public:
     std::uint64_t frames=0;
     std::int64_t startSample=0;
     std::int64_t placementOffsetSamples=0;
+    std::int64_t songDelaySamples=0; // the song's delay counted in the correction (recordingPlacementRange)
     std::vector<RecordedTrack> tracks;
     std::shared_ptr<const AudioRecordingPreview> preview;
     [[nodiscard]] const std::filesystem::path& directory()const noexcept;

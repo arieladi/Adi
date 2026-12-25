@@ -16,6 +16,7 @@ struct TakePlan {
     std::uint32_t sampleRate = 0;
     audio::WavFormat format = audio::WavFormat::Float32;
     std::int64_t placementOffsetSamples = 0;
+    std::int64_t songDelaySamples = 0; // schema 3 only; earlier plans had none
     std::vector<RecordingTarget> targets;
     std::optional<AudioRecordingLoop> loop;
     std::vector<media::FileIdentity> identities; // exact target order
