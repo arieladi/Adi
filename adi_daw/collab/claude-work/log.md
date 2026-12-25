@@ -4,6 +4,46 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 00:11 UTC · Job 8, F3 addition: a punched take whose audio fell outside the punch says so
+
+**Branch:** `claude-work/sane-3b-punch-outside-message` at `f900fb10f`, on `claude-work/sane-3-midi-take-kept` at `de73cb88e` (that branch has not moved). One commit.
+
+**Verdict on the addition:** the fault is right. One part of the note is wrong.
+- The fault: in `pollTakePublication`, `keepPlaceableMidi` (`project_document.cpp:6492-6498` at the base) returned ok with `audioRefused` unset. So `TakeLanded::warns()` was false, and the window's two paths that test it did not show the message:
+  - a song opened during the take (`ui_main.cpp:2785`);
+  - a save waiting for the take (`ui_main.cpp:6059`).
+- The wrong part: the note said there was no document-level test for a punch-outside take. `mixedPunchKeepsMidi` (`tests/test_ui_document.cpp:8781`) already runs this path with `keepSecondAudio=false`. It checked only ok, the clips and the folder, never `warns()`. So the test was extended, not written new.
+
+**Test through the user's path:** `mixedPunchKeepsMidi`, now also in the focused mode `--refused-take-midi-only`. It sets up a punched mixed take, MIDI on track 2 and audio on track 4, with the audio entirely outside the punch range. It runs the document calls the window makes: `startRecording`, process and tick blocks with a note queued, `stopRecording`, `settleRecording`, then `takeLanded()`. New check: "SC-679: audio outside its punch range with the MIDI kept still warns, so the window shows it". It needs `warns()` and the sentence "Audio stayed in the recording folder because no audio remains within the compensated punch range".
+
+**Fix:** `src/adi/ui/project_document.cpp:6495-6498`: `keepPlaceableMidi` sets `outcome.audioRefused = true` when the MIDI commit is ok. Nothing else reads the flag. The clips, the selection and the Status Bar message are unchanged. A take with no MIDI is still refused through `refuse()`, which already warned.
+
+**Fails without:** with only that hunk reverted, 1 of 39 checks fails, the new one.
+
+**Register:** no new row. SC-679's "Still open" clause about audio outside its punch range moved into the body, naming this branch. Its state adds "audio outside its punch range: Fixed on `claude-work/sane-3b-punch-outside-message` · test `mixedPunchKeepsMidi`". "Still open" now lists only the take that is copied, not moved, and the missing Capture MIDI pointer.
+
+**New faults** (read, not run, not fixed: outside the ruling). Two more take outcomes come back ok with a refusal in the message and `audioRefused` unset, so the same two window paths do not show them:
+1. A partial punched take: one track's audio falls outside its punch range while another track's audio is added. The message says "Audio on one track fell outside its compensated punch range". `mixedPunchKeepsMidi(keepSecondAudio=true)` covers this case but does not check `warns()`.
+2. A loop take where some or all tracks had no audio in a corrected pass (the `unplacedTrack` path, about `:6383` and `:6433`). The message says "Some tracks had no audio in a corrected pass." with the WAV folder.
+
+The check confirmed both by reading. QUESTION FOR WIN: should these two warn as well?
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI, adi_ui_document_tests, track_recording, ui_shell, ui_mix_functions, acceptance_wts01 and acceptance_wts01_vst3.
+
+**Ran:**
+- `--refused-take-midi-only` with a fresh ADI_HOME: 39 checks, 0 failures.
+- Through ctest, 5 of 5 passed: track_recording, ui_document, ui_shell, ui_mix_functions and acceptance_wts01.
+- The six validators pass. `git diff --check` is clean.
+
+**Not run:**
+- A full build and the full ctest set.
+- The app window driven by hand. The two `ui_main.cpp` paths test `takeLanded()->warns()`, which the test checks.
+- macOS and Windows builds.
+
+**Second check** (a separate agent) passed with no problems. It read `de73cb88e..f900fb10f` whole and confirmed that both call sites go through the one lambda and that the flag has no other reader. It repeated the revert (1 failure) and the five suites.
+
+For win: fixes ready: claude-work/sane-3b-punch-outside-message at f900fb10f (on claude-work/sane-3-midi-take-kept at de73cb88e)
+
 ## 2026-12-25 00:11 UTC · Job 8, F16: time edits during a take leave the loop brace alone
 
 **Branch:** `claude-work/sane-16-take-edit-guard` at `0626b2d67`, on `claude-work/sane-7-take-transport-guard` at `da33ff1dd` (that branch has not moved). Two commits: the fix `f75818e6d` and my register note `0626b2d67`.
