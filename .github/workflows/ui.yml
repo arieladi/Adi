@@ -125,7 +125,11 @@ jobs:
       - name: Build root window and UI test tiers
         id: build
         run: |
-          cmake -S adi_daw -B "$ADI_UI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD=OFF -DADI_WERROR=ON
+          # Linux builds with the Pure Data tier so adi_ui_document_tests and adi_ui_shell_tests
+          # cover the Pd built-in devices (SC-677, SC-693) on GitHub; macOS and Windows stay OFF.
+          pd=OFF
+          if [ "$RUNNER_OS" = Linux ]; then pd=ON; fi
+          cmake -S adi_daw -B "$ADI_UI_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_WITH_PD="$pd" -DADI_WERROR=ON
           cmake --build "$ADI_UI_BUILD" --target adi_app adi_ui_shell_tests adi_ui_window_state_tests adi_ui_document_tests adi_ui_stack_model_tests adi_ui_shared_analysis_tests adi_ui_shared_spectrum_tests adi_ui_mix_functions_tests adi_ui_eq_pages_tests adi_ui_param_capture_tests adi_mix_document_tests adi_mix_pipeline_document_tests adi_mix_limiter_tests adi_mix_limiter_owner_tests adi_mix_clip_tests adi_mix_limit_chain_tests adi_mix_functions_tests adi_mix_render_intent_tests adi_mix_pdc_pin_tests adi_mix_eq_tests adi_mix_eq_host_tests adi_mix_eq_pipeline_tests adi_mix_parameter_feed_tests adi_analyser_taps_tests adi_ui_analysis_comparison_tests adi_ui_spectrum_slope_tests adi_ui_spectrum_average_tests adi_ui_triggered_scope_tests --parallel 2
       # THE FILTER AND ITS COUNT. The list of tests is written by hand, so the
       # number of tests it must find is written beside it. A renamed test, or a
