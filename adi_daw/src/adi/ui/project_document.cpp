@@ -6218,6 +6218,16 @@ std::string retainedCaptureLocation(const engine::AudioRecordingResult &result) 
     const auto &original = result.recovered() ? result.recoverySource() : result.directory();
     return " Look for the recorded WAV files in " + media::pathUtf8(original) + ".";
 }
+// SC-679: the tracks a take lost, as their headers show them: "3 Audio" and "4 Audio".
+std::string quotedTrackNames(const std::vector<std::string> &names) {
+    std::string list;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        if (i != 0)
+            list += i + 1 == names.size() ? " and " : ", ";
+        list += "\"" + (names[i].empty() ? std::string("Take") : names[i]) + "\"";
+    }
+    return list;
+}
 std::string recordedTakeMessage(std::size_t clips, const std::string &audioProblem,
                                 const std::string &midiProblem, bool hasAudio, bool hasMidi,
                                 const std::string &audioLocation = {}) {
@@ -6474,6 +6484,7 @@ void ProjectDocument::landTake() {
         const auto capturedPasses = audio->passes();
         std::vector<bool> heardPasses(capturedPasses.size());
         bool unplacedTrack = false, committedTake = false;
+        std::vector<std::string> unplacedNames;
         const auto refuse = [&](const std::string &reason) {
             landed_ = hasMidi && !committedTake ? keepMidiWithoutAudio(*midi, *audio, reason)
                                                 : TakeLanded{false, {}, attachmentFailure(*audio, reason), false};
@@ -6497,6 +6508,7 @@ void ProjectDocument::landTake() {
                     }
                 }
                 if (last) lastPassClips.push_back(*last);
+                else unplacedNames.push_back(target.trackName);
                 loopIds.push_back(std::move(target));
             }
             const auto placement = hasMidi ? midi->placements(rows, current) : MidiRecording::Placement{};
@@ -6555,8 +6567,18 @@ void ProjectDocument::landTake() {
                                       : "Recorded " + std::to_string(passes) + " passes of the loop, a take each.";
         if (passes == 0 && hasMidi) outcome.message = "Recorded MIDI in the loop.";
         if (audio->recovered()) outcome.message = "Recovered the interrupted loop recording.";
-        if (unplacedTrack)
-            outcome.message += " Some tracks had no audio in a corrected pass." + retainedCaptureLocation(*audio);
+        if (unplacedTrack) {
+            // SC-679: a track with nothing in any pass lost the sound of every pass, and the window shows it.
+            const auto passCount = capturedPasses.size();
+            outcome.message += " The sound of " +
+                               (passCount == 1 ? std::string("pass 1")
+                                : passCount == 2 ? std::string("passes 1 and 2")
+                                                 : "passes 1 to " + std::to_string(passCount)) +
+                               " on " + quotedTrackNames(unplacedNames) +
+                               " is missing: after latency compensation, none of it lies within the take." +
+                               retainedCaptureLocation(*audio);
+            outcome.audioRefused = true;
+        }
         if (!audio->recoveryWarning().empty()) outcome.message += " " + audio->recoveryWarning();
         if (!audioProblem.empty())
             outcome.message += " Capture stopped because " + audioProblem + ".";
@@ -6697,8 +6719,14 @@ void ProjectDocument::pollTakePublication() {
         take.outcome.message += recordingGaps(take.recorded);
         const auto skippedAudioTracks = take.ids.size() - edit.placedAudioClips.size();
         if (skippedAudioTracks > 0) {
-            take.outcome.message += skippedAudioTracks == 1 ? " Audio on one track" :
-                " Audio on " + std::to_string(skippedAudioTracks) + " tracks";
+            // SC-679: the take lost these tracks' audio, and the window shows it.
+            std::vector<std::string> skipped;
+            for (const auto &target : take.ids)
+                if (std::find(edit.placedAudioClips.begin(), edit.placedAudioClips.end(), target.clip) ==
+                    edit.placedAudioClips.end())
+                    skipped.push_back(target.trackName);
+            take.outcome.message += " A piece of the take is missing: the audio of " + quotedTrackNames(skipped);
+            take.outcome.audioRefused = true;
             if (take.recorded.punchWindow().active())
                 take.outcome.message += skippedAudioTracks == 1 ? " fell outside its compensated punch range."
                                                                 : " fell outside their compensated punch ranges.";
