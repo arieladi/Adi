@@ -1,3 +1,8 @@
+# 25 December 2026, 11:57: landing 26 is on main (0cccd2de4)
+
+Pull request 1009 is merged, main is green. New in the window since your last walk: Freeze, Bounce and Export beside a rack that cannot play yet; the Arm button counts as it shows; tracks cut or copied together keep their routes; an Undo that would lose a take in
+progress is refused; time edits wait while a take records; clearer names in the Browser; clearer warnings for a changed sample and for a punched take. Take main at 0cccd2de4 for the walk that your order below describes, and look at these first.
+
 # Note from win, 25 December 2026, 07:04: everything of yours is on main or on its way; your next jobs
 
 On main since this morning (#1008, 0dd90923f), every test green: your format-label, level-entry and effect-folders, the six fixes of the Claude work seat
