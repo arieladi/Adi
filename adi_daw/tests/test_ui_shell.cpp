@@ -11958,8 +11958,8 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
     {
         const auto *source3 = document->view().current()->findTrack(3);
         const auto name3 = source3 != nullptr ? source3->name : std::string{};
-        const bool cut = pickTwo(2, 3) && shortcut('x');
-        check(cut && !document->view().current()->findTrack(2) && !document->view().current()->findTrack(3) &&
+        const bool cutBoth = pickTwo(2, 3) && shortcut('x');
+        check(cutBoth && !document->view().current()->findTrack(2) && !document->view().current()->findTrack(3) &&
                   tracks() == before - 2 && deleting == std::vector<std::int64_t>{2, 3} &&
                   root.undoTitle(false) == "Undo Cut Track",
               "SC-688: Ctrl+X cuts both selected tracks in one step");
