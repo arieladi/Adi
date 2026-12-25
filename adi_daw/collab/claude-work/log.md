@@ -4,6 +4,23 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 10:08 UTC · Job 10 begins: F18, F19, F20, the two rulings, F21
+
+Each item gets its own branch from main at `0cccd2de4`, which holds the landing of 26 December. They run in two build lanes, highest first.
+
+| Lane | Item | Branch | Row |
+|---|---|---|---|
+| A | F18: Bounce to New Track with a Drum Rack; refusals name the track as shown | `claude-work/f18-drum-rack-bounce` | SC-697, plus the RESERVATIONS.md correction |
+| B | F19: an envelope breakpoint stays selected | `claude-work/f19-envelope-selection` | SC-698 |
+| A | F20: a refusal stays readable after `view.changed()`, one repair for all places | `claude-work/f20-status-refusal` | SC-699 |
+| B | Ruling on F15: an automatic arm never refuses | `claude-work/f15-auto-arm` | SC-700 |
+| A | Ruling on F3: a partial punched take and a pass with no audio both warn | `claude-work/f3-take-warnings` | SC-679 updated |
+| B | F21: the one arm that counts, read by every render and written by Save | `claude-work/f21-one-arm` | SC-701 |
+
+The F15 ruling and F21 share a lane because both touch the render check's arm. F21 is built after F15's ruling and keeps its rule; the entry will say how the two meet at landing.
+
+Each item goes through the same steps: a test through the user's path, the smallest fix, and a check by a separate agent, with one repair and a recheck if needed.
+
 ## 2026-12-25 10:02 UTC · Job 9 closed: two of three slow-device tests found a fault, both repaired
 
 `claude-work/slow-device-tests` at `54bc87d9c`, from main at `a17b7014c`. Six commits:
