@@ -25057,6 +25057,109 @@ void movedAudioSelection(AppCommands &commands, const std::filesystem::path &dir
     check(pairMatches(first, bar), "the Left arrow follows both selected audio clips and their insert marker back");
     commands.detach(root);
 }
+// SC-699 (F20): what a gesture says stays in the Status Bar after the gesture saves the window's view.
+void statusSaysThroughViewSave(AppCommands &commands, const std::filesystem::path &dir) {
+    StoreError error{};
+    auto store = Store::createEmpty(dir / "status-says-through-view-save.adi", error);
+    check(store != nullptr, "SC-699: a project for messages said before the view is saved");
+    if (!store)
+        return;
+    auto &db = store->db();
+    db.exec("INSERT INTO project(id,name) VALUES(1,'Status Says');"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Upper',0),(2,'audio','Frozen',1),"
+            "(3,'audio','Lower',2);"
+            "INSERT INTO media_files(id,hash_blake3,rel_path,format,sample_rate,channels,frames) "
+            "VALUES(1,'status-says-source','source.wav','wav',48000,1,96000);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES"
+            "(11,1,'audio',1,4000000000,2000000000),(12,2,'audio',1,12000000000,2000000000),"
+            "(13,3,'audio',1,4000000000,2000000000),(14,1,'audio',1,8000000000,2000000000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(11,1,96000),(12,1,96000),(13,1,96000),"
+            "(14,1,96000);"
+            "UPDATE tracks SET frozen=1 WHERE id=2;");
+    constexpr auto bar = textproj::kWhole;
+    engine::ProjectView view;
+    view.refresh(*store);
+    OpSubmitter submitter(*store, view);
+    TransportMailbox mailbox;
+    ViewStateStore persistence(*store);
+    SessionState session(*store);
+    AdiRootComponent root(view, submitter, mailbox, commands, persistence, session, "status-says");
+    std::vector<std::string> logged;
+    root.onStatusMessage = [&](const std::string &message) { logged.push_back(message); };
+    root.setSize(1440, 900);
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    geo.left = 0.;
+    geo.scale = 24.;
+    geo.grid.snap = geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 4.;
+    for (std::int64_t id = 1; id <= 3; ++id)
+        geo.resizeTrack(id, 48);
+    root.frame();
+    const auto title = [&](std::int64_t track, std::int64_t start) {
+        return juce::Point<float>{static_cast<float>(geo.x(start) + 10.), static_cast<float>(laneTop(root, track) + 5)};
+    };
+    const auto press = juce::ModifierKeys::leftButtonModifier;
+    const auto drag = [&](juce::Point<float> origin, juce::Point<float> destination) {
+        canvas.mouseDown(pressAt(canvas, origin, press));
+        canvas.mouseDrag(dragAt(canvas, origin, destination, press));
+        canvas.mouseUp(dragAt(canvas, origin, destination));
+        root.frame();
+    };
+    // A clip let go on a frozen track is moved and kept whole, with a sentence that says so.
+    const std::string kept = "Moved, keeping what the clips land on: the engine does not place them here yet "
+                             "(frozen placement requires TM-FC-04 policy).";
+    const auto clipTrack = [&](std::int64_t clip) {
+        for (const auto &t : root.reader().tracks())
+            for (const auto &c : t->clips)
+                if (c && c->id == clip)
+                    return t->id;
+        return std::int64_t{0};
+    };
+    const auto says = [&](const char *what, auto &&gesture) {
+        root.say({});
+        logged.clear();
+        gesture();
+        const auto shown = std::count(logged.begin(), logged.end(), kept);
+        check(root.error() == kept && root.status.messageText() == juce::String(kept),
+              (std::string("SC-699: ") + what + ": the Status Bar keeps the sentence after the view is saved").c_str());
+        check(logged.size() == 1 && shown == 1,
+              (std::string("SC-699: ") + what + ": the diagnostic log has the sentence once").c_str());
+    };
+    // 1. A clip dragged by its title onto the frozen track (ArrangementCanvas::mouseUp, one clip).
+    says("a clip dragged onto a frozen track", [&] { drag(title(1, 2 * bar), title(2, 2 * bar)); });
+    check(clipTrack(11) == 2 && submitter.nextUndo() && submitter.nextUndo()->label == "Drop Clip(s)",
+          "SC-699: the dragged clip is on the frozen track, one step");
+    check(root.command(AppCommands::Undo), "SC-699: undo the drag");
+    root.frame();
+    check(clipTrack(11) == 1, "SC-699: Undo puts the clip back");
+    // 2. Two picked clips dragged onto it (mouseUp, picked clips).
+    canvas.mouseDown(pressAt(canvas, title(1, 2 * bar), press));
+    canvas.mouseUp(pressAt(canvas, title(1, 2 * bar), {}));
+    const juce::ModifierKeys pick(juce::ModifierKeys::commandModifier);
+    canvas.mouseDown(pressAt(canvas, title(1, 4 * bar), pick.withFlags(press)));
+    canvas.mouseUp(pressAt(canvas, title(1, 4 * bar), pick));
+    root.frame();
+    check(geo.selection.clip == 11 && geo.selection.pickedClips == std::vector<std::int64_t>{14},
+          "SC-699: two clips on Upper picked");
+    says("two picked clips dragged onto a frozen track", [&] { drag(title(1, 2 * bar), title(2, 2 * bar)); });
+    check(clipTrack(11) == 2 && clipTrack(14) == 2, "SC-699: both picked clips are on the frozen track");
+    check(root.command(AppCommands::Undo), "SC-699: undo the drag of both");
+    root.frame();
+    check(clipTrack(11) == 1 && clipTrack(14) == 1, "SC-699: Undo puts both back");
+    // 3. The Right arrow on a clip of the frozen track (ArrangementCanvas::keyPressed, Move Clips with Arrow Keys).
+    canvas.mouseDown(pressAt(canvas, title(2, 6 * bar), press));
+    canvas.mouseUp(pressAt(canvas, title(2, 6 * bar), {}));
+    root.frame();
+    check(geo.selection.clip == 12 && geo.selection.pickedClips.empty(), "SC-699: the frozen track's clip selected");
+    says("the Right arrow on a frozen track's clip", [&] {
+        check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)), "SC-699: Right moves the clip");
+        root.frame();
+    });
+    // A later edit that works still clears it.
+    check(root.command(AppCommands::Undo) && root.error().empty(), "SC-699: an Undo that works clears the sentence");
+    commands.detach(root);
+}
 void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
     researchReturnClipMove(commands, dir);
     StoreError err{};
@@ -41546,9 +41649,12 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
     for (int b = 0; b < 8; ++b)
         block();
     frame();
+    std::vector<std::string> logged;
+    root.onStatusMessage = [&](const std::string &message) { logged.push_back(message); };
     const auto refused = [&](const char *what, auto &&press) {
         const auto history = document->ops().nextUndo();
         root.say({});
+        logged.clear();
         press();
         for (int b = 0; b < 4; ++b)
             block();
@@ -41559,6 +41665,8 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
         check(root.error() == "Loop, Punch and the loop brace can be changed after the current take finishes.",
               (std::string("SC-692: ") + what + " says why in one sentence").c_str());
         check(document->recording(), (std::string("SC-692: the take goes on after ") + what).c_str());
+        check(logged == std::vector<std::string>{"Loop, Punch and the loop brace can be changed after the current take finishes."},
+              (std::string("SC-699: ") + what + ": the diagnostic log has the sentence once").c_str());
     };
     check(geo.selection.clip == 0 && std::min(geo.selection.start, geo.selection.end) == 2 * bar,
           "SC-692: the time selection stays while the take runs");
@@ -54377,6 +54485,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--status-says-only") {
+        statusSaysThroughViewSave(commands, temp.path());
+        takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
+        std::printf("%d checks, %d failures (messages through a view save)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--take-time-edits-only") {
         takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
         std::printf("%d checks, %d failures (time edits during a take)\n", checks, failures);
@@ -59235,6 +59349,7 @@ int main(int argc, char **argv) {
     trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
     trace("clipToNewTrack", [&] { clipToNewTrack(commands, temp.path()); });
     trace("movedAudioSelection", [&] { movedAudioSelection(commands, temp.path()); });
+    trace("statusSaysThroughViewSave", [&] { statusSaysThroughViewSave(commands, temp.path()); });
     trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
     trace("clipView", [&] { clipView(commands, temp.path(), write); });
     trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });

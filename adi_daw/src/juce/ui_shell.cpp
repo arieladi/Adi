@@ -3530,11 +3530,19 @@ bool AdiRootComponent::persist() {
     persistDue_.reset();
     if (editStore().schemaMajor() > kSchemaMajor)
         return true; // Keep view changes for this window without writing the newer project.
-    if (persistence_.save(window_, state_, error_))
+    // A save that works says nothing, so what was said before it stays in the Status Bar (SC-699).
+    // Only this save's own earlier failure goes.
+    std::string error;
+    if (persistence_.save(window_, state_, error)) {
+        if (!viewSaveError_.empty() && error_ == viewSaveError_) {
+            error_.clear();
+            dirty_.mark(DirtySet::Status);
+        }
+        viewSaveError_.clear();
         return true;
-    if (onStatusMessage && !error_.empty())
-        onStatusMessage(error_);
-    dirty_.mark(DirtySet::Status);
+    }
+    viewSaveError_ = error;
+    say(std::move(error));
     return false;
 }
 void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
