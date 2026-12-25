@@ -38,8 +38,9 @@ juce::String laneName(int channel, int cc) {
 }
 } // namespace
 
-AudioEnvelopeEditor::AudioEnvelopeEditor(ClipViewPanel& panel) : panel_(panel) {
+AudioEnvelopeEditor::AudioEnvelopeEditor(ClipViewPanel& panel) : panel_(panel), elsewhere_(*this) {
     setWantsKeyboardFocus(true);
+    juce::Desktop::getInstance().addGlobalMouseListener(&elsewhere_);
     addAndMakeVisible(chooser_);
     chooser_.addItem("Gain",1);
     chooser_.addItem("Transposition",2);
@@ -64,11 +65,27 @@ AudioEnvelopeEditor::AudioEnvelopeEditor(ClipViewPanel& panel) : panel_(panel) {
         field.onTextChange=[this,i]{changeRegion(i);};
     }
 }
+AudioEnvelopeEditor::~AudioEnvelopeEditor() {
+    juce::Desktop::getInstance().removeGlobalMouseListener(&elsewhere_);
+}
+void AudioEnvelopeEditor::ClickElsewhere::mouseDown(const juce::MouseEvent& e) {
+    // SC-698: a click anywhere but on the editor itself lets go of the chosen breakpoint, also a
+    // click that takes no keyboard focus, such as one on the Clip View's title or clip switch.
+    if(e.eventComponent==&editor || !editor.selected_)return;
+    editor.selected_.reset();
+    editor.repaint();
+}
 void AudioEnvelopeEditor::sync() {
+    // SC-698: a chosen breakpoint stays chosen when the clip is read again, until the user clicks
+    // elsewhere, chooses another lane or clip, or presses Escape.
+    std::optional<std::uint64_t> chosen;
+    if(selected_ && *selected_<data_.points.size())chosen=data_.points[*selected_].point_id;
+    const auto lane=lane_;
     dragging_=false;
     selected_.reset();
     const auto* details=panel_.details();
     if(!details || !details->modulation) {clip_=0;return;}
+    if(clip_!=details->id)chosen.reset();
     clip_=details->id;
     const auto* node=panel_.node();
     const bool beats=node && node->audio && node->audio->warpMode=="beats";
@@ -78,6 +95,9 @@ void AudioEnvelopeEditor::sync() {
     if(!chooser_.isItemEnabled(static_cast<int>(lane_)+1))lane_=clip_mod::Gain;
     chooser_.setSelectedId(static_cast<int>(lane_)+1,juce::dontSendNotification);
     data_=(*details->modulation)[lane_];
+    if(lane_!=lane)chosen.reset();
+    for(std::size_t i=0;chosen && i<data_.points.size();++i)
+        if(data_.points[i].point_id==*chosen)selected_=i;
     const auto end=std::max<std::int64_t>(1,details->endMarkerTicks.value_or(details->lengthTicks.value_or(textproj::kWhole)));
     if(data_.points.empty()) {
         data_.start=std::min(details->contentOffsetTicks,end-1);
@@ -102,6 +122,7 @@ void AudioEnvelopeEditor::sync() {
 }
 bool AudioEnvelopeEditor::choose(clip_mod::Lane lane) {
     if(!chooser_.isItemEnabled(static_cast<int>(lane)+1))return false;
+    if(lane!=lane_)selected_.reset();
     lane_=lane;sync();return true;
 }
 bool AudioEnvelopeEditor::commit() {
@@ -193,7 +214,8 @@ void AudioEnvelopeEditor::paint(juce::Graphics& g) {
     if(prev.x<static_cast<float>(plot.getRight()))g.drawLine(prev.x,prev.y,static_cast<float>(plot.getRight()),prev.y,1.5f);
 }
 void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
-    if(!plotArea().contains(e.getPosition()) || !clip_)return;
+    // SC-698: a click beside the plot is a click elsewhere, so it lets go of the chosen breakpoint.
+    if(!plotArea().contains(e.getPosition()) || !clip_){selected_.reset();repaint();return;}
     if(isShowing())grabKeyboardFocus();
     selected_.reset();
     std::uint64_t id=1;
@@ -203,6 +225,7 @@ void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
     }
     if(selected_ && (e.mods.isRightButtonDown() || e.getNumberOfClicks()>1)) {
         data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+        selected_.reset();
         commit();return;
     }
     if(!selected_) {
@@ -227,19 +250,23 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
     mouseDrag(e);
     const auto id=data_.points[*selected_].point_id;
     std::stable_sort(data_.points.begin(),data_.points.end(),[](const auto& a,const auto& b){return a.time<b.time;});
+    // SC-698: the sort moves the breakpoint, so find it again before commit() reads the clip back.
+    for(std::size_t i=0;i<data_.points.size();++i)if(data_.points[i].point_id==id)selected_=i;
     dragging_=false;
-    if(commit())for(std::size_t i=0;i<data_.points.size();++i)
-        if(data_.points[i].point_id==id)selected_=i;
+    commit();
 }
 bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
-    if(key==juce::KeyPress::escapeKey){sync();return true;}
-    if(selected_ && (key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey)){
-        data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
-        return commit();
-    }
+    if(key==juce::KeyPress::escapeKey){selected_.reset();sync();return true;}
     // SC-682: Delete is the editor's while it has the keyboard, as in the Sample Editor. With no
     // breakpoint chosen it does nothing, and never deletes the open clip, whatever key it is on.
-    return panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key)==AppCommands::DeleteTrack;
+    // SC-698: with a breakpoint chosen, Delete removes it, also on a key the user gave to Delete.
+    const bool erase=panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key)==AppCommands::DeleteTrack;
+    if(selected_ && (erase || key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey)){
+        data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+        selected_.reset();
+        return commit();
+    }
+    return erase;
 }
 
 ClipControllerEditor::ClipControllerEditor(ClipViewPanel& panel) : panel_(panel) {
