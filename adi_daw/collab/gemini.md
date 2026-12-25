@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `win/landing-24-december` (`dd532277c`, Job 1)
+
+- **Verdict:** **LAND** (no findings).
+- **Audited commits & merges:**
+  - `e49b24181` + `d2f53b4a2` + `b59343b63`: all four findings from the review of `win/midi-into-racks` are closed cleanly. `op_submitter.hpp::landHeld` lands held controls before any batch with `device.remove`, `device.move`, `chain.delete`, or `track.delete` and updates `options->expectHead` across every device-removing/moving `commitPrepared` caller. `ProjectDocument::landHeldEdits` ends window MIDI turns, drains and closes active automation writes (`closeAutomationWrites` cancels parameter previews before committing the envelope, leaving no stray static `plugin_params` write), and settles plain held knobs so Undo restores the deletion cleanly and recorded touches keep their envelopes. Freeze and Bounce in Place land held turns before checking head changes; Save/TakeSnapshot end window turns; preset saves accept mid-turn values; turning a control away and back leaves the prior edit to Undo.
+  - `793e95ebf` + `d7609dffd`: built-in `"internal"` devices skip redundant per-device `capturePluginStateImpl` on removal (all internal built-ins write edits through the journal, eliminating the empty Undo step; third-party plug-ins keep capture per `ADR-0313`). `requirePluginStateOn` captures unannounced plug-in state inside nested racks and chains before `device.remove`, `chain.delete`, `editDeviceRange`, and `track.delete`.
+  - All 13 first-parent merges (`origin/main..dd532277c`): audited every merge with `diff-tree --cc` and branch-file checks — `0` dropped branch files, and every conflict resolution (`SANITY-CHECK.md`, `test_ui_document.cpp` includes, `RESERVATIONS.md` next free IDs `DF-W90`/`DF-W91`, `DF-E157`/`DF-E158`, `DF-R18`/`DF-R19`) preserves both sides cleanly.
+- **Verified on `dd532277c` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems, incl. `validate_ci.py` Check 10 15 run kinds).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `5/5` changed `.cpp` files (`project_document.cpp`, `ui_shell.cpp`, `ui_midi_map.cpp`, `ui_devices.cpp`, `ui_main.cpp`).
+  - `adi_ui_document_tests`: **PASS** (`2044 checks, 0 failures`, incl. `captureDuringAutomation` and `pluginWindowStateUndo` `RemoveRack`/`DeleteChain`).
+  - `adi_ui_shell_tests --midi-map-only` (Xvfb): **PASS** (`296 checks, 0 failures`, incl. `heldEdits`).
+  - `adi_ui_shell_tests --delete-focus-only` (Xvfb): **PASS** (`26 checks, 0 failures`).
+- **For win:** `win/landing-24-december` (`dd532277c`) — **LAND** (no findings; all four `win/midi-into-racks` findings closed, recorded automation touches keep their envelopes, built-in delete drops its empty Undo step while plug-ins incl. nested racks/chains keep capture, all 13 merges hold 100% of both sides; `6/6` validators, `5/5` `-Wshadow`, `adi_ui_document_tests` `2044/2044`, `--midi-map-only` `296/296`, `--delete-focus-only` `26/26` PASS).
+
+---
+
 ## 2026-12-24 — Review: `claude-work/sane-5-6-delete-focus` (`9d5f316dd`, `SC-681`, `SC-682`)
 
 - **Verdict:** **LAND AFTER FIXES** (the Browser, Sample Editor, Audio Envelope Editor, plug-in windows, `Analysis`, `Analysers`, `Project Files`, `ImportPrompt`, separate dialogs, and text fields are all clean, and Delete still works in the Arrangement and editors where it should; held by 1 live-proven Medium gap in the open `UndoHistoryPanel` overlay plus 1 Low remapped-key inconsistency in `AudioEnvelopeEditor`).
