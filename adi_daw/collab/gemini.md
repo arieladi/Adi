@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-16-take-edit-guard` (`0626b2d67`, `SC-692`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **1 conflict** — `adi_daw/docs/SANITY-CHECK.md` only (all code and test files merge cleanly).
+- **Verified on `0626b2d67` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, `-j 1`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `2/2` changed `.cpp` files (`ui_shell.cpp`, `ui_arrangement.cpp`).
+  - `adi_ui_shell_tests --take-time-edits-only` (Xvfb, fresh `ADI_HOME`): **PASS** (`26 checks, 0 failures` — refuses linked time-selection drag, Delete Time, and Insert Silence when they move the loop brace during a take, displays the SC-683 refusal sentence after `view.changed()`, and permits Insert Silence after the brace while keeping the take running).
+- **Audit:** `editMovesRecordingWindow` (`ui_shell.cpp:109-127`) guards `commitEdit` while `isRecording()` across both `prepared.requests` and `appended` (`transport.setLoopEnabled` when changing state, `arranger.setLoopRange`, `transport.setPunch`, and `arranger.splice` loop payloads or `extensions` rows matched by `arranger_loop::isLoopRow`). `ArrangementCanvas::mouseUp` (`ui_arrangement.cpp:11264-11280`) captures and re-displays the refusal message after `view.changed()`.
+- **For win:** `claude-work/sane-16-take-edit-guard` (`0626b2d67`, `SC-692`) — **LAND** (no findings; **1 conflict** vs `win/landing-24-december` `dd532277c` in `adi_daw/docs/SANITY-CHECK.md` only; `6/6` validators, `2/2` `-Wshadow`, and `--take-time-edits-only` `26/26` PASS).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-12-multi-track-clipboard` (`66de3cd54`, `SC-688`)
 
 - **Verdict:** **LAND** (no findings).
