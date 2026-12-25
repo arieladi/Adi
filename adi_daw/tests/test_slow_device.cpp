@@ -8,6 +8,8 @@
 // T1: a take beside a slow device on another track lies where the same take lies without it.
 // T2: a step in a track's volume curve acts on the sample at which its beat leaves Main, when the
 //     track's own device is slow: not earlier by the device's delay.
+// T3: Freeze of the slow track: the song's delay falls by the device's delay, and no track moves
+//     against the click.
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/media/media_ops.hpp"
@@ -20,6 +22,7 @@
 #include "adi/ui/project_document.hpp"
 #include "juce/device_core.hpp"
 #include "temp_directory.hpp"
+#include "track_render_wait.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -67,9 +70,9 @@ struct SlowDevice final : device::DeviceInstance {
     std::int32_t delay;
     std::array<std::vector<float>, 2> ring;
     std::size_t at = 0;
-    explicit SlowDevice(std::int32_t frames) : delay(frames) {
+    explicit SlowDevice(std::int32_t frames, const char *uid = "test.slow-8880") : delay(frames) {
         identity_.format = "clap";
-        identity_.uid = "test.slow-8880";
+        identity_.uid = uid;
         identity_.name = "Slow";
         for (auto &lane : ring) lane.assign(static_cast<std::size_t>(frames), 0.f);
     }
@@ -96,6 +99,8 @@ struct SlowDevice final : device::DeviceInstance {
 // The host's loader. Freeze calls it again on a worker, so it makes a new device each time.
 std::unique_ptr<device::DeviceInstance> loadSlow(const engine::DeviceRequest &request, std::string &error) {
     if (request.ref && request.ref->uid == "test.slow-8880") return std::make_unique<SlowDevice>(kSlow);
+    // T3's shorter device on Main, as a limiter there has.
+    if (request.ref && request.ref->uid == "test.slow-1000") return std::make_unique<SlowDevice>(1000, "test.slow-1000");
     error = "not a test device";
     return {};
 }
@@ -117,10 +122,10 @@ bool edit(ui::ProjectDocument &doc, const char *type, Payload payload) {
 }
 
 // The Browser's Load on an effect.
-void loadSlowDevice(ui::ProjectDocument &doc, std::int64_t track) {
+void loadSlowDevice(ui::ProjectDocument &doc, std::int64_t track, const char *uid = "test.slow-8880") {
     rows::PluginRef ref;
     ref.format = "clap";
-    ref.uid = "test.slow-8880";
+    ref.uid = uid;
     ref.name = "Slow";
     ref.subtype = "effect";
     require(doc.loadPlugin(ref, track) && doc.synchronise(), "load the slow device: " + doc.error());
@@ -365,10 +370,115 @@ void volumeStepOnSlowTrack(const fs::path &folder, std::int32_t frames) {
     }
 }
 
+// The window's Stop: transport.stop, then Stop through the mailbox, and blocks until it has stopped.
+void stopPlaying(ui::ProjectDocument &doc, device::DeviceCore &driver, std::int32_t frames) {
+    OpRequest request;
+    request.opType = "transport.stop";
+    request.payload = Payload::object();
+    require(doc.ops().submit(std::move(request)).ok, "transport.stop");
+    require(doc.mailbox().post(ui::TransportMailbox::Command::Stop), "post Stop");
+    std::vector<float> left(static_cast<std::size_t>(frames)), right(static_cast<std::size_t>(frames));
+    for (int waited = 0; doc.session().transport().playing(); ++waited) {
+        require(waited < 100, "the song never stopped");
+        float *out[]{left.data(), right.data()};
+        driver.process(out, 2, nullptr, 0, frames, engine::OutputChannelMap{3});
+    }
+}
+
+// T3. Track 4 holds the slow device; Main holds a shorter one, 1,000 samples, so the song's delay
+// is 9,880 samples and Freeze must leave 1,000 of it. Track 4 plays an impulse at 62000, panned
+// hard left; track 5, with no device, plays one at 60000, panned hard right. The metronome is on:
+// its click is the same in both channels, so the difference of the channels holds the two
+// impulses alone. The song plays from 1.1.1 before and after Freeze of track 4. Then the song's
+// delay falls by 8,880 samples exactly, everything Main plays comes 8,880 samples sooner, and
+// each impulse lies as far from the first click as it did.
+void freezeSlowTrack(const fs::path &folder, std::int32_t frames) {
+    constexpr std::int32_t kMainDelay = 1000;
+    constexpr std::int64_t slowImpulse = 62000, plainImpulse = 60000; // mid beat 3, where the click has died
+    const auto block = std::to_string(frames);
+    const auto label = "T3 Freeze, blocks of " + block;
+    const auto slowFile = writeImpulse(folder, "freeze-slow.wav", 4 * kBar, slowImpulse);
+    const auto plainFile = writeImpulse(folder, "freeze-plain.wav", 4 * kBar, plainImpulse);
+    auto doc = openSong(folder / ("freeze-" + block + ".adi"));
+    doc->configureFreezeTail(0);
+    const auto master = doc->store().db().execAndGet("SELECT id FROM tracks WHERE kind='master'").getInt64();
+    loadSlowDevice(*doc, master, "test.slow-1000");
+    loadSlowDevice(*doc, 4);
+    dropFile(*doc, slowFile, 4, 0);
+    dropFile(*doc, plainFile, 5, 0);
+    require(edit(*doc, "mixer.setPan", {{"id", 4}, {"pan", -1.0}}) && edit(*doc, "mixer.setPan", {{"id", 5}, {"pan", 1.0}}),
+            label + ": pan track 4 left and track 5 right");
+    require(edit(*doc, "transport.setMetronome", {{"on", true}}), label + ": switch the metronome on");
+    require(!readTransportSettings(doc->store()).loopEnabled, label + ": Loop is off");
+
+    device::DeviceCore driver;
+    require(driver.open(*doc, kRate, frames, frames).opened, label + ": open the software device");
+    struct Pass {
+        std::int32_t delay = -1, rendered = -1;
+        std::int64_t click = -1, slow = -1, plain = -1;
+    };
+    const auto play = [&](const char *when) {
+        Pass pass;
+        pass.delay = graphLatency(*doc);
+        const auto heard = playFromStart(*doc, driver, frames, 4 * kBeat);
+        pass.rendered = doc->session().graph().renderedLatency();
+        stopPlaying(*doc, driver, frames);
+        pass.click = firstOver(heard.left, 1e-3f);
+        for (std::size_t i = 0; i < heard.left.size(); ++i) {
+            const auto difference = heard.right[i] - heard.left[i];
+            if (pass.plain < 0 && difference > .2f) pass.plain = static_cast<std::int64_t>(i);
+            if (pass.slow < 0 && difference < -.2f) pass.slow = static_cast<std::int64_t>(i);
+        }
+        std::printf("T3 blocks of %d, %s: song's delay %d (rendered %d); first click at %lld; track 4's impulse at "
+                    "%lld, track 5's at %lld\n",
+                    frames, when, pass.delay, pass.rendered, static_cast<long long>(pass.click),
+                    static_cast<long long>(pass.slow), static_cast<long long>(pass.plain));
+        require(pass.click >= 0 && pass.slow >= 0 && pass.plain >= 0,
+                label + " " + when + ": Main holds the click and both impulses");
+        return pass;
+    };
+    const auto before = play("before Freeze");
+    check(before.delay == kSlow + kMainDelay && before.rendered == kSlow + kMainDelay,
+          label + ": before Freeze the song's delay is the two devices', " + std::to_string(before.delay) +
+              " samples (rendered " + std::to_string(before.rendered) + ")");
+    check(before.plain == plainImpulse + kSlow + kMainDelay && before.slow == slowImpulse + kSlow + kMainDelay,
+          label + ": before Freeze both impulses leave Main the song's delay after the transport");
+
+    require(doc->freezeTrack(4), label + ": start Freeze: " + doc->error());
+    std::int64_t milliseconds = 0;
+    const auto wait = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                               [&] { doc->tick(milliseconds += 16); }, std::chrono::seconds(30),
+                                               std::chrono::seconds(300));
+    const auto status = doc->takeTrackRenderStatus();
+    require(wait.finished && status && status->ends_with("complete."),
+            label + ": Freeze track 4: " + (status ? *status : wait.describe()));
+    require(doc->synchronise(), label + ": synchronise after Freeze");
+    const auto *frozen = doc->view().current()->findTrack(4);
+    require(frozen != nullptr && frozen->frozen, label + ": track 4 is frozen");
+
+    const auto after = play("after Freeze");
+    check(after.delay == kMainDelay && after.rendered == kMainDelay,
+          "T3: Freeze of the slow track (blocks of " + block + ") lowers the song's delay by the device's " +
+              std::to_string(kSlow) + " samples: " + std::to_string(before.delay) + " to " +
+              std::to_string(after.delay) + " (rendered " + std::to_string(after.rendered) + ")");
+    check(before.click - after.click == kSlow,
+          "T3: after Freeze (blocks of " + block + ") the click comes the device's delay sooner: " +
+              std::to_string(before.click) + " to " + std::to_string(after.click));
+    check(after.plain - after.click == before.plain - before.click,
+          "T3: after Freeze (blocks of " + block + ") the track without a device keeps its place against the click: " +
+              std::to_string(after.plain - after.click) + " against " + std::to_string(before.plain - before.click));
+    check(after.slow - after.click == before.slow - before.click,
+          "T3: after Freeze (blocks of " + block + ") the frozen track keeps its place against the click: " +
+              std::to_string(after.slow - after.click) + " against " + std::to_string(before.slow - before.click));
+    check(driver.oversizeRefusals() == 0, label + ": every block was taken");
+    driver.close();
+}
+
 void runAll(const fs::path &folder, std::string_view only) {
     for (const auto frames : kBlocks) {
         if (only.empty() || only == "T1") takeBesideSlowDevice(folder, frames);
         if (only.empty() || only == "T2") volumeStepOnSlowTrack(folder, frames);
+        if (only.empty() || only == "T3") freezeSlowTrack(folder, frames);
     }
 }
 } // namespace
