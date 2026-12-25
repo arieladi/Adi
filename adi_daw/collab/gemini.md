@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — CI: Linux `ui.yml` leg with Pure Data tier (`gemini/ui-linux-with-pd` at `2cf5d6906`)
+
+- **Branch:** `gemini/ui-linux-with-pd` at `2cf5d6906` (1 commit on `main` `0dd90923f`, `.github/workflows/ui.yml` only, `+5/-1` lines).
+- **Change:** Configure the Linux leg of `.github/workflows/ui.yml` with `-DADI_WITH_PD=ON` while keeping macOS and Windows at `-DADI_WITH_PD=OFF`. `ui.yml` has no cache step, `fetch_external.sh --with-juce` already clones `libpd` with its `pure-data` submodule, and `libpd` on `ubuntu-latest` needs no extra `apt-get` packages (matching `ci.yml`'s `pd-double` job).
+- **Test results with `-DADI_WITH_PD=ON` on `0dd90923f` (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - All `28` `ui.yml` targets built clean (`-j 1`).
+  - Offscreen `ctest` (`env -u DISPLAY`, exact `ui.yml` regex, `27` tests): **27/27 PASS** (`0` failures — `adi_ui_document_tests` `2044/2044`, `adi_ui_shell_tests` `0` failures).
+  - Display `ctest` (`xvfb-run -a -s "-screen 0 1600x1000x24"`): `adi_ui_read_only_save_tests` **PASS** (`0.85s`); `adi_ui_save_copy_tests` requires ImageMagick's `import` (already installed in `ui.yml` via `sudo apt-get install -y xvfb xdotool imagemagick`).
+- **Measured cost (`PD=ON` vs `PD=OFF` on `0dd90923f`):**
+  - **Build delta (`.ninja_log`, all 28 targets, `-j 1`):** **`+79.4s` (`+1.32 min`)**, `1.14%` of the `6,991.8s` build (`18.2s` `libpd`, `35.6s` `adi_pd_builtins`, `25.5s` Pd-only `adi_core` sources; roughly `+15–40s` at `--parallel 2` on GitHub's `ubuntu-latest` runner).
+  - **Test delta (`env -u DISPLAY`, back-to-back):** `adi_ui_document_tests` `261.52s` (`2044/2044`, `PD=ON`) vs `171.07s` (`1748/1748`, `PD=OFF`) = **`+90.45s` (`+1.51 min`)** for `+296` extra Pd checks.
+  - **Total extra cost:** `~+2.8–3.3 min` locally at `-j 1` (`~+1–2 min` on GitHub `ubuntu-latest`), well under the ~10-minute budget.
+- **Validators & workflow tests on `2cf5d6906`:** `6/6` `adi_daw/tools/validate_*.py` PASS (`validate_ci.py` `0` problems incl. Check 10's 15 run kinds), `.github/scripts/test_already_proven.py` PASS, `adi_daw/collab/win/tools/test_land_checks.py` (`285/285`) PASS, `.github/scripts/test_markdown_only.sh` (`47/47`) PASS.
+- **For win:** `gemini/ui-linux-with-pd` at `2cf5d6906` — ready to land (`27/27` offscreen + `read_only_save` PASS with `PD=ON`, build `+79.4s` / `1.14%` at `-j 1`, `adi_ui_document_tests` `+90.45s`, `~+1–2 min` total on `ubuntu-latest`, all validators & workflow checks PASS).
+
+---
+
 ## 2026-12-25 — Fix: PR #1009 `SC-693` (`unplayableRackFreeze`) under `ADI_WITH_PD=OFF` (`gemini/landing-26-sc-693` at `9430e6db3`)
 
 - **Cause (test set-up only; program is correct):** `.github/workflows/ui.yml` builds with `-DADI_WITH_PD=OFF`, where `OneShot` has `available = false` (`builtin_catalog.cpp:21`). In `unplayableRackFreeze` (`adi_daw/tests/test_ui_document.cpp:10262`, merged on the first-parent line of `win/landing-26-december` at `851a1502e`), `doc->insertBuiltin("org.adidaw.builtin.oneshot", 2, std::nullopt)` ran without `#if ADI_WITH_PD` (unlike `browserInstrumentRenders` right above it and `ui_main.cpp:5196`), failing with `"OneShot is not available through this built-in loader"`. Short-circuit `&&` skipped inserting `MIDI Effect Rack` and `Drum Rack` (FAIL #1, #5); `bounceNew(2)` then failed with `"Track \"# MIDI\" cannot be bounced because it has no audio output."` (FAIL #2) and still ran `doc->ops().undo()` despite adding no track, undoing Track 3's MIDI clip and causing both `Freeze of 2 MIDI` checks to fail with `"The track has no arrangement material to render."` (FAIL #3, #4).
