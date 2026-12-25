@@ -4,6 +4,92 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 16:27 UTC · Job 10, F20: what a gesture says stays readable after the view is saved; one repair for all places
+
+**Branch:** `claude-work/f20-status-refusal` at `e93e1e0c6`, from main at `0cccd2de4`. Four commits:
+- `aff4b6658`: the fix.
+- `674ec376e`: the repair after the first check.
+- `dcc2bd350`: the second repair, after the recheck.
+- `e93e1e0c6`: my register note, which corrects the Where lines.
+
+**Verdict on the finding:** right, and wider than my Job 8 entry said. `AdiRootComponent::persist()` handed `error_` to `ViewStateStore::save`, and a save that works clears it. So every view save wiped the Status Bar message: each `view.changed()` and each delayed flush. Places that say something and then save the view:
+- In `ArrangementCanvas::mouseUp`: the time-selection drag (SC-692's workaround), one clip or several picked clips let go (the `placeClips` refusals, or its "Moved, keeping…" note), a Ctrl+drag copy, a refused clip-edge resize, and a refused fade drag.
+- In `keyPressed`: the arrow nudge.
+
+On main, SC-692's drag also logged its sentence twice.
+
+**Test through the user's path:** `statusSaysThroughViewSave` (`tests/test_ui_shell.cpp`, focused mode `--status-says-only`, and the full run). It uses a song with Upper, a frozen track, and Lower. Every gesture goes through the canvas's own mouse and key handlers, and `root.frame()` runs between gestures, as the window's frame clock does. Checks:
+- After each of these, the Status Bar and `root.error()` keep the sentence after the view is saved, and the diagnostic log has it once:
+  - a clip dragged by its title onto the frozen track (the one-clip branch);
+  - two picked clips dragged there (the picked-clips branch);
+  - the Right arrow on the frozen track's clip;
+  - a refused left-edge drag on the frozen track's clip, which also leaves the clip and the Undo history unchanged.
+- The next gesture still clears the message, as on main:
+  - A new mouse time selection shows its "Time Selection … Start: 9.1.1" readout.
+  - A click on a clip clears a refusal.
+  - After the Computer Keyboard's X, which says the octave and saves no view, the Right arrow shows "Insert Mark …" again. A wheel scroll and the = zoom key clear it too.
+- An Undo that works clears the sentence.
+
+`takeKeepsBraceThroughTimeEdits` (SC-692) now also checks that its sentence is logged once.
+
+No test uses a Pure Data device.
+
+**Fix:**
+- `src/juce/ui_shell.cpp:3529`: `persist()` saves with a local error string.
+  - Every save in the gesture that said something keeps the message.
+  - A save after that gesture clears it.
+  - A save after its own earlier failure clears that failure.
+  - A failed save says why once.
+- `ui_shell.cpp:2594`: `frame()` resets `saidSinceViewSave_`, because a frame comes between two gestures. In the app, `frame()` runs from the vblank clock between input events.
+- `ui_shell.hpp`: the members `viewSaveError_` and `saidSinceViewSave_`.
+- `src/juce/ui_arrangement.cpp:11258`: the time-selection drag goes back to its form before SC-692. The root repair covers it, and it no longer logs the sentence twice.
+
+**Fails without:**
+- With main's product files, 5 checks fail: the four "keeps the sentence" checks and SC-692's single-log check.
+- With the first repair's files, 3 fail: the Right arrow, wheel and zoom checks.
+- With only the reset in `frame()` removed, 6 fail.
+- Branch: 64 checks, 0 failures.
+
+**Register:**
+- SC-699 is the last row of round 2's "Arrangement: selecting, editing, menus", after SC-190. It is grade B, queue edit, wave 2. Its state is "Wrong · Fixed on `claude-work/f20-status-refusal` · tests `statusSaysThroughViewSave` (`--status-says-only`) and `takeKeepsBraceThroughTimeEdits`". Its Row column reads "new; beside SC-692 (found in Job 8, F16; ruled 25 December)".
+- SC-692 is trimmed: SC-699 repairs the drag for every place, and the log has the sentence once.
+- My `e93e1e0c6` corrects the Where lines to `ui_shell.cpp:3529` (persist) and `:2594` (the reset in `frame()`).
+
+**Left undone** (in the row):
+- The Ctrl+drag copy and the fade drag are covered by the same repair, but only by reading. No test drives them.
+- Not audited: a gesture that says something in one event and saves the view only after a frame (a delayed save, or a refusal on mouse-down with the save on mouse-up after a frame). The sentence is still cleared there, as on main.
+
+**For win, behaviour to know about:**
+- A message said inside a frame (a library import refusal, a cue refusal) is now kept through a save in that same frame, where main lost it. The next gesture clears it.
+- A repeated identical failed save is logged once, not on every try.
+
+**New faults seen, not changed:**
+- A clip dragged or nudged onto a frozen track is moved, keeping overlaps, with "Moved, keeping what the clips land on: … (frozen placement requires TM-FC-04 policy)." Live 12 may refuse a drop on a frozen track. That needs a reading.
+- A left-edge drag on a frozen track's clip is refused with the planner's raw text, "frozen placement requires TM-FC-04 policy", not a plain sentence.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2, lane A): ADI, ui_shell, ui_document, ui_mix_functions, ui_shared_spectrum and ui_eq_pages.
+
+**Ran:**
+- `--status-says-only` with a fresh ADI_HOME: 64 checks, 0 failures.
+- Through ctest, all passed: ui_shell (full), appearance_settings, ui_document, seams, shared_spectrum, mix_functions, eq_pages, quit_export, export_drop, export_doors and export_batch_midi.
+- save_copy and window_state passed under xvfb-run. Without a display, save_copy crashes before its window opens; that is the environment.
+- The six validators pass, also after `e93e1e0c6`.
+
+**Not run:**
+- read_only_save: it refuses to run as root.
+- The full ctest set.
+- macOS and Windows builds, a build with `ADI_WITH_PD=OFF`, and ADI with a live audio device.
+
+**Checks** (separate agents, three rounds):
+- The first check found that the fix went beyond win's words: no later save ever cleared a message, so a stale sentence hid the Time Selection readout that Live 12 shows.
+- The first recheck found the narrower version: a message said without a view save outlived the next gesture that saves only once (the Right arrow, a scroll, a zoom).
+- The second repair keeps a message only through the gesture that said it. The second recheck passed, with two nits:
+  - The Where line, fixed in `e93e1e0c6`.
+  - In the test, `logged` is declared after `root`. A failed save in the root's destructor would write into a dead vector. That cannot happen in a writable temp folder.
+- The recheck also confirmed with `git merge-tree` that this branch merges cleanly with the other Job 10 branches.
+
+For win: fixes ready: claude-work/f20-status-refusal at e93e1e0c6 (from main at 0cccd2de4)
+
 ## 2026-12-25 16:26 UTC · Job 10, F19: an envelope breakpoint stays chosen until a click elsewhere; Delete removes only it
 
 **Branch:** `claude-work/f19-envelope-selection` at `1c4bfc0c8`, from main at `0cccd2de4`. Four commits:
