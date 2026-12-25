@@ -10345,6 +10345,104 @@ void unplayableRackFreeze(const std::filesystem::path &dir) {
     (void)dir; // OneShot, which gives 1 MIDI its audio output, needs the Pure Data tier.
 #endif
 }
+// SC-697: Bounce to New Track of a MIDI track whose only instrument is a Drum Rack goes on, as Bounce
+// Track in Place does. The window's track menu and command call bounceSelection with the selected range
+// (AdiRootComponent::renderTrack). An empty Drum Rack in a song without the drum storage, an empty one
+// with it, and one with a sample on a pad. The refusal of a MIDI track with no instrument names the track
+// as its header shows it ("2 MIDI"), not the stored "# MIDI".
+void drumRackBounce(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "drum-rack-bounce.adi", true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-697: a new song");
+    if (!doc)
+        return;
+    auto &db = doc->store().db();
+    const auto clipId = db.execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM clips").getInt64();
+    std::vector<OpRequest> first(2);
+    first[0].opType = "clip.create";
+    first[0].payload = {{"id", clipId}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    first[1].opType = "note.insert";
+    first[1].payload = {{"clip", clipId}, {"note", 1}, {"start", 0}, {"dur", textproj::kPPQ}, {"key", 60}, {"vel", 127}};
+    std::vector<OpRequest> other(first);
+    other[0].payload["id"] = other[1].payload["clip"] = clipId + 1;
+    other[0].payload["track"] = 3;
+    const bool clips = doc->ops().submit(std::move(first)).ok && doc->ops().submit(std::move(other)).ok &&
+                       doc->synchronise();
+    // The rack the Browser offered before the drum storage, as a song made then holds it.
+    const bool legacy = clips && doc->insertBuiltin("org.adidaw.rack.drum", 2, std::nullopt);
+    check(legacy && !db.tableExists("rack_drum_chains") &&
+              db.execAndGet("SELECT name FROM tracks WHERE id=3").getString() == "# MIDI",
+          "SC-697: an empty Drum Rack and a MIDI clip on 1 MIDI, a MIDI clip and no devices on 2 MIDI (stored \"# MIDI\")");
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto trackCount = [&] { return db.execAndGet("SELECT count(*) FROM tracks").getInt(); };
+    // As renderTrack asks it: the whole range of one track.
+    const auto bounce = [&](std::int64_t source) {
+        const auto before = trackCount();
+        const bool started = doc->bounceSelection({{source}, {1, 0}, {1, 1000000000}}, {});
+        auto said = started ? finish() : doc->error();
+        if (started && said.find(" complete.") != std::string::npos && trackCount() != before + 1)
+            said += " (no new track)";
+        return said;
+    };
+    // Undo a bounce that went on, so the source plays again for the next step.
+    const auto undo = [&](const std::string &said) {
+        return said.find(" complete.") == std::string::npos || (doc->ops().undo().ok && doc->synchronise());
+    };
+    const auto oldRack = bounce(2);
+    check(oldRack == "Bounce to New Track complete. \"Drum Rack\" cannot play yet and is left out, as it is in playback.",
+          ("SC-697: Bounce to New Track of 1 MIDI with an empty Drum Rack goes on: " + oldRack).c_str());
+    const bool undone = undo(oldRack);
+    const auto none = bounce(3);
+    check(undone && none == "Bounce to New Track failed. Track \"2 MIDI\" cannot be bounced because it has no audio output.",
+          ("SC-697: the refusal names 2 MIDI as its header shows it: " + none).c_str());
+    if (!test::installDrumChains(doc->store()))
+        return;
+    const bool made = doc->insertBuiltin(kDrumRackUid, 3, std::nullopt);
+    check(made, ("SC-697: an empty Drum Rack on 2 MIDI in a song with the drum storage. " + doc->error()).c_str());
+    if (!made)
+        return;
+    const auto emptyRack = bounce(3);
+    check(emptyRack == "Bounce to New Track complete.",
+          ("SC-697: Bounce to New Track of 2 MIDI with an empty Drum Rack that can play goes on: " + emptyRack).c_str());
+    const bool undoneAgain = undo(emptyRack);
+    const auto tone = dir / "drum-bounce-tone.wav";
+    {
+        std::vector<float> samples(24000);
+        for (std::size_t at = 0; at < samples.size(); ++at)
+            samples[at] = static_cast<float>(.5 * std::sin(static_cast<double>(at) * .13));
+        audio::WavWriter writer(tone, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto rack = db.execAndGet("SELECT COALESCE((SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                    "WHERE c.track_id=3 AND d.is_rack=1 AND d.rack_kind='drum'),0)").getInt64();
+    const std::array files{tone};
+    const bool pad = undoneAgain && doc->loadDrumSamples(3, rack, 60, files, 7);
+    check(pad, ("SC-697: a sample on the Drum Rack's pad for the clip's note. " + doc->error()).c_str());
+    if (!pad)
+        return;
+    const auto playing = bounce(3);
+    const auto mediaId = db.execAndGet("SELECT COALESCE((SELECT a.media_id FROM audio_clips a JOIN clips c "
+                                       "ON c.id=a.clip_id ORDER BY c.id DESC LIMIT 1),0)").getInt64();
+    std::string problem;
+    const auto rendered = mediaId == 0 ? std::filesystem::path()
+                          : media::resolveMedia(media::projectFolder(doc->store()), media::mediaRow(db, mediaId), problem);
+    check(playing == "Bounce to New Track complete." && !rendered.empty() && audibleWav(rendered),
+          ("SC-697: Bounce to New Track of 2 MIDI renders its Drum Rack's pad: " + playing + " " + problem).c_str());
+    doc->release();
+#else
+    (void)dir; // The Drum Rack's pad plays OneShot, which needs the Pure Data tier.
+#endif
+}
 // SC-691: a render counts the arm the Arm button shows. Two audio tracks, Voice and Guitar, take their
 // input from the audio interface and monitor on Auto. Voice is armed in the song (a script's track.setArm,
 // or a song saved that way) and the Arm button clicks it off: Export, Bounce to New Track and Freeze go on.
@@ -12824,6 +12922,7 @@ int main(int argc, char **argv) {
         browserInstrumentRenders(directory.path());
         unplayableRackExport(directory.path());
         unplayableRackFreeze(directory.path());
+        drumRackBounce(directory.path());
         shownArmRenders(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
@@ -13059,6 +13158,7 @@ int main(int argc, char **argv) {
         browserInstrumentRenders(exportBlocksDir.path());
         unplayableRackExport(exportBlocksDir.path());
         unplayableRackFreeze(exportBlocksDir.path());
+        drumRackBounce(exportBlocksDir.path());
         shownArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");

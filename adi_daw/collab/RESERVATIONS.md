@@ -88,7 +88,8 @@ Three seats share DF-E, so each DF-E id is reserved here first.
 
 | Rows | Highest on main | Next free | Reserved by |
 |---|---|---|---|
-| SC-674 to SC-676 | SC-673 | SC-677 | `basics/records-1209` |
+| SC-694 to SC-696 | SC-693 | SC-702 | `claude-work/slow-device-tests` |
+| SC-697 to SC-701 | SC-693 | SC-702 | Job 10: `claude-work/f18-drum-rack-bounce`, `claude-work/f19-envelope-selection`, `claude-work/f20-status-refusal`, `claude-work/f15-auto-arm`, `claude-work/f21-one-arm` |
 
 ## PLAN rows (`docs/PLAN.md`)
 

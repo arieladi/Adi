@@ -2647,6 +2647,9 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
                 newTrack.routingId = rows.next("routing");
                 newTrack.documentGeneration = work->generation;
                 newTrack.copyMixerSettings = true;
+                // SC-697: a refusal names the track as its header shows it, not its stored template.
+                if (const SnapshotReader shown(view_.current()); shown.get())
+                    newTrack.shownNames = shownTrackNames(shown);
             } else if (kind == TrackRenderKind::BounceInPlace) {
                 inPlace.job = job;
                 inPlace.sourceTrack = track;
