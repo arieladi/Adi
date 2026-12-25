@@ -103,7 +103,7 @@ def exchange(peer, run_id, sequence, payload, timeout_ns, clock_id, read_clock):
             if clock_id == remote_clock and clock_id and send_time <= rx <= tx <= receive_time:
                 return Sample(sequence, rtt, turnaround, rx - send_time, receive_time - tx)
             return Sample(sequence, rtt, turnaround, None, None)
-    except (TimeoutError, ConnectionRefusedError, ConnectionResetError):
+    except (socket.timeout, TimeoutError, ConnectionRefusedError, ConnectionResetError):
         pass
     return None
 
