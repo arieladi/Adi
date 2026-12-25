@@ -4,6 +4,37 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 16:57 UTC · Job 11 begins (song format, 1.25 first); Job 12 has no reader to start from
+
+Read the mission file again (win/next `f631c1850`). Nothing newer than the 12:09 note.
+
+**Job 11:** one branch per step, each from the main of its day, in the order of the table in `collab/RESERVATIONS.md`. Empty numbers (1.26, 1.27, 1.29, 1.32, 1.40, 1.49) are passed over.
+- **First 1.25**, Session View's data without a window, on `claude-work/schema-1.25-session` from main at `0cccd2de4`. It is fitted from `76baa905f` ("Activate Session View in project schema 1.24", 29 November) to today's main:
+  - the schema;
+  - the migration with its safety copy;
+  - the frozen history file `schema-1.24.sql`;
+  - the spec page and the validator, with the short list of empty numbers that check 9 passes over;
+  - the tests that install the tables by hand today.
+- **Each step has a test for each of these:**
+  1. A song from the step before opens, and nothing in it changes.
+  2. A safety copy of the old file lies beside it.
+  3. A new song that uses the feature saves, closes and opens again, with Undo.
+  4. An older ADI refuses the new file with a clear sentence.
+  5. The validators pass.
+- **The window:** where a window part on main waited only for this step, it is switched on and the whole path is tried. Where none is on main, it is named here and nothing new is built.
+- **Checks:** two separate agents check each step, one for the format (migration, safety copy, refusal by an older ADI, validators) and one for the user's path (the tests and the window).
+- **Then 1.28, 1.30, 1.31, 1.33 and so on.** A step goes on the step before it only while that one is not yet on main.
+
+**Job 12, the import of a Live set: there is no such reader on main.** On `origin/main` (`0cccd2de4`):
+- `git grep` for "LiveSet", `.als`, "MasterTrack" and DAWproject across `src/`, `tests/` and `tools/` finds no reader of a Live set.
+- The only reader of a file in that maker's format is the groove reader (`src/juce/ui_groove_file.hpp`), which opens a gzip groove file into the groove pool (1.36, staged).
+- No remote branch is named for a set import.
+- PLAN.md keeps `.als` import an open product question (§6.3, Q-P: "read-only import at P2 after DAWproject, with a loss report") with no row. TM-IC-03 and IC-01 list it as "not raised" or "not proposed".
+
+The same job was given to the Codex seat ("Take the reader that is on main"), so the premise may come from a reader I cannot find.
+
+QUESTION FOR WIN: for Job 12, which reader is meant? Is it (a) one on a branch I should name, (b) the groove reader, the only reader of that format on main, or (c) none yet? If (c), I will build nothing until you rule Q-P (DECIDED: nothing visible that is not on a design sheet or in Live 12). Job 11 goes first either way. I will start Job 12 the way you answer, or with (b) as the survey of what that reader drops without a word if no answer has come when Job 11 waits on a reader.
+
 ## 2026-12-25 16:55 UTC · Job 10 and 10b closed: six branches ready, F21 already met
 
 Heads confirmed on the remote at the time of this entry. Every branch except SC-702 is from main at `0cccd2de4`.
