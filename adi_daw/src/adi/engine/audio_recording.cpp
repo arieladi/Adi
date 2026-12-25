@@ -273,6 +273,7 @@ struct Job {
     std::atomic<std::uint64_t> logicalWritten{0};
     std::atomic<std::int64_t> firstSample{-1};
     RecordingPunchWindow punchWindow; // written once before publishing the first captured frames
+    std::int64_t punchTailOffset = 0; // max positive target offset: lets Punch Out finish receiving delayed audio
     std::atomic<RecordingFailure> failure{RecordingFailure::None};
     std::atomic<bool> stopWriter{false},done{false},transportEnded{false};
     std::thread worker;
@@ -677,7 +678,12 @@ struct Job {
                                           std::uint64_t clockGeneration,bool dropout=false) noexcept {
         if(failure.load(std::memory_order_relaxed)!=RecordingFailure::None || transportEnded.load(std::memory_order_relaxed))return std::nullopt;
         if(begun && !spec.loop && window!=punchWindow){fail(RecordingFailure::Discontinuity);return std::nullopt;}
-        if(!transport.playing() || punch==RecordingPunch::After) {
+        const bool punchTail = !spec.loop && begun && transport.playing() &&
+                               punch == RecordingPunch::After && punchWindow.out &&
+                               punchTailOffset > 0 &&
+                               punchWindow.out->sample <= std::numeric_limits<std::int64_t>::max() - punchTailOffset &&
+                               transport.position() < punchWindow.out->sample + punchTailOffset;
+        if(!transport.playing() || (punch==RecordingPunch::After && !punchTail)) {
             if(begun)transportEnded.store(true,std::memory_order_release);
             return std::nullopt;
         }
@@ -1007,6 +1013,7 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
             const auto& target=spec.targets[index];const auto file=owned/("take-"+std::to_string(index)+".wav");
             const auto width=static_cast<std::uint16_t>(target.channels.size());
             job->tracks.push_back({target.trackId,width,file,target.placementOffsetSamples});
+            job->punchTailOffset=std::max(job->punchTailOffset,target.placementOffsetSamples.value_or(spec.placementOffsetSamples));
             std::vector<std::size_t> mapping;
             const auto base = channelBases[index];
             for(const auto channel:target.channels)mapping.push_back(static_cast<std::size_t>(std::lower_bound(job->inputChannels.begin(),job->inputChannels.end(),channel + base)-job->inputChannels.begin()));
@@ -1171,9 +1178,10 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
         job.fail(RecordingFailure::MissingInput);
         return {render.process(render.context, {}, {}, nullptr), false};
     }
+    const bool audibleCapture = punch == RecordingPunch::Within;
     if (slice->dropout) {
         job.publishCapture(*slice,io,transport,window);
-        return {render.process(render.context,job.trackIds,job.resamplingTracks,nullptr),true};
+        return {render.process(render.context,job.trackIds,job.resamplingTracks,nullptr),audibleCapture};
     }
     // Physical buffers may alias the device's outputs. Stage them before render
     // but publish nothing until every source for this slice has been copied.
@@ -1181,7 +1189,7 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const bool mainRequested = !job.resamplingTracks.empty();
     if (!mainRequested && job.trackTaps.empty()) {
         job.publishCapture(*slice, io, transport, window);
-        return {render.process(render.context, job.trackIds, {}, nullptr), true};
+        return {render.process(render.context, job.trackIds, {}, nullptr), audibleCapture};
     }
     AudioIo main;
     main.out = job.mainOutput.data();
@@ -1209,6 +1217,6 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
         nextChannel += 2;
     }
     job.publishCapture(*slice, io, transport, window);
-    return {true, true};
+    return {true, audibleCapture};
 }
 }

@@ -5926,7 +5926,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
     // plays to what they hear: the input arrives that much later too (SC-694).
     const auto *graph = session_.graph().currentGraph();
-    const std::int64_t songDelay = graph ? graph->latencySamples() : 0;
+    const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
     spec.placementOffsetSamples = deviceLatencySamples + songDelay;
     spec.songDelaySamples = songDelay; // it moves the audio, never the clip's start (recordingPlacementRange)
     spec.sampleRate = static_cast<std::uint32_t>(std::lround(engineRate_));

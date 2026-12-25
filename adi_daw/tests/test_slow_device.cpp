@@ -289,6 +289,122 @@ void takeBesideSlowDevice(const fs::path &folder, std::int32_t frames) {
                       ") begins at bar 2 and leaves the clip that ends there whole: tick " +
                       std::to_string(plainTake.startTick));
     }
+    // SC-694 regression 1: with Options > Delay Compensation off, Main is not delayed by another
+    // track's slow device, so takes beside it must not be shifted early by that device's delay.
+    for (const bool resampling : {true, false}) {
+        const auto kind = std::string(resampling ? "Resampling" : "input");
+        const auto label = "T1 Delay Compensation off, " + kind + ", blocks of " + block;
+        auto doc = openSong(folder / ("dc-off-" + kind + "-" + block + ".adi"));
+        require(edit(*doc, "track.create", {{"id", kSlowTrack}, {"kind", "audio"}, {"name", "Slow"}}), label + ": track");
+        loadSlowDevice(*doc, kSlowTrack);
+        dropFile(*doc, clipFile, 5, 0);
+        if (resampling)
+            require(edit(*doc, "track.setInput", {{"id", 4}, {"input", "resampling"}}), label + ": resampling");
+        else
+            require(edit(*doc, "track.setMonitorMode", {{"id", 4}, {"mode", 0}}), label + ": monitor off");
+        require(edit(*doc, "track.setArm", {{"id", 4}, {"armed", true}}), label + ": arm");
+        require(doc->setDelayCompensation(false), label + ": delay compensation off");
+
+        device::DeviceCore driver;
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open");
+        const int inputs = resampling ? 0 : 1;
+        doc->setInputChannels(inputs);
+        require(doc->startRecording(kBarTicks, inputs, false, cable), label + ": start");
+        const auto blocks = (takeFrames + frames - 1) / frames;
+        std::vector<float> wire(static_cast<std::size_t>(blocks * frames + cable), 0.f);
+        std::vector<float> right(static_cast<std::size_t>(frames));
+        for (std::int64_t b = 0; b < blocks; ++b) {
+            if (auto *clips = doc->session().clips()) (void)clips->prime(std::chrono::seconds(5));
+            const auto at = static_cast<std::size_t>(b * frames);
+            const float *in[]{wire.data() + at};
+            float *out[]{wire.data() + at + cable, right.data()};
+            driver.process(out, 2, resampling ? nullptr : in, inputs, frames, engine::OutputChannelMap{3});
+        }
+        driver.close();
+        std::int64_t startTick = 0;
+        const auto dcOff = takeTransient(*doc, label, startTick);
+        check(dcOff == impulse,
+              label + ": take lies on the impulse without shifting early: " + std::to_string(dcOff) +
+                  " against " + std::to_string(impulse));
+    }
+    // SC-694 regression 2: Punch In + Punch Out beside a slow device keeps capturing through the
+    // latency tail while playback rolls past Punch Out, so a 1-bar punch reaches Punch Out intact
+    // and a 16th-note punch (shorter than 8,880 samples) still lands.
+    for (const bool resampling : {true, false}) {
+        const auto kind = std::string(resampling ? "Resampling" : "input");
+        const auto label = "T1 Punch In+Out, " + kind + ", blocks of " + block;
+        auto doc = openSong(folder / ("punch-1bar-" + kind + "-" + block + ".adi"));
+        require(edit(*doc, "track.create", {{"id", kSlowTrack}, {"kind", "audio"}, {"name", "Slow"}}), label + ": track");
+        loadSlowDevice(*doc, kSlowTrack);
+        dropFile(*doc, clipFile, 5, 0);
+        if (resampling)
+            require(edit(*doc, "track.setInput", {{"id", 4}, {"input", "resampling"}}), label + ": resampling");
+        else
+            require(edit(*doc, "track.setMonitorMode", {{"id", 4}, {"mode", 0}}), label + ": monitor off");
+        require(edit(*doc, "track.setArm", {{"id", 4}, {"armed", true}}), label + ": arm");
+        require(edit(*doc, "transport.setLoop", {{"on", false}, {"start", kBarTicks}, {"end", 2 * kBarTicks}}), label + ": brace");
+        require(edit(*doc, "transport.setPunch", {{"in", true}, {"out", true}}), label + ": punch");
+        device::DeviceCore driver;
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open");
+        const int inputs = resampling ? 0 : 1;
+        doc->setInputChannels(inputs);
+        require(doc->startRecording(0, inputs, false, cable), label + ": start");
+        const auto punchRoll = 2 * kBar + kBar / 2;
+        const auto blocks = (punchRoll + frames - 1) / frames;
+        std::vector<float> wire(static_cast<std::size_t>(blocks * frames + cable), 0.f);
+        std::vector<float> right(static_cast<std::size_t>(frames));
+        for (std::int64_t b = 0; b < blocks; ++b) {
+            if (auto *clips = doc->session().clips()) (void)clips->prime(std::chrono::seconds(5));
+            const auto at = static_cast<std::size_t>(b * frames);
+            const float *in[]{wire.data() + at};
+            float *out[]{wire.data() + at + cable, right.data()};
+            driver.process(out, 2, resampling ? nullptr : in, inputs, frames, engine::OutputChannelMap{3});
+        }
+        driver.close();
+        std::int64_t startTick = 0;
+        const auto punched = takeTransient(*doc, label, startTick);
+        const auto lenTicks = doc->store().db().execAndGet("SELECT length_ticks FROM clips WHERE track_id=4").getInt64();
+        check(punched == impulse && startTick == kBarTicks && lenTicks == kBarTicks,
+              label + ": 1-bar punch keeps full span and exact timing (transient=" + std::to_string(punched) +
+                  ", start=" + std::to_string(startTick) + ", len=" + std::to_string(lenTicks) + ")");
+    }
+    {
+        const auto label = "T1 short 16th-note Punch In+Out, Resampling, blocks of " + block;
+        const auto shortEnd = kBarTicks + textproj::kPPQ / 4; // 6,000 samples < kSlow (8,880)
+        auto doc = openSong(folder / ("punch-16th-" + block + ".adi"));
+        require(edit(*doc, "track.create", {{"id", kSlowTrack}, {"kind", "audio"}, {"name", "Slow"}}), label + ": track");
+        loadSlowDevice(*doc, kSlowTrack);
+        dropFile(*doc, clipFile, 5, 0);
+        require(edit(*doc, "track.setInput", {{"id", 4}, {"input", "resampling"}}), label + ": resampling");
+        require(edit(*doc, "track.setArm", {{"id", 4}, {"armed", true}}), label + ": arm");
+        require(edit(*doc, "transport.setLoop", {{"on", false}, {"start", kBarTicks}, {"end", shortEnd}}), label + ": brace");
+        require(edit(*doc, "transport.setPunch", {{"in", true}, {"out", true}}), label + ": punch");
+        device::DeviceCore driver;
+        require(driver.open(*doc, kRate, frames, frames).opened, label + ": open");
+        doc->setInputChannels(0);
+        require(doc->startRecording(0, 0, false, cable), label + ": start");
+        const auto shortRoll = kBar + kBeat;
+        const auto blocks = (shortRoll + frames - 1) / frames;
+        std::vector<float> left(static_cast<std::size_t>(frames)), right(static_cast<std::size_t>(frames));
+        for (std::int64_t b = 0; b < blocks; ++b) {
+            if (auto *clips = doc->session().clips()) (void)clips->prime(std::chrono::seconds(5));
+            float *out[]{left.data(), right.data()};
+            driver.process(out, 2, nullptr, 0, frames, engine::OutputChannelMap{3});
+        }
+        driver.close();
+        const bool settled = doc->settleRecording();
+        const auto landed = doc->takeLanded();
+        const bool ok = settled && landed && landed->ok && landed->clips.size() == 1;
+        std::int64_t pos = -1, len = -1;
+        if (ok) {
+            SQLite::Statement row(doc->store().db(), "SELECT pos_ticks,length_ticks FROM clips WHERE id=?");
+            row.bind(1, landed->clips.front());
+            if (row.executeStep()) { pos = row.getColumn(0).getInt64(); len = row.getColumn(1).getInt64(); }
+        }
+        check(ok && pos == kBarTicks && len == textproj::kPPQ / 4,
+              label + ": 16th-note punch lands whole beside slow device (ok=" + std::to_string(ok) +
+                  ", pos=" + std::to_string(pos) + ", len=" + std::to_string(len) + ")");
+    }
 }
 
 // The window's Play (transport.play, then Locate and Play through the mailbox), and `frames` of Main
