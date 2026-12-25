@@ -37,6 +37,7 @@
 #include "adi/ui/track_edits.hpp"
 #include "adi/store.hpp"
 #include "adi/controller_lanes.hpp"
+#include "adi/edit_rows.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
@@ -100,6 +101,28 @@ bool changesRecordingWindow(const std::vector<OpRequest> &ops) {
     return std::any_of(ops.begin(), ops.end(), [](const OpRequest &op) {
         return op.opType == "arranger.setLoopRange" || op.opType == "transport.setLoopEnabled" ||
                op.opType == "transport.setPunch";
+    });
+}
+// SC-692: Insert Silence, Delete Time and a time-selection move with Link Loop to Selection on carry
+// the loop window inside the arrangement edit: the brace's row, or the Loop switch Delete Time turns
+// off. An edit that leaves the window as it is stays allowed.
+bool editMovesRecordingWindow(const std::vector<OpRequest> &ops, const TransportSettings &transport) {
+    return std::any_of(ops.begin(), ops.end(), [&](const OpRequest &op) {
+        if (op.opType == "transport.setLoopEnabled")
+            return op.payload.value("on", transport.loopEnabled) != transport.loopEnabled;
+        if (op.opType == "arranger.setLoopRange" || op.opType == "transport.setPunch")
+            return true;
+        if (op.opType != "arranger.splice")
+            return false;
+        if (op.payload.contains("loop"))
+            return true;
+        const auto changes = op.payload.find("changes");
+        return changes != op.payload.end() && changes->is_array() &&
+               std::any_of(changes->begin(), changes->end(), [](const Payload &change) {
+                   return change.value("table", std::string{}) == "extensions" &&
+                          (arranger_loop::isLoopRow(change.value("before", Payload{})) ||
+                           arranger_loop::isLoopRow(change.value("after", Payload{})));
+               });
     });
 }
 constexpr int kRecentProjectLimit = 12;
@@ -3951,6 +3974,12 @@ bool AdiRootComponent::commitEdit(clip_edit::PreparedEdit prepared, std::optiona
         return fail(prepared.error.empty() ? "The edit could not be prepared." : prepared.error);
     if (prepared.requests.empty())
         return true;
+    if (isRecording()) {
+        if (const auto current = view_.current();
+            current && (editMovesRecordingWindow(prepared.requests, current->transport) ||
+                        (appended && editMovesRecordingWindow({*appended}, current->transport))))
+            return fail(kRecordingLoopMessage);
+    }
     prepared.requests.front().selBefore = session_.advisory();
     return edited(submitter_.commitPrepared(
         std::move(prepared),

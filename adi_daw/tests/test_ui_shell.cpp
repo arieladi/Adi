@@ -41446,6 +41446,157 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     }
     document->release();
 }
+// SC-692: Insert Silence, Delete Time and a time-selection move with Link Loop to Selection on carry
+// the loop brace in the arrangement edit itself. While a take runs, an edit that would move the brace
+// is refused whole, with the sentence SC-683 uses, and the take goes on.
+void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings &settings,
+                                    const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "take-keeps-brace.adi", true, {}, error);
+    check(document != nullptr, "SC-692: a project to record in while editing time");
+    if (!document)
+        return;
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "take-keeps-brace");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.readRecordStates = [&] { return document->recordStates(); };
+    root.startRecording = [&](std::int64_t insertTick, bool playing, bool overdub) {
+        const bool ok = document->startRecording(insertTick, 2, playing, 0, {}, audio::WavFormat::Float32, overdub);
+        if (!ok)
+            root.say(document->error());
+        return ok;
+    };
+    root.stopRecording = [&] { document->stopRecording(); };
+    root.recording = [&] { return document->recording(); };
+    root.landingRecording = [&] { return document->landingTake(); };
+    root.setSize(1440, 900);
+    const auto bar = textproj::kWhole;
+    auto &geo = root.arrangement.geometry;
+    auto &canvas = root.arrangement.canvas;
+    geo.scale = 24.;
+    geo.grid.snap = geo.grid.fixed = true;
+    geo.grid.fixedQuarters = 4.;
+    for (std::int64_t id = 2; id <= 5; ++id)
+        geo.resizeTrack(id, 48);
+    std::int64_t now = 0;
+    const auto frame = [&] {
+        document->tick(++now);
+        root.setRecordStates(document->recordStates());
+        root.frame();
+    };
+    std::array<float, 64> left{}, right{}, outL{}, outR{};
+    left.fill(.25f);
+    const float *inputs[]{left.data(), right.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 2;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto block = [&] {
+        document->process(io);
+        io.streamTimeSamples += io.frames;
+    };
+    // A MIDI clip on 2 MIDI in the third bar, and the brace on it: with Link Loop to Selection on, a time
+    // selection over the clip on 1 MIDI and 2 MIDI moves the brace to it before the take. A second clip
+    // lies in the seventh bar, after the brace.
+    constexpr std::int64_t clipId = 9001, laterId = 9002;
+    check(root.submitEdit("clip.create", {{"id", clipId}, {"track", 3}, {"kind", "midi"}, {"pos", 2 * bar}, {"length", bar}},
+                          "Create Clip") &&
+              root.submitEdit("clip.create",
+                              {{"id", laterId}, {"track", 3}, {"kind", "midi"}, {"pos", 6 * bar}, {"length", bar}},
+                              "Create Clip"),
+          "SC-692: MIDI clips in the third and the seventh bar");
+    check(root.armTrack(4, false) && root.armTrack(2, true), "SC-692: arm 3 Audio and 1 MIDI");
+    root.mark(DirtySet::All);
+    frame();
+    const auto wasLinked = commands.linkLoopToSelection();
+    std::string refusal;
+    check(settings.set("editing.linkLoopToSelection", true, {}, refusal), "SC-692: Link Loop to Selection on");
+    commands.reload();
+    const auto x = [&](std::int64_t tick) { return static_cast<float>(geo.x(tick)); };
+    const auto selectTime = [&](std::int64_t from, std::int64_t to) {
+        const juce::Point<float> a{x(from) + 1.f, static_cast<float>(laneTop(root, 2) + 30)};
+        const juce::Point<float> b{x(to) - 1.f, static_cast<float>(laneTop(root, 3) + 30)};
+        canvas.mouseDown(pressAt(canvas, a));
+        canvas.mouseDrag(dragAt(canvas, a, b));
+        canvas.mouseUp(dragAt(canvas, a, b));
+        frame();
+        return geo.selection.clip == 0 && std::min(geo.selection.start, geo.selection.end) == from &&
+               std::max(geo.selection.start, geo.selection.end) == to &&
+               geo.selectedTracks(root.reader()) == std::vector<std::int64_t>{2, 3};
+    };
+    check(selectTime(2 * bar, 3 * bar), "SC-692: a time selection over the clip on two MIDI tracks");
+    const auto brace = [&] {
+        const auto &t = root.current()->transport;
+        return std::tuple{t.loopEnabled, t.loopStartTicks, t.loopEndTicks};
+    };
+    const auto kept = brace();
+    check(std::get<1>(kept) == 2 * bar && std::get<2>(kept) == 3 * bar, "SC-692: the brace follows the selection");
+    const auto clipAt = [&](std::int64_t id) {
+        for (const auto &clip : root.reader().findTrack(3)->clips)
+            if (clip && clip->id == id)
+                return clip->posTicks;
+        return std::int64_t{-1};
+    };
+    // The take: Record from stopped, 3 Audio and 1 MIDI armed before the selection is made.
+    check(root.command(AppCommands::ArrangementRecord) && document->recording(), "SC-692: Record records");
+    for (int b = 0; b < 8; ++b)
+        block();
+    frame();
+    const auto refused = [&](const char *what, auto &&press) {
+        const auto history = document->ops().nextUndo();
+        root.say({});
+        press();
+        for (int b = 0; b < 4; ++b)
+            block();
+        frame();
+        const auto after = document->ops().nextUndo();
+        check(brace() == kept && clipAt(clipId) == 2 * bar && clipAt(laterId) == 6 * bar && history && after && history->txnId == after->txnId,
+              (std::string("SC-692: ") + what + " changes nothing while a take runs").c_str());
+        check(root.error() == "Loop, Punch and the loop brace can be changed after the current take finishes.",
+              (std::string("SC-692: ") + what + " says why in one sentence").c_str());
+        check(document->recording(), (std::string("SC-692: the take goes on after ") + what).c_str());
+    };
+    check(geo.selection.clip == 0 && std::min(geo.selection.start, geo.selection.end) == 2 * bar,
+          "SC-692: the time selection stays while the take runs");
+    // The selection's material dragged by the clip's title, two bars on: the linked brace would follow.
+    refused("moving the time selection with the brace linked", [&] {
+        const juce::Point<float> title{x(2 * bar) + 6.f, static_cast<float>(laneTop(root, 3) + 5)};
+        const juce::Point<float> drop{x(4 * bar) + 6.f, title.y};
+        canvas.mouseDown(pressAt(canvas, title));
+        canvas.mouseDrag(dragAt(canvas, title, drop));
+        canvas.mouseUp(dragAt(canvas, title, drop));
+    });
+    check(std::min(geo.selection.start, geo.selection.end) == 2 * bar, "SC-692: the refused move keeps the selection");
+    check(settings.set("editing.linkLoopToSelection", false, {}, refusal), "SC-692: Link Loop to Selection off");
+    commands.reload();
+    // The bar before the brace: deleting it pulls the brace back, inserting it pushes the brace on.
+    check(selectTime(bar, 2 * bar), "SC-692: a time selection in the bar before the brace");
+    refused("Delete Time", [&] { root.command(AppCommands::DeleteTime); });
+    refused("Insert Silence", [&] { root.command(AppCommands::InsertSilence); });
+    // After the brace the loop window stays: the edit goes in and the take goes on.
+    check(selectTime(5 * bar, 6 * bar), "SC-692: a time selection after the brace");
+    const auto before = document->ops().nextUndo();
+    root.say({});
+    check(root.command(AppCommands::InsertSilence) && root.error().empty(), "SC-692: Insert Silence after the brace");
+    for (int b = 0; b < 4; ++b)
+        block();
+    frame();
+    const auto inserted = document->ops().nextUndo();
+    check(brace() == kept && clipAt(laterId) == 7 * bar && before && inserted && before->txnId != inserted->txnId &&
+              document->recording(),
+          "SC-692: an edit that leaves the loop window is not refused, and the take goes on");
+    check(root.command(AppCommands::Stop), "SC-692: stop the take");
+    block();
+    check(document->settleRecording() && !document->recording(), "SC-692: the take settles");
+    (void)document->takeLanded();
+    settings.set("editing.linkLoopToSelection", wasLinked, {}, refusal);
+    commands.reload();
+    document->release();
+}
 void captureMidiButton(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "capture-midi-button.adi", true, {}, error);
@@ -54226,6 +54377,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--take-time-edits-only") {
+        takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
+        std::printf("%d checks, %d failures (time edits during a take)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-crop-only") {
         cropArrangementAudio(commands, temp.path());
         std::printf("%d checks, %d failures (audio crop)\n", checks, failures);
@@ -58958,6 +59114,7 @@ int main(int argc, char **argv) {
     trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
     trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
     trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });
+    trace("takeKeepsBraceThroughTimeEdits", [&] { takeKeepsBraceThroughTimeEdits(commands, settings, temp.path()); });
     trace("recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });
     trace("captureMidiButton", [&] { captureMidiButton(commands, temp.path()); });
     trace("midiTakePreview", [&] { midiTakePreview(commands, temp.path()); });
