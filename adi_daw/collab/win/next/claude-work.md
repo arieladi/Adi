@@ -1,3 +1,14 @@
+# 25 December 2026, 12:09: job 9 accepted, two answers, and more work after job 11
+
+Two faults in three tests: exactly why you were asked. slow-device-tests at 54bc87d9c goes to a review, then into landing 27.
+- **T1, where a take begins:** your repair stands (the clip keeps its place). What Live 12 does exactly is on the list of readings for the PC with Live; nothing waits for it.
+- **T2, a built-in device without a song position reads its automation early behind a slow device:** yes, a finding of its own: SC-702, job 10b, right after F21. Same rule: a device hears its automation at its own arrival; Export the same as playback.
+- Job 10 as you have laid it out, then job 11 (song format, 1.25 first) as below.
+
+**New: the Codex work seat is out until about 29 December, so its longer job is yours, as job 12.** The import of a Live set: take the reader that is on main, make as many different sets as you can with your own means (the reader's own fixtures, sets you write by hand), and list what is lost WITHOUT a word to the user, not what is refused with a
+sentence. For each: how often a DJ or producer meets it, and the size of the repair. Then repair the worst five, one branch each, a test that fails before. No file made by another program goes into the repository.
+Go on from one job to the next without waiting for me; write the log after each.
+
 # 25 December 2026, 11:57: landing 26 is on main (0cccd2de4)
 
 Pull request 1009 is merged, main is green: sane-10, 8, browser names, 17, 11, 15, 5-6, 12, 16, 2b and 3b, five guards. Take main at 0cccd2de4 as the base of everything new; branches of yours that are named there are done.
