@@ -18,6 +18,7 @@ class ClipViewPanel;
 class AudioEnvelopeEditor final : public juce::Component {
 public:
     explicit AudioEnvelopeEditor(ClipViewPanel&);
+    ~AudioEnvelopeEditor() override;
     void sync();
     bool choose(clip_mod::Lane);
     bool toggleLink();
@@ -29,8 +30,13 @@ public:
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
     bool keyPressed(const juce::KeyPress&) override;
-    void focusLost(FocusChangeType) override;
 private:
+    // Hears every mouse-down in the application, also one that takes no keyboard focus.
+    struct ClickElsewhere final : juce::MouseListener {
+        explicit ClickElsewhere(AudioEnvelopeEditor& owner) : editor(owner) {}
+        void mouseDown(const juce::MouseEvent&) override;
+        AudioEnvelopeEditor& editor;
+    };
     ClipViewPanel& panel_;
     clip_mod::Lane lane_=clip_mod::Gain;
     clip_mod::Envelope data_;
@@ -40,6 +46,7 @@ private:
     std::optional<std::size_t> selected_;
     std::int64_t clip_=0, extent_=1;
     bool dragging_=false;
+    ClickElsewhere elsewhere_;
     bool commit();
     void changeRegion(std::size_t);
     juce::Point<float> position(const AutomationPoint&) const noexcept;

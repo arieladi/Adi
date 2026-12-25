@@ -11801,12 +11801,14 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
                                       juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
         check(mappings->findCommandForKeyPress(remapped) == 0, "SC-682: a free key for Delete");
         mappings->addKeyPress(AppCommands::DeleteTrack, remapped);
+        // SC-698: the drawn breakpoint is chosen, so the remapped key removes it, as Delete does.
         clickThroughPeer(peer, envelopes, spot);
         root.frame();
-        check(envelopes.hasKeyboardFocus(true) && points() == 1 && press(remapped) && points() == 1,
-              "SC-682: the remapped Delete key after drawing a breakpoint leaves the open clip");
-        clickThroughPeer(peer, envelopes, spot, juce::ModifierKeys::rightButtonModifier);
+        check(envelopes.hasKeyboardFocus(true) && points() == 1, "SC-682: a click draws the breakpoint once more");
+        peer.getPeer()->handleKeyPress(remapped);
         root.frame();
+        check(clipKept() && points() == 0,
+              "SC-698: the remapped Delete key after drawing a breakpoint removes it and leaves the open clip");
         check(clipKept() && points() == 0 && press(remapped),
               "SC-682: the remapped Delete key with no breakpoint chosen leaves the open clip");
         mappings->removeKeyPress(remapped);
@@ -12024,6 +12026,33 @@ void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem:
     check(!envelopes.hasKeyboardFocus(true) && panel.clip() == id && envelopes.isShowing(),
           "SC-698: a click on the Arrangement takes the keyboard and keeps the clip shown");
     check(chosenPixels() == 0, "SC-698: after a click on the Arrangement the breakpoint is not drawn as chosen");
+    // A click on the Clip View's own title, or on its clip switch, takes no keyboard focus, so the
+    // editor keeps the keyboard. It is still a click elsewhere.
+    const auto title = panel.titleArea().getCentre();
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    clickThroughPeer(peer, panel, title);
+    runFrames();
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    check(panel.getComponentAt(title) == &panel && envelopes.hasKeyboardFocus(true) && points().size() == 2 &&
+              seq() == head,
+          "SC-698: after a click on the Clip View's title, Delete removes nothing");
+    const auto activator = panel.activatorArea().getCentre();
+    const auto clipMuted = [&] { return panel.details() != nullptr && panel.details()->muted; };
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    clickThroughPeer(peer, panel, activator);
+    runFrames();
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    check(clipMuted() && envelopes.hasKeyboardFocus(true) && points().size() == 2 && seq() == head,
+          "SC-698: after a click on the clip switch, Delete removes nothing");
+    clickThroughPeer(peer, panel, activator);
+    runFrames();
+    check(!clipMuted(), "SC-698: a second click on the clip switch turns the clip on again");
     // A copy of the clip has breakpoints with the same numbers. A breakpoint chosen in one clip is not
     // chosen in the other when the Clip View shows it.
     const auto *before = document->view().current()->findTrack(4);
@@ -12055,6 +12084,48 @@ void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem:
     runFrames();
     check(panel.clip() == copy && envelopes.hasKeyboardFocus(true) && copied().size() == 2 && seq() == head,
           "SC-698: after the Clip View shows the copy, Delete removes nothing there");
+    // When the warp mode takes away the chosen breakpoint's lane, the editor shows Gain and lets go,
+    // also where a Gain breakpoint has the same number. Here Undo, a key, brings back Re-Pitch, so
+    // no click comes between the choice and Delete.
+    int rePitch = 0, beforeRePitch = 0;
+    const auto modes = panel.warpModeMenu();
+    for (juce::PopupMenu::MenuItemIterator item(modes); item.next();) {
+        if (item.getItem().text == "Re-Pitch")
+            rePitch = item.getItem().itemID;
+        if (item.getItem().isTicked)
+            beforeRePitch = item.getItem().itemID;
+    }
+    const auto copyPitched = [&] {
+        return clip_mod::read(document->store().db(), copy)[copy][clip_mod::Transpose].points;
+    };
+    check(rePitch > 0 && beforeRePitch > 0 && beforeRePitch != rePitch && envelopes.choose(clip_mod::Transpose),
+          "SC-698: the copy offers Transposition");
+    clickThroughPeer(peer, envelopes, first);
+    runFrames();
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    check(copyPitched().size() == 2 && has(copyPitched(), keep), "SC-698: the copy has two Transposition breakpoints");
+    check(panel.chooseWarpMode(rePitch), "SC-698: Re-Pitch for the copy");
+    runFrames();
+    check(panel.chooseWarpMode(beforeRePitch), "SC-698: the warp mode back from Re-Pitch");
+    runFrames();
+    check(envelopes.choose(clip_mod::Transpose), "SC-698: Transposition again");
+    clickThroughPeer(peer, envelopes, second);
+    runFrames();
+    const auto rePitched = [&] {
+        return panel.node() != nullptr && panel.node()->audio && panel.node()->audio->warpMode == "re-pitch";
+    };
+    for (int tries = 0; tries < 3 && !rePitched(); ++tries) {
+        peer.getPeer()->handleKeyPress(juce::KeyPress('z', juce::ModifierKeys::commandModifier, 0));
+        runFrames();
+    }
+    head = seq();
+    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
+    runFrames();
+    now = copied();
+    check(rePitched() && envelopes.hasKeyboardFocus(true) && copyPitched().size() == 2 && now.size() == 2 &&
+              has(now, keep) && seq() == head,
+          "SC-698: after Undo brings back Re-Pitch, Delete removes no Gain breakpoint");
     envelopes.choose(clip_mod::Gain);
     panel.showEnvelopes(false);
     settings.set("record.shortSampleMode", previousMode, {}, error);
