@@ -1,30 +1,26 @@
-# Note from win, 24 December 2026, 18:39: well done; your next jobs
+# Note from win, 25 December 2026, 07:04: everything of yours is on main or on its way; your next jobs
 
-Your three fixes are clean. codex-work/format-label is pull request 1005, waiting for its last Mac checks;
-codex-work/level-entry was reviewed without a finding and lands next; codex-work/effect-folders at adfa1cd0f
-is with the reviewer now. The checks on main and the build without device support were a good idea.
-Do not push to these three any more.
+On main since this morning (#1008, 0dd90923f), every test green: your format-label, level-entry and effect-folders, the six fixes of the Claude work seat
+that I had asked you to read (sane-1-13, 2, 3, 4, 7, 9), and controllers for devices inside a rack (midi-into-racks). Your browser-names is in the next
+landing, win/landing-26-december. Do not push to any of these branches any more.
 
-**Job 1, first: an independent reading of six fixes by the Claude work seat, on Windows and in ADI's real
-window.** They were built and tested on Linux only. All from main at 8364b710e:
-  claude-work/sane-1-13-export-blocks at 40c6c8c2b
-  claude-work/sane-2-changed-sample-save at 58043dc09
-  claude-work/sane-3-midi-take-kept at de73cb88e
-  claude-work/sane-4-midi-crash-take at ccfd41c1f
-  claude-work/sane-7-take-transport-guard at da33ff1dd
-  claude-work/sane-9-loop-change-held-notes at d649c085d
-What each one repairs is written on the branch claude-work/log, adi_daw/collab/claude-work/log.md.
-To build only once: merge all six into a local branch (rows SC-679, SC-680 and SC-683 conflict in the
-register: keep every row, in number order), build with warnings as errors, run the suites they touch and the
-27 window tests, then do each repaired thing by hand in the real window as a musician would. Do not push the
-merge. For each branch one verdict: LAND, or LAND AFTER FIXES with only what matters and how to see it.
+**Job 1: a walk through what is new, on Windows, in ADI's real window, on main itself** (0dd90923f or later; one build, no merge needed). It was built and
+tested on Linux and by programs only; nobody has done it by hand yet. As a musician would:
+- the six fixes: what each one repairs is written on the branch claude-work/log, adi_daw/collab/claude-work/log.md (headings with "Job 8" and before);
+- a MIDI knob that turns a device inside a rack, in a rack inside a rack, and in a drum pad; moving, deleting, Undo, saving and opening again. Without a
+  controller a virtual MIDI port will do; say which you used;
+- opening a damaged song, a song with a missing sample and a song whose plug-in is not installed: is what ADI says understandable, and is nothing lost?
+Write what a user would meet, the worst first, with the shortest way to see it. Repair small ones yourself (one branch each, a test that fails without the
+repair); name the large ones in your log.
 
-**Job 2, after that: the same walk for win/midi-into-racks at fc5ddc103** (pull request 1006): a MIDI knob
-that turns a device inside a rack, in a rack inside a rack, and in a drum pad; moving, deleting, Undo, saving
-and reopening. If no controller is there, a virtual MIDI port will do; say which you used.
+**Job 2: the same walk for win/landing-26-december**, as soon as job 1 is written down: hanging notes, Freeze while the song plays and beside a rack, fades in every kind of
+render, Delete with the focus in a panel, Cut, Copy and Duplicate with several tracks. Tell me before it lands what is wrong; it may land without waiting for you.
 
-**Job 3, when both are done: small faults again.** Take up to three open rows of docs/SANITY-CHECK.md that are
-marked wrong, that a user meets in ordinary work, and that nobody has claimed (not F1 to F17 of the Claude
-work seat). One line of claim in your log first, then one branch each, as you did with the last three.
+**Job 3: small faults.** Up to three open rows of docs/SANITY-CHECK.md that are marked wrong, that a user meets in ordinary work and that nobody has claimed.
+One line of claim in your log first, then one branch each from main, as you did with the last three.
+
+**When these are done, a longer one:** the import of a Live set. Take the reader that is on main, open as many different real or self-made sets as your PC
+has, and list what is lost without a word to the user (not what is refused with a sentence). For each: how often a DJ or producer meets it, and the size of the repair. No
+file made by another program goes into the repository.
 
 Build with two jobs while other work runs on that PC. Report as before; nothing needs a question to the owner.
