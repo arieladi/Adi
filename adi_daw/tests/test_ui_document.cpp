@@ -10608,6 +10608,111 @@ void shownNameRefusals(const std::filesystem::path &dir) {
     doc->release();
 }
 
+// SC-700 (the lead's ruling of 25 December on F15): an arm that only follows the selection never refuses.
+// Auto-arm on select "All" arms the selected audio track through the call the window makes
+// (Session::setSelectionArmedTrack, ui_main.cpp). The Export page's check, the export, both bounces and
+// Freeze go on; the frozen track is not armed again. An arm set with the button still refuses.
+void selectionArmRenders(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "selection-arm.adi", true, {}, error);
+    check(doc != nullptr, "SC-700: a new song");
+    if (!doc)
+        return;
+    constexpr std::int64_t voice = 4, guitar = 5;
+    auto &db = doc->store().db();
+    const auto wav = dir / "selection-arm-loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto edit = [&](std::string type, Payload payload) {
+        OpRequest request;
+        request.opType = std::move(type);
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok && doc->synchronise();
+    };
+    bool placed = true;
+    for (const auto track : {voice, guitar}) {
+        ui::AudioImport import;
+        placed = placed && doc->prepareImport(media::pathUtf8(wav), 1, import);
+        if (!placed)
+            break;
+        auto drop = ui::dropAudio(*doc->view().current(), track, 0, "Loud", import);
+        auto monitor = ui::setMonitor(doc->view().current()->tracks, doc->recordStates(), track, {track},
+                                      ui::Monitor::Auto);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise() &&
+                 edit("track.rename", {{"id", track}, {"name", track == voice ? "Voice" : "Guitar"}}) &&
+                 edit("track.setInput", {{"id", track}, {"input", "ext:mono:1"}}) && monitor.refusal.empty() &&
+                 doc->ops().submit(std::move(monitor.ops)).ok && doc->synchronise();
+    }
+    placed = placed && doc->session().setSelectionArmedTrack(voice) && doc->recordStates().at(voice).armed &&
+             !doc->recordStates().at(guitar).armed &&
+             db.execAndGet("SELECT count(*) FROM tracks WHERE record_armed=1").getInt() == 0;
+    check(placed, "SC-700: Voice and Guitar on Monitor Auto with a clip; Voice armed only by its selection");
+    if (!placed)
+        return;
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    // The Export page asks this of the playing session before it starts (ui_main.cpp, the Simple page
+    // with the whole song, the advanced side with each track alone).
+    const std::array<render::Source, 1> wholeSong{render::Source{}};
+    const std::array<render::Source, 1> voiceAlone{render::Source{voice, engine::OfflineTap::PostFader}};
+    const auto songCheck = render::offlineAdmissionError(doc->session(), wholeSong);
+    const auto trackCheck = render::offlineAdmissionError(doc->session(), voiceAlone);
+    check(songCheck.empty() && trackCheck.empty(),
+          ("SC-700: the Export page does not refuse Voice, armed by its selection: " + songCheck + trackCheck).c_str());
+    const auto exported = exportThroughPage(*doc, dir, "selection arm export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "selection arm export.wav"),
+          ("SC-700: Export goes on with Voice armed by its selection: " + exported.error).c_str());
+    const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+    const bool bouncing = doc->bounceSelection({{voice}, {1, 0}, {1, 500000000}}, {});
+    const auto bounced = bouncing ? finish() : doc->error();
+    check(bouncing && bounced == "Bounce to New Track complete." &&
+              db.execAndGet("SELECT count(*) FROM tracks").getInt() == tracks + 1,
+          ("SC-700: Bounce to New Track goes on with Voice armed by its selection: " + bounced).c_str());
+    const bool inPlace = doc->bounceTrackInPlace(voice);
+    const auto placedBounce = inPlace ? finish() : doc->error();
+    check(inPlace && placedBounce == "Bounce Track in Place complete." && doc->recordStates().at(voice).armed,
+          ("SC-700: Bounce Track in Place goes on, and Voice stays armed by its selection: " + placedBounce).c_str());
+    const bool freezing = doc->freezeTrack(voice);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
+          ("SC-700: Freeze goes on with Voice armed by its selection: " + frozen).c_str());
+    doc->tick(++now);
+    check(!doc->recordStates().at(voice).armed && db.execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 0,
+          "SC-700: the frozen Voice, still selected, is not armed again");
+
+    // An arm set with the Arm button still refuses, with the sentence SC-691 gives.
+    auto arm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), guitar, {guitar}, true, false);
+    check(arm.refusal.empty() && doc->ops().submit(std::move(arm.ops)).ok && doc->synchronise() &&
+              doc->recordStates().at(guitar).armed,
+          "SC-700: the Arm button arms Guitar");
+    const auto names = [](const std::string &message) {
+        return message.find("Guitar monitors live audio input.") != std::string::npos &&
+               message.find("Voice") == std::string::npos;
+    };
+    check(names(render::offlineAdmissionError(doc->session(), wholeSong)),
+          "SC-700: the Export page refuses Guitar, armed with the button");
+    const auto refused = exportThroughPage(*doc, dir, "selection arm button export");
+    check(refused.state != render::JobState::Completed && names(refused.error),
+          ("SC-700: Export refuses Guitar, armed with the button: " + refused.error).c_str());
+    const bool freezingGuitar = doc->freezeTrack(guitar);
+    const auto frozenGuitar = freezingGuitar ? finish() : doc->error();
+    check(names(frozenGuitar) && db.execAndGet("SELECT frozen FROM tracks WHERE id=5").getInt() == 0,
+          ("SC-700: Freeze refuses Guitar, armed with the button: " + frozenGuitar).c_str());
+    doc->release();
+}
+
+
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
     {
@@ -12997,6 +13102,7 @@ int main(int argc, char **argv) {
         drumRackBounce(directory.path());
         shownArmRenders(directory.path());
         shownNameRefusals(directory.path());
+        selectionArmRenders(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -13234,6 +13340,7 @@ int main(int argc, char **argv) {
         drumRackBounce(exportBlocksDir.path());
         shownArmRenders(exportBlocksDir.path());
         shownNameRefusals(exportBlocksDir.path());
+        selectionArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

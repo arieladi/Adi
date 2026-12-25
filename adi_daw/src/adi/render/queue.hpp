@@ -46,7 +46,8 @@ using ShownNames = std::map<std::int64_t, std::string>;
 [[nodiscard]] std::string offlineAdmissionError(const rows::Model&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground,
                                                  const ShownArm& armed = {}, const ShownNames& shown = {});
-// The same check with each track armed as the session shows it on the Arm button (Session::recordArmed).
+// The same check with each track armed as the session shows it on the Arm button (Session::buttonArmed).
+// An arm that only follows the selection (Auto-arm on select) never refuses (SC-700).
 [[nodiscard]] std::string offlineAdmissionError(const engine::Session&, std::span<const Source>,
                                                  OfflineAdmission = OfflineAdmission::Foreground,
                                                  const ShownNames& shown = {});

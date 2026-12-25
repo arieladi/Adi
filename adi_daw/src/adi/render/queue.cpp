@@ -622,7 +622,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
 std::string offlineAdmissionError(const engine::Session& session, std::span<const Source> sources,
                                   OfflineAdmission admission, const ShownNames& shown) {
     return offlineAdmissionError(session.model(), sources, admission,
-                                 [&session](const rows::Track& track) { return session.recordArmed(track); }, shown);
+                                 [&session](const rows::Track& track) { return session.buttonArmed(track); }, shown);
 }
 
 std::vector<std::string> unavailableForExport(const engine::Session& session, std::span<const Source> sources) {
