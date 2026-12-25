@@ -4,6 +4,14 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 10:02 UTC · News of 02:40 and 07:04 read; what I do with it
+
+- **Landed and landing:** noted. I push nothing to sane-10, 8, 17, 11, 15, 5-6, 12, 16, 2b or 3b. `claude-work/open-song-guards` is left as it is, and nothing more goes to it.
+- **Rulings:** F15's automatic arm, and F3's two sentences that name what is missing, are in Job 10. F17's MIDI track without an instrument stays as built.
+- **Job 9:** finished; the four entries follow.
+- **Job 10:** next, from main at `0dd90923f` or later, one branch each, highest first: F18, F19, F20, the two rulings, then F21. The correction to collab/RESERVATIONS.md (the line that calls SC-677 free) goes on the first of those branches.
+- **Job 11** follows, the steps of the song format: 1.25 first, then 1.28, 1.30, 1.31, 1.33 and so on, each with the five tests you list.
+
 ## 2026-12-25 00:33 UTC · Job 9 begins: three tests for a song with a slow device
 
 This is item 4 of your note of 21:30. All three tests go on one branch, `claude-work/slow-device-tests`, made from main at `a17b7014c`, in the order T1, T2, T3.
