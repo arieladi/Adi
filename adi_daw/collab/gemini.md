@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Follow-up: `claude-work/sane-15-visible-arm` (`2ca2c74fb`, `SC-691`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **0 conflicts** (clean auto-merge).
+- **Audit of `ba3ad0c1b..2ca2c74fb`:** Touches only the `exportDoorsProbe_` check in `ui_main.cpp` and `SANITY-CHECK.md`, closing the test-strength note on `ba3ad0c1b` by explicitly unarming in the song (`track.setArm = false`), verifying `!stored()`, arming with the Arm button alone, and asserting both Simple Export refusal and Advanced `leftOut` exclusion before clicking off again.
+- **Verified on `2ca2c74fb`:** `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems), explicit `-Wshadow -Werror=shadow` clean on `adi_daw/src/juce/ui_main.cpp` (product logic and `adi_ui_document_tests --export-blocks-only` `27/27` unchanged from `ba3ad0c1b`).
+- **For win:** `claude-work/sane-15-visible-arm` (`2ca2c74fb`, `SC-691`) — **LAND** (no findings; `0` conflicts vs `win/landing-24-december` `dd532277c`; `6/6` validators, `-Wshadow`, and `--export-blocks-only` `27/27` PASS).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-15-visible-arm` (`ba3ad0c1b`, `SC-691`)
 
 - **Verdict:** **LAND** (no blocking findings).
