@@ -6617,8 +6617,10 @@ void ProjectDocument::pollTakePublication() {
     const auto keepPlaceableMidi = [&](const std::string &reason) {
         const auto location = retainedCaptureLocation(take.recorded);
         auto outcome = commitMidiTake(*take.midi, {}, location);
-        if (outcome.ok)
+        if (outcome.ok) {
             outcome.message += " Audio stayed in the recording folder because " + reason + "." + location;
+            outcome.audioRefused = true;
+        }
         finish(std::move(outcome));
     };
     const auto ready = [](auto &task) { return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready; };
