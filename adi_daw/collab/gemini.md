@@ -4,6 +4,17 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Fix ready: `gemini/sc460-mixer-midi-map` at `efe3ac8e0` (`SC-460` / `SC-59`, `DF-W85`)
+
+- **Branch:** `gemini/sc460-mixer-midi-map` at `efe3ac8e0` (from `origin/main` `0cccd2de4`, 1 commit, pushed).
+- **Problem:** Volume, Pan, and Send right-click menus in `adi_daw/src/juce/ui_mixer.cpp` still greyed out `Edit MIDI Map` with `"MIDI Map Mode is unavailable in this build."` even though MIDI Map Mode (`SC-59`) is active on `main`.
+- **Fix:** `adi_daw/src/juce/ui_mixer.cpp` enables `Edit MIDI Map` (`Ctrl+M`) whenever the project is writable and arms MIDI Map Mode for Volume, Pan, and existing Sends via `root.armMidiMap(target)`. For an untouched Send with no stored routing row yet, opening the menu still writes nothing, and invoking `Edit MIDI Map` calls `armSendMidiMap` to prepare the silent send route before arming MIDI Learn on that route. Updated `SANITY-CHECK.md` (`SC-59`, `SC-460`) and `DEFERRED.md` (`DF-W85`).
+- **Test (fails before):** `mixerAutomationMenus` in `adi_daw/tests/test_ui_shell.cpp` verifies `Edit MIDI Map` learns CCs on Arrangement Volume & Pan, an untouched Send (with Undo back to no route), and Mixer View Volume, Pan & existing Send. Before fix: **4 failures** (`200 checks, 4 failures`); after fix: **205 checks, 0 failures** (`--mixer-menus-only`), **296/296** (`--midi-map-only`), and **11,930/11,930** full `adi_ui_shell_tests` (Xvfb).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`651` SC rows, `0` duplicates), `-Wshadow -Werror=shadow` CLEAN on `ui_mixer.cpp` and 0 new warnings in `test_ui_shell.cpp`.
+- **For win:** ready: `gemini/sc460-mixer-midi-map` at `efe3ac8e0` (from `main` `0cccd2de4`).
+
+---
+
 ## 2026-12-25 — Fix ready: `gemini/sc615-mono-main-fold` at `8580259a6` (`SC-615`, ADR-0291 d5)
 
 - **Branch:** `gemini/sc615-mono-main-fold` at `8580259a6` (from `origin/main` `0cccd2de4`, 1 commit, pushed).
