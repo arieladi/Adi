@@ -4239,31 +4239,77 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
     const auto current = view_.current();
     if (!current || !trackClipboardContext())
         return fail("Select a track by its title to use the track clipboard.");
-    const auto *selected = current->findTrack(sel.track);
+    // SC-688: Cut, Copy and Duplicate take every selected track, as Delete does. A group
+    // selected with its children covers them.
+    std::vector<const engine::TrackNode *> sources;
     try {
         AppCommands::TrackCopy copy;
         if (command == ClipCommand::Paste) {
             const auto *held = std::get_if<AppCommands::TrackCopy>(&board.held);
-            if (held == nullptr || held->sourceFile != projectFile(store))
+            if (held == nullptr || held->sourceFile != projectFile(store) || held->tracks.empty())
                 return fail("Copy the track in this project before pasting it.");
             copy = *held;
         } else {
-            if (selected == nullptr || selected->kind == "master")
+            // A second command can arrive before the next frame presents the new order.
+            const SnapshotReader fresh(current);
+            auto selected = arrangement.geometry.selectedTracks(fresh);
+            if (!arrangement.geometry.order.fits(fresh)) {
+                std::vector<TrackRow> trackRows;
+                rowsFromSnapshot(fresh, trackRows);
+                TrackOrder freshOrder;
+                freshOrder.build(fresh, trackRows);
+                const auto &places = freshOrder.places();
+                std::ranges::stable_sort(selected, {}, [&](std::int64_t id) {
+                    return std::ranges::find_if(places, [&](const TrackPlace &place) { return place.id == id; }) -
+                           places.begin();
+                });
+            }
+            for (const auto id : selected) {
+                const auto *track = current->findTrack(id);
+                if (track == nullptr || track->kind == "master")
+                    return fail("Select a track other than Main.");
+                bool covered = false;
+                auto parentId = track->parent;
+                for (std::size_t depth = 0; parentId != 0 && depth < current->tracks.size(); ++depth) {
+                    if (std::find(selected.begin(), selected.end(), parentId) != selected.end()) {
+                        covered = true;
+                        break;
+                    }
+                    const auto *parent = current->findTrack(parentId);
+                    parentId = parent != nullptr ? parent->parent : 0;
+                }
+                if (!covered)
+                    sources.push_back(track);
+            }
+            if (sources.empty())
                 return fail("Select a track other than Main.");
             std::string error;
-            if (command == ClipCommand::Cut && beforeDeleteTrack &&
-                !beforeDeleteTrack(std::span(&selected->id, 1), error))
+            if (command == ClipCommand::Cut && beforeDeleteTrack && !beforeDeleteTrack(selected, error))
                 return fail(std::move(error));
-            copy = {projectFile(store), selected->kind, selected->name, selected->parent, selected->indexInParent,
-                    detail::captureTrackForCopy(store.db(), selected->id)};
-            if (command != ClipCommand::Cut && copyTrackDevices && !copyTrackDevices(copy.contents, copy.inputs, error))
-                return fail(std::move(error));
-            for (const auto &row : copy.contents.at("rows"))
-                if (row.at("table") == "tracks" && row.at("before").at("kind") == "master")
-                    return fail("The Main track cannot be copied.");
+            copy.sourceFile = projectFile(store);
+            for (const auto *source : sources) {
+                AppCommands::TrackCopy::Track track{source->kind, source->name, source->parent, source->indexInParent,
+                                                    detail::captureTrackForCopy(store.db(), source->id)};
+                if (command != ClipCommand::Cut && copyTrackDevices) {
+                    OpTransactionInputs inputs;
+                    if (!copyTrackDevices(track.contents, inputs, error))
+                        return fail(std::move(error));
+                    for (auto &blob : inputs.stateBlobs)
+                        if (std::none_of(copy.inputs.stateBlobs.begin(), copy.inputs.stateBlobs.end(),
+                                         [&](const auto &kept) { return kept.hash == blob.hash; }))
+                            copy.inputs.stateBlobs.push_back(std::move(blob));
+                }
+                for (const auto &row : track.contents.at("rows"))
+                    if (row.at("table") == "tracks" && row.at("before").at("kind") == "master")
+                        return fail("The Main track cannot be copied.");
+                copy.tracks.push_back(std::move(track));
+            }
             if (command == ClipCommand::Cut || command == ClipCommand::Copy) {
                 if (command == ClipCommand::Cut) {
-                    if (!submitEdit("track.delete", {{"id", selected->id}}, "Cut Track"))
+                    std::vector<OpRequest> deletes;
+                    for (const auto *source : sources)
+                        deletes.push_back(op("track.delete", {{"id", source->id}}, "Cut Track"));
+                    if (!submitEdits(std::move(deletes)))
                         return false;
                     sel.track = sel.toTrack = 0;
                     sel.picked.clear();
@@ -4277,41 +4323,87 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             }
         }
 
-        // The duplicate goes immediately under its source. Without a paste
-        // destination, reuse the copied track's original position if possible.
-        const bool hasAnchor = selected != nullptr && selected->kind != "master";
-        const auto sourceParent = current->findTrack(copy.parent) ? copy.parent : 0;
-        const auto parent = hasAnchor ? selected->parent : sourceParent;
-        const auto order = children(current->tracks, parent);
-        const int newRank = copy.kind == "return" ? 1 : 0;
-        const auto end = std::find_if(order.begin(), order.end(), [&](const auto *sibling) { return rank(*sibling) > newRank; });
-        auto place = end;
-        if (hasAnchor) {
-            if (const auto anchor = std::find(order.begin(), end, selected);
-                anchor != end && rank(*selected) == newRank)
-                place = std::next(anchor);
-        } else {
-            place = std::find_if(order.begin(), end, [&](const auto *sibling) {
-                return rank(*sibling) == newRank && sibling->indexInParent >= copy.index;
-            });
+        // A duplicate goes immediately under its source; duplicates of several tracks go together
+        // under the last of them that shares their parent. A paste goes under the selected track.
+        // Without a paste destination, each copy goes back to its track's original position if possible.
+        const auto *chosen = command == ClipCommand::Paste ? current->findTrack(sel.track) : nullptr;
+        if (chosen != nullptr && chosen->kind == "master")
+            chosen = nullptr;
+        struct Slot {
+            const engine::TrackNode *track = nullptr; // nullptr: the copy numbered `copy`
+            std::size_t copy = 0;
+            int rank = 0;
+        };
+        std::map<std::int64_t, std::vector<Slot>> orders; // each parent's children as they will be
+        const auto orderOf = [&](std::int64_t parent) -> std::vector<Slot> & {
+            const auto [found, fresh] = orders.try_emplace(parent);
+            if (fresh)
+                for (const auto *sibling : children(current->tracks, parent))
+                    found->second.push_back({sibling, 0, rank(*sibling)});
+            return found->second;
+        };
+        std::vector<std::int64_t> parents(copy.tracks.size()), sourceParents(copy.tracks.size());
+        std::map<std::pair<std::int64_t, int>, std::size_t> lastCopy; // the copy placed last, per parent and rank
+        for (std::size_t k = 0; k < copy.tracks.size(); ++k) {
+            const auto &held = copy.tracks[k];
+            const auto *anchor = command == ClipCommand::Duplicate ? sources[k] : chosen;
+            const auto sourceParent = current->findTrack(held.parent) ? held.parent : 0;
+            const auto parent = anchor != nullptr ? anchor->parent : sourceParent;
+            const int newRank = held.kind == "return" ? 1 : 0;
+            auto &order = orderOf(parent);
+            const auto first = std::find_if(order.begin(), order.end(), [&](const Slot &slot) { return slot.rank >= newRank; });
+            const auto end = std::find_if(first, order.end(), [&](const Slot &slot) { return slot.rank > newRank; });
+            auto place = end;
+            if (anchor == nullptr) {
+                const auto room = end - first;
+                place = first + std::clamp<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(held.index) - (first - order.begin()),
+                                                           0, room);
+            } else if (const auto last = lastCopy.find({parent, newRank}); last != lastCopy.end()) {
+                place = std::next(std::find_if(first, end, [&](const Slot &slot) {
+                    return slot.track == nullptr && slot.copy == last->second;
+                }));
+            } else {
+                for (auto at = first; at != end; ++at) {
+                    const bool isAnchor = command == ClipCommand::Duplicate
+                                              ? std::find(sources.begin(), sources.end(), at->track) != sources.end()
+                                              : at->track == chosen;
+                    if (isAnchor)
+                        place = std::next(at);
+                }
+            }
+            order.insert(place, Slot{nullptr, k, newRank});
+            lastCopy[{parent, newRank}] = k;
+            parents[k] = parent;
+            sourceParents[k] = sourceParent;
         }
-        const auto index = static_cast<std::int64_t>(place - order.begin());
-        auto contents = detail::copyTrackContents(store.db(), copy.contents, sourceParent, index,
-                                                  retainedDeviceId ? retainedDeviceId() : 0);
-        const auto id = contents.at("root").get<std::int64_t>();
         const auto label = command == ClipCommand::Duplicate ? "Duplicate Track" : "Paste Track";
+        const auto retained = retainedDeviceId ? retainedDeviceId() : 0;
+        RowIds ids(store.db());
+        std::vector<std::int64_t> made;
         std::vector<OpRequest> requests;
-        requests.push_back(op("track.create", {{"id", id}, {"kind", copy.kind}, {"name", copy.name},
-                                               {"contents", std::move(contents)}}, label));
-        // Moving a pasted track between groups follows the standard automatic
-        // Main route and grouped-send rules.
-        if (parent != sourceParent)
-            requests.push_back(op("track.setParent", {{"id", id}, {"parent", track_edits_detail::parentValue(parent)}}, label));
-        for (std::size_t i = 0; i < order.size(); ++i) {
-            const auto next = static_cast<std::int64_t>(i) + (static_cast<std::int64_t>(i) >= index ? 1 : 0);
-            if (order[i]->indexInParent != next)
-                requests.push_back(op("track.reorder", {{"id", order[i]->id}, {"index", next}}, label));
+        for (std::size_t k = 0; k < copy.tracks.size(); ++k) {
+            const auto &held = copy.tracks[k];
+            const auto &order = orders.at(parents[k]);
+            const auto at = std::find_if(order.begin(), order.end(), [&](const Slot &slot) {
+                return slot.track == nullptr && slot.copy == k;
+            });
+            const auto index = static_cast<std::int64_t>(at - order.begin());
+            auto contents = detail::copyTrackContents(store.db(), held.contents, sourceParents[k], index, retained, &ids);
+            const auto id = contents.at("root").get<std::int64_t>();
+            made.push_back(id);
+            requests.push_back(op("track.create", {{"id", id}, {"kind", held.kind}, {"name", held.name},
+                                                   {"contents", std::move(contents)}}, label));
+            // Moving a pasted track between groups follows the standard automatic
+            // Main route and grouped-send rules.
+            if (parents[k] != sourceParents[k])
+                requests.push_back(op("track.setParent", {{"id", id}, {"parent", track_edits_detail::parentValue(parents[k])}},
+                                      label));
         }
+        for (const auto &[parent, order] : orders)
+            for (std::size_t i = 0; i < order.size(); ++i)
+                if (order[i].track != nullptr && order[i].track->indexInParent != static_cast<std::int64_t>(i))
+                    requests.push_back(op("track.reorder", {{"id", order[i].track->id}, {"index", static_cast<std::int64_t>(i)}},
+                                          label));
         if (copy.inputs.stateBlobs.empty()) {
             if (!submitEdits(std::move(requests))) return false;
         } else {
@@ -4323,10 +4415,10 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
                 })))
                 return false;
         }
-        sel.track = id;
+        sel.track = made.front();
         sel.toTrack = 0;
-        sel.picked.clear();
-        arrangement.revealTrack = id;
+        sel.picked.assign(std::next(made.begin()), made.end());
+        arrangement.revealTrack = made.front();
         arrangement.changed();
         return true;
     } catch (const std::exception &e) {

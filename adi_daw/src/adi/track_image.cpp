@@ -710,11 +710,11 @@ Payload captureTrackForCopy(SQLite::Database &db, std::int64_t root) {
     return captureLibraryRows(db, root, std::nullopt);
 }
 Payload copyTrackContents(SQLite::Database &db, const Payload &capture, std::int64_t parent, std::int64_t index,
-                          std::int64_t retainedDeviceId) {
+                          std::int64_t retainedDeviceId, RowIds *ids) {
     const Catalog catalog(db);
     if (capture.at("assets") != pooledKeys(db, catalog, capture))
         throw std::runtime_error("The track's media or plug-in identities have changed since it was copied.");
-    return TrackCopyImage(db, catalog, capture, retainedDeviceId).clone(db, catalog, parent, index);
+    return TrackCopyImage(db, catalog, capture, retainedDeviceId, false, ids).clone(db, catalog, parent, index);
 }
 ClipDropTrack copyTrackForClipDrop(SQLite::Database &db, std::int64_t source, std::int64_t clip, bool copy,
                                   std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId) {
