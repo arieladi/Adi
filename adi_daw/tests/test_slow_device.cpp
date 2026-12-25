@@ -333,8 +333,9 @@ std::int64_t firstOver(const std::vector<float> &audio, float threshold) {
 // breakpoints at the same time. Track 5 plays an impulse exactly at beat 5, with no device, panned
 // hard right: it leaves Main where beat 5 leaves Main, the song's delay after the transport. The
 // step must open track 4 there too. The strip reads its curve on a grid of 32 frames counted from
-// each callback (StripNode::kControlFrames), so the first sound of track 4 may follow the impulse by
-// up to 31 frames, never come before it. The same song without the device is the reference.
+// each callback (StripNode::kControlFrames), so the first sound of track 4 is the first point of that
+// grid at or after the impulse: never before it, and up to 31 frames after it. The same song without
+// the device is the reference.
 void volumeStepOnSlowTrack(const fs::path &folder, std::int32_t frames) {
     constexpr std::int64_t beat5 = 4 * kBeat;            // 2.1.1: sample 96000
     constexpr std::int64_t beat5Ticks = 4 * textproj::kPPQ;
@@ -402,13 +403,23 @@ void volumeStepOnSlowTrack(const fs::path &folder, std::int32_t frames) {
               label + ": beat 5 leaves Main the song's delay after the transport, at " + std::to_string(impulse));
         return std::make_pair(impulse, opened);
     };
+    // The strip reads its lanes at the start of each block and then every 32 frames of it
+    // (StripNode::kControlFrames). So the step is first heard at the first such point at or after
+    // the impulse. Main is kept from the start of the first rolling block, so blocks start at
+    // multiples of the block size.
+    constexpr std::int64_t kGrid = 32;
+    const auto gridPoint = [frames](std::int64_t at) {
+        const std::int64_t start = at / frames * frames;
+        return std::min(start + (at - start + kGrid - 1) / kGrid * kGrid, start + frames);
+    };
     for (const bool slow : {false, true}) {
         const auto [impulse, opened] = heardStep(slow);
         const auto where = std::string(slow ? "with a slow device on the track" : "without a slow device");
-        check(opened - impulse >= 0 && opened - impulse < 32,
+        check(opened == gridPoint(impulse),
               "T2: " + where + " a volume step at beat 5 (blocks of " + block +
-                  ") acts where beat 5 leaves Main, within the 32-frame control grid: " +
-                  std::to_string(opened - impulse) + " samples from it");
+                  ") acts at the first control point at or after where beat 5 leaves Main, " +
+                  std::to_string(gridPoint(impulse)) + ": first heard at " + std::to_string(opened) + ", " +
+                  std::to_string(opened - impulse) + " samples from beat 5");
     }
 }
 
