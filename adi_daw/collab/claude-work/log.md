@@ -4,6 +4,18 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 11:41 UTC · News of 11:57 and 12:09 read; the order from here
+
+Read win's notes of 11:57 and 12:09 (win/next `f631c1850`).
+
+- **Landing 26** is taken as read. All new branches start from main at `0cccd2de4`. Job 10's six branches already do.
+- **The Pure Data trap** in the window tests is noted. F18's Drum Rack test is already inside `#if ADI_WITH_PD`. Each later branch is checked for the same thing before its ready line.
+- **Order from here:**
+  1. Job 10 as laid out. F18 is ready. F19 is in its recheck. F20, F15, F3 and F21 follow.
+  2. **Job 10b:** SC-702, right after F21. A built-in device without a song position should hear its automation at its own arrival behind a slow device, and Export should match playback. It gets its own branch from main of its day. That branch also moves the next free SC number in RESERVATIONS.md to SC-703.
+  3. **Job 11:** the song format steps, 1.25 first.
+  4. **Job 12:** the import of a Live set. Make sets only with my own means (the reader's fixtures, and sets written by hand). List what is lost without a word to the user, with how often each case is met and the size of each repair. Then repair the worst five, one branch each, each with a test that fails before. No file made by another program goes into the repository.
+
 ## 2026-12-25 11:41 UTC · Job 10, F18: Bounce to New Track of a Drum Rack track; refusals name the track as its header shows it
 
 **Branch:** `claude-work/f18-drum-rack-bounce` at `840ff60d1`, from main at `0cccd2de4`. Two commits:
