@@ -1001,6 +1001,68 @@ void hardwareMainOut() {
     check(near(half.wide[0][511], .075) && half.wide[1][511] == 0. && half.narrow[1][511] == 0.f &&
           half.wide[2][511] == 0.,
           "SC-261: Main's right never plays on another pair's output when only its left is open");
+    // SC-615 (ADR-0291 d5): when other outputs are open too, a sole open channel of Main's stereo
+    // pair still receives the half-sum (L + R) * 0.5 at both precisions, and Reference folds too.
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        Fixture asym;
+        asym.main.rightFactor = -0.5; // Main renders .075 left and .0375 right; half-sum = .05625.
+        check(asym.load(precision), "SC-615: load asymmetric mix for multi-output half-pair checks");
+        for (const auto mask : {0b1101u, 0b1110u}) { // physical 1+3+4 (left only) or 2+3+4 (right only)
+            Block b(512, 3);
+            b.io.outputChannels.enabled = mask;
+            b.io.outputChannels.trackStereoPairs = 0b0100; // only 3/4 is a complete stereo pair
+            asym.process(b);
+            check(near(b.wide[0][511], .05625) && near(b.narrow[0][511], .05625) &&
+                  b.wide[1][511] == 0. && b.narrow[1][511] == 0.f && b.wide[2][511] == 0.,
+                  "SC-615: sole open channel of Main 1/2 folds (L+R)*0.5 when other outputs are open");
+        }
+        // Main routed to 7/8 while only ch 7 (or only ch 8) is open alongside 1/2 -> packed channel 2.
+        Fixture high;
+        high.main.rightFactor = -0.5;
+        check(high.op("mixer.setMainOutput", {{"first", 6}}) && high.load(precision),
+              "SC-615: load asymmetric mix on Main 7/8");
+        for (const auto mask : {0b01000011u, 0b10000011u}) {
+            Block b(512, 3);
+            b.io.outputChannels.enabled = mask;
+            b.io.outputChannels.trackStereoPairs = 0b00000001; // only 1/2 is a complete stereo pair
+            high.process(b);
+            check(b.wide[0][511] == 0. && b.narrow[0][511] == 0.f && b.wide[1][511] == 0. &&
+                  near(b.wide[2][511], .05625) && near(b.narrow[2][511], .05625),
+                  "SC-615: sole open channel of non-zero Main pair 7/8 folds (L+R)*0.5 on its packed channel");
+        }
+        // Right-only Reference track also folds (L+R)*0.5 onto the sole open channel of Main 7/8.
+        Fixture refOnly;
+        refOnly.reference.leftFactor = 0.;
+        refOnly.reference.rightFactor = 2.;
+        check(refOnly.op("mixer.setMainOutput", {{"first", 6}}) &&
+              refOnly.op("cue.setReference", {{"on", true}, {"id", 2}}) && refOnly.load(precision),
+              "SC-615: load right-only Reference on Main 7/8");
+        Block rb(512, 3);
+        rb.io.outputChannels.enabled = 0b01000011u; // 1/2 + ch 7 only
+        rb.io.outputChannels.trackStereoPairs = 0b00000001;
+        refOnly.process(rb);
+        // Cue Out stays on 1/2 (receiving stereo right-only Reference on ch 2 = 1.0), while Main 7 folds to 0.5.
+        check(rb.wide[0][511] == 0. && near(rb.wide[1][511], 1.) &&
+              near(rb.wide[2][511], .5) && near(rb.narrow[2][511], .5),
+              "SC-615: right-only Reference folds onto sole open channel of Main 7/8 while Cue 1/2 stays stereo");
+        // Stereo pair configured in Output Config with mono outputs off still folds when hardware drops one side.
+        Block pairOnly(512, 3);
+        pairOnly.io.outputChannels.enabled = 0b1101u;
+        pairOnly.io.outputChannels.trackStereoPairs = ~std::uint64_t{0};
+        pairOnly.io.outputChannels.monoOutputs = 0;
+        asym.process(pairOnly);
+        check(near(pairOnly.wide[0][511], .05625) && near(pairOnly.narrow[0][511], .05625) &&
+              pairOnly.wide[1][511] == 0. && pairOnly.wide[2][511] == 0.,
+              "SC-615: configured stereo pair folds (L+R)*0.5 when hardware opens only one side");
+        // If Output Config disables BOTH the pair and the sole channel's mono output, stay silent.
+        Block muted(512, 3);
+        muted.io.outputChannels.enabled = 0b1101u;
+        muted.io.outputChannels.trackStereoPairs = 0b0100;
+        muted.io.outputChannels.monoOutputs = 0;
+        asym.process(muted);
+        check(muted.wide[0][511] == 0. && muted.wide[1][511] == 0. && muted.wide[2][511] == 0.,
+              "SC-615: disabled pair and disabled mono output stay silent");
+    }
 }
 void inactiveBits() {
     CueMonitor monitor;CueSettings settings;monitor.publish(settings,48000,64,2,true);GraphHost graph;Block b(64);
