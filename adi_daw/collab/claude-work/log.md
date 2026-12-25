@@ -4,6 +4,43 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 00:11 UTC · Job 8, F2 addition: the changed-sample warning names the Undo history
+
+**Branch:** `claude-work/sane-2b-history-wording` at `bb18fe0ca`, on `claude-work/sane-2-changed-sample-save` at `58043dc09` (that branch has not moved). One commit.
+
+**Verdict on the addition:** right as written. `project_files.cpp:1756` (`writeFileCopy`) said "another program changed an audio file the song uses, and the song still points to it: <path>", even when only the Undo history held the file. Reproduced: drop loop.wav into a new unnamed song, re-tag the file, Undo the import (`media_files` is then empty), then do a first save. The save succeeds, but the warning says "the song uses".
+
+**Test through the user's path:** a new block at the end of `changedSampleStillSaves` (`tests/test_ui_document.cpp`, focused mode `--changed-sample-save-only`).
+- It drops Library/loop.wav into a second unnamed song with `prepareImport`, `ui::dropAudio` and `ops().submit`, then re-tags the file.
+- It Undoes with `ops().undo()`, which is `OpSubmitter::undo`, the same call as the window's Undo (`ui_shell.cpp:8799`). It checks that `media_files` is empty.
+- It does a first save through `startSave` and `advanceSave`.
+- Checks: "SC-678: after Undo, the first save saves and names the changed sample" and "SC-678: after Undo, the warning says this song or its Undo history uses the file".
+
+**Fix:** `src/adi/project_files.cpp:1756`. The warning now reads "another program changed an audio file this song or its Undo history uses: <path>". The words are the checker's example, which the ruling accepted. ", and the song still points to it" is dropped, because it is also wrong when only the history holds the file.
+- First save, Save As and Save a Copy all give the new words. The timed backups still give no warning.
+- The text exists in one place only. Nothing else in src, tests or docs reads or quotes it.
+
+**Fails without:**
+- With the product line put back, 1 of 16 checks fails: the wording check, which shows the old sentence.
+- The fixer ran this only before the fix. The check did the revert-and-rebuild itself.
+
+**Register:** no change. SC-678 does not quote the warning; it says only "the save says which file another program changed". By the ruling, the row changes only if it quotes the warning.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2): ADI, adi_ui_document_tests, project_files and store.
+
+**Ran:**
+- `--changed-sample-save-only` with a fresh ADI_HOME: 16 checks, 0 failures.
+- Through ctest, 3 of 3 passed: ui_document, project_files and store.
+- The six validators pass.
+
+**Not run:**
+- A full build and the full ctest set.
+- macOS and Windows builds.
+
+**Second check** (a separate agent) passed with no problems. It read `58043dc09..bb18fe0ca` whole, repeated the revert, and found no shadowing among the new names.
+
+For win: fixes ready: claude-work/sane-2b-history-wording at bb18fe0ca (on claude-work/sane-2-changed-sample-save at 58043dc09)
+
 ## 2026-12-25 00:11 UTC · Job 8, F3 addition: a punched take whose audio fell outside the punch says so
 
 **Branch:** `claude-work/sane-3b-punch-outside-message` at `f900fb10f`, on `claude-work/sane-3-midi-take-kept` at `de73cb88e` (that branch has not moved). One commit.
