@@ -3530,11 +3530,12 @@ bool AdiRootComponent::persist() {
     persistDue_.reset();
     if (editStore().schemaMajor() > kSchemaMajor)
         return true; // Keep view changes for this window without writing the newer project.
-    // A save that works says nothing, so what was said before it stays in the Status Bar (SC-699).
-    // Only this save's own earlier failure goes.
+    // SC-699: what a gesture said stays in the Status Bar through the first save after it, the one
+    // view.changed() makes in that gesture. A later save clears it, as does this save's own old failure.
     std::string error;
+    const bool said = std::exchange(saidSinceViewSave_, false);
     if (persistence_.save(window_, state_, error)) {
-        if (!viewSaveError_.empty() && error_ == viewSaveError_) {
+        if (!error_.empty() && (!said || error_ == viewSaveError_)) {
             error_.clear();
             dirty_.mark(DirtySet::Status);
         }
@@ -3543,6 +3544,7 @@ bool AdiRootComponent::persist() {
     }
     viewSaveError_ = error;
     say(std::move(error));
+    saidSinceViewSave_ = false;
     return false;
 }
 void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
@@ -5235,6 +5237,8 @@ bool AdiRootComponent::edited(const SubmitResult &result) {
 void AdiRootComponent::say(std::string message) {
     if (onStatusMessage && !message.empty() && message != error_)
         onStatusMessage(message);
+    if (!message.empty())
+        saidSinceViewSave_ = true;
     error_ = std::move(message);
     dirty_.mark(DirtySet::Status);
 }

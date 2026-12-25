@@ -1457,6 +1457,8 @@ class AdiRootComponent final : public juce::Component,
     std::optional<std::chrono::steady_clock::time_point> persistFirst_, persistDue_;
     // Why the last save of the view failed, while the Status Bar may still show it (SC-699).
     std::string viewSaveError_;
+    // Something was said since the last save of the view: that save keeps it (SC-699).
+    bool saidSinceViewSave_ = false;
     DirtySet dirty_;
     int clipViewRestore_ = 0;
     // The detail views open when the last of them closed: what toggleDetailRow opens again.

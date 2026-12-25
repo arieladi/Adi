@@ -25116,16 +25116,17 @@ void statusSaysThroughViewSave(AppCommands &commands, const std::filesystem::pat
                     return t->id;
         return std::int64_t{0};
     };
-    const auto says = [&](const char *what, auto &&gesture) {
+    const auto saysThis = [&](const std::string &sentence, const char *what, auto &&gesture) {
         root.say({});
         logged.clear();
         gesture();
-        const auto shown = std::count(logged.begin(), logged.end(), kept);
-        check(root.error() == kept && root.status.messageText() == juce::String(kept),
+        const auto shown = std::count(logged.begin(), logged.end(), sentence);
+        check(root.error() == sentence && root.status.messageText() == juce::String(sentence),
               (std::string("SC-699: ") + what + ": the Status Bar keeps the sentence after the view is saved").c_str());
         check(logged.size() == 1 && shown == 1,
               (std::string("SC-699: ") + what + ": the diagnostic log has the sentence once").c_str());
     };
+    const auto says = [&](const char *what, auto &&gesture) { saysThis(kept, what, gesture); };
     // 1. A clip dragged by its title onto the frozen track (ArrangementCanvas::mouseUp, one clip).
     says("a clip dragged onto a frozen track", [&] { drag(title(1, 2 * bar), title(2, 2 * bar)); });
     check(clipTrack(11) == 2 && submitter.nextUndo() && submitter.nextUndo()->label == "Drop Clip(s)",
@@ -25156,8 +25157,52 @@ void statusSaysThroughViewSave(AppCommands &commands, const std::filesystem::pat
         check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)), "SC-699: Right moves the clip");
         root.frame();
     });
+    // The sentence stays only through the gesture that said it. The next gesture's save clears it, so
+    // a new time selection shows its readout (LIVE-REFERENCE: Time Selection Start / End / Length).
+    const auto empty = [&](std::int64_t track, std::int64_t tick) {
+        return juce::Point<float>{static_cast<float>(geo.x(tick) + 2.), static_cast<float>(laneTop(root, track) + 30)};
+    };
+    drag(empty(3, 8 * bar), empty(3, 11 * bar));
+    check(root.error().empty() && root.status.messageText().startsWith("Time Selection") &&
+              root.status.messageText().contains("Start: 9.1.1"),
+          "SC-699: the next time selection clears the old sentence and shows its readout");
     // A later edit that works still clears it.
     check(root.command(AppCommands::Undo) && root.error().empty(), "SC-699: an Undo that works clears the sentence");
+    root.frame();
+    // 4. A refusal: the left edge of the frozen track's clip dragged (ArrangementCanvas::mouseUp, commitResize).
+    const auto frozenClip = [&]() -> const engine::ClipNode * {
+        for (const auto &t : root.reader().tracks())
+            for (const auto &c : t->clips)
+                if (c && c->id == 12)
+                    return c.get();
+        return nullptr;
+    };
+    const auto *before = frozenClip();
+    check(before && before->posTicks == 6 * bar, "SC-699: the frozen track's clip is back at bar 7");
+    const auto history = submitter.nextUndo() ? submitter.nextUndo()->label : std::string();
+    geo.grid.snap = false;
+    const std::string refusal = "frozen placement requires TM-FC-04 policy";
+    saysThis(refusal, "a clip edge on a frozen track refused", [&] {
+        const juce::Point<float> down{static_cast<float>(std::ceil(geo.x(6 * bar))) + 1.f,
+                                      static_cast<float>(laneTop(root, 2) + 5)};
+        const juce::Point<float> up{static_cast<float>(geo.x(6 * bar + bar / 2)), down.y};
+        canvas.mouseMove(pressAt(canvas, down));
+        canvas.mouseDown(pressAt(canvas, down, press));
+        canvas.mouseDrag(dragAt(canvas, down, up, press));
+        check(canvas.resizingClip() == 12, "SC-699: the left edge of the frozen track's clip is dragged");
+        canvas.mouseUp(dragAt(canvas, down, up));
+        root.frame();
+    });
+    const auto *after = frozenClip();
+    check(after && after->posTicks == 6 * bar && after->lengthTicks == bar &&
+              (submitter.nextUndo() ? submitter.nextUndo()->label : std::string()) == history,
+          "SC-699: the refused edge leaves the clip and the Undo history as they were");
+    // The next click, on Lower's clip, clears the refusal again.
+    canvas.mouseDown(pressAt(canvas, title(3, 2 * bar), press));
+    canvas.mouseUp(pressAt(canvas, title(3, 2 * bar), {}));
+    root.frame();
+    check(geo.selection.clip == 13 && root.error().empty() && !root.status.messageText().contains(juce::String(refusal)),
+          "SC-699: the next click clears the refusal from the Status Bar");
     commands.detach(root);
 }
 void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
