@@ -2590,6 +2590,8 @@ void AdiRootComponent::vblankFrame() noexcept {
     vblankFrame_ = false;
 }
 void AdiRootComponent::frame() noexcept {
+    // A frame comes between two gestures: a save from now on clears what the last one said (SC-699).
+    saidSinceViewSave_ = false;
     browser.pollLibraryTransfer();
     browser.syncPreviewToggle();
     status.expireZoom();
@@ -3530,10 +3532,10 @@ bool AdiRootComponent::persist() {
     persistDue_.reset();
     if (editStore().schemaMajor() > kSchemaMajor)
         return true; // Keep view changes for this window without writing the newer project.
-    // SC-699: what a gesture said stays in the Status Bar through the first save after it, the one
-    // view.changed() makes in that gesture. A later save clears it, as does this save's own old failure.
+    // SC-699: what a gesture said stays in the Status Bar through the saves of that gesture, such as the
+    // one view.changed() makes. A save in a later gesture clears it, as does this save's own old failure.
     std::string error;
-    const bool said = std::exchange(saidSinceViewSave_, false);
+    const bool said = saidSinceViewSave_;
     if (persistence_.save(window_, state_, error)) {
         if (!error_.empty() && (!said || error_ == viewSaveError_)) {
             error_.clear();

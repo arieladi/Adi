@@ -25203,6 +25203,40 @@ void statusSaysThroughViewSave(AppCommands &commands, const std::filesystem::pat
     root.frame();
     check(geo.selection.clip == 13 && root.error().empty() && !root.status.messageText().contains(juce::String(refusal)),
           "SC-699: the next click clears the refusal from the Status Bar");
+    // 5. A sentence from a gesture that does not save the view: the Computer Keyboard's X. The next
+    // gesture saves the view once (the Right arrow, a wheel scroll, a zoom key), and that save clears it.
+    canvas.mouseDown(pressAt(canvas, empty(3, 3 * bar), press));
+    canvas.mouseUp(pressAt(canvas, empty(3, 3 * bar), {}));
+    root.frame();
+    check(geo.selection.clip == 0 && root.status.messageText().startsWith("Insert Mark 4.1.1"),
+          "SC-699: a click in Lower's empty lane places the Insert Mark");
+    const auto octave = [&](const char *what) {
+        check(root.keyPressed(juce::KeyPress('x', 0, 'x')) &&
+                  root.error().rfind("Computer Keyboard: Your current octave is ", 0) == 0,
+              (std::string("SC-699: X says the octave before ") + what).c_str());
+        root.frame();
+    };
+    check(root.keyPressed(juce::KeyPress('m', 0, 'm')) && root.computerMidiEnabled(), "SC-699: M turns on the Computer Keyboard");
+    root.frame();
+    octave("the Right arrow");
+    check(canvas.keyPressed(juce::KeyPress(juce::KeyPress::rightKey)), "SC-699: Right moves the Insert Mark");
+    root.frame();
+    check(root.error().empty() && root.status.messageText().startsWith("Insert Mark 5.1.1"),
+          "SC-699: the Right arrow clears the octave sentence and shows the Insert Mark");
+    octave("a wheel scroll");
+    root.arrangement.mouseWheelMove(pressAt(root.arrangement, {300.f, 200.f}, juce::ModifierKeys::shiftModifier),
+                                    {0.f, -0.05f, false, false, false});
+    root.frame();
+    std::this_thread::sleep_for(std::chrono::milliseconds(600)); // The scroll is saved 250 ms after it stops.
+    root.frame();
+    check(root.error().empty() && !root.status.messageText().contains("Computer Keyboard"),
+          "SC-699: a wheel scroll clears the octave sentence when it saves the view");
+    octave("a zoom key");
+    check(root.keyPressed(juce::KeyPress('=', 0, '=')), "SC-699: = zooms in");
+    root.frame();
+    check(root.error().empty() && !root.status.messageText().contains("Computer Keyboard"),
+          "SC-699: the zoom key clears the octave sentence");
+    check(root.keyPressed(juce::KeyPress('m', 0, 'm')) && !root.computerMidiEnabled(), "SC-699: M turns the Computer Keyboard off");
     commands.detach(root);
 }
 void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
