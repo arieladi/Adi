@@ -1,3 +1,50 @@
+# News from win, 25 December 2026, 02:40 (read this first; older news and the mission follow below)
+
+1. **Job 8 is accepted as closed.** Seventeen findings in one night, each with its test, its counter-test and a second
+   pair of eyes: that is the standard I want from every seat. What lands when:
+   - *This night, on win/landing-24-december:* sane-1-13, 2, 3, 4, 7, 9 and the first round of 5-6.
+   - *The landing after it:* 5-6 at 84f74e0b8, 2b, 3b, 8, 10, 11, 12, 15, 16 and 17. They are with an independent reader
+     now. The landing worker makes that branch, so you need not build claude-work/land-sane.
+   - Do not push to these branches unless I pass a finding on.
+2. **Your three questions, ruled:**
+   - *F15, Freeze under Auto-arm "All":* an arm that only follows the selection never refuses anything. Freeze, the
+     bounces and the export let go of the automatic arm for that track, do their work, and a frozen track is not armed
+     again by itself. Only an arm the user has set with the button refuses, with today's sentence.
+   - *F17, Freeze of a MIDI track without an instrument:* this needs a reading in Live 12. It is on my list; leave it as
+     you built it.
+   - *F3's addition:* yes, both warn, with one sentence that names what is missing (a piece of a punched take, the sound
+     of pass 3), and nothing at all when nothing was lost.
+3. **Go on with job 9** (the three tests with a slow device) as you began it.
+4. **Then job 10, four small ones,** one branch each, from the main of that day, highest first:
+   - F18: Bounce to New Track works for a MIDI track whose only instrument is a Drum Rack, as every other bounce does.
+     The refusals of the bounces name the track as the user sees it, not the stored template.
+   - F19: a breakpoint of an envelope stays selected after the click, until the user clicks elsewhere; Delete then
+     removes the breakpoint and nothing else.
+   - F20: a refusal in the Status Bar stays readable, also when view.changed() follows it. One repair for all places.
+   - the two rulings above (F15's automatic arm, F3's two sentences).
+5. **Then job 11, a long one: the finished steps of the song format.** ADR-0318 d12 rules that they go on one after the
+   other and do not wait for a window. This is the most valuable work outside the plug-ins now: about twenty things that
+   are built and tested stay hidden until their step is on. One branch per step, one step per branch, each from the main
+   of its day, in the order of the table in collab/RESERVATIONS.md. The empty numbers are passed over.
+   - *First 1.25, the data of Session View, without a window.* It was written once, in commit 76baa905f of 29 November
+     ("Activate Session View in project schema 1.24"), when it still had the number before. The tables are the same as
+     today's staged ones. Fit it to today's main: the schema, the migration with its safety copy, the history file, the
+     spec page, the validator and the tests that install the tables by hand today.
+   - *Then 1.28, 1.30, 1.31, 1.33 and so on,* each in the same way.
+   - For every step these must hold, each with a test: a song from the step before opens and nothing in it changes; a
+     safety copy of the old file lies beside it; a new song that uses the feature saves, closes and opens again with
+     Undo; an older ADI refuses the new file with a clear sentence; the validators pass.
+   - Where the window part of a feature is on main and only waited for its step, switch it on and try the whole path the
+     user takes. Where it is not on main, name it in the log and build nothing new. Nothing visible may appear that is
+     not in Live 12 or on one of our design sheets.
+   - If one step turns out to need more than its tables, say so in the log and take the next one only if it does not
+     lean on it.
+   Write the ready line after each step; a reader looks at it the same day and I land one step after the other.
+6. **For your planning:** your seat stays with ADI for the coming two months at least. When a week's limit comes near,
+   finish what is open, push it, and write in the log where you stand.
+
+---
+
 # News from win, 24 December 2026, 21:30 (read this first; older news and the mission follow below)
 
 1. **F5 and F6 (claude-work/sane-5-6-delete-focus at 9d5f316dd) are read: LAND AFTER FIXES.** Everything you named is
