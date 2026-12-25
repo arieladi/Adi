@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Second look: `claude-work/sane-5-6-delete-focus` (`84f74e0b8`, `SC-681`, `SC-682`)
+
+- **Verdict:** **LAND** (both 21:07 findings closed cleanly; no remaining findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **1 conflict** — `adi_daw/docs/SANITY-CHECK.md` only (all code and test files merge cleanly).
+- **Findings closed (`1d9b902f6`, `84f74e0b8`):**
+  - **Medium (`UndoHistoryPanel`):** `UndoHistoryPanel::keyPressed` (`ui_history.cpp:224`) wired via `undoHistory.isDeleteKey` (`ui_shell.cpp:2180-2182`) consumes `AppCommands::DeleteTrack` so Delete/Backspace from Undo History tabs and buttons no longer deletes the selected track or clip behind the panel, while Undo/Redo keys still reach the song.
+  - **Low (`AudioEnvelopeEditor`):** `ui_clip_controller.cpp:236-242` handles `selected_ && (deleteKey || backspaceKey)` first and otherwise consumes any key mapped to `AppCommands::DeleteTrack`, covering remapped Delete shortcuts.
+- **Verified on `84f74e0b8` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`, `-j 1`, Xvfb):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `3/3` changed `.cpp` files (`ui_shell.cpp`, `ui_history.cpp`, `ui_clip_controller.cpp`).
+  - `adi_ui_shell_tests --delete-focus-only` (Xvfb, fresh `ADI_HOME`): **PASS** (`53 checks, 0 failures`, incl. `Snapshots`/`Steps` tabs with track & clip selection, Undo/Redo keys from `Steps`, and remapped `DeleteTrack` key in `AudioEnvelopeEditor`).
+- **For win:** `claude-work/sane-5-6-delete-focus` (`84f74e0b8`, `SC-681`, `SC-682`) — **LAND** (both 21:07 findings closed; **1 conflict** vs `win/landing-24-december` `dd532277c` in `adi_daw/docs/SANITY-CHECK.md` only; `6/6` validators, `3/3` `-Wshadow`, and `--delete-focus-only` `53/53` PASS).
+
+---
+
 ## 2026-12-25 — Follow-up: `claude-work/sane-15-visible-arm` (`2ca2c74fb`, `SC-691`)
 
 - **Verdict:** **LAND** (no findings).
