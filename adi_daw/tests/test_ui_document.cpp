@@ -9029,6 +9029,11 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
                   landed->message.find("Audio stayed in the recording folder because no audio remains within the "
                                        "compensated punch range") != std::string::npos,
               "SC-679: audio outside its punch range with the MIDI kept still warns, so the window shows it");
+    else
+        check(landed && landed->warns() &&
+                  landed->message.find("A piece of the take is missing: the audio of \"3 Audio\" fell outside its "
+                                       "compensated punch range.") != std::string::npos,
+              "SC-679: a punched take that lost one track's audio warns and names the track");
     auto &db = doc->store().db();
     check(db.execAndGet("SELECT count(*) FROM media_files").getInt() == (keepSecondAudio ? 1 : 0) &&
               db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4").getInt() == 0,
@@ -9067,6 +9072,95 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
                   std::all_of(samples.begin(), samples.end(), [](float value) { return value == .25f; }),
               "SC-26: the retained WAV contains all the original punched PCM");
     }
+}
+// SC-679 (F3, ruled 25 December): a take that lost the sound of one track says so in one sentence, and the
+// window shows it (a song opened during the take, a save waiting for it test warns()). A take that lost
+// nothing does not warn. "3 Audio" corrects by the device's round trip, "4 Audio" keeps monitoring latency.
+void lostTakeAudioWarns(const std::filesystem::path &dir, bool loop, bool midiOnly, bool lost) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "lost-take-audio.adi", true, {}, error);
+    check(doc != nullptr, "SC-679: a project for a take that may lose audio");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr int frames = 64;
+    const auto loopEnd = doc->view().current()->tempo->secondsToTicks(4.0 * frames / 48000.0);
+    if (!set("track.setArm", {{"id", 2}, {"armed", true}}) || !set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) ||
+        !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) ||
+        (!midiOnly && (!set("track.setArm", {{"id", 5}, {"armed", true}}) ||
+                       !set("track.setMonitorMode", {{"id", 5}, {"mode", 1}}) ||
+                       !set("track.setKeepMonitoringLatency", {{"id", 5}, {"on", true}}))) ||
+        (loop && !set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", loopEnd}})) || !doc->synchronise())
+        throw std::runtime_error("could not configure the take that may lose audio");
+    doc->prepare(48000, frames);
+    // A round trip longer than the whole take leaves nothing of "3 Audio" inside it.
+    const auto recovery = dir / "recordings";
+    if (!doc->startRecording(0, 1, false, lost ? 16 * frames : 0, media::pathUtf8(recovery)))
+        throw std::runtime_error(doc->error());
+    std::array<float, frames> in{}, left{}, right{};
+    in.fill(.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
+              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+          "SC-679: one note is played while the take records");
+    // Five blocks: the loop of four wraps once, so the loop take has two passes.
+    for (int i = 0; i < 4; ++i)
+        block();
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-679: the take settles");
+    const auto landed = doc->takeLanded();
+    auto &db = doc->store().db();
+    const auto clipsOn = [&](int track) {
+        return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=" + std::to_string(track)).getInt();
+    };
+    check(landed && landed->ok && clipsOn(2) >= 1, "SC-679: the take lands with its MIDI");
+    if (!lost) {
+        check(landed && !landed->warns() && landed->message.find("is missing") == std::string::npos &&
+                  clipsOn(4) >= 1 && (midiOnly || clipsOn(5) >= 1),
+              loop ? "SC-679: a loop take that lost nothing does not warn"
+                   : "SC-679: a take that lost nothing does not warn");
+        return;
+    }
+    std::filesystem::path capture;
+    for (const auto &entry : std::filesystem::directory_iterator(recovery))
+        if (entry.is_directory() && media::pathUtf8(entry.path().filename()).starts_with(".adi-record-"))
+            capture = entry.path();
+    const bool named = landed && !capture.empty() && landed->message.find(media::pathUtf8(capture)) != std::string::npos;
+    check(clipsOn(4) == 0 && (midiOnly || clipsOn(5) >= 1),
+          "SC-679: the track whose sound fell outside the take gets no clip, the others do");
+    if (loop)
+        check(named && landed->warns() &&
+                  landed->message.find("The sound of passes 1 and 2 on \"3 Audio\" is missing: after latency "
+                                       "compensation, none of it lies within the take.") != std::string::npos &&
+                  (!midiOnly || landed->message.starts_with("Recorded MIDI in the loop.")),
+              midiOnly ? "SC-679: a loop take that kept only its MIDI warns and names the track and its passes"
+                       : "SC-679: a loop take that lost one track's passes warns and names the track and its passes");
+    else
+        check(named && landed->warns() &&
+                  landed->message.find("A piece of the take is missing: the audio of \"3 Audio\" fell before the "
+                                       "song's start after latency compensation.") != std::string::npos,
+              "SC-679: a take that lost one track's audio before the song's start warns and names the track");
 }
 // MX-23 and SRF-02: a fader dragged is heard while it moves, writes nothing until the mouse lets go, then
 // lands as one undo step; Esc puts it back (Live 12 manual 18.1).
@@ -13027,6 +13121,18 @@ int main(int argc, char **argv) {
             refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
             test::TempDirectory punched("ui_document", "mixed-punch-outside");
             mixedPunchKeepsMidi(punched.path());
+            test::TempDirectory partlyPunched("ui_document", "mixed-punch-partly-outside");
+            mixedPunchKeepsMidi(partlyPunched.path(), true);
+            test::TempDirectory lostLinear("ui_document", "lost-take-audio-linear");
+            lostTakeAudioWarns(lostLinear.path(), false, false, true);
+            test::TempDirectory keptLinear("ui_document", "kept-take-audio-linear");
+            lostTakeAudioWarns(keptLinear.path(), false, false, false);
+            test::TempDirectory lostLoop("ui_document", "lost-take-audio-loop");
+            lostTakeAudioWarns(lostLoop.path(), true, false, true);
+            test::TempDirectory lostLoopMidi("ui_document", "lost-take-audio-loop-midi");
+            lostTakeAudioWarns(lostLoopMidi.path(), true, true, true);
+            test::TempDirectory keptLoop("ui_document", "kept-take-audio-loop");
+            lostTakeAudioWarns(keptLoop.path(), true, false, false);
         } catch (const std::exception &error) {
             check(false, error.what());
         }
@@ -13237,6 +13343,16 @@ int main(int argc, char **argv) {
         mixedPunchKeepsMidi(punchRecoveryDir.path());
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
+        test::TempDirectory lostLinearDir("ui_document", "lost-take-audio-linear");
+        lostTakeAudioWarns(lostLinearDir.path(), false, false, true);
+        test::TempDirectory keptLinearDir("ui_document", "kept-take-audio-linear");
+        lostTakeAudioWarns(keptLinearDir.path(), false, false, false);
+        test::TempDirectory lostLoopDir("ui_document", "lost-take-audio-loop");
+        lostTakeAudioWarns(lostLoopDir.path(), true, false, true);
+        test::TempDirectory lostLoopMidiDir("ui_document", "lost-take-audio-loop-midi");
+        lostTakeAudioWarns(lostLoopMidiDir.path(), true, true, true);
+        test::TempDirectory keptLoopDir("ui_document", "kept-take-audio-loop");
+        lostTakeAudioWarns(keptLoopDir.path(), true, false, false);
         test::TempDirectory latencyDir("ui_document", "latency");
         test::TempDirectory calibrated("ui_document", "calibrated-loop");
         calibratedOverdub(calibrated.path());
