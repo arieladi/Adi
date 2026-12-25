@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-25 — Review: `claude-work/sane-17-freeze-beside-rack` (`ba38a0b4d`, `SC-693`)
+
+- **Verdict:** **LAND** (no findings).
+- **Merge vs `win/landing-24-december` (`dd532277c`):** **0 conflicts** (clean auto-merge).
+- **Verified on `ba38a0b4d` (Linux, GCC 15.2.0, `-DADI_WERROR=ON`):**
+  - `6/6` `adi_daw/tools/validate_*.py` PASS (`0` problems).
+  - Explicit `-Wshadow -Werror=shadow` clean (`0` warnings) on `2/2` changed `.cpp` files (`freeze_capture.cpp`, `project_document.cpp`).
+  - `adi_ui_document_tests --export-blocks-only`: **PASS** (`26 checks, 0 failures` — `unplayableRackFreeze` covers Bounce to New Track via `bounceSelection`, Freeze Track, Bounce Track in Place, forwarded-MIDI refusal without an instrument, and placeholder refusal).
+- **Audit:** `unresolved(session)` (`freeze_capture.cpp:212-226`) matches `session.cpp:2787-2793`'s exact unsupported-rack message, still refuses placeholders, ownerless devices (`!layout.trackOf(row.id)`), and any other problem in `session.problems()`. `project_document.cpp:2500-2507, 2678-2685` queries `render::unplayableForExport(session_, sources)` at `PreFader` (skipping `Consolidate`) and appends the rack notice to `<label> complete.`.
+- **For win:** `claude-work/sane-17-freeze-beside-rack` (`ba38a0b4d`, `SC-693`) — **LAND** (no findings; `0` conflicts vs `win/landing-24-december` `dd532277c`; `6/6` validators, `2/2` `-Wshadow`, and `adi_ui_document_tests --export-blocks-only` `26/26` PASS).
+
+---
+
 ## 2026-12-25 — Review: `claude-work/sane-8-freeze-while-playing` (`335904d7f`, `SC-684`)
 
 - **Verdict:** **LAND** (no findings).
