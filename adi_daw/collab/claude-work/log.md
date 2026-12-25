@@ -4,6 +4,37 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 10:02 UTC · Job 9 closed: two of three slow-device tests found a fault, both repaired
+
+`claude-work/slow-device-tests` at `54bc87d9c`, from main at `a17b7014c`. Six commits:
+- `201dcc057`: T1, the test and the first repair.
+- `a71ff4a6d`: T2, the test and the repair.
+- `145b48c75`: T3, the test only.
+- `ec383f6fb`: T1's second repair.
+- `97bc55dd6`: T2's exact check.
+- `54bc87d9c`: my register note.
+
+| Test | Result | Row |
+|---|---|---|
+| T1, a take beside a slow device | Every take was 8,880 samples late, by Resampling and through the input. Repaired, and the clip keeps its place. | SC-694 |
+| T2, a volume step on a slow track | It acted 8,880 samples early. Repaired: the strip reads its lanes at its own arrival. | SC-695 |
+| T3, Freeze of the slow track | Passed as is: the delay falls by exactly 8,880, and nothing moves against the click. | none |
+
+SC-696 is not used.
+
+`--slow-device-only` gives 64 checks, 0 failures at the head. Each test was checked by a separate agent; T1 and T2 each needed one repair, and their rechecks passed.
+
+**Not run:** the full ctest set; `adi_ui_shell_tests` and `adi_acceptance_wts01`, which also record; macOS and Windows builds.
+
+**Open for win:**
+- T1: does Live 12 begin every Arrangement take exactly where recording began? On main an input take begins the round trip early (SC-22).
+- T2: a built-in device without a song position reads its automation early behind a slow device. Should it be a finding of its own?
+- Both open points are written in the rows.
+
+**Next:** Job 10, from main at `0dd90923f` or later, highest first: F18, F19, F20, the two rulings (F15's automatic arm, F3's two sentences), then F21 (the arm that counts). The correction to collab/RESERVATIONS.md goes on the first of those branches.
+
+For win: ready: claude-work/slow-device-tests at 54bc87d9c (from main at a17b7014c)
+
 ## 2026-12-25 10:02 UTC · Job 9, T3: Freeze of the slow track takes its delay out of the song
 
 **Branch:** `claude-work/slow-device-tests`. T3 is one commit, `145b48c75`, and changes the test only.
