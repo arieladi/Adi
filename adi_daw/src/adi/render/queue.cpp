@@ -532,7 +532,11 @@ void detail::checkBackgroundOutput(const Job& job, const rows::Model* model, std
 }
 
 std::string offlineAdmissionError(const rows::Model& model, std::span<const Source> sources, OfflineAdmission,
-                                  const ShownArm& armed) {
+                                  const ShownArm& armed, const ShownNames& shown) {
+    const auto named = [&shown](const rows::Track& track) {
+        if (const auto found = shown.find(track.id); found != shown.end()) return found->second;
+        return track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
+    };
     const auto monitors = [&](const rows::Track& track) {
         return inputMonitor(track, armed ? armed(track) : track.recordArmed);
     };
@@ -590,7 +594,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         if (!inAudioPath && !(includeExternalMidi && hardwareMidi && !track.frozen && !inFrozenGroup(track))) continue;
         if (std::binary_search(model.staleFrozenTracks.begin(), model.staleFrozenTracks.end(), track.id)) {
             if (!error.empty()) error.push_back('\n');
-            error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
+            error += named(track);
             error += " has a stale freeze after a change to clip volume or Auto Fades."
                      " Unfreeze and freeze it again before rendering.";
             continue;
@@ -601,7 +605,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
         const bool monitoring = inAudioPath && monitors(track);
         if (!hardware && !monitoring) continue;
         if (!error.empty()) error.push_back('\n');
-        error += track.name.empty() ? "Track #" + std::to_string(track.id) : track.name;
+        error += named(track);
         if (hardware) {
             error += " sends ";
             error += hardwareMidi && hardwareAudio ? "audio and MIDI" : hardwareMidi ? "MIDI" : "audio";
@@ -616,9 +620,9 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
 }
 
 std::string offlineAdmissionError(const engine::Session& session, std::span<const Source> sources,
-                                  OfflineAdmission admission) {
+                                  OfflineAdmission admission, const ShownNames& shown) {
     return offlineAdmissionError(session.model(), sources, admission,
-                                 [&session](const rows::Track& track) { return session.recordArmed(track); });
+                                 [&session](const rows::Track& track) { return session.buttonArmed(track); }, shown);
 }
 
 std::vector<std::string> unavailableForExport(const engine::Session& session, std::span<const Source> sources) {
@@ -1094,7 +1098,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
                 [&](const engine::Session& candidate) {
                     if (background && job.regionId) detail::checkBackgroundOutput(job, &candidate.model());
                     result.admissionError = offlineAdmissionError(candidate, std::span(&job.source, 1),
-                                                                  control.offlineAdmission);
+                                                                  control.offlineAdmission, control.shownNames);
                     if (!result.admissionError.empty()) throw std::runtime_error(result.admissionError);
                 });
             auto blockingProblems = session.exportBlockingProblems();

@@ -317,7 +317,8 @@ FreezeAudioCapture captureFreezeAudio(Store &store, FreezeCaptureSpec spec, engi
             const auto armed = [&arms](const rows::Track& track) {
                 return resolveTrackArm(arms, track.id, track.recordArmed);
             };
-            if (auto admissionError = offlineAdmissionError(model, sources, control.offlineAdmission, armed);
+            if (auto admissionError = offlineAdmissionError(model, sources, control.offlineAdmission, armed,
+                                                                control.shownNames);
                 !admissionError.empty())
                 throw std::runtime_error(std::move(admissionError));
             const auto imageBytes = background ? detail::backgroundImageBytes(source) : 0;

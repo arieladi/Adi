@@ -329,7 +329,8 @@ class ProjectDocument final : public engine::BlockProcessor {
         bool ok = false;
         std::vector<std::int64_t> clips;
         std::string message;
-        // SC-679: the MIDI was added and the audio was refused. The message still has to be seen.
+        // SC-679: the MIDI was added and the audio was refused, or a track's audio was lost (punched or
+        // loop take). The message still has to be seen.
         bool audioRefused = false;
         [[nodiscard]] bool warns() const noexcept { return !ok || audioRefused; }
     };

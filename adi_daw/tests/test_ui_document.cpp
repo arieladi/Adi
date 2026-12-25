@@ -9029,6 +9029,11 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
                   landed->message.find("Audio stayed in the recording folder because no audio remains within the "
                                        "compensated punch range") != std::string::npos,
               "SC-679: audio outside its punch range with the MIDI kept still warns, so the window shows it");
+    else
+        check(landed && landed->warns() &&
+                  landed->message.find("A piece of the take is missing: the audio of \"3 Audio\" fell outside its "
+                                       "compensated punch range.") != std::string::npos,
+              "SC-679: a punched take that lost one track's audio warns and names the track");
     auto &db = doc->store().db();
     check(db.execAndGet("SELECT count(*) FROM media_files").getInt() == (keepSecondAudio ? 1 : 0) &&
               db.execAndGet("SELECT count(*) FROM clips WHERE track_id=4").getInt() == 0,
@@ -9067,6 +9072,95 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
                   std::all_of(samples.begin(), samples.end(), [](float value) { return value == .25f; }),
               "SC-26: the retained WAV contains all the original punched PCM");
     }
+}
+// SC-679 (F3, ruled 25 December): a take that lost the sound of one track says so in one sentence, and the
+// window shows it (a song opened during the take, a save waiting for it test warns()). A take that lost
+// nothing does not warn. "3 Audio" corrects by the device's round trip, "4 Audio" keeps monitoring latency.
+void lostTakeAudioWarns(const std::filesystem::path &dir, bool loop, bool midiOnly, bool lost) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "lost-take-audio.adi", true, {}, error);
+    check(doc != nullptr, "SC-679: a project for a take that may lose audio");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr int frames = 64;
+    const auto loopEnd = doc->view().current()->tempo->secondsToTicks(4.0 * frames / 48000.0);
+    if (!set("track.setArm", {{"id", 2}, {"armed", true}}) || !set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) ||
+        !set("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) ||
+        (!midiOnly && (!set("track.setArm", {{"id", 5}, {"armed", true}}) ||
+                       !set("track.setMonitorMode", {{"id", 5}, {"mode", 1}}) ||
+                       !set("track.setKeepMonitoringLatency", {{"id", 5}, {"on", true}}))) ||
+        (loop && !set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", loopEnd}})) || !doc->synchronise())
+        throw std::runtime_error("could not configure the take that may lose audio");
+    doc->prepare(48000, frames);
+    // A round trip longer than the whole take leaves nothing of "3 Audio" inside it.
+    const auto recovery = dir / "recordings";
+    if (!doc->startRecording(0, 1, false, lost ? 16 * frames : 0, media::pathUtf8(recovery)))
+        throw std::runtime_error(doc->error());
+    std::array<float, frames> in{}, left{}, right{};
+    in.fill(.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
+              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+          "SC-679: one note is played while the take records");
+    // Five blocks: the loop of four wraps once, so the loop take has two passes.
+    for (int i = 0; i < 4; ++i)
+        block();
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-679: the take settles");
+    const auto landed = doc->takeLanded();
+    auto &db = doc->store().db();
+    const auto clipsOn = [&](int track) {
+        return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=" + std::to_string(track)).getInt();
+    };
+    check(landed && landed->ok && clipsOn(2) >= 1, "SC-679: the take lands with its MIDI");
+    if (!lost) {
+        check(landed && !landed->warns() && landed->message.find("is missing") == std::string::npos &&
+                  clipsOn(4) >= 1 && (midiOnly || clipsOn(5) >= 1),
+              loop ? "SC-679: a loop take that lost nothing does not warn"
+                   : "SC-679: a take that lost nothing does not warn");
+        return;
+    }
+    std::filesystem::path capture;
+    for (const auto &entry : std::filesystem::directory_iterator(recovery))
+        if (entry.is_directory() && media::pathUtf8(entry.path().filename()).starts_with(".adi-record-"))
+            capture = entry.path();
+    const bool named = landed && !capture.empty() && landed->message.find(media::pathUtf8(capture)) != std::string::npos;
+    check(clipsOn(4) == 0 && (midiOnly || clipsOn(5) >= 1),
+          "SC-679: the track whose sound fell outside the take gets no clip, the others do");
+    if (loop)
+        check(named && landed->warns() &&
+                  landed->message.find("The sound of passes 1 and 2 on \"3 Audio\" is missing: after latency "
+                                       "compensation, none of it lies within the take.") != std::string::npos &&
+                  (!midiOnly || landed->message.starts_with("Recorded MIDI in the loop.")),
+              midiOnly ? "SC-679: a loop take that kept only its MIDI warns and names the track and its passes"
+                       : "SC-679: a loop take that lost one track's passes warns and names the track and its passes");
+    else
+        check(named && landed->warns() &&
+                  landed->message.find("A piece of the take is missing: the audio of \"3 Audio\" fell before the "
+                                       "song's start after latency compensation.") != std::string::npos,
+              "SC-679: a take that lost one track's audio before the song's start warns and names the track");
 }
 // MX-23 and SRF-02: a fader dragged is heard while it moves, writes nothing until the mouse lets go, then
 // lands as one undo step; Esc puts it back (Live 12 manual 18.1).
@@ -10345,6 +10439,104 @@ void unplayableRackFreeze(const std::filesystem::path &dir) {
     (void)dir; // OneShot, which gives 1 MIDI its audio output, needs the Pure Data tier.
 #endif
 }
+// SC-697: Bounce to New Track of a MIDI track whose only instrument is a Drum Rack goes on, as Bounce
+// Track in Place does. The window's track menu and command call bounceSelection with the selected range
+// (AdiRootComponent::renderTrack). An empty Drum Rack in a song without the drum storage, an empty one
+// with it, and one with a sample on a pad. The refusal of a MIDI track with no instrument names the track
+// as its header shows it ("2 MIDI"), not the stored "# MIDI".
+void drumRackBounce(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "drum-rack-bounce.adi", true, device::withBuiltinDevices(), error);
+    check(doc != nullptr, "SC-697: a new song");
+    if (!doc)
+        return;
+    auto &db = doc->store().db();
+    const auto clipId = db.execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM clips").getInt64();
+    std::vector<OpRequest> first(2);
+    first[0].opType = "clip.create";
+    first[0].payload = {{"id", clipId}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+    first[1].opType = "note.insert";
+    first[1].payload = {{"clip", clipId}, {"note", 1}, {"start", 0}, {"dur", textproj::kPPQ}, {"key", 60}, {"vel", 127}};
+    std::vector<OpRequest> other(first);
+    other[0].payload["id"] = other[1].payload["clip"] = clipId + 1;
+    other[0].payload["track"] = 3;
+    const bool clips = doc->ops().submit(std::move(first)).ok && doc->ops().submit(std::move(other)).ok &&
+                       doc->synchronise();
+    // The rack the Browser offered before the drum storage, as a song made then holds it.
+    const bool legacy = clips && doc->insertBuiltin("org.adidaw.rack.drum", 2, std::nullopt);
+    check(legacy && !db.tableExists("rack_drum_chains") &&
+              db.execAndGet("SELECT name FROM tracks WHERE id=3").getString() == "# MIDI",
+          "SC-697: an empty Drum Rack and a MIDI clip on 1 MIDI, a MIDI clip and no devices on 2 MIDI (stored \"# MIDI\")");
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const auto trackCount = [&] { return db.execAndGet("SELECT count(*) FROM tracks").getInt(); };
+    // As renderTrack asks it: the whole range of one track.
+    const auto bounce = [&](std::int64_t source) {
+        const auto before = trackCount();
+        const bool started = doc->bounceSelection({{source}, {1, 0}, {1, 1000000000}}, {});
+        auto said = started ? finish() : doc->error();
+        if (started && said.find(" complete.") != std::string::npos && trackCount() != before + 1)
+            said += " (no new track)";
+        return said;
+    };
+    // Undo a bounce that went on, so the source plays again for the next step.
+    const auto undo = [&](const std::string &said) {
+        return said.find(" complete.") == std::string::npos || (doc->ops().undo().ok && doc->synchronise());
+    };
+    const auto oldRack = bounce(2);
+    check(oldRack == "Bounce to New Track complete. \"Drum Rack\" cannot play yet and is left out, as it is in playback.",
+          ("SC-697: Bounce to New Track of 1 MIDI with an empty Drum Rack goes on: " + oldRack).c_str());
+    const bool undone = undo(oldRack);
+    const auto none = bounce(3);
+    check(undone && none == "Bounce to New Track failed. Track \"2 MIDI\" cannot be bounced because it has no audio output.",
+          ("SC-697: the refusal names 2 MIDI as its header shows it: " + none).c_str());
+    if (!test::installDrumChains(doc->store()))
+        return;
+    const bool made = doc->insertBuiltin(kDrumRackUid, 3, std::nullopt);
+    check(made, ("SC-697: an empty Drum Rack on 2 MIDI in a song with the drum storage. " + doc->error()).c_str());
+    if (!made)
+        return;
+    const auto emptyRack = bounce(3);
+    check(emptyRack == "Bounce to New Track complete.",
+          ("SC-697: Bounce to New Track of 2 MIDI with an empty Drum Rack that can play goes on: " + emptyRack).c_str());
+    const bool undoneAgain = undo(emptyRack);
+    const auto tone = dir / "drum-bounce-tone.wav";
+    {
+        std::vector<float> samples(24000);
+        for (std::size_t at = 0; at < samples.size(); ++at)
+            samples[at] = static_cast<float>(.5 * std::sin(static_cast<double>(at) * .13));
+        audio::WavWriter writer(tone, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto rack = db.execAndGet("SELECT COALESCE((SELECT d.id FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                                    "WHERE c.track_id=3 AND d.is_rack=1 AND d.rack_kind='drum'),0)").getInt64();
+    const std::array files{tone};
+    const bool pad = undoneAgain && doc->loadDrumSamples(3, rack, 60, files, 7);
+    check(pad, ("SC-697: a sample on the Drum Rack's pad for the clip's note. " + doc->error()).c_str());
+    if (!pad)
+        return;
+    const auto playing = bounce(3);
+    const auto mediaId = db.execAndGet("SELECT COALESCE((SELECT a.media_id FROM audio_clips a JOIN clips c "
+                                       "ON c.id=a.clip_id ORDER BY c.id DESC LIMIT 1),0)").getInt64();
+    std::string problem;
+    const auto rendered = mediaId == 0 ? std::filesystem::path()
+                          : media::resolveMedia(media::projectFolder(doc->store()), media::mediaRow(db, mediaId), problem);
+    check(playing == "Bounce to New Track complete." && !rendered.empty() && audibleWav(rendered),
+          ("SC-697: Bounce to New Track of 2 MIDI renders its Drum Rack's pad: " + playing + " " + problem).c_str());
+    doc->release();
+#else
+    (void)dir; // The Drum Rack's pad plays OneShot, which needs the Pure Data tier.
+#endif
+}
 // SC-691: a render counts the arm the Arm button shows. Two audio tracks, Voice and Guitar, take their
 // input from the audio interface and monitor on Auto. Voice is armed in the song (a script's track.setArm,
 // or a song saved that way) and the Arm button clicks it off: Export, Bounce to New Track and Freeze go on.
@@ -10437,6 +10629,183 @@ void shownArmRenders(const std::filesystem::path &dir) {
           ("SC-691: Freeze goes on with Voice's Arm button off: " + frozen).c_str());
     doc->release();
 }
+
+// SC-697: the check before a render names each track as its header shows it, not its stored template.
+// The new song's first audio track holds a clip and is renamed "# Voice", which its header shows as
+// "3 Voice" (Live 12 manual 18.2). It takes its input from the audio interface, monitors on Auto and is
+// armed with the button. Bounce to New Track, Bounce Track in Place and Freeze each refuse it, as SC-691
+// rules, and the sentence names "3 Voice".
+void shownNameRefusals(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "shown-name-refusals.adi", true, {}, error);
+    check(doc != nullptr, "SC-697: a new song for the shown names");
+    if (!doc)
+        return;
+    constexpr std::int64_t audioTrack = 4;
+    auto &db = doc->store().db();
+    const auto wav = dir / "shown-name.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    bool placed = doc->prepareImport(media::pathUtf8(wav), 1, import);
+    if (placed) {
+        auto drop = ui::dropAudio(*doc->view().current(), audioTrack, 0, "Loud", import);
+        OpRequest rename;
+        rename.opType = "track.rename";
+        rename.payload = {{"id", audioTrack}, {"name", "# Voice"}};
+        OpRequest input;
+        input.opType = "track.setInput";
+        input.payload = {{"id", audioTrack}, {"input", "ext:mono:1"}};
+        auto monitor = ui::setMonitor(doc->view().current()->tracks, doc->recordStates(), audioTrack, {audioTrack},
+                                      ui::Monitor::Auto);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise() &&
+                 doc->ops().submit(rename).ok && doc->synchronise() && doc->ops().submit(input).ok && doc->synchronise() && monitor.refusal.empty() &&
+                 doc->ops().submit(std::move(monitor.ops)).ok && doc->synchronise();
+    }
+    if (placed) {
+        auto arm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), audioTrack, {audioTrack}, true,
+                                 false);
+        placed = arm.refusal.empty() && doc->ops().submit(std::move(arm.ops)).ok && doc->synchronise() &&
+                 doc->recordStates().at(audioTrack).armed;
+    }
+    const ui::SnapshotReader shown(doc->view().current());
+    check(placed && db.execAndGet("SELECT name FROM tracks WHERE id=4").getString() == "# Voice" && shown.get() &&
+              ui::shownTrackName(shown, audioTrack) == "3 Voice",
+          "SC-697: a clip on 3 Voice (stored \"# Voice\"), its input from the interface, Monitor Auto, armed with the button");
+    if (!placed)
+        return;
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    const bool bouncingNew = doc->bounceTrackToNewTrack(audioTrack);
+    const auto toNew = bouncingNew ? finish() : doc->error();
+    check(toNew == "Bounce to New Track failed. 3 Voice monitors live audio input.",
+          ("SC-697: Bounce to New Track names 3 Voice as its header shows it: " + toNew).c_str());
+    const bool bouncingInPlace = doc->bounceTrackInPlace(audioTrack);
+    const auto inPlace = bouncingInPlace ? finish() : doc->error();
+    check(inPlace == "Bounce Track in Place failed. 3 Voice monitors live audio input.",
+          ("SC-697: Bounce Track in Place names 3 Voice as its header shows it: " + inPlace).c_str());
+    const bool freezing = doc->freezeTrack(audioTrack);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(frozen == "Freeze Track failed. 3 Voice monitors live audio input.",
+          ("SC-697: Freeze names 3 Voice as its header shows it: " + frozen).c_str());
+    doc->release();
+}
+
+// SC-700 (the lead's ruling of 25 December on F15): an arm that only follows the selection never refuses.
+// Auto-arm on select "All" arms the selected audio track through the call the window makes
+// (Session::setSelectionArmedTrack, ui_main.cpp). The Export page's check, the export, both bounces and
+// Freeze go on; the frozen track is not armed again. An arm set with the button still refuses.
+void selectionArmRenders(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "selection-arm.adi", true, {}, error);
+    check(doc != nullptr, "SC-700: a new song");
+    if (!doc)
+        return;
+    constexpr std::int64_t voice = 4, guitar = 5;
+    auto &db = doc->store().db();
+    const auto wav = dir / "selection-arm-loud.wav";
+    {
+        std::vector<float> samples(48000, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        writer.close();
+    }
+    const auto edit = [&](std::string type, Payload payload) {
+        OpRequest request;
+        request.opType = std::move(type);
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok && doc->synchronise();
+    };
+    bool placed = true;
+    for (const auto track : {voice, guitar}) {
+        ui::AudioImport import;
+        placed = placed && doc->prepareImport(media::pathUtf8(wav), 1, import);
+        if (!placed)
+            break;
+        auto drop = ui::dropAudio(*doc->view().current(), track, 0, "Loud", import);
+        auto monitor = ui::setMonitor(doc->view().current()->tracks, doc->recordStates(), track, {track},
+                                      ui::Monitor::Auto);
+        placed = drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise() &&
+                 edit("track.rename", {{"id", track}, {"name", track == voice ? "Voice" : "Guitar"}}) &&
+                 edit("track.setInput", {{"id", track}, {"input", "ext:mono:1"}}) && monitor.refusal.empty() &&
+                 doc->ops().submit(std::move(monitor.ops)).ok && doc->synchronise();
+    }
+    placed = placed && doc->session().setSelectionArmedTrack(voice) && doc->recordStates().at(voice).armed &&
+             !doc->recordStates().at(guitar).armed &&
+             db.execAndGet("SELECT count(*) FROM tracks WHERE record_armed=1").getInt() == 0;
+    check(placed, "SC-700: Voice and Guitar on Monitor Auto with a clip; Voice armed only by its selection");
+    if (!placed)
+        return;
+    std::int64_t now = 0;
+    const auto finish = [&]() {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        if (!outcome.finished)
+            std::printf("Track render did not finish: %s\n", outcome.describe().c_str());
+        return doc->takeTrackRenderStatus().value_or(doc->error());
+    };
+    // The Export page asks this of the playing session before it starts (ui_main.cpp, the Simple page
+    // with the whole song, the advanced side with each track alone).
+    const std::array<render::Source, 1> wholeSong{render::Source{}};
+    const std::array<render::Source, 1> voiceAlone{render::Source{voice, engine::OfflineTap::PostFader}};
+    const auto songCheck = render::offlineAdmissionError(doc->session(), wholeSong);
+    const auto trackCheck = render::offlineAdmissionError(doc->session(), voiceAlone);
+    check(songCheck.empty() && trackCheck.empty(),
+          ("SC-700: the Export page does not refuse Voice, armed by its selection: " + songCheck + trackCheck).c_str());
+    const auto exported = exportThroughPage(*doc, dir, "selection arm export");
+    check(exported.state == render::JobState::Completed && audibleWav(dir / "selection arm export.wav"),
+          ("SC-700: Export goes on with Voice armed by its selection: " + exported.error).c_str());
+    const auto tracks = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+    const bool bouncing = doc->bounceSelection({{voice}, {1, 0}, {1, 500000000}}, {});
+    const auto bounced = bouncing ? finish() : doc->error();
+    check(bouncing && bounced == "Bounce to New Track complete." &&
+              db.execAndGet("SELECT count(*) FROM tracks").getInt() == tracks + 1,
+          ("SC-700: Bounce to New Track goes on with Voice armed by its selection: " + bounced).c_str());
+    const bool inPlace = doc->bounceTrackInPlace(voice);
+    const auto placedBounce = inPlace ? finish() : doc->error();
+    check(inPlace && placedBounce == "Bounce Track in Place complete." && doc->recordStates().at(voice).armed,
+          ("SC-700: Bounce Track in Place goes on, and Voice stays armed by its selection: " + placedBounce).c_str());
+    const bool freezing = doc->freezeTrack(voice);
+    const auto frozen = freezing ? finish() : doc->error();
+    check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
+          ("SC-700: Freeze goes on with Voice armed by its selection: " + frozen).c_str());
+    doc->tick(++now);
+    check(!doc->recordStates().at(voice).armed && db.execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 0,
+          "SC-700: the frozen Voice, still selected, is not armed again");
+
+    // An arm set with the Arm button still refuses, with the sentence SC-691 gives.
+    auto arm = ui::armTracks(doc->view().current()->tracks, doc->recordStates(), guitar, {guitar}, true, false);
+    check(arm.refusal.empty() && doc->ops().submit(std::move(arm.ops)).ok && doc->synchronise() &&
+              doc->recordStates().at(guitar).armed,
+          "SC-700: the Arm button arms Guitar");
+    const auto names = [](const std::string &message) {
+        return message.find("Guitar monitors live audio input.") != std::string::npos &&
+               message.find("Voice") == std::string::npos;
+    };
+    check(names(render::offlineAdmissionError(doc->session(), wholeSong)),
+          "SC-700: the Export page refuses Guitar, armed with the button");
+    const auto refused = exportThroughPage(*doc, dir, "selection arm button export");
+    check(refused.state != render::JobState::Completed && names(refused.error),
+          ("SC-700: Export refuses Guitar, armed with the button: " + refused.error).c_str());
+    const bool freezingGuitar = doc->freezeTrack(guitar);
+    const auto frozenGuitar = freezingGuitar ? finish() : doc->error();
+    check(names(frozenGuitar) && db.execAndGet("SELECT frozen FROM tracks WHERE id=5").getInt() == 0,
+          ("SC-700: Freeze refuses Guitar, armed with the button: " + frozenGuitar).c_str());
+    doc->release();
+}
+
 
 void trackRenderLifecycle(const std::filesystem::path &dir) {
     const auto project = dir / "freeze-document.adi";
@@ -12752,6 +13121,18 @@ int main(int argc, char **argv) {
             refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
             test::TempDirectory punched("ui_document", "mixed-punch-outside");
             mixedPunchKeepsMidi(punched.path());
+            test::TempDirectory partlyPunched("ui_document", "mixed-punch-partly-outside");
+            mixedPunchKeepsMidi(partlyPunched.path(), true);
+            test::TempDirectory lostLinear("ui_document", "lost-take-audio-linear");
+            lostTakeAudioWarns(lostLinear.path(), false, false, true);
+            test::TempDirectory keptLinear("ui_document", "kept-take-audio-linear");
+            lostTakeAudioWarns(keptLinear.path(), false, false, false);
+            test::TempDirectory lostLoop("ui_document", "lost-take-audio-loop");
+            lostTakeAudioWarns(lostLoop.path(), true, false, true);
+            test::TempDirectory lostLoopMidi("ui_document", "lost-take-audio-loop-midi");
+            lostTakeAudioWarns(lostLoopMidi.path(), true, true, true);
+            test::TempDirectory keptLoop("ui_document", "kept-take-audio-loop");
+            lostTakeAudioWarns(keptLoop.path(), true, false, false);
         } catch (const std::exception &error) {
             check(false, error.what());
         }
@@ -12824,7 +13205,10 @@ int main(int argc, char **argv) {
         browserInstrumentRenders(directory.path());
         unplayableRackExport(directory.path());
         unplayableRackFreeze(directory.path());
+        drumRackBounce(directory.path());
         shownArmRenders(directory.path());
+        shownNameRefusals(directory.path());
+        selectionArmRenders(directory.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -12959,6 +13343,16 @@ int main(int argc, char **argv) {
         mixedPunchKeepsMidi(punchRecoveryDir.path());
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
+        test::TempDirectory lostLinearDir("ui_document", "lost-take-audio-linear");
+        lostTakeAudioWarns(lostLinearDir.path(), false, false, true);
+        test::TempDirectory keptLinearDir("ui_document", "kept-take-audio-linear");
+        lostTakeAudioWarns(keptLinearDir.path(), false, false, false);
+        test::TempDirectory lostLoopDir("ui_document", "lost-take-audio-loop");
+        lostTakeAudioWarns(lostLoopDir.path(), true, false, true);
+        test::TempDirectory lostLoopMidiDir("ui_document", "lost-take-audio-loop-midi");
+        lostTakeAudioWarns(lostLoopMidiDir.path(), true, true, true);
+        test::TempDirectory keptLoopDir("ui_document", "kept-take-audio-loop");
+        lostTakeAudioWarns(keptLoopDir.path(), true, false, false);
         test::TempDirectory latencyDir("ui_document", "latency");
         test::TempDirectory calibrated("ui_document", "calibrated-loop");
         calibratedOverdub(calibrated.path());
@@ -13059,7 +13453,10 @@ int main(int argc, char **argv) {
         browserInstrumentRenders(exportBlocksDir.path());
         unplayableRackExport(exportBlocksDir.path());
         unplayableRackFreeze(exportBlocksDir.path());
+        drumRackBounce(exportBlocksDir.path());
         shownArmRenders(exportBlocksDir.path());
+        shownNameRefusals(exportBlocksDir.path());
+        selectionArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;

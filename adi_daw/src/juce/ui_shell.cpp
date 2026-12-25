@@ -2590,6 +2590,8 @@ void AdiRootComponent::vblankFrame() noexcept {
     vblankFrame_ = false;
 }
 void AdiRootComponent::frame() noexcept {
+    // A frame comes between two gestures: a save from now on clears what the last one said (SC-699).
+    saidSinceViewSave_ = false;
     browser.pollLibraryTransfer();
     browser.syncPreviewToggle();
     status.expireZoom();
@@ -3530,11 +3532,21 @@ bool AdiRootComponent::persist() {
     persistDue_.reset();
     if (editStore().schemaMajor() > kSchemaMajor)
         return true; // Keep view changes for this window without writing the newer project.
-    if (persistence_.save(window_, state_, error_))
+    // SC-699: what a gesture said stays in the Status Bar through the saves of that gesture, such as the
+    // one view.changed() makes. A save in a later gesture clears it, as does this save's own old failure.
+    std::string error;
+    const bool said = saidSinceViewSave_;
+    if (persistence_.save(window_, state_, error)) {
+        if (!error_.empty() && (!said || error_ == viewSaveError_)) {
+            error_.clear();
+            dirty_.mark(DirtySet::Status);
+        }
+        viewSaveError_.clear();
         return true;
-    if (onStatusMessage && !error_.empty())
-        onStatusMessage(error_);
-    dirty_.mark(DirtySet::Status);
+    }
+    viewSaveError_ = error;
+    say(std::move(error));
+    saidSinceViewSave_ = false;
     return false;
 }
 void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
@@ -5227,6 +5239,8 @@ bool AdiRootComponent::edited(const SubmitResult &result) {
 void AdiRootComponent::say(std::string message) {
     if (onStatusMessage && !message.empty() && message != error_)
         onStatusMessage(message);
+    if (!message.empty())
+        saidSinceViewSave_ = true;
     error_ = std::move(message);
     dirty_.mark(DirtySet::Status);
 }

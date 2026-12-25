@@ -5295,6 +5295,56 @@ class AdiApplication final : public juce::JUCEApplication,
                 check(buttonOff && !shown() && !stored() && exportPage_ && exportPage_->refusals().empty() &&
                           exportAdmissionError(exportPage_->choices()).empty(),
                       "SC-691: clicked off, the track armed only with the button does not grey Export");
+
+                // SC-700: Auto-arm on select "All", set as the Settings page sets it, arms the audio track when
+                // it is selected. An arm that only follows the selection never refuses: neither the Simple page
+                // nor the advanced side. Clicked off and armed with the button, it greys Export again.
+                auto &prefs = commands_->writableSettings();
+                const auto keptArm = prefs.get("record.autoArmOnSelect");
+                std::string why;
+                const bool allArm = prefs.set("record.autoArmOnSelect", std::string("all"), {}, why);
+                commands_->reload();
+                root_->arrangement.geometry.selection.track = audio;
+                root_->publishSelection();
+                document_->synchronise();
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                check(allArm && shown() && !stored() && exportPage_ && exportPage_->refusals().empty() &&
+                          exportPage_->exportButton.isEnabled() && exportAdmissionError(exportPage_->choices()).empty(),
+                      "SC-700: the audio track armed by its selection does not grey the Simple page");
+                if (exportPage_) {
+                    exportPage_->setAdvanced(true);
+                    auto &side = exportPage_->advanced();
+                    side.none.onClick();
+                    const auto &lines = side.sourceList.lines();
+                    for (std::size_t line = 0; line < lines.size(); ++line)
+                        if (lines[line].id == audio)
+                            side.sourceList.onToggle(line, true);
+                    const auto advanced = exportPage_->choices();
+                    check(advanced.batch.advanced && advanced.batch.sources == std::vector<std::int64_t>{audio} &&
+                              advanced.batch.leftOut.empty() && std::ranges::none_of(exportPage_->notes(), monitoring),
+                          "SC-700: the advanced side keeps the audio track armed by its selection");
+                    exportPage_->setAdvanced(false);
+                }
+                const bool selectionOff = root_->armTrack(audio, false) && document_->synchronise();
+                root_->frame();
+                const bool buttonArmed = selectionOff && !shown() && root_->armTrack(audio, false) &&
+                                         document_->synchronise();
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                check(buttonArmed && shown() && exportPage_ && !exportPage_->exportButton.isEnabled() &&
+                          std::ranges::any_of(exportPage_->refusals(), monitoring),
+                      "SC-700: the same track armed with the button greys Export, monitoring live input");
+                const bool released = root_->armTrack(audio, false) && document_->synchronise();
+                prefs.set("record.autoArmOnSelect", keptArm, {}, why);
+                commands_->reload();
+                root_->frame();
+                closeExport();
+                openExport(choices);
+                check(released && !shown() && exportPage_ && exportPage_->refusals().empty(),
+                      "SC-700: Auto-arm back as it was, the track unarmed for the export below");
             }
 
             accept();

@@ -309,6 +309,12 @@ Json encode(const TakePlan& plan) {
         {"projectUuid", plan.projectUuid}, {"sourceProject", plan.sourceProject}, {"sampleRate", plan.sampleRate},
         {"format", formatName(plan.format)}, {"targets", Json::array()}, {"loop", nullptr},
         {"placementOffsetSamples", plan.placementOffsetSamples}};
+    // A take beside a slow device keeps the song's delay, so a recovered take lands as it would
+    // have (SC-694). Without one the plan stays at schema 2.
+    if (plan.songDelaySamples != 0) {
+        value["schema"] = 3;
+        value["songDelaySamples"] = plan.songDelaySamples;
+    }
     for (std::size_t i = 0; i < plan.targets.size(); ++i) {
         const auto& target = plan.targets[i];
         const auto& id = plan.identities[i];
@@ -324,15 +330,20 @@ Json encode(const TakePlan& plan) {
 }
 TakePlan decode(const Json& value) {
     const auto schema = unsignedInteger(value.at("schema"));
-    const bool placed = schema == 2;
+    const bool delayed = schema == 3;
+    const bool placed = schema == 2 || delayed;
     if (schema == 1)
         fields(value, {"schema", "phase", "recordingId", "projectUuid", "sourceProject", "sampleRate", "format", "targets", "loop"});
+    else if (delayed)
+        fields(value, {"schema", "phase", "recordingId", "projectUuid", "sourceProject", "sampleRate", "format", "targets", "loop",
+                       "placementOffsetSamples", "songDelaySamples"});
     else if (placed)
         fields(value, {"schema", "phase", "recordingId", "projectUuid", "sourceProject", "sampleRate", "format", "targets", "loop", "placementOffsetSamples"});
     if ((schema != 1 && !placed) || value.at("phase") != "prepared")
         refuse("unsupported plan version or phase");
     TakePlan plan;
     if (placed) plan.placementOffsetSamples = offsetInteger(value.at("placementOffsetSamples"));
+    if (delayed) plan.songDelaySamples = offsetInteger(value.at("songDelaySamples"));
     plan.recordingId = textField(value.at("recordingId"));
     plan.projectUuid = textField(value.at("projectUuid"));
     plan.sourceProject = textField(value.at("sourceProject"), 65536);
@@ -609,6 +620,7 @@ OwnedPlan begin(const AudioRecordingSpec& spec, const fs::path& directory, std::
     plan.sampleRate = spec.sampleRate;
     plan.format = spec.format;
     plan.placementOffsetSamples = spec.placementOffsetSamples;
+    plan.songDelaySamples = spec.songDelaySamples;
     plan.targets = spec.targets;
     plan.loop = spec.loop;
     if (plan.targets.empty() || plan.targets.size() > maxTargets)

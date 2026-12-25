@@ -45,8 +45,18 @@ std::int64_t recordingLatencyCorrection(std::int64_t driverSamples, double sampl
     return driverSamples + errorSamples;
 }
 
+// The song's delay moves the audio, not the clip: the clip begins where it would without that
+// delay, and never before the take's own start. A slow device on any track would otherwise cut
+// the clip that ends where recording began by its whole delay (SC-694). 0 when there is none.
+static std::int64_t songDelayFloor(std::int64_t startSample,std::int64_t offsetSamples,
+                                   std::int64_t songDelaySamples) noexcept {
+    if(songDelaySamples <= 0 || startSample < 0)
+        return 0;
+    return songDelaySamples <= offsetSamples ? startSample-(offsetSamples-songDelaySamples) : startSample;
+}
+
 std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,std::uint64_t frames,
-    std::int64_t offsetSamples,const RecordingPunchWindow& punch) noexcept {
+    std::int64_t offsetSamples,const RecordingPunchWindow& punch,std::int64_t songDelaySamples) noexcept {
     constexpr auto ceiling = std::numeric_limits<std::int64_t>::max();
     const auto placed = recordingPlacementStart(startSample,offsetSamples);
     if(!placed || frames > static_cast<std::uint64_t>(ceiling))
@@ -59,7 +69,8 @@ std::optional<RecordedPass> recordingPlacementRange(std::int64_t startSample,std
     if(start > ceiling-count)
         return {};
     const auto end = start+count;
-    const auto keptStart = std::max({start,std::int64_t{0},punch.in ? punch.in->sample : std::int64_t{0}});
+    const auto keptStart = std::max({start,std::int64_t{0},songDelayFloor(startSample,offsetSamples,songDelaySamples),
+                                     punch.in ? punch.in->sample : std::int64_t{0}});
     const auto keptEnd = punch.out ? std::min(end,punch.out->sample) : end;
     if(keptStart >= keptEnd)
         return {};
@@ -115,7 +126,7 @@ AudioRecordingPreview::Range AudioRecordingPreview::latestPass(std::uint64_t acc
     const auto offset = trackOffsetSamples.value_or(placementOffsetSamples);
     if (!loop) {
         // The same range the landed clip will play, hidden frames before song zero included.
-        const auto placed = recordingPlacementRange(rawStartSample, frames, offset, {});
+        const auto placed = recordingPlacementRange(rawStartSample, frames, offset, {}, songDelaySamples);
         return placed ? Range{placed->timelineStartSample, placed->sourceStartFrame, placed->frames}
                       : Range{startSample, 0, 0};
     }
@@ -262,6 +273,7 @@ struct Job {
     std::atomic<std::uint64_t> logicalWritten{0};
     std::atomic<std::int64_t> firstSample{-1};
     RecordingPunchWindow punchWindow; // written once before publishing the first captured frames
+    std::int64_t punchTailOffset = 0; // max positive target offset: lets Punch Out finish receiving delayed audio
     std::atomic<RecordingFailure> failure{RecordingFailure::None};
     std::atomic<bool> stopWriter{false},done{false},transportEnded{false};
     std::thread worker;
@@ -490,9 +502,11 @@ struct Job {
                 const auto offset = spec.placementOffsetSamples;
                 accumulatingPreview.rawStartSample = start;
                 accumulatingPreview.placementOffsetSamples = offset;
+                accumulatingPreview.songDelaySamples = spec.songDelaySamples;
                 // A loop pass keeps its timeline and reads the file later (loopPassPlacement).
-                accumulatingPreview.startSample =
-                    spec.loop ? start : recordingPlacementStart(start, offset).value_or(start);
+                accumulatingPreview.startSample = spec.loop ? start
+                    : std::max(recordingPlacementStart(start, offset).value_or(start),
+                               songDelayFloor(start, offset, spec.songDelaySamples));
                 if (punchWindow.active())
                     accumulatingPreview.punchedPlacement = AudioRecordingPreview::PunchedPlacement{start, offset, punchWindow};
                 accumulatingPreview.loop = spec.loop;
@@ -664,7 +678,12 @@ struct Job {
                                           std::uint64_t clockGeneration,bool dropout=false) noexcept {
         if(failure.load(std::memory_order_relaxed)!=RecordingFailure::None || transportEnded.load(std::memory_order_relaxed))return std::nullopt;
         if(begun && !spec.loop && window!=punchWindow){fail(RecordingFailure::Discontinuity);return std::nullopt;}
-        if(!transport.playing() || punch==RecordingPunch::After) {
+        const bool punchTail = !spec.loop && begun && transport.playing() &&
+                               punch == RecordingPunch::After && punchWindow.out &&
+                               punchTailOffset > 0 &&
+                               punchWindow.out->sample <= std::numeric_limits<std::int64_t>::max() - punchTailOffset &&
+                               transport.position() < punchWindow.out->sample + punchTailOffset;
+        if(!transport.playing() || (punch==RecordingPunch::After && !punchTail)) {
             if(begun)transportEnded.store(true,std::memory_order_release);
             return std::nullopt;
         }
@@ -818,6 +837,7 @@ AudioRecordingResult AudioRecordingResult::fromInterrupted(recording_recovery::O
     const auto start=recording_recovery::readStart(directory,plan.recordingId);
     result.startSample=start.sample;
     result.placementOffsetSamples=plan.placementOffsetSamples;
+    result.songDelaySamples=plan.songDelaySamples;
     result.punchWindow_=start.punch;
     result.sampleRate=plan.sampleRate;
     result.loop_=plan.loop;
@@ -993,6 +1013,7 @@ bool AudioInputRecorder::start(const AudioRecordingSpec& spec,std::string& error
             const auto& target=spec.targets[index];const auto file=owned/("take-"+std::to_string(index)+".wav");
             const auto width=static_cast<std::uint16_t>(target.channels.size());
             job->tracks.push_back({target.trackId,width,file,target.placementOffsetSamples});
+            job->punchTailOffset=std::max(job->punchTailOffset,target.placementOffsetSamples.value_or(spec.placementOffsetSamples));
             std::vector<std::size_t> mapping;
             const auto base = channelBases[index];
             for(const auto channel:target.channels)mapping.push_back(static_cast<std::size_t>(std::lower_bound(job->inputChannels.begin(),job->inputChannels.end(),channel + base)-job->inputChannels.begin()));
@@ -1037,6 +1058,7 @@ std::optional<AudioRecordingResult> AudioInputRecorder::poll(bool deviceStopped)
     AudioRecordingResult result;result.failure=job->failure.load(std::memory_order_acquire);result.sampleRate=job->spec.sampleRate;
     result.frames=job->logicalWritten.load(std::memory_order_acquire);result.startSample=job->firstSample.load(std::memory_order_acquire);result.tracks=job->tracks;
     result.placementOffsetSamples=job->spec.placementOffsetSamples;
+    result.songDelaySamples=job->spec.songDelaySamples;
     result.finalizedPrefix_=job->finalized;
     result.sourceProject_=job->spec.sourceProject;
     result.loop_=job->spec.loop;
@@ -1156,9 +1178,10 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
         job.fail(RecordingFailure::MissingInput);
         return {render.process(render.context, {}, {}, nullptr), false};
     }
+    const bool audibleCapture = punch == RecordingPunch::Within;
     if (slice->dropout) {
         job.publishCapture(*slice,io,transport,window);
-        return {render.process(render.context,job.trackIds,job.resamplingTracks,nullptr),true};
+        return {render.process(render.context,job.trackIds,job.resamplingTracks,nullptr),audibleCapture};
     }
     // Physical buffers may alias the device's outputs. Stage them before render
     // but publish nothing until every source for this slice has been copied.
@@ -1166,7 +1189,7 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const bool mainRequested = !job.resamplingTracks.empty();
     if (!mainRequested && job.trackTaps.empty()) {
         job.publishCapture(*slice, io, transport, window);
-        return {render.process(render.context, job.trackIds, {}, nullptr), true};
+        return {render.process(render.context, job.trackIds, {}, nullptr), audibleCapture};
     }
     AudioIo main;
     main.out = job.mainOutput.data();
@@ -1194,6 +1217,6 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
         nextChannel += 2;
     }
     job.publishCapture(*slice, io, transport, window);
-    return {true, true};
+    return {true, audibleCapture};
 }
 }

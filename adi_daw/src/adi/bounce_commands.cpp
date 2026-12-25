@@ -323,10 +323,14 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             SQLite::Statement instrument(store.db(),
                 "SELECT 1 FROM device_chains c JOIN devices d ON d.chain_id=c.id "
                 "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE c.track_id=? "
-                "AND COALESCE(NULLIF(p.subtype,''),d.rack_kind,'')='instrument'");
+                "AND COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') IN ('instrument','drum')");
             instrument.bind(1,track.id);
-            if (!instrument.executeStep())
-                throw std::runtime_error("Track \""+track.name+"\" cannot be bounced because it has no audio output.");
+            if (!instrument.executeStep()) {
+                // SC-697: named as its header shows it (render::Control::shownNames).
+                const auto shown = control.shownNames.find(track.id);
+                throw std::runtime_error("Track \""+(shown == control.shownNames.end() ? track.name : shown->second)+
+                                         "\" cannot be bounced because it has no audio output.");
+            }
         }
         // Isolate disjoint picks before processing effects so a skipped clip
         // cannot feed a delay or compressor on the next selected one.
