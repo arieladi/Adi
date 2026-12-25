@@ -4,6 +4,92 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-25 16:26 UTC · Job 10, F19: an envelope breakpoint stays chosen until a click elsewhere; Delete removes only it
+
+**Branch:** `claude-work/f19-envelope-selection` at `1c4bfc0c8`, from main at `0cccd2de4`. Four commits:
+- `4ca7f6351`: the fix.
+- `7d585ef15`: the repair after the first check.
+- `305af23b4`: the second repair, after the recheck.
+- `1c4bfc0c8`: my register note on SC-682.
+
+**Verdict on the finding:** right as written. `AudioEnvelopeEditor::commit()` (`ui_clip_controller.cpp:107` on main) calls `sync()`, and `sync()` started with `selected_.reset()`. mouseUp put the choice back, but the click's edit moves the generation. So the next `ClipViewPanel::frame()` calls `resized()` (`ui_clipview.cpp:5582`), which calls `sync()` again and drops the choice. Plain Delete in the running app did nothing. The SC-682 check "Delete after drawing a breakpoint leaves the open clip" passed only because of this fault, and it is updated.
+
+**Test through the user's path:** `envelopeBreakpointStaysChosen` (`tests/test_ui_shell.cpp`, focused mode `--delete-focus-only` and the full run). It warps the clip with the Warp box, opens the envelopes with a click on the Envelopes tab, and draws and clicks breakpoints through the window's peer. It runs frames between each click and key, as the running app does, and presses keys through the peer. Checks:
+- Delete, frames after the click, removes the chosen breakpoint and nothing else. A second Delete removes nothing.
+- The clicked breakpoint is drawn as chosen.
+- After each of these, Delete removes nothing:
+  - Escape.
+  - Another lane chosen.
+  - A right-click that removed a breakpoint.
+  - The Clip View showing a copy of the clip (the copy carries the same point numbers).
+  - A click beside the plot.
+  - A click on the Arrangement, which also stops drawing the dot as chosen.
+  - A click on the Clip View's title, or on its clip on/off switch, which take no keyboard focus.
+  - Undo bringing back Re-Pitch, which takes the lane away.
+- After a click elsewhere in the plot, Backspace removes the breakpoint clicked last.
+- In `clipViewDeleteKeepsClip`, a breakpoint just drawn goes on Delete, and on a key the user gave to Delete, and the open clip stays.
+
+No test uses a Pure Data device.
+
+**Fix** (`src/juce/ui_clip_controller.cpp`, `.hpp`):
+- `sync()` (`:78`) keeps the chosen breakpoint by its point number while the clip and lane stay the same. It lets go on another clip (`:88`) or when the lane is taken away (`:98`).
+- A global mouse listener, `ClickElsewhere` (`:41-44`, `:68-77`; added in the constructor, removed in the destructor), lets go on any mouse-down outside the editor, whether or not that click takes the keyboard. It runs on the message thread only.
+- The choice is also let go:
+  - on a click in the plot beside a breakpoint, or beside the plot;
+  - on Escape;
+  - on another lane in `choose()` (`:125`);
+  - after a right-click or double-click erase (`:216`);
+  - after Delete.
+- Delete, Backspace and a key the user gave to Delete (`findCommandForKeyPress == DeleteTrack`, `:263`) remove the chosen breakpoint.
+- mouseUp finds the chosen breakpoint again by its number right after sorting, before `commit()` (`:251-256`).
+
+**Fails without:** each product hunk was reverted alone and rebuilt, and each check failed. The recheck repeated this for every hunk:
+- The main fix: 7 of 68 checks fail in round 1.
+- The global listener: 6 of 89 fail (the Arrangement, title and clip-switch checks, plus three that follow from them).
+- The lane reset in `sync()`: 1 fails.
+- The clip reset: 2 fail.
+- The reset in `choose()`: 1 fails.
+- The remapped erase: 2 fail.
+- The lookup by number after the sort: 7 fail.
+
+**Register:**
+- SC-698 is the last row of round 2's "Audio clips and the Clip View". It is grade B, queue clips, wave 2. Its state is "Partial · Fixed on `claude-work/f19-envelope-selection` · test `envelopeBreakpointStaysChosen` (`--delete-focus-only`), and two checks in `clipViewDeleteKeepsClip`". It is partial because the envelopes work only with the staged 1.35 `clip_modulation` table. Its Row column reads "new; beside SC-682 (found in Job 8, F5+F6 round 3; ruled 25 December, F19)".
+- SC-682: the Where line follows its moved line, and my note `1c4bfc0c8` says a breakpoint just drawn is now chosen.
+- DECIDED.md and DECISIONS.md rule only the look of the chosen dot (DECISIONS.md:22425).
+
+**Left undone** (in the row):
+- Edit > Delete from the menu, with a breakpoint chosen and the editor focused, deletes the open clip and removes no breakpoint. The Sample Editor does the same (SC-682), and so does main. How a menu command reaches the focused editor needs a ruling.
+- No test drives a double-click erase. It uses the same line as the right-click, which is tested.
+
+**New faults seen, not changed:**
+- A click that only chooses an existing breakpoint, with no move, adds an "Edit Clip Envelope" step to the Undo history. That is because mouseUp always commits. It happens on main too. Live adds no step for choosing, and that is not checked against Live 12 here.
+
+**Built** (GCC Debug, Pd ON, -Werror, ninja -j2, lane B): ADI, ui_shell, ui_shared_spectrum, ui_mix_functions, ui_eq_pages and ui_window_state. These are every target that links the changed file.
+
+**Ran:**
+- `--delete-focus-only` with a fresh ADI_HOME: 89 checks, 0 failures.
+- Through ctest, all passed: ui_shell (full), ui_shared_spectrum, ui_mix_functions, ui_eq_pages and ui_window_state.
+- The six validators pass, also after `1c4bfc0c8`.
+
+**Not run:**
+- The full ctest set.
+- A build with `ADI_WITH_PD=OFF`.
+- macOS, Windows and clang builds. Checked by reading only: the nested listener is complete before its member and is set in the constructor's list, no name is declared twice in the test, and there is no narrowing.
+
+**Checks** (separate agents, three rounds):
+- The first check found two needed resets without a test: the right-click erase, and another clip. It also found that a click outside the plot kept the choice.
+- The first recheck found that a click on the Clip View panel's own surface, which takes no focus, kept the choice. It also found:
+  - an untested lane reset;
+  - the remapped key;
+  - a hidden risk of the wrong breakpoint being chosen after the sort.
+- The second repair fixed all of these, and the second recheck passed. Its three nits:
+  - SC-682's stale clause, fixed in `1c4bfc0c8`.
+  - Two older resets are tested through direct calls; a click already lets go through the listener, so they matter only on keyboard paths.
+  - No build with Pure Data off. The test uses no Pure Data device.
+- The second recheck also filled the shared disk once by mistake: it started an all-targets build. It freed space in its own build dir only.
+
+For win: fixes ready: claude-work/f19-envelope-selection at 1c4bfc0c8 (from main at 0cccd2de4)
+
 ## 2026-12-25 15:37 UTC · Job 10, F3 ruling: two more takes that lost a track's audio now warn
 
 **Branch:** `claude-work/f3-take-warnings` at `102ac5b9a`, from main at `0cccd2de4`. One commit.
