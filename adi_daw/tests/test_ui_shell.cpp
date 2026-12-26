@@ -44769,6 +44769,38 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(openMenu(*row, sendKnob) && invoke("Disable Send") && off(0) && !off(1) &&
               root.command(AppCommands::Undo) && !findSend(root.current()->sends, 4, destination),
           "SC-460: Disable Send changes only the clicked one and can be undone");
+    const auto boundTarget = [&](const AutomationTarget &target, int cc) {
+        const auto all = readControllerBindings(document->store());
+        return std::any_of(all.begin(), all.end(), [&](const auto &entry) {
+            return entry.binding.value("target_kind", "") == target.ownerKind &&
+                   entry.binding.value("target_id", std::int64_t{0}) == target.ownerId &&
+                   entry.binding.value("target_param", "") == target.paramRef &&
+                   entry.binding.value("msg_num", -1) == cc;
+        });
+    };
+    const auto learnFromMenu = [&](MixerStrip &strip, juce::Component &control, int cc) {
+        if (!openMenu(strip, control))
+            return false;
+        const auto entry = item("Edit MIDI Map");
+        if (!entry || !entry->isEnabled || entry->shortcutKeyDescription != "Ctrl+M" || !entry->action)
+            return false;
+        entry->action();
+        if (!root.midiMapMode())
+            return false;
+        root.remoteMidi("Keys", 1, cc, 64, false, juce::Time::getMillisecondCounterHiRes() + 10.);
+        root.toggleMidiMap();
+        return !root.midiMapMode();
+    };
+    // SC-460 / SC-59 (DF-W85): Edit MIDI Map on an untouched Send prepares the silent route and binds it.
+    check(learnFromMenu(*row, sendKnob, 23), "SC-460: Edit MIDI Map on an untouched Send arms and learns a CC");
+    if (const auto *created = findSend(root.current()->sends, 4, destination)) {
+        check(created->gainDb == kSendSilenceDb && boundTarget(sendTarget(created->id, {}), 23),
+              "SC-460: untouched Send Edit MIDI Map creates the silent route and stores its controller binding");
+        while (History(document->store()).head() != beforeSend)
+            check(root.command(AppCommands::Undo), "SC-460: undo untouched Send MIDI Map and silent route");
+    }
+    check(History(document->store()).head() == beforeSend && !findSend(root.current()->sends, 4, destination),
+          "SC-460: untouched Send returns to its pre-menu state after Undo");
     check(openMenu(*row, sendKnob) && item("Disable Send") && item("Post Mixer") && !item("Delete Automation") &&
               History(document->store()).head() == beforeSend && !findSend(root.current()->sends, 4, destination),
           "SC-460: opening the Send menu writes nothing and preserves its routing commands");
@@ -44794,6 +44826,11 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(root.addAutomationPoint(4, 0, -15) && authored(send) && authored(volume) && authored(pan),
           "SC-460: Pan, Volume and Send have independent authored envelopes");
 
+    // SC-460 / SC-59 (DF-W85): Edit MIDI Map on Arrangement Volume and Pan learns each target.
+    check(learnFromMenu(*row, row->volume, 21) && boundTarget(volume, 21),
+          "SC-460: Edit MIDI Map on Volume arms MIDI Map Mode and binds Track Volume");
+    check(learnFromMenu(*row, row->pan, 22) && boundTarget(pan, 22),
+          "SC-460: Edit MIDI Map on Pan arms MIDI Map Mode and binds Track Pan");
     check(root.command(AppCommands::ToggleMixerView), "SC-460: open the docked Mixer View");
     root.frame();
     auto *column = rowFor(root.mixerView);
@@ -44823,6 +44860,15 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(remove(*column->sendKnobs().front()) && authored(volume) && !authored(send) &&
               findSend(root.current()->sends, 4, destination),
           "SC-460: deleting Send automation leaves its routing row intact");
+    // SC-460 / SC-59 (DF-W85): Edit MIDI Map on Mixer View Volume, Pan, and existing Send learns each target.
+    check(learnFromMenu(*column, column->volume, 25) && boundTarget(volume, 25),
+          "SC-460: Edit MIDI Map on Mixer View Volume binds Track Volume");
+    check(learnFromMenu(*column, column->pan, 26) && boundTarget(pan, 26),
+          "SC-460: Edit MIDI Map on Mixer View Pan binds Track Pan");
+    const auto *existingSend = findSend(root.current()->sends, 4, destination);
+    check(existingSend && learnFromMenu(*column, *column->sendKnobs().front(), 24) &&
+              boundTarget(sendTarget(existingSend->id, {}), 24),
+          "SC-460: Edit MIDI Map on an existing Send in Mixer View binds that Send route");
 }
 void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
