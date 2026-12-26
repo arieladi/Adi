@@ -579,6 +579,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // SC-684: the engine keeps the frozen tracks it plays until Stop.
     bool playbackHoldsFreeze() const noexcept;
     bool freezeStepAllowed(bool redo, std::string &reason) const;
+    bool freezeHistoryJumpAllowed(std::optional<std::int64_t> targetSeq,
+                                  std::optional<std::int64_t> snapshotId, std::string &reason) const;
     std::vector<std::filesystem::path> defaultRoots() const;
     enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
