@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc293-multiband-sidechain` at `27c7e6be9` (`SC-293`)
+
+- **Branch:** `gemini/sc293-multiband-sidechain` at `27c7e6be9` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** `MultibandDynamics` already had 4-channel sidechain DSP (`SidechainOn`, `SidechainGain`, `SidechainMix`, `SidechainListen`), 4-input `NativeDevice<dsp::MultibandDynamics>` routing, and an on-device `Sidechain Input` card button (`ui_builtin_cards.cpp:461`), but `BuiltinDevice::sidechainInputChannels()` (`adi_daw/src/juce/builtin_host.cpp:415`) returned `0` for every built-in except `org.adidaw.builtin.compressor`, blocking sidechain key routing and leaving Multiband Dynamics's on-device chooser non-functional and untested.
+- **Fix:**
+  - Enabled `sidechainInputChannels() == 2` for `org.adidaw.builtin.multiband-dynamics` alongside `org.adidaw.builtin.compressor` in `adi_daw/src/juce/builtin_host.cpp`. Updated `SANITY-CHECK.md` (`SC-293`).
+- **Test (fails before):**
+  - `multibandDynamicsKey` (`adi_daw/tests/test_builtin_devices.cpp`): verifies `sidechainInputChannels() == 2`, `configureSidechain(true)`, external key ducking, `Sidechain Listen`, and save/load state recall (`Sidechain On`).
+  - `nativeKeyThroughDeviceCallback(NativeKeyTarget::Multiband)` (`adi_daw/tests/test_device_key_routes.cpp`): verifies live `Session`/`Graph` Post FX key routing ducks Multiband Dynamics programme audio by > 10 dB in the audio callback, with single-step Undo/Redo and silent-key release.
+  - `multibandKeyFollowsSong` (`adi_daw/tests/test_ui_mix_functions.cpp`, guarded with `#if ADI_WITH_PD`): verifies real Multiband Dynamics's on-device `Sidechain Input` card chooser starts at `"Audio From"`, displays `"2 Audio"` on `setDeviceKey`, and updates live across track renumbering (`"1 Audio"`), track rename (`"Kick"`), track deletion (`"Audio From"`), Undo (`"Kick"`), and Redo (`"Audio From"`).
+  - Before fix: **2/822** (`adi_builtin_devices_tests`), **5/230** (`adi_device_key_routes_tests`), and **8/354** (`adi_ui_mix_functions_tests`) failures; after fix: **822/822**, **230/230**, and **354/354** PASS.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`658` SC rows, `0` duplicates), `-Wshadow -Werror=shadow` CLEAN on `builtin_host.cpp`, `test_builtin_devices.cpp`, `test_device_key_routes.cpp`, and all added lines in `test_ui_mix_functions.cpp`, and `-DADI_WITH_PD=0` syntax check CLEAN on all `3/3` modified test files.
+- **For win:** ready: `gemini/sc293-multiband-sidechain` at `27c7e6be9` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc170-compact-project-file` at `987804d8d` (`SC-170`, `DF-E143`)
 
 - **Branch:** `gemini/sc170-compact-project-file` at `987804d8d` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
