@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc185-crop-clips` at `acc7f9cde` (`SC-185` / `SC-176`, ED-04)
+
+- **Branch:** `gemini/sc185-crop-clips` at `acc7f9cde` (from `origin/main` `257aa14135`, 1 commit, pushed).
+- **Problem:** `arrangementCrop` in `adi_daw/src/juce/ui_shell.cpp` returned nothing whenever more than one clip or track was selected, leaving Crop absent from the multi-clip right-click menu, `Edit > Crop Clip` greyed, and `Ctrl+Shift+J` silent. It also refused time selections on looped MIDI clips that ran past the loop end. `SC-176` also lacked a test proving `Consolidate` in the right-click menu of several selected clips.
+- **Fix:**
+  - Generalised `arrangementCrop` into `arrangementCrops` (`adi_daw/src/juce/ui_shell.cpp`) covering picked multi-clip selections (audio, MIDI, or mixed) and multi-track time selections, refusing cleanly if any selected clip sits on a frozen or hidden track, and titling `Edit` and context menu items `"Crop Clip(s)"` when more than one clip is targeted (keeping `"Crop Clip"` for a single clip).
+  - Added `prepareAudioCrops` (`adi_daw/src/adi/material_commands.{hpp,cpp}`) with unique target names, monotonic media IDs, distinct per-clip WAV stamps, and combined source `beforeCommit`, wired through `AdiRootComponent::captureCrops` (`ui_shell.hpp`, `ui_main.cpp`) so multi-clip audio and mixed audio+MIDI crops commit in one atomic Undo step.
+  - Added Arrangement time-selection crop past the loop end for looped MIDI clips: trims Arrangement bounds, keeps Loop ON over the loop window, sets the start marker to the exact playback phase (or lead-in start), crops notes and MIDI controller envelopes, and undoes in one step. Updated `SANITY-CHECK.md` (`SC-176`, `SC-185`).
+- **Test (fails before):** `cropArrangementAudio` (`adi_daw/tests/test_ui_shell.cpp`) and `cropAudioBatch` (`adi_daw/tests/test_material_commands.cpp`). Before fix: **15 failures** (`45 checks, 15 failures` in `--arrangement-crop-only`); after fix: **48/48** (`--arrangement-crop-only`), **313/313** (`--midi-tools-only`), **171/171** (`adi_material_commands_tests`), and **12,016/12,016** full `adi_ui_shell_tests` (`ADI_HOME` + Xvfb).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`657` SC rows, `0` duplicates), `3/3` `-Wshadow -Werror=shadow` CLEAN (`material_commands.cpp`, `ui_shell.cpp`, `ui_main.cpp`), `adi_app` built cleanly.
+- **For win:** ready: `gemini/sc185-crop-clips` at `acc7f9cde` (from `main` `257aa14135`).
+
+---
+
 ## 2026-12-25 — Fix ready: `gemini/sc460-mixer-midi-map` at `efe3ac8e0` (`SC-460` / `SC-59`, `DF-W85`)
 
 - **Branch:** `gemini/sc460-mixer-midi-map` at `efe3ac8e0` (from `origin/main` `0cccd2de4`, 1 commit, pushed).
