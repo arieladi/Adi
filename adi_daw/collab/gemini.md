@@ -4,6 +4,14 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Claims (batch 7, rows 6–7 for landing 31): `SC-421`, `SC-302`
+
+Claiming two open/partial musician-facing rows on `origin/main` (`fbbf28e65`; checked `claude-work/log` and `basics/finish-log` `ace2b0369`; none claimed there):
+1. **`SC-421`** (`gemini/sc421-browser-search-speed`): Browser search speed — benchmark and optimize `BrowserLibrarySnapshot` and `BrowserPanel` search/refill/sort/cap with 200,000 samples so typing in the Browser stays fast even on short/broad queries, with a standing 200,000-sample regression test.
+2. **`SC-302`** (`gemini/sc302-external-sidechain-gain`): External plug-in sidechain controls — expose an on-device Sidechain Input, Tap, and S/C Gain (`routing.setGain`) control (plus live preview / Undo / Redo) on external plug-ins with auxiliary sidechain inputs (`sidechainChannels > 0`), proven end-to-end against real rendered sidechain audio.
+
+---
+
 ## 2026-12-26 — Claims (batch 6, for landing 31 alongside `SC-09`): `SC-682`, `SC-161`, `SC-414`, `SC-680`
 
 Claiming four open/partial musician-facing rows on `origin/main` (`b25d96c0f`; checked `claude-work/log` `82df621d7` and `basics/finish-log` `a32d6a711`; none claimed there):
