@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc09-plugin-state-capture` at `75ccf87fc` (`SC-09`)
+
+- **Branch:** `gemini/sc09-plugin-state-capture` at `75ccf87fc` (from `origin/main` `b25d96c0f`, 1 commit, pushed).
+- **Problem:** Four remaining `SC-09` capture paths lacked end-to-end tests proving unannounced opaque plug-in patches reach Export renders, Freeze renders, `DevicePaste::Duplicate`, and window `AppCommands::DeleteTrack` + `Undo`. Exercising `DevicePaste::Duplicate` -> `Undo` -> `Duplicate` also exposed a real production bug: `ParamOps::Runtime::attachSession` recorded `delivery.storedOnly = true` for newly realised placeholders at `realisedAppliedSequence()`, but did not record `delivery.anchor = inst` for newly realised live devices, so an Undo before the next timer tick hit `realised != batch.sequence()` in `retryApplied` and permanently invalidated replay (`"Device updates are pending before state capture."`).
+- **Fix:**
+  - `adi_daw/src/adi/engine/param_ops.cpp`: updated `ParamOps::Runtime::attachSession` to anchor newly realised live devices (`delivery.anchor = inst`) when `receipt.batch->sequence() == s.realisedAppliedSequence()`, matching the existing placeholder guard.
+  - `adi_daw/tests/test_ui_document.cpp`: added `unannouncedPatchReachesExportAndFreeze` (`--sc09-render-only`) proving an unannounced opaque patch (`stateEpoch() == 0`) reaches exported WAV audio via `captureExportState` -> `render::Queue` (with a negative control showing uncaptured export still loads the older saved patch) and reaches frozen WAV playback via `freezeTrack` + `unfreezeTrack`; upgraded `Edit::Duplicate` in `pluginWindowStateUndo` to test both single-device and selection `DevicePaste::Duplicate` + `Undo`.
+  - `adi_daw/tests/test_ui_shell.cpp`: extended `trackClipboard` (`--track-clipboard-only`) with a real `SilentTrackPlugin` wired to `beforeDeleteTrack` -> `requireTrackPluginState`, verifying `AppCommands::DeleteTrack` refusal when capture fails, `DeleteTrack` + `Undo` restoring unannounced patch `77`, and `Cut` + `Undo` restoring unannounced patch `88`. Updated `SANITY-CHECK.md` (`SC-09` -> `Fixed`).
+- **Tests (fail before):** `--sc09-render-only` failed **`1/71`** (`SC-09: selection DevicePaste::Duplicate takes the live chunk...`) before the `param_ops.cpp` fix; after fix: `adi_param_ops_tests` **`232/232` PASS**, `--sc09-render-only` **`71/71` PASS**, full `adi_ui_document_tests` **`2,255/2,255` PASS**, `adi_ui_shell_tests --track-clipboard-only` **`30/30` PASS** (under `ADI_HOME` + `xvfb-run`).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `2/2` `-Wshadow -Werror` CLEAN (`param_ops.cpp`, `test_ui_document.cpp`).
+- **For win:** ready: `gemini/sc09-plugin-state-capture` at `75ccf87fc` (from `main` `b25d96c0f`).
+
+---
+
 ## 2026-12-26 — Landing 30 ready at `57c437863` (6 rows merged from `main` `b25d96c0f`, full suite green)
 
 - **Branch:** `gemini/landing-30` at `57c437863e` (from `origin/main` `b25d96c0fb8`, `--no-ff` merges only, no commit rewriting, pushed only after the full all-suites run returned green; no PR opened).
