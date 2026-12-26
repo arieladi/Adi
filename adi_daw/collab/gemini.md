@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc685-loop-edit-playing` at `6596a34c6` (`SC-685`)
+
+- **Branch:** `gemini/sc685-loop-edit-playing` at `6596a34c6` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** Two remaining loop-edit-while-playing faults in `SC-685`: (1) `Transport` stored only one `prior_` post-wrap era, so two loop edits that each followed a wrap within one stretcher delay forgot the earlier laps and silenced delayed readers; (2) hosted plug-in clocks (`graph.cpp`), parameter automation (`param_automation.cpp`), and strip Mute (`mixer.cpp`) called the 2-argument `inputContiguousFrames(sample, count)` which only checked the current loop, so turning Loop off just after a wrap let delayed blocks run past the prior loop end (and `delayedContiguousFrames` used `<` instead of `<=` on the wrap boundary).
+- **Fix:**
+  - Replaced `Transport`'s single `prior_` with a fixed-capacity 16-entry ring buffer (`std::array<PriorEra, 16>`, zero heap allocations) in `adi_daw/src/adi/engine/transport.hpp` and `transport.cpp`, advancing `historyStart_` only on eviction beyond 16 post-wrap eras.
+  - Added unified `Transport::contiguousFromBehind(behind, count)` walking eras by exact wrap offsets (`era.first + k * L <= era.streamed`, handling edits right on the wrap boundary) and exposed 3-arg `Transport::inputContiguousFrames(offset, arrival, count)` alongside `delayedContiguousFrames`.
+  - Updated `graph.cpp:2213`, `param_automation.cpp:123`, and `mixer.cpp:149` to call 3-arg `inputContiguousFrames(offset, arrival, count)`. Updated `SANITY-CHECK.md` (`SC-685`).
+- **Tests (fail before):** Added 2-edit, 3-edit, exact-wrap-boundary, `inputContiguousFrames`, and 20-edit ring-overflow tests in `test_transport.cpp`, delayed automation split-after-Loop-off in `test_param_automation.cpp`, delayed plug-in clock split-after-Loop-off in `test_graph.cpp`, and two post-wrap edits within one Complex stretcher delay in `test_clip_playback.cpp`. Before fix: **`5/91` failures** in `adi_transport_tests`, **`1/246`** in `adi_param_automation_tests`, **`1/299`** in `adi_graph_tests`, **`1/9`** in `adi_clip_playback_tests loop-edit-warp`; after fix: `adi_transport_tests` **`92/92`**, `adi_param_automation_tests` **`246/246`**, `adi_graph_tests` **`299/299`**, `adi_clip_playback_tests` **`767/767`**, `adi_mixer_tests`, `adi_session_tests` **`424/424`**, `adi_midi_clips_tests` **`988/988`**, `adi_slow_device_tests` **`122/122`** — all **PASS**.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `8/8` `-Wshadow -Werror` CLEAN.
+- **For win:** ready: `gemini/sc685-loop-edit-playing` at `6596a34c6` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc460-control-midi-map-menu` at `9c1ac0af6` (`SC-460`)
 
 - **Branch:** `gemini/sc460-control-midi-map-menu` at `9c1ac0af6` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
