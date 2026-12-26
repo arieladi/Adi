@@ -291,7 +291,6 @@ struct UntitledMedia {
 bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFolder,
                  const std::string& original,const std::string& expectedHash,
                  UntitledMedia* untitled=nullptr,std::set<std::string>* changed=nullptr) {
-    if(oldFolder==newFolder)return false;
     auto before=paths;
     const bool oldIsNetwork = media::isProjectNetworkLocation(oldFolder);
     fs::path primary;
@@ -367,6 +366,8 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         }
         if(primary.empty() && !safeBasename.empty())primary=oldFolder/"audio"/safeBasename;
     }
+    // A copy beside the song still warns about changed files, but keeps its paths verbatim.
+    if(oldFolder==newFolder)return false;
     if(!primary.empty()) {
         const auto primaryRaw = media::pathUtf8(primary);
         if(!media::isAbsolutePathText(primaryRaw, primary))throw std::runtime_error("media path hint is not absolute");
@@ -466,7 +467,6 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
 std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
                                     UntitledMedia* untitled, std::stop_token stop) {
     std::set<std::string> changed;
-    if(oldFolder==newFolder)return changed;
     SQLite::Transaction transaction(db);
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
         return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
