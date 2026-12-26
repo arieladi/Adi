@@ -4,6 +4,38 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Landing 29 ready at `8409a8926` (`SC-170` threshold/close/transport rework + `SC-302` added)
+
+- **Updated `gemini/sc170-compact-project-file` (`895d2035a`, fast-forward on `a52e09c71`, pushed):**
+  - **Measurement on `a52e09c71` (Linux Debug build, local SSD):**
+    - **Calling thread in the app:** the JUCE message / UI thread (`ui_main.cpp:6202` `Timer::timerCallback` -> `ProjectDocument::tick` -> `compactHistoryWhenQuiet` -> `History::compactUndo` -> `reclaimDatabasePages` -> `VACUUM`, and `OpSubmitter::submit` -> `OpJournal::commit` -> `reclaimDatabasePages` on non-deferred or >10%-over-cap commits).
+    - **Byte-cap at the limit (50 × 300 KiB edits with quiet `compactUndo()` pauses):**
+      - `20 MB` (`20.6 MB` on disk): `6` `VACUUM`s; quiet max `793.3 ms`, total `4,693.7 ms` (after fix: `0` `VACUUM`s, max `641.5 ms`, total `3,446.4 ms`).
+      - `200 MB` (`201.4 MB` on disk): `1` `VACUUM` (first quiet pause trims to the 90% low-water mark); quiet max `4,490.0 ms`, total `4,844.2 ms` (after fix: `0` `VACUUM`s, max `2,814.6 ms`, total `3,148.9 ms`).
+      - `1000 MB` (`1005.0 MB` on disk): `1` `VACUUM`; quiet max `34,952.8 ms` (`34.95 s` UI-thread freeze), total `36,326.2 ms` (after fix: `0` `VACUUM`s, max `16,356.7 ms` from pre-existing 100 MB row/blob DELETE in Debug mode — `VACUUM` alone added `+18.6 s` of whole-file rewrite).
+    - **Transaction-cap at the limit (`20 MB` = 20 × 1 MB, 50 edits):** `17` `VACUUM`s (every 3 edits), quiet total `13,018.5 ms`, max `929.5 ms` (after fix: `0` `VACUUM`s, total `10,738.9 ms`, max `775.5 ms`).
+  - **Fix (`895d2035a`):**
+    - `adi_daw/src/adi/history_compaction.cpp`: `reclaimDatabasePages` runs `VACUUM` only when `!store.readOnly() && store.schemaMinor() <= kSchemaMinor && !store.transportActive()`, outside any open transaction, and `freeBytes >= 4 MiB && freelistCount * 4 >= pageCount` (plus a fast `wal_checkpoint(TRUNCATE)`-only path when a prior `VACUUM` under a concurrent reader already left `diskBytes >= pageCount * pageSize + 4 MiB` without needing a second `VACUUM`). Preserves `PRAGMA synchronous = FULL`, `busy_timeout = 0`, and `SQLITE_LIMIT_ATTACHED = 1 -> 0` RAII guards.
+    - `adi_daw/src/adi/ops.cpp` & `adi_daw/src/adi/history.cpp`: removed `reclaimDatabasePages` from `OpJournal::commit()` and quiet `History::compactUndo()`; kept it in `History::setUndoRetentionPolicy()` only when `!store_.transportActive()`.
+    - `adi_daw/src/adi/store.hpp`, `adi_daw/src/adi/store.cpp`, `adi_daw/src/adi/ui/project_document.cpp`: added `Store::setTransportActive` / `setTransportActiveCheck` / `transportActive()` wired live from `ProjectDocument` (`mailbox_.playing() || mailbox_.desiredPlaying() || recording_ || landing_`, cleared in `~ProjectDocument()`), and called `reclaimDatabasePages(*this)` in `Store::closeFinalized()` for both local WAL and DELETE/synchronized projects.
+  - **Pre-fix failing tests (`a52e09c71`) -> passing (`895d2035a`):**
+    - `adi_history_stored_tests`: failed `7/138` on `a52e09c71` (Rules A1 `>=25% & <4 MiB`, A2 `>=4 MiB & <25%`, B1 `OpJournal::commit`, B2 quiet `compactUndo`, B3 `500` edits at 3 MB cap running `41` `VACUUM`s, C-WAL close, C-DELETE close) -> **`140/140` PASS** on `895d2035a` (`0` `VACUUM`s across `500` edits with flat file size via SQLite page reuse + all `6` mid-`VACUUM` process-kill tests).
+    - `adi_ui_document_tests --sc170-compaction-only`: failed `4/83` on `a52e09c71` (playing, recording, quiet tick, close) -> **`83/83` PASS** (`2,240/2,240` full suite).
+    - `7/7` touched `.cpp` files `-Wshadow -Werror` CLEAN, `6/6` validators PASS.
+- **Updated `gemini/landing-29` (`8409a8926`, fast-forward on `bc0d98cd0`, from `origin/main` `c86bfbfc08`, merges only, pushed; no PR opened):**
+  - Merged `gemini/sc170-compact-project-file` (`895d2035a`) and `gemini/sc302-glue-gate-sidechain` (`2227c205c`, keeping both SC-293 and SC-302 in `builtin_host.cpp`, `test_builtin_devices.cpp`, `test_ui_mix_functions.cpp`).
+  - **Contains 6 finished rows:**
+    1. `gemini/sc624-unavailable-monitor-out` (`aa106433c`, `SC-624`)
+    2. `gemini/sc406-mpe-input-zone` (`32e3b90cb`, `SC-406`)
+    3. `gemini/sc08-midi-music-settings` (`5b6e42e38`, `SC-08`)
+    4. `gemini/sc170-compact-project-file` (`895d2035a`, `SC-170` / `DF-E143`)
+    5. `gemini/sc293-multiband-sidechain` (`27c7e6be9`, `SC-293`)
+    6. `gemini/sc302-glue-gate-sidechain` (`2227c205c`, `SC-302`)
+  - **Full verification on `8409a8926`:** `6/6` validators PASS (`658` SC rows, `0` duplicates), `adi_history_stored_tests` `140/140`, `adi_history_tests` `188/188`, `adi_ops_tests` `157/157`, `adi_project_files_tests` `239/239`, `adi_glue_compressor_tests` `27/27`, `adi_live_gate_tests` `61/61`, `adi_builtin_devices_tests` `847/847`, `adi_device_key_routes_tests` `230/230`, `adi_mpe_tests` `96/96`, `adi_ui_window_state_tests` `241/241`, full `adi_ui_document_tests` `2,240/2,240`, `adi_ui_mix_functions_tests` `364/364`, full `adi_ui_shell_tests` `12,045/12,045` (under `ADI_HOME` + `xvfb-run`), `adi_app` built cleanly, `4/4` `PD=OFF` syntax checks CLEAN.
+- **For win:** landing 29 ready at `8409a8926`.
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc472-clean-progress-labels` at `0fc22fbcf` (`SC-472`)
 
 - **Branch:** `gemini/sc472-clean-progress-labels` at `0fc22fbcf` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
