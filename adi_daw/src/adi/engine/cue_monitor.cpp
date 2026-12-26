@@ -364,18 +364,15 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
         const bool pair = !monoMain && io.outputChannels.pairConfigured(physicalMain);
         const int packedMain = monoMain ? io.outputChannels.packedMono(physicalMain)
                                        : pair ? io.packedOutputPair(physicalMain) : -1;
-        if (monoMain && packedMain >= 0 && packedMain < io.numOut && io.numOut >= 2) {
-            mainOut = packedMain;
-            mainHeard[1] = false;
-            moveMonoMain(io.out, io.frames, mainOut);
-            moveMonoMain(io.out64, io.frames, mainOut);
-        } else if (pair && packedMain > 0) {
-            mainOut = packedMain;
-            moveMainOutput(io.out, io.frames, mainOut);
-            moveMainOutput(io.out64, io.frames, mainOut);
-        } else if (io.numOut == 1 && io.frames <= buffers.frames &&
-                   (packedMain == 0 || (!monoMain && (io.outputChannels.packedMono(physicalMain) == 0 ||
-                                                      io.outputChannels.packedMono(physicalMain + 1) == 0)))) {
+        const int leftPacked = packedOutput(io.outputChannels, physicalMain);
+        const int rightPacked = packedOutput(io.outputChannels, physicalMain + 1);
+        const bool soleOpen = !monoMain && ((leftPacked >= 0) != (rightPacked >= 0));
+        const int solePhysical = leftPacked >= 0 ? physicalMain : physicalMain + 1;
+        const int solePacked = leftPacked >= 0 ? leftPacked : rightPacked;
+        const bool soleAllowed = soleOpen && solePacked >= 0 && solePacked < io.numOut &&
+                                 (pair || io.outputChannels.packedMono(solePhysical) >= 0);
+        if (io.numOut == 1 && io.frames <= buffers.frames &&
+            (packedMain == 0 || (soleAllowed && solePacked == 0))) {
             // SC-615. Only one hardware buffer was written. Both sides of Main
             // are still in the rendered graph, before any hardware routing.
             double* stereo[]{buffers.scratch.data(), buffers.scratch.data() + buffers.frames};
@@ -391,12 +388,28 @@ void CueMonitor::process(const GraphHost& graph,const AudioIo& io,Click click) n
                     if (io.out64 && io.out64[0]) io.out64[0][i] = mono;
                 }
             }
-        } else if (packedMain < 0 || packedMain >= io.numOut) {
-            // The graph wrote Main into the first two packed buffers. With an incomplete
-            // hardware pair, keep only channels that already carry their own Main output.
+        } else if (monoMain && packedMain >= 0 && packedMain < io.numOut && io.numOut >= 2) {
+            mainOut = packedMain;
+            mainHeard[1] = false;
+            moveMonoMain(io.out, io.frames, mainOut);
+            moveMonoMain(io.out64, io.frames, mainOut);
+        } else if ((soleAllowed || (pair && packedMain == io.numOut - 1)) && io.numOut >= 2) {
+            // SC-615 (ADR-0291 d5). Only one channel of Main's stereo pair is open while
+            // other outputs are open: fold both sides at -6 dB onto that single channel.
+            mainOut = soleAllowed ? solePacked : packedMain;
+            mainHeard[1] = false;
+            moveMonoMain(io.out, io.frames, mainOut);
+            moveMonoMain(io.out64, io.frames, mainOut);
+        } else if (pair && packedMain >= 0 && packedMain + 1 < io.numOut) {
+            mainOut = packedMain;
+            if (packedMain > 0) {
+                moveMainOutput(io.out, io.frames, mainOut);
+                moveMainOutput(io.out64, io.frames, mainOut);
+            }
+        } else {
             for (int c = 0; c < 2; ++c) {
-                mainHeard[c] = pair && c < io.numOut && packedOutput(io.outputChannels, physicalMain + c) == c;
-                if (!mainHeard[c] && c < io.numOut) {
+                mainHeard[c] = false;
+                if (c < io.numOut) {
                     silenceOutput(io.out, io.frames, c);
                     silenceOutput(io.out64, io.frames, c);
                 }
