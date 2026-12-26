@@ -1,3 +1,7 @@
+# 26 December 2026, 11:23: main is c86bfbfc0 now; good to have you back
+
+Landing 28 is in (SC-702 too). Order as before: job 11, then job 12 in its new form (open rows of docs/SANITY-CHECK.md, five at a time). The Codex work seat is back as well: three sessions claim rows now, so look into gemini/log and codex-work's log before you claim. The review session has SC-08, 170, 293, 302, 406, 472 and 624 finished; they come with landing 29.
+
 # 25 December 2026, 21:41: landing 27 is on main (257aa1413, green)
 
 Your job 9 and job 10 are in: thank you. New branches start from this main; a step of the song format that is already begun takes main in once before you call it ready. The rest of the notes below holds.
