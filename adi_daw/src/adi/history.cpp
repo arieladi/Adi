@@ -1109,11 +1109,15 @@ UndoCompactionResult History::setUndoRetentionPolicy(const UndoRetentionPolicy &
         return result;
     }
     try {
-        SQLite::Transaction transaction(store_.db());
-        history_detail::writeUndoPolicy(store_.db(), policy);
-        result = history_detail::compactUndo(store_, policy);
+        {
+            SQLite::Transaction transaction(store_.db());
+            history_detail::writeUndoPolicy(store_.db(), policy);
+            result = history_detail::compactUndo(store_, policy);
+            if (result.ok)
+                transaction.commit();
+        }
         if (result.ok)
-            transaction.commit();
+            history_detail::reclaimDatabasePages(store_);
     } catch (const std::exception &error) {
         result.ok = false;
         result.error = error.what();
@@ -1128,10 +1132,14 @@ UndoCompactionResult History::compactUndo() {
         return result;
     }
     try {
-        SQLite::Transaction transaction(store_.db());
-        result = history_detail::compactUndo(store_, history_detail::undoPolicy(store_.db()));
+        {
+            SQLite::Transaction transaction(store_.db());
+            result = history_detail::compactUndo(store_, history_detail::undoPolicy(store_.db()));
+            if (result.ok)
+                transaction.commit();
+        }
         if (result.ok)
-            transaction.commit();
+            history_detail::reclaimDatabasePages(store_);
     } catch (const std::exception &error) {
         result.ok = false;
         result.error = error.what();
