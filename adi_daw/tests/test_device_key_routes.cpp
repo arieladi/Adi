@@ -399,16 +399,20 @@ struct RoutingTone final : Node {
         }
     }
 };
-void nativeKeyThroughDeviceCallback(bool compressor) {
+enum class NativeKeyTarget { Eq, Compressor, Multiband };
+void nativeKeyThroughDeviceCallback(NativeKeyTarget which) {
     Fixture fixture;
-    fixture.store->db().exec(compressor
-        ? "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.compressor','Compressor')"
-        : "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.mix.eq','EQ')");
+    fixture.store->db().exec(
+        which == NativeKeyTarget::Compressor
+            ? "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.compressor','Compressor')"
+            : which == NativeKeyTarget::Multiband
+                  ? "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.multiband-dynamics','Multiband Dynamics')"
+                  : "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.mix.eq','EQ')");
     fixture.store->db().exec("UPDATE devices SET plugin_ref_id=77 WHERE id=30");
     const auto file = fixture.store->path();
     fixture.store.reset();
     std::string error;
-    RoutingTone key(compressor ? .9 : .5, false), programme(std::pow(10., -.9), true);
+    RoutingTone key(which != NativeKeyTarget::Eq ? .9 : .5, false), programme(std::pow(10., -.9), true);
     auto document = ui::ProjectDocument::open(file, false, device::withBuiltinDevices(), error);
     check(document != nullptr, "device callback fixture opens the keyed device");
     if (!document) return;
@@ -418,9 +422,18 @@ void nativeKeyThroughDeviceCallback(bool compressor) {
     const auto set = [&](const char *id, double value) {
         return recipient && recipient->setParam(id, device::ParamValue::fromNormalized(value));
     };
-    const bool ready = compressor ? set("12", 1.) : set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.);
-    check(ready, compressor ? "SC-293: enable the stock Compressor external input"
-                            : "native EQ callback fixture selects external dynamic reduction");
+    const bool ready = which == NativeKeyTarget::Compressor
+                           ? set("12", 1.)
+                           : which == NativeKeyTarget::Multiband
+                                 ? set("17", 0.5) && set("18", 0.5) && set("19", 0.5) &&
+                                       set("23", 0.) && set("24", 0.) && set("25", 0.) &&
+                                       set("35", 1.) && set("37", 1.)
+                                 : set("9", 1.) && set("17", 1.) && set("15", .3) && set("1", 1.);
+    check(ready, which == NativeKeyTarget::Compressor
+                     ? "SC-293: enable the stock Compressor external input"
+                     : which == NativeKeyTarget::Multiband
+                           ? "SC-293: enable Multiband Dynamics external input"
+                           : "native EQ callback fixture selects external dynamic reduction");
     if (!ready) return;
     session.setSourcesFor([&](std::int64_t track) {
         if (track == 2) return std::vector<Node *>{&key};
@@ -469,9 +482,12 @@ void nativeKeyThroughDeviceCallback(bool compressor) {
             return choice.source == 2 && choice.tap == "post_fx";
         });
         const bool routed = selected != choices.end() && document->setDeviceKeyChoice(target, *selected);
-        check(routed && energy() / absent < .1, compressor
-            ? "SC-293: the Post FX key ducks the stock Compressor by over 10 dB in the audio callback"
-            : "real device key reaches the serial EQ and reduces programme by over 10 dB");
+        check(routed && energy() / absent < .1,
+              which == NativeKeyTarget::Compressor
+                  ? "SC-293: the Post FX key ducks the stock Compressor by over 10 dB in the audio callback"
+                  : which == NativeKeyTarget::Multiband
+                        ? "SC-293: the Post FX key ducks Multiband Dynamics by over 10 dB in the audio callback"
+                        : "real device key reaches the serial EQ and reduces programme by over 10 dB");
         const auto afterRoute = OpJournal(document->store()).headSeq();
         const bool undone = routed && document->ops().undo().ok && document->synchronise();
         check(undone && OpJournal(document->store()).headSeq() == beforeRoute &&
@@ -640,9 +656,10 @@ int main() {
         persistence();
         preparedAndDocument();
         resumeRefusedKeyPreparation();
-        nativeKeyThroughDeviceCallback(false);
+        nativeKeyThroughDeviceCallback(NativeKeyTarget::Eq);
 #if ADI_WITH_PD
-        nativeKeyThroughDeviceCallback(true);
+        nativeKeyThroughDeviceCallback(NativeKeyTarget::Compressor);
+        nativeKeyThroughDeviceCallback(NativeKeyTarget::Multiband);
 #endif
         for (const auto p : {Precision::Float32, Precision::Float64})
             for (int c : {1, 2})
