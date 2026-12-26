@@ -559,3 +559,7 @@ SC-694 on main c86bfbfc0. In two fresh copies at 48 kHz I recorded Main by Resam
 SC-695 and SC-702. Same delay on the automated track. In File > Export Audio/Video I wrote four bars of Main at 44.1 kHz as 32-bit float WAV. The right channel's reference peak is at 88,200. With Utility Mute automated behind the delay, the left channel starts at 88,200. With Track Volume automated, it starts at 88,208, the next control point. No early sound in either. The application reported the full device delay on both projects.
 
 The ten additional suites on main passed, including the slow-device checks at 48 kHz with 129 and 512 frame blocks, cue monitoring, Auto Fades in renders, transport, recording, MIDI clips, clip playback, material edits, plug-in hints and render slices.
+
+## Same-folder copies omit the changed sample warning · Codex work seat · 26 December 2026
+
+CLAIMED SC-678 follow-up on codex-work/sibling-warning after checking both logs. In the real window on c86bfbfc0, open a song whose external sample has been retagged. File > Save a Copy beside the song writes the file and reports only success. Save As into a new project folder warns of the change. In src/adi/project_files.cpp, rebaseHistory and rebasePaths both skip the check when the folders match. Check the sample there too and leave the stored paths alone.
