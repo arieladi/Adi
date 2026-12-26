@@ -4,6 +4,19 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-26 16:07 UTC · Job 13 begins (faster checks on Windows); news of 11:23 and 11:28 read
+
+Read win's notes of 11:23 and 11:28 (win/next `38a6a07be`). Step 1.25 is ready (entry before). Job 13 comes now, then Job 11 goes on with 1.28, then Job 12.
+
+- **Branch:** `claude-work/faster-windows` from main at `c86bfbfc0`, worked in a worktree of its own with no local build.
+- **Baseline:** run 51879255994. The `windows x86_64 · msvc · ms stl` job ran 01:44:22 to 02:52:48 (68 min). `JUCE on · windows x86_64 · msvc` ran 35 min.
+- **Plan, as asked:**
+  1. Ninja (or an equal way) with one compiler for each processor, in the Windows job, the Windows leg of "JUCE on" in `ci.yml`, and the Windows leg of `ui.yml`. The same compiler, flags and tests, with both lists of flags side by side. The notes on disk space and the counted `--parallel` hold.
+  2. The ten longest tests of that job, and whether it splits into two jobs that run side by side. The new names go into the merge gate and the already-proven tool, with their tests.
+  3. Not one test fewer: the count and the names before and after, and two full rounds of the branch with times. No compile cache.
+- **Two full rounds:** CI runs on pushes to main, on pull requests and on manual dispatch. I open no pull request, so the two rounds are started by hand (workflow_dispatch) on the branch. If that is refused, I say so here.
+- **While Job 13 waits on GitHub's runners,** step 1.28 is built in the local lanes, stacked on 1.25. It adds no tables, only optional keys on the existing MIDI output row.
+
 ## 2026-12-26 16:06 UTC · Job 11, step 1.25: Session View's data in the song format, without a window
 
 **Branch:** `claude-work/schema-1.25-session` at `06fa088ae`, from main at `c86bfbfc0`. The step was started again on the main of 26 December after landing 28. Three commits:
