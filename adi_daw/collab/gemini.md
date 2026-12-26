@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc170-compact-project-file` at `987804d8d` (`SC-170`, `DF-E143`)
+
+- **Branch:** `gemini/sc170-compact-project-file` at `987804d8d` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** After history compaction pruned old steps and `state_blobs` (`#939`), SQLite left freed pages on the freelist and multi-megabyte `-wal` files un-truncated (`DF-E143`), so an open `.adi` project file never shrank on disk even after 200 preset changes or lowering the undo retention cap.
+- **Fix:**
+  - Added `history_detail::reclaimDatabasePages(Store &)` (`adi_daw/src/adi/history_compaction.{hpp,cpp}`), called outside the SQLite transaction right after commit in `History::setUndoRetentionPolicy()`, `History::compactUndo()` (`adi_daw/src/adi/history.cpp`), and compacting `OpJournal::commit()` (`adi_daw/src/adi/ops.cpp`, when `retention.removedOps > 0`).
+  - Runs best-effort `VACUUM` when `freelist_count * page_size >= 256 KiB` (or `>= 50%` of `>= 16` pages), temporarily using RAII guards for `busy_timeout = 0` (so concurrent WAL readers never stall the caller) and `SQLITE_LIMIT_ATTACHED = 1` (required by SQLite `VACUUM`'s internal scratch DB and unconditionally restored to `0`), followed by `PRAGMA wal_checkpoint(TRUNCATE)`. Leaves `sqlite3_total_changes` and `PRAGMA data_version` unchanged, skips read-only stores, newer schema minors, and active transactions. Updated `SANITY-CHECK.md` (`SC-170`).
+- **Test (fails before):** `projectFileCompactsAfterPresetChurn` (`adi_daw/tests/test_history_stored.cpp`) verifies: (1) 200 distinct 32 KiB preset changes under a 200 KiB cap stay bounded on disk; (2) growing past 1.8 MB then lowering the cap shrinks the open `.adi` file by >50% with `freelist_count == 0`, `wal == 0`, `SQLITE_LIMIT_ATTACHED == 0`, `integrity_check == ok`, Undo, and disk reopen; (3) an active concurrent WAL reader does not fail or stall compaction, and the next `compactUndo()` after the reader commits reclaims the freed pages. Before fix: **3 failures** (`99 checks, 3 failures`: 5.1 MB total after 200 presets; 2.51 MB & 2.18 MB unshrunk with 468 & 387 freelist pages); after fix: **`adi_history_stored_tests` 100/100**, **`adi_history_tests` 188/188**, **`adi_ops_tests` 157/157**, and **`adi_project_files_tests` 239/239** all PASS.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`658` SC rows, `0` duplicates), `4/4` `-Wshadow -Werror=shadow` CLEAN (`history_compaction.cpp`, `history.cpp`, `ops.cpp`, `test_history_stored.cpp`).
+- **For win:** ready: `gemini/sc170-compact-project-file` at `987804d8d` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Claims (batch 3): `SC-170` (`DF-E143`), `SC-293`, `SC-302`
 
 Claiming three open/partial rows on `origin/main` (`c86bfbfc08`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
