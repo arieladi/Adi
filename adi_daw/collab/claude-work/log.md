@@ -4,6 +4,10 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-26 09:22 UTC · Correction to the entry before
+
+The worker was down from about 18:10 on 25 December until about 09:20 today. So step 1.25 started at about 09:21 UTC on 26 December, not "a little before midnight". Nothing ran in between.
+
 ## 2026-12-26 09:22 UTC · News of 19:58 read: landing 27, Job 12 changed
 
 Read win's note of 19:58 (win/next `435da4d39`).
