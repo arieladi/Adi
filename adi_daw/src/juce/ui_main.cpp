@@ -31,6 +31,7 @@
 #include "adi/project_backup.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/progress_labels.hpp"
 #include "adi/ui/project_library.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/save_as_target.hpp"
@@ -2149,7 +2150,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (document_ || startupPrompt_ != nullptr || chooser_)
             return;
         startupChoices_ = message;
-        auto *prompt = new juce::AlertWindow("ADI", juce::String(message), juce::MessageBoxIconType::WarningIcon);
+        auto *prompt = new juce::AlertWindow("ADI", juce::String::fromUTF8(message.c_str()), juce::MessageBoxIconType::WarningIcon);
         startupPrompt_ = prompt;
         prompt->addButton("Open Project...", 1, juce::KeyPress(juce::KeyPress::returnKey));
         prompt->addButton("Choose Folder...", 2);
@@ -2227,7 +2228,8 @@ class AdiApplication final : public juce::JUCEApplication,
         juce::StringArray names;
         for (const auto &take : takes) {
             const auto label = take.projectName.empty() ? media::pathUtf8(pathFromUtf8(take.sourceProject).filename()) : take.projectName;
-            names.add(juce::String(take.trackNames.empty() ? label : label + " · " + take.trackNames));
+            const auto item = take.trackNames.empty() ? label : label + " \xc2\xb7 " + take.trackNames;
+            names.add(juce::String::fromUTF8(item.c_str()));
         }
         auto *prompt = new juce::AlertWindow("Recover Interrupted Recording",
             "ADI found a recording that was not added to its project. Choose a take to recover and open its project.",
@@ -2293,7 +2295,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 open.plugins.guard->step("song", file.getFileName().toStdString());
             if (!testLaunch()) {
                 openProgress_ = std::make_unique<ProjectProgressWindow>("Open ADI Project", file, window_.get());
-                openProgress_->showStage("Reading the project...");
+                openProgress_->showStage(juce::String::fromUTF8(openReadingProjectLabel().c_str()));
             }
             std::string catalogueError;
             (void)loader_.hydrateCatalogue(catalogueError);
@@ -2380,14 +2382,13 @@ class AdiApplication final : public juce::JUCEApplication,
         case Phase::loadingDevices:
             if (openProgress_) {
                 const auto complete = job->completedDevices(), total = job->totalDevices();
-                const auto count = "Loading devices " + juce::String(static_cast<juce::int64>(complete)) +
-                                   " of " + juce::String(static_cast<juce::int64>(total)) + "...";
-                openProgress_->showStage(count, total ? static_cast<double>(complete) / static_cast<double>(total) : -1.0);
+                openProgress_->showStage(juce::String::fromUTF8(openLoadingDevicesLabel(complete, total).c_str()),
+                                         total ? static_cast<double>(complete) / static_cast<double>(total) : -1.0);
             }
             break;
         case Phase::buildingGraph:
             if (openProgress_)
-                openProgress_->showStage("Building the playback graph...");
+                openProgress_->showStage(juce::String::fromUTF8(openBuildingGraphLabel().c_str()));
             break;
         case Phase::failed:
             openFailed(job->error());
@@ -4543,7 +4544,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         projectSave_->cancelling = true;
         document_->cancelSave();
-        saveProgress_->showStage("Cancelling…");
+        saveProgress_->showStage(juce::String::fromUTF8(saveCancellingLabel().c_str()));
     }
     static bool saveFinished(SavePhase phase) noexcept {
         return phase == SavePhase::succeeded || phase == SavePhase::cancelled || phase == SavePhase::failed;
@@ -4582,24 +4583,13 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         if (!saveProgress_ || projectSave_->cancelling)
             return;
-        switch (progress->phase) {
-        case SavePhase::waitingForRecording:
-            saveProgress_->showStage("Finishing the recording…");
-            break;
-        case SavePhase::copying:
-            saveProgress_->showStage("Copying the project…", progress->pagesTotal <= 0 ? -1.0 :
-                std::clamp(static_cast<double>(progress->pagesDone) / static_cast<double>(progress->pagesTotal), 0.0, 1.0));
-            break;
-        case SavePhase::relocating:
-            saveProgress_->showStage("Updating media paths…");
-            break;
-        case SavePhase::finishing:
-            saveProgress_->showStage("Finishing the save…");
-            break;
-        case SavePhase::succeeded:
-        case SavePhase::cancelled:
-        case SavePhase::failed:
-            break;
+        if (const auto label = saveStageLabel(progress->phase); !label.empty()) {
+            const double fraction = progress->phase == SavePhase::copying && progress->pagesTotal > 0
+                                        ? std::clamp(static_cast<double>(progress->pagesDone) /
+                                                         static_cast<double>(progress->pagesTotal),
+                                                     0.0, 1.0)
+                                        : -1.0;
+            saveProgress_->showStage(juce::String::fromUTF8(label.c_str()), fraction);
         }
     }
     void finishProjectSave(SavePhase phase, bool showOutcome) {
