@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc302-glue-gate-sidechain` at `2227c205c` (`SC-302`)
+
+- **Branch:** `gemini/sc302-glue-gate-sidechain` at `2227c205c` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** Only the stock Compressor had stereo external sidechain detection with S/C Gain, S/C Mix, S/C Listen, and on-device Sidechain Input / Tap choosers; Glue Compressor (`org.adidaw.builtin.glue-compressor`) and Gate (`org.adidaw.builtin.gate`) accepted only 2 audio inputs, had no sidechain DSP parameters, and showed no on-device sidechain chooser (`ui_devices.cpp` hardcoded Compressor's UID and parameter IDs `"12".."15"`).
+- **Fix:**
+  - Extended `GlueCompressor` (`adi_daw/src/adi/dsp/glue_compressor.{hpp,cpp}`) and `LiveGate` (`adi_daw/src/adi/dsp/live_gate.{hpp,cpp}`) with `Sidechain`, `KeyGain` (-24..+24 dB), `KeyMix` (0..100%), and `Listen` parameters plus optional `keyL`/`keyR` inputs on `process()`, matching `LiveCompressor`. `LiveGate` keeps a dedicated 2-channel lookahead line for the trigger (`line_[2..3]`) so toggling `Listen` off never leaks delayed key audio into the programme or changes reported latency.
+  - Upgraded `glue_compressor_tilde.cpp`, `live_gate_tilde.cpp`, `adi_daw/pd/devices/Glue Compressor.pd`, `adi_daw/pd/devices/Gate.pd`, `builtin_catalog.cpp`, `native_devices.cpp`, and `builtin_host.cpp` to 4 audio inputs (`sidechainInputChannels() == 2`) with params `9..12` (`Sidechain`, `S/C_Gain`, `S/C_Mix`, `S/C_Listen`).
+  - Generalized `keyParamIdsFor(uid)` in `adi_daw/src/juce/ui_devices.cpp` so Compressor (`12..15`, auto-makeup `"9"`), Glue Compressor (`9..12`), and Gate (`9..12`) share the on-device Sidechain Input / Tap choosers, layout, and Gain/Mix dimming when Sidechain is Off. Updated `SANITY-CHECK.md` (`SC-302`).
+- **Test (fails before):** `glueCompressorAndGateKey` (`adi_daw/tests/test_builtin_devices.cpp`) and `glueAndGateKeyFollowsSong` (`adi_daw/tests/test_ui_mix_functions.cpp`, guarded with `#if ADI_WITH_PD`) verify `sidechainInputChannels() == 2`, external key ducking/gating, S/C Mix blending, S/C Gain (-24 / +12 dB), S/C Listen + Gate lookahead leak isolation, backwards-compatible old-preset recall, and live on-device Sidechain Input / Tap choosers. Before fix: **19/841** (`adi_builtin_devices_tests`) and **6/354** (`adi_ui_mix_functions_tests`) failures; after fix: **`adi_glue_compressor_tests` 27/27**, **`adi_live_gate_tests` 61/61**, **`adi_builtin_devices_tests` 841/841**, **`adi_device_key_routes_tests` 222/222**, and **`adi_ui_mix_functions_tests` 354/354** all PASS.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`658` SC rows, `0` duplicates), `9/9` `-Wshadow -Werror=shadow` CLEAN, `3/3` `-DADI_WITH_PD=0` syntax checks CLEAN (`builtin_host.cpp`, `test_builtin_devices.cpp`, `test_ui_mix_functions.cpp`).
+- **For win:** ready: `gemini/sc302-glue-gate-sidechain` at `2227c205c` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Landing 29 ready: `gemini/landing-29` at `bc0d98cd0`
 
 - **Branch:** `gemini/landing-29` at `bc0d98cd0` (from `origin/main` `c86bfbfc08`, merges only, 0 conflicts, pushed; no PR opened).
