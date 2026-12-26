@@ -2007,8 +2007,45 @@ std::int64_t NoteEditor::stretchMap(std::int64_t songTick) const noexcept {
 std::string NoteEditor::named(int key) const {
     if (const auto it = drumNames_.find(key); it != drumNames_.end() && !it->second.empty())
         return it->second;
+    const int k = std::clamp(key, 0, kNoteKeys - 1);
+    if (spelling == NoteSpelling::Numbers)
+        return std::to_string(k);
+    const auto &settings = panel.root.commandSettings();
+    const auto middleC = settings.get("music.middleC");
+    const int octaveOffset = middleC.is_string() && middleC.get<std::string>() == "C4" ? -1 : -2;
+    const auto naming = settings.get("music.pitchNaming");
+    const std::string scheme = naming.is_string() ? naming.get<std::string>() : std::string{};
+    static const char *const kEnglishSharps[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    static const char *const kEnglishFlats[12] = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"};
+    static const char *const kGermanSharps[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H"};
+    static const char *const kGermanFlats[12] = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "B", "H"};
+    static const char *const kSolfegeSharps[12] = {"Do", "Do#", "Re", "Re#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si"};
+    static const char *const kSolfegeFlats[12] = {"Do", "Reb", "Re", "Mib", "Mi", "Fa", "Solb", "Sol", "Lab", "La", "Sib", "Si"};
+    const char *const *sharps = kEnglishSharps;
+    const char *const *flats = kEnglishFlats;
+    if (scheme == "german") {
+        sharps = kGermanSharps;
+        flats = kGermanFlats;
+    } else if (scheme == "solfege") {
+        sharps = kSolfegeSharps;
+        flats = kSolfegeFlats;
+    }
+    const int pc = k % 12;
+    const std::string sharp = sharps[pc], flat = flats[pc], octave = std::to_string(k / 12 + octaveOffset);
+    if (sharp == flat)
+        return sharp + octave;
     const auto *clip = panel.details();
-    return noteName(key, spelling, clip != nullptr ? static_cast<int>(clip->scale.root) : 0);
+    const int scaleRoot = clip != nullptr ? static_cast<int>(clip->scale.root) : 0;
+    switch (spelling) {
+    case NoteSpelling::Flats:
+        return flat + octave;
+    case NoteSpelling::Both:
+        return sharp + "/" + flat + octave;
+    case NoteSpelling::Auto:
+        return (flatSide(scaleRoot) ? flat : sharp) + octave;
+    default:
+        return sharp + octave;
+    }
 }
 juce::PopupMenu NoteEditor::spellingMenu() const {
     juce::PopupMenu menu;
