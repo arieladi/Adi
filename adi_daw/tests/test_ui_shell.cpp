@@ -3767,9 +3767,46 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(submitter.nextUndo() && submitter.nextUndo()->label == R"(Change "Song Tempo")",
           "SC-530: releasing a Control Bar tempo drag names Song Tempo in Undo");
 
-    BarItem *const unavailable[] = {&bar.link, &bar.nudgeDown, &bar.nudgeUp, &bar.quantize,
+    BarItem *const unavailable[] = {&bar.link, &bar.quantize,
                                     &bar.sessionRecord,
                                     &bar.key};
+    check(bar.nudgeDown.isEnabled() && bar.nudgeDown.getAlpha() == 1.f &&
+              !bar.nudgeDown.getTooltip().contains("Unavailable until") &&
+              bar.nudgeUp.isEnabled() && bar.nudgeUp.getAlpha() == 1.f &&
+              !bar.nudgeUp.getTooltip().contains("Unavailable until"),
+          "SC-358: Phase Nudge Down and Phase Nudge Up are enabled with live descriptions");
+    {
+        std::vector<int> nudgeEvents;
+        int currentNudge = 0;
+        root.setPhaseNudge = [&](int dir) {
+            currentNudge = dir;
+            nudgeEvents.push_back(dir);
+            return true;
+        };
+        root.phaseNudge = [&] { return currentNudge; };
+        const auto centreDown = bar.nudgeDown.getLocalBounds().getCentre().toFloat();
+        const auto centreUp = bar.nudgeUp.getLocalBounds().getCentre().toFloat();
+        bar.nudgeDown.mouseDown(pressAt(bar.nudgeDown, centreDown));
+        check(currentNudge == -1 && bar.nudgeDown.getToggleState() && !bar.nudgeUp.getToggleState(),
+              "SC-358: holding Phase Nudge Down engages -1 nudge and lights the button");
+        bar.nudgeDown.mouseUp(pressAt(bar.nudgeDown, centreDown));
+        check(currentNudge == 0 && !bar.nudgeDown.getToggleState(),
+              "SC-358: releasing Phase Nudge Down returns to 0 and clears the button");
+        bar.nudgeUp.mouseDown(pressAt(bar.nudgeUp, centreUp));
+        check(currentNudge == 1 && bar.nudgeUp.getToggleState() && !bar.nudgeDown.getToggleState(),
+              "SC-358: holding Phase Nudge Up engages +1 nudge and lights the button");
+        bar.nudgeUp.mouseUp(pressAt(bar.nudgeUp, centreUp));
+        check(currentNudge == 0 && !bar.nudgeUp.getToggleState() &&
+                  nudgeEvents == std::vector<int>{-1, 0, 1, 0},
+              "SC-358: releasing Phase Nudge Up restores normal tempo cleanly");
+        // Disabling a held nudge button auto-releases so tempo never gets stuck.
+        bar.nudgeUp.mouseDown(pressAt(bar.nudgeUp, centreUp));
+        bar.nudgeUp.setEnabled(false);
+        check(currentNudge == 0, "SC-358: disabling a held nudge button releases it cleanly");
+        bar.nudgeUp.setEnabled(true);
+        root.setPhaseNudge = {};
+        root.phaseNudge = {};
+    }
     for (auto *item : unavailable)
         check(!item->isEnabled() && item->getAlpha() < 1.f && !item->onClick && !item->onDropdown &&
                   item->getTooltip().startsWith(item->getTitle() + ". Unavailable until "),

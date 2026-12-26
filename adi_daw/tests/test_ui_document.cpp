@@ -452,6 +452,100 @@ void historyFileCompactionRespectsTransportAndClose(const std::filesystem::path 
               ", freelist=" + std::to_string(freelist) + ")").c_str());
 }
 
+// SC-358: Phase Nudge Down / Up temporarily slows or speeds playback without modifying
+// the song's authored tempo_map or Undo history, and returns cleanly on release or Stop.
+void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-358 doc: open project");
+    if (!doc) return;
+    doc->prepare(48000.0, 64);
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+
+    const auto authoredBpm = [&] {
+        return doc->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+    };
+    const auto undoBefore = History(doc->store()).head();
+
+    // Stopped: nudge does nothing.
+    check(!doc->setPhaseNudge(-1) && !doc->setPhaseNudge(1) && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: phase nudge does nothing while stopped");
+
+    // Playing at 120 BPM: measure normal tick advance over 40 blocks.
+    doc->mailbox().post(ui::TransportMailbox::Command::Play);
+    doc->process(io);
+    check(doc->mailbox().playing(), "SC-358 doc: playback started");
+    const auto tick0 = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto tickNormalEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto normalDelta = tickNormalEnd - tick0;
+    check(normalDelta > 0, "SC-358 doc: normal playback advances musical ticks");
+
+    // Nudge Down (-4% -> 115.2 BPM): slows tick advance without altering tempo_map or Undo.
+    check(doc->setPhaseNudge(-1) && doc->phaseNudge() == -1, "SC-358 doc: engage Phase Nudge Down");
+    const auto downBpm = doc->session().beginRender().externalTempoBpm();
+    check(downBpm.has_value() && std::abs(*downBpm - 115.2) < 1e-6,
+          "SC-358 doc: Phase Nudge Down runs playback at 115.2 BPM");
+    const auto downStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto downEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto downDelta = downEnd - downStart;
+    check(downDelta > 0 && downDelta < normalDelta,
+          "SC-358 doc: Phase Nudge Down advances fewer musical ticks over 40 blocks than 120 BPM");
+    check(std::abs(authoredBpm() - 120.0) < 1e-6 && History(doc->store()).head() == undoBefore,
+          "SC-358 doc: Phase Nudge Down leaves tempo_map at 120 BPM with zero Undo steps");
+
+    // Release back to authored tempo (120 BPM) while still playing.
+    check(doc->setPhaseNudge(0) && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: releasing Phase Nudge restores authored tempo while playing");
+    const auto resumeStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto resumeEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto resumeDelta = resumeEnd - resumeStart;
+    check(std::abs(resumeDelta - normalDelta) <= 10,
+          "SC-358 doc: after release playback resumes advancing at 120 BPM");
+
+    // Nudge Up (+4% -> 124.8 BPM): speeds tick advance.
+    check(doc->setPhaseNudge(1) && doc->phaseNudge() == 1, "SC-358 doc: engage Phase Nudge Up");
+    const auto upBpm = doc->session().beginRender().externalTempoBpm();
+    check(upBpm.has_value() && std::abs(*upBpm - 124.8) < 1e-6,
+          "SC-358 doc: Phase Nudge Up runs playback at 124.8 BPM");
+    const auto upStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto upEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto upDelta = upEnd - upStart;
+    check(upDelta > normalDelta,
+          "SC-358 doc: Phase Nudge Up advances more musical ticks over 40 blocks than 120 BPM");
+
+    // Stopping clears any active nudge and resets performed tempo on tick().
+    doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+    doc->process(io);
+    doc->tick(1000);
+    check(!doc->mailbox().playing() && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: Stop + tick clears active nudge and restores pure authored timing");
+
+    // Recording: phase nudge is refused while recording.
+    doc->setAutomationArmed(true);
+    check(doc->startRecording(0, 0, false) && doc->recording(), "SC-358 doc: start recording");
+    check(!doc->setPhaseNudge(1) && doc->phaseNudge() == 0,
+          "SC-358 doc: phase nudge is refused while recording");
+    doc->stopRecording();
+    for (int i = 0; i < 10 && (doc->recording() || doc->landingTake()); ++i) {
+        doc->process(io);
+        doc->tick(2000 + i * 50);
+    }
+    check(std::abs(authoredBpm() - 120.0) < 1e-6 && History(doc->store()).head() == undoBefore,
+          "SC-358 doc: authored tempo_map and Undo history remain untouched after all nudges");
+}
+
 void keptRedoReload(const std::filesystem::path &path) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
@@ -13177,6 +13271,12 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--phase-nudge-only") {
+        test::TempDirectory dir("ui_document", "phase-nudge");
+        phaseNudgeDuringPlayback(dir.path() / "phase-nudge.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--swap-zone-only") {
         test::TempDirectory dir("ui_document", "swap-zone");
         hotSwapLiveState(dir.path());
@@ -14670,6 +14770,7 @@ int main(int argc, char **argv) {
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
     historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
     historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
+    phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());

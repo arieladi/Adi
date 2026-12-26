@@ -8395,6 +8395,11 @@ bool AdiRootComponent::setMeterAtPlay(const std::string &text) {
         return submitStartEdit(std::move(edit.ops), setMeterAt(current->meters, at, text, true).ops);
     return submitEdits(std::move(edit.ops));
 }
+bool AdiRootComponent::nudgePhase(int direction) {
+    const bool ok = setPhaseNudge && setPhaseNudge(direction);
+    transport.refresh();
+    return ok;
+}
 bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     const auto bpm = tap_.tap(nowMs);
     if (!bpm) {

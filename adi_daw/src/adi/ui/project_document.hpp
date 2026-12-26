@@ -320,6 +320,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     // the file switches. False when the recorder's worker did not finish in ten seconds.
     bool landTakeHere();
     bool recording() const noexcept { return recording_; }
+    // SC-358: momentarily push playback tempo down (-1) or up (+1) while held, or release (0),
+    // without touching the authored tempo_map or Undo history.
+    bool setPhaseNudge(int direction);
+    int phaseNudge() const noexcept { return phaseNudgeDirection_; }
     bool capturingAudioTake() const noexcept { return recording_ && recordingAudio_; }
     bool landingTake() const noexcept { return landing_; }
     std::span<const LiveMidiTake> liveMidiTakes() const noexcept;
@@ -689,6 +693,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void followRackAutoSelect(bool closing = false);
     void compactHistoryWhenQuiet(std::int64_t milliseconds);
     std::int64_t compactionChanges_ = -1, compactionQuietSince_ = 0;
+    int phaseNudgeDirection_ = 0;
+    bool performedTempoActive_ = false;
     bool followSaveAs(const StoreFileResult &, bool keptTake);
     void scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst);
     void pollUntitledCleanup(bool synced);

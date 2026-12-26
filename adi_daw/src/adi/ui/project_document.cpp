@@ -2365,6 +2365,11 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     // turns Record off. A healthy capture returns nothing. With the device stopped, nothing moves the
     // callback on, so the take is settled as the driver's is.
     pollRecording(deviceStopped_.load(std::memory_order_acquire));
+    if (performedTempoActive_ && !mailbox_.playing() && !mailbox_.desiredPlaying()) {
+        phaseNudgeDirection_ = 0;
+        performedTempoActive_ = false;
+        (void)session_.setExternalTempo(*store_, std::nullopt);
+    }
     drainParameterEdits(1);
     finishNativeAutomation();
     feed_.publish(session_, realisedGeneration_);
@@ -5825,6 +5830,34 @@ RecordStates ProjectDocument::recordStates() const {
         out[t.id] = {session_.recordArmed(t), t.monitorMode == 1 ? Monitor::In : t.monitorMode == 2 ? Monitor::Auto : Monitor::Off};
     return out;
 }
+bool ProjectDocument::setPhaseNudge(int direction) {
+    const int dir = direction < 0 ? -1 : direction > 0 ? 1 : 0;
+    if (dir == 0) {
+        if (phaseNudgeDirection_ == 0)
+            return true;
+        phaseNudgeDirection_ = 0;
+        if (mailbox_.playing()) {
+            const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+            return session_.setExternalTempoAt(*store_, std::nullopt, tick);
+        }
+        if (performedTempoActive_) {
+            performedTempoActive_ = false;
+            return session_.setExternalTempo(*store_, std::nullopt);
+        }
+        return true;
+    }
+    if (exporting() || recording_ || landing_ || !mailbox_.playing())
+        return false;
+    const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+    const auto shown = view_.current();
+    const double baseBpm = (shown && shown->tempo) ? shown->tempo->bpmAt(tick) : 120.0;
+    const double nudged = std::clamp(baseBpm * (dir < 0 ? 0.96 : 1.04), 20.0, 999.0);
+    if (!session_.setExternalTempoAt(*store_, nudged, tick))
+        return false;
+    phaseNudgeDirection_ = dir;
+    performedTempoActive_ = true;
+    return true;
+}
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
                                      audio::WavFormat format, bool overdub, bool edgeFades) {
@@ -5832,6 +5865,11 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
+    }
+    if (performedTempoActive_) {
+        phaseNudgeDirection_ = 0;
+        performedTempoActive_ = false;
+        (void)session_.setExternalTempo(*store_, std::nullopt);
     }
     recordEdgeFades_ = edgeFades;
     if (!recordingActivity_.tryAcquire()) {
