@@ -40895,8 +40895,81 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         for (auto which : {Chooser::MainOut, Chooser::CueOut})
             check(list(which) == juce::StringArray{"1/2*", "1", "2", "|", "Configure..."},
                   "SC-624: Main and Cue both offer 1/2, 1, 2, a separator and Configure");
+        // SC-624: measure bright chooser text luminance while 1/2 is available, then prove
+        // disabling 1/2 greys both Cue Out and Main Out choosers and repaints the Master strip
+        // even without a song edit.
+        const auto chooserPeakBrightness = [&](MixerStrip &strip, int yTop) {
+            juce::Image img(juce::Image::ARGB, std::max(1, strip.getWidth()), std::max(1, strip.getHeight()),
+                            true, juce::SoftwareImageType{});
+            juce::Graphics g(img);
+            strip.paint(g);
+            float peak = 0.f;
+            const int x0 = 6, x1 = std::max(x0 + 1, strip.getWidth() - 18);
+            const int y0 = std::max(0, yTop + 1), y1 = std::min(img.getHeight(), yTop + 12);
+            for (int yy = y0; yy < y1; ++yy)
+                for (int xx = x0; xx < x1; ++xx)
+                    peak = std::max(peak, img.getPixelAt(xx, yy).getBrightness());
+            return peak;
+        };
+        const float cueBright = chooserPeakBrightness(*master, 24 + 73);
+        const float mainBright = chooserPeakBrightness(*master, 24 + 103);
+        struct TrackingPeer final : UiFakePeer {
+            explicit TrackingPeer(juce::Component &c) : UiFakePeer(c) {}
+            void repaint(const juce::Rectangle<int> &area) override {
+                UiFakePeer::repaint(area);
+                dirty.add(area);
+            }
+            juce::RectangleList<int> dirty;
+        };
+        struct TrackingHost final : juce::Component {
+#if JUCE_VERSION >= 0x090005
+            juce::ComponentPeer *createNewPeer(const juce::DesktopWindowOptions &) override { return new TrackingPeer(*this); }
+#else
+            juce::ComponentPeer *createNewPeer(int, void *) override { return new TrackingPeer(*this); }
+#endif
+        } peerHost;
+        peerHost.setSize(1440, 900);
+        peerHost.addAndMakeVisible(root);
+        peerHost.setVisible(true);
+        peerHost.addToDesktop(0);
+        auto *fakePeer = dynamic_cast<TrackingPeer *>(peerHost.getPeer());
+        const auto masterRect = [&]() {
+            return master ? peerHost.getLocalArea(master, master->getLocalBounds()) : juce::Rectangle<int>{};
+        };
+        root.frame();
+        if (fakePeer) fakePeer->dirty.clear();
         configuredPairs = {};
         grantedOutputs->trackStereoPairs = 0;
+        root.frame();
+        const bool repaintedOnDisable = fakePeer && fakePeer->dirty.intersectsRectangle(masterRect());
+        const float cueDim = chooserPeakBrightness(*master, 24 + 73);
+        const float mainDim = chooserPeakBrightness(*master, 24 + 103);
+        check(fakePeer != nullptr && repaintedOnDisable,
+              "SC-624: disabling 1/2 in Output Config repaints the Master strip choosers without a song edit");
+        check(cueDim < cueBright - 0.1f && mainDim < mainBright - 0.1f,
+              "SC-624: stored unavailable 1/2 renders greyed on both Cue Out and Main Out choosers");
+        // Verify Arrangement Master strip also shows Cue Out greyed (alpha < 0.6) when 1/2 is disabled.
+        root.command(AppCommands::ToggleMixerView);
+        root.frame();
+        auto *arrMaster = row(root.mixer, mainId);
+        check(arrMaster != nullptr && arrMaster->cueOut.getButtonText() == "1/2" && arrMaster->cueOut.getAlpha() < 0.6f,
+              "SC-624: Arrangement Cue Out button keeps stored 1/2 greyed when unavailable");
+        root.command(AppCommands::ToggleMixerView);
+        root.frame();
+        master = row(root.mixerView, mainId);
+        if (fakePeer) fakePeer->dirty.clear();
+        configuredPairs = speakers;
+        grantedOutputs->trackStereoPairs = 1;
+        root.frame();
+        const bool repaintedOnRestore = fakePeer && fakePeer->dirty.intersectsRectangle(masterRect());
+        const float mainRestored = master ? chooserPeakBrightness(*master, 24 + 103) : 0.f;
+        check(repaintedOnRestore && mainRestored > mainDim + 0.1f,
+              "SC-624: re-enabling 1/2 repaints the Master strip and restores bright chooser text");
+        peerHost.removeChildComponent(&root);
+        peerHost.removeFromDesktop();
+        configuredPairs = {};
+        grantedOutputs->trackStereoPairs = 0;
+        root.frame();
         for (auto which : {Chooser::MainOut, Chooser::CueOut})
             check(list(which) == juce::StringArray{"1", "2", "|", "Configure..."},
                   "SC-629: disabling the pair leaves both monos without retargeting the saved pair");
