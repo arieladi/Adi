@@ -4,6 +4,30 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Claims (batch 3): `SC-170` (`DF-E143`), `SC-293`, `SC-302`
+
+Claiming three open/partial rows on `origin/main` (`c86bfbfc08`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
+1. **`SC-170`** (`gemini/sc170-compact-project-file`, `DF-E143`): Saving / project safety — compact the open `.adi` project file after history pruning frees pages (`history_archive.cpp` / `store.cpp`), with the 200-preset-change on-disk file-size regression test.
+2. **`SC-293`** (`gemini/sc293-multiband-sidechain`): Playing / mixing — enable the external sidechain input (`sidechainInputChannels() == 2`, `configureSidechain(true)`) and on-device sidechain chooser (Source, Tap, and sidechain controls layout) for Multiband Dynamics (`org.adidaw.builtin.multiband-dynamics`).
+3. **`SC-302`** (`gemini/sc302-glue-gate-sidechain`): Playing / mixing — add external sidechain key support with Gain, Mix, and Listen to Glue Compressor (`org.adidaw.builtin.glue-compressor`) and Gate (`org.adidaw.builtin.gate`) in DSP, Pd builtin host, and on-device sidechain chooser.
+
+---
+
+## 2026-12-26 — Fix ready: `gemini/sc08-midi-music-settings` at `5b6e42e38` (`SC-08`)
+
+- **Branch:** `gemini/sc08-midi-music-settings` at `5b6e42e38` (from `origin/main` `9d5f2b2925`, 1 commit, pushed).
+- **Problem:** `midi.chaseNotes`, `midi.port.remote`, `music.middleC`, `music.pitchNaming`, and `library.maxResults` were absent from `adi_daw/src/adi/ui/settings_availability.hpp` (remaining dimmed in Settings), `NoteEditor::named()` always used C3 and English pitch names, `BrowserPanel::refill()` ignored `library.maxResults`, and changing those Settings did not repaint `clipView` or refresh an active Browser search.
+- **Fix:**
+  - Added `"library.maxResults"`, `"midi.chaseNotes"`, `"midi.port.remote"`, `"music.middleC"`, and `"music.pitchNaming"` in sorted order to `adi_daw/src/adi/ui/settings_availability.hpp`.
+  - Updated `NoteEditor::named(int key)` (`adi_daw/src/juce/ui_clipview.cpp`) to honor `music.middleC` (`C3` / `C4`) and `music.pitchNaming` (`english` / `german` [B natural = `H`, Bb = `B`] / `solfege` [`Do`..`Si`]) across all `NoteSpelling` modes while keeping `NoteSpelling::Numbers` numeric.
+  - Updated `BrowserPanel::refill()` (`adi_daw/src/juce/ui_browser.cpp`) to cap active search results to `library.maxResults` selectable rows when `> 0`, preserving section headings without leaving orphaned trailing headings and keeping `shown_` in sync; added `BrowserPanel::refreshResults()` (`ui_browser.hpp`).
+  - Updated `AppCommands::reload()` (`adi_daw/src/juce/ui_shell.cpp`) to repaint `clipView` and refresh an active Browser search on Settings reload. Updated `SANITY-CHECK.md` (`SC-08`).
+- **Test (fails before):** `settingsAvailabilityAndTestTone` (`adi_daw/tests/test_ui_shell.cpp`) verifies all 5 keys are active in Settings, toggling `midi.chaseNotes` updates `AppCommands::chaseMidiNotes()`, `music.middleC` (`C4`) and `music.pitchNaming` (`german` with Sharps & Flats, `solfege`) update `NoteEditor::named()`, and `library.maxResults = 2` / `0` caps and restores Browser search selectable rows with no orphaned heading. Before fix: **13 failures** (`68 checks, 13 failures`); after fix: **68/68** (`--audio-settings-only`) and **12,009/12,009** full `adi_ui_shell_tests` (`ADI_HOME` + Xvfb, including all zero-allocation steady-frame checks).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`657` SC rows, `0` duplicates), `4/4` production `.cpp` files (`ui_browser.cpp`, `ui_clipview.cpp`, `ui_shell.cpp`, `ui_settings.cpp`) and all added `test_ui_shell.cpp` lines `-Wshadow -Werror=shadow` CLEAN.
+- **For win:** ready: `gemini/sc08-midi-music-settings` at `5b6e42e38` (from `main` `9d5f2b2925`).
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc406-mpe-input-zone` at `32e3b90cb` (`SC-406`)
 
 - **Branch:** `gemini/sc406-mpe-input-zone` at `32e3b90cb` (from `origin/main` `9d5f2b2925`, 1 commit, pushed).
