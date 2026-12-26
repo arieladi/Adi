@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc472-clean-progress-labels` at `0fc22fbcf` (`SC-472`)
+
+- **Branch:** `gemini/sc472-clean-progress-labels` at `0fc22fbcf` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** While `#846` changed the three opening progress labels to ASCII `"..."`, all five project-saving and cancelling `saveProgress_->showStage(...)` calls in `adi_daw/src/juce/ui_main.cpp` still passed raw UTF-8 ellipsis literals (`"Cancelling…"`, `"Finishing the recording…"`, `"Copying the project…"`, `"Updating media paths…"`, `"Finishing the save…"`) into `juce::String(const char*)`, `ui_clipview.cpp:8221` passed raw UTF-8 `"×2"` directly to `controls::button(..., const juce::String &)` (firing JUCE `juce_String.cpp:314` + `juce_SimpleShapedText.cpp:369` assertions and rendering Latin-1 mojibake), startup/recovery prompts decoded via `juce::String(...)` rather than `fromUTF8`, and no test verified the opening/saving stage labels.
+- **Fix:**
+  - Added pure-ASCII helpers in `adi_daw/src/adi/ui/progress_labels.hpp` (`openReadingProjectLabel`, `openLoadingDevicesLabel`, `openBuildingGraphLabel`, `saveCancellingLabel`, `saveStageLabel`) and wired all 8 `openProgress_` / `saveProgress_` `showStage` calls in `adi_daw/src/juce/ui_main.cpp` through them via `juce::String::fromUTF8(...)`.
+  - Updated startup/recovery prompt decoding in `adi_daw/src/juce/ui_main.cpp` and the `"×2"` source-tempo button in `adi_daw/src/juce/ui_clipview.cpp` to use `juce::String::fromUTF8(...)`. Updated `SANITY-CHECK.md` (`SC-472`).
+- **Test (fails before):** `cleanClipViewAndProgressLabels` (`adi_daw/tests/test_ui_mix_functions.cpp`) paints `ClipViewPanel` with an audio clip under `adi::uitest::AssertionWatch` and validates all 3 opening and 5 saving/cancelling labels from `progress_labels.hpp` are clean printable ASCII ending in `"..."` with zero JUCE UTF-8/ASCII assertions. Before fix: **1 failure** (`348 checks, 1 failures`: live `JUCE Assertion failure in juce_String.cpp:314` and `juce_SimpleShapedText.cpp:369`); after fix: **`adi_ui_mix_functions_tests` 350/350 PASS** and `adi_app` built cleanly.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`658` SC rows, `0` duplicates), `2/2` `-Wshadow -Werror=shadow` CLEAN (`ui_clipview.cpp`, `ui_main.cpp`).
+- **For win:** ready: `gemini/sc472-clean-progress-labels` at `0fc22fbcf` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Claims (batch 4): `SC-472`, `SC-08` (music defaults & scrub/CPU), `SC-161`
 
 Claiming three open/partial rows on `origin/main` (`c86bfbfc08`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
