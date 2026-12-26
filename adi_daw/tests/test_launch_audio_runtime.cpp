@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #define ADI_TEST_COUNT_REPLACED_DELETE
 #include "replace_operator_new.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -313,7 +312,6 @@ void auditedStops() {
     StoreError error{};
     auto store = Store::createEmpty(folder.path() / "stops.adi", error);
     require(static_cast<bool>(store), "create persisted stop playback fixture");
-    test::applySessionSchema(store->db());
     const auto wave = [&](const char* name, float value) {
         const std::vector<float> signal(3 * bar, value);
         audio::WavWriter wav(folder.path() / name, rate, 1, audio::WavFormat::Float32);

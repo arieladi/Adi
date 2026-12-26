@@ -12,6 +12,7 @@
 #include "adi/take_lane_ops.hpp"
 #include "adi/ui/project_document.hpp"
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <miniz.h>
@@ -479,8 +480,7 @@ void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
     // number lowered: drop every table a later minor added (1.1 added only the
     // triggers, dropped above), so a schema bump cannot leave one behind.
     // Newest first: a later table may reference an earlier one (op_clocks -> op_clients).
-    const auto added = adi::tablesAddedAfter(1);
-    for (auto t = added.rbegin(); t != added.rend(); ++t) db.exec("DROP TABLE " + *t);
+    adi::test::dropObjectsAddedAfter(db, 1);
     db.exec(upgraded ? "PRAGMA user_version=1001" : "PRAGMA user_version=1000");
     for (const auto& sql : mediaTriggers) db.exec(sql);
 }

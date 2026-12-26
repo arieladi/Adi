@@ -15,6 +15,7 @@ byte for byte, taken from git history:
 | `schema-1.7.sql` | `7585a9c` | group summing (ADR-0174) |
 | `schema-1.9.sql` | `61eb28d` | 44.1 kHz project default (ADR-0203 d18); frozen before undo checkpoint |
 | `schema-1.23.sql` | `056ac81b8` | individual send taps (ADR-0245 d10); frozen when 1.24 took the fade tables |
+| `schema-1.24.sql` | `30e87b1ba` | the fade system's stored part (ADR-0272, ADR-0278); frozen when 1.25 took Session View's tables |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -40,8 +41,22 @@ from every frozen minor. Check 9c proves that 1.24 only adds, that the rows
 follow their owners, and that the markers leave `min_reader` at 0 as the fades
 seat staged them, so a reader that has the tables keeps editing the song.
 
-**1.25 is reserved for Session View.** Its staged `../schema-session-1.26.sql`
-keeps the name it was first reserved under and is tested over the current
-schema (check 9b). To switch it on: freeze `schema-1.24.sql`, append the
-Session statements to `schema.sql`, change the version in the five places, and
-the registry entry activates at that bump (`kSessionSchemaUserVersion`, 1025).
+**1.25 is Session View's data** (TM-SV-02, ADR-0101 d2 and d4, ADR-0318 d12):
+`scenes`, `clip_slots`, `clip_launch`, the scene index and five triggers. It
+was first written in `76baa905f` on 29 November, when it had the number 1.24.
+The tables are the same. `schema-1.24.sql` was frozen, the staged
+`../schema-session-1.26.sql` moved into `schema.sql` and was removed, and the
+1.25 entry of `migrationSteps()` creates the nine objects in an existing song.
+The tables start empty, so every clip of an older song stays in the
+Arrangement. The first occupied slot writes the essential marker
+`org.adidaw.session/clip_slots` with minimum reader 1025, so a reader below
+1.25 is told what it cannot read. Check 9b proves that 1.25 only adds its
+objects and keeps their ownership rules.
+
+**The empty numbers.** ADR-0318 d12 leaves 1.26, 1.27, 1.29, 1.32, 1.40 and
+1.49 empty. An empty number has no frozen file here. Check 9 passes over the
+list `EMPTY_MINORS` in `tools/validate_schema.py`, and check 9h proves that a
+missing frozen file fails and that a file for an empty number is refused.
+`migrationSteps()` and `testOrder` in `tests/test_migrate.cpp` still ask for
+one step per number. The first step above an empty number (1.28) must teach
+both to pass over the same list.

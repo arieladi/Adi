@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1024;          -- schema 1.24
+PRAGMA user_version   = 1025;          -- schema 1.25
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -792,11 +792,12 @@ Warp off the editor hides them and the player bypasses them. The separate
 physical-frame gain curve in schema 1.24 keeps its own clock. The project marker
 `org.adidaw.clip-modulation/envelopes` requires a reader at 1035 or later.
 
-### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.25)
+### 6.5 Session scenes, slots and clip launch settings (schema 1.25)
 
 Through schema 1.24, clips are placed on the Arrangement timeline. ADR-0101 and
-ADR-0117 restore the Session matrix in reserved schema 1.25, the next minor
-after the fade system (ADR-0272 d8, ADR-0278). The migration adds three tables.
+ADR-0117 restore the Session matrix in schema 1.25, the next minor after the
+fade system (ADR-0272 d8, ADR-0278, ADR-0318 d12). The migration adds three
+empty tables and keeps every existing clip in the Arrangement.
 
 - `scenes` stores a stable ID and unique nonnegative ordinal for every scene. It
   stores the name, optional palette index, the authored tempo and time signature

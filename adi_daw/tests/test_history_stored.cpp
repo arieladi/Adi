@@ -11,6 +11,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
 #include <algorithm>
@@ -734,9 +735,8 @@ void legacyCheckpoint() {
     p.store.reset();
     {
         SQLite::Database db(path.string(), SQLite::OPEN_READWRITE);
-        // Newest first, so a table goes before the one it references.
-        for (auto table = later.rbegin(); table != later.rend(); ++table)
-            db.exec("DROP TABLE \"" + *table + "\"");
+        // Every object a later minor added, triggers on older tables included.
+        test::dropObjectsAddedAfter(db, 20);
         db.exec("PRAGMA user_version=1020; UPDATE adi_meta SET value='20' WHERE key='schema_minor'");
     }
     StoreError error{};

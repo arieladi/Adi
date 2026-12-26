@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -12,6 +11,8 @@
 #include "adi/engine/session.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+
+#include <SQLiteCpp/SQLiteCpp.h>
 
 #include <array>
 #include <atomic>
@@ -43,7 +44,6 @@ struct Fixture {
         StoreError error{};
         store = Store::createEmpty(directory.path() / "song.adi", error);
         require(static_cast<bool>(store), "create persisted Session fixture");
-        test::applySessionSchema(store->db());
         write("raw.wav", 44100, 176400, 0.125f, 0.25f);
         write("warp.wav", 48000, 12000, -0.25f, -0.25f);
         store->db().exec(
@@ -714,7 +714,6 @@ void largeSceneLaunchAndOverflowKeepUnlaunchedOverrides() {
         StoreError error{};
         auto store = Store::createEmpty(dir.path() / "large.adi", error);
         require(static_cast<bool>(store), "SC-549 large: create store");
-        test::applySessionSchema(store->db());
         {
             std::vector<float> samples(4800 * 2, 0.25f);
             audio::WavWriter wav(dir.path() / "tone.wav", 48000, 2, audio::WavFormat::Float32);
@@ -862,7 +861,6 @@ void largeSceneLaunchAndOverflowKeepUnlaunchedOverrides() {
         StoreError error{};
         auto store = Store::createEmpty(dir.path() / "overflow.adi", error);
         require(static_cast<bool>(store), "SC-549 overflow: create store");
-        test::applySessionSchema(store->db());
         {
             std::vector<float> samples(4800 * 2, 0.25f);
             audio::WavWriter wav(dir.path() / "tone.wav", 48000, 2, audio::WavFormat::Float32);

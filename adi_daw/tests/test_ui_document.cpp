@@ -34,7 +34,6 @@
 #include "adi/ui/automation_mode.hpp"
 #include "knobs_device.hpp"
 #include "plugin_window_undo_fixture.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "chain_mix_fixture.hpp"
 #include "adi/drum_pad.hpp"
@@ -1799,7 +1798,6 @@ void extractDrumChain(const std::filesystem::path &dir) {
     if (!doc) return;
     auto &store = doc->store();
     auto &db = store.db();
-    test::applySessionSchema(db);
     if (!test::installDrumChains(store)) {
         check(false, "SC-304: install drum chain storage");
         return;
@@ -6142,7 +6140,6 @@ void mixerDragAfterSessionLaunchKeepsOverride(const std::filesystem::path &dir) 
         check(store != nullptr, "SC-549 drag: create fixture project");
         if (!store)
             return;
-        test::applySessionSchema(store->db());
         store->db().exec(
             "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Launch');"
             "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'tone','tone.wav','wav');"

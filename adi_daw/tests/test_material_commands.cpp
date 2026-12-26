@@ -124,7 +124,7 @@ void pasteBeatOriginIntoPlainProject() {
     check(copy.ok && copy.image.at("children").contains("clip_beat_origins"),"SC-210: the copy carries the beat origin");
     source.store.reset();
     auto& plain=target.store->db();
-    check(!plain.tableExists("clip_beat_origins"),"SC-210: the receiving project is plain 1.24");
+    check(!plain.tableExists("clip_beat_origins"),"SC-210: the receiving project is plain 1.25");
     const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
     if(!paste.ok)std::printf("beat origin paste: %s\n",paste.error.c_str());
     check(paste.ok && clip_edit::commitPrepared(*target.store,paste).ok &&
@@ -168,7 +168,7 @@ void pasteStagedTablesIntoPlainProject() {
               "SC-190: the copy carries the staged clip table's row");
         source.store.reset();
         auto& plain=target.store->db();
-        check(!plain.tableExists(staged.table),"SC-190: the receiving project is plain 1.24");
+        check(!plain.tableExists(staged.table),"SC-190: the receiving project is plain 1.25");
         const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
         if(!paste.ok)std::printf("%s paste: %s\n",staged.table,paste.error.c_str());
         check(paste.ok && !paste.notice.empty() && clip_edit::commitPrepared(*target.store,paste).ok &&
@@ -805,7 +805,6 @@ void dropsIgnoreSessionSlots() {
         Project project;
         auto& store = *project.store;
         auto& db = store.db();
-        test::applySessionSchema(db);
         db.exec("INSERT INTO scenes(id,ord) VALUES(1,0);"
                 "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(101,21,'midi',0,5765760);"
                 "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(21,1,101);"

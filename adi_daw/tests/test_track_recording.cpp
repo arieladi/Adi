@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
 #include "adi/track_recording.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/history.hpp"
@@ -99,7 +100,7 @@ void inheritedDefaultsAndLegacy() {
     bool refused=false;try{(void)trackRecordingDefaults(4,"unexpected",true);}catch(const std::exception&){refused=true;}check(refused,"unknown registry defaults refuse instead of guessing");
     // This minor added only the optional table: removing it reconstructs the
     // frozen predecessor, with no other native DDL changes.
-    {auto gone=adi::tablesAddedAfter(9);for(auto it=gone.rbegin();it!=gone.rend();++it) store.db().exec("DROP TABLE "+*it);} /* every table since 1.9 (chain) */store.db().exec("PRAGMA user_version=1009");store.db().exec("UPDATE adi_meta SET value='9' WHERE key='schema_minor'");
+    adi::test::dropObjectsAddedAfter(store.db(),9); /* every object since 1.9 (chain) */store.db().exec("PRAGMA user_version=1009");store.db().exec("UPDATE adi_meta SET value='9' WHERE key='schema_minor'");
     const auto path=store.path();project.store.reset();StoreError error{};
     project.store=Store::open(path,error,true);
     check(project.store && project.store->schemaMinor()==9 && readTrackRecordingOptions(*project.store).empty() &&

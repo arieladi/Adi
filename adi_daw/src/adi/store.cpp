@@ -619,15 +619,14 @@ const std::vector<MigrationStep>& migrationSteps() {
         {24, {"auto_fade_settings", "clip_volume_envelopes", "clip_volume_mark_essential",
               "clip_volume_unmark_essential", "clip_fade_shapes", "clip_fade_shapes_mark_essential",
               "clip_fade_shapes_unmark_essential"}},
+        // 1.25 (TM-SV-02, ADR-0318 d12): Session View's data. Three empty
+        // tables, the scene index and five triggers; every existing clip stays
+        // in the Arrangement. The first occupied slot writes the marker.
+        {25, {"scenes", "clip_slots", "idx_clip_slots_scene", "clip_launch",
+              "clip_slots_validate_insert", "clip_slots_validate_update",
+              "clips_validate_session_insert", "clips_validate_session_update",
+              "scenes_delete_clips"}},
         };
-        // The Session branch stages its exact DDL over the released schema in
-        // tests. Only the real format bump to its minor activates this step.
-        if constexpr (kUserVersion >= kSessionSchemaUserVersion)
-            released.push_back({kSessionSchemaUserVersion % 1000,
-                {"scenes", "clip_slots", "idx_clip_slots_scene", "clip_launch",
-                 "clip_slots_validate_insert", "clip_slots_validate_update",
-                 "clips_validate_session_insert", "clips_validate_session_update",
-                 "scenes_delete_clips"}});
         // 1.28 adds optional keys to the existing channel_map. No row rewrites.
         if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
             released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});

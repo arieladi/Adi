@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -57,7 +56,6 @@ void addMedia(Store& store, int id, const char* name, std::size_t channel,
 }
 
 void buildProject(Store& store, bool ram, std::int64_t launchFrame) {
-    test::applySessionSchema(store.db());
     auto& db = store.db();
     db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Overlay delay',48000);"
             "INSERT INTO tracks(id,kind,name,index_in_parent) "
