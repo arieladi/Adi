@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc08-music-defaults` at `8954a4a55` (`SC-08`)
+
+- **Branch:** `gemini/sc08-music-defaults` at `8954a4a55` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** `lookfeel.permanentScrubAreas` (already consumed by `ui_clipview.cpp`) and `audio.warnOnCurrentCpuOverload` (already consumed by `ui_controlbar.cpp`) remained absent from `settings_availability.hpp`, leaving Permanent Scrub Areas dimmed in Settings; `music.defaultTempo` and `music.defaultTimeSignature` were dimmed, unvalidated, and ignored by `Store::createNewProject()` (which hardcoded `120` BPM and `4/4`).
+- **Fix:**
+  - Enabled `audio.warnOnCurrentCpuOverload`, `lookfeel.permanentScrubAreas`, `music.defaultTempo`, and `music.defaultTimeSignature` in `adi_daw/src/adi/ui/settings_availability.hpp`.
+  - Updated `validate()` in `adi_daw/src/adi/settings/registry.cpp` so `Type::Text` settings honor `Setting::check`, and attached meter validation to `music.defaultTimeSignature` (numerator `1–99`, denominator in `{1, 2, 4, 8, 16}`).
+  - Extended `RecordingDefaults` (`track_edits.hpp`), `Store::createNewProject()` (`store.hpp`, `store.cpp`), `ProjectDocument::OpenJob::prepare()` (`project_document.cpp`), and `AppCommands::reload()` (`ui_shell.cpp`) to pass configured `music.defaultTempo` and `music.defaultTimeSignature` into new projects while leaving projects opened from a saved template with the template's own tempo and time signature. Updated `SANITY-CHECK.md` (`SC-08`).
+- **Tests (fail before):** `testDefaultTimeSignatureValidation` (`test_settings.cpp`) and `SC-08` assertions in `settingsAvailabilityAndTestTone` (`test_ui_shell.cpp`). Before fix: **`adi_settings_tests` 9/395 failures** and **`--audio-settings-only` 5/63 failures**; after fix: **`adi_settings_tests` 395/395 PASS**, **`adi_project_files_tests` 239/239 PASS**, **`--audio-settings-only` 63/63 PASS**, full **`adi_ui_shell_tests` 12,036/12,036 PASS** (under `ADI_HOME` + `xvfb-run`).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `5/5` `-Wshadow -Werror` CLEAN (`registry.cpp`, `store.cpp`, `project_document.cpp`, `ui_shell.cpp`, `test_settings.cpp`).
+- **For win:** ready: `gemini/sc08-music-defaults` at `8954a4a55` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Landing 29 ready at `8409a8926` (`SC-170` threshold/close/transport rework + `SC-302` added)
 
 - **Updated `gemini/sc170-compact-project-file` (`895d2035a`, fast-forward on `a52e09c71`, pushed):**
