@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Landing 29 ready at `2832c27c8` (`SC-302` 4-input Pd parity test fix + full suite green)
+
+- **Branch:** `gemini/landing-29` at `2832c27c85` (fast-forward on `8409a8926`, merging `gemini/sc302-glue-gate-sidechain` `d6ff6095c3`; pushed only after the full suite run returned green; no PR opened).
+- **Cause of red `adi_pd_native_devices_tests`:** After `SC-302` added stereo external sidechain inputs (4 channels total) to `Gate.pd` and `Glue Compressor.pd`, `adi_daw/tests/test_pd_native_devices.cpp` still constructed both patches with `inputs = 2`. The native devices require 4 inputs, so the native path fell back to real Pd and failed both `independent execution paths` and `native and real-Pd renders match exactly apart from zero signs`.
+- **Fix (`gemini/sc302-glue-gate-sidechain` at `d6ff6095c3`, pushed, merged `--no-ff` at `2832c27c85`):**
+  - Updated `Gate.pd` and `Glue Compressor.pd` in `test_pd_native_devices.cpp` to `inputs = 4`.
+  - Added `sidechainKeyParity()` verifying bit-exact (`sameSample`, `maxError == 0`, zero heap allocations) native-vs-real-Pd parity for both `Glue Compressor.pd` and `Gate.pd` WITH an active external sidechain signal, fractional S/C Gain (`+6.5`, `-9.25`, `+3.0`, `+12.0 dB`), S/C Mix (`100%`, `45%`, `75%`), S/C Listen ON and OFF, and `io.sidechain == nullptr` — without loosening any comparison.
+- **Verification before push (`2832c27c85`):**
+  - Local Linux: `adi_pd_native_devices_tests` **`381/381` PASS** (`max-error 0` on every patch and both `SC-302` sidechain parity suites), `-Wshadow -Werror` CLEAN.
+  - Full all-suites build & test run (`Pd=ON`): **`6/6` validators PASS**, **`395/395` core tests PASS** (`0` failed; `adi_loudness_ffmpeg_tests` skipped where unavailable), **`4/4` UI test suites PASS**, **`4/4` export test suites PASS**, **`4/4` plug-in test suites PASS**.
+- **For win:** landing 29 ready at `2832c27c8`.
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc684-history-jump-freeze` at `00b290363` (`SC-684`)
 
 - **Branch:** `gemini/sc684-history-jump-freeze` at `00b290363` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
