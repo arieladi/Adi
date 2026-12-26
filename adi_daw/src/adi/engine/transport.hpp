@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <array>
 #include <cstdint>
 #include <optional>
 namespace adi::engine {
@@ -87,6 +88,10 @@ public:
     /// zero. Unlike delayedSample, it describes time even before audio arrives.
     [[nodiscard]] std::int64_t inputSample(std::int32_t offset, std::int32_t arrival) const noexcept;
     [[nodiscard]] std::int32_t inputContiguousFrames(std::int64_t sample, std::int32_t count) const noexcept;
+    /// Consecutive frames from inputSample(offset, arrival) before that timeline jumps,
+    /// including a wrap of laps played before an editLoop (SC-685).
+    [[nodiscard]] std::int32_t inputContiguousFrames(std::int32_t offset, std::int32_t arrival,
+                                                     std::int32_t count) const noexcept;
     /// Consecutive frames from delayedSample(offset, delay) before that timeline jumps,
     /// including a wrap of the laps played before an editLoop.
     [[nodiscard]] std::int32_t delayedContiguousFrames(std::int32_t offset, std::int32_t delay,
@@ -104,19 +109,27 @@ public:
     [[nodiscard]] std::int64_t historyFrames() const noexcept { return streamed_ - historyStart_; }
 private:
     using Laps = TransportLaps;
+    struct PriorEra {
+        Laps laps{};
+        std::int64_t eraStart = 0;
+    };
+    static constexpr std::size_t kMaxPriorEras = 16;
     [[nodiscard]] Laps laps() const noexcept;
     [[nodiscard]] static std::int64_t lapsBehind(const Laps&, std::int64_t behind) noexcept;
-    void forgetEdits() noexcept { hasPrior_ = false; eraStart_ = historyStart_ = 0; }
+    [[nodiscard]] const PriorEra& priorAt(std::size_t index) const noexcept {
+        return prior_[(priorHead_ + index) % kMaxPriorEras];
+    }
+    void forgetEdits() noexcept { priorHead_ = 0; priorCount_ = 0; historyStart_ = 0; }
     [[nodiscard]] std::int64_t sampleBehind(std::int64_t behind) const noexcept;
+    [[nodiscard]] std::int32_t contiguousFromBehind(std::int64_t behind, std::int32_t count) const noexcept;
     std::int64_t position_ = 0, begin_ = 0, end_ = 0;
     std::uint64_t revision_ = 0;
     bool playing_ = false, loopEnabled_ = false;
     std::int64_t streamed_ = 0;
     std::int64_t firstWrap_ = -1; ///< stream offset of this run's first wrap
     std::int64_t retimedLeadInWrap_ = -1; ///< first wrap after a newly projected lead-in
-    Laps prior_{};             ///< the laps before the last editLoop that followed a wrap
-    bool hasPrior_ = false;
-    std::int64_t eraStart_ = 0;     ///< stream offset of that edit
+    std::array<PriorEra, kMaxPriorEras> prior_{}; ///< laps before recent post-wrap loop edits
+    std::size_t priorHead_ = 0, priorCount_ = 0;
     std::int64_t historyStart_ = 0; ///< stream offset before which history is forgotten
     std::int64_t countInTotal_ = 0, countInLeft_ = 0;
     bool (*playbackBlocker_)() noexcept = nullptr;

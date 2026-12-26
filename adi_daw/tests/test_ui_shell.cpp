@@ -3767,9 +3767,46 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(submitter.nextUndo() && submitter.nextUndo()->label == R"(Change "Song Tempo")",
           "SC-530: releasing a Control Bar tempo drag names Song Tempo in Undo");
 
-    BarItem *const unavailable[] = {&bar.link, &bar.nudgeDown, &bar.nudgeUp, &bar.quantize,
+    BarItem *const unavailable[] = {&bar.link, &bar.quantize,
                                     &bar.sessionRecord,
                                     &bar.key};
+    check(bar.nudgeDown.isEnabled() && bar.nudgeDown.getAlpha() == 1.f &&
+              !bar.nudgeDown.getTooltip().contains("Unavailable until") &&
+              bar.nudgeUp.isEnabled() && bar.nudgeUp.getAlpha() == 1.f &&
+              !bar.nudgeUp.getTooltip().contains("Unavailable until"),
+          "SC-358: Phase Nudge Down and Phase Nudge Up are enabled with live descriptions");
+    {
+        std::vector<int> nudgeEvents;
+        int currentNudge = 0;
+        root.setPhaseNudge = [&](int dir) {
+            currentNudge = dir;
+            nudgeEvents.push_back(dir);
+            return true;
+        };
+        root.phaseNudge = [&] { return currentNudge; };
+        const auto centreDown = bar.nudgeDown.getLocalBounds().getCentre().toFloat();
+        const auto centreUp = bar.nudgeUp.getLocalBounds().getCentre().toFloat();
+        bar.nudgeDown.mouseDown(pressAt(bar.nudgeDown, centreDown));
+        check(currentNudge == -1 && bar.nudgeDown.getToggleState() && !bar.nudgeUp.getToggleState(),
+              "SC-358: holding Phase Nudge Down engages -1 nudge and lights the button");
+        bar.nudgeDown.mouseUp(pressAt(bar.nudgeDown, centreDown));
+        check(currentNudge == 0 && !bar.nudgeDown.getToggleState(),
+              "SC-358: releasing Phase Nudge Down returns to 0 and clears the button");
+        bar.nudgeUp.mouseDown(pressAt(bar.nudgeUp, centreUp));
+        check(currentNudge == 1 && bar.nudgeUp.getToggleState() && !bar.nudgeDown.getToggleState(),
+              "SC-358: holding Phase Nudge Up engages +1 nudge and lights the button");
+        bar.nudgeUp.mouseUp(pressAt(bar.nudgeUp, centreUp));
+        check(currentNudge == 0 && !bar.nudgeUp.getToggleState() &&
+                  nudgeEvents == std::vector<int>{-1, 0, 1, 0},
+              "SC-358: releasing Phase Nudge Up restores normal tempo cleanly");
+        // Disabling a held nudge button auto-releases so tempo never gets stuck.
+        bar.nudgeUp.mouseDown(pressAt(bar.nudgeUp, centreUp));
+        bar.nudgeUp.setEnabled(false);
+        check(currentNudge == 0, "SC-358: disabling a held nudge button releases it cleanly");
+        bar.nudgeUp.setEnabled(true);
+        root.setPhaseNudge = {};
+        root.phaseNudge = {};
+    }
     for (auto *item : unavailable)
         check(!item->isEnabled() && item->getAlpha() < 1.f && !item->onClick && !item->onDropdown &&
                   item->getTooltip().startsWith(item->getTitle() + ". Unavailable until "),
@@ -45146,6 +45183,43 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
           "SC-460: Edit MIDI Map on Volume arms MIDI Map Mode and binds Track Volume");
     check(learnFromMenu(*row, row->pan, 22) && boundTarget(pan, 22),
           "SC-460: Edit MIDI Map on Pan arms MIDI Map Mode and binds Track Pan");
+    const auto activator = activatorTarget(4);
+    const auto openButtonMenu = [&](juce::Component &button) {
+        const int before = requests;
+        captured.clear();
+        button.mouseDown(pressAt(button, button.getLocalBounds().getCentre().toFloat(),
+                                 juce::ModifierKeys::rightButtonModifier));
+        return requests == before + 1;
+    };
+    const auto learnFromButtonMenu = [&](juce::Component &button, int cc) {
+        if (!openButtonMenu(button))
+            return false;
+        const auto entry = item("Edit MIDI Map");
+        if (!entry || !entry->isEnabled || entry->shortcutKeyDescription != "Ctrl+M" || !entry->action)
+            return false;
+        entry->action();
+        if (!root.midiMapMode())
+            return false;
+        root.remoteMidi("Keys", 1, cc, 64, false, juce::Time::getMillisecondCounterHiRes() + 10.);
+        root.toggleMidiMap();
+        return !root.midiMapMode();
+    };
+    check(openButtonMenu(row->active) && groups() == base + maps &&
+              unavailable("Show Modulation Source 1: Clip Envelope") && unavailable("Edit Key Map") &&
+              item("Edit MIDI Map") && item("Edit MIDI Map")->isEnabled &&
+              item("Edit MIDI Map")->shortcutKeyDescription == "Ctrl+M" &&
+              item("Edit Key Map")->shortcutKeyDescription == "Ctrl+K",
+          "SC-460: unautomated Track Activator opens the full menu with Edit MIDI Map enabled and reasons on disabled entries");
+    check(learnFromButtonMenu(row->active, 27) && boundTarget(activator, 27),
+          "SC-460: Edit MIDI Map on Track Activator arms MIDI Map Mode and binds mute");
+    root.activateTrack(4);
+    root.frame();
+    row = rowFor(root.mixer);
+    check(row && root.current()->findTrack(4)->muted && openButtonMenu(row->active) &&
+              item("Return to Default") && item("Return to Default")->isEnabled &&
+              item("Return to Default")->shortcutKeyDescription == "Del" &&
+              invoke("Return to Default") && !root.current()->findTrack(4)->muted,
+          "SC-460: muted Track Activator offers Return to Default (Del) and unmutes the track");
     check(root.command(AppCommands::ToggleMixerView), "SC-460: open the docked Mixer View");
     root.frame();
     auto *column = rowFor(root.mixerView);
@@ -45184,6 +45258,27 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(existingSend && learnFromMenu(*column, *column->sendKnobs().front(), 24) &&
               boundTarget(sendTarget(existingSend->id, {}), 24),
           "SC-460: Edit MIDI Map on an existing Send in Mixer View binds that Send route");
+
+    // SC-460: Track Activator in Mixer View (automated) keeps enabled Edit MIDI Map (Ctrl+M),
+    // tooltip reasons on unavailable items, Return to Default (Del), and Delete Automation (Ctrl+Del).
+    root.showAutomation(4, activator);
+    check(root.addAutomationPoint(4, 0, 1.) && authored(activator),
+          "SC-460: author a Track Activator envelope");
+    root.frame();
+    column = rowFor(root.mixerView);
+    check(column && openButtonMenu(column->active) &&
+              groups() == base + "Delete Automation / Return to Default / | / " + maps &&
+              unavailable("Show Modulation Source 1: Clip Envelope") && unavailable("Edit Key Map") &&
+              item("Delete Automation") && item("Delete Automation")->shortcutKeyDescription == "Ctrl+Del" &&
+              item("Edit MIDI Map") && item("Edit MIDI Map")->isEnabled &&
+              item("Edit MIDI Map")->shortcutKeyDescription == "Ctrl+M" &&
+              item("Edit Key Map")->shortcutKeyDescription == "Ctrl+K",
+          "SC-460: automated Track Activator in Mixer View keeps enabled Edit MIDI Map and reasons on unavailable items");
+    check(column && learnFromButtonMenu(column->active, 28) && boundTarget(activator, 28),
+          "SC-460: Edit MIDI Map on automated Track Activator in Mixer View binds mute");
+    check(column && openButtonMenu(column->active) && invoke("Delete Automation") && !authored(activator) &&
+              root.command(AppCommands::Undo) && authored(activator),
+          "SC-460: Delete Automation from Track Activator menu deletes and Undo restores the envelope");
 }
 void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -53296,6 +53391,70 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
               settings.get(sampleEditorOpens->key) == "inPlace",
           "SC-213: File & Folder Restore Defaults clears the editor and restores opening in place");
+
+    // SC-08: Permanent Scrub Areas, Warn on Current CPU Overload, Default tempo, and Default time signature
+    // are available in Settings, validated, and applied to new projects (while templates keep their own).
+    check(settingAvailable("lookfeel.permanentScrubAreas") &&
+              settingAvailable("audio.warnOnCurrentCpuOverload") &&
+              settingAvailable("music.defaultTempo") &&
+              settingAvailable("music.defaultTimeSignature"),
+          "SC-08: scrub areas, CPU overload warning, default tempo and default time signature are available");
+    panel.showPage("Display & Input");
+    const auto *scrub = settings::find("lookfeel.permanentScrubAreas");
+    check(scrub && available(scrub->key) && panel.change(*scrub, false) && settings.get(scrub->key) == false &&
+              panel.change(*scrub, true) && settings.get(scrub->key) == true,
+          "SC-08: Permanent Scrub Areas is editable on Display & Input");
+    panel.showPage("Music");
+    const auto *defTempo = settings::find("music.defaultTempo");
+    const auto *defSig = settings::find("music.defaultTimeSignature");
+    check(defTempo && available(defTempo->key) && panel.change(*defTempo, 138.5) &&
+              settings.get(defTempo->key) == 138.5,
+          "SC-08: Default tempo is editable on Music");
+    check(defSig && available(defSig->key) && panel.change(*defSig, "7/8") &&
+              settings.get(defSig->key) == "7/8" &&
+              !panel.change(*defSig, "4/3") && settings.get(defSig->key) == "7/8",
+          "SC-08: Default time signature is editable on Music and refuses invalid meters");
+    {
+        AppCommands musicCommands(settings);
+        musicCommands.reload();
+        std::string openError;
+        const auto songPath = dir / "music-defaults-new.adi";
+        auto doc = ProjectDocument::open(songPath, true, {}, openError, &musicCommands.recordingDefaults());
+        check(doc != nullptr, "SC-08: new project opens with music defaults");
+        if (doc) {
+            const auto bpm = doc->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+            const auto num = doc->store().db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto den = doc->store().db().execAndGet("SELECT denominator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto snap = doc->view().current();
+            const auto liveBpm = (snap && snap->tempo) ? snap->tempo->bpmAt(0) : 0.0;
+            const auto liveMeter = snap && !snap->meters.empty() ? snap->meters.front() : textproj::Meter{};
+            check(std::abs(bpm - 138.5) < 1e-6 && num == 7 && den == 8 &&
+                      std::abs(liveBpm - 138.5) < 1e-6 && liveMeter.numerator == 7 && liveMeter.denominator == 8,
+                  "SC-08: new project starts at configured Default tempo (138.5) and Default time signature (7/8)");
+        }
+        // A saved template keeps its own tempo and time signature rather than adopting global music defaults.
+        const auto tplPath = dir / "music-defaults-template.adi";
+        {
+            StoreError tplErr{};
+            auto tpl = Store::createNewProject(tplPath, tplErr);
+            check(tpl != nullptr, "SC-08: create template fixture at 120 BPM / 4/4");
+        }
+        const auto fromTplPath = dir / "music-defaults-from-template.adi";
+        auto fromTpl = ProjectDocument::open(fromTplPath, true, {}, openError, &musicCommands.recordingDefaults(), tplPath);
+        check(fromTpl != nullptr, "SC-08: project from template opens");
+        if (fromTpl) {
+            const auto bpm = fromTpl->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+            const auto num = fromTpl->store().db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto den = fromTpl->store().db().execAndGet("SELECT denominator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            check(std::abs(bpm - 120.0) < 1e-6 && num == 4 && den == 4,
+                  "SC-08: opening from a template keeps the template's own tempo and time signature");
+        }
+    }
+    panel.restoreDefaults();
+    check(defTempo && defSig && settings.get(defTempo->key) == defTempo->defaultValue &&
+              settings.get(defSig->key) == defSig->defaultValue,
+          "SC-08: Music Restore Defaults resets default tempo and time signature");
+
     panel.showPage("Devices");
     const auto *freezeTail = settings::find("devices.freezeTailSeconds");
     check(freezeTail && available(freezeTail->key) && panel.change(*freezeTail, 7.0) &&

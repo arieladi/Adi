@@ -5,6 +5,7 @@
 #include "../src/juce/ui_look.hpp"
 #include "../src/juce/ui_stack_picker.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/progress_labels.hpp"
 #include "temp_directory.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/mix_function_host.hpp"
@@ -12,6 +13,7 @@
 #include "adi/gesture_presentation.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include "ui_fake_peer.hpp"
+#include "ui_test_hygiene.hpp"
 #include "ui_picture_compare.hpp"
 #include <algorithm>
 #include <array>
@@ -2610,6 +2612,71 @@ void glueAndGateKeyFollowsSong(AppCommands &commands, const std::filesystem::pat
     }
 }
 #endif
+
+void cleanClipViewAndProgressLabels(AppCommands &commands, const std::filesystem::path &directory) {
+    StoreError status{};
+    const auto path = directory / "sc472-labels.adi";
+    auto store = Store::createEmpty(path, status);
+    check(bool(store), "SC-472: clip label fixture opens");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO project(id,name) VALUES(1,'SC472');"
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','Audio',0);"
+        "INSERT INTO media_files(id,hash_blake3,orig_name,rel_path,sample_rate,channels,frames,format) "
+        "VALUES(1,'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef','a.wav','a.wav',48000,2,96000,'wav');"
+        "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(10,2,'audio','Beat',0,15360);"
+        "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(10,1,0,96000);");
+    store.reset();
+    std::string error;
+    auto document = ProjectDocument::open(path, false, {}, error);
+    check(bool(document), "SC-472: clip label document opens");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "sc472");
+    root.setSize(1200, 800);
+    root.selectClip(10);
+    root.clipView.setBounds(0, 0, 1200, 320);
+    root.clipView.setVisible(true);
+    root.frame();
+    check(!root.clipView.sourceTempoFactorBox(true).isEmpty(),
+          "SC-472: audio clip view lays out the x2 source-tempo button");
+    juce::Image canvas(juce::Image::ARGB, 1200, 320, true);
+    juce::Graphics g(canvas);
+    adi::uitest::AssertionWatch watch;
+    root.clipView.paintEntireComponent(g, true);
+    check(watch.count() == 0,
+          ("SC-472: painting ClipViewPanel with source tempo x2 triggers no UTF-8/ASCII assertion (" +
+           watch.last().toStdString() + ")").c_str());
+    const auto isCleanAsciiStage = [&](const std::string &label) {
+        if (label.size() < 4 || label.compare(label.size() - 3, 3, "...") != 0)
+            return false;
+        for (const char raw : label) {
+            const auto ch = static_cast<unsigned char>(raw);
+            if (ch < 0x20 || ch > 0x7E)
+                return false;
+        }
+        if (false)
+                return false;
+        adi::uitest::AssertionWatch labelWatch;
+        const juce::String direct(label.c_str());
+        const juce::String utf8 = juce::String::fromUTF8(label.c_str());
+        return labelWatch.count() == 0 && direct == utf8 && direct.toStdString() == label;
+    };
+    check(isCleanAsciiStage(openReadingProjectLabel()) &&
+              openReadingProjectLabel() == "Reading the project..." &&
+              isCleanAsciiStage(openLoadingDevicesLabel(2, 5)) &&
+              openLoadingDevicesLabel(2, 5) == "Loading devices 2 of 5..." &&
+              isCleanAsciiStage(openBuildingGraphLabel()) &&
+              openBuildingGraphLabel() == "Building the playback graph...",
+          "SC-472: all three project-opening stage labels are clean ASCII without mojibake");
+    check(isCleanAsciiStage(saveCancellingLabel()) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::waitingForRecording)) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::copying)) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::relocating)) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::finishing)) &&
+              saveStageLabel(ProjectDocument::SaveProgress::Phase::succeeded).empty(),
+          "SC-472: all five project-saving and cancelling stage labels are clean ASCII without mojibake");
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2633,6 +2700,8 @@ int main() {
     multibandKeyFollowsSong(commands, temporary.path());
     glueAndGateKeyFollowsSong(commands, temporary.path());
 #endif
+
+    cleanClipViewAndProgressLabels(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

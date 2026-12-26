@@ -12,6 +12,7 @@
 // caller, which is the property ADR-0036 bought and ADR-0045 extends.
 
 #include "adi/engine/graph.hpp"
+#include "adi/engine/transport.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2859,6 +2860,86 @@ void testATailIsAskedOnceABlock() {
 
 }  // namespace
 
+void testLoopOffSplitsDelayedDeviceClock() {
+    section("SC-685 -- turning Loop off just after a wrap splits a delayed plug-in clock at the prior loop end");
+
+    struct ClockRecorder final : Node {
+        struct Seg { std::int32_t offset, frames; std::int64_t sample; };
+        std::vector<Seg> segs;
+        [[nodiscard]] bool alwaysProcess() const noexcept override { return true; }
+        [[nodiscard]] bool wantsDeviceTransport() const noexcept override { return true; }
+        void process(const NodeIo& io) noexcept override {
+            if (io.deviceTransport)
+                segs.push_back({io.blockOffset, io.frames, io.deviceTransport->sample});
+            for (std::int32_t c = 0; c < io.channels; ++c) {
+                float* o = io.out[c] + io.blockOffset;
+                const float* i = (io.in && io.in[c]) ? io.in[c] + io.blockOffset : nullptr;
+                for (std::int32_t k = 0; k < io.frames; ++k) o[k] = i ? i[k] : 0.f;
+            }
+        }
+    };
+
+    RampNode src;
+    LatentNode slow(1024);
+    ClockRecorder probe;
+    Graph g;
+    const NodeId ns = g.addNode(src);
+    const NodeId nl = g.addNode(slow);
+    const NodeId np = g.addNode(probe);
+    g.connect(ns, nl);
+    g.connect(nl, np);
+    g.setOutput(np);
+    g.prepare(48000.0, 1024);
+    check(g.ok() && g.arrivalOf(np) == 1024, "SC-685: delayed clock probe arrives at 1024 samples");
+
+    Transport transport;
+    transport.loop(0, 1536, true);
+    transport.locate(1400);
+    transport.play(true);
+
+    std::vector<float> outL(1024, 0.f), outR(1024, 0.f);
+    float* outs[2] = {outL.data(), outR.data()};
+    TransportInfo info;
+    info.playing = true;
+    info.deviceClock = &transport;
+    info.devicePosition = [](const void*, std::int64_t sample) noexcept {
+        DeviceTransport pos;
+        pos.sample = sample;
+        pos.playing = true;
+        return pos;
+    };
+
+    AudioIo io;
+    io.out = outs;
+    io.numOut = 2;
+    io.transport = &info;
+
+    // Block 1 (512 frames): playhead wraps 1400 -> 1536 -> 376.
+    info.timelineSample = transport.sampleAt(0);
+    info.transportRevision = transport.revision();
+    io.frames = 512;
+    g.process(io);
+    transport.advance(512);
+
+    // Switch Loop off just after the wrap.
+    transport.editLoop(0, 1536, false);
+    probe.segs.clear();
+
+    // Block 2 (1024 frames): delayed input clock at arrival=1024 starts at 888 and crosses
+    // the prior wrap (1535 -> 0) at frame 648; the graph must split into [0..648) and [648..1024).
+    info.timelineSample = transport.sampleAt(0);
+    info.transportRevision = transport.revision();
+    io.frames = 1024;
+    g.process(io);
+    transport.advance(1024);
+
+    check(probe.segs.size() == 2 &&
+              probe.segs[0].offset == 0 && probe.segs[0].frames == 648 && probe.segs[0].sample == 888 &&
+              probe.segs[1].offset == 648 && probe.segs[1].frames == 376 && probe.segs[1].sample == 0,
+          "SC-685: delayed plug-in clock splits at the prior loop end instead of running past it");
+}
+
+
 int main(int argc, char** argv) {
     // Unbuffered: a crash must not take its own diagnosis with it.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2921,6 +3002,7 @@ int main(int argc, char** argv) {
         testAForwardedNoteGetsItsOwnSegment();
         testFanInOverflowIsCountedNotAllocated();
         testDeferredOverflowIsCounted();
+        testLoopOffSplitsDelayedDeviceClock();
     } catch (const std::exception& e) {
         std::printf("\nFAILED -- exception escaped: %s\n", e.what());
         return 1;
