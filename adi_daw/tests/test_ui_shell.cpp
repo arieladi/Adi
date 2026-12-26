@@ -40828,6 +40828,35 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Hardware Synth", "No Output");
     check(!root.current()->findTrack(midiId)->midiOutput, "SC-404: No Output clears the hardware route");
+    // SC-406 since format 1.28 (ADR-0309 d6): the port's menu offers MPE,
+    // with a lower or upper zone and its member channels.
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Channels 14-15");
+    const auto upperZone = rows::MidiOutput{"out:fixture", 1, engine::MpeOutputZone{true, 2}};
+    root.frame(); // the chooser's label reads the frame's pinned snapshot
+    const auto *zonedStrip = row(root.mixerView, midiId);
+    const auto zonedLabel = zonedStrip ? zonedStrip->outputLabel() : juce::String();
+    if (zonedLabel != "Hardware Synth / Upper MPE")
+        std::printf("SC-406: the MIDI To chooser reads \"%s\"\n", zonedLabel.toRawUTF8());
+    check(root.current()->findTrack(midiId)->midiOutput == upperZone && zonedLabel == "Hardware Synth / Upper MPE",
+          "SC-406: MIDI To > port > MPE > Upper Zone sends an upper zone of two members and says so");
+    check(root.command(AppCommands::Undo) && !root.current()->findTrack(midiId)->midiOutput &&
+              root.command(AppCommands::Redo) && root.current()->findTrack(midiId)->midiOutput == upperZone,
+          "SC-406: choosing the zone is one Undo step");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channels 14-15", "Channels 2-16");
+    check(root.current()->findTrack(midiId)->midiOutput ==
+              rows::MidiOutput{"out:fixture", 1, engine::MpeOutputZone{false, 15}},
+          "SC-406: the current zone is marked, and the lower zone takes all fifteen members");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channels 2-16", "Channel 7");
+    check(root.current()->findTrack(midiId)->midiOutput == midiRoute && root.command(AppCommands::Undo) &&
+              root.current()->findTrack(midiId)->midiOutput->mpeZone == engine::MpeOutputZone{false, 15} &&
+              root.command(AppCommands::Redo),
+          "SC-406: a plain channel leaves MPE, and Undo brings the zone back");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channel 7", "No Output");
+    check(!root.current()->findTrack(midiId)->midiOutput, "SC-406: No Output clears the MPE route too");
     test::installMidiTrackOutputs(document->store());
     root.midiTrackOutputs = {};
     root.frame();

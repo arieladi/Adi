@@ -52,15 +52,17 @@ Checks, in order:
      still deletes tracks and edits quickly in a 1.24 song; a build without the
      fade code is still refused by the essential marker the first curve or
      shape writes, which it does not know.
-  9d. Reserved MIDI output 1.28 adds optional fields to the existing
-     routing.channel_map BLOB, with no DDL.
+  9d. Schema 1.28 (SC-406, ADR-0309 d6) adds the MPE zone of a hardware MIDI
+     output as optional keys of the existing routing.channel_map BLOB. It adds
+     no object over the frozen 1.25, and its staged note in pending/ is gone.
   9e. Reserved track routing 1.31 adds two owned tables, a source index and
      an essential 1.31 reader marker while leaving the released minor intact.
   9h. Check 9 itself fails when a used lower minor has no frozen file or an
      empty number has one, and passes over only the six empty numbers. It
-     removes the highest used frozen minor, here and again as at 1.28, where
-     the number below (1.27) stays empty. The empty numbers are those the
-     table of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)".
+     removes the highest used frozen minor, here and again one used number
+     on (1.30, above the empty 1.29). The empty numbers are those the table
+     of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)", and
+     kEmptySchemaMinors in src/adi/store.hpp, which the migration passes over.
 """
 
 from __future__ import annotations
@@ -73,7 +75,7 @@ import sys
 import tempfile
 
 SPEC_APPLICATION_ID = 1094994225  # 0x41444931 == 'ADI1'
-SPEC_USER_VERSION = 1025   # schema 1.25 (Session View's data, TM-SV-02, ADR-0318 d12); SPEC §3.1 and the DDL say the same
+SPEC_USER_VERSION = 1028   # schema 1.28 (the MPE zone of a hardware MIDI output, SC-406, ADR-0309 d6); SPEC §3.1 and the DDL say the same
 ADI_PPQ = 5765760  # SPEC 4.2
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -126,6 +128,12 @@ def missing_frozen_file_caught(history: pathlib.Path, spec_minor: int, cur_objec
         (missing / name).unlink(missing_ok=True)
         found = history_problems(missing, spec_minor, cur_objects, cur_rows)
     return None if any(f"{name} is missing" in p for p in found) else name
+
+
+def store_empty_minors(header: pathlib.Path) -> set[int] | None:
+    """kEmptySchemaMinors in src/adi/store.hpp, the list the migration passes over."""
+    match = re.search(r"kEmptySchemaMinors\s*\{([0-9,\s]*)\}", header.read_text(encoding="utf-8"))
+    return None if match is None else {int(m) for m in re.findall(r"\d+", match.group(1))}
 
 
 def reserved_empty_minors(reservations: pathlib.Path) -> set[int]:
@@ -869,7 +877,7 @@ def main() -> int:
     if fail.count == before_9:  # type: ignore[attr-defined]
         skipped = sorted(m for m in EMPTY_MINORS if m < spec_minor)
         passed = f", passing over the empty {', '.join(f'1.{m}' for m in skipped)}" if skipped else ""
-        ok(f"1.0 to 1.{spec_minor - 1} are frozen and upgrade (including the 1.9 default rebuild) "
+        ok(f"1.0 to 1.{frozen_minors(spec_minor)[-1]} are frozen and upgrade (including the 1.9 default rebuild) "
            f"to 1.{spec_minor}{passed}")
 
     print("[9h] check 9 refuses a missing frozen file and passes over only the empty numbers")
@@ -877,16 +885,17 @@ def main() -> int:
     accepted = missing_frozen_file_caught(history, spec_minor, cur_objects, cur_rows)
     if accepted:
         fail(f"check 9 accepted a history without {accepted}")
-    # The same proof one step on: at 1.28 the highest used minor below is
-    # 1.25, because 1.26 and 1.27 stay empty. A history frozen up to 1.25 is
-    # built from this one and the current schema.
+    # The same proof one used number on: at 1.30 the highest used minor below
+    # is 1.28, because 1.29 stays empty. A history frozen up to 1.28 is built
+    # from this one and the current schema.
+    next_minor = next(m for m in range(spec_minor + 1, 1000) if m not in EMPTY_MINORS)
     with tempfile.TemporaryDirectory() as scratch:
         ahead = pathlib.Path(scratch) / "ahead"
         shutil.copytree(history, ahead)
         shutil.copyfile(SCHEMA, ahead / f"schema-1.{spec_minor}.sql")
-        accepted = missing_frozen_file_caught(ahead, 28, cur_objects, cur_rows)
+        accepted = missing_frozen_file_caught(ahead, next_minor, cur_objects, cur_rows)
         if accepted:
-            fail(f"at 1.28, check 9 would accept a history without {accepted}")
+            fail(f"at 1.{next_minor}, check 9 would accept a history without {accepted}")
     with tempfile.TemporaryDirectory() as scratch:
         planted = pathlib.Path(scratch) / "planted"
         shutil.copytree(history, planted)
@@ -901,6 +910,10 @@ def main() -> int:
     if EMPTY_MINORS != reserved:
         fail(f"EMPTY_MINORS {sorted(EMPTY_MINORS)} differs from the rows of collab/RESERVATIONS.md "
              f"that stay empty (ADR-0318 d12): {sorted(reserved)}")
+    in_store = store_empty_minors(HERE.parent / "src" / "adi" / "store.hpp")
+    if EMPTY_MINORS != in_store:
+        fail(f"EMPTY_MINORS {sorted(EMPTY_MINORS)} differs from kEmptySchemaMinors in src/adi/store.hpp: "
+             f"{sorted(in_store) if in_store is not None else 'not found'}")
     if fail.count == before_9h:  # type: ignore[attr-defined]
         ok("a missing frozen file fails check 9, and only the six empty numbers are passed over")
 
@@ -1095,13 +1108,32 @@ def main() -> int:
     except (OSError, sqlite3.Error) as exc:
         fail(f"fade schema could not be validated: {exc}")
 
-    print("[9d] reserved MIDI output 1.28")
+    print("[9d] MIDI output MPE 1.28")
+    before_mpe = fail.count  # type: ignore[attr-defined]
+    mpe_minor = 28
     channel_map = next((column for column in current.execute("PRAGMA table_info(routing)")
                         if column[1] == "channel_map"), None)
     if channel_map is None or channel_map[2] != "BLOB":
-        fail("reserved MIDI MPE settings need the existing routing.channel_map BLOB")
-    elif spec_minor < 28:
-        ok("1.28 reuses the MIDI hardware route with no DDL or rewrite of older rows")
+        fail("MIDI MPE settings need the existing routing.channel_map BLOB")
+    if spec_minor >= mpe_minor:
+        if (SCHEMA.parent / "pending" / "midi-output-1.28.md").exists():
+            fail("docs/format/pending/midi-output-1.28.md is back: since 1.28 SPEC 6.7 is its only home")
+        try:
+            below = max(m for m in frozen_minors(mpe_minor))
+            with sqlite3.connect(":memory:") as before_mpe_db:
+                before_mpe_db.executescript((history / f"schema-1.{below}.sql").read_text(encoding="utf-8"))
+                before_objects = objects(before_mpe_db)
+            released = SCHEMA if spec_minor == mpe_minor else history / f"schema-1.{mpe_minor}.sql"
+            with sqlite3.connect(":memory:") as mpe_db:
+                mpe_db.executescript(released.read_text(encoding="utf-8"))
+                if objects(mpe_db) != before_objects:
+                    fail(f"schema 1.28 must add no object over 1.{below}: its zone lives in channel_map")
+                if mpe_db.execute("PRAGMA user_version").fetchone()[0] != 1000 + mpe_minor:
+                    fail("the schema that releases the MIDI output MPE zone is not 1.28")
+        except (OSError, sqlite3.Error) as exc:
+            fail(f"MIDI output MPE schema could not be validated: {exc}")
+    if fail.count == before_mpe:  # type: ignore[attr-defined]
+        ok("1.28 keeps the MPE zone in the MIDI hardware route's channel_map, with no DDL or rewrite of older rows")
 
     print("[9e] reserved track routing 1.31")
     if spec_minor < 31:

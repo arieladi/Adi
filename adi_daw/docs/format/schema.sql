@@ -1,6 +1,6 @@
 -- ============================================================================
 --  ADI DAW  —  .adi project format
---  Normative schema, version 1.25 (prior minors frozen under history/)
+--  Normative schema, version 1.28 (prior minors frozen under history/)
 --
 --  This file is executable and is verified by tools/validate_schema.py on
 --  every commit. If you change it, run that script.
@@ -24,7 +24,7 @@
 -- ============================================================================
 
 PRAGMA application_id = 1094994225;   -- 0x41444931 = 'ADI1'
-PRAGMA user_version   = 1025;         -- schema_major*1000 + schema_minor
+PRAGMA user_version   = 1028;         -- schema_major*1000 + schema_minor
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
 
@@ -41,7 +41,7 @@ CREATE TABLE adi_meta (
 -- user_version remains authoritative.
 INSERT INTO adi_meta(key, value) VALUES
     ('schema_major',        '1'),
-    ('schema_minor',        '25'),
+    ('schema_minor',        '28'),
     ('project_uuid',        ''),      -- stable identity across Save As
     ('created_utc',         ''),
     ('created_by',          ''),      -- "ADI DAW 0.1.0 (win32-x64)"
@@ -1376,3 +1376,9 @@ BEFORE DELETE ON scenes
 BEGIN
     DELETE FROM clips WHERE id IN (SELECT clip_id FROM clip_slots WHERE scene_id = OLD.id);
 END;
+
+-- 1.26 and 1.27 stay empty (ADR-0318 d12).
+-- 1.28: the MPE zone sent to a hardware MIDI output (SC-406; ADR-0309 d6). It
+-- adds no object. A track-to-hw_out main row's routing.channel_map may hold
+-- the optional pair mpeZone ('lower' or 'upper') and mpeMembers (1 to 15)
+-- beside midiPort and midiChannel (SPEC 6.7). No existing row is rewritten.

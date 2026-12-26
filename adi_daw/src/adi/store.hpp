@@ -18,6 +18,7 @@
 #include "adi/blob.hpp"
 #include "adi/media/publish_file.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -53,10 +54,19 @@ namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationP
 inline constexpr std::int32_t kApplicationId = 1094994225;
 inline constexpr char kExportEditRefusal[] = "Wait for the export to finish before changing the project.";
 inline constexpr int kSchemaMajor = 1;
-inline constexpr int kSchemaMinor = 25;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278); 1.25: Session View's data: scenes, clip slots, launch settings (TM-SV-02, ADR-0318 d12)
+inline constexpr int kSchemaMinor = 28;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278); 1.25: Session View's data: scenes, clip slots, launch settings (TM-SV-02, ADR-0318 d12); 1.28: the MPE zone sent to a hardware MIDI output, optional keys of its channel_map (SC-406, ADR-0309 d6). 1.26 and 1.27 stay empty (ADR-0318 d12)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
 inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02: the first format that stores Session View (ADR-0278, ADR-0318 d12)
-inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
+inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406: the first format whose MIDI output row may hold an MPE zone (ADR-0309 d6)
+// ADR-0318 d12: numbers no format uses. A step is never written for them and
+// no file carries them. tools/validate_schema.py has the same list as
+// EMPTY_MINORS; adi_migrate_tests and check 9h compare the two.
+inline constexpr std::array<int, 6> kEmptySchemaMinors{26, 27, 29, 32, 40, 49};
+[[nodiscard]] constexpr bool emptySchemaMinor(int minor) noexcept {
+    for (const int empty : kEmptySchemaMinors)
+        if (empty == minor) return true;
+    return false;
+}
 inline constexpr int kClipBeatOriginSchemaUserVersion = 1030; // SC-210, staged
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kScaleModeSchemaUserVersion = 1039; // SC-362, staged

@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1025;          -- schema 1.25
+PRAGMA user_version   = 1028;          -- schema 1.28
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -847,6 +847,16 @@ direction-qualified Settings identifier and `midiChannel` set to 1–16.
 The row receives the track's MIDI after its MIDI effects. The app sends it
 while that port's Track switch is enabled. The audio output route remains
 independent.
+
+Since schema 1.28 (SC-406, ADR-0309 d6) the map may also hold an MPE zone
+sent to that port: `mpeZone` is `lower` or `upper`, and `mpeMembers` is an
+integer from 1 to 15. The two keys come as a pair. A row without them sends
+on `midiChannel`. A reader refuses a row with only one of them, or with a
+value out of range. The zone's manager and member channels follow from the
+pair: the lower zone manages on channel 1 with members from 2, the upper
+zone on 16 with members down from 15. The 1.28 step adds no object and
+rewrites no row. Audio channel maps are untouched. A store below 1.28
+reads only the conventional route.
 
 
 Track hardware audio endpoints use physical channel references. External

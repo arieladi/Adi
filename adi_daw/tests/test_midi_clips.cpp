@@ -1183,18 +1183,23 @@ void hardwareMpeOutput() {
     auto zoned = route(1, 1, 7);
     zoned.payload["mpeZone"] = "upper";
     zoned.payload["mpeMembers"] = 2;
-    check(!OpJournal(*f.store).commit(zoned).ok, "the production minor refuses new MPE zone writes");
-    f.store->db().exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
+    // Below 1.28 the route keeps its conventional channel. Since 1.28 every
+    // writable song is at least 1.28, so the older number is stamped here.
+    f.store->db().exec("PRAGMA user_version = " + std::to_string(kSessionSchemaUserVersion));
+    check(!OpJournal(*f.store).commit(zoned).ok, "a 1.25 song refuses new MPE zone writes");
+    f.store->db().exec("PRAGMA user_version = " + std::to_string(kUserVersion));
+    check(kUserVersion >= kMidiMpeSchemaUserVersion && rows::midiMpeRoutingAvailable(*f.store),
+          "the production minor takes MPE zones on hardware routes");
     auto incomplete = zoned;
     incomplete.payload.erase("mpeMembers");
-    check(!OpJournal(*f.store).commit(incomplete).ok, "the reserved minor refuses an incomplete zone");
-    check(OpJournal(*f.store).commit(zoned).ok, "the reserved minor writes MPE on the existing hardware route");
+    check(!OpJournal(*f.store).commit(incomplete).ok, "the production minor refuses an incomplete zone");
+    check(OpJournal(*f.store).commit(zoned).ok, "the production minor writes MPE on the existing hardware route");
     const auto staged = encodePayload({{"midiPort", port}, {"midiChannel", 7},
                                        {"mpeZone", "upper"}, {"mpeMembers", 2}});
     const auto decoded = rows::decodeMidiOutput(staged);
     check(decoded && decoded->mpeZone == MpeOutputZone{true, 2} &&
               !rows::decodeMidiOutput(encodePayload({{"midiPort", port}, {"midiChannel", 7}, {"mpeZone", "upper"}})),
-          "the staged reader recognises complete MPE settings and rejects an incomplete pair");
+          "the reader recognises complete MPE settings and rejects an incomplete pair");
 
     f.load();
     ui::MidiOutputFeed feed;

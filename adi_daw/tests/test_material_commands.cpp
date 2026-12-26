@@ -95,7 +95,7 @@ void pasteBetweenProjects() {
           "SC-190: one Undo and Redo for the clip and media");
 }
 // SC-210: a warped clip with a saved beat origin (staged 1.30) still pastes
-// into a plain 1.24 project, which has no clip_beat_origins table.
+// into a plain 1.28 project, which has no clip_beat_origins table.
 void pasteBeatOriginIntoPlainProject() {
     Project source, target;
     auto& db=source.store->db();
@@ -124,7 +124,7 @@ void pasteBeatOriginIntoPlainProject() {
     check(copy.ok && copy.image.at("children").contains("clip_beat_origins"),"SC-210: the copy carries the beat origin");
     source.store.reset();
     auto& plain=target.store->db();
-    check(!plain.tableExists("clip_beat_origins"),"SC-210: the receiving project is plain 1.25");
+    check(!plain.tableExists("clip_beat_origins"),"SC-210: the receiving project is plain 1.28");
     const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
     if(!paste.ok)std::printf("beat origin paste: %s\n",paste.error.c_str());
     check(paste.ok && clip_edit::commitPrepared(*target.store,paste).ok &&
@@ -168,7 +168,7 @@ void pasteStagedTablesIntoPlainProject() {
               "SC-190: the copy carries the staged clip table's row");
         source.store.reset();
         auto& plain=target.store->db();
-        check(!plain.tableExists(staged.table),"SC-190: the receiving project is plain 1.25");
+        check(!plain.tableExists(staged.table),"SC-190: the receiving project is plain 1.28");
         const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
         if(!paste.ok)std::printf("%s paste: %s\n",staged.table,paste.error.c_str());
         check(paste.ok && !paste.notice.empty() && clip_edit::commitPrepared(*target.store,paste).ok &&
