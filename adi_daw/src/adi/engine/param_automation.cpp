@@ -120,7 +120,7 @@ void DeviceAutomation::emitAtInput(EventList& out, std::int32_t frames, std::int
     std::int32_t frame = 0;
     while (frame < frames) {
         const std::int64_t first = transport_.inputSample(frame, arrival);
-        const std::int32_t end = frame + transport_.inputContiguousFrames(first, frames - frame);
+        const std::int32_t end = frame + transport_.inputContiguousFrames(frame, arrival, frames - frame);
         for (Lane& lane : lanes_) run(lane, out, frame, end, first);
         frame = end;
     }

@@ -47,14 +47,18 @@ void Transport::editLoop(std::int64_t begin, std::int64_t end, bool enabled) noe
         loop(begin, end, enabled);
         return;
     }
-    // SC-685: the playhead does not move, so the play revision and the stream stay. Laps
-    // already played stay readable for delayed readers: keep them, and forget only the laps
-    // before an older edit.
+    // SC-685: the playhead does not move, so the play revision and the stream stay. Keep a
+    // fixed-capacity ring of recent post-wrap eras so delayed readers survive multiple loop
+    // edits within one latency window without allocating; only evict when the ring is full.
     if (const auto played = laps(); played.looping && played.first >= 0 && played.first <= streamed_) {
-        if (hasPrior_) historyStart_ = eraStart_;
-        prior_ = played;
-        hasPrior_ = true;
-        eraStart_ = streamed_;
+        if (priorCount_ == kMaxPriorEras) {
+            historyStart_ = prior_[priorHead_].eraStart;
+            priorHead_ = (priorHead_ + 1) % kMaxPriorEras;
+            --priorCount_;
+        }
+        const std::size_t slot = (priorHead_ + priorCount_) % kMaxPriorEras;
+        prior_[slot] = PriorEra{played, streamed_};
+        ++priorCount_;
     }
     firstWrap_ = -1;
     retimedLeadInWrap_ = -1;
@@ -67,17 +71,60 @@ std::int64_t Transport::delayedSample(std::int32_t offset,std::int32_t delay) co
     if (behind > streamed_ - historyStart_) return -1;
     return std::max<std::int64_t>(-1, sampleBehind(behind));
 }
+std::int32_t Transport::contiguousFromBehind(std::int64_t behind, std::int32_t count) const noexcept {
+    if (!playing_ || count <= 0)
+        return count;
+    std::int32_t walked = 0;
+    while (walked < count) {
+        const auto b = behind - walked;
+        const auto rem = count - walked;
+        if (b <= 0) {
+            const auto run = contiguousFrames(-b, rem);
+            return walked + static_cast<std::int32_t>(run);
+        }
+        // Locate the era covering stream time (streamed_ - b).
+        Laps era = laps();
+        std::int64_t localBehind = b;
+        for (std::size_t idx = priorCount_; idx > 0; --idx) {
+            const auto& entry = priorAt(idx - 1);
+            const auto sinceEra = streamed_ - entry.eraStart;
+            if (b > sinceEra) {
+                if (idx > 1 && b > streamed_ - priorAt(idx - 2).eraStart)
+                    continue;
+                era = entry.laps;
+                localBehind = b - sinceEra;
+                break;
+            }
+        }
+        // Check whether a wrap occurred inside this era at or before its end (era.streamed).
+        if (era.looping && era.first >= 0 && era.first <= era.streamed && era.end > era.begin) {
+            const auto localTime = era.streamed - localBehind;
+            std::int64_t toWrap = 0;
+            if (localTime < era.first) {
+                toWrap = era.first - localTime;
+            } else {
+                const auto length = era.end - era.begin;
+                toWrap = length - ((localTime - era.first) % length);
+            }
+            if (toWrap <= localBehind) {
+                if (toWrap <= rem)
+                    return walked + static_cast<std::int32_t>(toWrap);
+                return count;
+            }
+        }
+        // No wrap before the end of this era: timeline is linear up to eraEnd (editLoop never jumps position).
+        const auto step = std::min<std::int64_t>(rem, localBehind);
+        walked += static_cast<std::int32_t>(step);
+    }
+    return count;
+}
 std::int32_t Transport::delayedContiguousFrames(std::int32_t offset, std::int32_t delay,
                                                 std::int32_t count) const noexcept {
     const auto sample = delayedSample(offset, delay);
+    if (sample < 0)
+        return inputContiguousFrames(sample, count);
     const auto behind = static_cast<std::int64_t>(std::max(0, delay)) - std::max(0, offset);
-    if (sample >= 0 && hasPrior_ && behind > streamed_ - eraStart_ && prior_.looping && sample < prior_.end) {
-        // In the laps before the edit, the next jump is their own wrap, if it comes before the edit.
-        const auto toEdit = behind - (streamed_ - eraStart_);
-        if (prior_.end - sample < toEdit)
-            return static_cast<std::int32_t>(std::min<std::int64_t>(count, prior_.end - sample));
-    }
-    return inputContiguousFrames(sample, count);
+    return contiguousFromBehind(behind, count);
 }
 std::int64_t Transport::inputSample(std::int32_t offset, std::int32_t arrival) const noexcept {
     return sampleBehind(static_cast<std::int64_t>(arrival) - (playing_ ? offset : 0));
@@ -103,15 +150,25 @@ std::int64_t Transport::lapsBehind(const Laps& history, std::int64_t behind) noe
 std::int64_t Transport::sampleBehind(std::int64_t behind) const noexcept {
     if (behind <= 0)
         return sampleAt(-behind);
-    // Before the last editLoop that followed a wrap, the laps of the loop as it was then.
-    if (hasPrior_ && behind > streamed_ - eraStart_)
-        return lapsBehind(prior_, behind - (streamed_ - eraStart_));
+    for (std::size_t idx = priorCount_; idx > 0; --idx) {
+        const auto& entry = priorAt(idx - 1);
+        const auto sinceEra = streamed_ - entry.eraStart;
+        if (behind > sinceEra) {
+            if (idx > 1 && behind > streamed_ - priorAt(idx - 2).eraStart)
+                continue;
+            return lapsBehind(entry.laps, behind - sinceEra);
+        }
+    }
     return lapsBehind(laps(), behind);
 }
 std::int32_t Transport::inputContiguousFrames(std::int64_t sample, std::int32_t count) const noexcept {
     if (!playing_ || !looping() || sample < end_ - count)
         return count;
     return static_cast<std::int32_t>(end_ - sample);
+}
+std::int32_t Transport::inputContiguousFrames(std::int32_t offset, std::int32_t arrival,
+                                              std::int32_t count) const noexcept {
+    return contiguousFromBehind(static_cast<std::int64_t>(arrival) - (playing_ ? offset : 0), count);
 }
 std::int64_t Transport::sampleAt(std::int64_t offset) const noexcept {
     offset = std::max<std::int64_t>(0, offset);
