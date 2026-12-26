@@ -4,6 +4,109 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-26 16:06 UTC · Job 11, step 1.25: Session View's data in the song format, without a window
+
+**Branch:** `claude-work/schema-1.25-session` at `06fa088ae`, from main at `c86bfbfc0`. The step was started again on the main of 26 December after landing 28. Three commits:
+- `87cc41082`: switches 1.25 on.
+- `3a6466552`: registers the step.
+- `06fa088ae`: the repairs after two separate checks.
+
+**Verdict:** 1.25 needs only its tables, with one small exception (Consolidate, below).
+- Today's staged `schema-session-1.26.sql` is byte-identical to the file `76baa905f` folded in, and the tables, columns, constraints and triggers are the same.
+- What differed from 29 November is the surroundings:
+  - The number is 1.25, so the frozen file is `schema-1.24.sql` (the fade system).
+  - Today's `migrationSteps()` has a released list, and the 1.25 step goes there.
+  - The text projection has a coverage manifest that must name the three tables.
+  - Four tests that shape an older file had to drop the later minors' triggers as well, because the Session triggers sit on `clips`.
+  - 26 tests installed the tables by hand, where `76baa905f` had 17.
+  - Check 9 needs the list of empty numbers.
+
+**What changed:**
+- `store.hpp:56`: `kSchemaMinor` is 25.
+- `store.cpp:622`: the step `{25, …nine Session objects}` is in the released list. It runs in the one upgrade transaction, after the existing safety copy.
+- `schema.sql`: version 1.25 (user_version 1025), with the Session tables, index and five triggers. `history/schema-1.24.sql` is frozen, byte-equal to main's `schema.sql`. The staged file and its embed step are retired.
+- `tools/validate_schema.py`:
+  - `EMPTY_MINORS` is {26, 27, 29, 32, 40, 49}. Check 9 passes over these numbers and refuses a frozen file planted for one.
+  - The new check 9h proves that a missing frozen file is caught, at 1.25 and again at 1.28. It also compares `EMPTY_MINORS` with the "stays empty" rows of `RESERVATIONS.md`.
+- The fixture's hand install is gone at all 26 call sites, and each test gets the tables from the real schema. A new helper, `tests/older_minor_fixture.hpp`, drops the later minors' triggers, then their tables.
+- `clip_commands.cpp:1609`: Consolidate's query leaves slot clips out, as every other Arrangement reader already did.
+  - On main nothing could reach it, because no real song held `clip_slots`.
+  - From 1.25 every song has the table. A slotted MIDI clip at 0 would otherwise be refused as "an unselected clip" or merged into the new clip.
+  - Test: `consolidateMidiLeavesSlotClips` in `test_clip_edit.cpp`.
+- Docs:
+  - SPEC.md 3.1 and 6.5.
+  - The history README, including the 1.25 paragraph and the empty numbers.
+  - TEXT-PROJECTION.md: the three tables are Excluded, marked as waiting for an answer (below).
+  - RESERVATIONS.md: the 1.25 row names this branch as a finished step.
+  - FEATURES.md (the Session View row) and DEFERRED DF-E154, each with a dated note.
+
+**The five step tests** (`adi_migrate_tests`, through the app's own `Store::open` and `Store::create`):
+1. **A 1.24 song opens and nothing changes** (`testSessionMigration`).
+   - **Song:** a real song built from the frozen 1.24 file. It has three tracks, audio and MIDI clips, fades, a clip volume curve, Auto Fades, automation, markers, tempo and signature changes, and a foreign extension.
+   - **Checks:** every row of every table is compared before and after. Only `schema_minor` changes, and `project_uuid`, which the fixture leaves empty for the open to fill. The three new tables exist and are empty, existing definitions are untouched, and a second open makes no second copy.
+   - **`testSessionOwnership`** runs main's old `testReservedSessionSchema` checks on the upgraded song, plus a `pos_ns` move. Those are the ownership triggers, the ingest orders, `foreign_key_check` and the extension rules. Its reverse-order ingest is the only test of `clips_validate_session_insert`.
+2. **A safety copy lies beside it.** The copy "Before upgrade from 1.24-….adi" is in the song's folder (resolved paths), at user_version 1024 with the same rows. It is byte-identical except SQLite's header counters, bytes 24-27, 40-43, 92-95 and 96-99, which SQLite's backup rewrites. The same holds for main's 1.24 fade upgrade, and the test says so.
+3. **A new song with Session data saves, closes and opens again with Undo** (`testSessionSongSavesAndReopens`).
+   - Nine real ops go through the journal: scenes, tempo, enable, two slot clips, launch mode, quantization and the stop button.
+   - After close and reopen, everything is intact and the essential marker is right. The slotted clips are out of the Arrangement.
+   - Nine Undos step back one by one to the song without Session data, and nine Redos bring it all back.
+4. **An older ADI refuses with a clear sentence** (`testOlderReaderRefusesSessionSong`): "Unsupported essential project extension org.adidaw.session/clip_slots (minimum reader 1.25)". The file stays byte for byte the same.
+   **Stated limit:** that is the sentence a reader *without Session code* gives. Main's real 1.24 build already knows these tables (its playback gate is 1036), so it opens a 1.25 song read-write with SC-168's "made by a newer ADI (format 1.25, this build supports 1.24)" sentence. The test and the README say so.
+5. **The validators pass**, all six. With `schema-1.24.sql` moved away, `validate_schema` fails. A planted `schema-1.26.sql` is refused.
+
+**Fails without:**
+- With the 1.25 step removed from `migrationSteps()`, every writable open of an older file fails.
+- With the frozen 1.24 file moved away, the fixture and `validate_schema` fail.
+- With `clips_validate_session_insert` disabled, the reverse-order ingest check fails.
+- With the Consolidate filter removed, 2 checks fail in clip_edit.
+- With the old safety-copy mask, 1 check fails.
+- On main the tests cannot exist, because main is at 1.24.
+
+**The window:** none on main waited for 1.25. What is there (the Quantization Menu and Session Record Button marked unavailable, the Crossfader item, the Tab and F3 switches) waits for the Session View window, not for the format. Nothing visible was built or switched on.
+
+**Questions for win:**
+- QUESTION FOR WIN: should the text projection get its `/scene` space back now (ADR-0101's "Cost, stated" says TEXT-PROJECTION's designators change back when Session returns), or keep the three tables Excluded until the window comes? The branch keeps them Excluded, taken from `seats/session-chain` (`503cac997`), which cites no decision, and marks the passage as pending. The step does not lean on the answer.
+- QUESTION FOR WIN: from 1.25 the 14 Session ops (`scene.create`, `session.setSlotClip` and the rest), already in the op catalogue on main, succeed for agents in every song. `session.setSlotClip` moves a clip to a slot, and no window shows slots yet, so the clip leaves the user's Arrangement. Undo brings it back. FEATURES §5 says "the 14 ops return with the UI". Should agents be refused these ops until Session View exists?
+
+**For the engine seat, not changed:**
+- Every song now has `clip_slots`, so the engine builds the stored `LaunchAudioDriver` (sized for 1024 tracks) on every load (`engine/session.cpp:3289`). That happens at load, not on the audio thread. Memory and CPU were not measured.
+- `project_document.cpp:4064` (the drum-chain note extraction) reads slotted MIDI clips on purpose. Whether a Session clip should follow the extraction is for when the window comes.
+
+**Next step, noted:** the first step above an empty number (1.28 is above 1.26 and 1.27) must also teach `migrateSchema()` and `testOrder` to pass over `EMPTY_MINORS`. Both require one step per number today ("migration table is not contiguous"). That is written in the history README.
+
+**Built** (GCC Debug, Pd ON, -Werror, named targets only): about 75 suites and ADI.
+
+**Ran:**
+- 72 suites passed through ctest in the build round, among them migrate (533 checks after the repair), store, textproj_store, ops, history and undo, every session, launch, slot-recording and launcher suite, midi_clips, material_commands, capture_scene, collect_export, split_pan, track_recording and ui_document.
+- The rechecks ran 10 and 35 suites, including ui_shell and ui_document.
+- The six validators pass.
+
+**Not run:**
+- The full ctest set, and an all-targets build (not allowed on the shared disk).
+- macOS, Windows and clang builds, and a build with Pure Data off. The new tests use no Pure Data device.
+
+**Checks** (separate agents, in two lanes, one for the format and one for the user's path):
+- **The format check** found:
+  - check 9h would fail falsely at 1.28, 1.30, 1.33, 1.41 and 1.50;
+  - the removed `testReservedSessionSchema` checks were not carried over;
+  - the step-d wording overstated what an older ADI does;
+  - the TEXT-PROJECTION choice was written as settled;
+  - two nits.
+- **The user-path check** found:
+  - the same lost checks, which left `clips_validate_session_insert` untested: a mutation passed every suite;
+  - the Consolidate leak, shown with a probe;
+  - nits.
+- **The repair** fixed all of these. It rejected one point: the claim that the builder cleaned another lane's build folder. It had used its own. It also left the "schema 1.24" wording in two `test_ui_shell` messages for the next change to that file.
+- **Both rechecks passed.**
+  - The format recheck ran real upgrades of an empty song and a 41 MB song (120 tracks, 24,000 clips, fades and a legacy checkpoint). Only the three empty tables and the version changed. Undo, Redo, compaction and revert across the upgrade all worked.
+  - The user-path recheck opened a frozen 1.24 song through `ProjectDocument::open`, the app's path, with Session ops, close, reopen, Undo and Redo.
+  - Their nits:
+    - an old seat file at 1.24 that already held the Session tables is refused correctly, but leaves a safety copy behind;
+    - the copy-cannot-be-written path is proven only on runners that are not root;
+    - step test a would not see a replaced `project_uuid` that was already set.
+
+For win: ready: claude-work/schema-1.25-session at 06fa088ae (from main at c86bfbfc0)
+
 ## 2026-12-26 09:22 UTC · Correction to the entry before
 
 The worker was down from about 18:10 on 25 December until about 09:20 today. So step 1.25 started at about 09:21 UTC on 26 December, not "a little before midnight". Nothing ran in between.
