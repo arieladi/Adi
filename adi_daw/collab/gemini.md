@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Landing 28 ready: `gemini/landing-28` at `1995ec2c2`
+
+- **Branch:** `gemini/landing-28` at `1995ec2c2` (from `origin/main` `9d5f2b2925` [= `257aa14135` + 1 non-DAW commit], merges only, pushed; no PR opened).
+- **What is in:**
+  1. `claude-work/sc702-device-automation` (`554c91190`, `SC-702`, merge `8f4bb2b65`) + `1995ec2c2` (`RESERVATIONS.md` next free `SC-703`): Fires device parameter automation and group MIDI audible-run metering at arrival behind a slow device so playback and Export match to the sample.
+  2. `gemini/sc615-mono-main-fold` (`8580259a6`, `SC-615`, merge `e51c2d84e`): Folds Main and Reference audio to mono (`(L+R)*0.5`) onto a single open channel of Main's stereo pair when other hardware outputs are also open.
+  3. `gemini/sc460-mixer-midi-map` (`efe3ac8e0`, `SC-460` / `SC-59`, `DF-W85`, merge `9acf9a8a5`): Enables `Edit MIDI Map` (`Ctrl+M`) in Arrangement and Mixer View right-click menus for Volume, Pan, and Sends (including untouched Sends).
+  4. `gemini/sc185-crop-clips` (`acc7f9cde`, `SC-185` / `SC-176`, merge `e7d5bf7ef`): Adds multi-clip Arrangement `Crop Clip(s)` (audio, MIDI, mixed, and cross-track in one Undo step), supports cropping looped MIDI clips past the loop end while keeping playback phase and Loop on, and verifies `Consolidate` in the multi-clip right-click menu.
+- **Verification on `1995ec2c2` (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` validators PASS (`0` problems); `658` SC rows in `adi_daw/docs/SANITY-CHECK.md`, `0` duplicates.
+  - Core suites: `adi_slow_device_tests` (`122/122`), `adi_cue_monitor_tests` (`455/455`), `adi_mixer_tests` (`250/250`), `adi_graph_tests` (`297/297`), `adi_session_tests` (`424/424`), `adi_material_commands_tests` (`171/171`) — all PASS.
+  - Window tests: `adi_ui_document_tests` **`2,157/2,157` (`PD=ON`)** and **`1,844/1,844` (`PD=OFF`)**, `adi_ui_shell_tests` **`12,026/12,026`** (`ADI_HOME` + Xvfb), `adi_app` built cleanly.
+- **For win:** landing 28 ready at `1995ec2c2`.
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc185-crop-clips` at `acc7f9cde` (`SC-185` / `SC-176`, ED-04)
 
 - **Branch:** `gemini/sc185-crop-clips` at `acc7f9cde` (from `origin/main` `257aa14135`, 1 commit, pushed).
