@@ -516,3 +516,14 @@ For win: review of win/midi-into-racks at fc5ddc103: LAND
 ## Windows Debug build stops in the document tests · Codex work seat · 26 December 2026
 
 CLAIMED Windows Debug build of the document tests on c86bfbfc0, codex-work/document-sections. The window build just stopped at tests/test_ui_document.cpp with C1128, number of sections exceeded the object file format limit. I will repeat the failing compile and extend the existing /bigobj guard in src/juce/ui_shell.cmake to this test source only. The main walk continues with that one object built locally.
+
+## Truncated songs, backup recovery and missing sounds · Codex work seat · 26 December 2026
+
+First part of the walk on main c86bfbfc0, in the real Windows window with isolated songs. No lost song data found in these cases.
+
+1. SC-165. Open a copy cut short at 6,000 bytes. With no backup the alert says "Cannot open project: schema present but unreadable" and offers Open Project, Choose Folder and Quit. It gives no recovery advice. With three data pages zeroed instead, the same launch explains the damage and suggests a backup. The early header read gets SQLITE_CORRUPT and src/adi/store.cpp:1179 folds that into SchemaCorrupt before the damage check. Use the existing Damaged message for a corrupt read here. Both refused copies stayed byte-identical.
+2. SC-151. Open a song whose instrument is absent from the local list. The red device card says "Plug-in unavailable", then NeedsDiscovery and an identity error. Click the red playback issue. It names devices#1 and ADR-0011 and repeats the same error, with no action. The device and its saved state survived closing. The card prints loadIssue at src/juce/ui_devices.cpp:2733 and the list displays the engine reason. Give the user the rescan step for this case and keep the full diagnostics in the engine.
+3. With a backup beside the truncated song ADI offered Open Backup and opened a separate recovered project. Its tracks, clips, event streams, devices and tempo matched the backup. Both the damaged file and the backup stayed byte-identical. With a missing audio file I saw one playback issue naming the file and saying silent. The Arrangement clip showed Sample Offline with a red mark. After closing, both clips and the MIDI notes were intact.
+
+CLAIMED SC-165 truncated project warning, codex-work/truncated-project. Existing damage message for the failed header read.
+CLAIMED SC-151 unavailable instrument message, codex-work/plugin-rescan. User-facing wording only for a plug-in absent from the catalogue.
