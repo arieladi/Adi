@@ -4,6 +4,17 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc624-unavailable-monitor-out` at `aa106433c` (`SC-624`)
+
+- **Branch:** `gemini/sc624-unavailable-monitor-out` at `aa106433c` (from `origin/main` `9d5f2b2925`, 1 commit, pushed).
+- **Problem:** When Output Config disabled or re-enabled a stored Main Out or Cue Out pair (such as `1/2`) without editing the song, `MixerStrip::frame()` (`adi_daw/src/juce/ui_mixer.cpp`) updated only Arrangement `cueOut`'s alpha and never repainted the Master strip for Main Out or Mixer View Cue Out/Main Out choosers, leaving stored unavailable `1/2` visually stale; and no test verified greyed rendering or live repainting of stored unavailable `1/2`.
+- **Fix:** `MixerStrip::frame()` hashes the Master strip's Main Out and Cue Out display state (channel, mono flag, availability, configured label) with an allocation-free 64-bit FNV-1a hash checked via `getVarPointer`, repainting the strip whenever either display changes while keeping steady frames strictly zero-allocation. Updated `SANITY-CHECK.md` (`SC-624`).
+- **Test (fails before):** `routingChooserMenus` (`adi_daw/tests/test_ui_shell.cpp`) verifies pixel luminance dimming (`look::textDim` vs `look::text`) on Cue Out & Main Out choosers, Arrangement `cueOut` alpha (`< 0.6f`), and Master strip dirty-rect repainting via `TrackingPeer` when `1/2` is disabled and re-enabled in Output Config without a song edit. Before fix: **2 failures** (`549 checks, 2 failures`); after fix: **549/549** (`--routing-choosers-only`) and **11,998/11,998** full `adi_ui_shell_tests` (`ADI_HOME` + Xvfb, including all zero-allocation steady-frame checks).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`657` SC rows, `0` duplicates), `-Wshadow -Werror=shadow` CLEAN on `ui_mixer.cpp`.
+- **For win:** ready: `gemini/sc624-unavailable-monitor-out` at `aa106433c` (from `main` `9d5f2b2925`).
+
+---
+
 ## 2026-12-26 — Claims (batch 2): `SC-624`, `SC-406`, `SC-08` (partial)
 
 Claiming three open/partial rows on `origin/main` (`9d5f2b2925`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
