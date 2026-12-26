@@ -1147,7 +1147,9 @@ void ProjectDocument::OpenJob::prepare() {
         }
         if (!store) {
             store = defaults_ ? Store::createNewProject(path_, result, defaults_->quantize,
-                                                        defaults_->keepMonitoringLatency)
+                                                        defaults_->keepMonitoringLatency, defaults_->defaultTempo,
+                                                        defaults_->defaultTimeSigNumerator,
+                                                        defaults_->defaultTimeSigDenominator)
                               : Store::createNewProject(path_, result);
         }
     }
