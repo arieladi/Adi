@@ -8255,7 +8255,7 @@ void ClipViewPanel::paint(juce::Graphics &g) {
                 continue;
             const auto canApply = bpm > 0 && bpm * (doubleTempo ? 2. : .5) < 1000;
             controls::button(g, factorBox.toFloat(), canApply ? controls::ButtonState::Rest : controls::ButtonState::Disabled,
-                             doubleTempo ? "×2" : "/2", look::fontSmall);
+                             doubleTempo ? juce::String::fromUTF8("\xc3\x97" "2") : juce::String("/2"), look::fontSmall);
             labels_.push_back(factorBox);
         }
     }
