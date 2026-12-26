@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc358-phase-nudge` at `f0830f514` (`SC-358`)
+
+- **Branch:** `gemini/sc358-phase-nudge` at `f0830f514` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** Control Bar `Phase Nudge Down` and `Phase Nudge Up` were disabled placeholders (`ui_controlbar.cpp:630-631`) with no backing temporary playback tempo nudge.
+- **Fix:**
+  - Added `ProjectDocument::setPhaseNudge(int direction)` and `phaseNudge()` (`project_document.hpp`, `project_document.cpp`): while playing (and not recording or exporting), holding `-1` runs playback at `baseBpm * 0.96` (`-4%`) and `+1` at `baseBpm * 1.04` (`+4%`) via `Session::setExternalTempoAt` without modifying `tempo_map` or adding Undo steps; releasing restores authored tempo at the nudged phase (`setExternalTempoAt(nullopt, tick)`); Stop (`tick()`) and `startRecording()` clear performed tempo cleanly (`setExternalTempo(nullopt)`).
+  - Added `BarItem::onHold` (`ui_controlbar.hpp`, `ui_controlbar.cpp`) with automatic release on `mouseUp`, `enablementChanged`, and `visibilityChanged`, enabled `nudgeDown` and `nudgeUp` with live Info View descriptions and `Overflow::Secondary`, wired `AdiRootComponent::nudgePhase` (`ui_shell.hpp`/`.cpp`, `ui_main.cpp`), refreshed the 4 Control Bar golden PNGs (`root-default`, `root-default-midgrey`, `root-playing`, `root-swapped`), and updated `SANITY-CHECK.md` (`SC-358`).
+- **Tests (fail before):** `controlBarAdjustments` (`test_ui_shell.cpp`, failed `1/885` before fix -> `890/890` PASS after) and `phaseNudgeDuringPlayback` (`test_ui_document.cpp`, `--phase-nudge-only` `17/17` PASS proving stopped/recording refusal, `-4%` / `+4%` tick-rate changes, zero `tempo_map`/Undo mutations, release resumption, and Stop reset). Full `adi_ui_document_tests` **`2,174/2,174` PASS**, full `adi_ui_shell_tests` **`12,030/12,030` PASS** (under `ADI_HOME` + `xvfb-run`), `adi_app` built cleanly.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `4/4` `-Wshadow -Werror` CLEAN (`project_document.cpp`, `ui_controlbar.cpp`, `ui_shell.cpp`, `ui_main.cpp`).
+- **For win:** ready: `gemini/sc358-phase-nudge` at `f0830f514` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Claims (batch 5, playing/recording/exporting for landing 30): `SC-358`, `SC-684`, `SC-460`, `SC-09`, `SC-685`
 
 Claiming five open/partial rows on `origin/main` (`c86bfbfc08`) that a musician meets while playing, recording, or exporting (checked `claude-work/log` `dffe4b5188` and `basics/finish-log` `a7d6227ded`; none claimed there):
