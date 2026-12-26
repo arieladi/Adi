@@ -486,6 +486,15 @@ jobs:
                   -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS" ${small[@]+"${small[@]}"}
           fi
 
+      # The real cl line of one core file and one test file. The build log
+      # shows file names, not flags; this prints the flags, so a change of
+      # generator can be compared line by line (show_compile_lines.py).
+      - name: Show two compile lines
+        if: runner.os == 'Windows'
+        run: |
+          python3 .github/scripts/show_compile_lines.py adi_daw/build \
+                  adi_core src/adi/store.cpp adi_mix_gate_tests tests/test_mix_gate.cpp
+
       # --config is required by the multi-config Visual Studio generator on
       # windows-latest and ignored by single-config generators, so one line
       # serves every leg.
@@ -1297,6 +1306,11 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then e21=-DADI_ENABLE_DF_E21_ACCEPTANCE=ON; fi
           cmake -S adi_daw -B adi_daw/build-juce \
                 -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_ACCEPTANCE=ON "$e21"
+          # The real cl line of one JUCE file (show_compile_lines.py says how).
+          if [ "$RUNNER_OS" = Windows ]; then
+            python3 .github/scripts/show_compile_lines.py adi_daw/build-juce \
+                    adi_audio_probe juce_core/juce_core.cpp
+          fi
           cmake --build adi_daw/build-juce --config Debug \
                 --target adi_audio_probe --parallel "$ADI_JOBS"
           cmake --build adi_daw/build-juce --config Debug \
