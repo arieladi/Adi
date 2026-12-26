@@ -188,6 +188,10 @@ public:
 
     void prepareProjectUndo(std::function<bool(std::string&)> prepare) { prepareUndo_ = std::move(prepare); }
     void prepareProjectRedo(std::function<bool(std::string&)> prepare) { prepareRedo_ = std::move(prepare); }
+    void prepareProjectHistoryJump(
+        std::function<bool(std::optional<std::int64_t>, std::optional<std::int64_t>, std::string&)> prepare) {
+        prepareHistoryJump_ = std::move(prepare);
+    }
 
     /// Runs before a batch that takes a device out of its place is written, whoever sends it: a control still
     /// held on a device lands first. Undo then brings the device back as it was heard, and no gesture stays open
@@ -210,6 +214,8 @@ public:
     // The opening uses its durable history boundary. An empty head selects the original state.
     History::Result restoreHistoryHead(std::optional<std::int64_t> head, std::int64_t nowUtc) {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareHistoryJump_ && !prepareHistoryJump_(head, std::nullopt, refused.error)) return refused;
         auto result = History(store_).moveTo(head, nowUtc);
         if (result.ok && result.opsApplied != 0)
             view_.refresh(store_, overrides());
@@ -218,6 +224,8 @@ public:
 
     History::Result revertSnapshot(std::int64_t id, std::int64_t nowUtc) {
         if (store_.exportInProgress()) return exportRefusal<History::Result>();
+        History::Result refused;
+        if (prepareHistoryJump_ && !prepareHistoryJump_(std::nullopt, id, refused.error)) return refused;
         auto result = History(store_).revertToSnapshot(id, nowUtc);
         if (result.ok && result.opsApplied != 0)
             view_.refresh(store_, overrides());
@@ -235,6 +243,17 @@ public:
         History history(store_);
         History::Result last;
         if (txnId == 0) {
+            if (prepareHistoryJump_) {
+                std::optional<std::int64_t> floorSeq;
+                if (!root_.empty()) {
+                    const auto tl = history.readTimeline();
+                    for (const auto& entry : tl.steps)
+                        if (entry.onCurrentLine && entry.applied && isRoot(entry.step))
+                            floorSeq = entry.step.lastSeq;
+                }
+                History::Result refused;
+                if (!prepareHistoryJump_(floorSeq, std::nullopt, refused.error)) return refused;
+            }
             bool movedToRoot = false;
             last.ok = true;
             while (!atRoot() && history.canUndo()) {
@@ -262,6 +281,10 @@ public:
         if (target == nullptr) {
             last.error = "That step is no longer in the history.";
             return last;
+        }
+        if (prepareHistoryJump_) {
+            History::Result refused;
+            if (!prepareHistoryJump_(target->step.lastSeq, std::nullopt, refused.error)) return refused;
         }
         bool moved = false;
         const auto finish = [&](History::Result r) {
@@ -509,6 +532,7 @@ private:
     std::string root_;
     std::function<bool(std::string&)> prepareUndo_, prepareRedo_;
     std::function<bool(std::string&)> landHeld_;
+    std::function<bool(std::optional<std::int64_t>, std::optional<std::int64_t>, std::string&)> prepareHistoryJump_;
     std::function<bool(std::int64_t)> allowUndo_;
     const std::set<std::int64_t>* overridden_ = nullptr;
 };

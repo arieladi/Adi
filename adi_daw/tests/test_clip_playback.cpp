@@ -1429,6 +1429,49 @@ void loopEditKeepsWarpReader() {
             check(edited==reference,label.c_str());
         }
     }
+    // SC-685: two loop edits that each follow a wrap within one stretcher delay keep the earlier
+    // laps readable so the Complex-warped clip never falls silent during the stretcher's delay.
+    {
+        Fixture f(48000,2,12000,440);f.add(1,0,48000,0,12000);
+        auto& db=f.store->db();
+        db.exec("DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0);"
+            "UPDATE clips SET time_base=0,pos_ticks=0,length_ticks=46126080,pos_ns=NULL,length_ns=NULL,"
+            "loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760;"
+            "UPDATE audio_clips SET warp_enabled=1,warp_mode='complex'");
+        const std::array<WarpMarker,2> markers{{{0,0},{12000,quarter}}};
+        const auto map=audio::writeWarpMap(markers,12000);
+        if(!map)throw std::runtime_error("prepare the Warp marker map");
+        SQLite::Statement setMap(db,"UPDATE audio_clips SET warp_markers=? WHERE clip_id=1");
+        setMap.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));setMap.exec();
+        // Loop 1: 750 samples (quarter/32) wraps at 750 -> edit 1 at 1,024 (2*block) to 1,000 samples
+        // (quarter/24) -> wraps at 1,750 -> edit 2 at 2,048 (4*block) to Loop off (gap 1,024 < delay).
+        // Let the stretcher warm up across 8 blocks before edit 1 so output is already sounding.
+        setLoop(f,true,{0,quarter/32}); // 750 samples
+        f.load(block);
+        const std::int32_t delay=f.session.clips()->warpLatencyFor(1);
+        std::vector<float> left;
+        const std::int64_t edit1=10*block; // 5,120 (after 6 wraps in [0, 750), pos = 620)
+        const std::int64_t edit2=12*block; // 6,144 (after wrap in [0, 1,000) at 5,500, gap 1,024 < delay)
+        for(std::int64_t at=0;at<22*block;at+=block) {
+            if(at==edit1) {
+                setLoop(f,true,{0,quarter/24}); // 1,000 samples
+                if(!f.session.refresh(*f.store))throw std::runtime_error(f.session.error());
+            } else if(at==edit2) {
+                setLoop(f,false,{0,quarter/24});
+                if(!f.session.refresh(*f.store))throw std::runtime_error(f.session.error());
+            }
+            const auto out=f.render(block);
+            left.insert(left.end(),out.begin(),out.begin()+block);
+        }
+        bool anySilentBlock=false;
+        for(std::int64_t at=edit2;at<22*block;at+=block) {
+            float peak=0.f;
+            for(int i=0;i<block;++i) peak=std::max(peak,std::abs(left[static_cast<std::size_t>(at+i)]));
+            if(peak<1e-3f) anySilentBlock=true;
+        }
+        check(delay>edit2-edit1 && !anySilentBlock,
+              "SC-685: two post-wrap loop edits within one stretcher delay keep the Complex clip sounding without a gap");
+    }
 }
 void twoPointSplitWarpFades() {
     constexpr auto quarter=textproj::kPPQ;

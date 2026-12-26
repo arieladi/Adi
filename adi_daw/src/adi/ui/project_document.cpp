@@ -819,6 +819,10 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         return false;
     });
     ops_.prepareProjectRedo([this](std::string &reason) { return freezeStepAllowed(true, reason); });
+    ops_.prepareProjectHistoryJump(
+        [this](std::optional<std::int64_t> targetSeq, std::optional<std::int64_t> snapshotId, std::string &reason) {
+            return freezeHistoryJumpAllowed(targetSeq, snapshotId, reason);
+        });
     ops_.landHeldEdits([this](std::string &reason) {
         if (landHeldEdits()) return true;
         reason = error_;
@@ -1035,6 +1039,10 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
         out.error = error_;
         return out;
     }
+    if (playbackHoldsFreeze()) {
+        out.error = kStopPlaybackFirst;
+        return out;
+    }
     if (!deviceStopped_.load(std::memory_order_acquire)) {
         out.error = "Stop the audio device before restoring a stored version.";
         return out;
@@ -1147,7 +1155,9 @@ void ProjectDocument::OpenJob::prepare() {
         }
         if (!store) {
             store = defaults_ ? Store::createNewProject(path_, result, defaults_->quantize,
-                                                        defaults_->keepMonitoringLatency)
+                                                        defaults_->keepMonitoringLatency, defaults_->defaultTempo,
+                                                        defaults_->defaultTimeSigNumerator,
+                                                        defaults_->defaultTimeSigDenominator)
                               : Store::createNewProject(path_, result);
         }
     }
@@ -2056,6 +2066,81 @@ bool ProjectDocument::freezeStepAllowed(bool redo, std::string &reason) const {
     }
     return false;
 }
+bool ProjectDocument::freezeHistoryJumpAllowed(std::optional<std::int64_t> targetSeq,
+                                               std::optional<std::int64_t> snapshotId, std::string &reason) const {
+    if (!playbackHoldsFreeze()) return true;
+    try {
+        auto &db = store_->db();
+        if (snapshotId) {
+            SQLite::Statement look(db, "SELECT op_seq FROM history_snapshots WHERE id = ?");
+            look.bind(1, *snapshotId);
+            if (!look.executeStep()) return true; // let History::revertToSnapshot report "no such snapshot"
+            if (plugin_editor_save::hasSnapshot(db, *snapshotId)) {
+                reason = kStopPlaybackFirst;
+                return false;
+            }
+            targetSeq = look.getColumn(0).isNull() ? std::nullopt : std::optional<std::int64_t>{look.getColumn(0).getInt64()};
+        }
+        if (!targetSeq) {
+            SQLite::Statement origin(db, "SELECT seq FROM ops WHERE op_type='history.root' ORDER BY seq ASC LIMIT 1");
+            if (origin.executeStep())
+                targetSeq = origin.getColumn(0).getInt64();
+        }
+        const auto here = History(*store_).head();
+        if (here == targetSeq) return true;
+        struct Ancestor {
+            std::int64_t seq;
+            std::int64_t txnId;
+            bool storedReload;
+        };
+        const auto collectChain = [&](std::optional<std::int64_t> start) {
+            std::vector<Ancestor> chain;
+            std::set<std::int64_t> seen;
+            SQLite::Statement q(db, "SELECT parent_seq, txn_id, op_type FROM ops WHERE seq=?");
+            auto cur = start;
+            while (cur && seen.insert(*cur).second) {
+                q.reset();
+                q.bind(1, *cur);
+                if (!q.executeStep()) break;
+                const auto parent = q.getColumn(0).isNull() ? std::nullopt : std::optional<std::int64_t>{q.getColumn(0).getInt64()};
+                const auto txnId = q.getColumn(1).getInt64();
+                const auto opType = q.getColumn(2).getString();
+                const bool stored = opType == "history.root" || opType == "history.restoreRedo";
+                chain.push_back({*cur, txnId, stored});
+                cur = parent;
+            }
+            return chain;
+        };
+        const auto hereChain = collectChain(here);
+        const auto targetChain = collectChain(targetSeq);
+        std::set<std::int64_t> hereSeqs, targetSeqs;
+        for (const auto &a : hereChain) hereSeqs.insert(a.seq);
+        for (const auto &a : targetChain) targetSeqs.insert(a.seq);
+        std::set<std::int64_t> crossedTxns;
+        for (const auto &a : hereChain) {
+            if (!targetSeqs.contains(a.seq)) {
+                if (a.storedReload) { reason = kStopPlaybackFirst; return false; }
+                crossedTxns.insert(a.txnId);
+            }
+        }
+        for (const auto &a : targetChain) {
+            if (!hereSeqs.contains(a.seq)) {
+                if (a.storedReload) { reason = kStopPlaybackFirst; return false; }
+                crossedTxns.insert(a.txnId);
+            }
+        }
+        for (const auto txnId : crossedTxns) {
+            if (stepChangesFreeze(db, txnId)) {
+                reason = kStopPlaybackFirst;
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception &error) {
+        reason = error.what();
+        return false;
+    }
+}
 bool ProjectDocument::beginExport() {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
@@ -2363,6 +2448,11 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     // turns Record off. A healthy capture returns nothing. With the device stopped, nothing moves the
     // callback on, so the take is settled as the driver's is.
     pollRecording(deviceStopped_.load(std::memory_order_acquire));
+    if (performedTempoActive_ && !mailbox_.playing() && !mailbox_.desiredPlaying()) {
+        phaseNudgeDirection_ = 0;
+        performedTempoActive_ = false;
+        (void)session_.setExternalTempo(*store_, std::nullopt);
+    }
     drainParameterEdits(1);
     finishNativeAutomation();
     feed_.publish(session_, realisedGeneration_);
@@ -5823,6 +5913,34 @@ RecordStates ProjectDocument::recordStates() const {
         out[t.id] = {session_.recordArmed(t), t.monitorMode == 1 ? Monitor::In : t.monitorMode == 2 ? Monitor::Auto : Monitor::Off};
     return out;
 }
+bool ProjectDocument::setPhaseNudge(int direction) {
+    const int dir = direction < 0 ? -1 : direction > 0 ? 1 : 0;
+    if (dir == 0) {
+        if (phaseNudgeDirection_ == 0)
+            return true;
+        phaseNudgeDirection_ = 0;
+        if (mailbox_.playing()) {
+            const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+            return session_.setExternalTempoAt(*store_, std::nullopt, tick);
+        }
+        if (performedTempoActive_) {
+            performedTempoActive_ = false;
+            return session_.setExternalTempo(*store_, std::nullopt);
+        }
+        return true;
+    }
+    if (exporting() || recording_ || landing_ || !mailbox_.playing())
+        return false;
+    const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+    const auto shown = view_.current();
+    const double baseBpm = (shown && shown->tempo) ? shown->tempo->bpmAt(tick) : 120.0;
+    const double nudged = std::clamp(baseBpm * (dir < 0 ? 0.96 : 1.04), 20.0, 999.0);
+    if (!session_.setExternalTempoAt(*store_, nudged, tick))
+        return false;
+    phaseNudgeDirection_ = dir;
+    performedTempoActive_ = true;
+    return true;
+}
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
                                      audio::WavFormat format, bool overdub, bool edgeFades) {
@@ -5830,6 +5948,11 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
+    }
+    if (performedTempoActive_) {
+        phaseNudgeDirection_ = 0;
+        performedTempoActive_ = false;
+        (void)session_.setExternalTempo(*store_, std::nullopt);
     }
     recordEdgeFades_ = edgeFades;
     if (!recordingActivity_.tryAcquire()) {
