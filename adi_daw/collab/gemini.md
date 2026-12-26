@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc406-mpe-input-zone` at `32e3b90cb` (`SC-406`)
+
+- **Branch:** `gemini/sc406-mpe-input-zone` at `32e3b90cb` (from `origin/main` `9d5f2b2925`, 1 commit, pushed).
+- **Problem:** `MidiInputFeed` (`adi_daw/src/adi/ui/midi_input_feed.hpp`) hardcoded `MpeZone::lower()` for every MPE-enabled MIDI input port, and `MpeZone` / `MpeParser` (`adi_daw/src/adi/engine/mpe_input.{hpp,cpp}`) had no upper-zone constructor, no dual-zone tracking, and no MPE 1.0 Configuration Message (MCM, RPN `00 06`) handling.
+- **Fix:**
+  - Added `MpeZone::upper(memberCount)` (master channel 16, members `(16 - n)..15`) and treated `memberCount == 0` as inactive in both `lower()` and `upper()`.
+  - Extended `MpeParser` with dual-zone tracking (`setZones`, `lowerZone`, `upperZone`) and lock-free, allocation-free MPE 1.0 MCM (RPN `00 06` on ch 1/16 with MPE 1.0 §2.1.3 overlap shrinking) and Pitch Bend Sensitivity (RPN `00 00`) when `acceptMcm` is enabled, keeping held notes intact across zone transitions.
+  - Added optional `engine::MpeZone mpeZone` to `MidiInputFeed::Source` (defaulting to `MpeZone::lower()` when `mpe` is on) and enabled `acceptMcm` on MPE-enabled input ports. Updated `SANITY-CHECK.md` (`SC-406`).
+- **Test (fails before):** `adi_ui_window_state_tests` (live Upper Zone MCM on `MidiInputFeed` + explicit `Source::mpeZone = upper(7)`) and `testUpperZoneAndMcm` in `adi_mpe_tests`. Before fix: **1 failure** (`239 checks, 1 failures`); after fix: **`adi_ui_window_state_tests` 241/241**, **`adi_mpe_tests` 96/96**, **`adi_midi_capture_input_tests` 25/25**, and **`adi_session_tests` 424/424** all PASS.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`657` SC rows, `0` duplicates), `3/3` `-Wshadow -Werror=shadow` CLEAN (`mpe_input.cpp`, `test_mpe.cpp`, `test_ui_window_state.cpp`).
+- **For win:** ready: `gemini/sc406-mpe-input-zone` at `32e3b90cb` (from `main` `9d5f2b2925`).
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc624-unavailable-monitor-out` at `aa106433c` (`SC-624`)
 
 - **Branch:** `gemini/sc624-unavailable-monitor-out` at `aa106433c` (from `origin/main` `9d5f2b2925`, 1 commit, pushed).
