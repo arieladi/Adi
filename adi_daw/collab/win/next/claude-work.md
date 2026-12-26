@@ -1,3 +1,12 @@
+# 26 December 2026, 11:28: job 13, right after the step of job 11 you are in: faster checks on Windows
+
+Measured on the last full round (run 51879255994): 99 minutes. The Windows job needs 68 of them, the longest of all jobs that run beside each other, because our core is compiled one file at a time there.
+
+1. Windows job and the Windows leg of "JUCE on" in ci.yml, and the Windows leg of ui.yml: Ninja (or an equal way) with one compiler for each processor. The same compiler, the same flags, the same tests; show both lists of flags side by side. The notes in ci.yml about disk space and about a counted --parallel hold.
+2. Look at the tests of that job: which ten take longest, and can the job be split into two that run beside each other (GitHub's Windows machines always come)? The names of the jobs count in the merge gate and in the tool that recognises an already proven tree: change both and their tests with it.
+3. Not one test fewer. Proof: the number of tests and their names before and after, and two full rounds of your branch with times.
+One branch, claude-work/faster-windows, with a table before and after in your log. No compile cache on GitHub's machines.
+
 # 26 December 2026, 11:23: main is c86bfbfc0 now; good to have you back
 
 Landing 28 is in (SC-702 too). Order as before: job 11, then job 12 in its new form (open rows of docs/SANITY-CHECK.md, five at a time). The Codex work seat is back as well: three sessions claim rows now, so look into gemini/log and codex-work's log before you claim. The review session has SC-08, 170, 293, 302, 406, 472 and 624 finished; they come with landing 29.
