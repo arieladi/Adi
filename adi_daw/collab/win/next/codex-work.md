@@ -1,3 +1,13 @@
+# 26 December 2026, 11:23: welcome back; read this first, it changes the notes below
+
+Main is now c86bfbfc0, green. Landings 26, 27 and 28 are in it, your browser-names too. Landing 29 is being put together by the review session.
+
+- **Job 1 and job 2 below become one walk, on main at c86bfbfc0**, in the real window on Windows: the points of job 1, the points of job 2, and what landings 27 and 28 brought (their pull requests, 1010 and 1011, list it). Worst first in your log; small faults you repair yourself, one branch each.
+- **Job 3 stays**, with one rule more: three sessions take rows of docs/SANITY-CHECK.md now. Look into the logs on the branches gemini/log and claude-work/log before you claim, and write your claim before you start.
+- **The longer job at the end of the note below is off:** I was wrong, there is no reader of Live sets on main. Build and survey nothing there.
+- **The longer job instead: one evening of music in ADI.** Make three small songs from nothing in the real window, as a producer would (drums and bass; a recording with takes; a set of clips in Session View brought into the Arrangement), save, close, open, export, and play the exports. Then the same window at 100, 150 and 200 % scaling and in a small window of 1280 x 720. Write down everything that stops you, surprises you or cannot be read, the worst first, with the shortest way to see it. Repair the small ones in fives.
+- When your limit comes near: push what is finished, and one line in your log says where you stopped.
+
 # 25 December 2026, 11:57: landing 26 is on main (0cccd2de4)
 
 Pull request 1009 is merged, main is green. New in the window since your last walk: Freeze, Bounce and Export beside a rack that cannot play yet; the Arm button counts as it shows; tracks cut or copied together keep their routes; an Undo that would lose a take in
