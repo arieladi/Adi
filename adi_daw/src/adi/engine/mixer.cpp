@@ -139,12 +139,14 @@ StripNode::MidiAudibleRun StripNode::midiAudibleRun(const NodeIo& io, std::int32
     const auto* lanes = lanesFor(io);
     const auto* clock = transport_.load(std::memory_order_acquire);
     if (!lanes || !lanes->mute || !clock) return {unmuted, end};
+    // Playing, the notes and audio here are `alignedArrival` behind the transport, so the Mute lane
+    // is read that far back, as the strip's gains are (SC-695, SC-702). Parked, at the playhead.
     const bool playing = clock->playing();
-    const auto sample = clock->sampleAt(playing ? frame : 0);
+    const auto sample = playing ? clock->inputSample(frame, io.alignedArrival) : clock->sampleAt(0);
     const bool audible = heldValueAt(*lanes->mute, sample, unmuted ? 0.0 : 1.0) < 0.5;
     if (!playing) return {audible, end};
 
-    auto remaining = clock->contiguousFrames(frame, end - frame);
+    std::int64_t remaining = clock->inputContiguousFrames(sample, end - frame);
     const auto next = automationBoundaryAfter(*lanes->mute, sample);
     if (next > sample)
         remaining = std::min(remaining, next - sample);
