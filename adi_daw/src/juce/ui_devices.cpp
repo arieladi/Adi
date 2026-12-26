@@ -10,6 +10,7 @@
 #include "ui_value_entry.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/midi_tracks.hpp"
+#include "adi/ui/playback_problems.hpp"
 #include "adi/panel_axes.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/row_ids.hpp"
@@ -27,6 +28,9 @@ namespace adi::ui {
 namespace {
 constexpr int kLoadIssueHeight = 48;
 constexpr const char *kPluginUnavailable = "Plug-in unavailable";
+juce::String loadIssueText(const std::string &reason) {
+    return missingFromPluginScan(reason) ? juce::String(kRescanPlugin) : juce::String(reason);
+}
 constexpr const char *kPlaybackProblemDescription =
     "This device has a playback problem. See Playback Problems in the Status Bar.";
 bool isColorCab(const DevicePanelData &data) noexcept {
@@ -2291,7 +2295,7 @@ void DevicePanelView::updateTitleTooltip() {
         hint += "\nTo retry, reopen this project using File > Open Project.";
     }
     if (!d.loadIssue.empty())
-        hint += "\n" + juce::String(kPluginUnavailable) + ": " + juce::String(d.loadIssue);
+        hint += "\n" + juce::String(kPluginUnavailable) + ": " + loadIssueText(d.loadIssue);
     if (playbackProblemPresented_)
         hint += "\n" + juce::String(kPlaybackProblemDescription);
     if (title.getTooltip() != hint) title.setTooltip(hint);
@@ -2746,7 +2750,7 @@ void DevicePanelView::paint(juce::Graphics &g) {
                    juce::Justification::centredLeft);
         g.setColour(look::text);
         g.setFont(look::font(11.5f));
-        g.drawFittedText(juce::String(data->loadIssue), 8, statusTop + 18, getWidth() - 16, 24,
+        g.drawFittedText(loadIssueText(data->loadIssue), 8, statusTop + 18, getWidth() - 16, 24,
                          juce::Justification::topLeft, 2);
     } else if (data && !parameterPageUnavailableReason().empty()) {
         g.setColour(look::text);
