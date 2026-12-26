@@ -11353,6 +11353,86 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
             check(false, "SC-684: play the unfrozen track");
         }
         check(stopFrozen(), "stop the unfrozen track");
+        // SC-684 (Undo History multi-step jumps while playing): jumping to a step, opening state,
+        // or snapshot that crosses a freeze change is refused with "Stop playback first." before
+        // modifying the project; jumping across non-frozen edits while playing still succeeds.
+        {
+            const auto beforeFreezeSnap = doc->takeSnapshot("Before Freeze", 1000, 0);
+            const auto unfrozenTxn = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+            check(beforeFreezeSnap.ok && unfrozenTxn != 0 && doc->ops().redo().ok && doc->synchronise() && stillFrozen(),
+                  "SC-684 jump: capture pre-freeze snapshot and re-apply freeze while stopped");
+            OpRequest editA;
+            editA.opType = "mixer.setVolume";
+            editA.payload = {{"id", 2}, {"db", -4.0}};
+            editA.label = "Volume A";
+            OpRequest editB;
+            editB.opType = "track.rename";
+            editB.payload = {{"id", 2}, {"name", "Frozen Lead"}};
+            editB.label = "Rename B";
+            check(doc->ops().submit(editA).ok && doc->synchronise(), "SC-684 jump: commit edit A over freeze");
+            const auto afterAHead = OpJournal(doc->store()).headSeq();
+            check(doc->ops().submit(editB).ok && doc->synchronise(), "SC-684 jump: commit edit B over freeze");
+            const auto afterBHead = OpJournal(doc->store()).headSeq();
+            const auto afterFreezeSnap = doc->takeSnapshot("After Freeze", 2000, 0);
+            check(afterFreezeSnap.ok, "SC-684 jump: capture post-freeze snapshot");
+            if (playFrozen()) {
+                // Positive: jumping back across non-frozen edit B -> afterAHead while playing still succeeds.
+                const auto safeBack = doc->ops().restoreHistoryHead(afterAHead, 3000);
+                check(safeBack.ok && doc->synchronise() && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterAHead,
+                      "SC-684 jump: Undo History step jump across non-frozen edits succeeds while playing");
+                // Re-jump forward to afterBHead (also non-frozen).
+                const auto safeFwd = doc->ops().restoreHistoryHead(afterBHead, 3100);
+                check(safeFwd.ok && doc->synchronise() && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead,
+                      "SC-684 jump: Undo History forward jump across non-frozen edits succeeds while playing");
+                // Negative 1: restoreHistoryHead back across the freeze -> refused before writing.
+                const auto backStep = doc->ops().restoreHistoryHead(unfrozenHead, 3200);
+                check(!backStep.ok && backStep.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restoreHistoryHead across freeze while playing is refused before writing");
+                // Negative 2: restore(txnId) back across the freeze -> refused with zero partial undo.
+                const auto backTxn = doc->ops().restore(unfrozenTxn);
+                check(!backTxn.ok && backTxn.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restore(txnId) across freeze while playing is refused without partial undo");
+                // Negative 3: restoreHistoryHead(std::nullopt) (opening/origin) across freeze -> refused.
+                const auto toOrigin = doc->ops().restoreHistoryHead(std::nullopt, 3300);
+                check(!toOrigin.ok && toOrigin.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restoreHistoryHead(origin) across freeze while playing is refused");
+                // Negative 4: revertSnapshot to pre-freeze snapshot -> refused before writing.
+                const auto toPreSnap = doc->ops().revertSnapshot(beforeFreezeSnap.id, 3400);
+                check(!toPreSnap.ok && toPreSnap.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: revertSnapshot across freeze while playing is refused before writing");
+            } else {
+                check(false, "SC-684 jump: play frozen track for multi-step jump checks");
+            }
+            check(stopFrozen(), "SC-684 jump: stop before reverting to pre-freeze state");
+            // Stopped: jumping to pre-freeze snapshot succeeds cleanly.
+            const auto stoppedPre = doc->ops().revertSnapshot(beforeFreezeSnap.id, 3500);
+            check(stoppedPre.ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
+                  "SC-684 jump: after Stop, revertSnapshot restores pre-freeze state");
+            // Negative 5: playing while unfrozen, forward jump/snapshot across freeze -> refused.
+            if (playFrozen()) {
+                const auto headBefore = OpJournal(doc->store()).headSeq();
+                const auto fwdHead = doc->ops().restoreHistoryHead(afterBHead, 3600);
+                const auto fwdSnap = doc->ops().revertSnapshot(afterFreezeSnap.id, 3700);
+                check(!fwdHead.ok && fwdHead.error == "Stop playback first." &&
+                          !fwdSnap.ok && fwdSnap.error == "Stop playback first." &&
+                          !doc->view().current()->findTrack(2)->frozen &&
+                          OpJournal(doc->store()).headSeq() == headBefore && doc->synchronise(),
+                      "SC-684 jump: forward restoreHistoryHead and revertSnapshot across freeze while playing are refused");
+            } else {
+                check(false, "SC-684 jump: play unfrozen track for forward jump checks");
+            }
+            check(stopFrozen(), "SC-684 jump: stop after forward jump checks");
+            // Leave history back at unfrozenHead so the rest of trackRenderLifecycle runs unchanged.
+            check(doc->ops().restoreHistoryHead(unfrozenHead, 3800).ok && doc->synchronise() &&
+                      !doc->view().current()->findTrack(2)->frozen,
+                  "SC-684 jump: restore unfrozenHead for remaining lifecycle checks");
+        }
         auto arm = OpRequest{};
         arm.opType = "session.setTrackArm";
         arm.payload = {{"id", 2}, {"armed", true}};
