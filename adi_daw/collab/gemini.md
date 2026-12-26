@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Claims (batch 4): `SC-472`, `SC-08` (music defaults & scrub/CPU), `SC-161`
+
+Claiming three open/partial rows on `origin/main` (`c86bfbfc08`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
+1. **`SC-472`** (`gemini/sc472-clean-progress-labels`): Project opening / saving / editing — fix raw UTF-8 `const char*` literals passed to `juce::String` in `ui_main.cpp` (`saveProgress_->showStage` save/cancel stages, recovery dialog labels) and `ui_clipview.cpp` (`×2` source tempo button), extract testable opening/saving progress stage label helpers, and add a regression test proving all opening and saving labels are clean ASCII/UTF-8 with zero mojibake.
+2. **`SC-08`** (`gemini/sc08-music-defaults`): Project creation / playing / editing — enable and wire `lookfeel.permanentScrubAreas`, `audio.warnOnCurrentCpuOverload`, `music.defaultTempo`, and `music.defaultTimeSignature` in `settings_availability.hpp` and new-project creation (`Store::createNewProject` / `ui_main.cpp`), with pre-fix failing tests.
+3. **`SC-161`** (`gemini/sc161-save-as-default`): Project saving / opening — refresh an open Settings window when Save as Default updates `files.startTemplate` (`ui_main.cpp`), surface `defaultError` cleanly, and add an end-to-end test proving Save as Default writes `files.startTemplate` and the next New / launch opens from that Default Set.
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc302-glue-gate-sidechain` at `2227c205c` (`SC-302`)
 
 - **Branch:** `gemini/sc302-glue-gate-sidechain` at `2227c205c` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
