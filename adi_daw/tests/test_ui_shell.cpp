@@ -54720,6 +54720,24 @@ void playbackProblemNotices(AppCommands &commands, const std::filesystem::path &
     root.status.playbackIssues.onClick();
     check(shown == reasons, "the Status Bar action opens the complete reasons in engine order");
 
+    DevicePanelData missing;
+    missing.id = 21;
+    missing.name = "Keys";
+    missing.plugin = true;
+    missing.loadIssue = "NeedsDiscovery: CLAP identity is not in the validated catalogue";
+    DevicePanelView panel(root.devices, missing);
+    const auto hint = panel.title.getTooltip();
+    check(hint.contains("Rescan") && !hint.contains("NeedsDiscovery"),
+          "SC-151: the missing plug-in card explains how to find it");
+    const std::vector<std::string> offline{
+        reasons.front(), "devices#21 (Keys): kept as a placeholder (ADR-0011): " + missing.loadIssue};
+    root.status.setPlaybackProblems(offline);
+    root.status.playbackIssues.onClick();
+    check(shown.size() == 2 && shown.front() == reasons.front() && shown.back().find("Keys") != std::string::npos &&
+              shown.back().find("Rescan") != std::string::npos && shown.back().find("ADR-") == std::string::npos &&
+              shown.back().find("NeedsDiscovery") == std::string::npos && root.devices.hasPlaybackProblem(21),
+          "SC-151: the list identifies the missing plug-in and points to Rescan without losing its mark");
+
     root.status.setPlaybackProblems({});
     check(!root.status.playbackIssues.isVisible() && !root.arrangement.canvas.hasPlaybackProblem(17) &&
               !root.devices.hasPlaybackProblem(21) && root.status.audioSettings.isVisible(),
