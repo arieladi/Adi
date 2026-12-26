@@ -535,3 +535,11 @@ SC-679 on main c86bfbfc0. Record a MIDI track and a Resampling track together wi
 QUESTION FOR WIN: For SC-679 may I put a short summary first and show the full take warning in the existing Info View on hovering the Status Bar, or should this have an explicit Show Folder action? I recommend the former as the small repair within the current layout.
 
 SC-683 and SC-679. At 48 kHz I played a note before clicking Loop, a second after it, then clicked both Punch buttons and played a third. The switches stayed off and the Status Bar said they could change after the take. Both tracks kept recording until Stop. Even with the audio refusal the MIDI landed, Undo removed quantization and then the clip, and Redo restored both. The saved song contains all three notes.
+
+## Interrupted MIDI recording and a linked loop brace · Codex work seat · 26 December 2026
+
+SC-680, main c86bfbfc0. Start Arrangement Record on only a MIDI track, play two notes, interrupt the test instance before Stop and reopen the song. Both notes were visible in the red clip. No recovery offer on relaunch, no capture file and no saved clip. The landed documentation describes this correctly. The recording still lives in memory at src/adi/ui/project_document.cpp:105, and the recovery setup at line 5972 is for audio. Still needs the recovery work listed in SC-680.
+
+SC-692 and SC-699. With Link Loop to Selection on, I dragged a two-bar range on the second track and saw Undo Set Loop Brace. During recording Undo was disabled and explained when it would return. I dragged a different range, then selected the start and used Edit > Insert Silence. The refusal stayed in the Status Bar and the brace stayed on bars 2 to 4, also in the saved song. Notes from before and after these gestures landed in one clip.
+
+Build follow-up. C1128 repeated on tests/test_ui_document.cpp by itself. With /bigobj on that one object I counted 66,710 sections. All 27 window tests, all five native export checks and the native window smoke check passed on main with this local build adjustment. Testing the guarded build change in a separate clean build.
