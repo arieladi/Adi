@@ -4,6 +4,26 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Landing 30 ready at `57c437863` (6 rows merged from `main` `b25d96c0f`, full suite green)
+
+- **Branch:** `gemini/landing-30` at `57c437863e` (from `origin/main` `b25d96c0fb8`, `--no-ff` merges only, no commit rewriting, pushed only after the full all-suites run returned green; no PR opened).
+- **What is in (`6` finished branches):**
+  1. `gemini/sc472-clean-progress-labels` (`0fc22fbcf`, `SC-472`): Replaces raw UTF-8 ellipsis/times literals with pure-ASCII open/save progress label helpers and UTF-8 decoding in `ui_main.cpp` and `ui_clipview.cpp`.
+  2. `gemini/sc08-music-defaults` (`8954a4a55`, `SC-08`): Enables Permanent Scrub Areas, Warn on Current CPU Overload, Default tempo, and Default time signature in Settings, validates meter input, and wires default tempo/meter into new-project creation while preserving saved templates' own tempo and meter.
+  3. `gemini/sc358-phase-nudge` (`f0830f514`, `SC-358`): Wires Control Bar Phase Nudge Down (`-4%`) and Phase Nudge Up (`+4%`) while held during playback without touching `tempo_map` or Undo, clearing cleanly on release, Stop, or Record, and refreshes the 4 Control Bar golden PNGs.
+  4. `gemini/sc684-history-jump-freeze` (`00b290363`, `SC-684`): Guards Undo History multi-step jumps (step restore, snapshot revert, opening restore, kept-redo restore) so any jump changing frozen tracks while playing writes nothing and says `"Stop playback first."`.
+  5. `gemini/sc460-control-midi-map-menu` (`9c1ac0af6`, `SC-460`): Gives Track Activator the full Live-matched right-click menu in Arrangement and Mixer View with enabled `Edit MIDI Map` (`Ctrl+M`), tooltip reasons on unavailable items, and `Return to Default` (`Del`) when muted or automated off, and exposes `Edit MIDI Map` and tooltipped `Edit Key Map` on device controls before automation exists.
+  6. `gemini/sc685-loop-edit-playing` (`6596a34c6`, `SC-685`): Keeps a zero-allocation 16-era ring buffer of post-wrap loop edits so multiple loop edits within one stretcher delay never silence warped playback, and splits delayed hosted plug-in clocks, parameter automation, and strip Mute cleanly at the prior loop end when Loop switches off just after a wrap.
+- **Merge conflict resolutions (both sides kept in full):**
+  - `adi_daw/tests/test_ui_mix_functions.cpp` (`SC-472` beside `SC-293`/`SC-302`): kept all three test functions and calls.
+  - `adi_daw/src/adi/ui/settings_availability.hpp` & `adi_daw/docs/SANITY-CHECK.md` (`SC-08` beside `SC-08` MIDI/Music settings): kept all 4 `music.*` keys in sorted alphabetical order and combined both `SC-08` status notes cleanly (`658` SC rows, `0` duplicates).
+  - `adi_daw/tests/test_ui_document.cpp` (`SC-358` beside `SC-170`): kept both complete test functions, CLI flags, and `main()` calls.
+- **Verification before push (`57c437863e`):**
+  - Full all-suites build & test run (`Pd=ON`): **`6/6` validators PASS**, **`395/395` core tests PASS** (`0` failed; `adi_loudness_ffmpeg_tests` skipped where unavailable), **`4/4` UI test suites PASS**, **`4/4` export test suites PASS**, **`4/4` plug-in test suites PASS**.
+- **For win:** landing 30 ready at `57c437863`.
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc685-loop-edit-playing` at `6596a34c6` (`SC-685`)
 
 - **Branch:** `gemini/sc685-loop-edit-playing` at `6596a34c6` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
