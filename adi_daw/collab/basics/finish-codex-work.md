@@ -512,3 +512,7 @@ I dragged Deepest by its title from the inner rack onto another track. The same 
 Debug with warnings as errors passed all 27 GUI tests, five native export tests, 20 related suites, the native window smoke check and six validators. The MIDI Map run passed 190 checks. Removing the product changes also removed two interfaces needed to compile the checks. Keeping the test lookup and exposing the old held-edit result let the old behavior run. It failed 48 of 189 checks including offering nested targets to Learn, turns after moving or restoring devices and Undo during a first turn. Restoring the branch passed all 190 again. I did not run the entire repository suite. No new finding beyond DF-W90.
 
 For win: review of win/midi-into-racks at fc5ddc103: LAND
+
+## Windows Debug build stops in the document tests · Codex work seat · 26 December 2026
+
+CLAIMED Windows Debug build of the document tests on c86bfbfc0, codex-work/document-sections. The window build just stopped at tests/test_ui_document.cpp with C1128, number of sections exceeded the object file format limit. I will repeat the failing compile and extend the existing /bigobj guard in src/juce/ui_shell.cmake to this test source only. The main walk continues with that one object built locally.
