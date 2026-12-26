@@ -4103,6 +4103,9 @@ const WarpMarker *SampleEditor::warpMarkerAt(int x) const noexcept {
     }
     return nearest;
 }
+bool SampleEditor::hasSelectedWarpMarker() const noexcept {
+    return selectedWarpFrame_.has_value() && !markers_.empty() && panel.node() != nullptr;
+}
 bool SampleEditor::deleteWarpMarker() {
     if (!selectedWarpFrame_ || markers_.empty() || !panel.node())
         return false;
@@ -4580,11 +4583,13 @@ bool SampleEditor::chooseWarpContextItem(int item) {
 }
 bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     const auto code = key.getKeyCode();
-    if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && deleteWarpMarker())
+    const bool erase =
+        panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
+    if ((erase || code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && deleteWarpMarker())
         return true;
     // SC-682: Delete is the editor's while it has the keyboard, as in the Note Editor. With no Warp
     // marker chosen it does nothing, and never deletes the open clip.
-    if (panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack)
+    if (erase)
         return true;
     const auto mods = key.getModifiers();
     if (!mods.isCommandDown() && !mods.isAltDown() && (code == '+' || code == '=' || code == '-'))
