@@ -4,6 +4,17 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Claims (batch 5, playing/recording/exporting for landing 30): `SC-358`, `SC-684`, `SC-460`, `SC-09`, `SC-685`
+
+Claiming five open/partial rows on `origin/main` (`c86bfbfc08`) that a musician meets while playing, recording, or exporting (checked `claude-work/log` `dffe4b5188` and `basics/finish-log` `a7d6227ded`; none claimed there):
+1. **`SC-358`** (`gemini/sc358-phase-nudge`): Playing — wire Control Bar Phase Nudge Down and Phase Nudge Up (`ui_controlbar.cpp`, `window_state.hpp`, `transport.hpp`/`.cpp`) for momentary tempo nudging while held during playback without touching the song's `tempo_map` or Undo, with pre-fix failing tests.
+2. **`SC-684`** (`gemini/sc684-history-jump-freeze`): Playing — guard Undo History multi-step jumps (step restore, snapshot revert, opening restore, kept-redo restore) against modifying frozen tracks while playing (`"Stop playback first."`), closing the open Undo History gap in `SC-684`.
+3. **`SC-460`** (`gemini/sc460-control-midi-map-menu`): Playing / Mixing — enable `Edit MIDI Map` (`Ctrl+M`), clear disabled reason on `Edit Key Map` (`Ctrl+K`), and `Copy Parameter Name` on Track Activator and device control right-click menus even before an automation lane exists (`ui_automation_menu.hpp`, `ui_mixer.cpp`).
+4. **`SC-09`** (`gemini/sc09-plugin-state-capture`): Exporting / Freezing / Editing — verify and ensure unannounced plug-in state changes are captured into Export renders, Freeze renders, Device Duplicate (`DevicePaste::Duplicate`), and Delete Track Undo, with end-to-end tests proving each path.
+5. **`SC-685`** (`gemini/sc685-loop-edit-playing`): Playing — fix the two remaining loop-edit-while-playing faults: keep a fixed-capacity ring of recent loop laps so two loop edits within one stretcher delay never silence delayed readers, and split hosted plug-in clocks/automation cleanly across the prior loop boundary when Loop turns off just after a wrap.
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc08-music-defaults` at `8954a4a55` (`SC-08`)
 
 - **Branch:** `gemini/sc08-music-defaults` at `8954a4a55` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
