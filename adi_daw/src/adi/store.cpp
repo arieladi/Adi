@@ -946,7 +946,17 @@ std::unique_ptr<Store> Store::createNewProject(const std::filesystem::path& path
     return createNewProject(path,err,"1/16",true);
 }
 std::unique_ptr<Store> Store::createNewProject(const std::filesystem::path& path, StoreError& err,
-    std::string_view recordChoice,bool keepMonitoringLatency) {
+    std::string_view recordChoice, bool keepMonitoringLatency,
+    double defaultTempo, int defaultTimeSigNumerator, int defaultTimeSigDenominator) {
+    const bool validDen = defaultTimeSigDenominator == 1 || defaultTimeSigDenominator == 2 ||
+                          defaultTimeSigDenominator == 4 || defaultTimeSigDenominator == 8 ||
+                          defaultTimeSigDenominator == 16 || defaultTimeSigDenominator == 32 ||
+                          defaultTimeSigDenominator == 64 || defaultTimeSigDenominator == 128;
+    if (!std::isfinite(defaultTempo) || defaultTempo <= 0.0 || defaultTempo >= 1000.0 ||
+        defaultTimeSigNumerator < 1 || defaultTimeSigNumerator > 255 || !validDen) {
+        err = StoreError::CannotCreate;
+        return nullptr;
+    }
     std::vector<OpRequest> captured;
     try {captured=trackRecordingDefaults(0,recordChoice,keepMonitoringLatency);}
     catch(const std::exception&){err=StoreError::CannotCreate;return nullptr;}
@@ -974,9 +984,17 @@ std::unique_ptr<Store> Store::createNewProject(const std::filesystem::path& path
         seedTracks.bind(5, trackColourAt(seed, 2));
         seedTracks.bind(6, trackColourAt(seed, 3));
         seedTracks.exec();
-        store->db().exec("INSERT INTO mixer_strip(track_id) SELECT id FROM tracks;"
-            "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,120);"
-            "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,4,4);");
+        store->db().exec("INSERT INTO mixer_strip(track_id) SELECT id FROM tracks;");
+        {
+            SQLite::Statement tempo(store->db(), "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,?)");
+            tempo.bind(1, defaultTempo);
+            tempo.exec();
+            SQLite::Statement sig(store->db(),
+                "INSERT INTO time_signature_map(id,pos_ticks,numerator,denominator) VALUES(1,0,?,?)");
+            sig.bind(1, defaultTimeSigNumerator);
+            sig.bind(2, defaultTimeSigDenominator);
+            sig.exec();
+        }
         SQLite::Statement recording(store->db(),
             "INSERT INTO track_recording_options(track_id,record_enabled,record_grid,keep_monitoring_latency) "
             "SELECT id,?,?,? FROM tracks WHERE id BETWEEN 2 AND 5");

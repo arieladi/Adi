@@ -278,6 +278,25 @@ void AppCommands::reload() {
     if (const auto quantize = settings_.get("record.quantize"); quantize.is_string())
         recordingDefaults_.quantize = quantize.get<std::string>();
     recordingDefaults_.keepMonitoringLatency = flag(settings_, "audio.keepMonitoringLatency", true);
+    if (const auto tempo = settings_.get("music.defaultTempo");
+        tempo.is_number() && std::isfinite(tempo.get<double>()) && tempo.get<double>() >= 20.0 &&
+        tempo.get<double>() <= 999.0) {
+        recordingDefaults_.defaultTempo = tempo.get<double>();
+    } else {
+        recordingDefaults_.defaultTempo = 120.0;
+    }
+    if (const auto sig = settings_.get("music.defaultTimeSignature"); sig.is_string()) {
+        if (const auto parsed = parseMeter(sig.get<std::string>())) {
+            recordingDefaults_.defaultTimeSigNumerator = parsed->numerator;
+            recordingDefaults_.defaultTimeSigDenominator = parsed->denominator;
+        } else {
+            recordingDefaults_.defaultTimeSigNumerator = 4;
+            recordingDefaults_.defaultTimeSigDenominator = 4;
+        }
+    } else {
+        recordingDefaults_.defaultTimeSigNumerator = 4;
+        recordingDefaults_.defaultTimeSigDenominator = 4;
+    }
     linkLoop_ = flag(settings_, "editing.linkLoopToSelection", false);
     splitAll_ = flag(settings_, "editing.splitAllWithNoSelection", false);
     // Appearance is shared by the windows. Existing "os" profiles resolve to Dark.

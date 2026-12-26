@@ -850,8 +850,46 @@ void catalogueSettings(std::vector<Setting>& r) {
                        "Which octave number middle C gets.", {"C3", "C4"}, "C3"));
     r.push_back(ranged("music.defaultTempo", Type::Real, "Music", "Default tempo",
                        "The tempo new projects start at, in BPM.", 120.0, 20, 999));
-    r.push_back(make("music.defaultTimeSignature", Type::Text, "Music", "Default time signature",
-                     "The time signature new projects start in.", "4/4"));
+    {
+        Setting ts = make("music.defaultTimeSignature", Type::Text, "Music", "Default time signature",
+                          "The time signature new projects start in.", "4/4");
+        ts.check = [](const Value& v, std::string& why) -> bool {
+            const std::string& text = v.get_ref<const std::string&>();
+            std::size_t i = 0;
+            const auto skip = [&] {
+                while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+                    ++i;
+            };
+            const auto num = [&]() -> int {
+                const std::size_t start = i;
+                int val = 0;
+                while (i < text.size() && i - start < 3 && std::isdigit(static_cast<unsigned char>(text[i])))
+                    val = val * 10 + (text[i++] - '0');
+                return (i > start && i - start <= 2) ? val : -1;
+            };
+            skip();
+            const int numerator = num();
+            const std::size_t beforeDelim = i;
+            skip();
+            if (i < text.size() && (text[i] == '/' || text[i] == ',' || text[i] == '.')) {
+                ++i;
+                skip();
+            } else if (i == beforeDelim) {
+                why = "music.defaultTimeSignature must be N/D (numerator 1-99, denominator 1, 2, 4, 8 or 16)";
+                return false;
+            }
+            const int denominator = num();
+            skip();
+            const bool validDen = denominator == 1 || denominator == 2 || denominator == 4 ||
+                                  denominator == 8 || denominator == 16;
+            if (numerator < 1 || numerator > 99 || !validDen || i != text.size()) {
+                why = "music.defaultTimeSignature must be N/D (numerator 1-99, denominator 1, 2, 4, 8 or 16)";
+                return false;
+            }
+            return true;
+        };
+        r.push_back(std::move(ts));
+    }
 
     // --- Devices and DSP (catalogue IV §6). No externals path: the DAW uses embedded
     // libpd only, and nothing loads from disk (A6-31, ADR-0188 d8, ADR-0203).
@@ -1206,7 +1244,7 @@ bool validate(const Setting& s, const Value& v, std::string& why) {
             return inRange(v.get<double>());
         case Type::Text:
         case Type::Path:
-            if (v.is_string()) return true;
+            if (v.is_string()) return !s.check || s.check(v, why);
             why = s.key + " takes text";
             return false;
         case Type::PathList:

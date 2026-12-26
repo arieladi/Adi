@@ -198,7 +198,8 @@ public:
     /// Capture the caller's app recording defaults for the four initial
     /// tracks in the history root. Invalid choices create no file.
     static std::unique_ptr<Store> createNewProject(const std::filesystem::path&, StoreError&,
-        std::string_view recordQuantize, bool keepMonitoringLatency);
+        std::string_view recordQuantize, bool keepMonitoringLatency,
+        double defaultTempo = 120.0, int defaultTimeSigNumerator = 4, int defaultTimeSigDenominator = 4);
 
     /// Schema-only creation for converters and low-level fixtures that supply
     /// their own project rows. Application New commands use create().

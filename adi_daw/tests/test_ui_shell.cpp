@@ -53223,6 +53223,70 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
               settings.get(sampleEditorOpens->key) == "inPlace",
           "SC-213: File & Folder Restore Defaults clears the editor and restores opening in place");
+
+    // SC-08: Permanent Scrub Areas, Warn on Current CPU Overload, Default tempo, and Default time signature
+    // are available in Settings, validated, and applied to new projects (while templates keep their own).
+    check(settingAvailable("lookfeel.permanentScrubAreas") &&
+              settingAvailable("audio.warnOnCurrentCpuOverload") &&
+              settingAvailable("music.defaultTempo") &&
+              settingAvailable("music.defaultTimeSignature"),
+          "SC-08: scrub areas, CPU overload warning, default tempo and default time signature are available");
+    panel.showPage("Display & Input");
+    const auto *scrub = settings::find("lookfeel.permanentScrubAreas");
+    check(scrub && available(scrub->key) && panel.change(*scrub, false) && settings.get(scrub->key) == false &&
+              panel.change(*scrub, true) && settings.get(scrub->key) == true,
+          "SC-08: Permanent Scrub Areas is editable on Display & Input");
+    panel.showPage("Music");
+    const auto *defTempo = settings::find("music.defaultTempo");
+    const auto *defSig = settings::find("music.defaultTimeSignature");
+    check(defTempo && available(defTempo->key) && panel.change(*defTempo, 138.5) &&
+              settings.get(defTempo->key) == 138.5,
+          "SC-08: Default tempo is editable on Music");
+    check(defSig && available(defSig->key) && panel.change(*defSig, "7/8") &&
+              settings.get(defSig->key) == "7/8" &&
+              !panel.change(*defSig, "4/3") && settings.get(defSig->key) == "7/8",
+          "SC-08: Default time signature is editable on Music and refuses invalid meters");
+    {
+        AppCommands musicCommands(settings);
+        musicCommands.reload();
+        std::string openError;
+        const auto songPath = dir / "music-defaults-new.adi";
+        auto doc = ProjectDocument::open(songPath, true, {}, openError, &musicCommands.recordingDefaults());
+        check(doc != nullptr, "SC-08: new project opens with music defaults");
+        if (doc) {
+            const auto bpm = doc->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+            const auto num = doc->store().db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto den = doc->store().db().execAndGet("SELECT denominator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto snap = doc->view().current();
+            const auto liveBpm = (snap && snap->tempo) ? snap->tempo->bpmAt(0) : 0.0;
+            const auto liveMeter = snap && !snap->meters.empty() ? snap->meters.front() : textproj::Meter{};
+            check(std::abs(bpm - 138.5) < 1e-6 && num == 7 && den == 8 &&
+                      std::abs(liveBpm - 138.5) < 1e-6 && liveMeter.numerator == 7 && liveMeter.denominator == 8,
+                  "SC-08: new project starts at configured Default tempo (138.5) and Default time signature (7/8)");
+        }
+        // A saved template keeps its own tempo and time signature rather than adopting global music defaults.
+        const auto tplPath = dir / "music-defaults-template.adi";
+        {
+            StoreError tplErr{};
+            auto tpl = Store::createNewProject(tplPath, tplErr);
+            check(tpl != nullptr, "SC-08: create template fixture at 120 BPM / 4/4");
+        }
+        const auto fromTplPath = dir / "music-defaults-from-template.adi";
+        auto fromTpl = ProjectDocument::open(fromTplPath, true, {}, openError, &musicCommands.recordingDefaults(), tplPath);
+        check(fromTpl != nullptr, "SC-08: project from template opens");
+        if (fromTpl) {
+            const auto bpm = fromTpl->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+            const auto num = fromTpl->store().db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto den = fromTpl->store().db().execAndGet("SELECT denominator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            check(std::abs(bpm - 120.0) < 1e-6 && num == 4 && den == 4,
+                  "SC-08: opening from a template keeps the template's own tempo and time signature");
+        }
+    }
+    panel.restoreDefaults();
+    check(defTempo && defSig && settings.get(defTempo->key) == defTempo->defaultValue &&
+              settings.get(defSig->key) == defSig->defaultValue,
+          "SC-08: Music Restore Defaults resets default tempo and time signature");
+
     panel.showPage("Devices");
     const auto *freezeTail = settings::find("devices.freezeTailSeconds");
     check(freezeTail && available(freezeTail->key) && panel.change(*freezeTail, 7.0) &&

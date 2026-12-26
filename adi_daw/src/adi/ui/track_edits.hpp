@@ -332,6 +332,9 @@ inline TrackEdit groupTrack(const SnapshotTracks &tracks, std::int64_t id) { ret
 struct RecordingDefaults {
     std::string quantize = "1/16";
     bool keepMonitoringLatency = true;
+    double defaultTempo = 120.0;
+    int defaultTimeSigNumerator = 4;
+    int defaultTimeSigDenominator = 4;
 };
 // SC-562: the defaults as this song can take them (recordQuantizeDefaultFor).
 inline RecordingDefaults recordingDefaultsFor(const Store &store, RecordingDefaults defaults) {
