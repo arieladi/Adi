@@ -595,3 +595,9 @@ The code is unchanged here through fbbf28e65. In src/juce/ui_shell.cpp around li
 QUESTION FOR WIN: Should every internal connection move to the new pair on Duplicate and Copy/Paste as well as Cut/Paste? I recommend yes, retaining links to tracks outside the selection. This spans more than a small window fix.
 
 SC-681, SC-682, SC-698. In the window, clicking Audio Effects then Delete and Backspace left the selected clip and Undo alone. Clicking the unwarped waveform and pressing Delete did too. With staged clip modulation, enabling Warp showed Envelopes at the original window size. A new Gain point stayed bright across refreshes. Escape unselected it. Delete then left one point, the clip and the same Undo step in the file. For removal of a selected point I used the native suite, which includes a remapped key and checking the next Delete. All 90 focused checks passed.
+
+## Mixed Crop and loop phase through reopening · Codex work seat · 27 December 2026
+
+SC-176 and SC-185 on c86bfbfc0. In two copies with saved time selections, Edit > Crop Clip(s) from 1.2.1 to 1.4.1 across MIDI and audio kept the middle note of three and trimmed the audio to 44,100 frames. The unlooped MIDI clip kept its four-beat outline. One Undo restored all three notes and the original 705,600-frame audio source.
+
+In an eight-bar MIDI clip starting at 5.1.1 with a six-beat loop, right-click inside 6.1.1 to 9.1.1 > Crop Clip shortened the Arrangement clip to those three bars. Loop stayed on with start and length of 2 and 6 beats. The start marker moved from 2 to 6 beats, preserving the phase. Notes crossing each loop edge became half a beat long. The inside note stayed whole. Undo restored the five notes, original playhead offset and full clip. Redo, close, open again kept the crop, and one Undo after reopening still restored all five. The focused Arrangement Crop run passed 49 checks.
