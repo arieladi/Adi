@@ -92,6 +92,10 @@ struct RecordingEdit::Files {
     };
     std::vector<Asset> assets;
     engine::AudioRecordingResult source;
+    std::string midiRecordingId, midiProjectUuid;
+    fs::path midiDirectory;
+    std::shared_ptr<media::ProjectFileLease> midiOwnership;
+    bool midiRecovered = false;
     fs::path publicationDirectory;
     std::shared_ptr<const StagedTake::Data> stagedTake;
     std::shared_ptr<media::detail::PublishedRollback> publications;
@@ -1022,7 +1026,7 @@ bool configureRecovery(Store& store,engine::AudioRecordingSpec& spec,std::string
     }
 }
 RecoveryTake recoverInterrupted(Store& store,const fs::path& recordingRoot,const fs::path& directory) {
-    if (store.readOnly()) return {RecoveryStatus::Refused, {}, "project is read-only"};
+    if (store.readOnly()) return {RecoveryStatus::Refused, {}, "project is read-only", {}};
     return prepareInterrupted(store,recordingRoot,directory,{},{});
 }
 RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const fs::path& directory,
@@ -1033,6 +1037,10 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
         for(const auto& component:directory) {
             if(component=="..")
                 throw std::runtime_error("recording path contains a parent traversal");
+        }
+        if(!expectedRecording.empty() && hasReceipt(store.db(), std::string(expectedRecording))) {
+            result.status=RecoveryStatus::AlreadyPlaced;
+            return result;
         }
         if(recordingRoot.empty() || directory.empty() || directory.filename().empty() ||
            fs::canonical(recordingRoot)!=fs::canonical(directory.parent_path()))
@@ -1053,7 +1061,34 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
             if(!isRecordingDestination(store.db(),target.trackId))
                 throw std::runtime_error("recording track "+std::to_string(target.trackId)+" no longer accepts a take");
         }
-        result.capture=engine::AudioRecordingResult::fromInterrupted(std::move(owned),ownedDirectory,source,stop);
+        if(owned.plan.midi) {
+            for(const auto& mt:owned.plan.midi->tracks) {
+                if(!isRecordingDestination(store.db(),mt.trackId))
+                    throw std::runtime_error("recording track "+std::to_string(mt.trackId)+" no longer accepts a take");
+            }
+        }
+        const bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
+        std::optional<RecoveredMidi> midiRecovered;
+        if(owned.plan.midi) {
+            auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
+            const bool hasEvents = std::any_of(journal.records.begin(), journal.records.end(), [](const auto& rec) {
+                return rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::NoteOn ||
+                       rec.kind == engine::recording_recovery::MidiJournalRecord::Kind::Controller;
+            });
+            if(hasEvents) {
+                midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
+                                              owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}};
+            }
+        }
+        if(hasAudioStart) {
+            result.capture=engine::AudioRecordingResult::fromInterrupted(std::move(owned),ownedDirectory,source,stop);
+            result.midi=std::move(midiRecovered);
+        } else if(midiRecovered) {
+            midiRecovered->ownership = std::move(owned.ownership);
+            result.midi = std::move(midiRecovered);
+        } else {
+            throw std::runtime_error("interrupted take contains no recoverable audio or MIDI");
+        }
         result.status=RecoveryStatus::Ready;
     } catch(const std::exception& failure) {
         result.error=failure.what();
@@ -2268,6 +2303,19 @@ notes::PreparedDiff prepareRecordQuantize(Store& store, std::span<const MidiReco
     return batch;
 }
 
+void RecordingEdit::attachMidiRecovery(std::string recordingId, std::string projectUuid,
+                                       std::filesystem::path directory,
+                                       std::shared_ptr<media::ProjectFileLease> ownership,
+                                       bool recovered) {
+    if (!files_)
+        files_ = std::make_shared<RecordingEdit::Files>();
+    files_->midiRecordingId = std::move(recordingId);
+    files_->midiProjectUuid = std::move(projectUuid);
+    files_->midiDirectory = std::move(directory);
+    files_->midiOwnership = std::move(ownership);
+    files_->midiRecovered = recovered;
+}
+
 CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
     CommitResult refused;
     if(!edit.ok){refused.error=edit.error;return refused;}
@@ -2284,13 +2332,15 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
     auto options=edit.options;const auto previous=options.beforeCommit;const auto hooks=edit.publicationHooks;
     options.beforeCommit=[files,previous,rollback,hooks](SQLite::Database& db,std::int64_t transaction,std::string& error) {
         if(previous && !previous(db,transaction,error))return false;
-        if(!files->source.recordingId().empty()) {
-            if(files->source.recoveryProjectUuid()!=projectUuid(db)) {
+        const auto& receiptId = !files->source.recordingId().empty() ? files->source.recordingId() : files->midiRecordingId;
+        const auto& receiptUuid = !files->source.recordingId().empty() ? files->source.recoveryProjectUuid() : files->midiProjectUuid;
+        if(!receiptId.empty()) {
+            if(receiptUuid!=projectUuid(db)) {
                 error="recording project identity changed";
                 return false;
             }
             SQLite::Statement receipt(db,"INSERT OR IGNORE INTO adi_meta(key,value) VALUES(?,?)");
-            receipt.bind(1,receiptKey(files->source.recordingId()));
+            receipt.bind(1,receiptKey(receiptId));
             receipt.bind(2,std::to_string(transaction));
             if(receipt.exec()!=1) {
                 error="recording is already placed";
@@ -2342,12 +2392,15 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
         return true;
     };
     auto requests=edit.requests;for(auto& request:requests)request.actor=actor;
-    auto result=(edit.groupEnds_.empty() || files->source.recovered())?OpJournal(store).commit(requests,options):
+    const bool recoveredCommit = files->source.recovered() || files->midiRecovered;
+    auto result=(edit.groupEnds_.empty() || recoveredCommit)?OpJournal(store).commit(requests,options):
         OpJournal(store).commitGrouped(requests,edit.groupEnds_,options);
     if(result.ok) {
         rollback->committed=true;
         files->committed=true;
         try{if(!files->stagedTake && !files->keepPrivate)files->source.discard();}catch(...){/* committed assets remain authoritative */}
+        if(!files->midiRecordingId.empty() && !files->midiDirectory.empty())
+            (void)engine::recording_recovery::discardMidiTake(files->midiRecordingId,files->midiDirectory,files->midiOwnership);
     } else if(auto warning=rollback->rollback();!warning.empty()) {
         if(!result.error.empty())result.error+='\n';
         result.error+=warning;

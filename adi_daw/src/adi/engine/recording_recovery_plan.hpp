@@ -20,6 +20,7 @@ struct TakePlan {
     std::vector<RecordingTarget> targets;
     std::optional<AudioRecordingLoop> loop;
     std::vector<media::FileIdentity> identities; // exact target order
+    std::optional<MidiRecoveryPlan> midi; // schema 4 only
 };
 struct OwnedPlan {
     TakePlan plan;
@@ -81,4 +82,60 @@ void writeGaps(const std::filesystem::path& directory, std::string_view recordin
 // changed take identities refuse. Missing start.json is a valid unstarted plan.
 // No WAV repair, deletion, project access or automatic discovery happens here.
 [[nodiscard]] OwnedPlan openInactive(const std::filesystem::path& directory);
+
+// SC-680: append-only MIDI event journal stored in the take's recovery folder
+// (midi.jsonl) so an interrupted MIDI take, alone or beside audio, recovers at
+// launch with the notes, expressions, controllers and loop passes drained
+// before the crash.
+struct MidiOwnedTake {
+    OwnedPlan owned;
+    std::filesystem::path directory;
+};
+struct MidiJournalSpan {
+    std::int64_t capturedStart = 0, capturedEnd = 0;
+    std::vector<std::int64_t> starts, ends;
+};
+struct MidiJournalNote {
+    std::size_t track = 0, pass = 0, index = 0;
+    std::int64_t startTicks = 0, duration = 1;
+    int key = 0, velocity = 1, releaseVelocity = 0, channel = 0;
+    double cents = 0.0;
+};
+struct MidiJournalExpr {
+    std::size_t track = 0, pass = 0, index = 0;
+    std::uint16_t dim = 0;
+    std::int64_t timeTicks = 0;
+    float value = 0.0f;
+};
+struct MidiJournalController {
+    std::size_t track = 0, pass = 0;
+    int channel = 0, controller = 0;
+    std::int64_t timeTicks = 0;
+    double value = 0.0;
+};
+struct MidiJournalRecord {
+    enum class Kind { Span, Wrap, NoteOn, NoteOff, NoteDrop, Expression, Controller };
+    Kind kind = Kind::Span;
+    MidiJournalSpan span;
+    MidiJournalNote note;
+    MidiJournalExpr expr;
+    MidiJournalController cc;
+};
+struct RecoveredMidiJournal {
+    std::vector<MidiJournalRecord> records;
+    bool truncatedTail = false;
+};
+[[nodiscard]] MidiOwnedTake beginMidiTake(const AudioRecordingSpec&,
+                                          const std::filesystem::path& workFolder,
+                                          std::string_view projectUuid);
+std::error_code discardMidiTake(std::string_view recordingId,
+                                const std::filesystem::path& directory,
+                                std::shared_ptr<media::ProjectFileLease>& ownership) noexcept;
+void appendMidiRecords(const std::filesystem::path& directory,
+                       std::string_view recordingId,
+                       std::span<const MidiJournalRecord> records);
+[[nodiscard]] RecoveredMidiJournal readMidiJournal(const std::filesystem::path& directory,
+                                                   std::string_view recordingId);
+[[nodiscard]] bool hasRecoverableMidi(const std::filesystem::path& directory,
+                                      std::string_view recordingId);
 }

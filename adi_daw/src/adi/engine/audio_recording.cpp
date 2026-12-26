@@ -908,6 +908,12 @@ struct AudioInputRecorder::Impl {
 AudioInputRecorder::AudioInputRecorder():impl_(std::make_unique<Impl>()){}
 AudioInputRecorder::~AudioInputRecorder()=default;
 bool AudioInputRecorder::pending()const noexcept{return static_cast<bool>(impl_->job);}
+std::filesystem::path AudioInputRecorder::recoveryDirectory()const{
+    return impl_->job && impl_->job->recovery ? impl_->job->directory : std::filesystem::path{};
+}
+std::string AudioInputRecorder::recoveryId()const{
+    return impl_->job && impl_->job->recovery ? impl_->job->recovery->plan.recordingId : std::string{};
+}
 std::uint64_t AudioInputRecorder::acceptedFrames()const noexcept{return impl_->job?impl_->job->logicalWritten.load(std::memory_order_acquire):0;}
 std::uint64_t AudioInputRecorder::queuedFrames()const noexcept {
     if(!impl_->job)return 0;

@@ -21,6 +21,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/project_backup.hpp"
 #include "adi/recording_commands.hpp"
+#include "adi/scan_process.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/settings/store.hpp"
@@ -13336,6 +13337,193 @@ void automaticDailyVersions(const std::filesystem::path &path) {
               persisted.back().opSeq == closedHead && reopened->view().storeCurrent(reopened->store()),
           "SC-156: closing keeps the last edit and reopening without changes takes no new snapshot");
 }
+int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
+                       const std::filesystem::path &workFolder) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    if (!doc) {
+        std::fprintf(stderr, "crashMidiTakeChild open failed: %s\n", error.c_str());
+        return 2;
+    }
+    doc->enableRecordingRecovery();
+    const bool mixed = mode == "mixed-linear";
+    const bool loop = mode == "midi-loop";
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest req;
+        req.opType = type;
+        req.payload = std::move(payload);
+        return doc->ops().submit(req).ok;
+    };
+    bool ready = set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                 set("track.setMonitorMode", {{"id", 2}, {"mode", 1}});
+    if (mixed)
+        ready = ready && set("track.setArm", {{"id", 4}, {"armed", true}});
+    if (loop) {
+        ready = ready && set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", textproj::kPPQ}});
+    }
+    if (!ready || !doc->synchronise()) {
+        std::fprintf(stderr, "crashMidiTakeChild setup failed\n");
+        return 3;
+    }
+    doc->prepare(48000, 64);
+    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder))) {
+        std::fprintf(stderr, "crashMidiTakeChild startRecording failed: %s\n", doc->error().c_str());
+        return 4;
+    }
+    std::array<float, 64> input{}, left{}, right{};
+    input.fill(0.25f);
+    const float *channels[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = mixed ? channels : nullptr;
+    io.numIn = mixed ? 1 : 0;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    // Released note (key 64) + MPE expression + Mod Wheel CC + still-held note (key 67)
+    (void)doc->session().enqueueMidiInput(96, {0, engine::EventType::NoteOn, 0, 64, 9, 0, 0.75}, 96, 0);
+    (void)doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteExpression, 0,
+                                                static_cast<std::uint16_t>(ExpressionDim::Pressure), 9, 0, 0.6}, 112, 0);
+    (void)doc->session().enqueueMidiInput(120, {0, engine::EventType::Controller, 0, 0, 0, 1, 0.5}, 120, 0);
+    block();
+    (void)doc->session().enqueueMidiInput(160, {0, engine::EventType::NoteOff, 0, 64, 9, 0, 0.4}, 160, 0);
+    (void)doc->session().enqueueMidiInput(176, {0, engine::EventType::NoteOn, 0, 67, 10, 0, 0.85}, 176, 0);
+    block();
+    if (loop) {
+        // Run past 1 beat (24000 samples at 48 kHz / 120 BPM) into pass 2, then play a note on pass 2.
+        while (io.streamTimeSamples < 24128)
+            block();
+        (void)doc->session().enqueueMidiInput(io.streamTimeSamples + 16,
+                                              {0, engine::EventType::NoteOn, 0, 72, 11, 0, 0.9},
+                                              io.streamTimeSamples + 16, 0);
+        block();
+        (void)doc->session().enqueueMidiInput(io.streamTimeSamples + 16,
+                                              {0, engine::EventType::NoteOff, 0, 72, 11, 0, 0.25},
+                                              io.streamTimeSamples + 16, 0);
+        block();
+    } else {
+        for (int b = 0; b < 4; ++b)
+            block();
+    }
+    // Simulate an immediate process crash before Stop: no destructors, no stopRecording().
+    std::_Exit(37);
+}
+
+void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+    namespace fs = std::filesystem;
+    const auto exe = fs::canonical(executable);
+    const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(workFolder))
+            return std::nullopt;
+        const auto root = fs::canonical(workFolder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail) {
+        std::string error;
+        const auto project = dir / (std::string(slug) + ".adi");
+        const auto workFolder = dir / (std::string(slug) + "-work");
+        {
+            auto init = ui::ProjectDocument::open(project, true, {}, error);
+            check(init != nullptr, "SC-680: create project for crash recovery");
+            if (!init)
+                return;
+        }
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", mode, media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "SC-680: recording child crashed mid-take before Stop");
+        if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
+            return;
+        if (corruptTail && fs::is_directory(workFolder)) {
+            for (const auto &entry : fs::directory_iterator(workFolder)) {
+                const auto journal = entry.path() / "midi.jsonl";
+                if (fs::is_regular_file(journal)) {
+                    std::ofstream out(journal, std::ios::app | std::ios::binary);
+                    out << "{\"schema\":1,\"trun";
+                }
+            }
+        }
+        const auto found = findTakeIn(workFolder);
+        const bool hasTrack2 = found && std::ranges::find(found->tracks, std::int64_t{2}) != found->tracks.end();
+        const bool hasTrack4 = !mixed || (found && std::ranges::find(found->tracks, std::int64_t{4}) != found->tracks.end());
+        check(found.has_value() && hasTrack2 && hasTrack4 && !found->projectName.empty() && !found->trackNames.empty(),
+              mixed ? "SC-680: launch discovery finds interrupted mixed audio+MIDI take with both tracks"
+                    : loop ? "SC-680: launch discovery finds interrupted MIDI loop take even with truncated tail"
+                           : "SC-680: launch discovery finds interrupted MIDI-only take");
+        if (!found)
+            return;
+        auto doc = ui::ProjectDocument::open(project, false, {}, error);
+        check(doc != nullptr, "SC-680: reopen project for recovery");
+        if (!doc)
+            return;
+        const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+        const auto undoBefore = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+        check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+              "SC-680: Recover Interrupted Recording runs and settles");
+        const auto landed = doc->takeLanded();
+        const int expectedClips = mixed ? 2 : 1;
+        const int clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+        check(landed && landed->ok && clipsAfter == clipsBefore + expectedClips,
+              mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
+                    : "SC-680: MIDI recovery places the interrupted MIDI clip");
+        // Verify MIDI clip contents: key 64 (released + pressure) + key 67 (held across crash) + CC 1 (+ key 72 for loop).
+        std::int64_t midiClipId = 0;
+        {
+            SQLite::Statement q(doc->store().db(), "SELECT id FROM clips WHERE track_id = 2 AND kind = 'midi' ORDER BY id DESC LIMIT 1");
+            if (q.executeStep())
+                midiClipId = q.getColumn(0).getInt64();
+        }
+        const auto details = midiClipId != 0 ? engine::readClipDetails(doc->store(), midiClipId, true, true) : engine::ClipDetailsRead{};
+        const bool has64 = details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+            return n.key == 64 && n.velocity > 0 && n.durationTicks >= 1;
+        });
+        const bool has67 = details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+            return n.key == 67 && n.velocity > 0 && n.durationTicks >= 1;
+        });
+        const bool has72 = !loop || (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+            return n.key == 72 && n.velocity > 0;
+        }));
+        const bool hasExpr = details.clip && !details.clip->noteExpressions.curves.empty();
+        bool hasCc = false;
+        if (midiClipId != 0) {
+            const auto controls = controllers::readLanes(doc->store(), midiClipId);
+            hasCc = std::ranges::any_of(controls.lanes, [](const auto &lane) {
+                return lane.controller == 1 && !lane.points.empty();
+            });
+        }
+        check(has64 && has67 && has72 && hasExpr && hasCc,
+              loop ? "SC-680: recovered MIDI loop clip keeps notes from both passes, held note, expression and CC"
+                   : "SC-680: recovered MIDI clip keeps released note, held note closed at crash, expression and CC");
+        // One Undo step removes the entire recovered take (both audio & MIDI when mixed).
+        const auto undoAfter = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+        check(undoAfter != undoBefore && doc->ops().undo().ok && doc->synchronise() &&
+                  doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt() == clipsBefore &&
+                  (doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0) == undoBefore,
+              "SC-680: recovered take is one single Undo step");
+        // Never placed twice (even after Undo!).
+        const bool refusedSecond = doc->startTakeRecovery(*found) && doc->settleRecording();
+        const auto secondOutcome = doc->takeLanded();
+        check(!refusedSecond || (secondOutcome && !secondOutcome->ok &&
+                                 secondOutcome->message.find("already") != std::string::npos),
+              "SC-680: recovered MIDI take is never placed twice");
+        check(!findTakeIn(workFolder).has_value(),
+              "SC-680: launch discovery no longer offers an already-recovered MIDI take");
+    };
+    runCase("midi-linear", "sc680-midi-linear", false, false, false);
+    runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
+    runCase("midi-loop", "sc680-midi-loop", false, true, true);
+}
+
 int main(int argc, char **argv) {
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
@@ -13345,6 +13533,15 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 5 && std::string_view(argv[1]) == "--crash-midi-take") {
+        return crashMidiTakeChild(argv[2], media::pathFromUtf8(argv[3]), media::pathFromUtf8(argv[4]));
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--midi-recovery-only") {
+        test::TempDirectory dir("ui_document", "midi-recovery");
+        midiCrashRecovery(dir.path(), media::pathFromUtf8(argv[0]));
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--sc170-compaction-only") {
         test::TempDirectory dir("ui_document", "sc170-compaction");
         historyFileCompactionRespectsTransportAndClose(dir.path() / "sc170.adi");
@@ -14856,6 +15053,7 @@ int main(int argc, char **argv) {
     slowProjectOpen(temp.path());
     backgroundWorkersOpenReadOnly(temp.path());
     manyDeviceTickSpeed(temp.path());
+    midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
