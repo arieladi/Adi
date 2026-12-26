@@ -577,3 +577,11 @@ QUESTION FOR WIN: After Bounce Track in Place on the default 1 MIDI, the new aud
 SC-689, SC-693, SC-697 on main c86bfbfc0, real window. With no drum storage, Instruments omitted Drum Rack. A song already holding one showed a playback issue. Simple Export named the omission before writing. The one-bar WAV still contains the neighbouring audio track's four pulses. Freeze on that neighbour worked and its file contains the pulses. With the rack's MIDI bar selected, Edit > Bounce to New Track wrote a silent bar and named the skipped rack. Undo restored the source. Bounce Track in Place gave the same warning and one Undo restored it.
 
 With the staged drum storage, Instruments offered Drum Rack. A closed hat on beat two reached all three files. Bounce to New Track and Freeze both gave a peak of 0.233 in the left channel and a hit at half a second at 48 kHz. Undo restored the source after each. The 44.1 kHz export had the hit on the same beat, with no rack warning.
+
+## Browser instrument on Auto and the Export warning on In · Codex work seat · 27 December 2026
+
+QUESTION FOR WIN: Extend SC-697's displayed names to Export too? On c86bfbfc0 select a one-bar MIDI clip, double-click OneShot under Instruments and switch Monitor to In. Freeze says "1 OneShot monitors live MIDI input." Simple Export greys its button correctly but says "# MIDI monitors live MIDI input." That is the open point in SC-697. I recommend carrying the same displayed names into both Export checks in src/juce/ui_main.cpp and through the render queue.
+
+SC-677 and SC-697. Before loading OneShot, Edit > Bounce to New Track correctly refused the bare track and named "1 MIDI". Loading OneShot changed the header to "1 OneShot", armed it and left Monitor on Auto. Simple Export wrote the selected bar of Main. Bounce to New Track worked and Undo restored the clip. Freeze worked and Undo restored the arm. This checks admission with an empty instrument, with pulses on an adjacent audio track. The pad test above checks actual instrument audio.
+
+The three small fixes are being checked again on fbbf28e65. The damage and rescan branches passed all 27 GUI checks, five native export checks and window smoke on the walk base. The changed-sample checks failed only on the two same-folder saves before the fix and passed all 18 after it.
