@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc684-history-jump-freeze` at `00b290363` (`SC-684`)
+
+- **Branch:** `gemini/sc684-history-jump-freeze` at `00b290363` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** Single-step Undo/Redo, Unfreeze, Delete Track, and Cut on a frozen track were guarded against modifying frozen tracks while playing, but multi-step Undo History jumps (`restore(txnId)`, `restoreHistoryHead`, `revertSnapshot`, and `reopenAtStoredHistory`) bypassed the check so the project moved while the engine kept playing the old frozen tracks.
+- **Fix:**
+  - Added `OpSubmitter::prepareProjectHistoryJump` (`op_submitter.hpp`) guarding `restoreHistoryHead`, `revertSnapshot`, and `restore(txnId)` (both root jumps and step jumps).
+  - Implemented `ProjectDocument::freezeHistoryJumpAllowed` (`project_document.hpp`, `project_document.cpp`): while `playbackHoldsFreeze()`, resolves the destination head (or snapshot head), walks current-head and target-head ancestor paths to their LCA, and refuses with `"Stop playback first."` if any undone/redone step along either path freezes, unfreezes, or deletes/restores a frozen track (or on `reopenAtStoredHistory`). Non-frozen multi-step jumps remain allowed while playing. Updated `SANITY-CHECK.md` (`SC-684`).
+- **Tests (fail before):** Added 5 multi-step Undo History jump scenarios in `trackRenderLifecycle` (`test_ui_document.cpp`, `--track-render-only`): step restore across freeze/unfreeze, snapshot revert across freeze, opening restore across freeze, and kept-redo jump across freeze — plus a positive non-frozen multi-step jump while playing and post-Stop jump. Before fix: **`5` failures** in `--track-render-only`; after fix: `--track-render-only` **PASS**, full `adi_ui_document_tests` **`2,172/2,172` PASS**.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `2/2` `-Wshadow -Werror` CLEAN (`project_document.cpp`, `test_ui_document.cpp`).
+- **For win:** ready: `gemini/sc684-history-jump-freeze` at `00b290363` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc358-phase-nudge` at `f0830f514` (`SC-358`)
 
 - **Branch:** `gemini/sc358-phase-nudge` at `f0830f514` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
