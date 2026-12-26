@@ -4,6 +4,27 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Landing 29 ready: `gemini/landing-29` at `bc0d98cd0`
+
+- **Branch:** `gemini/landing-29` at `bc0d98cd0` (from `origin/main` `c86bfbfc08`, merges only, 0 conflicts, pushed; no PR opened).
+- **SC-170 power-loss audit (`a52e09c71` on `gemini/sc170-compact-project-file`):**
+  - Audited `reclaimDatabasePages()` for power loss mid-packing: in WAL mode under `PRAGMA synchronous = NORMAL`, SQLite fsyncs the WAL before checkpointing and fsyncs the main database before truncating the WAL, and in `DELETE` mode `PRAGMA synchronous = EXTRA` writes and fsyncs the rollback journal before touching the main database. To eliminate any unsynced window across the full-file rewrite and WAL truncation, `reclaimDatabasePages()` now raises `PRAGMA synchronous = FULL` via an RAII `PragmaGuard` around `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` (restoring the prior setting on exit).
+  - Added `projectFileSurvivesKillDuringCompaction` (`adi_daw/tests/test_history_stored.cpp`), which spawns a real child process and arms `sqlite3_progress_handler` -> `std::_Exit(99)` via `sqlite3_trace_v2` when SQLite enters `"VACUUM"`, killing the child across early, mid, and late VM step offsets (`10`, `250`, `1000`) in both `WAL` and `DELETE` journal modes (6 kill cases). All 6 reopen cleanly with `Store::open`, pass `PRAGMA integrity_check == "ok"` and `PRAGMA foreign_key_check`, retain the exact active `plugin_state` hash, blob size, and `History::head()`, support Undo/Redo, restore `PRAGMA synchronous = 1`, and finish compacting cleanly (`freelist_count == 0`, >50% smaller on disk).
+- **What is in (`bc0d98cd0`):**
+  1. `gemini/sc624-unavailable-monitor-out` (`aa106433c`, `SC-624`, merge `3d24b67fb`): Repaints the Master strip's Main Out and Cue Out choosers without a song edit whenever Output Config disables or re-enables a stored pair such as `1/2`, using a zero-allocation display-state hash.
+  2. `gemini/sc406-mpe-input-zone` (`32e3b90cb`, `SC-406`, merge `aacbede27`): Adds MPE Upper Zone, dual-zone tracking, configurable per-port MPE zones, and lock-free MPE 1.0 Configuration Message (RPN `00 06`) and Pitch Bend Sensitivity (RPN `00 00`) handling to MIDI input.
+  3. `gemini/sc08-midi-music-settings` (`5b6e42e38`, `SC-08`, merge `03677cb2c`): Enables Chase MIDI Notes, MIDI port Remote, Middle C (`C3`/`C4`), Pitch naming (`english`/`german`/`solfege`), and Maximum browser results in Settings and wires them live into the Note Editor and Browser search.
+  4. `gemini/sc170-compact-project-file` (`a52e09c71`, `SC-170` / `DF-E143`, merge `eb57c8ccb`): Compacts freed SQLite pages under `PRAGMA synchronous = FULL` and truncates the WAL after history pruning without blocking concurrent WAL readers, keeping the open `.adi` file bounded across 200 preset changes and proven crash-safe when killed mid-`VACUUM` in WAL and DELETE modes.
+  5. `gemini/sc293-multiband-sidechain` (`27c7e6be9`, `SC-293`, merge `bc0d98cd0`): Enables the stereo external sidechain input on Multiband Dynamics and proves live key ducking, Sidechain Listen, Undo/Redo routing, and the on-device Sidechain Input chooser across track renames, renumbering, deletes, Undo, and Redo.
+- **Verified on `bc0d98cd0` (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):**
+  - `6/6` validators PASS (`658` SC rows, `0` duplicates).
+  - `13/13` core & window suites PASS (`PD=ON`): `adi_history_stored_tests` **130/130**, `adi_history_tests` **188/188**, `adi_ops_tests` **157/157**, `adi_project_files_tests` **239/239**, `adi_mpe_tests` **96/96**, `adi_midi_capture_input_tests` **25/25**, `adi_session_tests` **424/424**, `adi_builtin_devices_tests` **822/822**, `adi_device_key_routes_tests` **230/230**, `adi_ui_window_state_tests` **241/241**, `adi_ui_mix_functions_tests` **354/354** (Xvfb), full `adi_ui_document_tests` **2,157/2,157**, full `adi_ui_shell_tests` **12,045/12,045** (`ADI_HOME` + Xvfb, including all zero-allocation steady-frame checks).
+  - `adi_app` built cleanly.
+  - `5/5` `-DADI_WITH_PD=0` syntax checks CLEAN (`builtin_host.cpp`, `test_builtin_devices.cpp`, `test_device_key_routes.cpp`, `test_ui_mix_functions.cpp`, `test_ui_document.cpp`).
+- **For win:** landing 29 ready at `bc0d98cd0` (`gemini/landing-29` pushed to origin, no PR opened).
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc293-multiband-sidechain` at `27c7e6be9` (`SC-293`)
 
 - **Branch:** `gemini/sc293-multiband-sidechain` at `27c7e6be9` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
