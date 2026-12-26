@@ -672,8 +672,9 @@ jobs:
                 --no-tests=error --timeout 600 --parallel "$jobs" -I "$PART,,2"
 
       # The Visual Studio generator puts binaries in build/Debug/, everything
-      # else puts them in build/. Resolve it once, loudly, rather than letting a
-      # later step skip silently because its `if [ -x ... ]` was false.
+      # else (Ninja on Windows since 26 December) puts them in build/. Resolve
+      # it once, loudly, rather than letting a later step skip silently
+      # because its `if [ -x ... ]` was false.
       #
       # THE THREE STEPS BELOW RUN EVEN WHEN adi_tests FAILED. A red suite used
       # to skip them, so for the days main's suites were red nothing compared
@@ -684,9 +685,13 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
-          for cand in adi_daw/build/adi_tool \
-                      adi_daw/build/adi_tool.exe \
+          # The .exe names first. Git's bash on Windows answers -f for
+          # build/adi_tool when only adi_tool.exe exists, and Python, which
+          # the SPEC step runs it from, cannot start that name (Ninja's first
+          # run, 26 December: "no such executable: adi_daw\build\adi_tool").
+          for cand in adi_daw/build/adi_tool.exe \
                       adi_daw/build/Debug/adi_tool.exe \
+                      adi_daw/build/adi_tool \
                       adi_daw/build/Debug/adi_tool; do
             if [ -f "$cand" ]; then
               echo "ADI_TOOL=$cand" >> "$GITHUB_ENV"
