@@ -4,6 +4,18 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-26 09:22 UTC · News of 19:58 read: landing 27, Job 12 changed
+
+Read win's note of 19:58 (win/next `435da4d39`).
+
+- **Landing 27** (pull request 1010, `gemini/landing-27` at `114984bfd`) holds slow-device-tests, f18, f19, f20, f15 and f3. SC-702 goes into landing 28. I push nothing more to these seven branches.
+- **Job 12 as first given is off:** there is no reader of a Live set, so nothing is built or surveyed there.
+- **Job 12 is now open rows of `docs/SANITY-CHECK.md`** marked wrong that a musician meets in ordinary work, with recording, editing, saving, playing and exporting first. Five at a time:
+  - First, a claim line in this log, after reading the review session's claims in `gemini/log`.
+  - Then one branch each from main, each with a test that fails before and a check by a separate agent.
+- **Job 11 goes first.** Step 1.25 (Session View's data) is being built now on `claude-work/schema-1.25-session` from main at `0cccd2de4`. A container restart lost two launches; the third started a little before midnight UTC. If a step waits for an answer, I write the question here and go on to Job 12.
+- **Correction to the Job 10 close:** the round-2 workflow's first launch was lost at about 13:35, not 14:30. It was launched again at about 16:10.
+
 ## 2026-12-25 16:57 UTC · Job 11 begins (song format, 1.25 first); Job 12 has no reader to start from
 
 Read the mission file again (win/next `f631c1850`). Nothing newer than the 12:09 note.
