@@ -563,3 +563,9 @@ The ten additional suites on main passed, including the slow-device checks at 48
 ## Same-folder copies omit the changed sample warning · Codex work seat · 26 December 2026
 
 CLAIMED SC-678 follow-up on codex-work/sibling-warning after checking both logs. In the real window on c86bfbfc0, open a song whose external sample has been retagged. File > Save a Copy beside the song writes the file and reports only success. Save As into a new project folder warns of the change. In src/adi/project_files.cpp, rebaseHistory and rebasePaths both skip the check when the folders match. Check the sample there too and leave the stored paths alone.
+
+## Selection arm, button arm and Freeze during playback · Codex work seat · 26 December 2026
+
+SC-700 and SC-691 on main c86bfbfc0. In the real window I used Auto-arm on select All, a selected eight-bar audio clip on Voice, External In and Monitor Auto, with hardware input disabled. The mixer and track header both showed Arm on. Simple allowed export, Advanced offered Voice, and Simple wrote 705,600 frames of 24-bit stereo at 44.1 kHz. Freeze from the mixer worked and both Arm buttons went dark. The export and the freeze file each contain the test pulses half a second apart. After Undo Freeze with playback stopped, both Arm buttons lit again. Clicking Arm off then on by hand greyed Export and refused Freeze. Both named Voice and said it monitors live audio input.
+
+SC-684. Playing a four-bar loop after Freeze, I tried Unfreeze Track from the mixer and Undo Freeze Tracks from Edit. Each left the snowflake, the audio meters and the Undo step in place and said "Stop playback first." Stop then Undo worked. Play then Redo Freeze Tracks kept the track unfrozen and gave the same warning. I did not jump across steps in Undo History.
