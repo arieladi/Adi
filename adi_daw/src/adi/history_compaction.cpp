@@ -12,6 +12,7 @@
 #include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
+#include <filesystem>
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -343,7 +344,7 @@ UndoCompactionResult tryCompactUndo(Store& store) {
 }
 
 void reclaimDatabasePages(Store &store) noexcept {
-    if (store.readOnly() || store.schemaMinor() > kSchemaMinor)
+    if (store.readOnly() || store.schemaMinor() > kSchemaMinor || store.transportActive())
         return;
     try {
         auto &db = store.db();
@@ -354,9 +355,19 @@ void reclaimDatabasePages(Store &store) noexcept {
         const auto freelistCount = db.execAndGet("PRAGMA freelist_count").getInt64();
         if (pageSize <= 0 || pageCount <= 0)
             return;
+        // SC-170: rewrite the whole file only when reclaiming space is worth the I/O:
+        // at least a quarter of the file AND at least 4 MiB of free pages.
+        constexpr std::int64_t kMinVacuumFreeBytes = 4 * 1024 * 1024;
         const auto freeBytes = freelistCount * pageSize;
-        const bool needVacuum = freeBytes >= 256 * 1024 ||
-                                (freelistCount >= 16 && freelistCount * 2 >= pageCount);
+        const bool worthVacuum = freelistCount > 0 && freeBytes >= kMinVacuumFreeBytes &&
+                                 freelistCount * 4 >= pageCount;
+        std::error_code sizeEc;
+        const auto diskBytes =
+            !store.path().empty() ? static_cast<std::int64_t>(std::filesystem::file_size(store.path(), sizeEc)) : 0;
+        const bool pendingWalShrink = !worthVacuum && !sizeEc &&
+                                      diskBytes >= pageCount * pageSize + kMinVacuumFreeBytes;
+        if (!worthVacuum && !pendingWalShrink)
+            return;
         const int savedTimeout = db.execAndGet("PRAGMA busy_timeout").getInt();
         const int savedSync = db.execAndGet("PRAGMA synchronous").getInt();
         // Keep full durability (fsync) across VACUUM and WAL truncation so a power loss
@@ -381,7 +392,7 @@ void reclaimDatabasePages(Store &store) noexcept {
         if (savedSync < 2)
             db.exec("PRAGMA synchronous = FULL");
         db.setBusyTimeout(0);
-        if (needVacuum) {
+        if (worthVacuum) {
             // hardenProjectDatabase() sets SQLITE_LIMIT_ATTACHED to 0; SQLite's VACUUM
             // requires 1 temporary attach slot for its internal scratch database.
             auto *handle = db.getHandle();

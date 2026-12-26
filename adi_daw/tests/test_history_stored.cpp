@@ -917,8 +917,8 @@ void projectFileCompactsAfterPresetChurn() {
         const auto fileBytes = std::filesystem::file_size(p.store->path());
         const auto totalBytes = diskFootprint(p.store->path());
         const auto freelist = p.store->db().execAndGet("PRAGMA freelist_count").getInt64();
-        check(fileBytes < 1000000 && totalBytes < 1200000,
-              "SC-170: 200 preset changes of 32 kB keep the project file bounded on disk (file=" +
+        check(fileBytes < 1000000 && totalBytes < 6000000,
+              "SC-170: 200 preset changes of 32 kB keep the project file bounded on disk via page reuse (file=" +
                   std::to_string(fileBytes) + ", total=" + std::to_string(totalBytes) +
                   ", freelist=" + std::to_string(freelist) + ")");
         check(p.store->db().execAndGet("PRAGMA integrity_check").getString() == "ok" && songState(p) &&
@@ -926,20 +926,20 @@ void projectFileCompactsAfterPresetChurn() {
               "SC-170: project stays intact and undoable after 200 preset changes");
     }
 
-    // (2) Growing to ~2 MB, then lowering the cap or running deferred compactUndo() shrinks the open file.
+    // (2) Growing past 8 MB, then lowering the cap while stopped (>= 25% and >= 4 MiB free) shrinks the open file.
     {
         Project p;
         device(p);
         History h(*p.store);
         p.store->deferHistoryCompaction(true);
         UndoRetentionPolicy generous;
-        generous.maxBytes = 10000000;
+        generous.maxBytes = 20000000;
         require(h.setUndoRetentionPolicy(generous).ok, "SC-170 shrink: generous cap");
-        for (int preset = 0; preset < 60; ++preset)
-            changePreset(p, preset, 32768);
+        for (int preset = 0; preset < 18; ++preset)
+            changePreset(p, preset, 512 * 1024);
         (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
         const auto beforeSize = std::filesystem::file_size(p.store->path());
-        require(beforeSize > 1800000, "SC-170 shrink: file grew past 1.8 MB before compaction");
+        require(beforeSize > 8000000, "SC-170 shrink: file grew past 8 MB before compaction");
 
         UndoRetentionPolicy tight;
         tight.maxBytes = 100000;
@@ -964,20 +964,20 @@ void projectFileCompactsAfterPresetChurn() {
               "SC-170: compacted project reopens cleanly from disk");
     }
 
-    // (3) Concurrent reader holding a WAL snapshot: compactUndo() still succeeds without failing or stalling,
-    // and shrinks the file once the reader releases its snapshot.
+    // (3) Concurrent reader holding a WAL snapshot: lowering the cap still prunes without failing or stalling,
+    // and closing the song (or re-applying the limit once the reader finishes) shrinks the file.
     {
         Project p;
         device(p);
         History h(*p.store);
         UndoRetentionPolicy generous;
-        generous.maxBytes = 10000000;
+        generous.maxBytes = 20000000;
         require(h.setUndoRetentionPolicy(generous).ok, "SC-170 reader: generous cap");
-        for (int preset = 0; preset < 50; ++preset)
-            changePreset(p, preset, 32768);
+        for (int preset = 0; preset < 18; ++preset)
+            changePreset(p, preset, 512 * 1024);
         (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
         const auto beforeSize = std::filesystem::file_size(p.store->path());
-        require(beforeSize > 1400000, "SC-170 reader: file grew past 1.4 MB");
+        require(beforeSize > 8000000, "SC-170 reader: file grew past 8 MB");
 
         SQLite::Database reader(p.store->path().string(), SQLite::OPEN_READONLY);
         reader.exec("BEGIN DEFERRED");
@@ -990,11 +990,11 @@ void projectFileCompactsAfterPresetChurn() {
               "SC-170: compaction still prunes and succeeds while a concurrent reader holds a snapshot");
 
         reader.exec("COMMIT");
-        const auto afterRelease = h.compactUndo();
+        const auto afterRelease = h.setUndoRetentionPolicy(tight);
         const auto afterSize = std::filesystem::file_size(p.store->path());
         const auto freelist = p.store->db().execAndGet("PRAGMA freelist_count").getInt64();
         check(afterRelease.ok && afterSize < beforeSize / 2 && freelist == 0,
-              "SC-170: next compactUndo() reclaims the freed pages once the reader finishes (before=" +
+              "SC-170: re-applying limit once reader finishes reclaims freed pages (before=" +
                   std::to_string(beforeSize) + ", after=" + std::to_string(afterSize) +
                   ", freelist=" + std::to_string(freelist) + ")");
     }
@@ -1070,6 +1070,243 @@ int spawnCrashChild(const char *selfPath, const std::filesystem::path &dbPath, i
 #endif
 }
 
+
+void projectFileCompactionPolicyAndReuse() {
+    const auto device = [](Project &p) {
+        p.store->db().exec(
+            "INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main'),(10,'audio','Sampler'); INSERT "
+            "INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','history.sampler','Sampler','instrument'); "
+            "INSERT INTO device_chains(id,track_id) VALUES(10,10); INSERT "
+            "INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,10,0,1,'Sampler')");
+    };
+    const auto makeBlob = [](int preset, std::size_t size) {
+        std::vector<std::uint8_t> bytes(size);
+        std::uint64_t x = static_cast<std::uint64_t>(preset + 1) * std::uint64_t{0x9e3779b97f4a7c15ULL};
+        for (std::size_t i = 0; i < size; i += 8) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            const std::uint64_t v = x * std::uint64_t{0x2545f4914f6cdd1dULL};
+            const std::size_t n = std::min<std::size_t>(8, size - i);
+            std::memcpy(bytes.data() + i, &v, n);
+        }
+        return bytes;
+    };
+    const auto changePreset = [&](Project &p, int preset, std::size_t size) {
+        p.commit("device.loadState",
+                 {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, makeBlob(preset, size))}, {"hint", "preset"}});
+    };
+    const auto countVacuums = [](Store &store, int &counter) {
+        sqlite3_trace_v2(
+            store.db().getHandle(), SQLITE_TRACE_STMT,
+            [](unsigned, void *ctx, void *, void *x) -> int {
+                if (x && std::strcmp(static_cast<const char *>(x), "VACUUM") == 0)
+                    ++(*static_cast<int *>(ctx));
+                return 0;
+            },
+            &counter);
+    };
+
+    // Rule A1: >= 25% free but < 4 MiB free -> never rewrites the file (neither on cap change nor on close).
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 10000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 rule A1: generous cap");
+        for (int i = 0; i < 60; ++i)
+            changePreset(p, i, 32768);
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        int vacuums = 0;
+        countVacuums(*p.store, vacuums);
+        UndoRetentionPolicy tight;
+        tight.maxBytes = 100000;
+        const auto r = h.setUndoRetentionPolicy(tight);
+        const int vacuumsAfterCap = vacuums;
+        p.store.reset();
+        check(r.ok && vacuumsAfterCap == 0 && vacuums == 0,
+              "SC-170 rule A1: >=25% free but <4 MiB free does not VACUUM on cap change or close (cap=" +
+                  std::to_string(vacuumsAfterCap) + ", close=" + std::to_string(vacuums) + ")");
+    }
+
+    // Rule A2: >= 4 MiB free but < 25% of the file -> never rewrites the file (neither on cap change nor on close).
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 50000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 rule A2: generous cap");
+        for (int i = 0; i < 64; ++i)
+            changePreset(p, 1000 + i, 512 * 1024);
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        int vacuums = 0;
+        countVacuums(*p.store, vacuums);
+        UndoRetentionPolicy slightlyLower;
+        slightlyLower.maxBytes = 29000000; // 90% low-water = 26.1 MB -> frees ~7.4 MiB (>= 4 MiB) out of ~33.5 MiB (~22% < 25%)
+        const auto r = h.setUndoRetentionPolicy(slightlyLower);
+        const auto freelistBytes = p.store->db().execAndGet("PRAGMA freelist_count").getInt64() *
+                                   p.store->db().execAndGet("PRAGMA page_size").getInt64();
+        const auto totalBytes = p.store->db().execAndGet("PRAGMA page_count").getInt64() *
+                                p.store->db().execAndGet("PRAGMA page_size").getInt64();
+        const int vacuumsAfterCap = vacuums;
+        p.store.reset();
+        check(r.ok && freelistBytes >= 4 * 1024 * 1024 && freelistBytes * 4 < totalBytes &&
+                  vacuumsAfterCap == 0 && vacuums == 0,
+              "SC-170 rule A2: >=4 MiB free but <25% of file does not VACUUM (free=" +
+                  std::to_string(freelistBytes) + ", total=" + std::to_string(totalBytes) +
+                  ", cap=" + std::to_string(vacuumsAfterCap) + ", close=" + std::to_string(vacuums) + ")");
+    }
+
+    // Rule B1 & B2: never VACUUM inside an edit (OpJournal::commit) or quiet History::compactUndo(),
+    // even when > 4 MiB and > 25% of the file are freed.
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 20000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 rule B1: generous cap");
+        for (int i = 0; i < 18; ++i)
+            changePreset(p, 2000 + i, 512 * 1024);
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        // Lower stored cap directly so the next edit itself trims ~9 MiB (> 4 MiB & > 25%) inside commit().
+        p.store->db().exec("UPDATE adi_meta SET value='200000' WHERE key='history.undo.max_bytes'");
+        int vacuums = 0;
+        countVacuums(*p.store, vacuums);
+        changePreset(p, 2099, 512 * 1024);
+        check(vacuums == 0 && rows(*p.store, "state_blobs") <= 5,
+              "SC-170 rule B1: OpJournal::commit never runs VACUUM even when freeing >4 MiB and >25% (vacuums=" +
+                  std::to_string(vacuums) + ")");
+    }
+    {
+        Project p;
+        device(p);
+        p.store->deferHistoryCompaction(true);
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 20000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 rule B2: generous cap");
+        for (int i = 0; i < 18; ++i)
+            changePreset(p, 3000 + i, 512 * 1024);
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        p.store->db().exec("UPDATE adi_meta SET value='200000' WHERE key='history.undo.max_bytes'");
+        int vacuums = 0;
+        countVacuums(*p.store, vacuums);
+        const auto qr = h.compactUndo();
+        check(qr.ok && vacuums == 0 && rows(*p.store, "state_blobs") <= 5,
+              "SC-170 rule B2: quiet History::compactUndo never runs VACUUM even when freeing >4 MiB and >25% (vacuums=" +
+                  std::to_string(vacuums) + ")");
+    }
+
+    // Rule B3: 500 edits at the limit with 0 VACUUMs — SQLite page reuse keeps the file bounded.
+    // Using a 3 MB cap with 32 KiB edits means each 10% low-water trim frees ~300 KiB (>= 256 KiB),
+    // which used to trigger dozens of whole-file VACUUMs; with SQLite page reuse, 0 VACUUMs run
+    // across 500 edits (~16 MB written) and the file size stays flat near the 3 MB cap.
+    {
+        Project p;
+        device(p);
+        p.store->deferHistoryCompaction(true);
+        History h(*p.store);
+        UndoRetentionPolicy cap;
+        cap.maxBytes = 3000000;
+        require(h.setUndoRetentionPolicy(cap).ok, "SC-170 rule B3: set 3 MB cap");
+        int vacuums = 0;
+        countVacuums(*p.store, vacuums);
+        std::uint64_t sizeAt120 = 0;
+        for (int i = 0; i < 500; ++i) {
+            changePreset(p, 4000 + i, 32768);
+            require(h.compactUndo().ok, "SC-170 rule B3: compactUndo");
+            if (i == 119) {
+                (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                sizeAt120 = std::filesystem::file_size(p.store->path());
+            }
+        }
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        const auto sizeAt500 = std::filesystem::file_size(p.store->path());
+        check(vacuums == 0 && sizeAt500 < 5000000 && sizeAt500 <= sizeAt120 + 512 * 1024,
+              "SC-170 rule B3: 500 edits at the limit run 0 VACUUMs and SQLite page reuse keeps file bounded (vacuums=" +
+                  std::to_string(vacuums) + ", at120=" + std::to_string(sizeAt120) +
+                  ", at500=" + std::to_string(sizeAt500) + ")");
+        check(p.store->db().execAndGet("PRAGMA integrity_check").getString() == "ok" && h.undo().ok,
+              "SC-170 rule B3: project remains intact and undoable after 500 edits at the limit");
+    }
+
+    // Rule C: closing the song (Store::close / ~Store) compacts when >= 25% and >= 4 MiB are free,
+    // both in local WAL mode and in DELETE journal mode.
+    for (const bool deleteMode : {false, true}) {
+        Project p;
+        device(p);
+        if (deleteMode)
+            p.store->db().exec("PRAGMA journal_mode = DELETE");
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 20000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 rule C: generous cap");
+        for (int i = 0; i < 18; ++i)
+            changePreset(p, (deleteMode ? 6000 : 5000) + i, 512 * 1024);
+        if (!deleteMode)
+            (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        const auto beforeSize = std::filesystem::file_size(p.store->path());
+        require(beforeSize > 8000000, "SC-170 rule C: song grew past 8 MB");
+        // Prune rows via quiet compactUndo() (0 VACUUMs), leaving ~9 MiB of free pages waiting for close.
+        p.store->db().exec("UPDATE adi_meta SET value='200000' WHERE key='history.undo.max_bytes'");
+        int totalVacuums = 0;
+        countVacuums(*p.store, totalVacuums);
+        require(h.compactUndo().ok, "SC-170 rule C: quiet prune before close");
+        const int openVacuums = totalVacuums;
+        const auto beforeClose = std::filesystem::file_size(p.store->path());
+        const auto dbPath = p.store->path();
+        p.store.reset();
+        const int closeVacuums = totalVacuums - openVacuums;
+        const auto afterClose = std::filesystem::file_size(dbPath);
+        StoreError openErr{};
+        auto reopened = Store::open(dbPath, openErr);
+        const auto freelist = reopened ? reopened->db().execAndGet("PRAGMA freelist_count").getInt64() : -1;
+        check(reopened != nullptr && openVacuums == 0 && closeVacuums == 1 && beforeClose > 8000000 &&
+                  afterClose < beforeSize / 2 && freelist == 0 &&
+                  reopened->db().execAndGet("PRAGMA integrity_check").getString() == "ok" &&
+                  History(*reopened).undo().ok,
+              std::string("SC-170 rule C (") + (deleteMode ? "DELETE" : "WAL") +
+                  "): closing song compacts >=25% & >=4 MiB free pages (openVac=" + std::to_string(openVacuums) +
+                  ", closeVac=" + std::to_string(closeVacuums) +
+                  ", beforeClose=" + std::to_string(beforeClose) +
+                  ", afterClose=" + std::to_string(afterClose) + ", freelist=" + std::to_string(freelist) + ")");
+    }
+
+    // Rule D1: Store::setTransportActive(true) suppresses VACUUM on setUndoRetentionPolicy,
+    // then clearing it and closing compacts the file cleanly.
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 20000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 rule D1: generous cap");
+        for (int i = 0; i < 18; ++i)
+            changePreset(p, 7000 + i, 512 * 1024);
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        const auto beforeSize = std::filesystem::file_size(p.store->path());
+        int vacuums = 0;
+        countVacuums(*p.store, vacuums);
+        p.store->setTransportActive(true);
+        UndoRetentionPolicy tight;
+        tight.maxBytes = 200000;
+        const auto whileActive = h.setUndoRetentionPolicy(tight);
+        check(whileActive.ok && rows(*p.store, "state_blobs") <= 5 && vacuums == 0,
+              "SC-170 rule D1: transportActive suppresses VACUUM during setUndoRetentionPolicy (vacuums=" +
+                  std::to_string(vacuums) + ")");
+        p.store->setTransportActive(false);
+        const auto dbPath = p.store->path();
+        p.store.reset();
+        const auto afterClose = std::filesystem::file_size(dbPath);
+        check(afterClose < beforeSize / 2,
+              "SC-170 rule D1: clearing transportActive and closing compacts cleanly (before=" +
+                  std::to_string(beforeSize) + ", after=" + std::to_string(afterClose) + ")");
+    }
+}
+
 void projectFileSurvivesKillDuringCompaction(const char *selfPath) {
     const auto makeBlob = [](int preset, std::size_t size) {
         std::vector<std::uint8_t> bytes(size);
@@ -1097,14 +1334,14 @@ void projectFileSurvivesKillDuringCompaction(const char *selfPath) {
             "INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,10,0,1,'Sampler')");
         History h(*p.store);
         UndoRetentionPolicy generous;
-        generous.maxBytes = 10000000;
+        generous.maxBytes = 20000000;
         require(h.setUndoRetentionPolicy(generous).ok, "SC-170 kill: generous cap");
-        for (int preset = 0; preset < 50; ++preset)
+        for (int preset = 0; preset < 16; ++preset)
             p.commit("device.loadState",
-                     {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, makeBlob(preset, 32768))}, {"hint", "preset"}});
+                     {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, makeBlob(preset, 512 * 1024))}, {"hint", "preset"}});
         (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
         const auto beforeSize = std::filesystem::file_size(p.store->path());
-        require(beforeSize > 1400000, "SC-170 kill: grew past 1.4 MB");
+        require(beforeSize > 7000000, "SC-170 kill: grew past 7 MB");
 
         const auto expectedHash =
             p.store->db().execAndGet("SELECT state_hash FROM plugin_state WHERE device_id=1 AND stream_role='chunk'").getString();
@@ -1138,7 +1375,9 @@ void projectFileSurvivesKillDuringCompaction(const char *selfPath) {
         History rh(*reopened);
         check(rh.undo().ok && songStateOk(*reopened) && rh.redo().ok && songStateOk(*reopened),
               std::string("SC-170 kill (") + label + "): Undo and Redo still work after mid-pack kill");
-        const auto finish = rh.compactUndo();
+        UndoRetentionPolicy tightFinish;
+        tightFinish.maxBytes = 100000;
+        const auto finish = rh.setUndoRetentionPolicy(tightFinish);
         const auto afterSize = std::filesystem::file_size(dbPath);
         const auto freelistAfter = reopened->db().execAndGet("PRAGMA freelist_count").getInt64();
         const auto syncAfter = reopened->db().execAndGet("PRAGMA synchronous").getInt();
@@ -1175,6 +1414,7 @@ int main(int argc, char **argv) {
         pluginStatesLeaveWithTheirSteps();
         storedStatesHoldOnlyTheirOwnPluginStates();
         projectFileCompactsAfterPresetChurn();
+        projectFileCompactionPolicyAndReuse();
         projectFileSurvivesKillDuringCompaction(argc > 0 ? argv[0] : "");
         archivedMedia();
         incompleteAnchor();

@@ -795,6 +795,9 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
+    store_->setTransportActiveCheck([this] {
+        return mailbox_.playing() || mailbox_.desiredPlaying() || recording_ || landing_;
+    });
     if (!store_->readOnly()) rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
@@ -955,6 +958,7 @@ bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
 } // namespace
 
 ProjectDocument::~ProjectDocument() {
+    if (store_) store_->setTransportActiveCheck({});
     parameterOps_.setNativeAutomation({});
     stopTrackRender();
     endExport();

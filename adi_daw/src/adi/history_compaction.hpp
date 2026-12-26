@@ -38,6 +38,9 @@ UndoCompactionResult compactUndo(Store &, const UndoRetentionPolicy &);
 UndoCompactionResult tryCompactUndo(Store &);
 // SC-170 (DF-E143): reclaim freed database pages and truncate WAL after compaction commits.
 // Must be called outside a transaction; best-effort and never blocks on concurrent readers.
+// SC-170: rewrites the .adi file with VACUUM only when stopped (not playing/recording),
+// outside any active transaction, and at least 25% of the file AND 4 MiB are free.
+// Called only on song close and when the director changes the undo limit.
 void reclaimDatabasePages(Store &) noexcept;
 // Content-addressed typed rows, used by the current checkpoint and stored states.
 std::string storeCheckpointContent(SQLite::Database &, const Payload &);
