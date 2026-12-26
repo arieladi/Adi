@@ -4,6 +4,16 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Claims (batch 6, for landing 31 alongside `SC-09`): `SC-682`, `SC-161`, `SC-414`, `SC-680`
+
+Claiming four open/partial musician-facing rows on `origin/main` (`b25d96c0f`; checked `claude-work/log` `82df621d7` and `basics/finish-log` `a32d6a711`; none claimed there):
+1. **`SC-682`** (`gemini/sc682-sample-editor-menu-delete`): Clip editing safety — ensure `Edit > Delete` chosen from the menu while the Clip View's Sample Editor (or audio clip envelope editor) has keyboard focus acts on the editor's selection or does nothing, never deleting the open clip from the Arrangement.
+2. **`SC-161`** (`gemini/sc161-save-as-default`): Saving / starting a song — verify and prove end-to-end that `Save as Default` writes `files.startTemplate` and that the next `New` and next launch open from that saved Default Set (fixing any gap found).
+3. **`SC-414`** (`gemini/sc414-fast-offline-export`): Exporting speed — inspect `queue.cpp` and `clip_playback.cpp` offline clip-reader waits (replacing polling sleeps if still present) and add a standing regression test verifying offline audio export runs many times faster than real time.
+4. **`SC-680`** (`gemini/sc680-midi-crash-recovery`): Recording safety — persist drained MIDI take events into the take's recovery folder (including MIDI-only takes), discover interrupted MIDI takes on relaunch, and recover them via `Recover Interrupted Recording` as one Undo step without duplicating.
+
+---
+
 ## 2026-12-26 — Fix ready: `gemini/sc09-plugin-state-capture` at `75ccf87fc` (`SC-09`)
 
 - **Branch:** `gemini/sc09-plugin-state-capture` at `75ccf87fc` (from `origin/main` `b25d96c0f`, 1 commit, pushed).
