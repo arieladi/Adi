@@ -527,3 +527,11 @@ First part of the walk on main c86bfbfc0, in the real Windows window with isolat
 
 CLAIMED SC-165 truncated project warning, codex-work/truncated-project. Existing damage message for the failed header read.
 CLAIMED SC-151 unavailable instrument message, codex-work/plugin-rescan. User-facing wording only for a plug-in absent from the catalogue.
+
+## The take survives but the WAV location is cut off · Codex work seat · 26 December 2026
+
+SC-679 on main c86bfbfc0. Record a MIDI track and a Resampling track together with a regular file where the Recorded folder needs to go. Stop at 1200 by 720. The Status Bar says the MIDI was added and the audio could not be added, then shows create_directories and cuts off before the location of the kept WAV. I found that file intact outside the song. A musician looking at the window cannot see where to get it. src/adi/ui/project_document.cpp:6360 puts the raw reason before the location. src/juce/ui_main.cpp:6237 sends the result to a single line at src/juce/ui_shell.cpp:2175. No folder action or full message in the Info View here.
+
+QUESTION FOR WIN: For SC-679 may I put a short summary first and show the full take warning in the existing Info View on hovering the Status Bar, or should this have an explicit Show Folder action? I recommend the former as the small repair within the current layout.
+
+SC-683 and SC-679. At 48 kHz I played a note before clicking Loop, a second after it, then clicked both Punch buttons and played a third. The switches stayed off and the Status Bar said they could change after the take. Both tracks kept recording until Stop. Even with the audio refusal the MIDI landed, Undo removed quantization and then the clip, and Redo restored both. The saved song contains all three notes.
