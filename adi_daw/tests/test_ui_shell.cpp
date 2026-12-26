@@ -45073,6 +45073,43 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
           "SC-460: Edit MIDI Map on Volume arms MIDI Map Mode and binds Track Volume");
     check(learnFromMenu(*row, row->pan, 22) && boundTarget(pan, 22),
           "SC-460: Edit MIDI Map on Pan arms MIDI Map Mode and binds Track Pan");
+    const auto activator = activatorTarget(4);
+    const auto openButtonMenu = [&](juce::Component &button) {
+        const int before = requests;
+        captured.clear();
+        button.mouseDown(pressAt(button, button.getLocalBounds().getCentre().toFloat(),
+                                 juce::ModifierKeys::rightButtonModifier));
+        return requests == before + 1;
+    };
+    const auto learnFromButtonMenu = [&](juce::Component &button, int cc) {
+        if (!openButtonMenu(button))
+            return false;
+        const auto entry = item("Edit MIDI Map");
+        if (!entry || !entry->isEnabled || entry->shortcutKeyDescription != "Ctrl+M" || !entry->action)
+            return false;
+        entry->action();
+        if (!root.midiMapMode())
+            return false;
+        root.remoteMidi("Keys", 1, cc, 64, false, juce::Time::getMillisecondCounterHiRes() + 10.);
+        root.toggleMidiMap();
+        return !root.midiMapMode();
+    };
+    check(openButtonMenu(row->active) && groups() == base + maps &&
+              unavailable("Show Modulation Source 1: Clip Envelope") && unavailable("Edit Key Map") &&
+              item("Edit MIDI Map") && item("Edit MIDI Map")->isEnabled &&
+              item("Edit MIDI Map")->shortcutKeyDescription == "Ctrl+M" &&
+              item("Edit Key Map")->shortcutKeyDescription == "Ctrl+K",
+          "SC-460: unautomated Track Activator opens the full menu with Edit MIDI Map enabled and reasons on disabled entries");
+    check(learnFromButtonMenu(row->active, 27) && boundTarget(activator, 27),
+          "SC-460: Edit MIDI Map on Track Activator arms MIDI Map Mode and binds mute");
+    root.activateTrack(4);
+    root.frame();
+    row = rowFor(root.mixer);
+    check(row && root.current()->findTrack(4)->muted && openButtonMenu(row->active) &&
+              item("Return to Default") && item("Return to Default")->isEnabled &&
+              item("Return to Default")->shortcutKeyDescription == "Del" &&
+              invoke("Return to Default") && !root.current()->findTrack(4)->muted,
+          "SC-460: muted Track Activator offers Return to Default (Del) and unmutes the track");
     check(root.command(AppCommands::ToggleMixerView), "SC-460: open the docked Mixer View");
     root.frame();
     auto *column = rowFor(root.mixerView);
@@ -45111,6 +45148,27 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(existingSend && learnFromMenu(*column, *column->sendKnobs().front(), 24) &&
               boundTarget(sendTarget(existingSend->id, {}), 24),
           "SC-460: Edit MIDI Map on an existing Send in Mixer View binds that Send route");
+
+    // SC-460: Track Activator in Mixer View (automated) keeps enabled Edit MIDI Map (Ctrl+M),
+    // tooltip reasons on unavailable items, Return to Default (Del), and Delete Automation (Ctrl+Del).
+    root.showAutomation(4, activator);
+    check(root.addAutomationPoint(4, 0, 1.) && authored(activator),
+          "SC-460: author a Track Activator envelope");
+    root.frame();
+    column = rowFor(root.mixerView);
+    check(column && openButtonMenu(column->active) &&
+              groups() == base + "Delete Automation / Return to Default / | / " + maps &&
+              unavailable("Show Modulation Source 1: Clip Envelope") && unavailable("Edit Key Map") &&
+              item("Delete Automation") && item("Delete Automation")->shortcutKeyDescription == "Ctrl+Del" &&
+              item("Edit MIDI Map") && item("Edit MIDI Map")->isEnabled &&
+              item("Edit MIDI Map")->shortcutKeyDescription == "Ctrl+M" &&
+              item("Edit Key Map")->shortcutKeyDescription == "Ctrl+K",
+          "SC-460: automated Track Activator in Mixer View keeps enabled Edit MIDI Map and reasons on unavailable items");
+    check(column && learnFromButtonMenu(column->active, 28) && boundTarget(activator, 28),
+          "SC-460: Edit MIDI Map on automated Track Activator in Mixer View binds mute");
+    check(column && openButtonMenu(column->active) && invoke("Delete Automation") && !authored(activator) &&
+              root.command(AppCommands::Undo) && authored(activator),
+          "SC-460: Delete Automation from Track Activator menu deletes and Undo restores the envelope");
 }
 void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
