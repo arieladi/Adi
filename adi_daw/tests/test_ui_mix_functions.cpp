@@ -2466,6 +2466,86 @@ void compressorKeyFollowsSong(AppCommands &commands, const std::filesystem::path
     peer.removeChildComponent(&root);
     peer.removeFromDesktop();
 }
+
+#if ADI_WITH_PD
+void multibandKeyFollowsSong(AppCommands &commands, const std::filesystem::path &directory) {
+    StoreError status{};
+    const auto path = directory / "multiband-key.adi";
+    auto store = Store::createEmpty(path, status);
+    check(bool(store), "SC-293: multiband key fixture opens");
+    if (!store) return;
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','# Audio',1),"
+                     "(3,'audio','Bass',2),(4,'audio','First',0);"
+                     "INSERT INTO device_chains(id,track_id,name) VALUES(3,3,'Devices');"
+                     "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.multiband-dynamics','Multiband Dynamics');"
+                     "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(30,3,0,'Multiband Dynamics',77);");
+    store.reset();
+    std::string error;
+    auto document = ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(bool(document), "SC-293: multiband key document opens");
+    if (!document) return;
+    document->tick(0);
+    auto *instance = document->session().instanceFor(30);
+    check(instance && instance->sidechainInputChannels() == 2 &&
+              instance->setParam("35", device::ParamValue::fromNormalized(1.)),
+          "SC-293: real Multiband Dynamics advertises stereo sidechain and enables S/C On");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "multiband-key");
+    root.setSize(1200, 800);
+    UiPeerRoot peer;
+    peer.setSize(1200, 800);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    auto &strip = root.devices;
+    strip.setVisible(true);
+    strip.publication = [&] { return document->parameterFeed().current(); };
+    strip.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    strip.keyChoices = [&](const DevicePanelData &target) { return document->deviceKeyChoices(target); };
+    strip.setKey = [&](const DevicePanelData &target, const DeviceKeyChoice &choice) {
+        return document->setDeviceKeyChoice(target, choice);
+    };
+    std::int64_t now = 0;
+    const auto shows = [&](const char *source) {
+        document->tick(now += 20);
+        strip.frame(3);
+        std::string from;
+        bool enabled = false;
+        for (const auto &panel : strip.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *button = dynamic_cast<juce::Button *>(child); button && button->getTitle() == "Sidechain Input") {
+                    from = button->getButtonText().toStdString();
+                    enabled = button->isEnabled();
+                }
+        return enabled && from == source;
+    };
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok && document->synchronise();
+    };
+    check(shows("Audio From"), "SC-293: Multiband Dynamics on-device chooser starts at Audio From");
+    const auto target = document->parameterFeed().current()->front();
+    check(document->setDeviceKey(target, 2, "post_fx") && shows("2 Audio"),
+          "SC-293: Multiband Dynamics on-device chooser displays the chosen key source");
+    check(edit("track.delete", {{"id", 4}}) && shows("1 Audio"),
+          "SC-293: Multiband Dynamics chooser follows track renumbering");
+    check(edit("track.rename", {{"id", 2}, {"name", "Kick"}}) && shows("Kick"),
+          "SC-293: Multiband Dynamics chooser follows track rename");
+    check(edit("track.delete", {{"id", 2}}) && shows("Audio From"),
+          "SC-293: deleting the key source clears Multiband Dynamics chooser");
+    check(document->ops().undo().ok && document->synchronise() && shows("Kick"),
+          "SC-293: Undo restores the key source on Multiband Dynamics chooser");
+    check(document->ops().redo().ok && document->synchronise() && shows("Audio From"),
+          "SC-293: Redo clears the key source on Multiband Dynamics chooser");
+    peer.removeChildComponent(&root);
+    peer.removeFromDesktop();
+}
+#endif
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2485,6 +2565,9 @@ int main() {
     cleanCompressor(commands, temporary.path());
     keyMenus(commands, temporary.path());
     compressorKeyFollowsSong(commands, temporary.path());
+#if ADI_WITH_PD
+    multibandKeyFollowsSong(commands, temporary.path());
+#endif
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

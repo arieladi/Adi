@@ -285,8 +285,7 @@ void compressorKey() {
     const auto compressor = load("org.adidaw.builtin.compressor");
     check(compressor->sidechainInputChannels() == 2 && compressor->configureSidechain(true),
           "SC-293: Compressor accepts a stereo device key");
-    for (const char* uid : {"org.adidaw.builtin.auto-filter", "org.adidaw.builtin.multiband-dynamics",
-                            "org.adidaw.builtin.vocoder"}) {
+    for (const char* uid : {"org.adidaw.builtin.auto-filter", "org.adidaw.builtin.vocoder"}) {
         const auto other = load(uid);
         check(other->sidechainInputChannels() == 0 && !other->configureSidechain(true),
               "SC-293: other four-input built-ins offer no device key");
@@ -329,11 +328,60 @@ void compressorKey() {
     check(reopened->loadState("state",Payload::to_cbor(prior)) && reopened->getParam("12").normalized==0.,
           "SC-293: presets without Sidechain revert to the original internal detector");
 }
+void multibandDynamicsKey() {
+    const auto mb = load("org.adidaw.builtin.multiband-dynamics");
+    check(mb->sidechainInputChannels() == 2 && mb->configureSidechain(true),
+          "SC-293: Multiband Dynamics accepts a stereo device key");
+    const auto set = [&](const char* id, double normalized) {
+        return mb->setParam(id, ParamValue::fromNormalized(normalized));
+    };
+    // Enable external sidechain at 100% mix and compress strongly above -30 dB on all bands.
+    check(set("17", 0.625) && set("18", 0.625) && set("19", 0.625) &&
+              set("23", 0.0) && set("24", 0.0) && set("25", 0.0) &&
+              set("35", 1.0) && set("37", 1.0),
+          "SC-293: configure Multiband Dynamics for external sidechain compression");
+    mb->prepare(48000, 64);
+    std::array<float, 64> signal{}, left{}, right{}, key{};
+    float* input[]{signal.data(), signal.data()};
+    float* side[]{key.data(), key.data()};
+    float* output[]{left.data(), right.data()};
+    NodeIo io;
+    io.in = input; io.out = output; io.channels = 2; io.sidechain = side; io.frames = 64;
+    auto runTone = [&](float progAmp, float keyAmp) {
+        double phase = 0.0;
+        double sum = 0.0;
+        for (int b = 0; b < 400; ++b) {
+            for (std::size_t i = 0; i < 64; ++i) {
+                const float s = static_cast<float>(std::sin(phase));
+                signal[i] = progAmp * s;
+                key[i] = keyAmp * s;
+                phase += 2.0 * 3.14159265358979323846 * 1000.0 / 48000.0;
+            }
+            mb->process(io);
+            if (b >= 350)
+                for (float v : left) sum += static_cast<double>(v) * v;
+        }
+        return sum;
+    };
+    const double silentKey = runTone(0.05f, 0.0f);
+    const double loudKey = runTone(0.05f, 0.9f);
+    check(silentKey > 0.0 && loudKey < silentKey * 0.25,
+          "SC-293: external key ducks Multiband Dynamics programme audio");
+    check(set("43", 1.0), "SC-293: enable Multiband Dynamics Sidechain Listen");
+    const double listened = runTone(0.0f, 0.5f);
+    check(listened > 1.0, "SC-293: Sidechain Listen plays the external key");
+    check(set("43", 0.0), "SC-293: disable Sidechain Listen");
+    const auto reopened = load("org.adidaw.builtin.multiband-dynamics");
+    check(reopened->loadState("state", mb->saveState("state")) &&
+              reopened->getParam("35").normalized == 1.0,
+          "SC-293: Multiband Dynamics save/load preserves Sidechain On");
+}
 #endif
 void catalogueAndHost() {
 #if ADI_WITH_PD
     compressorKey();
     compressorKeyMix();
+    multibandDynamicsKey();
 #endif
 #if ADI_WITH_PD
     if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterDevice();
