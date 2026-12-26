@@ -410,11 +410,13 @@ public:
     }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
     std::int32_t sidechainInputChannels() const noexcept override {
-        // Compressor and Multiband Dynamics read a stereo key after their stereo program.
-        // Auto Filter and Vocoder also have four inputs but no device key yet.
+        // Compressor, Multiband Dynamics, Glue Compressor, and Gate read a stereo key
+        // after their stereo program. Auto Filter and Vocoder have four inputs without a device key yet.
         return info_.inputs == 4 &&
                        (info_.uid == "org.adidaw.builtin.compressor" ||
-                        info_.uid == "org.adidaw.builtin.multiband-dynamics")
+                        info_.uid == "org.adidaw.builtin.multiband-dynamics" ||
+                        info_.uid == "org.adidaw.builtin.glue-compressor" ||
+                        info_.uid == "org.adidaw.builtin.gate")
                    ? 2
                    : 0;
     }

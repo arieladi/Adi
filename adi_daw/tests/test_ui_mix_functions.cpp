@@ -2545,6 +2545,70 @@ void multibandKeyFollowsSong(AppCommands &commands, const std::filesystem::path 
     peer.removeChildComponent(&root);
     peer.removeFromDesktop();
 }
+void glueAndGateKeyFollowsSong(AppCommands &commands, const std::filesystem::path &directory) {
+    for (const auto &[uid, label] : std::array<std::pair<const char *, const char *>, 2>{{
+             {"org.adidaw.builtin.glue-compressor", "Glue Compressor"},
+             {"org.adidaw.builtin.gate", "Gate"}}}) {
+        StoreError status{};
+        const auto path = directory / (std::string(label) + "-key.adi");
+        auto store = Store::createEmpty(path, status);
+        check(bool(store), "SC-302: dynamics key fixture opens");
+        if (!store) continue;
+        store->db().exec(
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','Kick',1),(3,'audio','Bass',2);"
+            "INSERT INTO device_chains(id,track_id,name) VALUES(3,3,'Devices');"
+            "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','" + std::string(uid) + "','" + std::string(label) + "');"
+            "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(30,3,0,'" + std::string(label) + "',77);");
+        store.reset();
+        std::string error;
+        auto document = ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+        check(bool(document), "SC-302: dynamics key document opens");
+        if (!document) continue;
+        document->tick(0);
+        auto *instance = document->session().instanceFor(30);
+        check(instance && instance->sidechainInputChannels() == 2 &&
+                  instance->setParam("9", device::ParamValue::fromNormalized(1.)),
+              "SC-302: real Glue Compressor / Gate advertises stereo sidechain and enables Sidechain");
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "dynamics-key");
+        root.setSize(1200, 800);
+        UiPeerRoot peer;
+        peer.setSize(1200, 800);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        peer.addAndMakeVisible(root);
+        auto &strip = root.devices;
+        strip.setVisible(true);
+        strip.publication = [&] { return document->parameterFeed().current(); };
+        strip.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+        strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+            return document->deviceTargetCurrent(id, token, stamp);
+        };
+        strip.keyChoices = [&](const DevicePanelData &target) { return document->deviceKeyChoices(target); };
+        strip.setKey = [&](const DevicePanelData &target, const DeviceKeyChoice &choice) {
+            return document->setDeviceKeyChoice(target, choice);
+        };
+        std::int64_t now = 0;
+        const auto shows = [&](const char *source, const char *tap) {
+            document->tick(now += 20);
+            strip.frame(3);
+            std::string from, point;
+            for (const auto &panel : strip.panels)
+                for (auto *child : panel->getChildren())
+                    if (auto *button = dynamic_cast<juce::TextButton *>(child)) {
+                        if (button->getTitle() == "Sidechain Input") from = button->getButtonText().toStdString();
+                        if (button->getTitle() == "Sidechain Tap") point = button->getButtonText().toStdString();
+                    }
+            return from == source && point == tap;
+        };
+        check(shows("Audio From", "Post Mixer"), "SC-302: on-device chooser starts at Audio From / Post Mixer");
+        const auto target = document->parameterFeed().current()->front();
+        check(document->setDeviceKey(target, 2, "post_fx") && shows("Kick", "Post FX"),
+              "SC-302: on-device chooser displays chosen source and tap on Glue Compressor / Gate");
+        peer.removeChildComponent(&root);
+        peer.removeFromDesktop();
+    }
+}
 #endif
 } // namespace
 int main() {
@@ -2567,6 +2631,7 @@ int main() {
     compressorKeyFollowsSong(commands, temporary.path());
 #if ADI_WITH_PD
     multibandKeyFollowsSong(commands, temporary.path());
+    glueAndGateKeyFollowsSong(commands, temporary.path());
 #endif
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;

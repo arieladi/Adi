@@ -66,22 +66,30 @@ void GlueCompressor::update() noexcept {
     wet_ = p_[DryWet] / 100.0;
     soft_ = p_[SoftClip] >= 0.5;
     ceiling_ = fromDb(kSoftClipDb);
+    keyGain_ = fromDb(p_[KeyGain]);
 }
 
 double GlueCompressor::staticGainDb(double levelDb) const noexcept {
     return levelDb > threshold_ ? -(levelDb - threshold_) * slope_ : 0.0;
 }
 
-void GlueCompressor::process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames) noexcept {
+void GlueCompressor::process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames,
+                             const float* keyL, const float* keyR) noexcept {
     const float* in[2] = {inL, inR};
+    const float* key[2] = {keyL, keyR};
     float* out[2] = {outL, outR};
+    const double mix = p_[Sidechain] >= 0.5 ? p_[KeyMix] / 100.0 : 0.0;
+    const bool listen = p_[Listen] >= 0.5;
     for (std::size_t i = 0; i < frames; ++i) {
-        double x[2];
+        double x[2], trig[2];
         for (int c = 0; c < 2; ++c) {
             const double v = in[c] ? static_cast<double>(in[c][i]) : 0.0;
             x[c] = std::isfinite(v) ? v : 0.0;
+            const double kv = key[c] ? static_cast<double>(key[c][i]) : 0.0;
+            const double ext = std::isfinite(kv) ? kv : 0.0;
+            trig[c] = x[c] * (1.0 - mix) + ext * keyGain_ * mix;
         }
-        const double level = std::max(std::abs(x[0]), std::abs(x[1]));
+        const double level = std::max(std::abs(trig[0]), std::abs(trig[1]));
         const double levelDb = level > 0 ? 20.0 * std::log10(level) : -std::numeric_limits<double>::infinity();
         const double target = std::max(staticGainDb(levelDb), -range_);
         if (target < reductionDb_) {
@@ -114,7 +122,7 @@ void GlueCompressor::process(const float* inL, const float* inR, float* outL, fl
                 y = ceiling_ * std::tanh(y / ceiling_);
             }
             if (out[c]) {
-                out[c][i] = static_cast<float>(x[c] * (1.0 - wet_) + y * wet_);
+                out[c][i] = static_cast<float>(listen ? trig[c] : x[c] * (1.0 - wet_) + y * wet_);
             }
         }
     }
