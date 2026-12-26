@@ -12316,6 +12316,116 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-688: a group picked with its child is duplicated once, its child inside it");
         check(root.command(AppCommands::Undo) && tracks() == withGroup, "SC-688: one Undo removes the group copy");
     }
+    // SC-09: the window's Delete Track and Cut commands call beforeDeleteTrack -> requireTrackPluginState
+    // so an unannounced opaque plug-in patch is captured before deletion and restored by Undo.
+    {
+        struct SilentTrackPlugin final : device::DeviceInstance {
+            device::DeviceIdentity id_{"clap", "test.sc09-delete-track", "Silent Track Plug-in", "Test", "1.0"};
+            std::uint8_t patch = 1;
+            bool refuseSave = false;
+            const device::DeviceIdentity &identity() const noexcept override { return id_; }
+            bool loaded() const noexcept override { return true; }
+            void process(const engine::NodeIo &io) noexcept override { device::passThrough(io); }
+            std::uint64_t stateEpoch() const noexcept override { return 0; }
+            std::vector<std::string> stateRoles() const override { return {"chunk"}; }
+            std::vector<std::uint8_t> saveState(const std::string &role) const override {
+                if (role != "chunk" || refuseSave)
+                    return {};
+                return {patch};
+            }
+            bool loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) override {
+                if (role != "chunk" || bytes.size() != 1)
+                    return false;
+                patch = bytes.front();
+                return true;
+            }
+        };
+        const auto loader = [](const engine::DeviceRequest &rq, std::string &)
+            -> std::unique_ptr<device::DeviceInstance> {
+            return rq.ref && rq.ref->uid == "test.sc09-delete-track"
+                       ? std::make_unique<SilentTrackPlugin>()
+                       : nullptr;
+        };
+        std::string docErr;
+        auto sc09Doc = ProjectDocument::open(dir / "sc09-delete-track.adi", true, loader, docErr);
+        check(sc09Doc != nullptr, "SC-09 window: open project with silent-state plug-in");
+        if (sc09Doc) {
+            rows::PluginRef ref;
+            ref.format = "clap";
+            ref.uid = "test.sc09-delete-track";
+            ref.name = "Silent Track Plug-in";
+            ref.subtype = "effect";
+            constexpr std::int64_t targetTrack = 4;
+            check(sc09Doc->insertPlugin(ref, targetTrack) && sc09Doc->capturePluginState(),
+                  "SC-09 window: insert silent-state plug-in on 3 Audio with saved baseline patch 1");
+            const auto panel = sc09Doc->parameterFeed().current();
+            const auto dev = std::find_if(panel->begin(), panel->end(), [&](const auto &d) {
+                return d.track == targetTrack && d.name == ref.name;
+            });
+            check(dev != panel->end(), "SC-09 window: plug-in row found on 3 Audio");
+            if (dev != panel->end()) {
+                const auto devId = dev->id;
+                const auto livePlugin = [&] {
+                    return dynamic_cast<SilentTrackPlugin *>(sc09Doc->session().instanceFor(devId));
+                };
+                AdiRootComponent winRoot(sc09Doc->view(), sc09Doc->ops(), sc09Doc->mailbox(), commands,
+                                         sc09Doc->views(), sc09Doc->sessionState(), "sc09-delete-track");
+                winRoot.afterEdit = [&] { sc09Doc->synchronise(); };
+                winRoot.beforeDeleteTrack = [&](std::span<const std::int64_t> ids, std::string &reason) {
+                    if (sc09Doc->requireTrackPluginState(ids))
+                        return true;
+                    reason = sc09Doc->error();
+                    return false;
+                };
+                UiPeerRoot winPeer;
+                winPeer.setSize(1440, 900);
+                winPeer.addAndMakeVisible(winRoot);
+                winPeer.setVisible(true);
+                winPeer.addToDesktop(0);
+                winRoot.setSize(1440, 900);
+                winRoot.frame();
+                const auto selectTarget = [&] {
+                    auto &s = winRoot.arrangement.geometry.selection;
+                    s = {};
+                    s.track = targetTrack;
+                    s.toTrack = targetTrack;
+                    winRoot.publishSelection();
+                    winRoot.arrangement.headers.grabKeyboardFocus();
+                };
+                selectTarget();
+                if (auto *p = livePlugin()) {
+                    p->patch = 77;
+                    p->refuseSave = true;
+                }
+                check(!winRoot.command(AppCommands::DeleteTrack) &&
+                          sc09Doc->view().current()->findTrack(targetTrack) != nullptr &&
+                          winRoot.error().find("Could not save plug-in state") != std::string::npos,
+                      "SC-09 window: Delete Track refuses and preserves the track when plug-in state capture fails");
+                if (auto *p = livePlugin())
+                    p->refuseSave = false;
+                check(winRoot.command(AppCommands::DeleteTrack) &&
+                          sc09Doc->view().current()->findTrack(targetTrack) == nullptr,
+                      "SC-09 window: Delete Track captures state and deletes the track");
+                check(winRoot.command(AppCommands::Undo) &&
+                          sc09Doc->view().current()->findTrack(targetTrack) != nullptr &&
+                          livePlugin() != nullptr && livePlugin()->patch == 77,
+                      "SC-09 window: Undo after Delete Track restores the unannounced patch 77");
+                selectTarget();
+                if (auto *p = livePlugin())
+                    p->patch = 88;
+                check(winRoot.command(AppCommands::Cut) &&
+                          sc09Doc->view().current()->findTrack(targetTrack) == nullptr,
+                      "SC-09 window: Cut Track captures state and cuts the track");
+                check(winRoot.command(AppCommands::Undo) &&
+                          sc09Doc->view().current()->findTrack(targetTrack) != nullptr &&
+                          livePlugin() != nullptr && livePlugin()->patch == 88,
+                      "SC-09 window: Undo after Cut Track restores the unannounced patch 88");
+                winPeer.removeChildComponent(&winRoot);
+                winPeer.removeFromDesktop();
+            }
+            sc09Doc->release();
+        }
+    }
     commands.clipClipboard().held = std::monostate{};
 }
 // SC-183. Live 12.4 keeps the pasted range selected. A second paste replaces it.

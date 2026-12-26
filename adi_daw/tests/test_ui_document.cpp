@@ -3178,11 +3178,21 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             return data.getBytes() > 0 ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -2;
         };
         if (edit == Edit::Duplicate) {
-            check(change(11) && select(copy) && doc->pasteDevices(clipboard, track, {}) &&
+            // Single-device Duplicate (as ui_main.cpp root->devices.duplicate calls it).
+            DeviceCopy singleCopy;
+            check(change(11) && doc->copyDevice(id, singleCopy) &&
+                      doc->pasteDevices(std::span(&singleCopy, 1), track, {}, ui::ProjectDocument::DevicePaste::Duplicate) &&
                       patch(*doc, id) == 11 && hasCopy(11),
-                  "SC-09: Duplicate takes the live chunk even without an editor or change event");
+                  "SC-09: single-device DevicePaste::Duplicate takes the live chunk without an editor or change event");
             check(undo(*doc) && patch(*doc, id) == 11 && !hasCopy(11),
-                  "SC-09: undoing Duplicate leaves the original playing its live patch");
+                  "SC-09: undoing single-device Duplicate leaves the original playing its live patch");
+            // Selection Duplicate (as ui_main.cpp root->devices.duplicateSelection calls it).
+            check(change(12) && select(copy) &&
+                      doc->pasteDevices(clipboard, track, {}, ui::ProjectDocument::DevicePaste::Duplicate) &&
+                      patch(*doc, id) == 12 && hasCopy(12),
+                  "SC-09: selection DevicePaste::Duplicate takes the live chunk without an editor or change event");
+            check(undo(*doc) && patch(*doc, id) == 12 && !hasCopy(12),
+                  "SC-09: undoing selection Duplicate leaves the original playing its live patch");
         } else if (edit == Edit::Paste) {
             check(change(22) && select(copy) && change(33) && doc->pasteDevices(clipboard, track, {}) &&
                       patch(*doc, id) == 33 && hasCopy(22),
@@ -10292,6 +10302,191 @@ bool audibleWav(const std::filesystem::path &file) {
     return read > 0 && std::ranges::any_of(samples, [](float value) { return std::abs(value) > .02f; });
 }
 
+// SC-09: a plug-in whose audio output depends directly on an opaque state byte that changes
+// silently (stateEpoch() stays 0, no host callback). Proves that Export (captureExportState ->
+// render::Queue) and Freeze (freezeTrack -> requirePluginState -> captureFreezeAudio) both render
+// the unannounced patch into their WAV files, while an uncaptured Queue render still hears the old one.
+class PatchGainKnobs final : public SilentStateKnobs {
+  public:
+    void process(const engine::NodeIo &io) noexcept override {
+        const float gain = 0.1f * static_cast<float>(patch);
+        for (std::int32_t c = 0; c < io.channels; ++c) {
+            float *out = io.out[c] + io.blockOffset;
+            const float *in = (io.in && io.in[c]) ? io.in[c] + io.blockOffset : nullptr;
+            for (std::int32_t k = 0; k < io.frames; ++k)
+                out[k] = (in ? in[k] : 0.0f) * gain;
+        }
+    }
+};
+
+void unannouncedPatchReachesExportAndFreeze(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.sc09-patch-gain"
+                   ? std::make_unique<PatchGainKnobs>()
+                   : nullptr;
+    };
+    const auto project = dir / "sc09-export-freeze.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, true, loader, error);
+    check(doc != nullptr, "SC-09 render: open project with patch-gain plug-in loader");
+    if (!doc)
+        return;
+
+    // Put a 1-second steady 0.5f audio clip on Track 4 (3 Audio).
+    constexpr std::int64_t track = 4;
+    const auto sourceWav = dir / "dc-half.wav";
+    {
+        std::vector<float> dc(48000, 0.5f);
+        audio::WavWriter writer(sourceWav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    const bool prepared = doc->prepareImport(sourceWav.string(), 1'700'000'000'000'000, import);
+    auto drop = ui::dropAudio(*doc->view().current(), track, 0, "Steady", import);
+    check(prepared && drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise(),
+          "SC-09 render: place a steady audio clip on 3 Audio");
+
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.sc09-patch-gain";
+    ref.name = "Silent Gain";
+    ref.subtype = "effect";
+    check(doc->insertPlugin(ref, track) && doc->capturePluginState(),
+          "SC-09 render: insert silent-state plug-in and save baseline patch 1");
+    const auto panel = doc->parameterFeed().current();
+    const auto found = std::find_if(panel->begin(), panel->end(), [&](const auto &d) {
+        return d.track == track && d.name == ref.name;
+    });
+    check(found != panel->end(), "SC-09 render: plug-in appears on Track 4");
+    if (found == panel->end())
+        return;
+    const auto deviceId = found->id;
+    auto *live = dynamic_cast<PatchGainKnobs *>(doc->session().instanceFor(deviceId));
+    check(live != nullptr && live->patch == 1 && live->stateEpoch() == 0,
+          "SC-09 render: live instance starts at patch 1 with zero stateEpoch");
+    if (!live)
+        return;
+
+    doc->prepare(48000.0, 64);
+    const auto measurePlayback = [&]() {
+        std::array<float, 64> l{}, r{};
+        float *outputs[]{l.data(), r.data()};
+        engine::AudioIo io;
+        io.out = outputs;
+        io.numOut = 2;
+        io.frames = 64;
+        doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        doc->mailbox().post(ui::TransportMailbox::Command::Play);
+        float steady = 0.0f;
+        for (int b = 0; b < 40; ++b) {
+            doc->process(io);
+            if (b >= 10)
+                steady = std::max(steady, std::abs(l[32]));
+        }
+        doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+        for (int b = 0; b < 4; ++b)
+            doc->process(io);
+        return steady;
+    };
+    const auto measureWav = [](const std::filesystem::path &file) {
+        if (!std::filesystem::exists(file))
+            return -1.0f;
+        audio::WavReader wav(file);
+        const auto ch = static_cast<std::size_t>(std::max<std::uint16_t>(1, wav.channels()));
+        std::vector<float> buf(ch * 8192);
+        const auto read = wav.read(buf.data(), 8192);
+        if (read < 2048)
+            return -1.0f;
+        float steady = 0.0f;
+        for (std::size_t frame = 1024; frame < 2048; ++frame)
+            steady = std::max(steady, std::abs(buf[frame * ch]));
+        return steady;
+    };
+    const auto runExport = [&](const std::string &name, bool capture) {
+        render::Result out;
+        out.state = render::JobState::Failed;
+        if (!doc->beginExport()) {
+            out.error = doc->error();
+            return out;
+        }
+        if (capture && (!doc->exportReady() || !doc->captureExportState())) {
+            out.error = doc->error();
+            doc->endExport();
+            return out;
+        }
+        render::Job job;
+        job.project = doc->store().path();
+        job.directory = dir;
+        job.nameTemplate = name;
+        job.session.channels = 2;
+        job.session.sampleRate = 48000;
+        job.session.maxFrames = 64;
+        job.endSample = 24000;
+        job.encoding.format = audio::WavFormat::Float32;
+        const auto lease = doc->exportLease();
+        render::Control control;
+        control.stop = lease->stopToken();
+        control.heavyJob = lease;
+        control.pinnedProject = render::PinnedProject::capture(doc->store());
+        render::Queue queue;
+        queue.add(job);
+        queue.run(loader, control);
+        const auto entries = queue.snapshot();
+        doc->endExport();
+        return entries.empty() ? out : entries.front().result;
+    };
+
+    // 1. Export: mutate opaque patch 1 -> 6 silently (0.5 * 0.6 = 0.30f) with no callback.
+    live->patch = 6;
+    check(live->stateEpoch() == 0 && std::abs(measurePlayback() - 0.30f) < 1e-3f,
+          "SC-09 export: silent patch 6 plays live at 0.30 without notifying the host");
+    const auto exported6 = runExport("sc09-captured-6", true);
+    const float amp6 = measureWav(dir / "sc09-captured-6.wav");
+    check(exported6.state == render::JobState::Completed && std::abs(amp6 - 0.30f) < 1e-3f,
+          ("SC-09 export: captureExportState puts the unannounced patch 6 into the exported WAV (amp=" +
+           std::to_string(amp6) + ")").c_str());
+
+    // Negative control: mutate 6 -> 9 silently (0.45f). Without captureExportState, offline Queue
+    // still hears 0.30f; WITH captureExportState, it hears 0.45f.
+    live->patch = 9;
+    const auto uncaptured9 = runExport("sc09-uncaptured-9", false);
+    const float ampUncaptured = measureWav(dir / "sc09-uncaptured-9.wav");
+    check(uncaptured9.state == render::JobState::Completed && std::abs(ampUncaptured - 0.30f) < 1e-3f,
+          "SC-09 export: without captureExportState, offline export still loads the old saved patch 6");
+    const auto captured9 = runExport("sc09-captured-9", true);
+    const float ampCaptured = measureWav(dir / "sc09-captured-9.wav");
+    check(captured9.state == render::JobState::Completed && std::abs(ampCaptured - 0.45f) < 1e-3f,
+          "SC-09 export: with captureExportState, offline export renders the unannounced patch 9 (0.45)");
+
+    // 2. Freeze: mutate 9 -> 8 silently (0.40f), freeze Track 4, verify frozen playback hears 0.40f
+    //    (from the frozen WAV while live plug-in is parked), then unfreeze and confirm patch 8 returns.
+    live->patch = 8;
+    check(live->stateEpoch() == 0, "SC-09 freeze: silent patch 8 leaves stateEpoch unchanged");
+    const bool freezing = doc->freezeTrack(track);
+    std::int64_t now = 0;
+    bool freezeFinished = false;
+    if (freezing) {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        freezeFinished = outcome.finished;
+    }
+    const auto freezeStatus = freezing ? doc->takeTrackRenderStatus().value_or(doc->error()) : doc->error();
+    const bool frozenFlag = doc->view().current()->findTrack(track) && doc->view().current()->findTrack(track)->frozen;
+    const float frozenAmp = measurePlayback();
+    check(freezing && freezeFinished && frozenFlag && std::abs(frozenAmp - 0.40f) < 1e-3f,
+          ("SC-09 freeze: Freeze renders unannounced patch 8 into frozen WAV playback (amp=" +
+           std::to_string(frozenAmp) + ", status=" + freezeStatus + ")").c_str());
+    check(doc->unfreezeTrack(track), "SC-09 freeze: unfreeze Track 4");
+    auto *restored = dynamic_cast<PatchGainKnobs *>(doc->session().instanceFor(deviceId));
+    check(restored != nullptr && restored->patch == 8,
+          "SC-09 freeze: unfreezing restores the live plug-in at unannounced patch 8");
+    doc->release();
+}
+
+
 // SC-677: OneShot double-clicked in the Browser onto 1 MIDI, as the window loads it (ui_main.cpp
 // loadBuiltin, Exclusive Arm on as Live's default), arms the track; New's MIDI tracks monitor on Auto.
 // Offline no live notes arrive and the clips play, so Export, Bounce to New Track and Freeze go on, also
@@ -13171,6 +13366,13 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--sc09-render-only") {
+        test::TempDirectory dir("ui_document", "sc09-render");
+        unannouncedPatchReachesExportAndFreeze(dir.path());
+        pluginWindowStateUndo(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--sc170-compaction-only") {
         test::TempDirectory dir("ui_document", "sc170-compaction");
         historyFileCompactionRespectsTransportAndClose(dir.path() / "sc170.adi");
@@ -14667,6 +14869,7 @@ int main(int argc, char **argv) {
     songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
+    unannouncedPatchReachesExportAndFreeze(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
     historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
     historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
