@@ -897,7 +897,8 @@ CropWindow cropWindow(const rows::Clip& clip, const rows::AudioClip& audioClip, 
         throw std::runtime_error("Crop needs a nonempty range inside the sample.");
     return w;
 }
-fs::path cropDestination(const fs::path& project, const fs::path& source, std::time_t when) {
+fs::path cropDestination(const fs::path& project, const fs::path& source, std::time_t when,
+                         std::set<fs::path>& reserved) {
     auto folder = project;
     for (const auto* part : {"Samples", "Processed", "Crop"}) {
         folder /= part;
@@ -920,7 +921,10 @@ fs::path cropDestination(const fs::path& project, const fs::path& source, std::t
     for (int index = 0; index < 1000; ++index) {
         const auto name = stem + (index ? " " + std::to_string(index + 1) : "") + ".wav";
         const auto path = folder / media::pathFromUtf8(name);
-        if (fs::symlink_status(path).type() == fs::file_type::not_found) return path;
+        if (fs::symlink_status(path).type() == fs::file_type::not_found && !reserved.contains(path)) {
+            reserved.insert(path);
+            return path;
+        }
     }
     throw std::runtime_error("Cannot find a free name for the cropped sample.");
 }
@@ -1060,12 +1064,12 @@ void cropRows(Store& store, MaterialEdit& result, const rows::Clip& clip, const 
     }
 }
 } // namespace
-MaterialEdit prepareAudioCrop(Store& store, std::int64_t clipId,
-                              std::optional<std::pair<std::int64_t, std::int64_t>> range, std::stop_token stop) {
+MaterialEdit prepareAudioCrops(Store& store, std::span<const AudioCropTarget> targets, std::stop_token stop) {
     if (audio::onAudioThread) return {};
     MaterialEdit result;
     try {
         if (stop.stop_requested()) throw std::runtime_error("Crop cancelled.");
+        if (targets.empty()) throw std::runtime_error("Choose at least one independent audio clip with its own sample.");
         auto& db = store.db();
         std::optional<SQLite::Transaction> read;
         if (sqlite3_get_autocommit(db.getHandle()) != 0) read.emplace(db, SQLite::TransactionBehavior::DEFERRED);
@@ -1074,58 +1078,87 @@ MaterialEdit prepareAudioCrop(Store& store, std::int64_t clipId,
         result.edit.sourceFile = name;
         result.edit.options.expectHead.emplace(OpJournal(store).headSeq());
         const auto model = rows::readModel(store);
-        const auto clip = std::ranges::find(model.clips, clipId, &rows::Clip::id);
-        const auto source = std::ranges::find(model.audioClips, clipId, &rows::AudioClip::clipId);
-        const auto aliases = [clipId](const auto& list) {
-            return std::ranges::find(list, std::optional{clipId}, &rows::Clip::aliasOf) != list.end();
-        };
-        if (clip == model.clips.end() || clip->kind != "audio" || clip->aliasOf || source == model.audioClips.end() ||
-            source->srcLenFrames <= 0 || source->srcStartFrames < 0 || aliases(model.clips) || aliases(model.slotClips))
-            throw std::runtime_error("Choose one independent audio clip with its own sample.");
-        const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
-        if (track == model.tracks.end() || track->frozen) throw std::runtime_error("Unfreeze the track before cropping.");
-        for (const auto& [group, members] : freeze::groups(db))
-            if (group == clip->trackId || std::ranges::find(members, clip->trackId, &freeze::GroupMember::id) != members.end())
-                throw std::runtime_error("Unfreeze the group before cropping.");
-        const auto original = media::mediaRow(db, source->mediaId);
-        const auto hash = original.at("hash_blake3").get<std::string>();
-        const auto pitch = readClipPitchEdits(store, clipId);
-        if (pitch.blocksSource(hash) || (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty()))
-            throw std::runtime_error("Finish or remove the clip's pitch edits before cropping.");
-        std::string error;
+        const auto frozenGroups = freeze::groups(db);
         const auto folder = media::projectFolder(store);
-        const auto resolved = media::resolveMedia(folder, original, error, stop);
-        if (resolved.empty()) throw std::runtime_error(error.empty() ? "The original audio is unavailable." : error);
-        const auto input = fs::canonical(resolved);
-        std::error_code ec;
-        const auto revision = media::readFileRevision(input, ec);
-        if (!revision) throw std::runtime_error("Cannot verify the source audio.");
-        audio::WavReader reader(audio::playableFile(input));
-        const auto w = cropWindow(*clip, *source, edit::TimeMap(db), range, reader.sampleRate());
-        const auto from = edit::addTime(source->srcStartFrames, w.sourceBegin);
-        const auto count = w.sourceEnd - w.sourceBegin;
+        const edit::TimeMap time(db);
+        auto nextMediaId = RowIds(db).next("media_files");
         const auto now = std::chrono::system_clock::now();
-        const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
-        auto files = stage(folder);
-        files->target = cropDestination(folder, resolved, std::chrono::system_clock::to_time_t(now));
-        files->staged = files->directory / files->target.filename();
-        files->stop = stop;
-        writeCrop(reader, files->staged, from, count, stamp, stop);
-        OpRequest add;
-        const auto imported = media::prepareImport(store, files->staged, RowIds(db).next("media_files"), stamp, add, nullptr, stop);
-        if (!imported.ok || imported.existing || !imported.audio || imported.audio->frames != count || add.opType != "media.import")
-            throw std::runtime_error(imported.error.empty() ? "Cannot import the cropped sample." : imported.error);
-        files->hash = add.payload.at("row").at("hash_blake3").get<std::string>();
-        paths(add, store, files->target);
-        result.files.push_back(files);
-        result.edit.requests.push_back(std::move(add));
-        cropRows(store, result, *clip, *source, w, imported.mediaId, from);
-        for (auto& request : result.edit.requests) request.label = "Crop Clip";
-        result.edit.options.beforeCommit = [original, resolved, input, hash, captured = *revision, id = source->mediaId, stop]
+        const auto baseStamp = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        const auto when = std::chrono::system_clock::to_time_t(now);
+        std::set<std::int64_t> seenClips;
+        std::set<fs::path> reservedTargets;
+        struct SourceCheck {
+            Payload original;
+            fs::path resolved;
+            fs::path input;
+            std::string hash;
+            media::FileRevision captured;
+            std::int64_t id = 0;
+        };
+        std::vector<SourceCheck> checks;
+        for (std::size_t index = 0; index < targets.size(); ++index) {
+            if (stop.stop_requested()) throw std::runtime_error("Crop cancelled.");
+            const auto clipId = targets[index].clipId;
+            if (!seenClips.insert(clipId).second)
+                throw std::runtime_error("Each clip can be cropped only once in a batch.");
+            const auto clip = std::ranges::find(model.clips, clipId, &rows::Clip::id);
+            const auto source = std::ranges::find(model.audioClips, clipId, &rows::AudioClip::clipId);
+            const auto aliases = [clipId](const auto& list) {
+                return std::ranges::find(list, std::optional{clipId}, &rows::Clip::aliasOf) != list.end();
+            };
+            if (clip == model.clips.end() || clip->kind != "audio" || clip->aliasOf || source == model.audioClips.end() ||
+                source->srcLenFrames <= 0 || source->srcStartFrames < 0 || aliases(model.clips) || aliases(model.slotClips))
+                throw std::runtime_error("Choose independent audio clips with their own samples.");
+            const auto track = std::ranges::find(model.tracks, clip->trackId, &rows::Track::id);
+            if (track == model.tracks.end() || track->frozen) throw std::runtime_error("Unfreeze the track before cropping.");
+            for (const auto& [group, members] : frozenGroups)
+                if (group == clip->trackId || std::ranges::find(members, clip->trackId, &freeze::GroupMember::id) != members.end())
+                    throw std::runtime_error("Unfreeze the group before cropping.");
+            const auto original = media::mediaRow(db, source->mediaId);
+            const auto hash = original.at("hash_blake3").get<std::string>();
+            const auto pitch = readClipPitchEdits(store, clipId);
+            if (pitch.blocksSource(hash) || (pitch.edits && pitch.edits->sourceHash == hash && !pitch.edits->rows.empty()))
+                throw std::runtime_error("Finish or remove the clip's pitch edits before cropping.");
+            std::string error;
+            const auto resolved = media::resolveMedia(folder, original, error, stop);
+            if (resolved.empty()) throw std::runtime_error(error.empty() ? "The original audio is unavailable." : error);
+            const auto input = fs::canonical(resolved);
+            std::error_code ec;
+            const auto revision = media::readFileRevision(input, ec);
+            if (!revision) throw std::runtime_error("Cannot verify the source audio.");
+            audio::WavReader reader(audio::playableFile(input));
+            const auto w = cropWindow(*clip, *source, time, targets[index].range, reader.sampleRate());
+            const auto from = edit::addTime(source->srcStartFrames, w.sourceBegin);
+            const auto count = w.sourceEnd - w.sourceBegin;
+            const auto stamp = baseStamp + static_cast<CropTick>(index);
+            auto files = stage(folder);
+            files->target = cropDestination(folder, resolved, when, reservedTargets);
+            files->staged = files->directory / files->target.filename();
+            files->stop = stop;
+            writeCrop(reader, files->staged, from, count, stamp, stop);
+            OpRequest add;
+            const auto imported = media::prepareImport(store, files->staged, nextMediaId++, stamp, add, nullptr, stop);
+            if (!imported.ok || imported.existing || !imported.audio || imported.audio->frames != count || add.opType != "media.import")
+                throw std::runtime_error(imported.error.empty() ? "Cannot import the cropped sample." : imported.error);
+            files->hash = add.payload.at("row").at("hash_blake3").get<std::string>();
+            paths(add, store, files->target);
+            result.files.push_back(files);
+            result.edit.requests.push_back(std::move(add));
+            cropRows(store, result, *clip, *source, w, imported.mediaId, from);
+            checks.push_back({original, resolved, input, hash, *revision, source->mediaId});
+        }
+        const char* label = targets.size() > 1 ? "Crop Clip(s)" : "Crop Clip";
+        for (auto& request : result.edit.requests) request.label = label;
+        result.edit.options.beforeCommit = [checks = std::move(checks), stop]
             (SQLite::Database& target, std::int64_t, std::string& why) {
-                if (media::mediaRow(target, id) == original && matchesFadeInput(resolved, input, captured, hash, stop)) return true;
-                why = "The original sample changed during Crop.";
-                return false;
+                for (const auto& check : checks) {
+                    if (media::mediaRow(target, check.id) != check.original ||
+                        !matchesFadeInput(check.resolved, check.input, check.captured, check.hash, stop)) {
+                        why = "The original sample changed during Crop.";
+                        return false;
+                    }
+                }
+                return true;
             };
         result.edit.ok = true;
     } catch (const std::exception& ex) {
@@ -1133,6 +1166,11 @@ MaterialEdit prepareAudioCrop(Store& store, std::int64_t clipId,
         result.edit.error = ex.what();
     }
     return result;
+}
+MaterialEdit prepareAudioCrop(Store& store, std::int64_t clipId,
+                              std::optional<std::pair<std::int64_t, std::int64_t>> range, std::stop_token stop) {
+    const std::array single{AudioCropTarget{clipId, range}};
+    return prepareAudioCrops(store, single, stop);
 }
 MaterialEdit prepareWriteFadesIntoAudio(Store& store, std::int64_t clipId, std::int64_t mediaId,
                                        std::int64_t importedUtc, std::stop_token stop) {

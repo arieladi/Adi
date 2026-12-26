@@ -3629,9 +3629,13 @@ class AdiApplication final : public juce::JUCEApplication,
             return true;
         };
         // The selected interval belongs to the song revision at the key press.
-        root->captureCrop = [this](std::int64_t clip, auto range, AdiRootComponent::CropDone done) {
+        root->captureCrops = [this](std::vector<AdiRootComponent::CropTarget> targets, AdiRootComponent::CropDone done) {
             if ((importing_ && importing_->load()) || document_->store().readOnly())
                 return false;
+            std::vector<clip_edit::AudioCropTarget> audioTargets;
+            audioTargets.reserve(targets.size());
+            for (const auto &target : targets)
+                audioTargets.push_back({target.clip, target.range});
             const auto project = document_->projectPath();
             const auto head = OpJournal(document_->store()).headSeq();
             const auto installed = installGeneration_;
@@ -3640,12 +3644,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 import_.join();
             importing_ = std::make_shared<std::atomic<bool>>(true);
             importStop_ = std::stop_source{};
-            import_ = std::thread([this, project, clip, range, head, installed, asker, finished = std::move(done),
-                                   running = importing_, stop = importStop_.get_token()] {
+            import_ = std::thread([this, project, audioTargets = std::move(audioTargets), head, installed, asker,
+                                   finished = std::move(done), running = importing_, stop = importStop_.get_token()] {
                 auto prepared = std::make_shared<clip_edit::MaterialEdit>();
                 StoreError openError{};
                 if (auto store = Store::open(project, openError, true))
-                    *prepared = clip_edit::prepareAudioCrop(*store, clip, range, stop);
+                    *prepared = clip_edit::prepareAudioCrops(*store, audioTargets, stop);
                 else
                     prepared->edit.error = "Cannot read the project for Crop.";
                 running->store(false);
@@ -3662,6 +3666,10 @@ class AdiApplication final : public juce::JUCEApplication,
                 });
             });
             return true;
+        };
+        root->captureCrop = [this](std::int64_t clip, auto range, AdiRootComponent::CropDone done) {
+            return root_ && root_->captureCrops &&
+                   root_->captureCrops({AdiRootComponent::CropTarget{clip, range}}, std::move(done));
         };
         root->cancelCapture = [this] { importStop_.request_stop(); };
         root->chooseAudioFile = [this](AdiRootComponent::ChosenAudioFile chosen) {
