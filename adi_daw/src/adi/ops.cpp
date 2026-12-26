@@ -852,18 +852,14 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                     (isEphemeralTransportNavigation(descriptor->name) ||
                      engine::isSessionLaunchOperation(descriptor->name) || descriptor->name == "session.setTrackArm");
             });
-        bool compactedHistory = false;
         if (!navigationOnly) {
             // ADR-0213: optional compaction owns its savepoint. A failure
             // reports a warning and the edit can still commit.
             const auto retention = history_detail::tryCompactUndo(store_);
             if (!retention.ok)
                 r.retentionWarning = "history compaction: " + retention.error;
-            else {
-                compactedHistory = retention.removedOps > 0;
-                if (retention.protectedHistory)
-                    r.retentionWarning = "history remains above its undo budget; protected content retained";
-            }
+            else if (retention.protectedHistory)
+                r.retentionWarning = "history remains above its undo budget; protected content retained";
         }
 
         // ADR-0153: the caller's last word, still inside the transaction.
@@ -891,8 +887,6 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
             return r;
         }
         txn.commit();
-        if (compactedHistory)
-            history_detail::reclaimDatabasePages(store_);
         freeze::remember(store_);
         r.txnId = firstTxn;
         r.seqs = std::move(seqs);
