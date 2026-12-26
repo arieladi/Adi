@@ -563,6 +563,93 @@ void testResolutionSurvivesTheVst3Conversion() {
           std::to_string(collisions) + " collisions");
 }
 
+void testUpperZoneAndMcm() {
+    std::printf("[SC-406 -- MPE upper zone, dual zone, MCM RPN 00 06, bend sensitivity RPN 00 00]\n");
+    struct LocalLog {
+        std::vector<Event> events;
+        static bool sink(void* ctx, const Event& ev) noexcept {
+            static_cast<LocalLog*>(ctx)->events.push_back(ev);
+            return true;
+        }
+    };
+    const auto approx = [](double a, double b) noexcept { return std::fabs(a - b) < 1e-6; };
+    const auto upper7 = MpeZone::upper(7);
+    check(upper7.active && upper7.masterChan == 16 && upper7.firstMember == 9 && upper7.lastMember == 15 &&
+              !upper7.isMember(8) && upper7.isMember(9) && upper7.isMember(15) && !upper7.isMember(16),
+          "MpeZone::upper(7) covers master 16 and members 9..15");
+    check(!MpeZone::upper(0).active && !MpeZone::lower(0).active,
+          "zero member count yields an inactive zone");
+
+    MpeParser p;
+    p.setZone(MpeZone::upper(7));
+    p.setAcceptMcm(true);
+    LocalLog out;
+    const std::uint8_t note15[3] = {0x9E, 60, 100};
+    const std::uint8_t bend15[3] = {0xEE, 127, 127};
+    const std::uint8_t timbre15[3] = {0xBE, 74, 127};
+    const std::uint8_t bend16[3] = {0xEF, 127, 127};
+    p.feed(note15, 3, LocalLog::sink, &out);
+    p.feed(bend15, 3, LocalLog::sink, &out);
+    p.feed(timbre15, 3, LocalLog::sink, &out);
+    p.feed(bend16, 3, LocalLog::sink, &out);
+    check(out.events.size() == 4 &&
+              out.events[1].type == EventType::NoteExpression && out.events[1].noteId == out.events[0].noteId &&
+              approx(out.events[1].value, 48.0) &&
+              out.events[2].type == EventType::NoteExpression && out.events[2].noteId == out.events[0].noteId &&
+              approx(out.events[2].value, 1.0) &&
+              out.events[3].type == EventType::NoteExpression && out.events[3].noteId == 0 &&
+              approx(out.events[3].value, 2.0),
+          "Upper Zone routes ch 15 expression to its note at +-48 st and ch 16 bend as global +-2 st");
+
+    // MCM on ch 1 adds Lower Zone (7 members: ch 2..8) alongside Upper Zone (7 members: ch 9..15).
+    const std::uint8_t rpnMsb0_ch1[3] = {0xB0, 101, 0};
+    const std::uint8_t rpnLsb6_ch1[3] = {0xB0, 100, 6};
+    const std::uint8_t data7_ch1[3] = {0xB0, 6, 7};
+    p.feed(rpnMsb0_ch1, 3, LocalLog::sink, &out);
+    p.feed(rpnLsb6_ch1, 3, LocalLog::sink, &out);
+    p.feed(data7_ch1, 3, LocalLog::sink, &out);
+    check(p.lowerZone().active && p.lowerZone().firstMember == 2 && p.lowerZone().lastMember == 8 &&
+              p.upperZone().active && p.upperZone().firstMember == 9 && p.upperZone().lastMember == 15,
+          "Dual-zone MCM activates Lower (2..8) alongside Upper (9..15) without conflict");
+
+    // MPE 1.0 §2.1.3 overlap shrinking: Lower requests 10 members (2..11) -> Upper shrinks to 12..15.
+    const std::uint8_t data10_ch1[3] = {0xB0, 6, 10};
+    p.feed(data10_ch1, 3, LocalLog::sink, &out);
+    check(p.lowerZone().lastMember == 11 && p.upperZone().active && p.upperZone().firstMember == 12 &&
+              p.upperZone().lastMember == 15,
+          "overlapping MCM shrinks the older zone to remaining non-overlapping channels");
+
+    // RPN 00 00 Pitch Bend Sensitivity on Upper Zone member (ch 15 -> 24 st) and master (ch 16 -> 12 st).
+    const std::uint8_t rpnMsb0_ch15[3] = {0xBE, 101, 0}, rpnLsb0_ch15[3] = {0xBE, 100, 0}, data24_ch15[3] = {0xBE, 6, 24};
+    const std::uint8_t rpnMsb0_ch16[3] = {0xBF, 101, 0}, rpnLsb0_ch16[3] = {0xBF, 100, 0}, data12_ch16[3] = {0xBF, 6, 12};
+    p.feed(rpnMsb0_ch15, 3, LocalLog::sink, &out);
+    p.feed(rpnLsb0_ch15, 3, LocalLog::sink, &out);
+    p.feed(data24_ch15, 3, LocalLog::sink, &out);
+    p.feed(rpnMsb0_ch16, 3, LocalLog::sink, &out);
+    p.feed(rpnLsb0_ch16, 3, LocalLog::sink, &out);
+    p.feed(data12_ch16, 3, LocalLog::sink, &out);
+    out.events.clear();
+    p.feed(bend15, 3, LocalLog::sink, &out);
+    p.feed(bend16, 3, LocalLog::sink, &out);
+    check(out.events.size() == 2 && approx(out.events[0].value, 24.0) && approx(out.events[1].value, 12.0),
+          "RPN 00 00 updates Upper Zone member (24 st) and master (12 st) bend ranges independently");
+
+    // MCM 0 on ch 1 disables Lower; MCM 0 on ch 16 disables Upper; held note on ch 15 still releases cleanly.
+    const std::uint8_t data0_ch1[3] = {0xB0, 6, 0};
+    const std::uint8_t rpnLsb6_ch16[3] = {0xBF, 100, 6}, data0_ch16[3] = {0xBF, 6, 0};
+    p.feed(rpnMsb0_ch1, 3, LocalLog::sink, &out);
+    p.feed(rpnLsb6_ch1, 3, LocalLog::sink, &out);
+    p.feed(data0_ch1, 3, LocalLog::sink, &out);
+    p.feed(rpnMsb0_ch16, 3, LocalLog::sink, &out);
+    p.feed(rpnLsb6_ch16, 3, LocalLog::sink, &out);
+    p.feed(data0_ch16, 3, LocalLog::sink, &out);
+    check(!p.lowerZone().active && !p.upperZone().active, "MCM with 0 members disables both zones");
+    const std::uint8_t off15[3] = {0x8E, 60, 0};
+    out.events.clear();
+    p.feed(off15, 3, LocalLog::sink, &out);
+    check(out.events.size() == 1 && out.events[0].type == EventType::NoteOff && out.events[0].noteId != 0,
+          "held note keeps its identity and releases cleanly after MCM disables its zone");
+}
 }  // namespace
 
 int main() {
@@ -584,6 +671,7 @@ int main() {
     testThroughputAtTheMandatedRate();
     testVst3NoteExpressionMapping();
     testResolutionSurvivesTheVst3Conversion();
+    testUpperZoneAndMcm();
     std::printf("\n%s -- %d checks, %d failure(s)\n",
                 g_failures ? "FAILED" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;
