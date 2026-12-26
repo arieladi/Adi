@@ -23579,6 +23579,248 @@ void cropArrangementAudio(AppCommands &commands, const std::filesystem::path &di
         commands.detach(root);
     }
     check(read(wav, static_cast<std::uint32_t>(signal.size())) == signal, "SC-185: Crop never edits the original sample");
+    // SC-176 / SC-185: multi-clip Crop Clip(s), multi-clip Consolidate menu, and looped MIDI time-selection crop past loop end.
+    {
+        StoreError batchErr{};
+        auto batchStore = Store::createEmpty(dir / "crop-multi-and-midi-loop.adi", batchErr);
+        if (!batchStore) return check(false, "SC-185: create multi-clip crop project");
+        auto &bdb = batchStore->db();
+        bdb.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'CropMulti',48000);"
+                 "INSERT INTO tempo_map(id,pos_ticks,bpm) VALUES(1,0,96);"
+                 "INSERT INTO tracks(id,kind,name,index_in_parent,frozen) VALUES"
+                 "(1,'audio','Drums',0,0),(2,'midi','Keys',1,0),(3,'audio','Ice',2,1)");
+        if (!media::importMedia(*batchStore, wav, 7, 100).ok) return check(false, "SC-185: import multi-clip crop sample");
+        const std::array batchMarkers{WarpMarker{0, 0}, WarpMarker{32 * framesPerBeat, 32 * beat}};
+        const auto batchMap = audio::writeWarpMap(batchMarkers, signal.size());
+        const auto addAudioClip = [&](std::int64_t cid, std::int64_t tid, std::int64_t pos, std::int64_t len, std::int64_t off) {
+            SQLite::Statement ins(bdb, "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks,content_offset_ticks,"
+                                       "loop_enabled,loop_start_ticks,loop_len_ticks) VALUES(?,?,'audio',?,?,?,0,0,?)");
+            ins.bind(1, cid); ins.bind(2, tid); ins.bind(3, pos); ins.bind(4, len); ins.bind(5, off); ins.bind(6, 32 * beat);
+            ins.exec();
+            SQLite::Statement att(bdb, "INSERT INTO audio_clips(clip_id,media_id,src_len_frames,warp_enabled,warp_mode,warp_markers) "
+                                       "VALUES(?,7,960000,1,'beats',?)");
+            att.bind(1, cid); att.bind(2, batchMap.bytes.data(), static_cast<int>(batchMap.bytes.size()));
+            att.exec();
+        };
+        addAudioClip(11, 1, 0, 8 * beat, 2 * beat);
+        addAudioClip(12, 1, 8 * beat, 8 * beat, 10 * beat);
+        addAudioClip(31, 3, 0, 8 * beat, 0);
+        engine::ProjectView bview;
+        bview.refresh(*batchStore);
+        OpSubmitter bsubmit(*batchStore, bview);
+        TransportMailbox bmailbox;
+        ViewStateStore bviews(*batchStore);
+        SessionState bsession(*batchStore);
+        const auto makeOp = [](const char *type, Payload payload, const char *label) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            r.label = label;
+            return r;
+        };
+        bool setupOk = bsubmit.submit(std::vector<OpRequest>{
+            makeOp("clip.create", {{"id", 21}, {"track", 2}, {"kind", "midi"}, {"name", "PartA"}, {"pos", 0}, {"length", 4 * beat}}, "Create clip"),
+            makeOp("clip.create", {{"id", 22}, {"track", 2}, {"kind", "midi"}, {"name", "PartB"}, {"pos", 4 * beat}, {"length", 4 * beat}}, "Create clip"),
+            makeOp("note.insert", {{"clip", 21}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 60}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 21}, {"note", 2}, {"start", beat}, {"dur", beat}, {"key", 62}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 21}, {"note", 3}, {"start", 3 * beat}, {"dur", beat}, {"key", 64}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 22}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 65}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 22}, {"note", 2}, {"start", 3 * beat}, {"dur", beat}, {"key", 67}}, "Add Note"),
+        }).ok;
+        check(setupOk, "SC-185: seed multi-clip MIDI and audio fixture");
+        AdiRootComponent broot(bview, bsubmit, bmailbox, commands, bviews, bsession, "crop-multi");
+        commands.activate(broot);
+        broot.setSize(1400, 900);
+        broot.mark(DirtySet::All);
+        broot.frame();
+        const auto menuHasEnabled = [](const juce::PopupMenu &m, const char *text) {
+            for (juce::PopupMenu::MenuItemIterator it(m); it.next();)
+                if (it.getItem().text == text && it.getItem().isEnabled) return true;
+            return false;
+        };
+        const auto invokeMenu = [&](const juce::PopupMenu &m, const char *text) {
+            for (juce::PopupMenu::MenuItemIterator it(m); it.next();)
+                if (it.getItem().text == text && it.getItem().isEnabled) {
+                    if (it.getItem().action) { it.getItem().action(); return true; }
+                    if (it.getItem().commandManager != nullptr && it.getItem().itemID != 0)
+                        return it.getItem().commandManager->invokeDirectly(it.getItem().itemID, false);
+                }
+            return false;
+        };
+        const juce::KeyPress cropKey('j', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0);
+        // 1a. Two picked MIDI clips on the same track: context menu offers Crop Clip(s) AND Consolidate.
+        broot.arrangement.selectClip(2, 21);
+        broot.arrangement.geometry.selection.pickedClips = {21, 22};
+        broot.frame();
+        const auto twoMidiMenu = broot.arrangement.contextMenuItems(false);
+        check(menuHasEnabled(twoMidiMenu, "Consolidate"),
+              "SC-176: the right-click menu of several selected MIDI clips offers Consolidate");
+        check(menuHasEnabled(twoMidiMenu, "Crop Clip(s)"),
+              "SC-176/SC-185: the right-click menu of several selected MIDI clips offers Crop Clip(s)");
+        juce::ApplicationCommandInfo multiMidiInfo(AppCommands::CropClip);
+        commands.getCommandInfo(AppCommands::CropClip, multiMidiInfo);
+        check((multiMidiInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && multiMidiInfo.shortName == "Crop Clip(s)",
+              "SC-185: Edit offers Crop Clip(s) for several selected MIDI clips");
+        const bool consolidatedByMenu = invokeMenu(twoMidiMenu, "Consolidate");
+        broot.frame();
+        const bool oneClipAfterConsolidate = broot.reader().findTrack(2)->clips.size() == 1;
+        const bool undoneConsolidate = broot.command(AppCommands::Undo);
+        broot.frame();
+        check(consolidatedByMenu && oneClipAfterConsolidate && undoneConsolidate &&
+                  broot.reader().findTrack(2)->clips.size() == 2,
+              "SC-176: invoking Consolidate from the menu of several selected clips consolidates and undoes");
+        check(bsubmit.submit(std::vector<OpRequest>{
+                  makeOp("clip.setEndMarker", {{"id", 21}, {"ticks", 2 * beat}}, "Set Clip End"),
+                  makeOp("clip.setEndMarker", {{"id", 22}, {"ticks", 2 * beat}}, "Set Clip End"),
+              }).ok,
+              "SC-185: set End markers on both MIDI clips for picked Crop Clip(s)");
+        broot.arrangement.selectClip(2, 21);
+        broot.arrangement.geometry.selection.pickedClips = {21, 22};
+        broot.frame();
+        const bool croppedTwoMidi = broot.keyPressed(cropKey);
+        const auto m21 = engine::readClipDetails(*batchStore, 21);
+        const auto m22 = engine::readClipDetails(*batchStore, 22);
+        check(croppedTwoMidi && m21.clip && m21.clip->notes.size() == 2 && m22.clip && m22.clip->notes.size() == 1,
+              "SC-185: Ctrl+Shift+J crops both selected MIDI clips");
+        check(croppedTwoMidi && broot.command(AppCommands::Undo) &&
+                  engine::readClipDetails(*batchStore, 21).clip->notes.size() == 3 &&
+                  engine::readClipDetails(*batchStore, 22).clip->notes.size() == 2,
+              "SC-185: one Undo restores both cropped MIDI clips");
+        // 1b. Two picked audio clips sharing the same source WAV: both get distinct new WAVs in one Undo step.
+        broot.arrangement.selectClip(1, 11);
+        broot.arrangement.geometry.selection.pickedClips = {11, 12};
+        broot.frame();
+        const auto twoAudioMenu = broot.arrangement.contextMenuItems(false);
+        check(menuHasEnabled(twoAudioMenu, "Crop Clip(s)") && menuHasEnabled(twoAudioMenu, "Consolidate"),
+              "SC-176/SC-185: the right-click menu of several selected audio clips offers Crop Clip(s) and Consolidate");
+        const bool croppedTwoAudio = broot.keyPressed(cropKey);
+        const auto mid11 = bdb.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=11").getInt64();
+        const auto mid12 = bdb.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=12").getInt64();
+        const auto len11 = bdb.execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id=11").getInt64();
+        const auto len12 = bdb.execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id=12").getInt64();
+        check(croppedTwoAudio && mid11 != 7 && mid12 != 7 && mid11 != mid12 &&
+                  len11 == 8 * framesPerBeat && len12 == 8 * framesPerBeat,
+              "SC-185: Ctrl+Shift+J crops both selected audio clips into distinct new project samples");
+        if (croppedTwoAudio) {
+            const auto p11 = media::pathFromUtf8(bdb.execAndGet("SELECT rel_path FROM media_files WHERE id=" + std::to_string(mid11)).getString());
+            const auto p12 = media::pathFromUtf8(bdb.execAndGet("SELECT rel_path FROM media_files WHERE id=" + std::to_string(mid12)).getString());
+            const auto expectedCount = static_cast<std::uint32_t>(8 * framesPerBeat);
+            check(p11 != p12 &&
+                      read(dir / p11, expectedCount) == std::vector<float>(signal.begin() + 2 * framesPerBeat, signal.begin() + 10 * framesPerBeat) &&
+                      read(dir / p12, expectedCount) == std::vector<float>(signal.begin() + 10 * framesPerBeat, signal.begin() + 18 * framesPerBeat),
+                  "SC-185: each cropped audio clip owns its exact slice without file collision");
+            check(broot.command(AppCommands::Undo) &&
+                      bdb.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=11").getInt64() == 7 &&
+                      bdb.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=12").getInt64() == 7,
+                  "SC-185: one Undo restores both cropped audio clips");
+        }
+        // 1c. Mixed picked selection (1 audio + 1 MIDI across tracks): crops both in one Undo step.
+        broot.arrangement.selectClip(1, 11);
+        broot.arrangement.geometry.selection.pickedClips = {11, 21};
+        broot.frame();
+        const bool croppedMixed = broot.keyPressed(cropKey);
+        check(croppedMixed &&
+                  bdb.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=11").getInt64() != 7 &&
+                  engine::readClipDetails(*batchStore, 21).clip->notes.size() == 2 &&
+                  broot.command(AppCommands::Undo) &&
+                  bdb.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=11").getInt64() == 7 &&
+                  engine::readClipDetails(*batchStore, 21).clip->notes.size() == 3,
+              "SC-185: mixed picked audio and MIDI clips crop together in one Undo step");
+        // 1d. Picked selection including a frozen track's clip refuses cleanly.
+        broot.arrangement.selectClip(1, 11);
+        broot.arrangement.geometry.selection.pickedClips = {11, 31};
+        broot.frame();
+        juce::ApplicationCommandInfo frozenInfo(AppCommands::CropClip);
+        commands.getCommandInfo(AppCommands::CropClip, frozenInfo);
+        check((frozenInfo.flags & juce::ApplicationCommandInfo::isDisabled) != 0,
+              "SC-185: Crop Clip(s) disables when any selected clip sits on a frozen track");
+        // 1e. Time selection spanning audio track 1 and MIDI track 2 crops both in one Undo step.
+        auto &bsel = broot.arrangement.geometry.selection;
+        bsel.clip = 0;
+        bsel.pickedClips.clear();
+        bsel.track = 1;
+        bsel.toTrack = 2;
+        bsel.start = beat;
+        bsel.end = 3 * beat;
+        bsel.marked = true;
+        broot.frame();
+        const bool croppedCrossTrack = broot.keyPressed(cropKey);
+        check(croppedCrossTrack &&
+                  bdb.execAndGet("SELECT src_len_frames FROM audio_clips WHERE clip_id=11").getInt64() == 2 * framesPerBeat &&
+                  engine::readClipDetails(*batchStore, 21).clip->notes.size() == 1 &&
+                  broot.command(AppCommands::Undo) &&
+                  bdb.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=11").getInt64() == 7 &&
+                  engine::readClipDetails(*batchStore, 21).clip->notes.size() == 3,
+              "SC-185: time selection spanning audio and MIDI tracks crops both clips in one Undo step");
+        // 2. Looped MIDI clip with time selection past loop end (across repeated passes).
+        const bool seededLoop = bsubmit.submit(std::vector<OpRequest>{
+            makeOp("clip.create", {{"id", 41}, {"track", 2}, {"kind", "midi"}, {"name", "LoopMidi"}, {"pos", 16 * beat}, {"length", 32 * beat}}, "Create clip"),
+            makeOp("clip.setLoop", {{"id", 41}, {"on", true}, {"start", 2 * beat}, {"length", 6 * beat}}, "Set Loop"),
+            makeOp("clip.setStartMarker", {{"id", 41}, {"ticks", 2 * beat}}, "Set Start"),
+            makeOp("note.insert", {{"clip", 41}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 60}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 41}, {"note", 2}, {"start", beat + beat / 2}, {"dur", beat}, {"key", 62}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 41}, {"note", 3}, {"start", 4 * beat}, {"dur", beat}, {"key", 64}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 41}, {"note", 4}, {"start", 7 * beat + beat / 2}, {"dur", beat}, {"key", 65}}, "Add Note"),
+            makeOp("note.insert", {{"clip", 41}, {"note", 5}, {"start", 9 * beat}, {"dur", beat}, {"key", 67}}, "Add Note"),
+        }).ok;
+        check(seededLoop, "SC-185: seed looped MIDI clip spanning multiple passes");
+        broot.frame();
+        bsel.clip = 0;
+        bsel.pickedClips.clear();
+        bsel.track = 2;
+        bsel.toTrack = 0;
+        bsel.start = 20 * beat; // clip pos (16) + 4 beats
+        bsel.end = 32 * beat;   // clip pos (16) + 16 beats (two full 6-beat passes)
+        bsel.marked = true;
+        broot.frame();
+        juce::ApplicationCommandInfo loopMidiInfo(AppCommands::CropClip);
+        commands.getCommandInfo(AppCommands::CropClip, loopMidiInfo);
+        check((loopMidiInfo.flags & juce::ApplicationCommandInfo::isDisabled) == 0 &&
+                  menuHasEnabled(broot.arrangement.contextMenuItems(false), "Crop Clip"),
+              "SC-185: Edit and context menu offer Crop Clip for a looped MIDI time selection past loop end");
+        const bool croppedLoopMidi = broot.keyPressed(cropKey);
+        const auto afterLoop = engine::readClipDetails(*batchStore, 41);
+        check(croppedLoopMidi && afterLoop.clip &&
+                  afterLoop.clip->posTicks == 20 * beat && afterLoop.clip->lengthTicks == 12 * beat &&
+                  afterLoop.clip->loopEnabled && afterLoop.clip->loopStartTicks == 2 * beat &&
+                  afterLoop.clip->loopLengthTicks == 6 * beat && afterLoop.clip->startMarkerTicks == 6 * beat,
+              "SC-185: looped MIDI crop past loop end keeps Loop on at original playback phase and trims Arrangement bounds");
+        check(croppedLoopMidi && afterLoop.clip && afterLoop.clip->notes.size() == 3 &&
+                  afterLoop.clip->notes[0].startTicks == 2 * beat && afterLoop.clip->notes[0].durationTicks == beat / 2 &&
+                  afterLoop.clip->notes[1].startTicks == 4 * beat && afterLoop.clip->notes[1].durationTicks == beat &&
+                  afterLoop.clip->notes[2].startTicks == 7 * beat + beat / 2 && afterLoop.clip->notes[2].durationTicks == beat / 2,
+              "SC-185: looped MIDI crop deletes notes outside the loop and cuts notes crossing loop edges");
+        check(croppedLoopMidi && broot.command(AppCommands::Undo) &&
+                  engine::readClipDetails(*batchStore, 41).clip->posTicks == 16 * beat &&
+                  engine::readClipDetails(*batchStore, 41).clip->lengthTicks == 32 * beat &&
+                  engine::readClipDetails(*batchStore, 41).clip->startMarkerTicks == 2 * beat &&
+                  engine::readClipDetails(*batchStore, 41).clip->notes.size() == 5,
+              "SC-185: one Undo restores looped MIDI clip placement, phase and notes");
+        // Lead-in before loop + past loop end preserves lead-in notes plus loop notes.
+        check(bsubmit.submit(makeOp("clip.setStartMarker", {{"id", 41}, {"ticks", 0}}, "Lead-in")).ok,
+              "SC-185: place start marker before loop for lead-in test");
+        broot.frame();
+        bsel.clip = 0;
+        bsel.pickedClips.clear();
+        bsel.track = 2;
+        bsel.toTrack = 0;
+        bsel.start = 17 * beat; // source 1 beat (inside lead-in [0, 2))
+        bsel.end = 28 * beat;   // source 12 beat (past loop end 8)
+        bsel.marked = true;
+        broot.frame();
+        const bool croppedLeadIn = broot.keyPressed(cropKey);
+        const auto afterLeadIn = engine::readClipDetails(*batchStore, 41);
+        check(croppedLeadIn && afterLeadIn.clip &&
+                  afterLeadIn.clip->posTicks == 17 * beat && afterLeadIn.clip->lengthTicks == 11 * beat &&
+                  afterLeadIn.clip->startMarkerTicks == beat && afterLeadIn.clip->loopEnabled &&
+                  afterLeadIn.clip->notes.size() == 3 &&
+                  afterLeadIn.clip->notes[0].startTicks == beat + beat / 2 && afterLeadIn.clip->notes[0].durationTicks == beat &&
+                  afterLeadIn.clip->notes[2].durationTicks == beat / 2 &&
+                  broot.command(AppCommands::Undo) &&
+                  engine::readClipDetails(*batchStore, 41).clip->notes.size() == 5,
+              "SC-185: looped MIDI crop starting in lead-in keeps lead-in and loop notes and undoes cleanly");
+        commands.detach(broot);
+    }
 }
 void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
@@ -44769,6 +45011,38 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(openMenu(*row, sendKnob) && invoke("Disable Send") && off(0) && !off(1) &&
               root.command(AppCommands::Undo) && !findSend(root.current()->sends, 4, destination),
           "SC-460: Disable Send changes only the clicked one and can be undone");
+    const auto boundTarget = [&](const AutomationTarget &target, int cc) {
+        const auto all = readControllerBindings(document->store());
+        return std::any_of(all.begin(), all.end(), [&](const auto &entry) {
+            return entry.binding.value("target_kind", "") == target.ownerKind &&
+                   entry.binding.value("target_id", std::int64_t{0}) == target.ownerId &&
+                   entry.binding.value("target_param", "") == target.paramRef &&
+                   entry.binding.value("msg_num", -1) == cc;
+        });
+    };
+    const auto learnFromMenu = [&](MixerStrip &strip, juce::Component &control, int cc) {
+        if (!openMenu(strip, control))
+            return false;
+        const auto entry = item("Edit MIDI Map");
+        if (!entry || !entry->isEnabled || entry->shortcutKeyDescription != "Ctrl+M" || !entry->action)
+            return false;
+        entry->action();
+        if (!root.midiMapMode())
+            return false;
+        root.remoteMidi("Keys", 1, cc, 64, false, juce::Time::getMillisecondCounterHiRes() + 10.);
+        root.toggleMidiMap();
+        return !root.midiMapMode();
+    };
+    // SC-460 / SC-59 (DF-W85): Edit MIDI Map on an untouched Send prepares the silent route and binds it.
+    check(learnFromMenu(*row, sendKnob, 23), "SC-460: Edit MIDI Map on an untouched Send arms and learns a CC");
+    if (const auto *created = findSend(root.current()->sends, 4, destination)) {
+        check(created->gainDb == kSendSilenceDb && boundTarget(sendTarget(created->id, {}), 23),
+              "SC-460: untouched Send Edit MIDI Map creates the silent route and stores its controller binding");
+        while (History(document->store()).head() != beforeSend)
+            check(root.command(AppCommands::Undo), "SC-460: undo untouched Send MIDI Map and silent route");
+    }
+    check(History(document->store()).head() == beforeSend && !findSend(root.current()->sends, 4, destination),
+          "SC-460: untouched Send returns to its pre-menu state after Undo");
     check(openMenu(*row, sendKnob) && item("Disable Send") && item("Post Mixer") && !item("Delete Automation") &&
               History(document->store()).head() == beforeSend && !findSend(root.current()->sends, 4, destination),
           "SC-460: opening the Send menu writes nothing and preserves its routing commands");
@@ -44794,6 +45068,11 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(root.addAutomationPoint(4, 0, -15) && authored(send) && authored(volume) && authored(pan),
           "SC-460: Pan, Volume and Send have independent authored envelopes");
 
+    // SC-460 / SC-59 (DF-W85): Edit MIDI Map on Arrangement Volume and Pan learns each target.
+    check(learnFromMenu(*row, row->volume, 21) && boundTarget(volume, 21),
+          "SC-460: Edit MIDI Map on Volume arms MIDI Map Mode and binds Track Volume");
+    check(learnFromMenu(*row, row->pan, 22) && boundTarget(pan, 22),
+          "SC-460: Edit MIDI Map on Pan arms MIDI Map Mode and binds Track Pan");
     check(root.command(AppCommands::ToggleMixerView), "SC-460: open the docked Mixer View");
     root.frame();
     auto *column = rowFor(root.mixerView);
@@ -44823,6 +45102,15 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(remove(*column->sendKnobs().front()) && authored(volume) && !authored(send) &&
               findSend(root.current()->sends, 4, destination),
           "SC-460: deleting Send automation leaves its routing row intact");
+    // SC-460 / SC-59 (DF-W85): Edit MIDI Map on Mixer View Volume, Pan, and existing Send learns each target.
+    check(learnFromMenu(*column, column->volume, 25) && boundTarget(volume, 25),
+          "SC-460: Edit MIDI Map on Mixer View Volume binds Track Volume");
+    check(learnFromMenu(*column, column->pan, 26) && boundTarget(pan, 26),
+          "SC-460: Edit MIDI Map on Mixer View Pan binds Track Pan");
+    const auto *existingSend = findSend(root.current()->sends, 4, destination);
+    check(existingSend && learnFromMenu(*column, *column->sendKnobs().front(), 24) &&
+              boundTarget(sendTarget(existingSend->id, {}), 24),
+          "SC-460: Edit MIDI Map on an existing Send in Mixer View binds that Send route");
 }
 void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

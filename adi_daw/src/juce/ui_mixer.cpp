@@ -2687,7 +2687,7 @@ void unavailableMixerItem(juce::PopupMenu &menu, const char *text, const char *r
     menu.addItem(std::move(entry));
 }
 void addMixerActions(juce::PopupMenu &menu, AdiRootComponent &root, const AutomationTarget &target,
-                     bool changed, std::function<void()> reset) {
+                     bool changed, std::function<void()> reset, std::function<void()> midiMap = {}) {
     const auto current = root.current();
     const auto *lane = current ? envelopeOf(*current, target).lane : nullptr;
     menu.addSeparator();
@@ -2704,7 +2704,21 @@ void addMixerActions(juce::PopupMenu &menu, AdiRootComponent &root, const Automa
     }
     if (lane || changed)
         menu.addSeparator();
-    unavailableMixerItem(menu, "Edit MIDI Map", "MIDI Map Mode is unavailable in this build.", "Ctrl+M");
+    // SC-460 / SC-59 (DF-W85): MIDI Map Mode is active for mixer controls.
+    {
+        juce::PopupMenu::Item midiEntry("Edit MIDI Map");
+        midiEntry.shortcutKeyDescription = "Ctrl+M";
+        midiEntry.isEnabled = !root.editStore().readOnly();
+        if (midiMap) {
+            midiEntry.action = std::move(midiMap);
+        } else {
+            midiEntry.action = [safe = juce::Component::SafePointer<AdiRootComponent>(&root), target] {
+                if (safe)
+                    safe->armMidiMap(target);
+            };
+        }
+        menu.addItem(std::move(midiEntry));
+    }
     unavailableMixerItem(menu, "Edit Key Map", "Computer keys cannot be mapped to mixer controls yet.", "Ctrl+K");
     menu.addSeparator();
     menu.addItem("Copy Parameter Name", [name = target.paramName] {
@@ -2788,6 +2802,29 @@ void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t
                 root.showAutomation(track, sendTarget(send->id, {}));
         }
 }
+void armSendMidiMap(AdiRootComponent &root, std::int64_t track, std::int64_t destination) {
+    const auto current = root.current();
+    if (!current || !current->findTrack(track))
+        return;
+    std::vector<std::int64_t> returns;
+    returnsFor(current->tracks, track, returns);
+    if (std::find(returns.begin(), returns.end(), destination) == returns.end())
+        return;
+    if (const auto *existing = findSend(current->sends, track, destination)) {
+        root.armMidiMap(sendTarget(existing->id, current->tracks, destination));
+        return;
+    }
+    auto preparation = prepareSendAutomation(*current, track, destination);
+    if (!preparation.refusal.empty()) {
+        root.say(std::move(preparation.refusal));
+        return;
+    }
+    if (!root.submitEdits(std::move(preparation.ops)))
+        return;
+    if (const auto snapshot = root.current())
+        if (const auto *send = findSend(snapshot->sends, track, destination))
+            root.armMidiMap(sendTarget(send->id, snapshot->tracks, destination));
+}
 } // namespace
 juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
     juce::PopupMenu m;
@@ -2836,7 +2873,11 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
                           if (owner)
                               showSendAutomation(*owner, id, destination, newLane);
                       });
-        addMixerActions(m, panel_.root, sendTarget(0, current->tracks, destination), false, {});
+        addMixerActions(m, panel_.root, sendTarget(0, current->tracks, destination), false, {},
+                        [owner = SafePointer<AdiRootComponent>(&panel_.root), id, destination] {
+                            if (owner)
+                                armSendMidiMap(*owner, id, destination);
+                        });
     }
     // ADI's per-send taps follow the measured control groups (ADR-0245 d10).
     m.addSeparator();

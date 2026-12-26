@@ -806,40 +806,67 @@ int noteEditorItem(int id, const NoteEditor &notes) {
         return 0;
     }
 }
-// ED-04 crops one Arrangement clip. Only audio has a measured repeated-pass crop.
+// ED-04 / SC-185: Arrangement Crop Clip(s), including multi-clip selection and looped MIDI passes.
 struct ArrangementCrop {
     std::int64_t clip = 0;
     std::optional<std::pair<std::int64_t, std::int64_t>> range;
+    bool audio = false;
 };
-ArrangementCrop arrangementCrop(AdiRootComponent &root) {
+std::vector<ArrangementCrop> arrangementCrops(AdiRootComponent &root) {
     const auto &lanes = root.arrangement;
-    const auto &sel = lanes.geometry.selection;
-    if (!lanes.isVisible() || lanes.canvas.hasAutomationSelection() || root.editStore().readOnly() ||
-        !sel.pickedClips.empty() || !sel.picked.empty() || (sel.toTrack && sel.toTrack != sel.track))
+    const auto &geo = lanes.geometry;
+    const auto &sel = geo.selection;
+    if (!lanes.isVisible() || lanes.canvas.hasAutomationSelection() || root.editStore().readOnly())
         return {};
     const auto snapshot = root.current();
-    const auto *track = snapshot ? snapshot->findTrack(sel.track) : nullptr;
-    if (!track || !lanes.geometry.shown(sel.track) ||
-        (!isMidiTrack(*track) && (track->kind != "audio" || track->frozen || track->frozenByGroup != 0)))
+    if (!snapshot)
         return {};
-    ArrangementCrop result;
-    const auto [start, end] = std::minmax(sel.start, sel.end);
-    for (const auto &clip : track->clips) {
-        if (sel.clip) {
-            if (clip->id == sel.clip && (clip->audio || isMidiTrack(*track)))
-                return {clip->id, std::nullopt};
-            continue;
+    const auto canCrop = [](const engine::TrackNode &track, const engine::ClipNode &clip) {
+        if (clip.audio)
+            return track.kind == "audio" && !track.frozen && track.frozenByGroup == 0;
+        return isMidiTrack(track);
+    };
+    std::vector<ArrangementCrop> result;
+    if (sel.clip != 0 || !sel.pickedClips.empty()) {
+        const auto pickedIds = geo.selectedClips();
+        for (const auto &track : snapshot->tracks) {
+            for (const auto &clip : track->clips) {
+                if (!geo.clipSelected(clip->id))
+                    continue;
+                if (!geo.shown(track->id) || !canCrop(*track, *clip))
+                    return {};
+                result.push_back({clip->id, std::nullopt, static_cast<bool>(clip->audio)});
+            }
         }
-        const auto from = std::max(start, clip->posTicks);
-        const auto to = std::min(end, clip->posTicks + clip->lengthTicks);
-        if (to <= from)
-            continue;
-        // MIDI note crop still requires a single linear source interval.
-        if (result.clip || (!clip->audio && track->kind == "audio") ||
-            (!clip->audio && clip->loopEnabled && clip->loopLengthTicks &&
-            clip->contentOffsetTicks + (to - clip->posTicks) > clip->loopStartTicks + *clip->loopLengthTicks))
+        if (result.size() != pickedIds.size())
             return {};
-        result = {clip->id, std::pair{from, to}};
+        return result;
+    }
+    const auto [start, end] = std::minmax(sel.start, sel.end);
+    if (end <= start)
+        return {};
+    const auto selectedTracks = geo.selectedTracks(lanes.reader());
+    for (const auto &track : snapshot->tracks) {
+        if (std::find(selectedTracks.begin(), selectedTracks.end(), track->id) == selectedTracks.end() ||
+            !geo.shown(track->id))
+            continue;
+        for (const auto &clip : track->clips) {
+            if (clip->laneId)
+                continue;
+            const auto from = std::max(start, clip->posTicks);
+            const auto to = std::min(end, clip->posTicks + clip->lengthTicks);
+            if (to <= from)
+                continue;
+            if (!canCrop(*track, *clip))
+                return {};
+            if (!clip->audio && clip->loopEnabled && clip->loopLengthTicks && *clip->loopLengthTicks > 0) {
+                const auto srcFrom = clip->contentOffsetTicks + (from - clip->posTicks);
+                const auto srcTo = clip->contentOffsetTicks + (to - clip->posTicks);
+                if (srcTo > clip->loopStartTicks + *clip->loopLengthTicks && srcFrom < 0)
+                    return {};
+            }
+            result.push_back({clip->id, std::pair{from, to}, static_cast<bool>(clip->audio)});
+        }
     }
     return result;
 }
@@ -1543,10 +1570,14 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
                                                                : "Select a MIDI clip or its notes to use Quantize.";
         break;
     }
-    case CropClip:
+    case CropClip: {
         info.addDefaultKeypress('j', cmd | shift);
-        info.setActive(active_ && arrangementCrop(*active_).clip != 0);
+        const auto targets = active_ ? arrangementCrops(*active_) : std::vector<ArrangementCrop>{};
+        if (targets.size() > 1)
+            info.setInfo("Crop Clip(s)", "Crop Clip(s)", category(id), 0);
+        info.setActive(!targets.empty());
         break;
+    }
     case GroupNotesAll:
     case GroupNotesOne:
     case UngroupNotes:
@@ -8710,47 +8741,125 @@ bool AdiRootComponent::command(int id) {
         return true;
     }
     if (id == AppCommands::CropClip) {
-        const auto target = arrangementCrop(*this);
-        if (!target.clip)
+        const auto targets = arrangementCrops(*this);
+        if (targets.empty())
             return false;
-        const auto read = engine::readClipDetails(editStore(), target.clip);
-        if (!read.clip)
-            return fail(read.error);
-        const auto &clip = *read.clip;
-        if (clip.kind == "audio") {
-            if (capturing_ || importing_)
-                return fail("Finish reading the current sample first.");
-            const auto finish = [this, id = target.clip](clip_edit::MaterialEdit &material) {
-                capturing_ = false;
-                if (!material.edit.ok)
-                    return fail(material.edit.error);
-                material.edit.requests.front().selBefore = session_.advisory();
-                if (!edited(submitter_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
-                        return clip_edit::commitMaterial(store, material, actor);
-                    })))
-                    return false;
-                selectClip(id);
-                return true;
-            };
-            if (captureCrop) {
-                if (!captureCrop(target.clip, target.range, finish))
-                    return fail("Finish reading the current sample first.");
-                capturing_ = true;
-                say("Cropping the sample. Press Esc to cancel.");
-                return true;
+        const char *cropLabel = targets.size() > 1 ? "Crop Clip(s)" : "Crop Clip";
+        std::vector<clip_edit::AudioCropTarget> audioTargets;
+        std::vector<OpRequest> midiOps;
+        std::vector<std::int64_t> selectedIds;
+        selectedIds.reserve(targets.size());
+        for (const auto &target : targets) {
+            selectedIds.push_back(target.clip);
+            if (target.audio) {
+                audioTargets.push_back({target.clip, target.range});
+                continue;
             }
-            auto material = clip_edit::prepareAudioCrop(editStore(), target.clip, target.range);
-            return finish(material);
+            const auto read = engine::readClipDetails(editStore(), target.clip);
+            if (!read.clip)
+                return fail(read.error);
+            const auto &clip = *read.clip;
+            const auto window = ClipWindow::of(clip);
+            const auto loopLen = clip.loopEnabled ? loopLengthOf(clip) : std::int64_t{0};
+            const bool loopedPastEnd = target.range && clip.loopEnabled && loopLen > 0 &&
+                                       window.toSource(target.range->second) > clip.loopStartTicks + loopLen;
+            if (loopedPastEnd) {
+                const auto srcFrom = window.toSource(target.range->first);
+                const auto loopStart = clip.loopStartTicks;
+                const auto loopEnd = loopStart + loopLen;
+                const auto keepFrom = std::min(srcFrom, loopStart);
+                const auto keepTo = loopEnd;
+                const auto newStart = srcFrom < loopStart ? srcFrom : loopStart + (srcFrom - loopStart) % loopLen;
+                if (keepFrom < 0 || newStart < 0 || keepTo <= newStart)
+                    return fail("Select a valid range inside the looped clip.");
+                auto edit = cropNotes(clip, keepFrom, keepTo, true);
+                if (!edit.refusal.empty())
+                    return fail(std::move(edit.refusal));
+                cropEnvelopes(edit, controllers::readLanes(editStore(), clip.id), keepFrom, keepTo);
+                if (!edit.refusal.empty())
+                    return fail(std::move(edit.refusal));
+                auto combined = withOverlaps(clip, std::move(edit));
+                const auto currentEnd = endMarkerOf(clip);
+                const auto addMarker = [&](const char *type, std::int64_t ticks) {
+                    combined.ops.push_back(note_edits_detail::op(type, {{"id", clip.id}, {"ticks", ticks}}, cropLabel));
+                };
+                if (newStart >= currentEnd)
+                    addMarker("clip.setEndMarker", keepTo);
+                if (newStart != clip.startMarkerTicks)
+                    addMarker("clip.setStartMarker", newStart);
+                if (newStart < currentEnd && keepTo != currentEnd)
+                    addMarker("clip.setEndMarker", keepTo);
+                const auto newLen = target.range->second - target.range->first;
+                if (target.range->first != window.pos || newLen != window.length) {
+                    combined.ops.push_back(note_edits_detail::op(
+                        "clip.resize", {{"id", clip.id}, {"pos", target.range->first}, {"length", newLen}}, cropLabel));
+                }
+                for (auto &op : combined.ops) {
+                    op.label = cropLabel;
+                    midiOps.push_back(std::move(op));
+                }
+                continue;
+            }
+            const auto from = target.range ? window.toSource(target.range->first)
+                                           : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
+            const auto to = target.range ? window.toSource(target.range->second)
+                                         : clip.loopEnabled ? clip.loopStartTicks + loopLengthOf(clip) : endMarkerOf(clip);
+            auto edit = cropNotes(clip, from, to, target.range || clip.loopEnabled);
+            if (!edit.refusal.empty())
+                return fail(std::move(edit.refusal));
+            auto combined = withOverlaps(clip, std::move(edit));
+            for (auto &op : combined.ops) {
+                op.label = cropLabel;
+                midiOps.push_back(std::move(op));
+            }
         }
-        const auto window = ClipWindow::of(clip);
-        const auto from = target.range ? window.toSource(target.range->first)
-                                       : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
-        const auto to = target.range ? window.toSource(target.range->second)
-                                     : clip.loopEnabled ? clip.loopStartTicks + loopLengthOf(clip) : endMarkerOf(clip);
-        auto edit = cropNotes(clip, from, to, target.range || clip.loopEnabled);
-        if (!edit.refusal.empty())
-            return fail(std::move(edit.refusal));
-        return submitEdits(withOverlaps(clip, std::move(edit)).ops);
+        if (audioTargets.empty())
+            return submitEdits(std::move(midiOps));
+        if (capturing_ || importing_)
+            return fail("Finish reading the current sample first.");
+        auto finish = [this, selectedIds = std::move(selectedIds), midiOps = std::move(midiOps),
+                             cropLabel](clip_edit::MaterialEdit &material) mutable {
+            capturing_ = false;
+            if (!material.edit.ok)
+                return fail(material.edit.error);
+            for (auto &op : midiOps)
+                material.edit.requests.push_back(std::move(op));
+            for (auto &request : material.edit.requests)
+                request.label = cropLabel;
+            material.edit.requests.front().selBefore = session_.advisory();
+            if (!edited(submitter_.commitPrepared(material.edit.requests, [&](Store &store, Actor actor) {
+                    return clip_edit::commitMaterial(store, material, actor);
+                })))
+                return false;
+            if (selectedIds.size() == 1) {
+                selectClip(selectedIds.front());
+            } else if (!selectedIds.empty()) {
+                selectClip(selectedIds.front());
+                arrangement.geometry.selection.pickedClips = selectedIds;
+                arrangement.changed();
+            }
+            return true;
+        };
+        if (captureCrops) {
+            std::vector<CropTarget> cropTargets;
+            cropTargets.reserve(audioTargets.size());
+            for (const auto &audioTarget : audioTargets)
+                cropTargets.push_back({audioTarget.clipId, audioTarget.range});
+            if (!captureCrops(std::move(cropTargets), std::move(finish)))
+                return fail("Finish reading the current sample first.");
+            capturing_ = true;
+            say("Cropping the sample. Press Esc to cancel.");
+            return true;
+        }
+        if (audioTargets.size() == 1 && captureCrop) {
+            if (!captureCrop(audioTargets.front().clipId, audioTargets.front().range, std::move(finish)))
+                return fail("Finish reading the current sample first.");
+            capturing_ = true;
+            say("Cropping the sample. Press Esc to cancel.");
+            return true;
+        }
+        auto material = clip_edit::prepareAudioCrops(editStore(), audioTargets);
+        return finish(material);
     }
     // The editor's own Edit commands outside it: nothing to act on.
     if ((id >= AppCommands::InvertSelection && id < AppCommands::CropClip) || id == AppCommands::FitToTimeRange ||

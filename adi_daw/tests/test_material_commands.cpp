@@ -340,6 +340,37 @@ void cropAudioPublication() {
               audio::WavReader(path()).frames() == 1024 && audio::WavReader(path()).channels() == 2,
           "SC-185: repeated crops leave both owned WAVs and the unrelated file in place");
 }
+void cropAudioBatch() {
+    Project p;
+    auto& store = *p.store;
+    auto& db = store.db();
+    auto firstImport = clip_edit::prepareImportAudio(store, p.options(), 48000);
+    if (!clip_edit::commitMaterial(store, firstImport).ok) throw std::runtime_error("SC-185: import clip 7");
+    auto secondOpts = p.options();
+    secondOpts.clipId = 8;
+    secondOpts.mediaId = 20;
+    secondOpts.at = {0, 4 * textproj::kPPQ};
+    auto secondImport = clip_edit::prepareImportAudio(store, secondOpts, 48000);
+    if (!clip_edit::commitMaterial(store, secondImport).ok) throw std::runtime_error("SC-185: import clip 8");
+    const std::array dup{clip_edit::AudioCropTarget{7, std::nullopt}, clip_edit::AudioCropTarget{7, std::nullopt}};
+    check(!clip_edit::prepareAudioCrops(store, dup).edit.ok, "SC-185: duplicate clip ID in crop batch is refused");
+    const std::array targets{clip_edit::AudioCropTarget{7, std::nullopt}, clip_edit::AudioCropTarget{8, std::nullopt}};
+    auto batch = clip_edit::prepareAudioCrops(store, targets);
+    check(batch.edit.ok && batch.files.size() == 2 && clip_edit::commitMaterial(store, batch).ok,
+          "SC-185: prepareAudioCrops crops two clips sharing one source WAV in one atomic commit");
+    const auto m7 = db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=7").getInt64();
+    const auto m8 = db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=8").getInt64();
+    const auto p7 = db.execAndGet("SELECT rel_path FROM media_files WHERE id=" + std::to_string(m7)).getString();
+    const auto p8 = db.execAndGet("SELECT rel_path FROM media_files WHERE id=" + std::to_string(m8)).getString();
+    check(m7 != 8 && m8 != 8 && m7 != m8 && p7 != p8 &&
+              std::filesystem::is_regular_file(p.temporary.path() / media::pathFromUtf8(p7)) &&
+              std::filesystem::is_regular_file(p.temporary.path() / media::pathFromUtf8(p8)),
+          "SC-185: both cropped clips get distinct media rows and distinct WAV paths");
+    check(History(store).undo().ok &&
+              db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=7").getInt64() == 8 &&
+              db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=8").getInt64() == 8,
+          "SC-185: one Undo restores both clips in a batch crop");
+}
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
     auto prepared=clip_edit::prepareImportAudio(*p.store,options,48000);
@@ -1050,4 +1081,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
