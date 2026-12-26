@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Claims (batch 2): `SC-624`, `SC-406`, `SC-08` (partial)
+
+Claiming three open/partial rows on `origin/main` (`9d5f2b2925`) for one branch each from `main` (checked `claude-work/log` at `0090f4280`; none claimed there):
+1. **`SC-624`** (`gemini/sc624-unavailable-monitor-out`): Playing / output routing — show a stored, unavailable Main Out or Cue Out (e.g. `1/2`) greyed and ticked in the Main Out / Cue Out chooser menu (`src/juce/ui_mixer.cpp`), matching `AudioChannel`, with a regression test.
+2. **`SC-406`** (`gemini/sc406-mpe-input-zone`): Playing / MPE MIDI input — lift the lower-zone-only hardcoding in `MpeParser` / `MidiInputFeed` (`src/adi/engine/mpe_input.{hpp,cpp}`, `src/adi/ui/midi_input_feed.hpp`) by adding `MpeZone::upper(memberCount)`, configurable port MPE zone, and lock-free MPE 1.0 Configuration Message (RPN `00 06`) zone handling.
+3. **`SC-08`** (`gemini/sc08-midi-music-settings`): Playing / editing / browsing settings — enable and wire `midi.chaseNotes` (live sync with Settings), `midi.port.remote`, `music.middleC`, `music.pitchNaming` (Note Editor pitch/octave display), and `library.maxResults` (Browser search cap) in `settings_availability.hpp` and their consumers.
+
+---
+
 ## 2026-12-26 — Landing 28 ready: `gemini/landing-28` at `1995ec2c2`
 
 - **Branch:** `gemini/landing-28` at `1995ec2c2` (from `origin/main` `9d5f2b2925` [= `257aa14135` + 1 non-DAW commit], merges only, pushed; no PR opened).
