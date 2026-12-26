@@ -3441,6 +3441,8 @@ class AdiApplication final : public juce::JUCEApplication,
             refreshRecordingPreview();
         };
         root->recording = [this] { return document_->recording(); };
+        root->setPhaseNudge = [this](int direction) { return document_ && document_->setPhaseNudge(direction); };
+        root->phaseNudge = [this] { return document_ ? document_->phaseNudge() : 0; };
         root->landingRecording = [this] { return document_->landingTake(); };
         root->liveMidiTakes = [this] { return document_->liveMidiTakes(); };
         root->capturingAudioTake = [this] { return document_->capturingAudioTake(); };

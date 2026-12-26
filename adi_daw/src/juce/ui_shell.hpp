@@ -874,6 +874,9 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(std::int64_t insertTick, bool playing, bool overdub)> startRecording;
     std::function<void()> stopRecording;
     std::function<bool()> recording, capturingAudioTake;
+    std::function<bool(int)> setPhaseNudge;
+    std::function<int()> phaseNudge;
+    bool nudgePhase(int direction);
     std::function<bool()> landingRecording;
     std::function<std::span<const LiveMidiTake>()> liveMidiTakes;
     std::function<void(std::int64_t positionTick, bool playing)> captureRecentMidi;
