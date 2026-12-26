@@ -84,12 +84,19 @@ function(adi_isolate_tests)
     endforeach()
     # Longest first. A CI runner is fresh, so ctest has no timings from a
     # previous run and would start suites in registration order, leaving the
-    # heaviest to start late and finish alone. COST is in seconds, from a
-    # local serial run (MSVC Debug, 2026-11-11); only the order matters, and a
-    # local rerun replaces it with measured times.
-    foreach(_adi_cost IN ITEMS clip_playback:62 hybrid_reverb:40 external_tempo:39
-            auto_filter:34 changeset:32 migrate:32 gesture_playback:31
-            plugin_scanner:30)
+    # heaviest to start late and finish alone. COST is in seconds; only the
+    # order matters, and a local rerun replaces it with measured times. The
+    # list is the suites that took 80 s or more on the hosted Windows runner,
+    # four at a time, MSVC Debug (run 51879255994, 26 December); before, it
+    # was a local serial run of 11 November, which did not name the three
+    # longest. adi_history_retention_fuzz_tests has its own COST below.
+    foreach(_adi_cost IN ITEMS ui_document:394 session_warp_integration:274
+            midi_clips:231 builtin_realtime:209 migrate:200 midi_clock_continuity:173
+            slow_device:135 background_render_budget:124 clip_playback:124
+            clip_edit:122 loudness:116 edit_plan:111 project_files:108
+            warp_playback:108 mixer:105 undo_walk_budget:104
+            streaming_warp_playback:102 recording_commands:88 render_queue:86
+            param_live_replay:86 builtin_devices:82 mix_focus:81)
         string(REPLACE ":" ";" _adi_cost "${_adi_cost}")
         list(GET _adi_cost 0 _adi_name)
         list(GET _adi_cost 1 _adi_seconds)
@@ -3011,7 +3018,8 @@ add_executable(adi_history_retention_fuzz_tests tests/test_history_retention_fuz
 target_link_libraries(adi_history_retention_fuzz_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_history_retention_fuzz_tests COMMAND adi_history_retention_fuzz_tests)
 # Scheduling estimate for the long corpus; COST changes order, never its deadline.
-set_tests_properties(adi_history_retention_fuzz_tests PROPERTIES COST 180 TIMEOUT 1500)
+# 543 s on the hosted Windows runner (26 December), the longest suite: it starts first.
+set_tests_properties(adi_history_retention_fuzz_tests PROPERTIES COST 543 TIMEOUT 1500)
 
 add_executable(adi_midi_controllers_tests tests/test_midi_controllers.cpp)
 target_link_libraries(adi_midi_controllers_tests PRIVATE adi_core adi_warnings)
