@@ -410,9 +410,15 @@ public:
     }
     bool wantsDeviceTransport()const noexcept override{return info_.usesTransportPosition;}
     std::int32_t sidechainInputChannels() const noexcept override {
-        // Only the Compressor's canvas reads a stereo key after its stereo program.
-        // Auto Filter, Multiband Dynamics and Vocoder also have four inputs but no key yet.
-        return info_.inputs == 4 && info_.uid == "org.adidaw.builtin.compressor" ? 2 : 0;
+        // Compressor, Multiband Dynamics, Glue Compressor, and Gate read a stereo key
+        // after their stereo program. Auto Filter and Vocoder have four inputs without a device key yet.
+        return info_.inputs == 4 &&
+                       (info_.uid == "org.adidaw.builtin.compressor" ||
+                        info_.uid == "org.adidaw.builtin.multiband-dynamics" ||
+                        info_.uid == "org.adidaw.builtin.glue-compressor" ||
+                        info_.uid == "org.adidaw.builtin.gate")
+                   ? 2
+                   : 0;
     }
     bool loaded()const noexcept override{return native_!=nullptr;}
     std::int32_t paramCount()const noexcept override{return static_cast<std::int32_t>(descriptors_.size());}

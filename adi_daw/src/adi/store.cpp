@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "adi/store.hpp"
+#include "adi/history_compaction.hpp"
 #include "adi/rack_auto_select.hpp"
 #include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
@@ -1409,7 +1410,17 @@ bool Store::closeFinalized() {
     endFileExport();
     closed_ = true;
 
-    if (readOnly_ || synchronizedLocation_) {
+    if (readOnly_) {
+        db_.reset();
+        fileLease_.reset();
+        return true;
+    }
+
+    // SC-170: reclaim freed pages when closing the song, only when enough of the
+    // file is free (>= 25% and >= 4 MiB) to justify a full rewrite.
+    history_detail::reclaimDatabasePages(*this);
+
+    if (synchronizedLocation_) {
         db_.reset();
         fileLease_.reset();
         return true;

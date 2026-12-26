@@ -2296,6 +2296,18 @@ void DevicePanelView::updateTitleTooltip() {
         hint += "\n" + juce::String(kPlaybackProblemDescription);
     if (title.getTooltip() != hint) title.setTooltip(hint);
 }
+namespace {
+struct KeyParamIds {
+    std::string_view sidechain, gain, mix, listen, autoMakeup;
+};
+std::optional<KeyParamIds> keyParamIdsFor(std::string_view uid) noexcept {
+    if (uid == "org.adidaw.builtin.compressor")
+        return KeyParamIds{"12", "13", "14", "15", "9"};
+    if (uid == "org.adidaw.builtin.glue-compressor" || uid == "org.adidaw.builtin.gate")
+        return KeyParamIds{"9", "10", "11", "12", {}};
+    return std::nullopt;
+}
+} // namespace
 void DevicePanelView::present(const DevicePanelData &d) {
     if (!presentParameterPages(d)) return;
     presentFunctionSelection(d);
@@ -2442,8 +2454,10 @@ void DevicePanelView::present(const DevicePanelData &d) {
                 });
                 const bool randomWave = d.format == "internal" && d.uid == "org.adidaw.builtin.delay" &&
                                         r.id == "22" && std::round(builtin_card::value(d, "21") * 6) >= 5;
-                const bool external = keySource_ && builtin_card::value(d, "12") >= .5;
-                const bool inactive = keySource_ && (external ? r.id == "9" : r.id == "13" || r.id == "14");
+                const auto keyParams = keySource_ ? keyParamIdsFor(d.uid) : std::nullopt;
+                const bool external = keyParams && builtin_card::value(d, keyParams->sidechain) >= .5;
+                const bool inactive = keyParams && (external ? (!keyParams->autoMakeup.empty() && r.id == keyParams->autoMakeup)
+                                                             : (r.id == keyParams->gain || r.id == keyParams->mix));
                 c->setEnabled(!r.missing && declared != d.declarations().end() && declared->modifiable &&
                               !randomWave && !inactive);
                 if (nativeFunction() && !r.missing && declared != d.declarations().end() && !declared->modifiable)
@@ -2462,12 +2476,14 @@ void DevicePanelView::present(const DevicePanelData &d) {
 }
 namespace {
 constexpr int keyMenuHeight = 41;
-juce::Rectangle<int> keyControlBounds(const std::string &id, int height) {
+juce::Rectangle<int> keyControlBounds(std::string_view uid, const std::string &id, int height) {
+    const auto p = keyParamIdsFor(uid);
+    if (!p) return {};
     constexpr int h = ParameterControl::kHeight, w = ParameterControl::kWidth;
-    if (height >= h + keyMenuHeight && (id == "12" || id == "15"))
-        return {id == "12" ? 0 : w, 0, w - 4, h};
-    if (height >= 2 * h + keyMenuHeight && (id == "13" || id == "14"))
-        return {id == "13" ? 0 : w, h + keyMenuHeight, w - 4, h};
+    if (height >= h + keyMenuHeight && (id == p->sidechain || id == p->listen))
+        return {id == p->sidechain ? 0 : w, 0, w - 4, h};
+    if (height >= 2 * h + keyMenuHeight && (id == p->gain || id == p->mix))
+        return {id == p->gain ? 0 : w, h + keyMenuHeight, w - 4, h};
     return {};
 }
 } // namespace
@@ -2484,7 +2500,7 @@ int DevicePanelView::widthFor(int height) const noexcept {
                      (!functionBands_.empty() || !functionSections_.empty()) ? kPageHeight : 0);
     const int rows = std::max(1, (height - top - 2) / ParameterControl::kHeight);
     const auto count = static_cast<std::size_t>(std::count_if(controls.begin(), controls.end(), [&](const auto &c) {
-        return (!keySource_ || keyControlBounds(c->parameter, height - top).isEmpty()) && parameterShown(c->parameter);
+        return (!keySource_ || keyControlBounds(data ? data->uid : std::string_view{}, c->parameter, height - top).isEmpty()) && parameterShown(c->parameter);
     }));
     const int columns = static_cast<int>((count + static_cast<std::size_t>(rows) - 1) /
                                          static_cast<std::size_t>(rows));
@@ -2641,7 +2657,7 @@ void DevicePanelView::resized() {
         control->setVisible(shown);
         if (!shown) continue;
         if (keySource_) {
-            const auto bounds = keyControlBounds(control->parameter, getHeight() - top);
+            const auto bounds = keyControlBounds(data ? data->uid : std::string_view{}, control->parameter, getHeight() - top);
             if (!bounds.isEmpty()) {
                 control->setBounds(bounds.translated(6, top));
                 continue;
@@ -3148,7 +3164,8 @@ const char *keyTapName(const std::string &tap) {
 } // namespace
 
 void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
-    if (mixCard_ || !d.available || d.format != "internal" || d.uid != "org.adidaw.builtin.compressor") {
+    const auto keyParams = d.available && d.format == "internal" ? keyParamIdsFor(d.uid) : std::nullopt;
+    if (mixCard_ || !keyParams) {
         keySource_.reset();
         keyTap_.reset();
         return;
@@ -3180,7 +3197,7 @@ void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
         return c.current && c.source;
     });
     const bool connected = selected != choices.end();
-    const bool active = builtin_card::value(d, "12") >= .5 && strip.setKey && !choices.empty();
+    const bool active = builtin_card::value(d, keyParams->sidechain) >= .5 && strip.setKey && !choices.empty();
     keySource_->setButtonText(connected ? juce::String::fromUTF8(selected->name.c_str()) : juce::String("Audio From"));
     keySource_->setTooltip(keySource_->getButtonText());
     keySource_->setEnabled(active);

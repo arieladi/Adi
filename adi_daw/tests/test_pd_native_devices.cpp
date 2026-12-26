@@ -60,8 +60,8 @@ constexpr std::array<Fixture, 23> fixtures{{
     {"Color Cab.pd", 2, {{{2, 0.7f}, {0, 0}, {0, 0}, {0, 0}}}},
     {"Compressor.pd", 4, {{{12, 1}, {13, 6}, {14, 25}, {6, 1}}}},
     {"Limiter.pd", 2, {{{1, 12}, {2, -6}, {4, 2}, {6, 2}}}},
-    {"Gate.pd", 2, {{{1, -30}, {6, -20}, {7, 1}, {8, 1}}}},
-    {"Glue Compressor.pd", 2, {{{1, -30}, {2, 2}, {4, 2}, {7, 60}}}},
+    {"Gate.pd", 4, {{{1, -30}, {6, -20}, {7, 1}, {8, 1}}}},
+    {"Glue Compressor.pd", 4, {{{1, -30}, {2, 2}, {4, 2}, {7, 60}}}},
     {"Delay.pd", 2, {{{3, 1}, {5, 1}, {10, 55}, {25, 80}}}},
     {"EQEight.pd", 2, {{{3, 1100}, {4, 6}, {83, 0}, {87, 1}}}},
     {"Hybrid Reverb.pd", 2, {{{1, 2}, {8, 2.5f}, {13, 120}, {14, 70}}}},
@@ -418,10 +418,148 @@ void positionForwarding() {
           "a core with only sync gets the quarter notes and playing, as before");
 }
 
+
+// SC-302: bit-exact native vs real-Pd parity for Gate.pd and Glue Compressor.pd
+// with an active stereo external sidechain key, S/C Gain, S/C Mix, S/C Listen,
+// and null-sidechain transitions.
+void sidechainKeyParity(const char* file, float thresholdDb, int extraParamId, float extraParamValue) {
+    const auto text = read(std::string(ADI_DEVICE_PATCH_DIR) + "/" + file);
+    const auto declarations = adi::device::parsePdDeclarations(text);
+    LibPdEngine native(ADI_DEVICE_PATCH_DIR, file, 4, 2);
+    LibPdEngine pd(ADI_DEVICE_PATCH_DIR, file, 4, 2,
+                   LibPdEngine::Execution::PureData, LibPdEngine::BlockMode::WholeBlocks);
+    LibPdEngine noKey(ADI_DEVICE_PATCH_DIR, file, 4, 2);
+    native.addSearchPath(ADI_PD_PATCH_DIR);
+    pd.addSearchPath(ADI_PD_PATCH_DIR);
+    noKey.addSearchPath(ADI_PD_PATCH_DIR);
+    adi::device::PdLatencyReceiver nativeLatency, pdLatency, noKeyLatency;
+    std::string error;
+    check(native.open(nativeLatency, error) && pd.open(pdLatency, error) && noKey.open(noKeyLatency, error),
+          file, "SC-302 sidechain parity: engines open");
+    check(native.isNative() && !pd.isNative() && noKey.isNative(),
+          file, "SC-302 sidechain parity: independent execution paths");
+    native.prepare(48000, 64);
+    pd.prepare(48000, 64);
+    noKey.prepare(48000, 64);
+    native.bindParameters(declarations);
+    pd.bindParameters(declarations);
+    noKey.bindParameters(declarations);
+
+    const auto setBoth = [&](int id, float value, bool alsoNoKey = true) {
+        countAllocations = true;
+        const bool n = native.sendParameter(id, value);
+        countAllocations = false;
+        const bool pOk = pd.sendParameter(id, value);
+        const bool nkOk = !alsoNoKey || noKey.sendParameter(id, value);
+        check(n && pOk && nkOk, file, "SC-302 sidechain parity: parameter reaches engines");
+    };
+
+    allocations = 0;
+    setBoth(1, thresholdDb);
+    setBoth(extraParamId, extraParamValue);
+    // Enable external sidechain with non-trivial Gain (+6.5 dB) and Mix (100%).
+    setBoth(9, 1.0f);
+    setBoth(10, 6.5f);
+    setBoth(11, 100.0f);
+    setBoth(12, 0.0f);
+
+    std::array<std::array<float, 80>, 4> input{}, sidechain{}, silentKey{}, actual{}, expected{}, baseline{};
+    std::array<const float*, 4> in{}, sc{}, scSilent{};
+    std::array<float*, 4> outNative{}, outPd{}, outNoKey{};
+    constexpr int offset = 7;
+    double maxError = 0, keyDiff = 0, listenDiff = 0, mixDiff = 0;
+    bool guards = true, finite = true, bitExact = true;
+
+    for (int block = 0; block < 200; ++block) {
+        if (block == 48) {
+            // Exercise fractional negative Gain and partial Mix (internal + external blend).
+            setBoth(10, -9.25f);
+            setBoth(11, 45.0f);
+        } else if (block == 96) {
+            // Exercise S/C Listen ON with positive Gain and 75% Mix.
+            setBoth(10, 3.0f);
+            setBoth(11, 75.0f);
+            setBoth(12, 1.0f);
+        } else if (block == 144) {
+            // Exercise S/C Listen OFF transition (zero key leak into programme).
+            setBoth(12, 0.0f);
+            setBoth(10, 12.0f);
+            setBoth(11, 100.0f);
+        }
+        for (std::size_t channel = 0; channel < input.size(); ++channel) {
+            in[channel] = input[channel].data();
+            sc[channel] = sidechain[channel].data();
+            scSilent[channel] = silentKey[channel].data();
+            outNative[channel] = actual[channel].data();
+            outPd[channel] = expected[channel].data();
+            outNoKey[channel] = baseline[channel].data();
+            actual[channel].fill(123.0f);
+            expected[channel].fill(123.0f);
+            baseline[channel].fill(123.0f);
+            silentKey[channel].fill(0.0f);
+            for (std::size_t frame = 0; frame < input[channel].size(); ++frame) {
+                const auto position = static_cast<double>(block * 64) + static_cast<double>(frame);
+                const double phase = 0.053 * position + static_cast<double>(channel);
+                input[channel][frame] = static_cast<float>(0.05 * std::sin(phase));
+                // Strong pulsed stereo key distinct from programme audio.
+                const bool pulse = ((block / 4) % 2) == 0;
+                sidechain[channel][frame] = pulse
+                    ? static_cast<float>(0.65 * std::cos(phase * 0.41 + 0.7))
+                    : 0.0f;
+            }
+        }
+        adi::engine::NodeIo io;
+        io.in = in.data();
+        io.sidechain = (block >= 160 && block < 176) ? nullptr : sc.data();
+        io.channels = 2;
+        io.blockOffset = offset;
+        io.frames = 64;
+
+        io.out = outNative.data();
+        countAllocations = true;
+        native.process(io);
+        countAllocations = false;
+        io.out = outPd.data();
+        pd.process(io);
+
+        io.sidechain = scSilent.data();
+        io.out = outNoKey.data();
+        noKey.process(io);
+
+        for (int channel = 0; channel < 2; ++channel) {
+            const auto c = static_cast<std::size_t>(channel);
+            for (std::size_t frame = 0; frame < actual[c].size(); ++frame) {
+                if (frame < offset || frame >= offset + 64) {
+                    guards &= actual[c][frame] == 123.0f && expected[c][frame] == 123.0f;
+                    continue;
+                }
+                finite &= std::isfinite(actual[c][frame]) && std::isfinite(expected[c][frame]);
+                bitExact &= sameSample(actual[c][frame], expected[c][frame]);
+                maxError = std::max(maxError, std::abs(static_cast<double>(actual[c][frame]) -
+                                                       expected[c][frame]));
+                const double diffFromSilent = std::abs(static_cast<double>(actual[c][frame]) - baseline[c][frame]);
+                if (block >= 8 && block < 48) keyDiff = std::max(keyDiff, diffFromSilent);
+                if (block >= 56 && block < 96) mixDiff = std::max(mixDiff, diffFromSilent);
+                if (block >= 104 && block < 144)
+                    listenDiff = std::max(listenDiff, std::abs(static_cast<double>(actual[c][frame]) - input[c][frame]));
+            }
+        }
+    }
+    check(finite && bitExact && maxError == 0, file,
+          "SC-302 sidechain parity: native and real-Pd match bit-exact across Gain, Mix, Listen and null key");
+    check(allocations == 0 && guards, file, "SC-302 sidechain parity: zero allocations and clean guards");
+    check(keyDiff > 1e-3 && mixDiff > 1e-4 && listenDiff > 1e-2, file,
+          "SC-302 sidechain parity: external key, Gain/Mix, and Listen audibly drive the output");
+    std::printf("PARITY-SC302 %s max-error %.9g key-diff %.6g mix-diff %.6g listen-diff %.6g\n",
+                file, maxError, keyDiff, mixDiff, listenDiff);
+}
+
 int main() {
     positionForwarding();
     recognition();
     for (const auto& fixture : fixtures) parity(fixture);
+    sidechainKeyParity("Gate.pd", -25.0f, 8, 1.0f);
+    sidechainKeyParity("Glue Compressor.pd", -20.0f, 2, 2.0f);
     colorCabReplacements(48000);
     colorCabReplacements(44100);
     reprepareTail("Delay.pd");

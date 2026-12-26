@@ -50,6 +50,9 @@ class MidiInputFeed {
         bool track = false, remote = false, mpe = false;
         std::uint64_t serial = 0; // which opening of the slot: a new one starts with a clean parser
         std::uint64_t portKey = 0;
+        // SC-406: optional initial MPE zone when `mpe` is on (inactive defaults to Lower Zone 15);
+        // MPE 1.0 Configuration Messages (RPN 00 06 on ch 1/16) also switch zones live.
+        engine::MpeZone mpeZone{};
     };
     static constexpr std::size_t kMaxSources = 64;
     // Events taken from the rings in one block; the rest wait in their rings for the next.
@@ -171,10 +174,15 @@ class MidiInputFeed {
                 parser.reset();
                 seen_[s.port] = s.serial;
                 mpe_[s.port] = !s.mpe;
+                mpeZone_[s.port] = {};
             }
-            if (mpe_[s.port] != s.mpe) {
-                parser.setZone(s.mpe ? engine::MpeZone::lower() : engine::MpeZone{});
+            if (mpe_[s.port] != s.mpe || mpeZone_[s.port] != s.mpeZone) {
+                const auto initialZone = s.mpe ? (s.mpeZone.active ? s.mpeZone : engine::MpeZone::lower())
+                                               : engine::MpeZone{};
+                parser.setZone(initialZone);
+                parser.setAcceptMcm(s.mpe);
                 mpe_[s.port] = s.mpe;
+                mpeZone_[s.port] = s.mpeZone;
             }
             const std::size_t share = (kMaxPerBlock - pending_) / (n - j);
             MidiPortEvent e;
@@ -305,6 +313,7 @@ class MidiInputFeed {
     std::size_t start_ = 0;
     std::array<std::uint64_t, kMaxSources> seen_{};
     std::array<bool, kMaxSources> mpe_{};
+    std::array<engine::MpeZone, kMaxSources> mpeZone_{};
     std::array<PendingInput, kMaxPerBlock> buffer_{};
     std::size_t pending_ = 0;
     std::int64_t last_ = -1;

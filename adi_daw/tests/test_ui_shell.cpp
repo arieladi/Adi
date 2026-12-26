@@ -40895,8 +40895,81 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         for (auto which : {Chooser::MainOut, Chooser::CueOut})
             check(list(which) == juce::StringArray{"1/2*", "1", "2", "|", "Configure..."},
                   "SC-624: Main and Cue both offer 1/2, 1, 2, a separator and Configure");
+        // SC-624: measure bright chooser text luminance while 1/2 is available, then prove
+        // disabling 1/2 greys both Cue Out and Main Out choosers and repaints the Master strip
+        // even without a song edit.
+        const auto chooserPeakBrightness = [&](MixerStrip &strip, int yTop) {
+            juce::Image img(juce::Image::ARGB, std::max(1, strip.getWidth()), std::max(1, strip.getHeight()),
+                            true, juce::SoftwareImageType{});
+            juce::Graphics g(img);
+            strip.paint(g);
+            float peak = 0.f;
+            const int x0 = 6, x1 = std::max(x0 + 1, strip.getWidth() - 18);
+            const int y0 = std::max(0, yTop + 1), y1 = std::min(img.getHeight(), yTop + 12);
+            for (int yy = y0; yy < y1; ++yy)
+                for (int xx = x0; xx < x1; ++xx)
+                    peak = std::max(peak, img.getPixelAt(xx, yy).getBrightness());
+            return peak;
+        };
+        const float cueBright = chooserPeakBrightness(*master, 24 + 73);
+        const float mainBright = chooserPeakBrightness(*master, 24 + 103);
+        struct TrackingPeer final : UiFakePeer {
+            explicit TrackingPeer(juce::Component &c) : UiFakePeer(c) {}
+            void repaint(const juce::Rectangle<int> &area) override {
+                UiFakePeer::repaint(area);
+                dirty.add(area);
+            }
+            juce::RectangleList<int> dirty;
+        };
+        struct TrackingHost final : juce::Component {
+#if JUCE_VERSION >= 0x090005
+            juce::ComponentPeer *createNewPeer(const juce::DesktopWindowOptions &) override { return new TrackingPeer(*this); }
+#else
+            juce::ComponentPeer *createNewPeer(int, void *) override { return new TrackingPeer(*this); }
+#endif
+        } peerHost;
+        peerHost.setSize(1440, 900);
+        peerHost.addAndMakeVisible(root);
+        peerHost.setVisible(true);
+        peerHost.addToDesktop(0);
+        auto *fakePeer = dynamic_cast<TrackingPeer *>(peerHost.getPeer());
+        const auto masterRect = [&]() {
+            return master ? peerHost.getLocalArea(master, master->getLocalBounds()) : juce::Rectangle<int>{};
+        };
+        root.frame();
+        if (fakePeer) fakePeer->dirty.clear();
         configuredPairs = {};
         grantedOutputs->trackStereoPairs = 0;
+        root.frame();
+        const bool repaintedOnDisable = fakePeer && fakePeer->dirty.intersectsRectangle(masterRect());
+        const float cueDim = chooserPeakBrightness(*master, 24 + 73);
+        const float mainDim = chooserPeakBrightness(*master, 24 + 103);
+        check(fakePeer != nullptr && repaintedOnDisable,
+              "SC-624: disabling 1/2 in Output Config repaints the Master strip choosers without a song edit");
+        check(cueDim < cueBright - 0.1f && mainDim < mainBright - 0.1f,
+              "SC-624: stored unavailable 1/2 renders greyed on both Cue Out and Main Out choosers");
+        // Verify Arrangement Master strip also shows Cue Out greyed (alpha < 0.6) when 1/2 is disabled.
+        root.command(AppCommands::ToggleMixerView);
+        root.frame();
+        auto *arrMaster = row(root.mixer, mainId);
+        check(arrMaster != nullptr && arrMaster->cueOut.getButtonText() == "1/2" && arrMaster->cueOut.getAlpha() < 0.6f,
+              "SC-624: Arrangement Cue Out button keeps stored 1/2 greyed when unavailable");
+        root.command(AppCommands::ToggleMixerView);
+        root.frame();
+        master = row(root.mixerView, mainId);
+        if (fakePeer) fakePeer->dirty.clear();
+        configuredPairs = speakers;
+        grantedOutputs->trackStereoPairs = 1;
+        root.frame();
+        const bool repaintedOnRestore = fakePeer && fakePeer->dirty.intersectsRectangle(masterRect());
+        const float mainRestored = master ? chooserPeakBrightness(*master, 24 + 103) : 0.f;
+        check(repaintedOnRestore && mainRestored > mainDim + 0.1f,
+              "SC-624: re-enabling 1/2 repaints the Master strip and restores bright chooser text");
+        peerHost.removeChildComponent(&root);
+        peerHost.removeFromDesktop();
+        configuredPairs = {};
+        grantedOutputs->trackStereoPairs = 0;
+        root.frame();
         for (auto which : {Chooser::MainOut, Chooser::CueOut})
             check(list(which) == juce::StringArray{"1", "2", "|", "Configure..."},
                   "SC-629: disabling the pair leaves both monos without retargeting the saved pair");
@@ -53263,6 +53336,70 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     oscillator.mix(io, 48000.);
     check(!panel.testTone() && left[401] == 0.1f && left == right,
           "closing Settings ramps the tone out and leaves project audio alone");
+    // SC-08: midi.chaseNotes, midi.port.remote, music.middleC, music.pitchNaming, and
+    // library.maxResults are available in Settings and take live effect in their consumers.
+    panel.find("Chase MIDI Notes");
+    check(available("midi.chaseNotes") && settingAvailable("midi.port.remote"),
+          "SC-08: Chase MIDI Notes and MIDI port Remote are active in Settings");
+    panel.find("Middle C");
+    check(available("music.middleC"), "SC-08: Middle C is active in Settings");
+    panel.find("Pitch naming");
+    check(available("music.pitchNaming"), "SC-08: Pitch naming is active in Settings");
+    panel.find("Maximum browser results");
+    check(available("library.maxResults"), "SC-08: Maximum browser results is active in Settings");
+    StoreError sc08Err{};
+    auto sc08Store = Store::createEmpty(dir / "sc08-settings.adi", sc08Err);
+    check(sc08Store != nullptr, "SC-08: create settings consumer fixture");
+    if (sc08Store) {
+        sc08Store->db().exec("INSERT INTO project(id,name) VALUES(1,'SC08')");
+        engine::ProjectView sc08View;
+        sc08View.refresh(*sc08Store);
+        OpSubmitter sc08Submit(*sc08Store, sc08View);
+        TransportMailbox sc08Mailbox;
+        ViewStateStore sc08Views(*sc08Store);
+        SessionState sc08Session(*sc08Store);
+        AppCommands sc08Commands(settings);
+        AdiRootComponent sc08Root(sc08View, sc08Submit, sc08Mailbox, sc08Commands, sc08Views, sc08Session, "sc08");
+        sc08Commands.activate(sc08Root);
+        sc08Root.setSize(1200, 800);
+        sc08Root.frame();
+        const auto *chaseSetting = settings::find("midi.chaseNotes");
+        const auto *middleSetting = settings::find("music.middleC");
+        const auto *namingSetting = settings::find("music.pitchNaming");
+        const auto *maxResSetting = settings::find("library.maxResults");
+        check(chaseSetting && panel.change(*chaseSetting, false),
+              "SC-08: Settings toggles midi.chaseNotes off");
+        sc08Commands.reload();
+        check(!sc08Commands.chaseMidiNotes(),
+              "SC-08: toggling midi.chaseNotes in Settings updates AppCommands::chaseMidiNotes()");
+        check(middleSetting && panel.change(*middleSetting, "C4") && sc08Root.clipView.notes.named(60) == "C4",
+              "SC-08: music.middleC = C4 labels middle C as C4 in the Note Editor");
+        check(namingSetting && panel.change(*namingSetting, "german") &&
+                  sc08Root.clipView.notes.named(71) == "H4",
+              "SC-08: music.pitchNaming = german labels B natural as H in the Note Editor");
+        sc08Root.clipView.notes.spelling = NoteSpelling::Flats;
+        check(sc08Root.clipView.notes.named(70) == "B4",
+              "SC-08: music.pitchNaming = german with Flats labels Bb as B");
+        check(namingSetting && panel.change(*namingSetting, "solfege") &&
+                  sc08Root.clipView.notes.named(60) == "Do4" && sc08Root.clipView.notes.named(71) == "Si4",
+              "SC-08: music.pitchNaming = solfege labels C as Do and B as Si");
+        const auto selectableRows = [&] {
+            return std::ranges::count_if(sc08Root.browser.rows(), [](const auto &r) { return r.selectable(); });
+        };
+        sc08Root.browser.search.setText("e", true);
+        const auto unlimitedRows = selectableRows();
+        check(unlimitedRows > 2 && maxResSetting && panel.change(*maxResSetting, std::int64_t{2}),
+              "SC-08: Browser search yields > 2 results with default unlimited maxResults and accepts cap = 2");
+        sc08Commands.reload();
+        check(selectableRows() == 2 && !sc08Root.browser.rows().empty() && sc08Root.browser.rows().back().selectable(),
+              "SC-08: library.maxResults = 2 caps Browser search results to 2 selectable rows with no orphaned heading");
+        check(maxResSetting && panel.change(*maxResSetting, std::int64_t{0}),
+              "SC-08: restore library.maxResults = 0 (unlimited)");
+        sc08Commands.reload();
+        check(selectableRows() == unlimitedRows,
+              "SC-08: library.maxResults = 0 restores all matching Browser search results");
+        sc08Commands.detach(sc08Root);
+    }
 }
 // The keyboard into the session (N60's window half): the feed drains every port's ring on the
 // audio thread, in time order across ports, each event stamped in the block's stream samples.

@@ -61,8 +61,12 @@ struct MpeZone {
         return active && chan1 >= firstMember && chan1 <= lastMember;
     }
 
-    /// MPE 1.0's lower zone: master 1, members 2..(1+n).
+    /// MPE 1.0's lower zone: master 1, members 2..(1+n). memberCount == 0 yields an inactive zone.
     [[nodiscard]] static MpeZone lower(std::uint8_t memberCount = 15) noexcept;
+    /// MPE 1.0's upper zone: master 16, members (16-n)..15. memberCount == 0 yields an inactive zone.
+    [[nodiscard]] static MpeZone upper(std::uint8_t memberCount = 15) noexcept;
+
+    [[nodiscard]] friend bool operator==(const MpeZone&, const MpeZone&) noexcept = default;
 };
 
 /// Bytes in, `Event`s out.
@@ -81,7 +85,13 @@ public:
     // Changes affect subsequent expression. Held notes keep their IDs until
     // release, even when their channel changes membership.
     void setZone(const MpeZone& z) noexcept;
+    void setZones(const MpeZone& lower, const MpeZone& upper) noexcept;
     [[nodiscard]] const MpeZone& zone() const noexcept { return zone_; }
+    [[nodiscard]] const MpeZone& lowerZone() const noexcept { return lowerZone_; }
+    [[nodiscard]] const MpeZone& upperZone() const noexcept { return upperZone_; }
+    /// Honour MPE 1.0 Configuration Messages (RPN 00 06 on ch 1/16) and Pitch Bend Sensitivity (RPN 00 00).
+    void setAcceptMcm(bool allow) noexcept { acceptMcm_ = allow; }
+    [[nodiscard]] bool acceptMcm() const noexcept { return acceptMcm_; }
 
     /// Where in the current block subsequent events land. The caller sets this
     /// from the driver's timestamp before feeding the bytes of that packet.
@@ -129,6 +139,8 @@ private:
         std::array<std::uint32_t,128> dropped{};
         InitialExpression idle{};
         std::int16_t timbreMsb=-1; // the LSB can refine a previously received MSB
+        std::uint8_t rpnMsb=0x7F;
+        std::uint8_t rpnLsb=0x7F;
     };
 
     bool emit(Sink sink, void* ctx, const Event& e) noexcept;
@@ -142,7 +154,15 @@ private:
         return chans_[chan1 >= 1 && chan1 <= 16 ? chan1 - 1 : 0];
     }
 
+    [[nodiscard]] const MpeZone* memberZone(std::uint8_t chan1) const noexcept;
+    [[nodiscard]] const MpeZone* masterZone(std::uint8_t chan1) const noexcept;
+    void applyMcm(std::uint8_t masterChan, std::uint8_t memberCount) noexcept;
+    void applyBendRange(std::uint8_t chan1, std::uint8_t semitones) noexcept;
+
     MpeZone zone_{};
+    MpeZone lowerZone_{};
+    MpeZone upperZone_{};
+    bool acceptMcm_ = false;
     std::array<ChannelState, 16> chans_{};
     std::int32_t  frame_ = 0;
     std::uint64_t nextNoteId_ = 1;   ///< 0 means "unassigned" (events.hpp)

@@ -736,10 +736,52 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
                 cueOut.setButtonText(cueMono_ ? juce::String(cueFirstChannel_ + 1) : cuePairLabel(cueFirstChannel_));
             }
         }
-    if (!panel_.vertical() && kind_ == "master") {
+    if (kind_ == "master") {
         const auto &root = panel_.root;
         const auto grant = root.physicalOutputChannels ? root.physicalOutputChannels() : std::nullopt;
-        cueOut.setAlpha(monitorAvailable(root, cueFirstChannel_, cueMono_, grant) ? 1.f : .45f);
+        if (!panel_.vertical())
+            cueOut.setAlpha(monitorAvailable(root, cueFirstChannel_, cueMono_, grant) ? 1.f : .45f);
+        // SC-624: Output Config changes can flip a stored Main Out or Cue Out between available and
+        // greyed without changing the song snapshot; hash the display state without allocating so
+        // steady frames stay allocation-free and repaint only when either display changes.
+        std::uint64_t hash = 14695981039346656037ULL;
+        const auto mixByte = [&](std::uint8_t byte) noexcept {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        };
+        const auto mixInt = [&](int value) noexcept {
+            const auto bits = static_cast<std::uint32_t>(value);
+            for (int shift = 0; shift < 32; shift += 8)
+                mixByte(static_cast<std::uint8_t>((bits >> shift) & 0xffu));
+        };
+        const auto hashChooser = [&](RoutingChooser which) noexcept {
+            const auto [first, mono] = selectedOutput(which);
+            const bool avail = monitorAvailable(root, first, mono, grant);
+            mixInt(first);
+            mixByte(mono ? 1u : 0u);
+            mixByte(avail ? 1u : 0u);
+            const auto &configured = mono ? root.monoAudioOutputs : root.externalAudioOutputs;
+            if (configured) {
+                for (const auto &[channel, name] : configured()) {
+                    if (channel == first) {
+                        for (const char ch : name)
+                            mixByte(static_cast<std::uint8_t>(ch));
+                        break;
+                    }
+                }
+            }
+            mixByte(0xffu);
+        };
+        hashChooser(RoutingChooser::MainOut);
+        hashChooser(RoutingChooser::CueOut);
+        const auto signature = static_cast<juce::int64>(hash);
+        static const juce::Identifier kMonitorDisplay("adi.monitorDisplay");
+        auto &props = getProperties();
+        const auto *stored = props.getVarPointer(kMonitorDisplay);
+        if (stored == nullptr || !stored->isInt64() || static_cast<juce::int64>(*stored) != signature) {
+            props.set(kMonitorDisplay, signature);
+            repaint();
+        }
     }
     if (changed && t && !dragging_) {
         volume.setValue(std::max(kFloorDb, static_cast<double>(t->volumeDb)),

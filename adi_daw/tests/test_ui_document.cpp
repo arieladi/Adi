@@ -339,6 +339,119 @@ void historyCompactsBetweenEdits(const std::filesystem::path &path) {
               document->ops().undo().ok,
           "SC-171: the compacted history still takes edits and undoes them");
 }
+
+// SC-170: never VACUUM while the song is playing, recording, or during a quiet tick;
+// reclaim freed pages on song close when >= 25% of the file and >= 4 MiB are free.
+void historyFileCompactionRespectsTransportAndClose(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-170 doc: open a project");
+    if (!doc) return;
+    doc->store().db().exec(
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(91,'vst3','sc170.sampler','Sampler','instrument');"
+        "INSERT INTO device_chains(id,track_id) VALUES(91,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(91,91,0,91,'Sampler')");
+    const auto addPresets = [&](int startIndex, int count) {
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 25000000;
+        check(History(doc->store()).setUndoRetentionPolicy(generous).ok, "SC-170 doc: generous cap");
+        for (int i = 0; i < count; ++i) {
+            std::vector<std::uint8_t> bytes(512 * 1024);
+            std::uint64_t x = static_cast<std::uint64_t>(startIndex + i + 1) * std::uint64_t{0x9e3779b97f4a7c15ULL};
+            for (std::size_t off = 0; off < bytes.size(); off += 8) {
+                x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+                const std::uint64_t v = x * std::uint64_t{0x2545f4914f6cdd1dULL};
+                std::memcpy(bytes.data() + off, &v, 8);
+            }
+            const auto hash = media::blake3Bytes(std::span<const std::byte>(
+                reinterpret_cast<const std::byte *>(bytes.data()), bytes.size()));
+            check(static_cast<bool>(hash), "SC-170 doc: hash blob");
+            SQLite::Statement ins(doc->store().db(),
+                                  "INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+            ins.bind(1, hash.hex);
+            ins.bind(2, bytes.data(), static_cast<int>(bytes.size()));
+            ins.bind(3, static_cast<std::int64_t>(bytes.size()));
+            ins.exec();
+            OpRequest op;
+            op.opType = "device.loadState";
+            op.payload = {{"dev", 91}, {"role", "chunk"}, {"hash", hash.hex}, {"hint", "preset"}};
+            check(doc->ops().submit(op).ok, "SC-170 doc: commit preset");
+        }
+        (void)doc->store().db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    };
+
+    int vacuums = 0;
+    sqlite3_trace_v2(
+        doc->store().db().getHandle(), SQLITE_TRACE_STMT,
+        [](unsigned, void *ctx, void *, void *x) -> int {
+            if (x && std::strcmp(static_cast<const char *>(x), "VACUUM") == 0)
+                ++(*static_cast<int *>(ctx));
+            return 0;
+        },
+        &vacuums);
+
+    doc->prepare(48000.0, 64);
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+
+    // 1. Playing: lowering the undo cap trims rows but never VACUUMs.
+    addPresets(0, 18);
+    const auto sizeBeforePlay = std::filesystem::file_size(path);
+    check(sizeBeforePlay > 8000000, "SC-170 doc: song grew past 8 MB before play");
+    doc->mailbox().post(ui::TransportMailbox::Command::Play);
+    doc->process(io);
+    check(doc->mailbox().playing(), "SC-170 doc: transport is playing");
+    UndoRetentionPolicy tight;
+    tight.maxBytes = 200000;
+    const auto playCap = History(doc->store()).setUndoRetentionPolicy(tight);
+    const auto blobsAfterPlay = doc->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+    check(playCap.ok && blobsAfterPlay <= 5 && vacuums == 0,
+          (std::string("SC-170 doc: setUndoRetentionPolicy while playing prunes rows with 0 VACUUMs (vacuums=") +
+              std::to_string(vacuums) + ")").c_str());
+    doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+    doc->process(io);
+    check(!doc->mailbox().playing(), "SC-170 doc: transport stopped");
+
+    // 2. Recording: lowering the undo cap trims rows but never VACUUMs.
+    addPresets(100, 18);
+    vacuums = 0;
+    doc->setAutomationArmed(true);
+    check(doc->startRecording(0, 0, false) && doc->recording(), "SC-170 doc: recording started");
+    const auto recCap = History(doc->store()).setUndoRetentionPolicy(tight);
+    const auto blobsAfterRec = doc->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+    check(recCap.ok && blobsAfterRec <= 5 && vacuums == 0,
+          (std::string("SC-170 doc: setUndoRetentionPolicy while recording prunes rows with 0 VACUUMs (vacuums=") +
+              std::to_string(vacuums) + ")").c_str());
+    doc->stopRecording();
+    for (int i = 0; i < 10 && (doc->recording() || doc->landingTake()); ++i) {
+        doc->process(io);
+        doc->tick(1000 + i * 50);
+    }
+
+    // 3. Quiet tick compaction never VACUUMs.
+    doc->tick(10'000);
+    doc->tick(10'000 + ui::ProjectDocument::kHistoryCompactionQuietMs);
+    check(vacuums == 0,
+          (std::string("SC-170 doc: quiet tick compaction never runs VACUUM (vacuums=") + std::to_string(vacuums) + ")").c_str());
+
+    // 4. Closing the document compacts the >= 25% & >= 4 MiB freed pages cleanly.
+    const auto sizeBeforeClose = std::filesystem::file_size(path);
+    doc.reset();
+    const auto sizeAfterClose = std::filesystem::file_size(path);
+    StoreError openErr{};
+    auto reopened = Store::open(path, openErr);
+    const auto freelist = reopened ? reopened->db().execAndGet("PRAGMA freelist_count").getInt64() : -1;
+    check(reopened != nullptr && sizeAfterClose < sizeBeforeClose / 2 && freelist == 0 &&
+              reopened->db().execAndGet("PRAGMA integrity_check").getString() == "ok",
+          (std::string("SC-170 doc: closing the song compacts freed pages cleanly (before=") +
+              std::to_string(sizeBeforeClose) + ", after=" + std::to_string(sizeAfterClose) +
+              ", freelist=" + std::to_string(freelist) + ")").c_str());
+}
+
 void keptRedoReload(const std::filesystem::path &path) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
@@ -13058,6 +13171,12 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--sc170-compaction-only") {
+        test::TempDirectory dir("ui_document", "sc170-compaction");
+        historyFileCompactionRespectsTransportAndClose(dir.path() / "sc170.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--swap-zone-only") {
         test::TempDirectory dir("ui_document", "swap-zone");
         hotSwapLiveState(dir.path());
@@ -14550,6 +14669,7 @@ int main(int argc, char **argv) {
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
     historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
+    historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());
