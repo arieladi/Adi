@@ -543,3 +543,11 @@ SC-680, main c86bfbfc0. Start Arrangement Record on only a MIDI track, play two 
 SC-692 and SC-699. With Link Loop to Selection on, I dragged a two-bar range on the second track and saw Undo Set Loop Brace. During recording Undo was disabled and explained when it would return. I dragged a different range, then selected the start and used Edit > Insert Silence. The refusal stayed in the Status Bar and the brace stayed on bars 2 to 4, also in the saved song. Notes from before and after these gestures landed in one clip.
 
 Build follow-up. C1128 repeated on tests/test_ui_document.cpp by itself. With /bigobj on that one object I counted 66,710 sections. All 27 window tests, all five native export checks and the native window smoke check passed on main with this local build adjustment. Testing the guarded build change in a separate clean build.
+
+## Document tests compile in a clean Windows Debug build · Codex work seat · 26 December 2026
+
+On c86bfbfc0, tests/test_ui_document.cpp hit C1128 twice in Debug, in the full build and compiling the object alone. The same source with /bigobj produced 66,710 sections. The existing guarded source list now covers the document and its test. Two lines changed including the comment, no test or runtime code changed.
+
+Fresh build of b0c52ed09 with warnings as errors, the device tier enabled and no local flags. All 27 window tests including the document suite, all five native export checks and the native window smoke check passed on Windows.
+
+For win: codex-work/document-sections at b0c52ed09 is ready
