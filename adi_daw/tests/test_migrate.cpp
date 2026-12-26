@@ -9,6 +9,7 @@
 // file must then match a fresh one object for object.
 
 #include "adi/media/media_ops.hpp"
+#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/check.hpp"
@@ -643,6 +644,14 @@ void testSessionMigration() {
 
     adi::test::TempDirectory temp("migrate", "session");
     const auto file = buildSongAt24(temp.path(), "before-session.adi");
+    {
+        // A song saved by an older ADI was last written by an older SQLite.
+        // Its number sits in header bytes 96-99; SQLite only reads it there.
+        std::fstream header(file, std::ios::in | std::ios::out | std::ios::binary);
+        header.seekp(96);
+        const char olderSqlite[4]{0x00, 0x2E, 0x3F, static_cast<char>(0xD9)}; // 3031001
+        header.write(olderSqlite, sizeof olderSqlite);
+    }
     std::set<Object> objectsBefore;
     std::map<std::string, std::vector<std::string>> rowsBefore;
     {
@@ -704,20 +713,23 @@ void testSessionMigration() {
               backup.filename().string().rfind("Before upgrade from 1.24-", 0) == 0,
           "the upgrade is reported and its copy sits in the song's own folder");
     if (!backup.empty() && fs::is_regular_file(backup)) {
-        // SQLite's backup writes three bookkeeping counters of the file header
-        // anew: the change counter (bytes 24-27), the schema cookie (40-43) and
-        // the version-valid-for number (92-95). Every other byte is the 1.24 file.
+        // SQLite's backup writes four fields of the file header anew: the
+        // change counter (bytes 24-27), the schema cookie (40-43), the
+        // version-valid-for number (92-95) and the number of the SQLite that
+        // wrote the file (96-99), which differs when an older ADI saved the
+        // song. Every other byte is the 1.24 file.
         auto copyBytes = readFile(backup);
         auto originalBytes = bytesBefore;
         const bool sized = copyBytes.size() == originalBytes.size() && copyBytes.size() > 100;
         if (sized) {
-            for (const std::ptrdiff_t at : {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}}) {
+            for (const std::ptrdiff_t at :
+                 {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}, std::ptrdiff_t{96}}) {
                 std::fill_n(copyBytes.begin() + at, 4, '\0');
                 std::fill_n(originalBytes.begin() + at, 4, '\0');
             }
         }
         check(sized && copyBytes == originalBytes,
-              "the safety copy is byte for byte the 1.24 file, SQLite's header counters aside");
+              "the safety copy is byte for byte the 1.24 file, SQLite's header bookkeeping aside");
         SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
         check(original.execAndGet("PRAGMA user_version").getInt() == 1024 && !original.tableExists("scenes") &&
                   allRows(original) == rowsBefore,
@@ -856,12 +868,117 @@ void testOlderReaderRefusesSessionSong() {
     if (!project) return;
     // The reader's version gate: the same inspection Store::open runs, at 1.24.
     const auto older = project->essentialExtensionProblem(kSessionSchemaUserVersion - 1);
+    // This is a reader without Session code. Main's own 1.24 build is not one:
+    // it already knew the marker and opens a 1.25 song under SPEC 11 with the
+    // sentence for a newer format.
     check(older == "Unsupported essential project extension org.adidaw.session/clip_slots (minimum reader 1.25)",
-          "a 1.24 reader is told in one sentence what it cannot read: " + older);
+          "a reader without Session code is told in one sentence what it cannot read: " + older);
     check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
           "a 1.25 reader has nothing to refuse");
     project.reset();
     check(readFile(file) == bytes, "the refused song is byte for byte unchanged");
+}
+
+/// The Session tables' ownership rules and extension gate, in a 1.24 song
+/// upgraded to 1.25: what testReservedSessionSchema proved on the staged
+/// tables before 1.25 was switched on.
+void testSessionOwnership() {
+    section("schema 1.25: an upgraded song keeps Session View's ownership rules");
+    adi::test::TempDirectory temp("migrate", "session-rules");
+    const auto file = buildSongAt24(temp.path(), "rules.adi");
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 24,
+          "the 1.24 song is upgraded to 1.25");
+    if (!project) return;
+    auto& db = project->db();
+    db.exec("INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
+            "INSERT INTO lanes(id,track_id) VALUES(1,10);"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) "
+            "VALUES(1,10,'midi',0,500),(2,10,'midi',20,500),(3,10,'midi',0,500);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(10,20,'audio',1,0,2000);"
+            "INSERT INTO scenes(id,ord,name,tempo_bpm,signature_numerator,signature_denominator) "
+            "VALUES(1,0,'first',128.25,7,8),(2,1,'second',140,4,4),(3,2,'third',120,4,4);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(10,1,1),(20,2,10);"
+            "INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(10,2,0),(10,3,1);"
+            "INSERT INTO clip_launch(clip_id,launch_mode,launch_quant,follow_a,follow_a_scene_id) "
+            "VALUES(1,3,14,9,3);");
+    check(db.execAndGet("SELECT tempo_bpm FROM scenes WHERE id=1 AND tempo_enabled=0 "
+                        "AND signature_enabled=0 AND signature_numerator=7 AND signature_denominator=8")
+                   .getDouble() == 128.25,
+          "stored dormant tempo and signature keep their authored values");
+    check(db.execAndGet("SELECT sum(has_stop) FROM clip_slots").getInt() == 3 &&
+              db.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NULL").getInt() == 2,
+          "sparse empty cells and their Stop overrides coexist");
+
+    const auto denied = [&](const char* sql) {
+        try {
+            SQLite::Transaction transaction(db);
+            db.exec(sql);
+            transaction.commit();
+        } catch (const SQLite::Exception&) {
+            return true;
+        }
+        return false;
+    };
+    check(denied("UPDATE clip_slots SET clip_id=1 WHERE scene_id=2 AND track_id=10"),
+          "one clip cannot occupy two cells");
+    check(denied("UPDATE clip_slots SET clip_id=2 WHERE scene_id=2 AND track_id=10"),
+          "a nonzero Arrangement clip cannot appear in a slot");
+    check(denied("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,3,3)"),
+          "a slot refuses another track's clip");
+    check(denied("UPDATE clips SET pos_ticks=1 WHERE id=1") && denied("UPDATE clips SET track_id=20 WHERE id=1") &&
+              denied("UPDATE clips SET lane_id=1 WHERE id=1") && denied("UPDATE clips SET pos_ticks=1 WHERE id=10") &&
+              denied("UPDATE clips SET pos_ns=1 WHERE id=10"),
+          "an owned clip cannot change its track, its lane or its zero origin");
+    check(denied("INSERT INTO clip_launch(clip_id) VALUES(3)") &&
+              denied("UPDATE clip_launch SET launch_quant=15 WHERE clip_id=1"),
+          "a launch row needs slot ownership and a valid quantization");
+    check(denied("DELETE FROM scenes WHERE id=3") && denied("UPDATE scenes SET follow_a=9 WHERE id=2"),
+          "a Jump keeps its stable target until it is changed");
+    {
+        SQLite::Transaction transaction(db);
+        db.exec("INSERT INTO clip_launch(clip_id) VALUES(90);"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,4,90);"
+                "INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES(90,20,'midi',0);"
+                "INSERT INTO scenes(id,ord) VALUES(4,3);");
+        transaction.commit();
+    }
+    check(db.execAndGet("SELECT count(*) FROM clip_launch WHERE clip_id=90").getInt() == 1,
+          "alphabetical history ingest can restore launch settings before slots, clips and scenes");
+    check(denied("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,3,91);"
+                 "INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES(91,20,'midi',5);"),
+          "reverse-order history ingest still checks a slotted clip's origin");
+    check(SQLite::Statement(db, "PRAGMA foreign_key_check").executeStep() == false,
+          "Session foreign keys are clean");
+
+    adi::test::seedSessionMarker(db);
+    const auto outdated = project->essentialExtensionProblem(kSessionSchemaUserVersion - 1);
+    check(outdated.find("org.adidaw.session/clip_slots") != std::string::npos &&
+              outdated.find("minimum reader 1.25") != std::string::npos,
+          "a reader without Session code names the Session marker and the minor it needs");
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+          "a 1.25 reader recognizes the Session marker");
+    db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('example.addon','metadata','advisory')");
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+          "advisory rows do not block playback");
+    db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+            "VALUES('example.addon','performance','essential',1020)");
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).find("example.addon/performance") !=
+              std::string::npos,
+          "unknown essential data stays unknown even when its minimum version is older");
+    const auto extensions = db.execAndGet("SELECT count(*) FROM extensions").getInt();
+    check(project->close(), "the Session song closes");
+    project = Store::open(file, error, true);
+    check(project && error == StoreError::Ok &&
+              project->lastError().find("example.addon/performance") != std::string::npos,
+          "open leaves the song readable and records the warning");
+    if (!project) return;
+    check(project->db().execAndGet("SELECT count(*) FROM extensions").getInt() == extensions,
+          "open keeps the essential and advisory rows");
+    check(project->db().execAndGet("PRAGMA user_version").getInt() == kSessionSchemaUserVersion &&
+              project->db().execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() == "25",
+          "and says it is schema 1.25");
 }
 
 /// A 1.23 song as that format made it, with an audio clip, a faded clip and the
@@ -1085,6 +1202,7 @@ int runAll() {
     testSessionMigration();
     testSessionSongSavesAndReopens();
     testOlderReaderRefusesSessionSong();
+    testSessionOwnership();
     testFadeMigration();
     testFadeTablesInANewProject();
     testUpgradeSafety();

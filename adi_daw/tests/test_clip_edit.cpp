@@ -2421,6 +2421,53 @@ void rangeTimeLaneScope() {
     }
 }
 
+// Since schema 1.25 every song has Session View's tables. A slotted MIDI clip
+// sits at zero with no lane, but it is not Arrangement material: Consolidate
+// neither refuses it as an unselected clip nor copies its notes.
+void consolidateMidiLeavesSlotClips() {
+    Project project;
+    auto &store = *project.store;
+    auto &db = store.db();
+    constexpr auto beat = 5765760;
+    db.exec("DELETE FROM clips;"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Keys');"
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES"
+            "(41,22,'midi',0,5765760),(42,22,'midi',5765760,5765760),(43,22,'midi',11531520,5765760);"
+            "INSERT INTO scenes(id,ord) VALUES(11,0);"
+            "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(22,11,41);"
+            "INSERT INTO extensions(ns,key,criticality,min_reader) "
+            "VALUES('org.adidaw.session','clip_slots','essential',1025);");
+    const auto slotNote = writeStream<NoteRecord>(FourCC::Notes, std::array{
+        NoteRecord{0,beat/4,1,60,100,64,1,0,10000,0.f,0}});
+    const auto arrangementNote = writeStream<NoteRecord>(FourCC::Notes, std::array{
+        NoteRecord{0,beat/4,1,72,100,64,1,0,10000,0.f,0}});
+    check(store.putEventStream(41, "notes", slotNote) && store.putEventStream(42, "notes", arrangementNote) &&
+              store.putEventStream(43, "notes", arrangementNote),
+          "Consolidate fixture: a slotted MIDI clip at zero and two Arrangement clips after it");
+    const clip_edit::RangeSelection range{{22},{0,0},{0,3*beat}};
+    const edit_plan::Options options{48000,{}};
+    const std::array<std::int64_t,2> picked{42,43};
+    const auto withPick = clip_edit::prepareMidiConsolidation(store, range, picked, options);
+    check(withPick.edit.ok,
+          ("Consolidate over a slotted clip's span does not call the slot clip unselected: " + withPick.edit.error).c_str());
+    const auto prepared = clip_edit::prepareMidiConsolidation(store, range, {}, options);
+    check(prepared.edit.ok, ("Consolidate with no pick prepares: " + prepared.edit.error).c_str());
+    if (!prepared.edit.ok)
+        return;
+    const auto slotBefore = db.execAndGet("SELECT hex(data) FROM event_streams WHERE clip_id=41").getString();
+    const auto committed = clip_edit::commitPrepared(store, prepared.edit);
+    check(committed.ok, ("Consolidate commits: " + committed.error).c_str());
+    const auto model = rows::readModel(store);
+    bool onlyArrangementNote = model.clips.size() == 1 && !model.notes.empty();
+    for (const auto& note : model.notes)
+        onlyArrangementNote = onlyArrangementNote && note.clipId != 41 && note.key == 72;
+    check(onlyArrangementNote && model.slotClips.size() == 1 && model.slotClips.front().id == 41,
+          "Consolidate copies none of the slot clip's notes into the Arrangement");
+    check(db.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id=41 AND scene_id=11").getInt() == 1 &&
+              db.execAndGet("SELECT hex(data) FROM event_streams WHERE clip_id=41").getString() == slotBefore,
+          "the slot clip keeps its slot and its notes");
+}
+
 void consolidateMidi() {
     Project project;
     auto &store = *project.store;
@@ -2702,4 +2749,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -49,9 +49,11 @@ The tables are the same. `schema-1.24.sql` was frozen, the staged
 1.25 entry of `migrationSteps()` creates the nine objects in an existing song.
 The tables start empty, so every clip of an older song stays in the
 Arrangement. The first occupied slot writes the essential marker
-`org.adidaw.session/clip_slots` with minimum reader 1025, so a reader below
-1.25 is told what it cannot read. Check 9b proves that 1.25 only adds its
-objects and keeps their ownership rules.
+`org.adidaw.session/clip_slots` with minimum reader 1025, so a reader without
+Session code is told what it cannot read. Main's 1.24 build is not such a
+reader: it already knew the marker, so it opens a 1.25 song under SPEC §11
+with the sentence for a newer format. Check 9b and `testSessionOwnership`
+prove that 1.25 only adds its objects and keeps their ownership rules.
 
 **The empty numbers.** ADR-0318 d12 leaves 1.26, 1.27, 1.29, 1.32, 1.40 and
 1.49 empty. An empty number has no frozen file here. Check 9 passes over the

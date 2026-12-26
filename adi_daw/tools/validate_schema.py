@@ -57,7 +57,10 @@ Checks, in order:
   9e. Reserved track routing 1.31 adds two owned tables, a source index and
      an essential 1.31 reader marker while leaving the released minor intact.
   9h. Check 9 itself fails when a used lower minor has no frozen file or an
-     empty number has one, and passes over only the six empty numbers.
+     empty number has one, and passes over only the six empty numbers. It
+     removes the highest used frozen minor, here and again as at 1.28, where
+     the number below (1.27) stays empty. The empty numbers are those the
+     table of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)".
 """
 
 from __future__ import annotations
@@ -99,13 +102,37 @@ def clip_migration_order(source: str) -> bool:
 
 
 # ADR-0318 d12: numbers that stay empty. An empty number has no frozen file,
-# and check 9 passes over it. collab/RESERVATIONS.md lists the same six.
+# and check 9 passes over it. Check 9h compares this with collab/RESERVATIONS.md.
 EMPTY_MINORS = {26, 27, 29, 32, 40, 49}
 
 
 def frozen_minors(spec_minor: int) -> list[int]:
     """The lower minors that must each have a frozen schema file."""
     return [minor for minor in range(spec_minor) if minor not in EMPTY_MINORS]
+
+
+def missing_frozen_file_caught(history: pathlib.Path, spec_minor: int, cur_objects, cur_rows) -> str | None:
+    """Check 9h: remove the highest used frozen minor from a copy of history.
+
+    Returns the name of the removed file when check 9 failed to report it, else
+    None. The highest used minor is taken, not spec_minor - 1, which may be an
+    empty number that never had a file.
+    """
+    last = frozen_minors(spec_minor)[-1]
+    name = f"schema-1.{last}.sql"
+    with tempfile.TemporaryDirectory() as scratch:
+        missing = pathlib.Path(scratch) / "history"
+        shutil.copytree(history, missing)
+        (missing / name).unlink(missing_ok=True)
+        found = history_problems(missing, spec_minor, cur_objects, cur_rows)
+    return None if any(f"{name} is missing" in p for p in found) else name
+
+
+def reserved_empty_minors(reservations: pathlib.Path) -> set[int]:
+    """The minors that the "Schema minors" table of RESERVATIONS.md marks as staying empty."""
+    text = reservations.read_text(encoding="utf-8")
+    section = text.split("## Schema minors", 1)[-1].split("\n## ", 1)[0]
+    return {int(m) for m in re.findall(r"^\| 1\.(\d+) \|.*stays empty \(ADR-0318 d12\)", section, re.M)}
 
 
 def normalise(sql: str) -> str:
@@ -847,13 +874,20 @@ def main() -> int:
 
     print("[9h] check 9 refuses a missing frozen file and passes over only the empty numbers")
     before_9h = fail.count  # type: ignore[attr-defined]
+    accepted = missing_frozen_file_caught(history, spec_minor, cur_objects, cur_rows)
+    if accepted:
+        fail(f"check 9 accepted a history without {accepted}")
+    # The same proof one step on: at 1.28 the highest used minor below is
+    # 1.25, because 1.26 and 1.27 stay empty. A history frozen up to 1.25 is
+    # built from this one and the current schema.
     with tempfile.TemporaryDirectory() as scratch:
-        missing = pathlib.Path(scratch) / "history"
-        shutil.copytree(history, missing)
-        (missing / f"schema-1.{spec_minor - 1}.sql").unlink(missing_ok=True)
-        found = history_problems(missing, spec_minor, cur_objects, cur_rows)
-        if not any(f"schema-1.{spec_minor - 1}.sql is missing" in p for p in found):
-            fail(f"check 9 accepted a history without schema-1.{spec_minor - 1}.sql")
+        ahead = pathlib.Path(scratch) / "ahead"
+        shutil.copytree(history, ahead)
+        shutil.copyfile(SCHEMA, ahead / f"schema-1.{spec_minor}.sql")
+        accepted = missing_frozen_file_caught(ahead, 28, cur_objects, cur_rows)
+        if accepted:
+            fail(f"at 1.28, check 9 would accept a history without {accepted}")
+    with tempfile.TemporaryDirectory() as scratch:
         planted = pathlib.Path(scratch) / "planted"
         shutil.copytree(history, planted)
         empty = min(EMPTY_MINORS)
@@ -863,8 +897,10 @@ def main() -> int:
             fail(f"check 9 accepted a frozen file for the empty number 1.{empty}")
     if frozen_minors(28) != [m for m in range(28) if m not in (26, 27)]:
         fail("check 9 would ask a 1.28 schema for the empty 1.26 or 1.27, or skip a used number")
-    if EMPTY_MINORS != {26, 27, 29, 32, 40, 49}:
-        fail("the empty numbers differ from ADR-0318 d12: 1.26, 1.27, 1.29, 1.32, 1.40 and 1.49")
+    reserved = reserved_empty_minors(HERE.parent / "collab" / "RESERVATIONS.md")
+    if EMPTY_MINORS != reserved:
+        fail(f"EMPTY_MINORS {sorted(EMPTY_MINORS)} differs from the rows of collab/RESERVATIONS.md "
+             f"that stay empty (ADR-0318 d12): {sorted(reserved)}")
     if fail.count == before_9h:  # type: ignore[attr-defined]
         ok("a missing frozen file fails check 9, and only the six empty numbers are passed over")
 

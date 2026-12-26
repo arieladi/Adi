@@ -1606,7 +1606,8 @@ MidiConsolidation prepareMidiConsolidation(Store& store, const RangeSelection& s
         std::string name;
         OpContext context{store,db};
         edit::TimeMap time(db);
-        SQLite::Statement clips(db, "SELECT id FROM clips WHERE track_id=? AND lane_id IS NULL ORDER BY pos_ticks,id");
+        SQLite::Statement clips(db, "SELECT id FROM clips WHERE track_id=? AND lane_id IS NULL" +
+                                        engine::excludeSlotClips(db, "clips.id") + " ORDER BY pos_ticks,id");
         clips.bind(1, trackId);
         while (clips.executeStep()) {
             const auto id = clips.getColumn(0).getInt64();
