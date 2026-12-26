@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-26 — Fix ready: `gemini/sc460-control-midi-map-menu` at `9c1ac0af6` (`SC-460`)
+
+- **Branch:** `gemini/sc460-control-midi-map-menu` at `9c1ac0af6` (from `origin/main` `c86bfbfc08`, 1 commit, pushed).
+- **Problem:** `MixerStrip::activatorMenuItems()` built no menu at all unless Track Activator already had an automation lane, `active.onMenu` bypassed `panel_.showContextMenu`, and `addMixerAutomationItems` routed `mute` into `addControlAutomationItems` (`ui_automation_menu.hpp`) which omitted `Ctrl+M` / `Ctrl+K` shortcuts and left `Edit Key Map` disabled with no tooltip reason (and hid `Edit MIDI Map` / `Edit Key Map` / `Copy Parameter Name` on unautomated device controls).
+- **Fix:**
+  - Moved `UnavailableMenuCommand` + `addUnavailableMenuItem` into `adi_daw/src/juce/ui_automation_menu.hpp` and updated `addControlAutomationItems` so `Edit MIDI Map` (`Ctrl+M`, enabled unless read-only), `Edit Key Map` (`Ctrl+K`, disabled with tooltip reason), and `Copy Parameter Name` appear even before an automation lane exists, preserving `SC-555` item order when automated.
+  - Updated `adi_daw/src/juce/ui_mixer.cpp`: routed `active.onMenu` through `panel_.showContextMenu`, removed the `mute` special-case in `addMixerAutomationItems`, and updated `MixerStrip::activatorMenuItems()` to build the full Live-matched menu for non-master tracks with `changed = strip->muted || (followed.value && *followed.value != 0.)`. Updated `SANITY-CHECK.md` (`SC-460`).
+- **Tests (fail before):** Added Arrangement and Mixer View Track Activator checks in `mixerAutomationMenus` (`test_ui_shell.cpp`): unautomated full menu + shortcuts + tooltip reasons, MIDI Learn binding mute (`CC 27`), muted `Return to Default` (`Del`), automated Mixer View menu + `Delete Automation` (`Ctrl+Del`) + MIDI Learn (`CC 28`). Before fix: **`6/212` failures** in `--mixer-menus-only`; after fix: `--mixer-menus-only` **`212/212` PASS**, full `adi_ui_shell_tests` **`12,033/12,033` PASS** (under `ADI_HOME` + `xvfb-run`).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `2/2` `-Wshadow -Werror` CLEAN (`ui_devices.cpp`, `ui_mixer.cpp`).
+- **For win:** ready: `gemini/sc460-control-midi-map-menu` at `9c1ac0af6` (from `main` `c86bfbfc08`).
+
+---
+
 ## 2026-12-26 — Landing 29 ready at `2832c27c8` (`SC-302` 4-input Pd parity test fix + full suite green)
 
 - **Branch:** `gemini/landing-29` at `2832c27c85` (fast-forward on `8409a8926`, merging `gemini/sc302-glue-gate-sidechain` `d6ff6095c3`; pushed only after the full suite run returned green; no PR opened).
