@@ -11,6 +11,7 @@
 #include "adi/track_recording.hpp"
 #include "adi/transport_settings.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <sqlite3.h>
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -339,5 +340,72 @@ UndoCompactionResult tryCompactUndo(Store& store) {
         result={};result.error=error.what();
     }
     return result;
+}
+
+void reclaimDatabasePages(Store &store) noexcept {
+    if (store.readOnly() || store.schemaMinor() > kSchemaMinor)
+        return;
+    try {
+        auto &db = store.db();
+        if (sqlite3_get_autocommit(db.getHandle()) == 0)
+            return;
+        const auto pageSize = db.execAndGet("PRAGMA page_size").getInt64();
+        const auto pageCount = db.execAndGet("PRAGMA page_count").getInt64();
+        const auto freelistCount = db.execAndGet("PRAGMA freelist_count").getInt64();
+        if (pageSize <= 0 || pageCount <= 0)
+            return;
+        const auto freeBytes = freelistCount * pageSize;
+        const bool needVacuum = freeBytes >= 256 * 1024 ||
+                                (freelistCount >= 16 && freelistCount * 2 >= pageCount);
+        const int savedTimeout = db.execAndGet("PRAGMA busy_timeout").getInt();
+        const int savedSync = db.execAndGet("PRAGMA synchronous").getInt();
+        // Keep full durability (fsync) across VACUUM and WAL truncation so a power loss
+        // mid-compaction cannot leave an unsynced rewrite behind (SC-170).
+        struct PragmaGuard {
+            SQLite::Database &database;
+            int timeout;
+            int syncMode;
+            bool raisedSync;
+            ~PragmaGuard() {
+                try {
+                    if (raisedSync)
+                        database.exec("PRAGMA synchronous = " + std::to_string(syncMode));
+                } catch (...) {
+                }
+                try {
+                    database.setBusyTimeout(timeout);
+                } catch (...) {
+                }
+            }
+        } guard{db, savedTimeout, savedSync, savedSync < 2};
+        if (savedSync < 2)
+            db.exec("PRAGMA synchronous = FULL");
+        db.setBusyTimeout(0);
+        if (needVacuum) {
+            // hardenProjectDatabase() sets SQLITE_LIMIT_ATTACHED to 0; SQLite's VACUUM
+            // requires 1 temporary attach slot for its internal scratch database.
+            auto *handle = db.getHandle();
+            const int savedAttached = sqlite3_limit(handle, SQLITE_LIMIT_ATTACHED, 1);
+            struct AttachGuard {
+                sqlite3 *dbHandle;
+                int limit;
+                ~AttachGuard() {
+                    if (dbHandle)
+                        sqlite3_limit(dbHandle, SQLITE_LIMIT_ATTACHED, limit);
+                }
+            } attachGuard{handle, savedAttached};
+            try {
+                db.exec("VACUUM");
+            } catch (...) {
+                // Best-effort: another connection may currently hold a WAL read snapshot.
+            }
+        }
+        try {
+            SQLite::Statement ckpt(db, "PRAGMA wal_checkpoint(TRUNCATE)");
+            (void)ckpt.executeStep();
+        } catch (...) {
+        }
+    } catch (...) {
+    }
 }
 } // namespace adi::history_detail

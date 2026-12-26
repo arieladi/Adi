@@ -18,7 +18,15 @@
 #include <fstream>
 #include <map>
 #include <miniz.h>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 namespace {
 using namespace adi;
 constexpr auto prepared = History::StoredRestore::SessionReloadPrepared;
@@ -854,8 +862,310 @@ void foreignKeysStayImmediate() {
                                         std::to_string(immediateRaised) + " of " + std::to_string(edits) + ")");
 }
 
+// SC-170 (DF-E143): compacting the open project file reclaims freed pages on disk after
+// plug-in state churn (200 preset changes) and after lowering the cap or running deferred
+// History::compactUndo(), without failing or stalling when a concurrent reader is open.
+void projectFileCompactsAfterPresetChurn() {
+    const auto device = [](Project &p) {
+        p.store->db().exec(
+            "INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main'),(10,'audio','Sampler'); INSERT "
+            "INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','history.sampler','Sampler','instrument'); "
+            "INSERT INTO device_chains(id,track_id) VALUES(10,10); INSERT "
+            "INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,10,0,1,'Sampler')");
+    };
+    const auto makeBlob = [](int preset, std::size_t size) {
+        std::vector<std::uint8_t> bytes(size);
+        std::uint64_t x = static_cast<std::uint64_t>(preset + 1) * std::uint64_t{0x9e3779b97f4a7c15ULL};
+        for (auto &b : bytes) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            b = static_cast<std::uint8_t>((x * std::uint64_t{0x2545f4914f6cdd1dULL}) >> 56);
+        }
+        return bytes;
+    };
+    const auto changePreset = [&](Project &p, int preset, std::size_t size) {
+        p.commit("device.loadState",
+                 {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, makeBlob(preset, size))}, {"hint", "preset"}});
+    };
+    const auto diskFootprint = [](const std::filesystem::path &file) {
+        std::error_code ec;
+        std::uint64_t total = std::filesystem::file_size(file, ec);
+        auto wal = file;
+        wal += "-wal";
+        if (std::filesystem::exists(wal, ec))
+            total += std::filesystem::file_size(wal, ec);
+        return total;
+    };
+    const auto songState = [](Project &p) {
+        SQLite::Statement q(p.store->db(),
+                            "SELECT COUNT(*) FROM plugin_state s JOIN state_blobs b ON b.hash_blake3=s.state_hash "
+                            "WHERE s.device_id=1 AND s.stream_role='chunk'");
+        return q.executeStep() && q.getColumn(0).getInt() == 1;
+    };
+
+    // (1) SC-170's 200 preset changes under a 200 kB cap: total file size on disk stays bounded.
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy cap;
+        cap.maxBytes = 200000;
+        require(h.setUndoRetentionPolicy(cap).ok, "SC-170 file size: set 200 kB cap");
+        for (int preset = 0; preset < 200; ++preset)
+            changePreset(p, preset, 32768);
+        const auto fileBytes = std::filesystem::file_size(p.store->path());
+        const auto totalBytes = diskFootprint(p.store->path());
+        const auto freelist = p.store->db().execAndGet("PRAGMA freelist_count").getInt64();
+        check(fileBytes < 1000000 && totalBytes < 1200000,
+              "SC-170: 200 preset changes of 32 kB keep the project file bounded on disk (file=" +
+                  std::to_string(fileBytes) + ", total=" + std::to_string(totalBytes) +
+                  ", freelist=" + std::to_string(freelist) + ")");
+        check(p.store->db().execAndGet("PRAGMA integrity_check").getString() == "ok" && songState(p) &&
+                  h.undo().ok && songState(p),
+              "SC-170: project stays intact and undoable after 200 preset changes");
+    }
+
+    // (2) Growing to ~2 MB, then lowering the cap or running deferred compactUndo() shrinks the open file.
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        p.store->deferHistoryCompaction(true);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 10000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 shrink: generous cap");
+        for (int preset = 0; preset < 60; ++preset)
+            changePreset(p, preset, 32768);
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        const auto beforeSize = std::filesystem::file_size(p.store->path());
+        require(beforeSize > 1800000, "SC-170 shrink: file grew past 1.8 MB before compaction");
+
+        UndoRetentionPolicy tight;
+        tight.maxBytes = 100000;
+        const auto lowered = h.setUndoRetentionPolicy(tight);
+        const auto afterSize = std::filesystem::file_size(p.store->path());
+        const auto afterWal = diskFootprint(p.store->path()) - afterSize;
+        const auto freelist = p.store->db().execAndGet("PRAGMA freelist_count").getInt64();
+        check(lowered.ok && afterSize < beforeSize / 2 && freelist == 0 && afterWal == 0,
+              "SC-170: lowering the cap compacts the open project file on disk (before=" +
+                  std::to_string(beforeSize) + ", after=" + std::to_string(afterSize) +
+                  ", wal=" + std::to_string(afterWal) + ", freelist=" + std::to_string(freelist) + ")");
+        check(sqlite3_limit(p.store->db().getHandle(), SQLITE_LIMIT_ATTACHED, -1) == 0,
+              "SC-170: SQLITE_LIMIT_ATTACHED hardening stays 0 after compaction");
+        check(p.store->db().execAndGet("PRAGMA integrity_check").getString() == "ok" && h.undo().ok && songState(p),
+              "SC-170: compacted file passes integrity_check and keeps Undo working");
+        // Verify the file reopens cleanly from disk.
+        const auto path = p.store->path();
+        p.store.reset();
+        StoreError openErr{};
+        auto reopened = Store::open(path, openErr);
+        check(reopened != nullptr && reopened->db().execAndGet("PRAGMA integrity_check").getString() == "ok",
+              "SC-170: compacted project reopens cleanly from disk");
+    }
+
+    // (3) Concurrent reader holding a WAL snapshot: compactUndo() still succeeds without failing or stalling,
+    // and shrinks the file once the reader releases its snapshot.
+    {
+        Project p;
+        device(p);
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 10000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 reader: generous cap");
+        for (int preset = 0; preset < 50; ++preset)
+            changePreset(p, preset, 32768);
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        const auto beforeSize = std::filesystem::file_size(p.store->path());
+        require(beforeSize > 1400000, "SC-170 reader: file grew past 1.4 MB");
+
+        SQLite::Database reader(p.store->path().string(), SQLite::OPEN_READONLY);
+        reader.exec("BEGIN DEFERRED");
+        (void)reader.execAndGet("SELECT COUNT(*) FROM project").getInt();
+
+        UndoRetentionPolicy tight;
+        tight.maxBytes = 100000;
+        const auto whilePinned = h.setUndoRetentionPolicy(tight);
+        check(whilePinned.ok && rows(*p.store, "state_blobs") <= 5,
+              "SC-170: compaction still prunes and succeeds while a concurrent reader holds a snapshot");
+
+        reader.exec("COMMIT");
+        const auto afterRelease = h.compactUndo();
+        const auto afterSize = std::filesystem::file_size(p.store->path());
+        const auto freelist = p.store->db().execAndGet("PRAGMA freelist_count").getInt64();
+        check(afterRelease.ok && afterSize < beforeSize / 2 && freelist == 0,
+              "SC-170: next compactUndo() reclaims the freed pages once the reader finishes (before=" +
+                  std::to_string(beforeSize) + ", after=" + std::to_string(afterSize) +
+                  ", freelist=" + std::to_string(freelist) + ")");
+    }
+}
+
+
+// SC-170 power-loss / crash-kill proof: kill a child process with _Exit(99) strictly inside
+// VACUUM (armed via sqlite3_trace_v2 when SQLite begins executing VACUUM) across multiple VM
+// step offsets and in both WAL and DELETE journal modes, then verify Store::open, integrity,
+// foreign keys, exact song digest, Undo, and a clean follow-up compaction.
+int runCrashVacuumChild(const std::filesystem::path &path, int vmSteps, bool deleteJournal, bool killCheckpoint) {
+    StoreError err{};
+    auto store = Store::open(path, err);
+    if (!store) return 2;
+    auto &db = store->db();
+    if (deleteJournal)
+        db.exec("PRAGMA journal_mode = DELETE");
+    auto *handle = db.getHandle();
+    struct KillConfig {
+        sqlite3 *dbHandle;
+        int steps;
+        bool onCheckpoint;
+    } cfg{handle, vmSteps, killCheckpoint};
+    sqlite3_trace_v2(
+        handle, SQLITE_TRACE_STMT,
+        [](unsigned, void *ctx, void *, void *x) -> int {
+            const auto *c = static_cast<const KillConfig *>(ctx);
+            const auto *sql = static_cast<const char *>(x);
+            if (!sql) return 0;
+            const bool match = c->onCheckpoint
+                                   ? (std::strstr(sql, "wal_checkpoint") != nullptr)
+                                   : (std::strcmp(sql, "VACUUM") == 0);
+            if (match) {
+                sqlite3_progress_handler(
+                    c->dbHandle, c->steps,
+                    [](void *) -> int { std::_Exit(99); },
+                    nullptr);
+            }
+            return 0;
+        },
+        &cfg);
+    UndoRetentionPolicy tight;
+    tight.maxBytes = 100000;
+    (void)History(*store).setUndoRetentionPolicy(tight);
+    return 0;
+}
+
+int spawnCrashChild(const char *selfPath, const std::filesystem::path &dbPath, int vmSteps,
+                    bool deleteJournal, bool killCheckpoint) {
+    const std::string pathArg = dbPath.string();
+    const std::string stepsArg = std::to_string(vmSteps);
+    const std::string modeArg = deleteJournal ? "delete" : "wal";
+    const std::string stageArg = killCheckpoint ? "checkpoint" : "vacuum";
+#if defined(_WIN32)
+    const char *args[] = {selfPath, "--sc170-crash-vacuum", pathArg.c_str(), stepsArg.c_str(),
+                          modeArg.c_str(), stageArg.c_str(), nullptr};
+    return static_cast<int>(_spawnv(_P_WAIT, selfPath, args));
+#else
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        char *args[] = {const_cast<char *>(selfPath), const_cast<char *>("--sc170-crash-vacuum"),
+                        const_cast<char *>(pathArg.c_str()), const_cast<char *>(stepsArg.c_str()),
+                        const_cast<char *>(modeArg.c_str()), const_cast<char *>(stageArg.c_str()), nullptr};
+        execv(selfPath, args);
+        std::_Exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+#endif
+}
+
+void projectFileSurvivesKillDuringCompaction(const char *selfPath) {
+    const auto makeBlob = [](int preset, std::size_t size) {
+        std::vector<std::uint8_t> bytes(size);
+        std::uint64_t x = static_cast<std::uint64_t>(preset + 1) * std::uint64_t{0x9e3779b97f4a7c15ULL};
+        for (auto &b : bytes) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            b = static_cast<std::uint8_t>((x * std::uint64_t{0x2545f4914f6cdd1dULL}) >> 56);
+        }
+        return bytes;
+    };
+    const auto songStateOk = [](Store &store) {
+        SQLite::Statement q(store.db(),
+                            "SELECT COUNT(*) FROM plugin_state s JOIN state_blobs b ON b.hash_blake3=s.state_hash "
+                            "WHERE s.device_id=1 AND s.stream_role='chunk'");
+        return q.executeStep() && q.getColumn(0).getInt() == 1;
+    };
+    const auto runCase = [&](bool deleteJournal, int vmSteps, bool killCheckpoint, const char *label) {
+        Project p;
+        p.store->db().exec(
+            "INSERT INTO tracks(id,kind,name) VALUES(9,'master','Main'),(10,'audio','Sampler'); INSERT "
+            "INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'vst3','history.sampler','Sampler','instrument'); "
+            "INSERT INTO device_chains(id,track_id) VALUES(10,10); INSERT "
+            "INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(1,10,0,1,'Sampler')");
+        History h(*p.store);
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 10000000;
+        require(h.setUndoRetentionPolicy(generous).ok, "SC-170 kill: generous cap");
+        for (int preset = 0; preset < 50; ++preset)
+            p.commit("device.loadState",
+                     {{"dev", 1}, {"role", "chunk"}, {"hash", blob(p, makeBlob(preset, 32768))}, {"hint", "preset"}});
+        (void)p.store->db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        const auto beforeSize = std::filesystem::file_size(p.store->path());
+        require(beforeSize > 1400000, "SC-170 kill: grew past 1.4 MB");
+
+        const auto expectedHash =
+            p.store->db().execAndGet("SELECT state_hash FROM plugin_state WHERE device_id=1 AND stream_role='chunk'").getString();
+        const auto expectedBlobBytes =
+            p.store->db().execAndGet("SELECT length(data) FROM state_blobs WHERE hash_blake3='" + expectedHash + "'").getInt64();
+        const auto expectedHead = History(*p.store).head();
+        const auto dbPath = p.store->path();
+        if (deleteJournal)
+            p.store->db().exec("PRAGMA journal_mode = DELETE");
+        p.store.reset();
+
+        const int exitCode = spawnCrashChild(selfPath, dbPath, vmSteps, deleteJournal, killCheckpoint);
+        check(exitCode == 99, std::string("SC-170 kill (") + label + "): child terminated mid-packing (exit=" +
+                                  std::to_string(exitCode) + ")");
+
+        StoreError openErr{};
+        auto reopened = Store::open(dbPath, openErr);
+        check(reopened != nullptr, std::string("SC-170 kill (") + label + "): song reopens cleanly after mid-pack kill");
+        if (!reopened) return;
+        const auto integrity = reopened->db().execAndGet("PRAGMA integrity_check").getString();
+        SQLite::Statement fk(reopened->db(), "PRAGMA foreign_key_check");
+        const bool fkClean = !fk.executeStep();
+        const auto actualHash =
+            reopened->db().execAndGet("SELECT state_hash FROM plugin_state WHERE device_id=1 AND stream_role='chunk'").getString();
+        const auto actualBlobBytes =
+            reopened->db().execAndGet("SELECT length(data) FROM state_blobs WHERE hash_blake3='" + actualHash + "'").getInt64();
+        const auto actualHead = History(*reopened).head();
+        check(integrity == "ok" && fkClean && actualHash == expectedHash && actualBlobBytes == expectedBlobBytes &&
+                  actualHead == expectedHead && songStateOk(*reopened),
+              std::string("SC-170 kill (") + label + "): song integrity, foreign keys, head, and live state survive mid-pack kill");
+        History rh(*reopened);
+        check(rh.undo().ok && songStateOk(*reopened) && rh.redo().ok && songStateOk(*reopened),
+              std::string("SC-170 kill (") + label + "): Undo and Redo still work after mid-pack kill");
+        const auto finish = rh.compactUndo();
+        const auto afterSize = std::filesystem::file_size(dbPath);
+        const auto freelistAfter = reopened->db().execAndGet("PRAGMA freelist_count").getInt64();
+        const auto syncAfter = reopened->db().execAndGet("PRAGMA synchronous").getInt();
+        check(finish.ok && afterSize < beforeSize / 2 && freelistAfter == 0 &&
+                  (deleteJournal || syncAfter == 1),
+              std::string("SC-170 kill (") + label + "): follow-up compaction finishes cleanly (after=" +
+                  std::to_string(afterSize) + ", freelist=" + std::to_string(freelistAfter) +
+                  ", sync=" + std::to_string(syncAfter) + ")");
+    };
+
+    runCase(false, 10, false, "WAL early VACUUM");
+    runCase(false, 250, false, "WAL mid VACUUM");
+    runCase(false, 1000, false, "WAL late VACUUM");
+    runCase(true, 10, false, "DELETE early VACUUM");
+    runCase(true, 250, false, "DELETE mid VACUUM");
+    runCase(true, 1000, false, "DELETE late VACUUM");
+}
 } // namespace
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 6 && std::strcmp(argv[1], "--sc170-crash-vacuum") == 0) {
+        try {
+            return runCrashVacuumChild(argv[2], std::atoi(argv[3]), std::strcmp(argv[4], "delete") == 0,
+                                       std::strcmp(argv[5], "checkpoint") == 0);
+        } catch (...) {
+            return 3;
+        }
+    }
     try {
         foreignKeysStayImmediate();
         savedPoints();
@@ -864,6 +1174,8 @@ int main() {
         runtimeRestore();
         pluginStatesLeaveWithTheirSteps();
         storedStatesHoldOnlyTheirOwnPluginStates();
+        projectFileCompactsAfterPresetChurn();
+        projectFileSurvivesKillDuringCompaction(argc > 0 ? argv[0] : "");
         archivedMedia();
         incompleteAnchor();
         legacyCheckpoint();
