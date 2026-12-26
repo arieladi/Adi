@@ -358,16 +358,28 @@ void reclaimDatabasePages(Store &store) noexcept {
         const bool needVacuum = freeBytes >= 256 * 1024 ||
                                 (freelistCount >= 16 && freelistCount * 2 >= pageCount);
         const int savedTimeout = db.execAndGet("PRAGMA busy_timeout").getInt();
-        struct TimeoutGuard {
+        const int savedSync = db.execAndGet("PRAGMA synchronous").getInt();
+        // Keep full durability (fsync) across VACUUM and WAL truncation so a power loss
+        // mid-compaction cannot leave an unsynced rewrite behind (SC-170).
+        struct PragmaGuard {
             SQLite::Database &database;
             int timeout;
-            ~TimeoutGuard() {
+            int syncMode;
+            bool raisedSync;
+            ~PragmaGuard() {
+                try {
+                    if (raisedSync)
+                        database.exec("PRAGMA synchronous = " + std::to_string(syncMode));
+                } catch (...) {
+                }
                 try {
                     database.setBusyTimeout(timeout);
                 } catch (...) {
                 }
             }
-        } guard{db, savedTimeout};
+        } guard{db, savedTimeout, savedSync, savedSync < 2};
+        if (savedSync < 2)
+            db.exec("PRAGMA synchronous = FULL");
         db.setBusyTimeout(0);
         if (needVacuum) {
             // hardenProjectDatabase() sets SQLITE_LIMIT_ATTACHED to 0; SQLite's VACUUM
