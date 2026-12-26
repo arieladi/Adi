@@ -309,8 +309,13 @@ void AppCommands::reload() {
                     if (const auto key = parseChord(chord.get<std::string>()))
                         mappings->addKeyPress(command, *key);
         }
-    if (active_ && armModeChanged)
-        active_->refreshSelectionArming();
+    if (active_) {
+        if (armModeChanged)
+            active_->refreshSelectionArming();
+        active_->clipView.repaint();
+        if (!active_->browser.search.isEmpty())
+            active_->browser.refreshResults();
+    }
 }
 settings::Value AppCommands::userKeys() const {
     auto out = settings::Value::object();

@@ -52975,6 +52975,70 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     oscillator.mix(io, 48000.);
     check(!panel.testTone() && left[401] == 0.1f && left == right,
           "closing Settings ramps the tone out and leaves project audio alone");
+    // SC-08: midi.chaseNotes, midi.port.remote, music.middleC, music.pitchNaming, and
+    // library.maxResults are available in Settings and take live effect in their consumers.
+    panel.find("Chase MIDI Notes");
+    check(available("midi.chaseNotes") && settingAvailable("midi.port.remote"),
+          "SC-08: Chase MIDI Notes and MIDI port Remote are active in Settings");
+    panel.find("Middle C");
+    check(available("music.middleC"), "SC-08: Middle C is active in Settings");
+    panel.find("Pitch naming");
+    check(available("music.pitchNaming"), "SC-08: Pitch naming is active in Settings");
+    panel.find("Maximum browser results");
+    check(available("library.maxResults"), "SC-08: Maximum browser results is active in Settings");
+    StoreError sc08Err{};
+    auto sc08Store = Store::createEmpty(dir / "sc08-settings.adi", sc08Err);
+    check(sc08Store != nullptr, "SC-08: create settings consumer fixture");
+    if (sc08Store) {
+        sc08Store->db().exec("INSERT INTO project(id,name) VALUES(1,'SC08')");
+        engine::ProjectView sc08View;
+        sc08View.refresh(*sc08Store);
+        OpSubmitter sc08Submit(*sc08Store, sc08View);
+        TransportMailbox sc08Mailbox;
+        ViewStateStore sc08Views(*sc08Store);
+        SessionState sc08Session(*sc08Store);
+        AppCommands sc08Commands(settings);
+        AdiRootComponent sc08Root(sc08View, sc08Submit, sc08Mailbox, sc08Commands, sc08Views, sc08Session, "sc08");
+        sc08Commands.activate(sc08Root);
+        sc08Root.setSize(1200, 800);
+        sc08Root.frame();
+        const auto *chaseSetting = settings::find("midi.chaseNotes");
+        const auto *middleSetting = settings::find("music.middleC");
+        const auto *namingSetting = settings::find("music.pitchNaming");
+        const auto *maxResSetting = settings::find("library.maxResults");
+        check(chaseSetting && panel.change(*chaseSetting, false),
+              "SC-08: Settings toggles midi.chaseNotes off");
+        sc08Commands.reload();
+        check(!sc08Commands.chaseMidiNotes(),
+              "SC-08: toggling midi.chaseNotes in Settings updates AppCommands::chaseMidiNotes()");
+        check(middleSetting && panel.change(*middleSetting, "C4") && sc08Root.clipView.notes.named(60) == "C4",
+              "SC-08: music.middleC = C4 labels middle C as C4 in the Note Editor");
+        check(namingSetting && panel.change(*namingSetting, "german") &&
+                  sc08Root.clipView.notes.named(71) == "H4",
+              "SC-08: music.pitchNaming = german labels B natural as H in the Note Editor");
+        sc08Root.clipView.notes.spelling = NoteSpelling::Flats;
+        check(sc08Root.clipView.notes.named(70) == "B4",
+              "SC-08: music.pitchNaming = german with Flats labels Bb as B");
+        check(namingSetting && panel.change(*namingSetting, "solfege") &&
+                  sc08Root.clipView.notes.named(60) == "Do4" && sc08Root.clipView.notes.named(71) == "Si4",
+              "SC-08: music.pitchNaming = solfege labels C as Do and B as Si");
+        const auto selectableRows = [&] {
+            return std::ranges::count_if(sc08Root.browser.rows(), [](const auto &r) { return r.selectable(); });
+        };
+        sc08Root.browser.search.setText("e", true);
+        const auto unlimitedRows = selectableRows();
+        check(unlimitedRows > 2 && maxResSetting && panel.change(*maxResSetting, std::int64_t{2}),
+              "SC-08: Browser search yields > 2 results with default unlimited maxResults and accepts cap = 2");
+        sc08Commands.reload();
+        check(selectableRows() == 2 && !sc08Root.browser.rows().empty() && sc08Root.browser.rows().back().selectable(),
+              "SC-08: library.maxResults = 2 caps Browser search results to 2 selectable rows with no orphaned heading");
+        check(maxResSetting && panel.change(*maxResSetting, std::int64_t{0}),
+              "SC-08: restore library.maxResults = 0 (unlimited)");
+        sc08Commands.reload();
+        check(selectableRows() == unlimitedRows,
+              "SC-08: library.maxResults = 0 restores all matching Browser search results");
+        sc08Commands.detach(sc08Root);
+    }
 }
 // The keyboard into the session (N60's window half): the feed drains every port's ring on the
 // audio thread, in time order across ports, each event stamped in the block's stream samples.
