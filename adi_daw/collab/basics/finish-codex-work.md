@@ -551,3 +551,11 @@ On c86bfbfc0, tests/test_ui_document.cpp hit C1128 twice in Debug, in the full b
 Fresh build of b0c52ed09 with warnings as errors, the device tier enabled and no local flags. All 27 window tests including the document suite, all five native export checks and the native window smoke check passed on Windows.
 
 For win: codex-work/document-sections at b0c52ed09 is ready
+
+## Resampling and automation beside a slow device · Codex work seat · 26 December 2026
+
+SC-694 on main c86bfbfc0. In two fresh copies at 48 kHz I recorded Main by Resampling, Monitor Off, from 1.1.1, with a single click at 2.1.1. One copy had a local test effect reporting and delaying by 8,880 samples on another track. The raw recordings peaked at 96,000 and 104,880. Both clips start at 1.1.1 and their source offsets are 0 and 8,880 frames. The click sits on sample 96,000 in both. No external input used in the walk.
+
+SC-695 and SC-702. Same delay on the automated track. In File > Export Audio/Video I wrote four bars of Main at 44.1 kHz as 32-bit float WAV. The right channel's reference peak is at 88,200. With Utility Mute automated behind the delay, the left channel starts at 88,200. With Track Volume automated, it starts at 88,208, the next control point. No early sound in either. The application reported the full device delay on both projects.
+
+The ten additional suites on main passed, including the slow-device checks at 48 kHz with 129 and 512 frame blocks, cue monitoring, Auto Fades in renders, transport, recording, MIDI clips, clip playback, material edits, plug-in hints and render slices.
