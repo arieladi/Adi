@@ -41306,6 +41306,18 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         check(choices[0] == "Ext. Out" && choices[1] == "Configure..." && choices[2] == "Main" &&
                   choices.contains(returnName) && choices[choices.size() - 1] == "Sends Only" && !choices.contains("No Output"),
               "SC-628: staged Audio To follows Live's order");
+        const std::array<std::pair<int, std::string>, 2> singles{{{6, "Left feed"}, {7, "Right feed"}}};
+        std::span<const std::pair<int, std::string>> configuredSingles = singles;
+        root.monoAudioOutputs = [&] { return configuredSingles; };
+        configuredPairs = {};
+        choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", "Ext. Out");
+        const bool monoOnly = root.current()->findTrack(audioId)->outputRef == "ext:mono:7";
+        check(monoOnly, "SC-615: on a mono-only device Ext. Out takes the first configured channel");
+        if (monoOnly)
+            check(root.command(AppCommands::Undo) && root.current()->findTrack(audioId)->outputRef.empty(),
+                  "SC-615: Undo returns from a mono-only output to Main");
+        root.monoAudioOutputs = {};
+        root.frame();
         const std::array<std::pair<int, std::string>, 2> available{{{3,"4/5"},{6,"Headphones"}}};
         configuredPairs = available;
         grantedOutputs = engine::OutputChannelMap{0b11011000};
@@ -41323,9 +41335,9 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         settings::ChannelConfig split;
         split.monoOutputs = {{7,true,{}},{8,true,{}}};
         split.stereoOutputs = {{4,true,{}},{7,false,{}}};
-        check(disablesTrackOutput("ext:stereo:7", available, split) &&
-              !disablesTrackOutput("ext:stereo:4", available, split) &&
-              !disablesTrackOutput("ext:stereo:7", configuredPairs, split),
+        check(disablesTrackOutput("ext:stereo:7", available, {}, split) &&
+              !disablesTrackOutput("ext:stereo:4", available, {}, split) &&
+              !disablesTrackOutput("ext:stereo:7", configuredPairs, {}, split),
               "SC-628: warn only for an active route Output Config disables, even with both monos on");
         const auto missing = popup(76);
         bool grey = false;
@@ -41351,6 +41363,44 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         check(meterColour() == look::value, "SC-628: an unavailable output keeps metering in blue");
         configuredPairs = available;
         check(meterColour() == look::meterLevel && retained(), "SC-628: restoring the pair restores green metering");
+        root.monoAudioOutputs = [&] { return configuredSingles; };
+        auto joined = split;
+        joined.monoOutputs.clear();
+        joined.stereoOutputs.back().on = true;
+        check(disablesTrackOutput("ext:mono:8", available, singles, joined) &&
+                  !disablesTrackOutput("ext:mono:8", available, singles, split) &&
+                  !disablesTrackOutput("ext:mono:8", available, std::span(singles).first(1), joined),
+              "SC-615: warn only when Output Config disables an active mono route");
+        check(items(popup(76)) == juce::StringArray{"4/5", "Headphones", "Left feed", "Right feed"},
+              "SC-615: the track channel chooser includes the two named mono outputs beside the stereo pairs");
+        choose(row(root.mixer, audioId), {12.f, 76.f}, Chooser::AudioChannel, "Headphones", "Right feed", {},
+               [&] { configuredSingles = std::span(singles).first(1); });
+        check(retained(), "SC-615: a mono destination disabled while the menu was open cannot be chosen");
+        configuredSingles = singles;
+        choose(row(root.mixer, audioId), {12.f, 76.f}, Chooser::AudioChannel, "Headphones", "Right feed");
+        root.frame();
+        const auto rightOnly = [&] { return root.current()->findTrack(audioId)->outputRef == "ext:mono:8"; };
+        check(rightOnly() && meterColour() == look::meterLevel, "SC-615: select just output eight on the track");
+        if (rightOnly()) {
+            const auto ticked = [&](const juce::String &label, bool enabled) {
+                const auto menu = popup(76);
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                    if (it.getItem().text == label)
+                        return it.getItem().isTicked && it.getItem().isEnabled == enabled;
+                return false;
+            };
+            check(ticked("Right feed", true), "SC-615: the active mono name is ticked");
+            configuredSingles = std::span(singles).first(1);
+            check(ticked("8", false) && rightOnly() && meterColour() == look::value,
+                  "SC-615: joining the pair keeps the unavailable mono number grey and the meter blue");
+            configuredSingles = singles;
+            check(ticked("Right feed", true) && meterColour() == look::meterLevel,
+                  "SC-615: the saved mono route works again when enabled");
+            check(root.command(AppCommands::Undo) && retained() && root.command(AppCommands::Redo) && rightOnly() &&
+                      root.command(AppCommands::Undo) && retained(),
+                  "SC-615: the track channel change is one undoable edit");
+        }
+        root.monoAudioOutputs = {};
         root.mixer.meter = {};
         configuredPairs = std::span(available).first(1);
         const auto groupAudio = [&] {
