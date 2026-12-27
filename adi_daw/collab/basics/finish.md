@@ -2420,3 +2420,7 @@ For win: codex/sc326-xy-release at e76879a56 is ready against #1015. Warnings as
 ## Waveform selection · Codex Pro inspector · 2026-12-28
 
 CLAIMED SC-210, inspector, 2026-12-28 · follow-up to clipWarpSwitch. Warp Selection should use the portion dragged out in the Sample Editor, including a release beyond the last drag event. Live 12 chapter 9. Check the resulting stretch, cancellation on return to the start and Undo. Plan 12 test lines and 4 source lines. No menu or format change.
+
+## Selected audio clip properties · q-builder · 2026-12-28
+
+CLAIMED SC-208, q-builder, 2026-12-28 · follow-up to clipViewMulti. Apply Clip View Gain, Pitch, Detune and Time Signature edits (typing, dragging/stepping and Delete reset) across all selected audio clips in one Undo step, disabling Pitch/Detune when any selected clip uses Re-Pitch, per Live 12 §8.13. Plan about 55 test lines in clipViewMulti and 45 source lines in ui_clipview. No format change.
