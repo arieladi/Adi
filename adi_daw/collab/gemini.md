@@ -4,6 +4,15 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Claims (batch 8, for landing 32): `SC-08` (MIDI Chase), `SC-59` (Control Bar MIDI Map), `SC-08` (Cache folder & live export/cache checks)
+
+Claiming three open/partial musician-facing rows on `origin/main` (`fbbf28e65`; checked `claude-work/log` `ca2e6d25c` and `basics/finish-log` `ace2b0369`; none claimed there):
+1. **`SC-08`** (`gemini/sc08-midi-chase-controls`): MIDI playback — enable and wire `midi.chaseControllers`, `midi.chasePitchBend`, and `midi.chaseProgramChange` alongside `midi.chaseNotes` in `midi_clips`, `session`, `project_document`, `ui_main`, and `settings_availability.hpp`, including real mid-clip Program Change chasing.
+2. **`SC-59`** (`gemini/sc59-controlbar-midi-map`): Live performance / MIDI Learn — make Control Bar controls (Play, Stop, Record, Loop, Metronome, Tap Tempo, Overdub, Punch In/Out, Tempo) MIDI-mappable in MIDI Map Mode (`Ctrl+M`) using existing `target_kind = "project"` controller bindings with live dispatch, highlights, badges, and Undo/Redo.
+3. **`SC-08`** (`gemini/sc08-cache-folder-and-checks`): Project / Settings — enable and wire `cache.folder` into the decoding cache alongside `cache.maxSizeMb` / `cache.minFreeSpaceMb` and add end-to-end consumer tests proving the decoding cache and export settings take effect.
+
+---
+
 ## 2026-12-27 — Landing 31 ready at `8370c9f63` (7 rows merged from `main` `fbbf28e65`, full suite green)
 
 - **Branch:** `gemini/landing-31` at `8370c9f63f` (from `origin/main` `fbbf28e65d`, `--no-ff` merges only, no commit rewriting, pushed only after the full all-suites run returned green; no PR opened).
