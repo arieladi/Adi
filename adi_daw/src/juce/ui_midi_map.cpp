@@ -6,6 +6,8 @@
 #include "adi/row_ids.hpp"
 #include "adi/ui/controller_move.hpp"
 #include "adi/ui/send_edits.hpp"
+#include "adi/ui/tempo_edits.hpp"
+#include <array>
 #include <charconv>
 
 namespace adi::ui {
@@ -34,6 +36,65 @@ bool assigned(const Payload &b, const AutomationTarget &target) {
 juce::String address(const Payload &b) {
     return juce::String(b.at("channel").get<int>()) + (b.at("msg_type") == "note" ? "/Note " : "/CC ") +
            juce::String(b.at("msg_num").get<int>());
+}
+
+struct ControlBarBinding {
+    const char *param;
+    const char *name;
+    bool momentary;
+    bool continuous;
+    bool writesStore;
+};
+
+constexpr std::array<ControlBarBinding, 13> kControlBarBindings{{
+    {"transport.tap", "Tap Tempo", true, false, true},
+    {"transport.tempo", "Tempo", false, true, true},
+    {"transport.metronome", "Metronome", false, false, true},
+    {"transport.follow", "Follow", false, false, false},
+    {"transport.play", "Play", true, false, false},
+    {"transport.stop", "Stop", true, false, false},
+    {"transport.record", "Arrangement Record", true, false, true},
+    {"transport.overdub", "MIDI Arrangement Overdub", false, false, false},
+    {"transport.automationArm", "Automation Arm", false, false, false},
+    {"transport.reEnable", "Re-Enable Automation", true, false, false},
+    {"transport.punchIn", "Punch-In", false, false, true},
+    {"transport.loop", "Arrangement Loop", false, false, true},
+    {"transport.punchOut", "Punch-Out", false, false, true},
+}};
+
+const ControlBarBinding *findControlBarBinding(std::string_view param) noexcept {
+    for (const auto &entry : kControlBarBindings)
+        if (entry.param == param)
+            return &entry;
+    return nullptr;
+}
+
+AutomationTarget controlBarTarget(const ControlBarBinding &entry) {
+    AutomationTarget target;
+    target.ownerKind = "project";
+    target.ownerId = 1;
+    target.paramRef = entry.param;
+    target.paramName = entry.name;
+    target.device = "Control Bar";
+    target.footIsSilence = false;
+    if (entry.continuous) {
+        target.valueDomain = "real";
+        target.unit = "BPM";
+        target.minimum = kMinTempo;
+        target.maximum = kMaxTempo;
+        target.stepped = false;
+        target.stepCount = 0;
+        target.defaultValue = 120.;
+    } else {
+        target.valueDomain = "bool";
+        target.unit = {};
+        target.minimum = 0.;
+        target.maximum = 1.;
+        target.stepped = true;
+        target.stepCount = 2;
+        target.defaultValue = 0.;
+    }
+    return target;
 }
 } // namespace
 
@@ -74,6 +135,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
     std::map<std::int64_t, Turn> turns;
     std::optional<Learning> learning;
     std::map<std::int64_t, ControllerMove> moves;
+    std::map<std::int64_t, bool> triggerHigh;
     std::optional<std::int64_t> head;
     std::optional<std::uint64_t> loaded;
     juce::ListBox rows;
@@ -104,8 +166,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         // after Undo. An ordinary gesture keeps its own pickup state.
         for (const auto &old : bindings) {
             const auto found = std::ranges::lower_bound(next, old.id, {}, &ControllerBinding::id);
-            if (found == next.end() || found->id != old.id || found->binding != old.binding)
+            if (found == next.end() || found->id != old.id || found->binding != old.binding) {
                 moves.erase(old.id);
+                triggerHigh.erase(old.id);
+            }
         }
         bindings = std::move(next);
         // A device mapping can be played with its panel closed. Pickup and
@@ -171,6 +235,7 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         }
         if (commit(std::move(*op), head)) {
             moves.erase(id);
+            triggerHigh.erase(id);
             const auto bound = std::ranges::find(bindings, id, &ControllerBinding::id);
             if (bound != bindings.end())
                 rows.selectRow(static_cast<int>(bound - bindings.begin()));
@@ -194,8 +259,10 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (!op || op->payload["binding"]["mode"] == stored->binding.at("mode"))
             return;
         const auto id = stored->id;
-        if (commit(std::move(*op), head))
+        if (commit(std::move(*op), head)) {
             moves.erase(id);
+            triggerHigh.erase(id);
+        }
         repaint();
     }
 
@@ -204,6 +271,9 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (!snapshot || !b.at("target_id").is_number_integer())
             return {};
         const auto id = b.at("target_id").get<std::int64_t>();
+        if (b.at("target_kind") == "project" && id == 1)
+            if (const auto *entry = findControlBarBinding(b.at("target_param").get_ref<const std::string &>()))
+                return controlBarTarget(*entry);
         if (b.at("target_kind") == "track" && snapshot->findTrack(id)) {
             if (b.at("target_param") == "volume") return volumeTarget(id);
             if (b.at("target_param") == "pan") return panTarget(id);
@@ -229,10 +299,108 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         return {};
     }
 
+    void moveControlBar(const ControllerBinding &binding, const AutomationTarget &target, int raw) {
+        const auto *entry = findControlBarBinding(target.paramRef);
+        if (!entry)
+            return;
+        if (entry->writesStore && root.editStore().readOnly())
+            return;
+        const auto &b = binding.binding;
+        const auto mode = static_cast<Mode>(b.at("mode").get<int>());
+        const auto takeover = static_cast<Takeover>(b.at("takeover").get<int>());
+        const double rmin = b.at("range_min").get<double>();
+        const double rmax = b.at("range_max").get<double>();
+        const std::string_view param = target.paramRef;
+        if (entry->momentary) {
+            if (mode != Mode::Toggle) {
+                const auto value = moves[binding.id].update(raw, mode, takeover, rmin, rmax, 0., 2, true, false);
+                if (!value)
+                    return;
+                bool &high = triggerHigh[binding.id];
+                const bool active = *value >= .5;
+                const bool rising = active && !high;
+                high = active;
+                if (!rising)
+                    return;
+            }
+            if (param == "transport.play")
+                root.command(AppCommands::PlayStop);
+            else if (param == "transport.stop")
+                root.command(AppCommands::Stop);
+            else if (param == "transport.record")
+                root.command(AppCommands::ArrangementRecord);
+            else if (param == "transport.tap")
+                root.tapTempo(root.input.ms());
+            else if (param == "transport.reEnable" && root.transport.reEnable.isEnabled() &&
+                     root.transport.reEnable.onClick)
+                root.transport.reEnable.onClick();
+            return;
+        }
+        if (entry->continuous) {
+            const auto range = automationRange(target);
+            const double before = std::clamp(root.bpm(), kMinTempo, kMaxTempo);
+            const auto value = moves[binding.id].update(
+                raw, mode, takeover, rmin, rmax, automationLevel(range, before), 0, false,
+                juce::ModifierKeys::getCurrentModifiers().isShiftDown());
+            if (!value)
+                return;
+            const double next = std::clamp(std::round(automationLevelValue(range, *value) * 100.) / 100.,
+                                           kMinTempo, kMaxTempo);
+            if (std::abs(next - std::round(before * 100.) / 100.) < 1e-6)
+                return;
+            root.setTempoAtPlay(juce::String(next, 2).toStdString(), "Change Tempo");
+            return;
+        }
+        const auto snapshot = root.current();
+        bool current = false;
+        if (param == "transport.metronome")
+            current = snapshot && snapshot->transport.metronome;
+        else if (param == "transport.follow")
+            current = root.state().follow;
+        else if (param == "transport.overdub")
+            current = root.midiOverdub();
+        else if (param == "transport.automationArm")
+            current = root.automationArmed && root.automationArmed();
+        else if (param == "transport.punchIn")
+            current = snapshot && snapshot->transport.punchIn;
+        else if (param == "transport.loop")
+            current = snapshot && snapshot->transport.loopEnabled;
+        else if (param == "transport.punchOut")
+            current = snapshot && snapshot->transport.punchOut;
+        const auto value =
+            moves[binding.id].update(raw, mode, takeover, rmin, rmax, current ? 1. : 0., 2, true, false);
+        if (!value)
+            return;
+        const bool want = *value >= .5;
+        if (want == current)
+            return;
+        if (param == "transport.metronome")
+            root.command(AppCommands::Metronome);
+        else if (param == "transport.follow")
+            root.command(AppCommands::Follow);
+        else if (param == "transport.overdub" && root.transport.overdub.onClick)
+            root.transport.overdub.onClick();
+        else if (param == "transport.automationArm" && root.transport.automationArm.isEnabled() &&
+                 root.transport.automationArm.onClick)
+            root.transport.automationArm.onClick();
+        else if (param == "transport.punchIn")
+            root.togglePunch(true);
+        else if (param == "transport.loop")
+            root.clickLoopSwitch();
+        else if (param == "transport.punchOut")
+            root.togglePunch(false);
+    }
+
     void move(const ControllerBinding &binding, int raw) {
         const auto &b = binding.binding;
         const auto resolved = resolve(b);
-        if (!resolved || root.editStore().readOnly())
+        if (!resolved)
+            return;
+        if (resolved->ownerKind == "project") {
+            moveControlBar(binding, *resolved, raw);
+            return;
+        }
+        if (root.editStore().readOnly())
             return;
         const auto &target = *resolved;
         auto found = turns.find(binding.id);
@@ -360,6 +528,26 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
             if (!rect.isEmpty())
                 next.push_back({rect, target});
         };
+        if (root.transport.isVisible()) {
+            const std::array<std::pair<const juce::Component *, const char *>, 13> controls{{
+                {&root.transport.tap, "transport.tap"},
+                {&root.transport.tempo, "transport.tempo"},
+                {&root.transport.metronome, "transport.metronome"},
+                {&root.transport.follow, "transport.follow"},
+                {&root.transport.play, "transport.play"},
+                {&root.transport.stop, "transport.stop"},
+                {&root.transport.record, "transport.record"},
+                {&root.transport.overdub, "transport.overdub"},
+                {&root.transport.automationArm, "transport.automationArm"},
+                {&root.transport.reEnable, "transport.reEnable"},
+                {&root.transport.punchIn, "transport.punchIn"},
+                {&root.transport.loop, "transport.loop"},
+                {&root.transport.punchOut, "transport.punchOut"},
+            }};
+            for (const auto &[control, param] : controls)
+                if (const auto *entry = findControlBarBinding(param))
+                    add(*control, controlBarTarget(*entry));
+        }
         const auto snapshot = root.current();
         for (auto *panel : {&root.mixer, &root.mixerView})
             if (panel->isVisible() && snapshot)
