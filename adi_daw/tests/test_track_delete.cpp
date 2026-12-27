@@ -1029,7 +1029,7 @@ void slotSource(Store &store, const std::filesystem::path &wav, bool launch) {
     if (!captured.ok || !OpJournal(store).commit(mediaOp).ok)
         throw std::runtime_error("Capture a sample for the slot source: " + captured.error);
     store.db().exec(
-        "INSERT INTO media_files(id,hash_blake3,orig_name) VALUES(2,'only-in-the-slot','Slot.wav');"
+        "INSERT INTO media_files(id,hash_blake3,orig_name) VALUES(2,lower(hex(zeroblob(32))),'Slot.wav');"
         "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Loops'),(9,'master','Main');"
         "INSERT INTO scenes(id,ord,name) VALUES(7,0,'Verse'),(8,1,'Chorus');"
         "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
