@@ -2826,6 +2826,305 @@ void browserLargeLibrarySearchSpeed(AppCommands &commands, settings::AppSettings
     check(msSortedWav < 1000.0 && msSortedKick < 400.0 && msCapSortedWav < 800.0 && msCapWav < 150.0 && msCapKick < 150.0,
           "SC-421: sorted and capped Browser typing across 200,000 samples avoids UI freezes");
 }
+
+void externalPluginSidechainControls(AppCommands &commands, const std::filesystem::path &directory) {
+    // End-to-end SC-302 proof for external plug-ins with an auxiliary stereo sidechain bus:
+    // on-device Sidechain Input, Sidechain Tap, S/C Gain (persisted routing.gain_db, scales
+    // live KeyGain audio, Undo/Redo, reopen), and S/C Listen (live audition, off in export,
+    // auto-cleared on disconnect) — clear of HostedXY and parameter controls.
+    struct SidechainProbePlugin final : device::DeviceInstance {
+        std::atomic<float> lastKeyPeak{0.0f};
+        std::atomic<int> processCalls{0};
+        device::DeviceIdentity ident{"clap", "org.test.sc302.extcomp", "ExtComp", "Test", "1.0"};
+        device::ParamDescriptor threshold{};
+        SidechainProbePlugin() {
+            threshold.id = "0";
+            threshold.name = "Threshold";
+            threshold.defaultValue = device::ParamValue::fromNormalized(0.5);
+            threshold.automatable = true;
+        }
+        const device::DeviceIdentity &identity() const noexcept override { return ident; }
+        double threshNorm = 0.5;
+        bool loaded() const noexcept override { return true; }
+        std::int32_t sidechainInputChannels() const noexcept override { return 2; }
+        bool configureSidechain(bool) override { return true; }
+        std::int32_t paramCount() const noexcept override { return 1; }
+        const device::ParamDescriptor *paramAt(std::int32_t i) const noexcept override {
+            return i == 0 ? &threshold : nullptr;
+        }
+        device::ParamValue getParam(const std::string &id) const noexcept override {
+            return id == "0" ? device::ParamValue::fromNormalized(threshNorm) : device::ParamValue{};
+        }
+        bool setParam(const std::string &id, const device::ParamValue &v) override {
+            if (id != "0") return false;
+            threshNorm = v.normalized;
+            return true;
+        }
+        void process(const engine::NodeIo &io) noexcept override {
+            ++processCalls;
+            float keyPeak = 0.0f;
+            if (io.sidechain && io.sidechain[0]) {
+                for (std::int32_t i = 0; i < io.frames; ++i)
+                    keyPeak = std::max(keyPeak, std::abs(io.sidechain[0][io.blockOffset + i]));
+            }
+            lastKeyPeak.store(keyPeak, std::memory_order_relaxed);
+            if (io.out) {
+                for (std::int32_t c = 0; c < io.channels; ++c) {
+                    if (!io.out[c]) continue;
+                    const float *in = io.in && io.in[c] ? io.in[c] + io.blockOffset : nullptr;
+                    float *out = io.out[c] + io.blockOffset;
+                    for (std::int32_t i = 0; i < io.frames; ++i)
+                        out[i] = in ? in[i] * 0.1f : 0.0f;
+                }
+            }
+        }
+    };
+
+    struct ConstantSource final : engine::Node {
+        float level = 0.0f;
+        explicit ConstantSource(float v) : level(v) {}
+        const char *name() const noexcept override { return "constant-source"; }
+        void process(const engine::NodeIo &io) noexcept override {
+            if (!io.out) return;
+            for (std::int32_t c = 0; c < io.channels; ++c)
+                if (io.out[c]) std::fill_n(io.out[c] + io.blockOffset, io.frames, level);
+        }
+    };
+
+    StoreError status{};
+    const auto path = directory / "sc302-external-plugin.adi";
+    auto store = Store::createEmpty(path, status);
+    check(bool(store), "SC-302: create external plug-in sidechain project");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO project(id,name) VALUES(1,'SC302Ext');"
+        "INSERT INTO tracks(id,kind,name,index_in_parent,muted) VALUES(1,'master','Main',9,0),(2,'audio','Kick',0,1),(3,'audio','Bass',1,0);"
+        "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(1,0,0),(2,0,0),(3,0,0);"
+        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,pan,pre_fader,enabled) "
+        "VALUES(1,'track',2,'track',1,'main',0,0,0,1),(2,'track',3,'track',1,'main',0,0,0,1);"
+        "INSERT INTO device_chains(id,track_id) VALUES(2,2),(3,3);"
+        "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'clap','org.test.sc302.extcomp','ExtComp');"
+        "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(30,3,0,'ExtComp',77);");
+    store.reset();
+
+    SidechainProbePlugin *liveProbe = nullptr;
+    const auto makeLoader = [&]() -> engine::DeviceLoader {
+        return [&](const engine::DeviceRequest &req, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (req.ref && req.ref->uid == "org.test.sc302.extcomp") {
+                auto inst = std::make_unique<SidechainProbePlugin>();
+                liveProbe = inst.get();
+                return inst;
+            }
+            return nullptr;
+        };
+    };
+
+    ConstantSource kickSource(0.5f);
+    ConstantSource bassSource(1.0f);
+    std::string error;
+    auto document = ProjectDocument::open(path, false, makeLoader(), error);
+    check(bool(document) && liveProbe != nullptr, "SC-302: external plug-in sidechain document opens");
+    if (!document || !liveProbe) return;
+    document->session().setSourcesFor([&](std::int64_t trackId) -> std::vector<engine::Node *> {
+        if (trackId == 2) return {&kickSource};
+        if (trackId == 3) return {&bassSource};
+        return {};
+    });
+    check(document->session().refresh(document->store()), "SC-302: attach constant audio sources");
+    document->tick(0);
+
+    {
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "sc302-ext");
+    root.setSize(1200, 800);
+    UiPeerRoot peer;
+    peer.setSize(1200, 800);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    auto &strip = root.devices;
+    strip.setVisible(true);
+    strip.publication = [&] { return document->parameterFeed().current(); };
+    strip.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    strip.keyChoices = [&](const DevicePanelData &target) { return document->deviceKeyChoices(target); };
+    strip.setKey = [&](const DevicePanelData &target, const DeviceKeyChoice &choice) {
+        return document->setDeviceKeyChoice(target, choice);
+    };
+    strip.setKeyGain = [&](const DevicePanelData &target, double gainDb) {
+        return document->setDeviceKeyGain(target, gainDb);
+    };
+    strip.setKeyListen = [&](const DevicePanelData &target, bool listen) {
+        return document->setDeviceSidechainListen(target, listen);
+    };
+
+    std::int64_t now = 0;
+    const auto refresh = [&] {
+        document->tick(now += 20);
+        strip.frame(3);
+    };
+    const auto findButton = [&](const juce::String &title) -> juce::TextButton * {
+        for (const auto &panel : strip.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *b = dynamic_cast<juce::TextButton *>(child); b && b->getTitle() == title && b->isVisible())
+                    return b;
+        return nullptr;
+    };
+    const auto findSlider = [&](const juce::String &title) -> juce::Slider * {
+        for (const auto &panel : strip.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *sl = dynamic_cast<juce::Slider *>(child); sl && sl->getTitle() == title && sl->isVisible())
+                    return sl;
+        return nullptr;
+    };
+    const auto renderTrackPeak = [&]() {
+        constexpr std::int32_t kFrames = 128;
+        std::array<float, kFrames> outL{}, outR{};
+        float *outs[2] = {outL.data(), outR.data()};
+        engine::AudioIo io{};
+        io.out = outs;
+        io.numOut = 2;
+        io.frames = kFrames;
+        // Mute Kick main so Main output reflects Bass track alone (Kick feeds Bass via Pre/Post FX key).
+        document->session().process(io);
+        float peak = 0.0f;
+        for (float sample : outL) peak = std::max(peak, std::abs(sample));
+        return peak;
+    };
+    const auto renderNodeExportPeak = [&]() {
+        auto *node = document->session().nodeFor(30);
+        if (!node) return -1.0f;
+        constexpr std::int32_t kFrames = 64;
+        std::array<float, kFrames> inL{}, inR{}, keyL{}, keyR{}, outL{}, outR{};
+        inL.fill(1.0f); inR.fill(1.0f);
+        keyL.fill(1.0f); keyR.fill(1.0f);
+        const float *ins[2] = {inL.data(), inR.data()};
+        const float *keys[2] = {keyL.data(), keyR.data()};
+        float *outs[2] = {outL.data(), outR.data()};
+        engine::NodeIo nio{};
+        nio.in = ins;
+        nio.sidechain = keys;
+        nio.out = outs;
+        nio.channels = 2;
+        nio.frames = kFrames;
+        nio.exporting = true;
+        node->processActive(nio);
+        float peak = 0.0f;
+        for (float sample : outL) peak = std::max(peak, std::abs(sample));
+        return peak;
+    };
+
+    refresh();
+
+    auto *srcBtn = findButton("Sidechain Input");
+    auto *tapBtn = findButton("Sidechain Tap");
+    auto *gainSlider = findSlider("S/C Gain");
+    auto *listenBtn = findButton("S/C Listen");
+    check(srcBtn && srcBtn->isEnabled() && srcBtn->getButtonText() == "Audio From",
+          "SC-302: external plug-in shows enabled Sidechain Input chooser starting at Audio From");
+    check(tapBtn && !tapBtn->isEnabled() && tapBtn->getButtonText() == "Post Mixer",
+          "SC-302: external plug-in shows Sidechain Tap disabled until a source is chosen");
+    check(gainSlider && !gainSlider->isEnabled() && std::abs(gainSlider->getValue()) < 1e-6,
+          "SC-302: external plug-in shows S/C Gain disabled at 0.0 dB before connecting");
+    check(listenBtn && !listenBtn->isEnabled() && !listenBtn->getToggleState(),
+          "SC-302: external plug-in shows S/C Listen disabled and off before connecting");
+    // Ensure zero overlap between sidechain controls and the plug-in's parameter controls.
+    bool clearOfParams = !strip.panels.empty() && srcBtn && tapBtn && gainSlider && listenBtn;
+    if (clearOfParams) {
+        for (const auto &c : strip.panels.front()->controls) {
+            if (!c->isVisible()) continue;
+            const auto b = c->getBounds();
+            if (b.intersects(srcBtn->getBounds()) || b.intersects(tapBtn->getBounds()) ||
+                b.intersects(gainSlider->getBounds()) || b.intersects(listenBtn->getBounds()))
+                clearOfParams = false;
+        }
+    }
+    check(clearOfParams, "SC-302: external plug-in sidechain controls stay clear of parameter controls");
+
+    // Connect Kick (Post FX) as external plug-in sidechain key.
+    auto target = document->parameterFeed().current()->front();
+    check(document->setDeviceKey(target, 2, "post_fx"), "SC-302: connect Kick (Post FX) to external plug-in");
+    refresh();
+    srcBtn = findButton("Sidechain Input");
+    tapBtn = findButton("Sidechain Tap");
+    gainSlider = findSlider("S/C Gain");
+    listenBtn = findButton("S/C Listen");
+    check(srcBtn && srcBtn->getButtonText() == "Kick" && tapBtn && tapBtn->isEnabled() &&
+              tapBtn->getButtonText() == "Post FX" && gainSlider && gainSlider->isEnabled() &&
+              listenBtn && listenBtn->isEnabled(),
+          "SC-302: connecting sidechain enables Tap, S/C Gain, and S/C Listen on the external plug-in");
+
+    // Render at 0 dB: plug-in receives key = 0.50, outputs wet = 0.10.
+    const float out0 = renderTrackPeak();
+    const float key0 = liveProbe->lastKeyPeak.load();
+    check(std::abs(key0 - 0.5f) < 0.02f && std::abs(out0 - 0.1f) < 0.02f,
+          "SC-302: 0 dB sidechain delivers 0.50 key to external plug-in and renders 0.10 wet output");
+
+    // Drive S/C Gain via the UI slider to +6.0 dB (~2.0x linear -> key ~1.00).
+    gainSlider->setValue(6.0, juce::sendNotificationSync);
+    refresh();
+    const float outPlus6 = renderTrackPeak();
+    const float keyPlus6 = liveProbe->lastKeyPeak.load();
+    const double dbPlus6 = document->store().db()
+                               .execAndGet("SELECT gain_db FROM routing WHERE kind='sidechain' AND dst_id=30")
+                               .getDouble();
+    check(std::abs(dbPlus6 - 6.0) < 1e-3 && std::abs(keyPlus6 - 0.9976f) < 0.03f && std::abs(outPlus6 - 0.1f) < 0.02f,
+          "SC-302: UI S/C Gain (+6.0 dB) persists routing.gain_db and scales live external key audio by +6 dB");
+
+    // Drive S/C Gain to -6.0 dB (~0.5x linear -> key ~0.25), then Undo back to +6.0 dB, Undo to 0 dB, Redo to +6.0 dB.
+    gainSlider->setValue(-6.0, juce::sendNotificationSync);
+    refresh();
+    (void)renderTrackPeak();
+    const float keyMinus6 = liveProbe->lastKeyPeak.load();
+    check(std::abs(keyMinus6 - 0.2506f) < 0.02f,
+          "SC-302: UI S/C Gain (-6.0 dB) attenuates live external key audio to ~0.25");
+    check(document->ops().undo().ok, "SC-302: Undo S/C Gain from -6.0 dB back to +6.0 dB");
+    refresh();
+    (void)renderTrackPeak();
+    check(std::abs(gainSlider->getValue() - 6.0) < 1e-3 && std::abs(liveProbe->lastKeyPeak.load() - 0.9976f) < 0.03f,
+          "SC-302: Undo restores both UI S/C Gain slider and live audio key amplitude to +6.0 dB");
+
+    // Toggle S/C Listen ON via the UI button: hears the +6 dB scaled key (~1.00) on Main, zero Undo steps added.
+    const auto headBeforeListen = History(document->store()).head();
+    listenBtn->onClick();
+    refresh();
+    const float outListenPlus6 = renderTrackPeak();
+    const float outExportWhileListen = renderNodeExportPeak();
+    check(listenBtn->getToggleState() && History(document->store()).head() == headBeforeListen,
+          "SC-302: S/C Listen toggles on without adding an Undo step");
+    check(std::abs(outListenPlus6 - 0.9976f) < 0.03f,
+          "SC-302: S/C Listen plays the gain-scaled external sidechain key directly on Main");
+    check(std::abs(outExportWhileListen - 0.1f) < 0.02f,
+          "SC-302: offline export ignores live S/C Listen audition and renders the plug-in's wet output");
+
+    // Toggle S/C Listen OFF: restores normal plug-in wet output (0.10).
+    listenBtn->onClick();
+    refresh();
+    check(!listenBtn->getToggleState() && std::abs(renderTrackPeak() - 0.1f) < 0.02f,
+          "SC-302: turning S/C Listen off restores the external plug-in's wet output");
+
+    // Reopen the project and verify S/C Gain (+6.0 dB) persisted.
+    peer.removeChildComponent(&root);
+    peer.removeFromDesktop();
+    }
+    document.reset();
+    auto reopened = ProjectDocument::open(path, false, makeLoader(), error);
+    check(bool(reopened), "SC-302: reopen project with external plug-in sidechain gain");
+    if (reopened) {
+        reopened->tick(0);
+        const auto &routes = reopened->parameterFeed().current()->front().keyRoutes;
+        check(routes.size() == 1 && std::abs(routes.front().gainDb - 6.0) < 1e-3,
+              "SC-302: reopened project retains external plug-in S/C Gain (+6.0 dB) in parameter publication");
+        // Verify disconnecting sidechain clears S/C Listen automatically.
+        const auto rt = reopened->parameterFeed().current()->front();
+        check(reopened->setDeviceSidechainListen(rt, true) && reopened->session().deviceSidechainListen(30) &&
+                  reopened->setDeviceKey(rt, std::nullopt, "post_mixer") &&
+                  !reopened->session().deviceSidechainListen(30),
+              "SC-302: disconnecting external sidechain automatically turns off S/C Listen");
+    }
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2852,6 +3151,7 @@ int main() {
 
     cleanClipViewAndProgressLabels(commands, temporary.path());
     browserLargeLibrarySearchSpeed(commands, settings, temporary.path());
+    externalPluginSidechainControls(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

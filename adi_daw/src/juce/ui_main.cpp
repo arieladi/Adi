@@ -3197,6 +3197,18 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
+        root->devices.setKeyGain=[this](const DevicePanelData& target,double gainDb){
+            const bool ok=document_->setDeviceKeyGain(target,gainDb);
+            if(root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
+        root->devices.setKeyListen=[this](const DevicePanelData& target,bool listen){
+            const bool ok=document_->setDeviceSidechainListen(target,listen);
+            if(root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         // A device's sample slot (D5): a file assigned, or the slot cleared; one undo step each.
         root->devices.assignSample = [this](std::int64_t device, std::int32_t slot, const std::string &path) {
             const auto now = std::chrono::duration_cast<std::chrono::microseconds>(

@@ -4330,6 +4330,45 @@ bool ProjectDocument::setDeviceKey(const DevicePanelData& target,std::optional<s
     error_=result.error;if(!result.ok || !synchronise())return false;
     feed_.publish(session_,realisedGeneration_);return true;
 }
+bool ProjectDocument::setDeviceKeyGain(const DevicePanelData& target,double gainDb) {
+    if(!deviceTargetCurrent(target.id,target.runtime,target.instance)) {
+        error_="That device changed while adjusting its sidechain gain.";return false;
+    }
+    if(!std::isfinite(gainDb)) {error_="Sidechain gain must be finite.";return false;}
+    if(!synchronise())return false;
+    for(const auto& held:parameterOps_.pendingGestures())
+        if(held.deviceId==target.id){error_="Finish the device edit before changing its sidechain.";return false;}
+    const auto& routes=session_.model().routing;
+    const rows::Routing* active=nullptr;
+    for(const auto& route:routes)
+        if(route.enabled && route.kind=="sidechain" && route.dstKind=="device" && route.dstId==target.id) {
+            active=&route;break;
+        }
+    if(!active) {error_="Choose a sidechain input before adjusting its gain.";return false;}
+    const double clamped=std::clamp(gainDb,-24.0,24.0);
+    if(std::abs(active->gainDb-clamped)<1e-6) {error_.clear();return true;}
+    OpRequest req;
+    req.opType="routing.setGain";
+    req.payload={{"id",active->id},{"db",clamped}};
+    req.label="Sidechain Gain";
+    const auto result=ops_.submit(req);
+    error_=result.error;
+    if(!result.ok || !synchronise())return false;
+    feed_.publish(session_,realisedGeneration_);
+    return true;
+}
+bool ProjectDocument::setDeviceSidechainListen(const DevicePanelData& target,bool listen) {
+    if(!deviceTargetCurrent(target.id,target.runtime,target.instance)) {
+        error_="That device changed while toggling sidechain listen.";return false;
+    }
+    if(!synchronise())return false;
+    if(!session_.setDeviceSidechainListen(target.id,listen)) {
+        error_="Choose a sidechain input before monitoring its key.";return false;
+    }
+    error_.clear();
+    feed_.publish(session_,realisedGeneration_);
+    return true;
+}
 
 bool ProjectDocument::addMixFunction(mix::Function kind, std::int64_t track) {
     const auto available = device::mixFunctionAvailability(kind);
