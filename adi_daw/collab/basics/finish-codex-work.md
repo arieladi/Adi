@@ -601,3 +601,11 @@ SC-681, SC-682, SC-698. In the window, clicking Audio Effects then Delete and Ba
 SC-176 and SC-185 on c86bfbfc0. In two copies with saved time selections, Edit > Crop Clip(s) from 1.2.1 to 1.4.1 across MIDI and audio kept the middle note of three and trimmed the audio to 44,100 frames. The unlooped MIDI clip kept its four-beat outline. One Undo restored all three notes and the original 705,600-frame audio source.
 
 In an eight-bar MIDI clip starting at 5.1.1 with a six-beat loop, right-click inside 6.1.1 to 9.1.1 > Crop Clip shortened the Arrangement clip to those three bars. Loop stayed on with start and length of 2 and 6 beats. The start marker moved from 2 to 6 beats, preserving the phase. Notes crossing each loop edge became half a beat long. The inside note stayed whole. Undo restored the five notes, original playhead offset and full clip. Redo, close, open again kept the crop, and one Undo after reopening still restored all five. The focused Arrangement Crop run passed 49 checks.
+
+## Damaged short copies now get recovery advice · Codex work seat · 27 December 2026
+
+SC-165. A copy cut short to 6,000 bytes now gives the existing damaged-file message and backup advice even when the header read fails before the page check. Only the corruption result changes. The new check alone failed on the walk base, then all 177 store checks passed. On the rebased branch I opened two short copies in the real window, one with a matching backup and one without. Both gave the advice. The projects and backup stayed byte-for-byte unchanged. The database opened a shared memory sidecar and a zero-byte write-ahead log in each test folder.
+
+Rebased on fbbf28e65. Windows Debug, Pd and warnings as errors on, two jobs, with the local large-object option for the document test build until the separate build fix lands. Store, all 27 GUI tests, all five native export tests and the window smoke check passed.
+
+For win: codex-work/truncated-project at 4cad66662 is ready
