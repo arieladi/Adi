@@ -31662,10 +31662,12 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 gesture(start.translated(2.f, 0.f), start.translated(2.f, 1.f));
                 check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
                       "SC-217: selecting Sample Offset with a one pixel slip keeps the time, value and Undo history");
-                if (seq() != head) {
-                    root.command(AppCommands::Undo);
-                    root.frame();
-                }
+                editor.mouseDown(pressAt(editor, start, juce::ModifierKeys::leftButtonModifier));
+                editor.mouseDrag(dragAt(editor, start, finish, juce::ModifierKeys::leftButtonModifier));
+                editor.mouseUp(dragAt(editor, start, start.translated(1.f, 0.f)));
+                root.frame();
+                check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
+                      "SC-217: returning to the starting dot cancels the preview without an edit");
                 gesture(start, finish);
                 const auto moved = offsets();
                 check(moved.size() == 1 && moved.front().point_id == original.front().point_id &&
