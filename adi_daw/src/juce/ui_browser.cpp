@@ -2265,8 +2265,12 @@ juce::var BrowserPanel::getDragSourceDescription(const juce::SparseSet<int> &row
         if (const int r = rows[i]; r >= 0 && r < static_cast<int>(rows_.size())) {
             const auto &row = rows_[static_cast<std::size_t>(r)];
             if (row.grooveId) return grooveDescription(row.grooveId);
-            if (rows.size() == 1 && root_.grooves.available && row.file && row.file->kind == LibraryFile::Kind::Groove)
-                return juce::var(juce::Array<juce::var>{"adi-groove-file", nativeFilePath(row.file->path)});
+            if (rows.size() == 1 && root_.grooves.available && row.file && row.file->kind == LibraryFile::Kind::Groove) {
+                juce::Array<juce::var> payload;
+                payload.add("adi-groove-file");
+                payload.add(nativeFilePath(row.file->path));
+                return juce::var(std::move(payload));
+            }
             if (rows.size() == 1 && (row.project || row.sourceTrack))
                 return juce::var(juce::Array<juce::var>{"adi-project", nativeFilePath(row.file->path),
                                                        static_cast<juce::int64>(row.sourceTrack)});
