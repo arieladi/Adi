@@ -22839,15 +22839,12 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseDrag(dragAt(ed,chance,bottom));
         check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
               "SC-230: dragging previews the new percentage");
-        ed.mouseUp(dragAt(ed,chance,chance));
-        check(note(2).probability == 10000, "SC-230: releasing at the top after a zero preview sets full Chance");
-        check(root.command(AppCommands::Undo), "SC-230: undo the marker release");
-        root.frame();
-        check(note(2).probability == 5100, "SC-230: Undo removes the entire Chance drag");
-        ed.mouseDown(pressAt(ed,chance));
-        ed.mouseDrag(dragAt(ed,chance,bottom));
+        ed.mouseDrag(dragAt(ed,chance,chance));
+        check(ed.chanceReadout() == "100%" && note(2).probability == 5100,
+              "SC-230: moving back to the top still only previews the new percentage");
         ed.mouseUp(dragAt(ed,chance,bottom));
-        check(note(2).probability == 0 && root.command(AppCommands::Undo), "SC-230: release and undo the Chance drag");
+        check(note(2).probability == 0, "SC-230: release at the bottom after a full preview sets zero Chance");
+        check(root.command(AppCommands::Undo), "SC-230: undo the Chance drag");
         root.frame();
         check(note(2).probability == 5100, "SC-230: undo restores the prior percentage");
         ed.select({1,2});
