@@ -2363,3 +2363,9 @@ For win: codex/sc230-chance-keyboard at 1b7efda92 is ready against #1014. Warnin
 ## Controller layout counts · Codex Pro inspector · 2026-12-27
 
 CLAIMED SC-242, inspector, 2026-12-27 · follow-up to staged Custom layouts. In routingChooserMenus check that a pasted negative or decimal count cannot become a different whole number and enter history. See the invalid input rule in the 20 December reading. Plan 12 test and 3 source lines. No format, mapping or tuning changes.
+
+## Track mono output chooser · checker · 27 December 2026
+
+SC-615 · `routingChooserMenus` · planned about 45 test and 45 product lines, final tests +53/−3 and product +50/−36. Seven failures first. The track menu offers configured singles after pairs and rechecks a choice before applying it. Mono-only devices start on their first enabled single. Output Config warns on disabling an active mono route. Undo, retained routes and meter colour passed. Existing 1.31 gate unchanged. All 27 window targets passed. The full run had a Session Warp transition failure and library timeout, both passed on the same commit when retried. Loudness self-skipped.
+
+For win: codex/sc615-track-mono-menu at b93a431de is ready
