@@ -2313,3 +2313,8 @@ For win: codex/sc211-clip-warp-edits at 6afcbeb5e is ready
 ## Arrangement groove drops · Codex Pro inspector · 2026-12-27
 
 CLAIMED SC-228, inspector, 2026-12-27 · follow-up to the landed groove picker. Drop a built-in swing on an Arrangement clip after editing a same-name pool entry. Keep the edited pattern and its other users intact. Plan 45 test lines in groovePicker and 8 source lines. No file import or format changes.
+
+## Clip envelope drawing · checker · 27 December 2026
+
+SC-217 Transposition drawing is already on main in envelopeBreakpointStaysChosen (#1014).
+CLAIMED SC-217, checker, 2026-12-27 · remaining Sample Offset lane drawing, stored values and Undo in Clip View, clipWarpSwitch, planned 45 test and 12 source lines. No format or playback change.
