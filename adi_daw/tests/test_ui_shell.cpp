@@ -25482,6 +25482,44 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(panel.readings().title == "Break" && panel.readings().sampleName == "Kick.wav" &&
               panel.readings().sampleProperties == "48000 Hz   16 bit   1 ch",
           "the single audio clip shows its shared edits and its own sample");
+
+    if (!rows::clipRamAvailable(*store))
+        check(panel.ramBox().isEmpty(), "SC-219: a song without clip RAM storage hides the switch");
+    test::applyClipRamSchema(*store);
+    view.refresh(*store);
+    root.frame();
+    check(!panel.ramBox().isEmpty(), "SC-219: the single audio clip offers RAM with storage available");
+    geo.selection.pickedClips = {14};
+    root.frame();
+    check(panel.shownClips() == std::vector<std::int64_t>{13, 14} && !panel.ramBox().isEmpty(),
+          "SC-219: two selected audio clips share the RAM switch with Warp both on and off");
+    if (!panel.ramBox().isEmpty()) {
+        const auto clickRam = [&] {
+            const auto at = panel.ramBox().getCentre().toFloat();
+            panel.mouseDown(pressAt(panel, at, juce::ModifierKeys::leftButtonModifier));
+            panel.mouseUp(pressAt(panel, at));
+            root.frame();
+        };
+        const auto inRam = [&](int id) {
+            return db.execAndGet("SELECT count(*) FROM clip_ram WHERE clip_id=" + std::to_string(id)).getInt() == 1;
+        };
+        clickRam();
+        check(inRam(13) && inRam(14) && submitter.nextUndo()->opCount == 2 && root.undoTitle(false) == "Undo Set RAM Mode",
+              "SC-219: load both selected clips in a single edit");
+        check(root.command(AppCommands::Undo) && !inRam(13) && !inRam(14),
+              "SC-219: a single Undo restores streaming on both clips");
+        check(submitter.submit(op("audioClip.setRam", {{"id", 14}, {"ram", true}}, "Set RAM Mode")).ok,
+              "SC-219: load only the secondary clip");
+        root.frame();
+        clickRam();
+        check(inRam(13) && inRam(14) && submitter.nextUndo()->opCount == 1,
+              "SC-219: switching a mixed selection on edits only the streaming clip");
+        clickRam();
+        check(!inRam(13) && !inRam(14) && submitter.nextUndo()->opCount == 2,
+              "SC-219: switching the selection off restores streaming");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && !inRam(13) && inRam(14),
+              "SC-219: Undo restores the original mixed RAM selection");
+    }
 }
 // Live's time selection across tracks (manual 6.9): a drag across lanes reaches every track between,
 // Shift+click and Shift+Down extend it, it is drawn on every selected lane, and Delete and 0 act on
