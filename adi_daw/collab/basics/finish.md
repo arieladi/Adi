@@ -2294,3 +2294,8 @@ CLAIMED SC-240, recorder, 2026-12-27. Follow-up to grooveFileImport. Live 12 cha
 ## MIDI input discovery · Codex Pro inspector · 2026-12-27
 
 CLAIMED SC-52, inspector, 2026-12-27 · Apply the chosen Track preference to a second input of the same name when the saved keyboard is still connected. Leave the factory choice pending its Live reading. Plan 6 source lines and 36 checks and setup lines in the MIDI ports test.
+
+## Clip View and ordinary editing · checker · 27 December 2026
+
+SC-107 and SC-109 need an install and a screen walk. SC-157 backup retention belongs to the song trash work. SC-165 already has testDamagedProjectIsRefused and the truncated file warning is claimed separately.
+CLAIMED SC-211, checker, 2026-12-27 · remaining Tones Grain Size and Complex Pro Formants edits in Clip View, warpModeControls, planned 45 test and 15 source lines. The original controls landed in #948. No format or playback change.
