@@ -7,10 +7,19 @@
 namespace {
 struct Picker {
     DWORD pid;
-    bool pressed = false, diagnostic = false;
-    bool sawChild = false, sawDialog = false, sawTitle = false, sawReady = false, sawSave = false;
-    DWORD postError = 0, enumerationError = 0;
+    bool pressed = false;
 };
+
+// On a noninteractive window station IsWindowVisible can report false for
+// the whole private desktop. Only the top-level picker and its direct Save
+// child qualify here. Both still have to be shown and enabled by the fixture.
+bool shown(HWND window) {
+    if (!IsWindowEnabled(window)) return false;
+    if (IsWindowVisible(window)) return true;
+    USEROBJECTFLAGS flags{};
+    return GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), nullptr) &&
+           (flags.dwFlags & WSF_VISIBLE) == 0 && (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0;
+}
 
 // SC-506. Only confirm the fixture's own Export Audio dialog on its private
 // desktop. The command ID for Save is independent of the Windows language.
@@ -18,45 +27,18 @@ BOOL CALLBACK confirmSave(HWND window, LPARAM param) {
     auto &picker = *reinterpret_cast<Picker *>(param);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid != picker.pid) return TRUE;
-    picker.sawChild = true;
+    if (pid != picker.pid || !shown(window))
+        return TRUE;
     wchar_t name[64]{};
-    if (!GetClassNameW(window, name, 64) || std::wstring_view(name) != L"#32770") return TRUE;
-    picker.sawDialog = true;
-    const bool exporting = GetWindowTextW(window, name, 64) && std::wstring_view(name) == L"Export Audio";
-    if (picker.diagnostic) {
-        const auto button = GetDlgItem(window, IDOK);
-        const auto owner = GetWindow(window, GW_OWNER);
-        int children = 0, views = 0;
-        for (auto item = GetWindow(window, GW_CHILD); item && children < 128; item = GetWindow(item, GW_HWNDNEXT)) {
-            ++children;
-            if (GetWindowLongPtrW(item, GWL_STYLE) & WS_VISIBLE) ++views;
-        }
-        std::fprintf(stderr, "Fixture dialog style visible %d, child count %d (%d visible), button style visible %d\n",
-                     (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0, children, views,
-                     button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE) != 0);
-        DWORD ownerPid = 0;
-        if (owner) GetWindowThreadProcessId(owner, &ownerPid);
-        const bool overExport = ownerPid == picker.pid && GetWindowTextW(owner, name, 64) &&
-                                std::wstring_view(name) == L"Export Audio";
-        std::fprintf(stderr, "Fixture dialog: export %d, owned by export %d, visible %d, enabled %d, "
-                             "hung %d, IDOK %d visible %d enabled %d, Cancel %d, direct UI %d, shell view %d\n",
-                     exporting, overExport, IsWindowVisible(window), IsWindowEnabled(window), IsHungAppWindow(window),
-                     button != nullptr, button && IsWindowVisible(button), button && IsWindowEnabled(button),
-                     GetDlgItem(window, IDCANCEL) != nullptr,
-                     FindWindowExW(window, nullptr, L"DirectUIHWND", nullptr) != nullptr,
-                     FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr);
-    }
-    if (!exporting) return TRUE;
-    picker.sawTitle = true;
-    if (!IsWindowVisible(window) || !IsWindowEnabled(window)) return TRUE;
-    picker.sawReady = true;
+    if (!GetClassNameW(window, name, 64) || std::wstring_view(name) != L"#32770" ||
+        !GetWindowTextW(window, name, 64) || std::wstring_view(name) != L"Export Audio")
+        return TRUE;
     const auto save = GetDlgItem(window, IDOK);
-    if (save) picker.sawSave = true;
-    if (!save || !IsWindowVisible(save) || !IsWindowEnabled(save))
+    DWORD savePid = 0;
+    if (!save || !GetWindowThreadProcessId(save, &savePid) || savePid != picker.pid ||
+        GetParent(save) != window || !shown(save))
         return TRUE;
     picker.pressed = PostMessageW(save, BM_CLICK, 0, 0) != FALSE;
-    if (!picker.pressed) picker.postError = GetLastError();
     return picker.pressed ? FALSE : TRUE;
 }
 } // namespace
@@ -87,20 +69,12 @@ int wmain(int argc, wchar_t **argv) {
         return 2;
     }
     CloseHandle(child.hThread);
-    // Inspect the fixture from its own desktop without displaying it on the screen.
-    const auto original = GetThreadDesktop(GetCurrentThreadId());
-    const bool attached = original && SetThreadDesktop(desktop);
-    if (!attached) std::fprintf(stderr, "Cannot inspect the private desktop (%lu)\n", GetLastError());
     Picker picker{child.dwProcessId};
     const auto deadline = GetTickCount64() + 100000;
     DWORD status = 1;
-    auto next = GetTickCount64() + 4000;
-    while (WaitForSingleObject(child.hProcess, 50) == WAIT_TIMEOUT && GetTickCount64() < deadline) {
-        picker.diagnostic = GetTickCount64() >= next;
-        if (picker.diagnostic) next += 7000;
-        if (!picker.pressed && !EnumDesktopWindows(desktop, confirmSave, reinterpret_cast<LPARAM>(&picker)) && !picker.pressed)
-            picker.enumerationError = GetLastError();
-    }
+    while (WaitForSingleObject(child.hProcess, 50) == WAIT_TIMEOUT && GetTickCount64() < deadline)
+        if (!picker.pressed)
+            EnumDesktopWindows(desktop, confirmSave, reinterpret_cast<LPARAM>(&picker));
     if (WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0)
         GetExitCodeProcess(child.hProcess, &status);
     else {
@@ -109,15 +83,7 @@ int wmain(int argc, wchar_t **argv) {
         WaitForSingleObject(child.hProcess, 5000);
     }
     CloseHandle(child.hProcess);
-    if (attached && !SetThreadDesktop(original)) {
-        std::fprintf(stderr, "Cannot leave the private desktop (%lu)\n", GetLastError());
-        status = 1;
-    }
     CloseDesktop(desktop);
-    if (!picker.pressed)
-        std::fprintf(stderr, "The native Save button was never pressed (child %d, dialog %d, title %d, ready %d, "
-                             "Save %d, post error %lu, enumeration error %lu)\n",
-                     picker.sawChild, picker.sawDialog, picker.sawTitle, picker.sawReady, picker.sawSave,
-                     picker.postError, picker.enumerationError);
+    if (!picker.pressed) std::fprintf(stderr, "The native Save button was never pressed\n");
     return picker.pressed && status == 0 ? 0 : 1;
 }
