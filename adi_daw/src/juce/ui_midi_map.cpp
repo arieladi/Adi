@@ -623,9 +623,17 @@ class MidiMapPanel final : public juce::Component, private juce::ListBoxModel {
         if (auto target = resolve(item.binding)) {
             auto path = target->device + " / " + target->paramName;
             const auto snapshot = root.current();
-            if (snapshot && target->ownerKind == "track")
+            if (snapshot && target->ownerKind == "track") {
                 if (auto *track = snapshot->findTrack(target->ownerId))
                     path = track->name + " / " + path;
+            } else if (snapshot && target->ownerKind == "routing") {
+                for (const auto &send : snapshot->sends)
+                    if (send && send->id == target->ownerId && send->sourceKind == "track") {
+                        if (auto *track = snapshot->findTrack(send->sourceId))
+                            path = track->name + " / " + path;
+                        break;
+                    }
+            }
             return result + "    " + juce::String::fromUTF8(path.c_str());
         }
         return result + "    " + juce::String(item.binding.at("target_param").get<std::string>());
