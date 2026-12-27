@@ -2388,3 +2388,7 @@ CLAIMED SC-308, inspector, 2026-12-27 · follow-up on the staged chain palette i
 SC-219 · `clipViewMulti` · planned about 35 test and 25 product lines, final tests +39/−0 and product +25/−4. Adding a second audio clip hid RAM before the change. The primary clip sets the direction as for Loop. Mixed selections are half lit and only changed clips enter the Undo step. Verified the storage gate, both Warp states, mixed values and Undo. No format change. The full run and all 27 window targets passed with one loudness self-skip.
 
 For win: codex/sc219-selected-clips-ram at 6f5bf6cfa is ready
+
+## Remove the selected tuning · checker · 27 December 2026
+
+CLAIMED SC-241, checker, 2026-12-27 · follow-up after #1004 for the loaded Tuning section only. Live 12 chapter 15 allows Delete on the selected tuning. Plan about 35 test and 55 product lines for browserTunings, preserving other keys and notes, Undo and the Browser Delete guard elsewhere. No change to tuning file support or the format.
