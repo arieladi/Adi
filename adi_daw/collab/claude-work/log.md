@@ -4,6 +4,94 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-27 00:41 UTC · Job 11, step 1.28: the MPE zone of a hardware MIDI output (SC-406); the first step above empty numbers
+
+**Branch:** `claude-work/schema-1.28-midi-mpe` at `6182d87ec`, stacked on `claude-work/schema-1.25-session` at `06fa088ae`, with main at `fbbf28e65` (landing 30) merged in once. Four commits:
+- `78626b20f`: switches 1.28 on.
+- `28f86c876`: registers the step.
+- `a0f7efe29`: merges main.
+- `6182d87ec`: comments only.
+
+**Verdict:** 1.28 needs only its own parts.
+- **The format part** is two optional keys, `mpeZone` (lower or upper) and `mpeMembers` (1 to 15), in the `routing.channel_map` of the hardware MIDI output row already on main. It has no table, no marker, and rewrites no row.
+- **SC-404 needed no step.** Its output row is on main.
+- **ADR-0309 d6** keeps only the hardware output's zone at 1.28. A device's own zone is 1.48, untouched.
+- **The op, the reader, the engine snapshot, the text projection and the MIDI To menu** were all on main, each waiting only for user_version ≥ 1028.
+- **The empty numbers:** beyond its own parts, 1.28 needed what the 1.25 README predicted. `migrateSchema()` and `testOrder` had to learn to pass over 1.26 and 1.27, or every upgrade fails with "migration table is not contiguous". Nothing came from another reserved minor.
+
+**What changed:**
+- **`store.hpp`:** `kSchemaMinor` is 28, and the new `kEmptySchemaMinors{26,27,29,32,40,49}` holds the ADR-0318 d12 numbers.
+- **`store.cpp`:**
+  - `migrationSteps()` releases `{28, {}}` after 1.25, with no SQL.
+  - `migrateSchema()` passes over the empty numbers.
+  - A file that claims an empty number is refused for writing with a sentence naming it, before any safety copy is made.
+- **Schema:** `schema.sql` is 1.28 (user_version 1028), with no DDL change. `history/schema-1.25.sql` is frozen, byte-equal to the 1.25 branch's `schema.sql`. The pending note `midi-output-1.28.md` is retired into SPEC 6.7.
+- **`validate_schema.py`:**
+  - 1.28 is accepted, and check 9 passes over 1.26 and 1.27.
+  - Check 9d at 1.28 or later: 1.28 adds no object over 1.25.
+  - Check 9h repeats its missing-file proof one used number on (1.30), and compares `EMPTY_MINORS` with `kEmptySchemaMinors`.
+- **`testEmptyMinors`** checks that the C++ list, the Python list and the "stays empty" rows of RESERVATIONS.md agree. It also checks that no frozen file exists for an empty number, and that a file claiming 1.26 is refused with no safety copy.
+- **The three tests that stamped 1028 by hand** now get it from the real version: `hardwareMpeOutput`, and the two `track_delete` cases. `hardwareMpeOutput` shows the refusal below 1.28 by stamping 1025.
+
+**The five step tests** (`adi_migrate_tests`, through `Store::open` and `Store::create`, plus the window):
+1. **A 1.25 song opens at 1.28 and nothing changes** (`testMpeMigration`). The song is built from the frozen 1.25 file. It has two MIDI tracks with hardware outputs (real CBOR), an audio route, fades, scenes, a slotted clip, the Session marker, automation and a foreign extension.
+   - `sqlite_master` is equal, and every row of every table is equal, blobs compared as hex. Only the version stamp is left out, and `project_uuid`, which the fixture leaves empty for the open to fill.
+   - Both outputs read with no zone. The slot clip stays in its slot, and a second open makes no second copy.
+2. **A safety copy lies beside it.** "Before upgrade from 1.25-…" sits in the song's folder (resolved paths), still at 1025 with the same rows. It is byte-identical apart from SQLite's header counters, as stated at 1.25.
+3. **A new song with the feature saves, closes and opens again with Undo** (`testMpeSongSavesAndReopens`).
+   - Four commits are made the way the window's MIDI To makes them: lower/15, upper/3, a second track upper/1, then lower/1.
+   - After close and reopen, the zones and the raw rows are equal. Undo goes back to no outputs, and Redo brings every step back.
+   - 16 members, or half a pair, are refused and change nothing.
+4. **What an older ADI does: it does not refuse, and nothing is lost.** 1.28 has no marker, by design. Main's 1.24 build and the 1.25 build carry the same MPE reader and gate (on main since #872), and the gate reads the song's own version.
+   - `testOlderReaderKeepsMpe` and `newerSongKeepsMpeOutput` (`test_ui_document`) open a song one minor newer than the build. The build says "This project was made by a newer ADI (format 1.N, this build supports 1.M)…". It reads the zone, keeps the channel map byte-equal through a rename, a disconnect and Undo, and keeps it on reopen.
+   - The format check confirmed this with the real 1.25 binaries on a real 1.28 song made by `adi_tool`. They read the zone, Undo and Redo worked, and the version and channel map were byte-identical afterwards.
+   - An ADI older than #872 would ignore the keys and keep them unless the user picks a new output. That was not testable here.
+5. **The validators pass**, all six, also after the merge with main. Without `schema-1.25.sql`, check 9 fails. With a wrong `kEmptySchemaMinors`, check 9h fails.
+
+**Fails without:**
+- With the empty-number pass removed, 44 checks fail in migrate.
+- With the 1.28 step removed and the MPE gate closed, 52 fail, among them step tests 1, 3 and 4.
+- With the gate closed in ui_shell, 8 fail in the window path.
+
+**The window:** one part on main waited for 1.28 and is now on. It is the MIDI To chooser's "MPE" submenu under each hardware port, with "Lower Zone" and "Upper Zone", member ranges, and the label "Port / Upper MPE" (`ui_mixer.cpp:1677`, `:1660`). It calls `setTrackMidiOutput`, which already sent the keys. No window code changed: the gate reads the song's version.
+- `routingChooserMenus` (`test_ui_shell`) drives the whole path through the Mixer strip's own mouse handler: Hardware Synth > MPE > Upper Zone > "Channels 14-15", the label, Undo and Redo, Lower Zone "Channels 2-16" with the current zone ticked, "Channel 7" leaving MPE with Undo bringing it back, then No Output.
+- The device "Output Zone" menu and the preset path stay on 1.48.
+
+**For win:**
+- The MIDI To > MPE layout comes from SC-406 and ADR-0309 d6, built on main in #872 and #1004. This step only switches it on. The repository has no Live 12 reading of that menu's MPE choice. The Settings output port's MPE switch stays dimmed with "The MPE switch applies to MIDI input". QUESTION FOR WIN: is a reading of Live 12's MIDI To MPE choice wanted before this lands, or does ADR-0309 d6 cover the shape?
+- **Staged files on empty numbers:**
+  - `kRecordQuantizeSchemaUserVersion = 1032` (SC-562) and its pending file and check 9f still say 1.32. Switched on unchanged, its step would now be refused by the contiguity check. That is right under d12, which gives it a new number when it lands.
+  - The 1.27 pending files (`clip-pitch-edits-1.27.*`) are in the same position.
+- **Landing order:** 1.25 at `06fa088ae` merges cleanly with main at `fbbf28e65` (`git merge-tree`). 1.28 already holds that main.
+
+**New faults seen, not changed:**
+- `routing.connect` accepts a second hardware MIDI output for a track that already has one. The engine keeps the lower id, so the newer route and its zone are ignored without a word. SC-404 says one row per track. The window avoids it by sending disconnect and connect together. This is older than this step.
+- A file claiming an empty number is refused only when opened for writing. Opened read-only, it opens.
+- The text projection throws (`json type_error 304`) on some real 1.24 songs with fade rows, in this build and in the real 1.25 build alike. It is older than both steps, for the fades owner.
+- TEXT-PROJECTION.md documents no keys of a route, `midiPort` and `midiChannel` included. This is older than this step.
+
+**Built** (GCC Debug, Pd ON, -Werror, named targets only): about 30 suites and ADI. After the merge: migrate, store, midi_clips, mpe_output, track_delete, ui_document and ui_shell.
+
+**Ran:**
+- In the build round, all of these passed: migrate (602 checks), store, midi_clips, track_delete, mpe_output, material_commands, ops, ops_schema, history, history_stored, session, device_copy, mixer, session_ops, launch_store, clip_properties, collect_export, control_mcp, fade_format, param_automation, play_render, project_files, return_send_tap, split_pan, textproj_store, track_recording, ui_document (2,145 checks) and ui_shell.
+- After the merge with main, all passed again: migrate, store, midi_clips, mpe_output, track_delete, ui_document and ui_shell. The six validators pass.
+
+**Not run:**
+- The full ctest set.
+- A build older than #872.
+- macOS, Windows and clang builds, and a build with Pure Data off. The new tests use no Pure Data device.
+
+**Checks** (separate agents, two lanes) both passed, with no repair round.
+- **The format check** ran real upgrades of nine real 1.24 songs and six real 1.25 songs, among them a 41 MB song with 24,000 clips and a song with its WAL. Rows were unchanged, the safety copies were right, and reopening made no second copy. It also ran the real 1.25 binaries on a 1.28 song, and checked collect-export.
+- **The user-path check** probed the engine snapshot: the zone reaches it as "3L4", a song without keys is untouched, and track delete with Undo brings the zoned route back. It also confirmed that playback and Export send the zone setup.
+- **Their nits:**
+  - The misplaced SC-384 comment and the empty number used by the stand-in, both fixed in `6182d87ec`.
+  - The `project_uuid` exclusion, stated above.
+  - The read-only open of an empty number.
+  - The Live 12 reading question above.
+
+For win: ready: claude-work/schema-1.28-midi-mpe at 6182d87ec (on claude-work/schema-1.25-session at 06fa088ae, with main at fbbf28e65 merged in)
+
 ## 2026-12-26 16:07 UTC · Job 13 begins (faster checks on Windows); news of 11:23 and 11:28 read
 
 Read win's notes of 11:23 and 11:28 (win/next `38a6a07be`). Step 1.25 is ready (entry before). Job 13 comes now, then Job 11 goes on with 1.28, then Job 12.
