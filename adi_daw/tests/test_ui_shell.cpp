@@ -7688,6 +7688,11 @@ void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const s
               root.submitEdit("clip.create", {{"id", 51}, {"track", 2}, {"kind", "midi"}, {"pos", 6 * beat},
                                                {"length", 2 * beat}, {"name", "Outro"}}, "Add MIDI Clip"),
           "SC-144: two separated clips on a named track");
+    check(root.submitEdit("scene.create", {{"id", 70}, {"ord", 0}}, "Add Scene") &&
+              root.submitEdit("clip.create", {{"id", 5200}, {"track", 2}, {"kind", "midi"}, {"pos", 0},
+                                               {"length", beat}, {"name", "Slotted"}}, "Add MIDI Clip") &&
+              root.submitEdit("session.setSlotClip", {{"track", 2}, {"scene", 70}, {"clip", 5200}}, "Move Clip to Slot"),
+          "one more clip of the track in a Session slot");
     root.frame();
     const auto head = OpJournal(store).headSeq();
     const auto drag = [&]() -> juce::TextEditor * {
@@ -7728,6 +7733,8 @@ void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const s
     const auto file = folder / "Final keys.adi";
     check(rescans == 1 && std::filesystem::is_regular_file(file) && OpJournal(store).headSeq() == head,
           "SC-144: Enter creates a separate native project and rescans the Browser without editing the source");
+    check(root.status.messageText().contains("Session clips were not brought along"),
+          "saving a track tells that its Session clips stay behind");
     StoreError problem{};
     auto copy = Store::open(file, problem, true);
     check(copy && copy->db().execAndGet("SELECT count(*) FROM tracks WHERE kind<>'master'").getInt() == 1 &&
@@ -7736,6 +7743,9 @@ void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const s
               copy->db().execAndGet("SELECT max(pos_ticks) FROM clips").getInt64() == 6 * beat &&
               copy->db().execAndGet("SELECT count(*) FROM event_streams WHERE stream_kind='notes'").getInt() == 1,
           "SC-144: the track project preserves both clips, the second clip's position and the first clip's notes");
+    check(document.ops().undo().ok && document.ops().undo().ok && document.ops().undo().ok, "take the slotted clip out again");
+    document.synchronise();
+    root.frame();
     browser.requestLibraryRescan = {};
 }
 void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, const std::filesystem::path &folder) {
@@ -7749,7 +7759,8 @@ void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, 
         other->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Flute',0),"
                          "(3,'midi','Clarinet',1),(4,'return','Hall',2),(5,'master','Main',3);"
                          "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
-                         "(50,2,'midi','Wind',350,700),(51,3,'midi','Wood',700,350);");
+                         "(50,2,'midi','Wind',350,700),(51,3,'midi','Wood',700,350),(52,3,'midi','Slotted',0,350);"
+                         "INSERT INTO scenes(id,ord) VALUES(7,0);INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(3,7,52);");
     }
     LibraryListing listing;
     listing.places.push_back({"Songs", folder, "songs"});
@@ -7800,6 +7811,9 @@ void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, 
               db.execAndGet("SELECT count(*) FROM tracks t JOIN clips c ON t.id=c.track_id "
                             "WHERE t.name='Clarinet' AND c.name='Wood' AND c.pos_ticks=700").getInt() == 1,
           "SC-403: drop one track without replacing the current lane or moving the source clip");
+    check(root.status.messageText().contains("Session clips were not brought along") &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE name='Slotted'").getInt() == 0,
+          "importing a track tells that its Session clips stay behind");
     check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo takes the track back out");
     document.synchronise();
     root.frame();
@@ -26321,6 +26335,10 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
     lane.ownerId = 51;
     lane.paramRef = "7";
     fixture.push_back(automation::createLane(lane));
+    // A clip in a Session slot of the source track takes no part in the drop.
+    add("scene.create", {{"id", 81}, {"ord", 0}});
+    add("clip.create", {{"id", 14}, {"track", 1}, {"kind", "midi"}, {"pos", 0}, {"length", bar}});
+    add("session.setSlotClip", {{"track", 1}, {"scene", 81}, {"clip", 14}});
     const auto ready = submitter.submit(std::move(fixture)).ok;
     check(ready, "SC-189: source has two clips and two devices before the pinned foot");
     if (!ready)
