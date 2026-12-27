@@ -109,8 +109,6 @@ class WorkerTone final : public engine::Node {
     }
     const char *name() const noexcept override { return "device graph worker tone"; }
 };
-// SC-384: a rate or buffer the engine cannot use is said in plain words, once, and cleared when a usable
-// format runs again.
 // Step 1.28, test d: an older ADI opens a song one minor newer than itself
 // read-write (SPEC 11), says so in one sentence, and keeps the MPE zone of a
 // hardware MIDI output through an edit and a reopen. This build stands in for
@@ -132,6 +130,8 @@ void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
                          {"mpeZone", "lower"}, {"mpeMembers", 5}};
         check(keys != 0 && made->ops().submit(route).ok && made->synchronise(),
               "1.28 test d: store a lower zone of five members");
+        // One minor newer than this build. The number may be one ADR-0318 d12 leaves empty;
+        // the SPEC 11 path for a newer minor is the same for every number.
         made->store().db().exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
         made->release();
     }
@@ -161,6 +161,8 @@ void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
     }
 }
 
+// SC-384: a rate or buffer the engine cannot use is said in plain words, once, and cleared when a usable
+// format runs again.
 void unusableFormatSaid(const std::filesystem::path &dir) {
     std::string error;
     auto document = ui::ProjectDocument::open(dir / "unusable-format.adi", true, {}, error);

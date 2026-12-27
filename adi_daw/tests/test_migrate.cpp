@@ -1346,6 +1346,7 @@ void testOlderReaderKeepsMpe() {
               "a 1.25 reader's extension gate finds nothing to refuse");
         zoned = midiMap("out:synth", 4, "upper", 7);
         // As a 1.25 build sees a 1.28 song: one minor newer than itself.
+        // One minor newer than this build (it may be an empty number; SPEC 11 treats every newer minor alike).
         project->db().exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
         check(project->close(), "the MPE song closes");
     }
