@@ -39075,6 +39075,19 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     frame();
     check(undone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
               knobs->getParam("gain").normalized == .25, "SC-326: one Undo restores both controls");
+    // A quick movement can put the release beyond the last drag update.
+    const auto opposite = surface.getLocalPoint(pad, juce::Point<int>{4, pad->getHeight() - 4}).toFloat();
+    mouse(centre, {});
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(centre.translated(6.f, -4.f), juce::ModifierKeys::leftButtonModifier);
+    mouse(opposite, {});
+    frame();
+    check(knobs->getParam("0000001f").normalized < .1 && knobs->getParam("gain").normalized < .1 && head() != before,
+          "SC-326: both X-Y values follow the release beyond the last drag update");
+    const bool releaseUndone = head() != before && root.command(AppCommands::Undo);
+    frame();
+    check(releaseUndone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
+              knobs->getParam("gain").normalized == .25, "SC-326: undo the whole quick gesture once");
     check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", Payload::array({"gain"})}}),
           "SC-326: hide Cutoff");
     frame();
