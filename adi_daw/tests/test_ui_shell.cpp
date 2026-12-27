@@ -31325,6 +31325,55 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     const auto before = OpJournal(document->store()).headSeq();
     check(browser.rows().size() == 5 && !load("Bad grid.agr") && !load("Broken.agr") && !load("Deep.agr") &&
               OpJournal(document->store()).headSeq() == before, "SC-240: reject corrupt and out-of-range grooves");
+    const auto dragFromPlace = [&] {
+        root.setSize(1220, 800);
+        root.frame();
+        auto &canvas = root.arrangement.canvas;
+        const auto drag = [&](const char *name) {
+            const auto &items = browser.rows();
+            const auto found = std::find_if(items.begin(), items.end(), [&](const auto &row) {
+                return row.file && row.file->path == place / name;
+            });
+            if (found == items.end()) return juce::var{};
+            const auto row = static_cast<int>(found - items.begin());
+            juce::SparseSet<int> selectedRows;
+            selectedRows.addRange({row, row + 1});
+            return browser.list.getListBoxModel()->getDragSourceDescription(selectedRows);
+        };
+        constexpr auto quarter = textproj::kPPQ;
+        const auto x = static_cast<int>(std::lround(root.arrangement.geometry.x(quarter)));
+        const juce::Point<int> at{x, laneTop(root, 2) + 10};
+        const juce::DragAndDropTarget::SourceDetails good(drag("Pocket.AGR"), &browser.list, at);
+        const bool accepted = !good.description.isVoid() && canvas.isInterestedInDragSource(good);
+        check(accepted, "SC-240: a groove file in a Place drags to a MIDI lane");
+        if (!accepted) return;
+        const auto unchanged = [&] { return pool().patterns.empty() && OpJournal(document->store()).headSeq() == before; };
+        canvas.itemDropped({drag("Broken.agr"), &browser.list, at});
+        canvas.itemDropped({good.description, &browser.list, {x, laneTop(root, 1) + 10}});
+        check(unchanged(), "SC-240: a bad file or an audio lane creates no MIDI clip or pool entry");
+        canvas.itemDropped(good);
+        root.frame();
+        const auto id = root.arrangement.geometry.selection.clip;
+        const auto details = engine::readClipDetails(document->store(), id);
+        const auto &clip = details.clip;
+        check(id > 0 && clip && clip->trackId == 2 && clip->lengthTicks == 4 * quarter &&
+                  clip->notes.size() == 2 && clip->notes[0].key == 38 && clip->notes[0].startTicks == quarter / 4 &&
+                  clip->notes[0].durationTicks == quarter / 8 && clip->notes[0].velocity == 77 &&
+                  clip->notes[1].startTicks == 25 * quarter / 16 && clip->notes[1].velocity == 113 &&
+                  pool().patterns.empty(), "SC-240: the drop makes editable notes with the original timing and dynamics");
+        if (!clip) return;
+        check(root.command(AppCommands::ExtractGroove), "SC-240: extract the dropped MIDI clip as a new groove");
+        const auto extracted = pool();
+        check(extracted.patterns.size() == 1 && extracted.patterns.begin()->second.notes.size() == 2 &&
+                  extracted.patterns.begin()->second.notes[1].start_ticks == 25 * quarter / 16 &&
+                  extracted.amount == 63., "SC-240: extraction keeps the offbeat and the song amount");
+        check(root.command(AppCommands::Undo) && pool().patterns.empty() &&
+                  engine::readClipDetails(document->store(), id).clip &&
+                  root.command(AppCommands::Undo) && !engine::readClipDetails(document->store(), id).clip && unchanged(),
+              "SC-240: Undo extraction, then Undo the entire drop in one step");
+        root.frame();
+    };
+    dragFromPlace();
     const bool loaded = load("Pocket.AGR");
     const auto result = pool();
     check(loaded && result.patterns.size() == 1 && result.amount == 63. && result.assignments.empty(),
