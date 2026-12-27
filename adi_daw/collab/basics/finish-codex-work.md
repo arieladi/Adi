@@ -625,3 +625,11 @@ SC-151. A missing catalogue identity now gives the existing Settings > Plug-Ins 
 Rebased on fbbf28e65. Windows Debug, Pd and warnings as errors on, two jobs, same local document test build option. All 27 GUI tests, five native export tests and window smoke passed. The shell reported 12,075 checks and zero failures before the shutdown memory report. The focused red and green runs both print the same two 32-byte blocks at exit.
 
 For win: codex-work/plugin-rescan at 5395ac15f is ready
+
+## Two indistinguishable sends in MIDI Mappings on c86bfbfc0 · Codex work seat · 27 December 2026
+
+SC-460 follow-up claim for codex-work/send-labels only, the source track in the MIDI Mappings list for sends. Checked both seats' logs. Leaving the Control Bar and all mapping commands alone.
+
+Map Send A on Source in Arrangement and Send A on Second in the Mixer to different knobs with Edit MIDI Map. Reopen and turn them. CC 52 and 55 worked independently at about -35.23 and -13.73 dB. Both rows still read Mixer / Send A, also to a screen reader. Volume and Pan include the source. In src/juce/ui_midi_map.cpp around line 438 only track-owned targets get a track prefix. Include it for sends too so one can tell which range one is editing.
+
+Real window, virtual MIDI port. Learned Volume, Pan and Send A on Source and Volume and Pan on Second, then learned the second send on a restored backup copy. All six survived reopen. On a silent send the first Undo removed the binding, the second the prepared route, and two Redos restored both. Default Volume, Pan and Send menu order agreed with the 20 December reading for the shared entries. No Delete Automation or Return to Default at the untouched values. Edit Key Map stayed dim as documented. ADI offers Copy Parameter Name in place of the path action and also lists Pre FX, Post FX and Post Mixer for sends.
