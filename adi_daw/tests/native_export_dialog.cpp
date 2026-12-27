@@ -8,6 +8,8 @@ namespace {
 struct Picker {
     DWORD pid;
     bool pressed = false;
+    bool sawChild = false, sawDialog = false, sawTitle = false, sawReady = false, sawSave = false;
+    DWORD postError = 0, enumerationError = 0;
 };
 
 // SC-506. Only confirm the fixture's own Export Audio dialog on its private
@@ -16,16 +18,22 @@ BOOL CALLBACK confirmSave(HWND window, LPARAM param) {
     auto &picker = *reinterpret_cast<Picker *>(param);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid != picker.pid || !IsWindowVisible(window) || !IsWindowEnabled(window))
-        return TRUE;
+    if (pid != picker.pid) return TRUE;
+    picker.sawChild = true;
     wchar_t name[64]{};
-    if (!GetClassNameW(window, name, 64) || std::wstring_view(name) != L"#32770" ||
-        !GetWindowTextW(window, name, 64) || std::wstring_view(name) != L"Export Audio")
+    if (!GetClassNameW(window, name, 64) || std::wstring_view(name) != L"#32770") return TRUE;
+    picker.sawDialog = true;
+    if (!GetWindowTextW(window, name, 64) || std::wstring_view(name) != L"Export Audio")
         return TRUE;
+    picker.sawTitle = true;
+    if (!IsWindowVisible(window) || !IsWindowEnabled(window)) return TRUE;
+    picker.sawReady = true;
     const auto save = GetDlgItem(window, IDOK);
+    if (save) picker.sawSave = true;
     if (!save || !IsWindowVisible(save) || !IsWindowEnabled(save))
         return TRUE;
     picker.pressed = PostMessageW(save, BM_CLICK, 0, 0) != FALSE;
+    if (!picker.pressed) picker.postError = GetLastError();
     return picker.pressed ? FALSE : TRUE;
 }
 } // namespace
@@ -60,8 +68,8 @@ int wmain(int argc, wchar_t **argv) {
     const auto deadline = GetTickCount64() + 100000;
     DWORD status = 1;
     while (WaitForSingleObject(child.hProcess, 50) == WAIT_TIMEOUT && GetTickCount64() < deadline)
-        if (!picker.pressed)
-            EnumDesktopWindows(desktop, confirmSave, reinterpret_cast<LPARAM>(&picker));
+        if (!picker.pressed && !EnumDesktopWindows(desktop, confirmSave, reinterpret_cast<LPARAM>(&picker)) && !picker.pressed)
+            picker.enumerationError = GetLastError();
     if (WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0)
         GetExitCodeProcess(child.hProcess, &status);
     else {
@@ -71,6 +79,10 @@ int wmain(int argc, wchar_t **argv) {
     }
     CloseHandle(child.hProcess);
     CloseDesktop(desktop);
-    if (!picker.pressed) std::fprintf(stderr, "The native Save button was never pressed\n");
+    if (!picker.pressed)
+        std::fprintf(stderr, "The native Save button was never pressed (child %d, dialog %d, title %d, ready %d, "
+                             "Save %d, post error %lu, enumeration error %lu)\n",
+                     picker.sawChild, picker.sawDialog, picker.sawTitle, picker.sawReady, picker.sawSave,
+                     picker.postError, picker.enumerationError);
     return picker.pressed && status == 0 ? 0 : 1;
 }
