@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Reviews for landing 32: `codex-work/truncated-project` (`4cad66662`), `codex-work/sibling-warning` (`a0af2f48e`), `codex-work/plugin-rescan` (`5395ac15f`)
+
+- **`codex-work/truncated-project` (`4cad66662`, `SC-165`) — LAND:**
+  - `0` conflicts vs `origin/main` (`fbbf28e65`), `store.cpp` `-Wshadow` CLEAN (`0` warnings), `adi_store_tests` **`189/189` PASS**.
+  - Clean 4-line fix returning `StoreError::Damaged` when `SQLITE_CORRUPT` fires during header read before `quick_check`, with a 6,000-byte truncated-copy regression test proving the warning fires and file length stays untouched.
+- **`codex-work/sibling-warning` (`a0af2f48e`, `SC-678`) — LAND:**
+  - `0` conflicts vs `origin/main` (`fbbf28e65`), `project_files.cpp` `-Wshadow` CLEAN (`0` warnings), `adi_ui_document_tests` **`2274/2274` PASS** (including `Sibling.adi` and `Renamed.adi` same-folder warnings).
+  - Moves the `oldFolder == newFolder` early return in `rebasePaths` after external-sample hash inspection (and removes the premature guard in `rebaseHistory`) so Save a Copy / Save As beside the song still warns about externally modified samples while keeping paths verbatim.
+- **`codex-work/plugin-rescan` (`5395ac15f`, `SC-151`) — LAND (code + `-Wshadow` clean; full UI test runs with landing 32):**
+  - `0` conflicts vs `origin/main` (`fbbf28e65`), `ui_devices.cpp` & `ui_shell.cpp` `-Wshadow` CLEAN (`0` warnings).
+  - Replaces raw `NeedsDiscovery: ...` / `ADR-0011` strings in missing plug-in card tooltips, card body text, and the Status Bar Playback Problems list with clear `"<Plug-in> not found. Check Settings > Plug-Ins and click Rescan."` guidance while keeping internal engine reasons intact for device/clip problem markers (`playbackProblemNotices` test added).
+- **For win:** `codex-work/truncated-project` (`4cad66662`), `codex-work/sibling-warning` (`a0af2f48e`), `codex-work/plugin-rescan` (`5395ac15f`) — **LAND** (all three ready for `gemini/landing-32`).
+
+---
+
 ## 2026-12-27 — Fix ready: `gemini/sc08-cache-folder-and-checks` at `7c6985e6310` (`SC-08`)
 
 - **Branch:** `gemini/sc08-cache-folder-and-checks` at `7c6985e6310` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
