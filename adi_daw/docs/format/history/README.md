@@ -76,7 +76,9 @@ frozen, and the 1.30 entry of `migrationSteps()` creates the two empty
 tables in an older song. As staged, it also writes the essential project
 marker `org.adidaw.clip-warp/settings` with minimum reader 1030, which every
 1.30 song carries. No other row is written; the Warp maps of existing clips
-stay byte for byte, so pickups keep their coordinates. A reader below 1.30
+stay byte for byte, so pickups keep their coordinates. Restoring a history
+state saved before 1.30 writes the marker again (`writeSchemaMarkers()`,
+shared with the step). A reader below 1.30
 without the settings table is told the marker's name. Main's 1.28 build is
 not such a reader: it reads both tables when a song has them, so it opens a
 1.30 song under SPEC §11 with the sentence for a newer format. Check 9i

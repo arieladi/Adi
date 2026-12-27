@@ -684,6 +684,14 @@ const std::vector<MigrationStep>& migrationSteps() {
     return steps;
 }
 
+void writeSchemaMarkers(SQLite::Database& db, int minor) {
+    if (minor >= clipWarpSettingsVersion % 1000)
+        db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
+                "VALUES('org.adidaw.clip-warp','settings','essential',1030) "
+                "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
+}
+
 std::vector<std::string> tablesAddedAfter(int fromMinor) {
     std::vector<std::string> out;
     const auto& objects = currentSchemaObjects();
@@ -771,12 +779,8 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         db.exec(obj.sql);
                 }
             }
-            if (step.toMinor == clipWarpSettingsVersion % 1000) {
-                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
-                        "VALUES('org.adidaw.clip-warp','settings','essential',1030) "
-                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
-                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
-            }
+            if (step.toMinor == clipWarpSettingsVersion % 1000)
+                writeSchemaMarkers(db, step.toMinor);
             if (step.toMinor == 34)
                 db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
                         "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");

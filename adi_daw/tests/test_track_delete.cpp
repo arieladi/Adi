@@ -97,7 +97,7 @@ void fullInverse() {
     check(project.scalar("SELECT alias_of IS NULL AND lane_id IS NULL FROM clips WHERE id=12")==1 && project.scalar("SELECT vca_group_id IS NULL FROM mixer_strip WHERE track_id=200")==1,"surviving alias, take-lane and VCA links follow SQLite SET NULL");
     check(project.scalar("SELECT count(*) FROM future_child")==0 && project.scalar("SELECT count(*) FROM future_grandchild")==0,"future composite foreign-key descendants are captured");
     check(project.scalar("SELECT count(*) FROM media_files")==1 && project.scalar("SELECT count(*) FROM state_blobs")==1 && project.scalar("SELECT count(*) FROM plugin_refs")==1,"shared media, state bytes and plug-in identity stay pooled");
-    check(project.scalar("SELECT count(*) FROM remarks")==2 && project.scalar("SELECT count(*) FROM ui_view")==1 && project.scalar("SELECT count(*) FROM extensions WHERE ns='org.test'")==1,"weak remarks, session views and unknown scoped extension data remain preserved");
+    check(project.scalar("SELECT count(*) FROM remarks")==2 && project.scalar("SELECT count(*) FROM ui_view")==1 && project.scalar("SELECT count(*) FROM extensions WHERE ns='org.test'")==1 && project.scalar("SELECT count(*) FROM extensions")==2 && project.scalar("SELECT count(*) FROM extensions WHERE id=1 AND ns='org.adidaw.clip-warp' AND key='settings' AND min_reader=1030")==1,"weak remarks, session views and unknown scoped extension data remain preserved");
     const auto after=digestProject(store).text;
     for(int cycle=0;cycle<2;++cycle) {
         const auto undone=history.undo();check(undone.ok,"undo full track image: "+undone.error);

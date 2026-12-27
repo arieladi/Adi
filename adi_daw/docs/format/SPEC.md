@@ -749,9 +749,11 @@ all saved values intact. The column ranges are the table's CHECKs:
 The essential project marker `org.adidaw.clip-warp/settings`, minimum
 reader 1030, says that a reader which ignores these settings would play a
 different sound. Every 1.30 song carries it: a new song from `schema.sql`,
-an older song from the 1.30 step of its upgrade. A reader below 1.30 that
-lacks the settings table is told its name. A reader that has the table and
-reads it keeps editing the song (§11).
+an older song from the 1.30 step of its upgrade. A history state saved
+before 1.30 has no marker; restoring it into a 1.30 song keeps the marker
+(§8.6). A reader below 1.30 that lacks the settings table is told its
+name. A reader that has the table and reads it keeps editing the song
+(§11).
 
 **Clip beat origin (SC-210, schema 1.30).** `clip_beat_origins` holds at
 most one row per `audio_clips.clip_id`, deleted with the clip. Its

@@ -499,4 +499,10 @@ bool migrateToCurrent(SQLite::Database&, int fromMinor, std::string& error);
 /// The tables a file at `fromMinor` lacks, which a read-only open stands in for.
 std::vector<std::string> tablesAddedAfter(int fromMinor);
 
+/// Writes the markers every song of minor `minor` carries, as schema.sql and
+/// the migration write them (today: org.adidaw.clip-warp/settings from 1.30).
+/// The migration and a restored history state share it, so a state saved
+/// before 1.30 cannot leave a 1.30 song without its marker.
+void writeSchemaMarkers(SQLite::Database&, int minor);
+
 }  // namespace adi
