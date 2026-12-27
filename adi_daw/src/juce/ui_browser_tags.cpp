@@ -252,6 +252,9 @@ void BrowserPanel::updateTags() {
 bool BrowserPanel::hasTagFilters() const {
     return tags_ && !hotSwap_ && !tags_->active().empty();
 }
+bool BrowserPanel::tagPanelOpen() const {
+    return tags_ && !hotSwap_ && tags_->toggle.getToggleState();
+}
 std::string BrowserPanel::memberKey(const Row &row) {
     if (row.file)
         return "file:" + media::pathUtf8(row.file->path.lexically_normal());

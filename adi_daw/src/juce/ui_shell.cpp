@@ -1714,6 +1714,18 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.setTicked(notes.time.grid.fixed);
         }
     }
+    // SC-682 / SC-698: while the Sample Editor or Audio Envelope Editor has the keyboard, Edit > Delete
+    // acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
+    if (active_ != nullptr && active_->state().clipView && active_->clipView.audio() &&
+        !active_->mixViewPanel.stack.hasDeviceContext() && id == DeleteTrack) {
+        if (active_->clipView.sample.hasKeyboardFocus(true)) {
+            info.shortName = "Delete";
+            info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
+        } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
+            info.shortName = "Delete";
+            info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+        }
+    }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         info.setActive(false);
@@ -8734,11 +8746,16 @@ bool AdiRootComponent::command(int id) {
             clipView.sample.playFromInsert();
             return true;
         }
+        if (id == AppCommands::DeleteTrack)
+            return clipView.sample.deleteWarpMarker();
         if (clipView.sample.command(id))
             return true;
         if (id == AppCommands::Quantize)
             return fail("Warp the audio clip before quantizing it.");
     }
+    if (state_.clipView && clipView.audio() && clipView.envelopesShown() &&
+        clipView.audioEnvelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
+        return clipView.audioEnvelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
         return quantizeArrangement();
     if (id == AppCommands::QuantizeSettings) {

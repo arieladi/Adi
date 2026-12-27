@@ -85,10 +85,20 @@ struct MidiTakePass {
     std::span<const notes::NoteValues> takeNotes,mainNotes;
 };
 enum class RecoveryStatus {Ready, AlreadyPlaced, Refused};
+struct RecoveredMidi {
+    engine::MidiRecoveryPlan plan;
+    engine::recording_recovery::RecoveredMidiJournal journal;
+    std::string recordingId, projectUuid;
+    std::filesystem::path directory;
+    std::uint32_t sampleRate = 0;
+    std::shared_ptr<media::ProjectFileLease> ownership;
+    bool audioMissing = false; // the take also recorded audio, but none of it reached the disk
+};
 struct RecoveryTake {
     RecoveryStatus status=RecoveryStatus::Refused;
     engine::AudioRecordingResult capture;
     std::string error;
+    std::optional<RecoveredMidi> midi;
 };
 // Document owner. Sets the project's stable identity in the recorder spec.
 // The normal Session::startRecording path then persists the private take plan.
@@ -118,6 +128,10 @@ struct RecordingEdit {
     // Test support, off-callback: hooks for each project-side AtomicOnly
     // publication at commit. Null hooks use the real OS.
     media::PublishHooks publicationHooks{};
+    void attachMidiRecovery(std::string recordingId, std::string projectUuid,
+                            std::filesystem::path directory,
+                            std::shared_ptr<media::ProjectFileLease> ownership,
+                            bool recovered = false);
 private:
     struct Files;
     struct PreparedSource;
