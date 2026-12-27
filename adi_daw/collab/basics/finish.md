@@ -2407,3 +2407,7 @@ CLAIMED SC-326, inspector, 2026-12-27 · follow-up to hostedPanelXY. Test a mous
 SC-241 · `browserTunings` · planned about 35 test and 55 product lines, final tests +45/−0 and product +47/−6. Click and Delete failed first. The selected assignment can now be cleared in one edit. Undo restores the degrees. The source file, original notes and surrounding key changes stay intact. A key change clears selection. Delete in results remains harmless. After #1015 all 27 window targets passed. The scanner deadline case failed during the full run, then all four plug-in checks passed on the same commit. One loudness self-skip.
 
 For win: codex/sc241-remove-loaded-tuning at d4ae2977b is ready
+
+## MIDI tool Division reset · checker · 27 December 2026
+
+CLAIMED SC-243, checker, 2026-12-27 · follow-up after #986 for Delete on the focused Division chooser. The 20 December reading gives 1/16 for Euclidean. Plan about 25 test and 15 product lines for clipViewTools. Check keyboard focus, preview and unchanged song history.
