@@ -22795,7 +22795,9 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
         ed.mouseDrag(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
         check(submitter.nextUndo()->txnId == before, "SC-230: deviation drag is only a preview until release");
-        ed.mouseUp(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
+        const auto laneBottom = marker.withY(static_cast<float>(lane.getBottom() - 5));
+        ed.mouseUp(dragAt(ed,marker,laneBottom,juce::ModifierKeys(command)));
+        check(note(2).variation.deviation == -99, "SC-230: release at the bottom extends deviation to velocity one");
         check(note(2).velocity == 100 &&
               db.execAndGet("SELECT count(*) FROM note_variations WHERE clip_id=11 AND note_id=2 AND deviation<0").getInt() == 1,
               "SC-230: Ctrl/Cmd drag sets signed deviation while preserving the note velocity");
@@ -22831,9 +22833,19 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
               "SC-230: ten percent or one percent with Shift");
         const auto bottom = chance.withY(static_cast<float>(chanceLane.getBottom()-5));
         ed.mouseDown(pressAt(ed,chance));
+        ed.mouseUp(pressAt(ed,chance));
+        check(note(2).probability == 5100, "SC-230: pressing and releasing the marker leaves Chance alone");
+        ed.mouseDown(pressAt(ed,chance));
         ed.mouseDrag(dragAt(ed,chance,bottom));
         check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
               "SC-230: dragging previews the new percentage");
+        ed.mouseUp(dragAt(ed,chance,chance));
+        check(note(2).probability == 10000 && root.command(AppCommands::Undo),
+              "SC-230: releasing at the top after a zero preview sets full Chance");
+        root.frame();
+        check(note(2).probability == 5100, "SC-230: Undo removes the entire Chance drag");
+        ed.mouseDown(pressAt(ed,chance));
+        ed.mouseDrag(dragAt(ed,chance,bottom));
         ed.mouseUp(dragAt(ed,chance,bottom));
         check(note(2).probability == 0 && root.command(AppCommands::Undo), "SC-230: release and undo the Chance drag");
         root.frame();
