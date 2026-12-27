@@ -4,6 +4,124 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-27 09:07 UTC · Job 13: faster checks on Windows (Ninja, the suites in two halves)
+
+**Branch:** `claude-work/faster-windows` at `043706d4a`, from main at `c86bfbfc0`. It merges cleanly with main at `fbbf28e65` (`git merge-tree`), but is not merged, so the two proving rounds stay on this head. Three commits:
+- `178530465`: a small script, `.github/scripts/show_compile_lines.py`, and a Windows-only step that print the real compile line of two files. It compiles nothing under Ninja. It is the proof below and can stay or go.
+- `f7a7fb2cb`: Ninja on Windows, the split into two halves, the `validate_ci` rule, the new names in the landing tools with their tests, and the COST list.
+- `043706d4a`: "Locate adi_tool" finds `adi_tool.exe` first. Git bash answers `-f` for the bare name, and that was round 1's only failure.
+
+Its message says the Windows GUI shell "now uses Ninja". That is wrong: `ui.yml` already built with Ninja, and only its `--parallel 2` became a counted `--parallel "$jobs"`.
+
+**What changed:**
+- **`ci.yml`:**
+  - The Windows build job and the Windows leg of "JUCE on" run `ilammy/msvc-dev-cmd` and set `CMAKE_GENERATOR=Ninja`. The configure lines, the four disk-space `-D` options and the counted `--parallel "$jobs"` are unchanged, and Ninja reads the same count. The notes say why.
+  - The one Windows leg becomes two, `windows x86_64 · msvc · ms stl · suites 1 of 2` and `… 2 of 2`. Each builds, then runs `ctest -I "$PART,,2"`.
+  - Before it runs, each half lists all the tests and both halves. It fails unless the halves share no test and together equal the whole list, and it prints a digest of the whole list.
+  - The stale line "Nothing runs RUN_SERIAL" is corrected: `adi_library_tests` and `adi_sample_swap_tests` do.
+  - On a self-hosted Windows runner (`WIN_RUNNER=self`) the halves run one after the other, unless that machine runs two runner services. A note says so.
+- **`ui.yml`:** a counted `--parallel` on Windows (it was 2). The generator, flags and tests are unchanged.
+- **`tools/validate_ci.py`:** check [6] accepts `-I "$PART,,2"` as selecting every test only when the step compares the two lists, takes PART from the matrix, and both parts are written equally often. Every other `-I` is still refused. It was checked against five broken copies of `ci.yml`.
+- **The landing tools:**
+  - The merge gate needs job ids, and `build` keeps its id, so it is unchanged.
+  - `land_checks.py` `LIGHT_LEGS` holds both new names. One half skipped, missing or failed means the tree is not proven.
+  - `test_land_checks.py` and `test_already_proven.py` have new rows for one half skipped, missing or failed.
+- **`CMakeLists.txt`:** the order of the tests only, no flags. The COST list now names the 22 suites that took 80 s or more on Windows, so the long ones start first.
+
+**Before and after, in minutes.** Before: ci run 51879255994 and ui run 51879255985. After: green rounds A (52024317292) and B (52024358910) at `043706d4a`, and ui runs 52018357692 and 52024319409. Round 1 (52018354753) passed every build and test and was red only at the adi_tool step fixed in `043706d4a`. It is shown for spread.
+
+| Windows job | configure | build | test | total |
+|---|---|---|---|---|
+| BEFORE windows x86_64 · msvc · ms stl | 0.97 | 33.00 | 33.38 | **68.4** |
+| AFTER A, suites 1 of 2 | 0.63 | 26.80 | 12.15 | 40.8 |
+| AFTER A, suites 2 of 2 | 0.57 | 25.67 | 14.80 | **42.1** |
+| AFTER B, suites 1 of 2 | 0.50 | 19.27 | 10.17 | 30.9 |
+| AFTER B, suites 2 of 2 | 0.60 | 26.15 | 15.33 | **43.4** |
+| (round 1, halves 1 / 2) | 0.58 / 0.60 | 31.05 / 27.30 | 12.23 / 15.35 | 45.2 / 44.4 |
+| BEFORE JUCE on · windows (probe step = configure + build) | 1.9 | 21.07 | about 0.6 | **35.1** |
+| AFTER A JUCE on · windows | 1.6 | 11.73 | about 0.6 | 21.4 |
+| AFTER B JUCE on · windows | 1.8 | 13.80 | about 0.6 | 24.7 |
+| BEFORE GUI shell / windows (`-j2`) | 1.6 | 23.82 | 8.33 | 33.2 (37.7 on the next landing) |
+| AFTER ui 52018357692 (`-j4`) | 2.4 | 28.80 | 11.76 | 41.8 |
+| AFTER ui 52024319409 (`-j4`) | 1.9 | 21.17 | 8.85 | 31.1 |
+
+| Whole ci.yml run | minutes | longest Windows job | what set the end |
+|---|---|---|---|
+| BEFORE 51879255994 | 98.9 | 68.8 | the one self-hosted Mac (strict apple clang ended at 98.8) |
+| AFTER A 52024317292 | 72.8 | 42.7 | the Mac (strict apple clang ended at 72.5) |
+| AFTER B 52024358910 | 63.4 | 43.7 | the Mac (JUCE mac ended at 63.2) |
+
+**How to read it:**
+- **A full run** (main, full-ci, a dispatch) still ends when the one Mac's queue ends. Most of the drop from 99 to 63-73 comes from the Mac starting sooner and running faster in these rounds, not from Windows.
+- **On an ordinary pull request**, without the Mac, Windows goes from 68.8, the longest job, to 31-44. The longest jobs are then the Pd leg (full runs only), strict gcc (36-44), ubuntu gcc (36-37) and the Windows halves. So a pull request round goes from about 69 to about 44 minutes.
+- **The Pd 64-bit leg was slower in both rounds:** 44.0 and 44.3 against 30.1 before (28.5 and 35.0 on landings 29 and 30). Its build slowed (19.9 to 27.8) as well as its suites, at every test size. The ubuntu gcc leg, with the same new test order, did not slow. So the runners are the likely cause, not this branch, but nothing proves that. The next full run on main will show it.
+- **Where the time went:**
+  - Under Ninja, `adi_core.lib` starts to link 6.1 to 9.1 min into the build, against 17.0 under Visual Studio, which compiled each project one file at a time.
+  - The rest of the build is 391 test programs, 4 at a time as before, so the build fell from 33 to between 19 and 31.
+  - The hosted 4-core Windows machine gains little past 2 compilers: ui ran at the same rate at `-j4` as at `-j2`, and its two runs bracket the old time.
+  - **The real savings are the test split** (33.4 down to 10-15 per half) **and the JUCE leg** (35.1 down to 21-25).
+
+**The ten longest tests of the Windows job before** (job 160394626648, `--parallel 4`, 397 tests, 2002 s real, 7375 s summed):
+
+| # | test | s |
+|---|---|---|
+| 1 | adi_history_retention_fuzz_tests | 542.5 |
+| 2 | adi_ui_document_tests | 394.4 |
+| 3 | adi_session_warp_integration_tests | 274.3 |
+| 4 | adi_midi_clips_tests | 230.8 |
+| 5 | adi_builtin_realtime_tests | 209.2 |
+| 6 | adi_migrate_tests | 199.8 |
+| 7 | adi_midi_clock_continuity_tests | 172.6 |
+| 8 | adi_slow_device_tests | 135.4 |
+| 9 | adi_background_render_budget_tests | 123.9 |
+| 10 | adi_clip_playback_tests | 123.5 |
+
+The top ten are 33% of the summed time, and the top 40 are 64%. Before, `background_render_budget` started last and ran alone, and the COST list of 11 November named none of the top three.
+
+**Not one test fewer.**
+- **Before:** 397 tests (396 passed, 1 skipped: `adi_loudness_ffmpeg_tests`).
+- **After:** round A ran 199 + 198 and round B the same. No test is in both halves, and the sorted union is identical to before (empty `diff`), with the same skip.
+- **Every half-job printed** "suites: 397 in all, 199 in part 1, 198 in part 2" and the same digest of the whole list (`baffceba6b6bfb1a`).
+- **The other Windows legs:** JUCE Windows ran 10 of 10 and ui Windows 32 of 32, identical to before.
+
+**The flags, side by side** (`test_mix_gate.cpp`, real lines: Visual Studio from probe run 52017561736, Ninja from rounds 1 and B, identical in both):
+```
+VS:    CL.exe /c /I…src\adi\mix\gate\..\..\.. /nologo /W4 /WX- /diagnostics:column /Od /Ob0 /D _MBCS /D WIN32 /D _WINDOWS /D "CMAKE_INTDIR=\"Debug\"" /Zc:preprocessor /EHsc /RTC1 /MDd /std:c++20 /permissive- /Fo… /Fd… /external:W4 /TP /errorReport:queue /we4477 /we4020 /we4013 /utf-8 /Zc:__cplusplus …\test_mix_gate.cpp
+Ninja: cl.exe /nologo /TP -I…src\adi\mix\gate\..\..\.. /DWIN32 /D_WINDOWS /EHsc /Ob0 /Od /RTC1 -std:c++20 -MDd /W4 /permissive- /utf-8 /Zc:preprocessor /Zc:__cplusplus /we4477 /we4020 /we4013 /showIncludes /Fo… /Fd… /FS -c …\test_mix_gate.cpp
+```
+- **Compiler:** the same `cl` in both, MSVC 14.52.37025 (19.52.37032.0), Windows SDK 10.0.26100.0.
+- **Code generation:** for `store.cpp` (adi_core), `test_mix_gate.cpp` and the JUCE file `juce_core.cpp`, these are the same: `/Od /Ob0 /RTC1 /MDd /EHsc /std:c++20 /permissive- /TP /utf-8 /Zc:preprocessor /Zc:__cplusplus /we4477 /we4020 /we4013`, `/W4` on our targets, and `/Zi /bigobj` on the JUCE file. Every other define is the same, and the include folders are the same in the same order.
+- **Only under Visual Studio:**
+  - `/D _MBCS`. With neither UNICODE nor _UNICODE set, TCHAR is char either way, and it only changes the `<tchar.h>` `_tcs*` mappings.
+  - `CMAKE_INTDIR`, because Visual Studio builds several configurations.
+  - `/WX-`, `/W1` on the JUCE file and `/external:W4` on a file with no external includes, which are cl's defaults or do nothing.
+  - `/diagnostics:column` and `/errorReport:queue`, which only change messages.
+- **Only under Ninja:** `/showIncludes` (dependencies) and `/FS` (PDB writes).
+- No code-generation flag differs.
+- Not shown: a Release line of the JUCE leg's plug-in build, which switched generator too. CMake's defaults are the same either way, but no real line was printed.
+
+**Local checks:** `validate_ci.py` passes, and so do the other five validators, `test_land_checks.py` (286 checks), `test_already_proven.py` (114 rows) and `test_markdown_only.sh` (47 rows). ADI was not built locally. Disk on the hosted Windows leg: 14G used after the build, against 15G under Visual Studio.
+
+**Rounds on GitHub:** all started by hand (`workflow_dispatch`); none was refused. Rounds A and B were started together, and the branch's concurrency group ran them one after the other. I cancelled three runs on this branch:
+- the probe run, once its compile lines had printed;
+- round 1, after its adi_tool failure;
+- that round's pending twin.
+
+No compile cache, no pull request.
+
+**For win:**
+- Making Windows faster still would barely shorten a round. On a full run the one self-hosted Mac sets the end. On a pull request round, Windows is now level with the Pd leg and strict gcc.
+- A further saving is possible but not done: each half could build only its own tests, saving about 8-10 min per half. But a test that runs another test's program could lose coverage without a word.
+- Half 2 holds `adi_history_retention_fuzz_tests`, which now takes 627-668 s on these runners against 543 s before. Its own TIMEOUT is 1500, and ctest's `--timeout` is 600. It passed every round, but it is the suite nearest a limit.
+- Only each half checks the list it numbered. That the two halves numbered the same list is shown by the printed digest, not enforced. If one leg configured differently (the Python-dependent suites register only when Python is found), a suite could fall into neither half with both legs green. A later round could have the gate compare the two digests, or split by a stable hash of the test name.
+
+**Check** (a separate agent) passed.
+- It downloaded the logs itself and tokenised the compile lines of the three files.
+- It confirmed the same compiler and the same code-generation flags, `-j4` from the processor count, the 397 names in both rounds with nothing lost or doubled, the times, and no branch protection or other place that names the old job.
+- Its two low notes are the Pd slowdown and the unenforced digest, both above. Its nits are corrected here: the top-ten list, the `adi_core` times (my first figures, 9.2-10.8 against 15.5, were wrong), the commit message's wording about ui, and putting this table in the log.
+
+For win: ready: claude-work/faster-windows at 043706d4a (from main at c86bfbfc0)
+
 ## 2026-12-27 00:41 UTC · Job 11, step 1.28: the MPE zone of a hardware MIDI output (SC-406); the first step above empty numbers
 
 **Branch:** `claude-work/schema-1.28-midi-mpe` at `6182d87ec`, stacked on `claude-work/schema-1.25-session` at `06fa088ae`, with main at `fbbf28e65` (landing 30) merged in once. Four commits:
