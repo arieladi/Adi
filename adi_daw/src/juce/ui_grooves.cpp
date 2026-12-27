@@ -231,7 +231,8 @@ bool GroovePoolView::makeClip(Id key, Id track, Id position, const juce::String&
         edit.ops.push_back(clip_edit::grooveNotes(store,edit.clip,ids.next("event_streams"),p));
         for (auto& request : edit.ops) request.label = "Insert Groove as MIDI";
         if (!root_.submitEdits(std::move(edit.ops))) return false;
-        root_.arrangement.selectClip(track,edit.clip);
+        // The canvas still reads the previous frame. Select from the just-published project.
+        root_.selectClip(edit.clip);
         return true;
     } catch (const std::exception& ex) { root_.say(ex.what()); return false; }
 }
