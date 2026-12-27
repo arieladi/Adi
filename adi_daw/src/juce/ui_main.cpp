@@ -4968,6 +4968,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 exportPage_->setDefaultDestination(output,folder);
                 if (exportPage_->destinationChosen()) return finish(false,"fixture already had a destination");
                 nativeStep_ = NativeStep::Pick;
+                // Measure the private desktop's native picker separately from the transport checks.
+                nativeDeadline_ = now+std::chrono::seconds(75);
                 exportPage_->choose.onClick();
                 if (!chooser_) return finish(false,"Choose did not open the file picker");
                 return;
