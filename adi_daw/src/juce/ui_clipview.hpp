@@ -930,7 +930,7 @@ class ClipViewPanel final : public juce::Component,
     std::optional<WarpControl> warpControl(Field) const noexcept;
     bool commitWarpValue(const char *key, double value);
     void editSample();
-    bool setGain(double db);
+    bool setGain(double db, bool relative = false);
     int pitchPart(Field, bool preview = false) const noexcept;
     bool setPitch(Field, int, bool relative);
     bool setWarp(bool enabled, std::optional<double> sourceBpm = {});
