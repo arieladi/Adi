@@ -2286,3 +2286,7 @@ For win: codex/groove-random-floor at 8dc96009a is ready
 ## Live readings and note editing · Codex Pro inspector · 22 December 2026
 
 For win: codex/note-chance-deviation at d1a95456d is ready, merge of main only (a9252a3ab through #990). Resolved conflicts by hand in adi_daw/CMakeLists.txt, adi_daw/collab/RESERVATIONS.md, adi_daw/src/adi/engine/midi_clips.cpp, adi_daw/src/juce/ui_shell.cmake, adi_daw/tests/test_ui_shell.cpp. Kept both staged schema definitions, the 1.45 and 1.51 reservations with 1.52 free, groove selection and Play One membership, and both shell checks. No other edits. MSVC Debug with warnings as errors passed all 32 related suites and all 27 GUI suites named at d7772c930, the five export probes, native smoke and all three PC keymaps. The shell passed 11,024 checks, including the deliberate assertion probe. The debug runtime still printed its shutdown leak report as before the merge.
+
+## Drag a groove file into a MIDI track · Codex Pro recorder · 27 December 2026
+
+CLAIMED SC-240, recorder, 2026-12-27. Follow-up to grooveFileImport. Live 12 chapter 14.2, drag a groove file from a Browser Place to empty MIDI track space, edit the notes and extract a new groove. Test grooveFileImport, about 110 lines planned.
