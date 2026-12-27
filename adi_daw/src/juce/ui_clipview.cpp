@@ -4826,7 +4826,7 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
             const double delta = owner_.dragAmount_;
             owner_.cancelFieldDrag();
             if (delta != 0. && owner_.details() && owner_.clip() == clipAtPress_ && owner_.fieldEnabled(field_)) {
-                const bool precise = field_ == Field::Gain || field_ == Field::SourceTempo;
+                const bool precise = takesFractions();
                 if (precise || std::abs(delta) >= 1.)
                     owner_.adjustField(field_, part_, precise ? delta : static_cast<int>(delta));
             }
@@ -4854,7 +4854,8 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
         owner_.mouseWheelMove(e.getEventRelativeTo(&owner_), wheel);
     }
     void stepBy(int part, double step) {
-        if (field_ == Field::Gain || field_ == Field::SourceTempo) {
+        if (takesFractions()) {
+            pendingTenths_ = 0;
             owner_.adjustField(field_, part, step);
             return;
         }
@@ -4870,6 +4871,12 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
     }
 
   private:
+    bool takesFractions() const noexcept {
+        if (field_ == Field::Gain || field_ == Field::SourceTempo)
+            return true;
+        const auto control = owner_.warpControl(field_);
+        return control && !control->wholeSteps;
+    }
     ClipViewPanel &owner_;
     Field field_;
     std::int64_t clipAtPress_ = 0;
@@ -6748,7 +6755,7 @@ std::optional<ClipViewPanel::WarpControl> ClipViewPanel::warpControl(Field field
     if (field != Field::WarpValue)
         return {};
     if (mode == audio::WarpMode::Beats)
-        return WarpControl{"transient_envelope", "Envelope", static_cast<double>(s.transientEnvelope), 0., 100., 100.};
+        return WarpControl{"transient_envelope", "Envelope", static_cast<double>(s.transientEnvelope), 0., 100., 100., true};
     if (mode == audio::WarpMode::Tones)
         return WarpControl{"tones_grain", "Grain Size", s.tonesGrain, 1., 1000., 30.};
     if (mode == audio::WarpMode::Texture)
@@ -7023,7 +7030,7 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
     if (const auto control = warpControl(field)) {
         const auto number = decimal::parse(typed.trim().toStdString());
         if (!number || !(*number >= control->low && *number <= control->high) ||
-            (std::string_view(control->key) == "transient_envelope" && std::round(*number) != *number))
+            (control->wholeSteps && std::round(*number) != *number))
             return false;
         return *number == control->value || commitWarpValue(control->key, *number);
     }
@@ -7704,13 +7711,13 @@ std::pair<std::int64_t, std::int64_t> ClipViewPanel::adjustedSignature(int part,
 void ClipViewPanel::adjustField(Field field, int part, double amount) {
     if (amount == 0.)
         return;
-    const int steps = static_cast<int>(amount);
     if (const auto control = warpControl(field)) {
-        const double next = std::clamp(control->value + steps, control->low, control->high);
+        const double next = std::clamp(control->value + amount, control->low, control->high);
         if (next != control->value)
             commitWarpValue(control->key, next);
         return;
     }
+    const int steps = static_cast<int>(amount);
     if (int low = 0, high = 0; auto *value = plainField(field, &low, &high)) {
         *value = std::clamp(*value + steps, low, high);
         repaint();
@@ -8275,7 +8282,8 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         if (box.isEmpty())
             continue;
         const auto control = *warpControl(which);
-        const auto value = std::clamp(control.value + (pressed_ == which && dragged_ ? dragSteps_ : 0),
+        const double delta = control.wholeSteps ? static_cast<double>(dragSteps_) : dragAmount_;
+        const auto value = std::clamp(control.value + (pressed_ == which && dragged_ ? delta : 0.),
                                       control.low, control.high);
         const auto warpText = juce::String(control.label) + " " + juce::String(value, value == std::round(value) ? 0 : 1);
         controls::valueBox(g, box.toFloat(), warpText, std::nullopt, look::fontSmall);
