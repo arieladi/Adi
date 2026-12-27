@@ -2411,3 +2411,8 @@ For win: codex/sc241-remove-loaded-tuning at d4ae2977b is ready
 ## MIDI tool Division reset · checker · 27 December 2026
 
 CLAIMED SC-243, checker, 2026-12-27 · follow-up after #986 for Delete on the focused Division chooser. The 20 December reading gives 1/16 for Euclidean. Plan about 25 test and 15 product lines for clipViewTools. Check keyboard focus, preview and unchanged song history.
+
+## Hosted X-Y release · Codex Pro inspector · 2026-12-27
+
+SC-326 · hostedPanelXY in adi_ui_shell_tests. A quick release past the last drag updates both axes and leaves one Undo step. A stationary release sends no duplicate movement. Planned 9 source and 15 test lines, final +9/−1 source and +17 tests. One failure at 475fda03c, then all 77 passed. The focused runs also printed a debug allocation dump on exit.
+For win: codex/sc326-xy-release at e76879a56 is ready against #1015. Warnings as errors, six validators, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. Of 395 core suites, 393 passed in the full run and the optional external loudness test skipped. adi_session_warp_integration_tests failed on the successor grid during the tempo ramp, then passed three consecutive isolated repeats. No engine changes.
