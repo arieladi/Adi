@@ -2424,3 +2424,7 @@ CLAIMED SC-210, inspector, 2026-12-28 · follow-up to clipWarpSwitch. Warp Selec
 ## Selected audio clip properties · q-builder · 2026-12-28
 
 CLAIMED SC-208, q-builder, 2026-12-28 · follow-up to clipViewMulti. Apply Clip View Gain, Pitch, Detune and Time Signature edits (typing, dragging/stepping and Delete reset) across all selected audio clips in one Undo step, disabling Pitch/Detune when any selected clip uses Re-Pitch, per Live 12 §8.13. Plan about 55 test lines in clipViewMulti and 45 source lines in ui_clipview. No format change.
+
+## Edit menu Delete with Browser or Undo History focused · l-builder-b · 28 December 2026
+
+CLAIMED SC-681, l-builder-b, 2026-12-28 · follow-up to `browserDeleteKeepsSong` for the still-open menu Delete case. While the Browser or the Undo History has keyboard focus, `Edit > Delete` in the menu is disabled and leaves the song's selected track, clip and Undo history untouched, while returning focus to the Arrangement still deletes normally. Plan about 12 source lines in `ui_shell.cpp` and 50 test lines in `browserDeleteKeepsSong`. No format change.
