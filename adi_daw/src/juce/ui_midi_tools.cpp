@@ -73,8 +73,9 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     addAndMakeVisible(high);
     addAndMakeVisible(amount);
     addAndMakeVisible(offset);
-    amount.setWantsKeyboardFocus(true);
-    offset.setWantsKeyboardFocus(true);
+    for (auto* control : {&low, &high, &amount, &offset}) control->setWantsKeyboardFocus(true);
+    low.resetValue = 1;
+    high.resetValue = 127;
     valueBox(low, "Minimum Velocity", 1, 127);
     valueBox(high, "Maximum Velocity", 1, 127);
     low.onValueChange = [this] { shaper_.low = std::min(integer(low), shaper_.high); change(); };
