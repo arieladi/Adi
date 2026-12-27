@@ -467,11 +467,13 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
 std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
                                     UntitledMedia* untitled, std::stop_token stop) {
     std::set<std::string> changed;
-    SQLite::Transaction transaction(db);
+    const bool write = oldFolder != newFolder;
+    std::optional<SQLite::Transaction> transaction;
+    if (write) transaction.emplace(db);
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
         return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
-    },true,stop);
-    transaction.commit();
+    },write,stop);
+    if (transaction) transaction->commit();
     return changed;
 }
 // Only the private stage is writable here. A shared project is a new identity
@@ -988,8 +990,9 @@ fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std
     if (reader.execAndGet("PRAGMA application_id").getInt() != kApplicationId ||
         reader.execAndGet("PRAGMA user_version").getInt() != kSchemaMajor * 1000 + fromMinor)
         throw std::runtime_error("the pre-upgrade reader does not match the project's application and version");
+    // Preserve the pre-upgrade image verbatim without rebasing or hashing external audio.
     const auto copied = writeFileCopy(backupPath, folder, sourceLease,
-        kSchemaMajor, StoreFileCollision::Fail, StoreSaveKind::copy, [&](SQLite::Database& destination) {
+        0, StoreFileCollision::Fail, StoreSaveKind::copy, [&](SQLite::Database& destination) {
             checkSource(&reader);
             SQLite::Backup backup(destination, reader);
             if (backup.executeStep() != SQLITE_DONE)
