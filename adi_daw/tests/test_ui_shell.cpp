@@ -22452,6 +22452,22 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         const juce::Point<float> chance(xAt(5*beat),static_cast<float>(chanceLane.getY()+6));
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseUp(pressAt(ed,chance));
+        // An arrow acts on the saved value even if a percentage has not been confirmed.
+        const auto beforeChance = submitter.nextUndo()->txnId;
+        check(ed.keyPressed(key('8')) && ed.chanceReadout() == "8%" && ed.keyPressed(key(up)) &&
+              ed.chanceReadout() == "100%" && submitter.nextUndo()->txnId == beforeChance,
+              "SC-230: Up at the limit drops unfinished digits and adds no Undo step");
+        ed.keyPressed(key(juce::KeyPress::returnKey));
+        check(note(2).probability == 10000 && submitter.nextUndo()->txnId == beforeChance,
+              "SC-230: Enter after the arrow cannot apply the discarded percentage");
+        if (submitter.nextUndo()->txnId != beforeChance) root.command(AppCommands::Undo);
+        ed.mouseDown(pressAt(ed,chance));
+        ed.mouseUp(pressAt(ed,chance));
+        check(ed.keyPressed(key('3')) && ed.keyPressed(key(down,shift)) && ed.chanceReadout() == "99%" &&
+              note(2).probability == 9900, "SC-230: Shift+Down shows the fine change after typing");
+        check(root.command(AppCommands::Undo) && note(2).probability == 10000, "SC-230: Undo the fine change");
+        ed.mouseDown(pressAt(ed,chance));
+        ed.mouseUp(pressAt(ed,chance));
         check(ed.selected() == Ids{2} && ed.keyPressed(key('4')) && ed.keyPressed(key('2')) && ed.chanceReadout() == "42%" &&
               note(2).probability == 10000 && ed.keyPressed(key(juce::KeyPress::returnKey)) && note(2).probability == 4200,
               "SC-230: type a percentage on a marker and commit on Enter");
