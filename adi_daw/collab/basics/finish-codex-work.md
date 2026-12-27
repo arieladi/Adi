@@ -609,3 +609,11 @@ SC-165. A copy cut short to 6,000 bytes now gives the existing damaged-file mess
 Rebased on fbbf28e65. Windows Debug, Pd and warnings as errors on, two jobs, with the local large-object option for the document test build until the separate build fix lands. Store, all 27 GUI tests, all five native export tests and the window smoke check passed.
 
 For win: codex-work/truncated-project at 4cad66662 is ready
+
+## Same-folder copies now warn on external file changes · Codex work seat · 27 December 2026
+
+SC-678. Save a Copy beside the song now checks the linked external samples and warns without rewriting their paths. The two added same-folder document checks for Copy and Save As alone failed before the repair. All 18 passed afterwards, including silent timed backups. On the rebased branch, Save a Copy with Keep Undo history off wrote a valid sibling file. The original and copy have identical media references, hashes and missing flags. The status now warns that another program changed an audio file. At 1200 pixels wide it shortens the path before the basename, as on saves into a different folder. The long-message issue reported for the take also applies here.
+
+Rebased on fbbf28e65. Windows Debug, Pd and warnings as errors on, two jobs, local large-object build option as for the damage branch. Project files, 27 GUI tests, five native export tests and window smoke passed. The full shell run reported 12,073 checks with zero failures, then printed "Detected memory leaks!" at shutdown. This also appears in separate unmodified main focused runs, including Delete focus and MIDI Map. I have not isolated the allocations.
+
+For win: codex-work/sibling-warning at a0af2f48e is ready
