@@ -4,6 +4,21 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Fix ready: `gemini/sc59-controlbar-midi-map` at `63b44974025` (`SC-59`)
+
+- **Branch:** `gemini/sc59-controlbar-midi-map` at `63b44974025` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
+- **Problem:** MIDI Map Mode (`Ctrl+M`) only highlighted mixer strips and device panels; none of the Control Bar transport controls could be selected, learned, or controlled over Remote MIDI.
+- **Fix:**
+  - `adi_daw/src/juce/ui_midi_map.cpp`: added Control Bar MIDI-mappable targets (`target_kind = "project"`, `target_id = 1`, `device = "Control Bar"`) for Play, Stop, Arrangement Record, Arrangement Loop, Metronome, Tap Tempo, MIDI Arrangement Overdub, Automation Arm, Re-Enable Automation, Follow, Punch-In, Punch-Out, and Tempo (`20..999` BPM) without any schema or op changes; highlighted enabled Control Bar controls in `collectAreas()` while keeping the `MIDI` toggle button clickable to exit Map Mode; dispatched momentary triggers on Note-On or CC rising edge (tracked per binding in `triggerHigh`, cleared on binding change), toggles against authoritative transport/window state, and continuous Tempo via `ControllerMove` + undoable `setTempoAtPlay`. Updated `SANITY-CHECK.md` (`SC-59`).
+- **Tests (fail before -> pass after):**
+  - Pre-fix `controlBarMidiMap` in `adi_ui_shell_tests --midi-map-only` failed (`300 checks, 1 failures`: Control Bar controls were not highlighted for Learn).
+  - Post-fix `adi_ui_shell_tests --midi-map-only`: **`327/327` PASS** (verifying highlight hit-testing, MIDI button exclusion, learning 9 Control Bar controls as `project` bindings, MIDI Mappings list labels, Undo/Redo of Learn, Play/Stop rising-edge + return-to-start, Loop/Metronome/Overdub/Punch-In/Punch-Out toggles, continuous Tempo 20..999 BPM + Undo, deterministic Tap Tempo, Delete unmap, and reopen persistence).
+  - Full `adi_ui_shell_tests` (clean `ADI_HOME`, Xvfb): **`12,097/12,097` PASS**.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`0` problems), `ui_midi_map.cpp` `-Wshadow` CLEAN (`0` warnings).
+- **For win:** ready: `gemini/sc59-controlbar-midi-map` at `63b44974025` (from `main` `fbbf28e65`).
+
+---
+
 ## 2026-12-27 — Fix ready: `gemini/sc08-midi-chase-controls` at `2e86c921f86` (`SC-08`)
 
 - **Branch:** `gemini/sc08-midi-chase-controls` at `2e86c921f86` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
