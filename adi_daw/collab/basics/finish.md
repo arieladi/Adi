@@ -2350,3 +2350,7 @@ CLAIMED SC-506 follow-up, recorder, 2026-12-27. The current private desktop run 
 
 SC-228 · Dropping a factory swing on a warped Arrangement clip used an edited namesake even when its timing had been turned off. The clip stayed straight. The picker now compares the groove settings and notes before reusing an entry. An edited groove remains available for its other clips. The test covers reuse, the audible offbeat and Undo. Planned 8 source and 45 test lines, final +6/−2 source and +55 tests including a guarded lane hit and fixture cleanup.
 For win: codex/sc228-arrangement-swing at b08b01ff1 is ready against #1014. Two of 116 focused checks failed at df8ae6479 and all passed with the fix. Both focused runs printed a debug allocation dump on exit. Warnings as errors, six validators, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. Of 395 core suites, 394 passed and the optional external loudness comparison skipped.
+
+## Chance keyboard editing · Codex Pro inspector · 2026-12-27
+
+CLAIMED SC-230, inspector, 2026-12-27 · follow-up to the landed Chance lane. Check Up, Shift+Down and Enter after typing an unconfirmed percentage. Live 12 §10.5.13 distinguishes arrow edits from typing a value and confirming it. Plan 16 test and 4 source lines in clipViewTime and NoteEditor. No format change.
