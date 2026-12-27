@@ -228,10 +228,12 @@ void sampleRateConversion() {
         correct=correct && std::abs(samples[2*i]-0.25f)<1e-5f && std::abs(samples[2*i+1]+0.5f)<1e-5f;
     check(correct,"48 kHz media renders at 44.1 kHz with ranges measured in output samples");
 }
-void largeSongExportSpeed() {
+void largeSongExportSpeed(std::int64_t seconds = 60) {
     using Clock = std::chrono::steady_clock;
-    constexpr std::int64_t rate = 48000, seconds = 60, frames = rate * seconds;
-    constexpr std::int64_t trackCount = 8, slices = 50;
+    constexpr std::int64_t rate = 48000;
+    const std::int64_t frames = rate * seconds;
+    const auto uframes = static_cast<std::uint64_t>(frames);
+    constexpr std::int64_t trackCount = 8, slices = 50, denseTracks = 10, denseSlices = 95;
     constexpr std::uint32_t chunkFrames = 8192;
     Fixture f;
     const auto sourcePath = f.dir.path() / "audio.wav";
@@ -257,29 +259,34 @@ void largeSongExportSpeed() {
         media.bind(1, hashed.hex);
         media.exec();
         SQLite::Statement track(db, "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(?,'audio','Audio',?)");
-        for (std::int64_t id = 2; id <= trackCount; ++id) {
+        for (std::int64_t idx = 1; idx < denseTracks; ++idx) {
+            const std::int64_t id = idx < 8 ? idx + 1 : idx + 2; // skip master track id=9
             track.bind(1, id);
             track.bind(2, id);
             track.exec();
             track.reset();
         }
     }
-    const auto place = [&](std::int64_t segments) {
+    const auto trackId = [](std::int64_t idx) noexcept -> std::int64_t {
+        return idx < 8 ? idx + 1 : idx + 2; // 1..8, 10, 11 (master is 9)
+    };
+    const auto place = [&](std::int64_t tracks, std::int64_t segments) {
         SQLite::Transaction seed(db);
         db.exec("DELETE FROM clips");
         SQLite::Statement clip(db, "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(?,?,'audio',1,?,?)");
         SQLite::Statement audio(db, "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(?,1,?,?)");
-        const auto boundary = [segments](std::int64_t step) {
+        const auto boundary = [segments, frames](std::int64_t step) {
             // Move the interior seams off the render block grid while keeping the same source and timeline.
             return step * frames / segments + (step != 0 && step != segments ? step % 7 + 1 : 0);
         };
         const auto nanos = [](std::int64_t frame) { return frame * 1000000000 / rate; };
-        for (std::int64_t track = 1; track <= trackCount; ++track) {
+        for (std::int64_t track = 0; track < tracks; ++track) {
+            const auto tid = trackId(track);
             for (std::int64_t piece = 0; piece < segments; ++piece) {
                 const auto start = boundary(piece), end = boundary(piece + 1);
-                const auto id = (track - 1) * segments + piece + 1;
+                const auto id = track * segments + piece + 1;
                 clip.bind(1, id);
-                clip.bind(2, track);
+                clip.bind(2, tid);
                 clip.bind(3, nanos(start));
                 clip.bind(4, nanos(end) - nanos(start));
                 clip.exec();
@@ -293,8 +300,8 @@ void largeSongExportSpeed() {
         }
         seed.commit();
     };
-    const auto renderSong = [&](std::int64_t segments, const char* tag) {
-        place(segments);
+    const auto renderSong = [&](std::int64_t tracks, std::int64_t segments, const char* tag) {
+        place(tracks, segments);
         auto job = f.job(tag);
         job.beginSample = 0;
         job.endSample = frames;
@@ -302,34 +309,61 @@ void largeSongExportSpeed() {
         const auto start = Clock::now();
         auto result = renderWav(job, {});
         const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-        check(result.state == JobState::Completed && result.framesWritten == frames,
-              result.error.empty() ? "60-second WAV export completes with every frame" : result.error.c_str());
+        check(result.state == JobState::Completed && result.framesWritten == uframes,
+              result.error.empty() ? "WAV export completes with every frame" : result.error.c_str());
         return std::pair{std::move(result), elapsed};
     };
-    const auto [whole, wholeSeconds] = renderSong(1, "speed-whole");
-    const auto [split, splitSeconds] = renderSong(slices, "speed-split");
-    std::printf("SC-414 60 s stereo export: 8 clips %.3f s (%.2fx real time), 400 clips %.3f s (%.2fx), %.2fx split/whole\n",
-                wholeSeconds, static_cast<double>(seconds) / wholeSeconds,
-                splitSeconds, static_cast<double>(seconds) / splitSeconds, splitSeconds / wholeSeconds);
-    if (whole.state != JobState::Completed || split.state != JobState::Completed) return;
-    audio::WavReader reference(whole.output), cut(split.output);
-    check(reference.frames() == frames && cut.frames() == frames && reference.sampleRate() == rate && cut.sampleRate() == rate &&
-              reference.channels() == 2 && cut.channels() == 2 && reference.format() == audio::WavFormat::Float32 &&
-              cut.format() == audio::WavFormat::Float32,
-          "both export shapes publish the specified stereo PCM");
-    std::array<float, chunkFrames * 2> expected{}, actual{};
-    bool exact = true;
-    for (std::int64_t position = 0; position < frames && exact; position += chunkFrames) {
+    const auto [whole, wholeSeconds] = renderSong(trackCount, 1, "speed-whole");
+    const auto [split, splitSeconds] = renderSong(trackCount, slices, "speed-split");
+    const auto [denseWhole, denseWholeSeconds] = renderSong(denseTracks, 1, "speed-dense-whole");
+    const auto [dense, denseSeconds] = renderSong(denseTracks, denseSlices, "speed-950");
+    const double wholeX = static_cast<double>(seconds) / wholeSeconds;
+    const double splitX = static_cast<double>(seconds) / splitSeconds;
+    const double denseX = static_cast<double>(seconds) / denseSeconds;
+    std::printf("SC-414 %lld s stereo export: 8 clips %.3f s (%.2fx RT), 400 clips %.3f s (%.2fx RT, %.2fx split/whole), "
+                "950 clips %.3f s (%.2fx RT, %.2fx split/whole)\n",
+                static_cast<long long>(seconds), wholeSeconds, wholeX, splitSeconds, splitX, splitSeconds / wholeSeconds,
+                denseSeconds, denseX, denseSeconds / denseWholeSeconds);
+    if (whole.state != JobState::Completed || split.state != JobState::Completed ||
+        denseWhole.state != JobState::Completed || dense.state != JobState::Completed)
+        return;
+    audio::WavReader reference(whole.output), cut(split.output), denseRef(denseWhole.output), denseCut(dense.output);
+    check(reference.frames() == uframes && cut.frames() == uframes && denseRef.frames() == uframes && denseCut.frames() == uframes &&
+              reference.sampleRate() == rate && cut.sampleRate() == rate && denseCut.sampleRate() == rate &&
+              reference.channels() == 2 && cut.channels() == 2 && denseCut.channels() == 2 &&
+              reference.format() == audio::WavFormat::Float32 && cut.format() == audio::WavFormat::Float32 &&
+              denseCut.format() == audio::WavFormat::Float32,
+          "all export shapes publish the specified stereo PCM");
+    std::array<float, chunkFrames * 2> expected{}, actual{}, denseExpected{}, denseActual{};
+    bool exact = true, denseExact = true;
+    for (std::int64_t position = 0; position < frames && (exact || denseExact); position += chunkFrames) {
         const auto count = static_cast<std::uint32_t>(std::min<std::int64_t>(chunkFrames, frames - position));
-        exact = reference.read(expected.data(), count) == count && cut.read(actual.data(), count) == count;
-        for (std::uint32_t frame = 0; frame < count && exact; ++frame) {
-            exact = expected[2 * frame] == sample(position + frame, 0) * trackCount &&
-                    expected[2 * frame + 1] == sample(position + frame, 1) * trackCount &&
-                    expected[2 * frame] == actual[2 * frame] && expected[2 * frame + 1] == actual[2 * frame + 1];
+        exact = exact && reference.read(expected.data(), count) == count && cut.read(actual.data(), count) == count;
+        denseExact = denseExact && denseRef.read(denseExpected.data(), count) == count &&
+                     denseCut.read(denseActual.data(), count) == count;
+        for (std::uint32_t frame = 0; frame < count; ++frame) {
+            if (exact)
+                exact = expected[2 * frame] == sample(position + frame, 0) * trackCount &&
+                        expected[2 * frame + 1] == sample(position + frame, 1) * trackCount &&
+                        expected[2 * frame] == actual[2 * frame] && expected[2 * frame + 1] == actual[2 * frame + 1];
+            if (denseExact)
+                denseExact = denseExpected[2 * frame] == sample(position + frame, 0) * denseTracks &&
+                             denseExpected[2 * frame + 1] == sample(position + frame, 1) * denseTracks &&
+                             denseExpected[2 * frame] == denseActual[2 * frame] &&
+                             denseExpected[2 * frame + 1] == denseActual[2 * frame + 1];
         }
     }
     check(exact, "400 contiguous clips export the same complete PCM as 8 whole clips, across off-block seams");
-    check(splitSeconds <= wholeSeconds * 3, "400 contiguous clips export within 3x the time of the same 8 whole clips");
+    check(denseExact, "SC-414: 950 contiguous clips export the same complete PCM as 10 whole clips, across off-block seams");
+#if defined(NDEBUG)
+    constexpr double minRealTime = 5.0, minDenseRealTime = 4.0;
+#else
+    constexpr double minRealTime = 2.5, minDenseRealTime = 2.0;
+#endif
+    check(wholeX >= minRealTime && splitX >= minRealTime && denseX >= minDenseRealTime,
+          "SC-414: 8-clip, 400-clip and 950-clip songs all export many times faster than real time");
+    check(splitSeconds <= wholeSeconds * 1.50 && denseSeconds <= denseWholeSeconds * 1.65,
+          "SC-414: 400-clip and 950-clip songs scale without per-block O(clips) overhead");
 }
 void cancellationAndFailures() {
     Fixture f;
@@ -2619,7 +2653,7 @@ int main(int argc, char** argv) {
             backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); externalOutputExport(); returnStem(); invalidStemSources(); pcmExports(); flacExports(); cbrMp3Delivery(); encodedExportCancellation(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); largeSongExportSpeed(20); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); externalOutputExport(); returnStem(); invalidStemSources(); pcmExports(); flacExports(); cbrMp3Delivery(); encodedExportCancellation(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);
