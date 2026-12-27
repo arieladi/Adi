@@ -2318,3 +2318,12 @@ CLAIMED SC-228, inspector, 2026-12-27 · follow-up to the landed groove picker. 
 
 SC-217 Transposition drawing is already on main in envelopeBreakpointStaysChosen (#1014).
 CLAIMED SC-217, checker, 2026-12-27 · remaining Sample Offset lane drawing, stored values and Undo in Clip View, clipWarpSwitch, planned 45 test and 12 source lines. No format or playback change.
+
+## Groove file drag · Codex Pro recorder · 27 December 2026
+
+SC-240 · grooveFileImport · 110 lines planned, +95/−10. In a song with Groove storage, dragging a groove file from a Place to a free MIDI lane inserts and selects playable notes in one edit. The test failed first at the drag and then caught the stale selection. It checks the note content, a velocity edit, Extract Groove and Undo. No file format change. The 112 focused checks passed. Through #1014 with warnings as errors, all six validators, 394 core tests, four window suites, four Export and four plug-in suites passed, with the optional FFmpeg comparison skipped. All 27 Windows GUI targets passed. The additional native Export check timed out with the Save dialog open on both this branch and unmodified main at efdcd1d56.
+For win: codex/daw-rows-recorder at f58715e82 is ready for review, with the same native Export timeout as main.
+
+## Rack extraction in an ordinary song · Codex Pro recorder · 27 December 2026
+
+CLAIMED SC-304, recorder, 2026-12-27. Remaining plain-song drag coverage in rackMixer, no staged rack tables. Plan about 55 lines for a chain dropped into the mixer, its devices and Undo.
