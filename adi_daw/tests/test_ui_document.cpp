@@ -13615,7 +13615,7 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         const auto wavDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         bool wavFlushed = false;
         while (!wavFlushed && std::chrono::steady_clock::now() < wavDeadline) {
-            doc->pollRecording();
+            doc->tick(0);
             std::error_code ec;
             for (const auto &entry : std::filesystem::recursive_directory_iterator(workFolder, ec)) {
                 if (ec) break;
