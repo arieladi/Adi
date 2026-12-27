@@ -59531,6 +59531,41 @@ int main(int argc, char **argv) {
         check(writes == 1, "a record that agrees is not written again");
         check(settings.set("midi.ports", settings::Value::object(), {}, refused), "the records cleared again");
     }
+    {
+        // SC-52: the saved keyboard is still connected when a second one of the same model arrives.
+        std::string refused;
+        const auto savedTrackDefault = settings.get(settings::kNewMidiInputTrackKey);
+        MidiPortHost::Port keys;
+        keys.id = "in:first";
+        keys.name = "Keyboard";
+        keys.input = true;
+        auto newcomer = keys;
+        newcomer.id = "in:second";
+        auto knownPorts = settings::Value::object();
+        knownPorts[keys.id] = {{"name", keys.name}, {"track", false}, {"mpe", true}};
+        check(settings.set("midi.ports", knownPorts, {}, refused) &&
+                  settings.set(settings::kNewMidiInputTrackKey, true, {}, refused),
+              "SC-52: enable Track for new inputs with one keyboard already configured");
+        MidiPortHost portHost([&settings] { return settings.get("midi.ports"); }, {keys, newcomer},
+                              [&](const settings::Value &ports) { return settings.set("midi.ports", ports, {}, refused); },
+                              [&settings] { return settings.get(settings::kNewMidiInputTrackKey).get<bool>(); });
+        const auto discovered = settings.get("midi.ports");
+        const auto enabled = [&] {
+            return std::ranges::any_of(portHost.ports(), [&](const auto &port) {
+                return port.id == newcomer.id && port.switches.track && !port.switches.mpe;
+            });
+        };
+        check(enabled() && discovered.contains(newcomer.id) && discovered.at(newcomer.id).at("track") == true &&
+                  discovered.at(keys.id) == knownPorts.at(keys.id),
+              "SC-52: the second keyboard takes Track from Settings without copying the first keyboard's switches");
+        check(settings.set(settings::kNewMidiInputTrackKey, false, {}, refused), "SC-52: change the new input default");
+        portHost.refresh();
+        check(enabled() && settings.get("midi.ports") == discovered,
+              "SC-52: changing the default leaves both connected keyboards alone");
+        check(settings.set("midi.ports", settings::Value::object(), {}, refused) &&
+                  settings.set(settings::kNewMidiInputTrackKey, savedTrackDefault, {}, refused),
+              "SC-52: restore MIDI port settings");
+    }
     // The Settings window in Live's shape (ADR-0203 d11, Master Reference V.1).
     {
         SettingsPanel panel(settings);
