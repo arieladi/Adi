@@ -2416,3 +2416,7 @@ CLAIMED SC-243, checker, 2026-12-27 · follow-up after #986 for Delete on the fo
 
 SC-326 · hostedPanelXY in adi_ui_shell_tests. A quick release past the last drag updates both axes and leaves one Undo step. A stationary release sends no duplicate movement. Planned 9 source and 15 test lines, final +9/−1 source and +17 tests. One failure at 475fda03c, then all 77 passed. The focused runs also printed a debug allocation dump on exit.
 For win: codex/sc326-xy-release at e76879a56 is ready against #1015. Warnings as errors, six validators, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. Of 395 core suites, 393 passed in the full run and the optional external loudness test skipped. adi_session_warp_integration_tests failed on the successor grid during the tempo ramp, then passed three consecutive isolated repeats. No engine changes.
+
+## Waveform selection · Codex Pro inspector · 2026-12-28
+
+CLAIMED SC-210, inspector, 2026-12-28 · follow-up to clipWarpSwitch. Warp Selection should use the portion dragged out in the Sample Editor, including a release beyond the last drag event. Live 12 chapter 9. Check the resulting stretch, cancellation on return to the start and Undo. Plan 12 test lines and 4 source lines. No menu or format change.
