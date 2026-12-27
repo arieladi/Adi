@@ -7493,6 +7493,246 @@ void rackAutoSelectPlainSong(AppCommands &commands, const std::filesystem::path 
           "SC-305: a song main saved with Auto Select on opens with it on");
 }
 
+// SC-305 / DF-W89: Duplicate, Copy/Cut+Paste, Clip-drop, and empty-rack Device Duplicate
+// straight after an Auto Select switch carry the live switch on screen without needing an
+// intervening song edit, while Copy alone leaves the song untouched.
+void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    const auto rackOn = [](Store &store, std::int64_t track) -> std::int64_t {
+        SQLite::Statement q(store.db(),
+                            "SELECT coalesce(max(d.id),0) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                            "WHERE c.track_id=? AND d.is_rack=1");
+        q.bind(1, track);
+        return q.executeStep() ? q.getColumn(0).getInt64() : 0;
+    };
+    const auto savedSwitch = [](Store &store, std::int64_t device) -> std::optional<bool> {
+        SQLite::Statement q(store.db(), "SELECT enabled FROM rack_auto_select WHERE device_id=?");
+        q.bind(1, device);
+        if (!q.executeStep())
+            return std::nullopt;
+        return q.getColumn(0).getInt() != 0;
+    };
+    const auto selectHeader = [](AdiRootComponent &root, std::int64_t track) {
+        root.frame();
+        auto &headers = root.arrangement.headers;
+        const juce::Point<float> at{42.f, static_cast<float>(laneTop(root, track) + 9)};
+        headers.mouseDown(pressAt(headers, at, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, at));
+    };
+
+    // 1. Staged 1.50 song (rack_auto_select table present).
+    {
+        auto document = ProjectDocument::open(dir / "rack-auto-copy-150.adi", true, {}, error);
+        check(document != nullptr, "SC-305/DF-W89: open staged 1.50 song for copy-before-edit checks");
+        if (!document)
+            return;
+        test::installRackAutoSelect(document->store());
+        std::vector<OpRequest> setup(6);
+        setup[0].opType = "chain.create";
+        setup[0].payload = {{"id", 90}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+        setup[1].opType = "device.insert";
+        setup[1].payload = {{"id", 91}, {"chain", 90}, {"ord", 0}, {"name", "Audio Rack"}, {"latency", 0},
+                            {"rack", true}, {"rackKind", "audio_effect"}};
+        setup[2].opType = "chain.create";
+        setup[2].payload = {{"id", 92}, {"track", 3}, {"ord", 0}, {"name", "Devices"}};
+        setup[3].opType = "device.insert";
+        setup[3].payload = {{"id", 93}, {"chain", 92}, {"ord", 0}, {"name", "Drums"}, {"latency", 0},
+                            {"rack", true}, {"rackKind", "drum"}};
+        setup[4].opType = "clip.create";
+        setup[4].payload = {{"id", 94}, {"track", 3}, {"kind", "audio"}, {"pos", 0}, {"length", textproj::kWhole}};
+        setup[5].opType = "track.create";
+        setup[5].payload = {{"id", 40}, {"kind", "midi"}, {"name", "Empty Rack Track"}};
+        check(document->ops().submit(std::move(setup)).ok && document->synchronise(),
+              "SC-305/DF-W89: set up Audio Effect Rack, Drum Rack, clip and extra track");
+        std::vector<OpRequest> emptyRack(2);
+        emptyRack[0].opType = "chain.create";
+        emptyRack[0].payload = {{"id", 95}, {"track", 40}, {"ord", 0}, {"name", "Devices"}};
+        emptyRack[1].opType = "device.insert";
+        emptyRack[1].payload = {{"id", 96}, {"chain", 95}, {"ord", 0}, {"name", "Empty Rack"}, {"latency", 0},
+                                {"rack", true}, {"rackKind", "audio_effect"}};
+        check(document->ops().submit(std::move(emptyRack)).ok && document->synchronise(),
+              "SC-305/DF-W89: insert empty Audio Effect Rack");
+
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "rack-auto-copy-150");
+        UiPeerRoot peer;
+        peer.setSize(1440, 900);
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        root.setSize(1440, 900);
+        root.afterEdit = [&] { document->synchronise(); };
+        commands.clipClipboard().held = std::monostate{};
+
+        // 1A. Track Duplicate straight after toggling Audio Effect Rack ON (no intervening edit).
+        document->views().rackAutoSelect().set(91, true);
+        check(!savedSwitch(document->store(), 91).has_value(),
+              "SC-305/DF-W89: toggling Auto Select alone does not write rack_auto_select before Duplicate");
+        selectHeader(root, 2);
+        const bool dupAudio = root.command(AppCommands::Duplicate);
+        const auto dupAudioTrack = root.arrangement.geometry.selection.track;
+        const auto dupAudioRack = rackOn(document->store(), dupAudioTrack);
+        check(dupAudio && dupAudioTrack != 2 && dupAudioRack != 0 && dupAudioRack != 91 &&
+                  savedSwitch(document->store(), dupAudioRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupAudioRack, false),
+              "SC-305/DF-W89: Duplicate straight after turning Auto Select on copies the live switch");
+        check(root.command(AppCommands::Undo) && !savedSwitch(document->store(), dupAudioRack).has_value() &&
+                  root.command(AppCommands::Redo) && savedSwitch(document->store(), dupAudioRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupAudioRack, false),
+              "SC-305/DF-W89: Undo and Redo of Duplicate keep the copied rack's Auto Select");
+
+        // 1B. Track Duplicate straight after toggling Drum Rack OFF (default ON in 1.50).
+        document->views().rackAutoSelect().set(93, false);
+        check(!savedSwitch(document->store(), 93).has_value(),
+              "SC-305/DF-W89: toggling Drum Rack Auto Select off does not write before Duplicate");
+        selectHeader(root, 3);
+        const bool dupDrum = root.command(AppCommands::Duplicate);
+        const auto dupDrumTrack = root.arrangement.geometry.selection.track;
+        const auto dupDrumRack = rackOn(document->store(), dupDrumTrack);
+        check(dupDrum && dupDrumTrack != 3 && dupDrumRack != 0 && dupDrumRack != 93 &&
+                  savedSwitch(document->store(), dupDrumRack) == false &&
+                  !document->views().rackAutoSelect().enabled(dupDrumRack, true),
+              "SC-305/DF-W89: Duplicate straight after turning Drum Rack Auto Select off copies off");
+
+        // 1C. Track Copy straight after toggling OFF does not dirty the song, and Paste carries OFF
+        // even if the source rack is switched back ON before Paste.
+        document->views().rackAutoSelect().set(91, false);
+        const auto headBeforeCopy = History(document->store()).head();
+        selectHeader(root, 2);
+        const bool copiedTrack = root.command(AppCommands::Copy);
+        check(copiedTrack && History(document->store()).head() == headBeforeCopy &&
+                  savedSwitch(document->store(), 91) == true,
+              "SC-305/DF-W89: Track Copy after toggling Auto Select does not write to the song");
+        document->views().rackAutoSelect().set(91, true);
+        const bool pastedTrack = root.command(AppCommands::Paste);
+        const auto pastedId = root.arrangement.geometry.selection.track;
+        const auto pastedRack = rackOn(document->store(), pastedId);
+        check(pastedTrack && pastedId != 2 && pastedRack != 0 && pastedRack != 91 &&
+                  savedSwitch(document->store(), pastedRack) == false &&
+                  !document->views().rackAutoSelect().enabled(pastedRack, false) &&
+                  savedSwitch(document->store(), 91) == true,
+              "SC-305/DF-W89: Track Paste carries the switch held at Copy time");
+
+        // 1D. Track Cut + Paste straight after toggling OFF carries OFF.
+        document->views().rackAutoSelect().set(91, false);
+        selectHeader(root, 2);
+        const bool cutTrack = root.command(AppCommands::Cut);
+        const bool restoredTrack = cutTrack && root.command(AppCommands::Paste);
+        const auto restoredId = root.arrangement.geometry.selection.track;
+        const auto restoredRack = rackOn(document->store(), restoredId);
+        check(restoredTrack && restoredRack != 0 && restoredRack != 91 &&
+                  savedSwitch(document->store(), restoredRack) == false &&
+                  !document->views().rackAutoSelect().enabled(restoredRack, false),
+              "SC-305/DF-W89: Track Cut and Paste straight after toggling carries the live switch");
+
+        // 1E. Clip-drop onto a new track straight after toggling Drum Rack back ON.
+        document->views().rackAutoSelect().set(93, true);
+        check(savedSwitch(document->store(), 93) == false,
+              "SC-305/DF-W89: Drum Rack row still holds the old switch before clip-drop");
+        const bool dropped = root.dropClipOnNewTrack(3, 94, 0, true);
+        const auto dropTrack = root.arrangement.geometry.selection.track;
+        const auto dropRack = rackOn(document->store(), dropTrack);
+        check(dropped && dropTrack != 3 && dropRack != 0 && dropRack != 93 &&
+                  savedSwitch(document->store(), dropRack) == true &&
+                  document->views().rackAutoSelect().enabled(dropRack, true),
+              "SC-305/DF-W89: clip-drop track clone straight after toggling carries the live switch");
+
+        // 1F. Empty rack Device Duplicate straight after toggling ON.
+        document->views().rackAutoSelect().set(96, true);
+        check(!savedSwitch(document->store(), 96).has_value(),
+              "SC-305/DF-W89: empty rack has no saved row before device copy");
+        DeviceCopy devCopy;
+        const bool devCopied = document->copyDevice(96, devCopy);
+        check(devCopied && !savedSwitch(document->store(), 96).has_value(),
+              "SC-305/DF-W89: empty rack Device Copy does not write to the song");
+        const bool devPasted = devCopied &&
+                               document->pasteDevices(std::span(&devCopy, 1), 40, std::nullopt,
+                                                      ProjectDocument::DevicePaste::Duplicate);
+        const auto dupEmptyRack = rackOn(document->store(), 40);
+        check(devPasted && dupEmptyRack != 0 && dupEmptyRack != 96 &&
+                  savedSwitch(document->store(), dupEmptyRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupEmptyRack, false),
+              "SC-305/DF-W89: empty rack Device Duplicate straight after toggling carries the live switch");
+        check(document->ops().undo().ok && document->synchronise() &&
+                  !savedSwitch(document->store(), dupEmptyRack).has_value() &&
+                  document->ops().redo().ok && document->synchronise() &&
+                  savedSwitch(document->store(), dupEmptyRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupEmptyRack, false),
+              "SC-305/DF-W89: Undo and Redo of empty rack Duplicate keep its Auto Select");
+
+        commands.detach(root);
+        document->release();
+    }
+
+    // 2. Plain 1.24 song (no rack_auto_select table; switches live in window state).
+    {
+        const auto plainPath = dir / "rack-auto-copy-plain.adi";
+        auto document = ProjectDocument::open(plainPath, true, {}, error);
+        check(document != nullptr, "SC-305/DF-W89: open plain 1.24 song for copy-before-edit checks");
+        if (!document)
+            return;
+        document->store().db().exec(
+            "INSERT INTO device_chains(id,track_id) VALUES(77,2),(82,3);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument'),"
+            "(83,82,'Empty Rack',1,'audio_effect');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(79,78,0,'Low');");
+        check(document->ops().submit(OpRequest{"clip.create", {{"id", 84}, {"track", 2}, {"kind", "midi"},
+                                                               {"pos", 0}, {"length", textproj::kWhole}}}).ok &&
+                  document->synchronise() && !document->store().db().tableExists("rack_auto_select"),
+              "SC-305/DF-W89: set up plain 1.24 song with nested rack, empty rack and clip");
+
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "main");
+        UiPeerRoot peer;
+        peer.setSize(1440, 900);
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        root.setSize(1440, 900);
+        root.afterEdit = [&] { document->synchronise(); };
+        commands.clipClipboard().held = std::monostate{};
+
+        // 2A. Plain 1.24 Track Duplicate carries Auto Select ON and keeps it through reopen.
+        document->views().rackAutoSelect().set(78, true);
+        selectHeader(root, 2);
+        const bool plainDup = root.command(AppCommands::Duplicate);
+        const auto plainDupTrack = root.arrangement.geometry.selection.track;
+        const auto plainDupRack = rackOn(document->store(), plainDupTrack);
+        check(plainDup && plainDupTrack != 2 && plainDupRack != 0 && plainDupRack != 78 &&
+                  document->views().rackAutoSelect().enabled(plainDupRack, false),
+              "SC-305/DF-W89: plain 1.24 Track Duplicate carries Auto Select on");
+
+        // 2B. Plain 1.24 Clip-drop track clone carries Auto Select ON.
+        const bool plainDrop = root.dropClipOnNewTrack(2, 84, 0, true);
+        const auto plainDropTrack = root.arrangement.geometry.selection.track;
+        const auto plainDropRack = rackOn(document->store(), plainDropTrack);
+        check(plainDrop && plainDropTrack != 2 && plainDropRack != 0 && plainDropRack != 78 &&
+                  document->views().rackAutoSelect().enabled(plainDropRack, false),
+              "SC-305/DF-W89: plain 1.24 clip-drop track clone carries Auto Select on");
+
+        // 2C. Plain 1.24 empty rack Device Duplicate carries Auto Select ON.
+        document->views().rackAutoSelect().set(83, true);
+        DeviceCopy plainCopy;
+        const bool plainDevDup = document->copyDevice(83, plainCopy) &&
+                                 document->pasteDevices(std::span(&plainCopy, 1), 3, std::nullopt,
+                                                        ProjectDocument::DevicePaste::Duplicate);
+        const auto plainDupEmpty = rackOn(document->store(), 3);
+        check(plainDevDup && plainDupEmpty != 0 && plainDupEmpty != 83 &&
+                  document->views().rackAutoSelect().enabled(plainDupEmpty, false),
+              "SC-305/DF-W89: plain 1.24 empty rack Device Duplicate carries Auto Select on");
+
+        commands.detach(root);
+        document->views().save("main", WindowState{}, error);
+        document->flushDailyHistory();
+        document.reset();
+        document = ProjectDocument::open(plainPath, false, {}, error);
+        check(document && document->views().rackAutoSelect().enabled(plainDupRack, false) &&
+                  document->views().rackAutoSelect().enabled(plainDropRack, false) &&
+                  document->views().rackAutoSelect().enabled(plainDupEmpty, false),
+              "SC-305/DF-W89: plain 1.24 copied racks keep Auto Select on after reopen");
+    }
+}
+
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "folded-device.adi", true, {}, error);
@@ -55866,6 +56106,7 @@ int main(int argc, char **argv) {
         rackAutoSelect(commands, temp.path());
         rackAutoSelectFollowsSong(temp.path());
         rackAutoSelectPlainSong(commands, temp.path());
+        rackAutoSelectCopiedBeforeEdit(commands, temp.path());
         std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -60465,6 +60706,7 @@ int main(int argc, char **argv) {
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
     trace("rackAutoSelectPlainSong", [&] { rackAutoSelectPlainSong(commands, temp.path()); });
+    trace("rackAutoSelectCopiedBeforeEdit", [&] { rackAutoSelectCopiedBeforeEdit(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
