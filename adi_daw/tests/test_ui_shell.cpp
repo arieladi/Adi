@@ -49,6 +49,7 @@
 #include "adi/ui/fade_edits.hpp"
 #include "adi/ui/audio_test_tone.hpp"
 #include "adi/ui/export_preferences.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/ui/export_presets.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/track_audio_input.hpp"
@@ -7687,6 +7688,11 @@ void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const s
               root.submitEdit("clip.create", {{"id", 51}, {"track", 2}, {"kind", "midi"}, {"pos", 6 * beat},
                                                {"length", 2 * beat}, {"name", "Outro"}}, "Add MIDI Clip"),
           "SC-144: two separated clips on a named track");
+    check(root.submitEdit("scene.create", {{"id", 70}, {"ord", 0}}, "Add Scene") &&
+              root.submitEdit("clip.create", {{"id", 5200}, {"track", 2}, {"kind", "midi"}, {"pos", 0},
+                                               {"length", beat}, {"name", "Slotted"}}, "Add MIDI Clip") &&
+              root.submitEdit("session.setSlotClip", {{"track", 2}, {"scene", 70}, {"clip", 5200}}, "Move Clip to Slot"),
+          "one more clip of the track in a Session slot");
     root.frame();
     const auto head = OpJournal(store).headSeq();
     const auto drag = [&]() -> juce::TextEditor * {
@@ -7727,6 +7733,8 @@ void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const s
     const auto file = folder / "Final keys.adi";
     check(rescans == 1 && std::filesystem::is_regular_file(file) && OpJournal(store).headSeq() == head,
           "SC-144: Enter creates a separate native project and rescans the Browser without editing the source");
+    check(root.status.messageText().contains("Session clips were not brought along"),
+          "saving a track tells that its Session clips stay behind");
     StoreError problem{};
     auto copy = Store::open(file, problem, true);
     check(copy && copy->db().execAndGet("SELECT count(*) FROM tracks WHERE kind<>'master'").getInt() == 1 &&
@@ -7735,6 +7743,9 @@ void browserTrackSave(AdiRootComponent &root, ProjectDocument &document, const s
               copy->db().execAndGet("SELECT max(pos_ticks) FROM clips").getInt64() == 6 * beat &&
               copy->db().execAndGet("SELECT count(*) FROM event_streams WHERE stream_kind='notes'").getInt() == 1,
           "SC-144: the track project preserves both clips, the second clip's position and the first clip's notes");
+    check(document.ops().undo().ok && document.ops().undo().ok && document.ops().undo().ok, "take the slotted clip out again");
+    document.synchronise();
+    root.frame();
     browser.requestLibraryRescan = {};
 }
 void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, const std::filesystem::path &folder) {
@@ -7748,7 +7759,8 @@ void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, 
         other->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Flute',0),"
                          "(3,'midi','Clarinet',1),(4,'return','Hall',2),(5,'master','Main',3);"
                          "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
-                         "(50,2,'midi','Wind',350,700),(51,3,'midi','Wood',700,350);");
+                         "(50,2,'midi','Wind',350,700),(51,3,'midi','Wood',700,350),(52,3,'midi','Slotted',0,350);"
+                         "INSERT INTO scenes(id,ord) VALUES(7,0);INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(3,7,52);");
     }
     LibraryListing listing;
     listing.places.push_back({"Songs", folder, "songs"});
@@ -7799,6 +7811,9 @@ void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, 
               db.execAndGet("SELECT count(*) FROM tracks t JOIN clips c ON t.id=c.track_id "
                             "WHERE t.name='Clarinet' AND c.name='Wood' AND c.pos_ticks=700").getInt() == 1,
           "SC-403: drop one track without replacing the current lane or moving the source clip");
+    check(root.status.messageText().contains("Session clips were not brought along") &&
+              db.execAndGet("SELECT count(*) FROM clips WHERE name='Slotted'").getInt() == 0,
+          "importing a track tells that its Session clips stay behind");
     check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo takes the track back out");
     document.synchronise();
     root.frame();
@@ -17659,6 +17674,248 @@ void midiLearnModes(const std::filesystem::path &dir) {
     root.cancelBoundDrag = {};
     document->release();
 }
+void controlBarMidiMap(const std::filesystem::path &dir) {
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "controlbar-midi-map-settings.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error), "SC-59 Control Bar: set jump takeover");
+    AppCommands commands(prefs);
+    const auto songPath = dir / "controlbar-midi-map.adi";
+    {
+        auto document = ProjectDocument::open(songPath, true, {}, error);
+        check(document != nullptr, "SC-59 Control Bar: open writable project");
+        if (!document)
+            return;
+        document->prepare(48000., 64);
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "controlbar-midi-map");
+        commands.activate(root);
+        root.setSize(1480, 920);
+        root.frame();
+        root.refreshMidiControls();
+
+        auto &store = document->store();
+        const auto count = [&] { return store.db().execAndGet("SELECT COUNT(*) FROM controller_maps").getInt(); };
+        const auto input = [&](int num, int raw, bool note = false) {
+            root.remoteMidi("Pad", 1, num, raw, note, juce::Time::getMillisecondCounterHiRes());
+        };
+        const auto tickAudio = [&] {
+            std::array<float, 64> left{}, right{};
+            float *outputs[]{left.data(), right.data()};
+            engine::AudioIo io;
+            io.frames = 64;
+            io.numOut = 2;
+            io.out = outputs;
+            document->process(io);
+            document->tick(0);
+            root.frame();
+            root.refreshMidiControls();
+        };
+
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        auto *surface = [&]() -> juce::Component * {
+            for (auto *child : root.getChildren())
+                if (child->getTitle() == "MIDI Map Mode" && child->isVisible())
+                    return child;
+            return nullptr;
+        }();
+        auto *list = [&]() -> juce::ListBox * {
+            if (surface)
+                for (auto *child : surface->getChildren())
+                    if (auto *box = dynamic_cast<juce::ListBox *>(child))
+                        return box;
+            return nullptr;
+        }();
+        check(surface != nullptr && list != nullptr, "SC-59 Control Bar: MIDI Map Mode overlay is visible");
+        if (!surface || !list)
+            return;
+
+        const auto centerOf = [&](const juce::Component &c) {
+            return surface->getLocalArea(&c, c.getLocalBounds()).getCentre();
+        };
+        const auto canLearn = [&](const juce::Component &c) {
+            const auto pt = centerOf(c);
+            return surface->hitTest(pt.x, pt.y);
+        };
+        check(canLearn(root.transport.play) && canLearn(root.transport.stop) && canLearn(root.transport.record) &&
+                  canLearn(root.transport.loop) && canLearn(root.transport.metronome) &&
+                  canLearn(root.transport.tap) && canLearn(root.transport.overdub) &&
+                  canLearn(root.transport.punchIn) && canLearn(root.transport.punchOut) &&
+                  canLearn(root.transport.tempo) && !canLearn(root.transport.midi),
+              "SC-59 Control Bar: transport controls are highlighted for Learn while the MIDI button stays clickable");
+        if (!canLearn(root.transport.play))
+            return;
+
+        const auto learn = [&](const juce::Component &c, int num, int raw, bool note) {
+            const auto pt = centerOf(c);
+            surface->mouseDown(pressAt(*surface, pt.toFloat(), juce::ModifierKeys::leftButtonModifier));
+            input(num, raw, note);
+            root.frame();
+            root.refreshMidiControls();
+        };
+        learn(root.transport.play, 36, 127, true);
+        learn(root.transport.stop, 64, 127, false);
+        learn(root.transport.loop, 65, 127, false);
+        learn(root.transport.metronome, 37, 127, true);
+        learn(root.transport.overdub, 38, 127, true);
+        learn(root.transport.punchIn, 66, 127, false);
+        learn(root.transport.punchOut, 67, 127, false);
+        learn(root.transport.tap, 39, 127, true);
+        learn(root.transport.tempo, 21, 64, false);
+
+        check(count() == 9 && list->getListBoxModel()->getNumRows() == 9 &&
+                  store.db().execAndGet("SELECT count(*) FROM controller_maps WHERE target_kind='project' AND target_id=1").getInt() == 9,
+              "SC-59 Control Bar: all nine Control Bar bindings persist as project targets");
+        bool sawPlayRow = false, sawTempoRow = false;
+        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i) {
+            const auto row = list->getListBoxModel()->getNameForRow(i);
+            if (row.contains("Control Bar") && row.contains("Play"))
+                sawPlayRow = true;
+            if (row.contains("Control Bar") && row.contains("Tempo"))
+                sawTempoRow = true;
+        }
+        check(sawPlayRow && sawTempoRow, "SC-59 Control Bar: MIDI Mappings list names Control Bar targets");
+
+        // Undo / Redo of a Control Bar Learn step.
+        check(document->ops().undo().ok && count() == 8 && document->ops().redo().ok && count() == 9,
+              "SC-59 Control Bar: learning a Control Bar control is one undoable edit");
+        root.frame();
+        root.refreshMidiControls();
+
+        // Exit MIDI Map Mode and drive live transport controls over MIDI.
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        check(!root.midiMapMode(), "SC-59 Control Bar: exited MIDI Map Mode");
+
+        // Play (Note 36) starts playback; Stop (CC 64 rising edge) stops it, release 0 does not re-trigger,
+        // and a second rising edge returns the insert marker to 0.
+        root.arrangement.geometry.selection.insert = textproj::kPPQ;
+        root.frame();
+        input(36, 127, true);
+        tickAudio();
+        check(root.playing(), "SC-59 Control Bar: mapped Play note starts playback");
+        input(64, 127, false);
+        tickAudio();
+        check(!root.playing(), "SC-59 Control Bar: mapped Stop CC rising edge stops playback");
+        input(64, 127, false);
+        tickAudio();
+        check(root.arrangement.geometry.selection.insert == textproj::kPPQ,
+              "SC-59 Control Bar: held Stop CC does not re-trigger before release");
+        input(64, 0, false);
+        tickAudio();
+        input(64, 127, false);
+        tickAudio();
+        check(root.arrangement.geometry.selection.insert == 0,
+              "SC-59 Control Bar: second Stop CC rising edge while stopped returns to start");
+
+        // Loop (CC 65: 127 on, 0 off).
+        check(!root.reader().transport().loopEnabled, "SC-59 Control Bar: loop starts off");
+        input(65, 127, false);
+        root.frame();
+        check(root.reader().transport().loopEnabled, "SC-59 Control Bar: mapped Loop CC >= 64 enables Loop");
+        input(65, 0, false);
+        root.frame();
+        check(!root.reader().transport().loopEnabled, "SC-59 Control Bar: mapped Loop CC < 64 disables Loop");
+
+        // Metronome (Note 37 toggle).
+        const bool metroBefore = root.reader().transport().metronome;
+        input(37, 127, true);
+        root.frame();
+        check(root.reader().transport().metronome == !metroBefore,
+              "SC-59 Control Bar: mapped Metronome note toggles metronome on");
+        input(37, 127, true);
+        root.frame();
+        check(root.reader().transport().metronome == metroBefore,
+              "SC-59 Control Bar: second Metronome note toggles metronome back");
+
+        // Overdub (Note 38 toggle).
+        const bool overdubBefore = root.midiOverdub();
+        input(38, 127, true);
+        root.frame();
+        check(root.midiOverdub() == !overdubBefore, "SC-59 Control Bar: mapped Overdub note toggles overdub");
+        input(38, 127, true);
+        root.frame();
+        check(root.midiOverdub() == overdubBefore, "SC-59 Control Bar: second Overdub note restores overdub");
+
+        // Punch-In (CC 66) and Punch-Out (CC 67).
+        input(66, 127, false);
+        input(67, 127, false);
+        root.frame();
+        check(root.reader().transport().punchIn && root.reader().transport().punchOut,
+              "SC-59 Control Bar: mapped Punch-In and Punch-Out CCs enable punch switches");
+        input(66, 0, false);
+        input(67, 0, false);
+        root.frame();
+        check(!root.reader().transport().punchIn && !root.reader().transport().punchOut,
+              "SC-59 Control Bar: mapped Punch-In and Punch-Out CCs below threshold disable punch switches");
+
+        // Tempo (CC 21: continuous 20..999 BPM, undoable).
+        input(21, 0, false);
+        root.frame();
+        check(std::abs(root.bpm() - 20.0) < 0.02, "SC-59 Control Bar: Tempo CC 0 reaches 20 BPM");
+        input(21, 127, false);
+        root.frame();
+        check(std::abs(root.bpm() - 999.0) < 0.02, "SC-59 Control Bar: Tempo CC 127 reaches 999 BPM");
+        check(document->ops().undo().ok, "SC-59 Control Bar: Tempo change is undoable");
+        root.frame();
+        check(std::abs(root.bpm() - 20.0) < 0.02, "SC-59 Control Bar: Undo restores prior Tempo");
+
+        // Tap Tempo (Note 39: deterministic 500 ms taps -> 120 BPM).
+        std::int64_t tapMs = 1000;
+        root.input.now = [&] { return tapMs; };
+        for (int t = 0; t < 4; ++t) {
+            tapMs = 1000 + t * 500;
+            input(39, 127, true);
+        }
+        root.frame();
+        check(std::abs(root.bpm() - 120.0) < 0.05, "SC-59 Control Bar: mapped Tap Tempo note sets 120 BPM");
+
+        // Delete unmaps a Control Bar binding and stops it from responding.
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        int loopRow = -1;
+        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i)
+            if (list->getListBoxModel()->getNameForRow(i).contains("Loop"))
+                loopRow = i;
+        check(loopRow >= 0, "SC-59 Control Bar: found Loop row to unmap");
+        if (loopRow >= 0) {
+            list->selectRow(loopRow);
+            list->getListBoxModel()->deleteKeyPressed(loopRow);
+            root.frame();
+            root.refreshMidiControls();
+        }
+        check(count() == 8, "SC-59 Control Bar: Delete unmaps the selected Control Bar row");
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        input(65, 127, false);
+        root.frame();
+        check(!root.reader().transport().loopEnabled,
+              "SC-59 Control Bar: deleted Loop mapping no longer toggles Loop");
+    }
+
+    // Reopen persisted project and verify Control Bar mappings still work without entering Map Mode.
+    {
+        auto reopened = ProjectDocument::open(songPath, false, {}, error);
+        check(reopened != nullptr, "SC-59 Control Bar: reopen saved project");
+        if (!reopened)
+            return;
+        AdiRootComponent root(reopened->view(), reopened->ops(), reopened->mailbox(), commands, reopened->views(),
+                              reopened->sessionState(), "controlbar-midi-map-reopen");
+        commands.activate(root);
+        root.setSize(1480, 920);
+        root.frame();
+        root.refreshMidiControls();
+        const bool metroBefore = root.reader().transport().metronome;
+        root.remoteMidi("Pad", 1, 37, 127, true, juce::Time::getMillisecondCounterHiRes());
+        root.frame();
+        check(root.reader().transport().metronome == !metroBefore,
+              "SC-59 Control Bar: persisted Control Bar MIDI mapping works after reopen");
+    }
+}
 void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     midiDeviceLearn(dir);
@@ -17668,6 +17925,7 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #endif
     midiTurnIsUndoable(dir);
     midiLearnModes(dir);
+    controlBarMidiMap(dir);
     std::string error;
     settings::AppSettings prefs(appdata::App::Daw, dir / "midi-map-settings.json");
     check(prefs.set("midi.takeoverMode", "none", {}, error) && prefs.set("midi.focusDialPort", "Keys", {}, error) &&
@@ -17845,6 +18103,40 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
           "SC-59: a project edit can intervene during Learn");
     input(18, 42);
     check(count() == 1, "SC-59: an arm from an older project generation cannot bind");
+    // SC-59: send rows in the MIDI Mappings list include their source track name so two tracks' Send A rows differ.
+    check(root.submitEdit("track.create", {{"id", 41}, {"kind", "audio"}, {"name", "Second"}}, "Create Track") &&
+              root.submitEdit("track.create", {{"id", 42}, {"kind", "return"}, {"name", "Reverb"}}, "Create Return"),
+          "SC-59: add a second track and a return track for send mapping names");
+    root.frame();
+    const auto sendOp = [&](std::int64_t trackId) {
+        auto edit = setSend(*root.current(), trackId, 42, -6.0);
+        return edit.refusal.empty() && !edit.ops.empty() && root.submitEdits(std::move(edit.ops));
+    };
+    check(sendOp(40) && sendOp(41), "SC-59: create Send A routes on both tracks");
+    root.frame();
+    const auto *s40 = findSend(root.current()->sends, 40, 42);
+    const auto *s41 = findSend(root.current()->sends, 41, 42);
+    check(s40 != nullptr && s41 != nullptr, "SC-59: locate both send routes");
+    if (s40 && s41) {
+        const auto t40 = sendTarget(s40->id, root.current()->tracks, 42);
+        const auto t41 = sendTarget(s41->id, root.current()->tracks, 42);
+        check(root.armMidiMap(t40), "SC-59: arm Lead Send A");
+        input(52, 64);
+        check(root.armMidiMap(t41), "SC-59: arm Second Send A");
+        input(55, 64);
+        root.frame();
+        root.refreshMidiControls();
+        bool sawLeadSend = false, sawSecondSend = false;
+        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i) {
+            const auto name = list->getListBoxModel()->getNameForRow(i);
+            if (name.contains("Lead / Mixer / Send"))
+                sawLeadSend = true;
+            if (name.contains("Second / Mixer / Send"))
+                sawSecondSend = true;
+        }
+        check(sawLeadSend && sawSecondSend,
+              "SC-59: MIDI Mappings list prefixes Send rows with their source track name");
+    }
 }
 
 void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
@@ -26088,6 +26380,10 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
     lane.ownerId = 51;
     lane.paramRef = "7";
     fixture.push_back(automation::createLane(lane));
+    // A clip in a Session slot of the source track takes no part in the drop.
+    add("scene.create", {{"id", 81}, {"ord", 0}});
+    add("clip.create", {{"id", 14}, {"track", 1}, {"kind", "midi"}, {"pos", 0}, {"length", bar}});
+    add("session.setSlotClip", {{"track", 1}, {"scene", 81}, {"clip", 14}});
     const auto ready = submitter.submit(std::move(fixture)).ok;
     check(ready, "SC-189: source has two clips and two devices before the pinned foot");
     if (!ready)
@@ -31634,13 +31930,17 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(warped() && std::abs(panel.sample.sourceBpm() - 120.) < .01, "typing BPM enables Warp with the specified source tempo");
         const auto menu = panel.warpModeMenu();
-        int texture = 0, choices = 0;
+        int texture = 0, choices = 0, tonesItem = 0, complexProItem = 0;
         bool beats = false;
         for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
             const auto &entry = it.getItem();
             ++choices;
             if (entry.text == "Texture")
                 texture = entry.itemID;
+            if (entry.text == "Tones")
+                tonesItem = entry.itemID;
+            if (entry.text == "Complex Pro")
+                complexProItem = entry.itemID;
             if (entry.text == "Beats")
                 beats = entry.isTicked;
         }
@@ -31780,6 +32080,22 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             const auto saved = panel.details()->warpSettings;
             check(saved && saved->preserve == 16 && saved->loopMode == 1 && saved->transientEnvelope == 45 &&
                       !panel.typeField(F::WarpValue, "101"), "SC-211: read the three controls and reject an invalid level");
+            ClipFieldGesture envelopeField(panel, env.getCentre().toFloat());
+            const auto fineUp = juce::KeyPress(juce::KeyPress::upKey, juce::ModifierKeys::shiftModifier, 0);
+            if (auto *slider = envelopeField.slider(); slider && saved && document->ops().nextUndo()) {
+                const auto previousEdit = document->ops().nextUndo()->txnId;
+                for (int step = 0; step < 9; ++step)
+                    slider->keyPressed(fineUp);
+                check(panel.details()->warpSettings && panel.details()->warpSettings->transientEnvelope == 45 &&
+                          document->ops().nextUndo() && document->ops().nextUndo()->txnId == previousEdit,
+                      "SC-211: Beats keeps fractional steps out of the project");
+                check(slider->keyPressed(fineUp) && panel.details()->warpSettings &&
+                          panel.details()->warpSettings->transientEnvelope == 46,
+                      "SC-211: ten fine steps move the Beats envelope by one");
+                if (document->ops().nextUndo() && document->ops().nextUndo()->txnId != previousEdit)
+                    check(root.command(AppCommands::Undo), "SC-211: undo a whole Beats envelope step");
+                root.frame();
+            }
         };
         warpModeControls();
         check(panel.chooseWarpMode(texture), "choose Texture for the already-placed clip");
@@ -31796,6 +32112,57 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         const auto textureValues = panel.details()->warpSettings;
         check(textureValues && textureValues->textureGrain == 32.5 && textureValues->fluctuation == 70 &&
                   textureValues->transientEnvelope == 45, "SC-211: switching modes retains independent controls");
+        // These controls accept fractional values, unlike the Beats transient envelope.
+        const auto continuousWarpEdits = [&](int item, bool isTones) {
+            using F = ClipViewPanel::Field;
+            check(item > 0 && panel.chooseWarpMode(item), "SC-211: choose Tones or Complex Pro");
+            root.frame();
+            const auto box = panel.fieldBox(F::WarpValue);
+            check(!box.isEmpty() && panel.fieldBox(F::WarpFlux).isEmpty() && panel.beatsBox(false).isEmpty(),
+                  "SC-211: the single mode control replaces Beats and Texture controls");
+            const auto matches = [&](double expected) {
+                const auto values = panel.details()->warpSettings;
+                return values && std::abs((isTones ? values->tonesGrain : values->formants) - expected) < 1.e-6 &&
+                       (isTones ? values->formants == 100. : values->tonesGrain == 30.) &&
+                       values->textureGrain == 32.5 && values->fluctuation == 70. && values->transientEnvelope == 45;
+            };
+            ClipFieldGesture control(panel, box.getCentre().toFloat());
+            check(control.open() && panel.editing() == F::WarpValue, "SC-211: open the Warp value for typing");
+            panel.fieldEditor().setText("42.5");
+            panel.fieldEditor().onReturnKey();
+            root.frame();
+            check(matches(42.5), "SC-211: typing changes just the selected Warp control");
+            const auto fine = juce::KeyPress(juce::KeyPress::downKey, juce::ModifierKeys::shiftModifier, 0);
+            check(control.slider() && control.slider()->keyPressed(fine), "SC-211: accept a fine step");
+            root.frame();
+            check(matches(42.4), isTones ? "SC-211: Shift+Down lowers Tones Grain Size by one tenth"
+                                         : "SC-211: Shift+Down lowers Complex Pro Formants by one tenth");
+            if (!matches(42.5)) {
+                check(root.command(AppCommands::Undo), "SC-211: undo the fine step");
+                root.frame();
+                check(matches(42.5), "SC-211: one Undo restores the typed value");
+            }
+            constexpr int fineDrag = juce::ModifierKeys::shiftModifier;
+            const auto endPoint = box.getCentre().toFloat().translated(0.f, -8.f);
+            control.down(fineDrag);
+            control.drag(endPoint, fineDrag);
+            check(matches(42.5), "SC-211: dragging only previews the fine adjustment");
+            control.up(endPoint, fineDrag);
+            root.frame();
+            check(matches(42.7), "SC-211: releasing a Shift drag keeps the fractional change");
+            if (!matches(42.5)) {
+                check(root.command(AppCommands::Undo), "SC-211: undo one fine drag");
+                root.frame();
+                check(matches(42.5), "SC-211: one Undo restores the value before the drag");
+            }
+            check(root.command(AppCommands::Undo), "SC-211: undo typed entry");
+            root.frame();
+            check(matches(isTones ? 30. : 100.), "SC-211: restore the original value without touching Texture");
+            check(root.command(AppCommands::Undo), "SC-211: undo the mode switch");
+            root.frame();
+        };
+        continuousWarpEdits(tonesItem, true);
+        continuousWarpEdits(complexProItem, false);
         check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
               "SC-211: Undo Texture flux and grain separately");
         root.frame();
@@ -41075,6 +41442,35 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.frame();
     choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Hardware Synth", "No Output");
     check(!root.current()->findTrack(midiId)->midiOutput, "SC-404: No Output clears the hardware route");
+    // SC-406 since format 1.28 (ADR-0309 d6): the port's menu offers MPE,
+    // with a lower or upper zone and its member channels.
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "No Output", "Channels 14-15");
+    const auto upperZone = rows::MidiOutput{"out:fixture", 1, engine::MpeOutputZone{true, 2}};
+    root.frame(); // the chooser's label reads the frame's pinned snapshot
+    const auto *zonedStrip = row(root.mixerView, midiId);
+    const auto zonedLabel = zonedStrip ? zonedStrip->outputLabel() : juce::String();
+    if (zonedLabel != "Hardware Synth / Upper MPE")
+        std::printf("SC-406: the MIDI To chooser reads \"%s\"\n", zonedLabel.toRawUTF8());
+    check(root.current()->findTrack(midiId)->midiOutput == upperZone && zonedLabel == "Hardware Synth / Upper MPE",
+          "SC-406: MIDI To > port > MPE > Upper Zone sends an upper zone of two members and says so");
+    check(root.command(AppCommands::Undo) && !root.current()->findTrack(midiId)->midiOutput &&
+              root.command(AppCommands::Redo) && root.current()->findTrack(midiId)->midiOutput == upperZone,
+          "SC-406: choosing the zone is one Undo step");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channels 14-15", "Channels 2-16");
+    check(root.current()->findTrack(midiId)->midiOutput ==
+              rows::MidiOutput{"out:fixture", 1, engine::MpeOutputZone{false, 15}},
+          "SC-406: the current zone is marked, and the lower zone takes all fifteen members");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channels 2-16", "Channel 7");
+    check(root.current()->findTrack(midiId)->midiOutput == midiRoute && root.command(AppCommands::Undo) &&
+              root.current()->findTrack(midiId)->midiOutput->mpeZone == engine::MpeOutputZone{false, 15} &&
+              root.command(AppCommands::Redo),
+          "SC-406: a plain channel leaves MPE, and Undo brings the zone back");
+    root.frame();
+    choose(row(root.mixerView, midiId), {12.f, 110.f}, Chooser::MidiTo, "Channel 7", "No Output");
+    check(!root.current()->findTrack(midiId)->midiOutput, "SC-406: No Output clears the MPE route too");
     test::installMidiTrackOutputs(document->store());
     root.midiTrackOutputs = {};
     root.frame();
@@ -53568,6 +53964,142 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
               available("export.truePeakCeilingDb"), "the export defaults used by the Export page are editable");
     panel.showPage("File & Folder");
     check(available("files.renderFolder"), "the render folder used by Export is editable");
+    {
+        // SC-08: prove Export defaults and files.renderFolder edited in Settings take effect in
+        // ExportPreferences, ExportPage, and the generated RenderJobs.
+        const auto renderDir = dir / "sc08-renders";
+        std::filesystem::create_directories(renderDir);
+        const auto renderText = systemPathText(renderDir);
+        const auto *fType = settings::find("export.fileType");
+        const auto *bDepth = settings::find("export.bitDepth");
+        const auto *dith = settings::find("export.dither");
+        const auto *norm = settings::find("export.normalize");
+        const auto *lufs = settings::find("export.loudnessTargetLufs");
+        const auto *peak = settings::find("export.truePeakCeilingDb");
+        const auto *rFolder = settings::find("files.renderFolder");
+        check(fType && bDepth && dith && norm && lufs && peak && rFolder &&
+                  panel.change(*fType, "flac") && panel.change(*bDepth, 16) &&
+                  panel.change(*dith, "rectangular") && panel.change(*norm, "loudness") &&
+                  panel.change(*lufs, -16.0) && panel.change(*peak, -2.0) &&
+                  panel.change(*rFolder, renderText),
+              "SC-08: Settings edits all Export defaults and files.renderFolder");
+        ExportPreferences exportPrefs;
+        auto choices = exportPrefs.open(ExportChoices{}, settings);
+        const auto resolvedFolder = exportPrefs.folder(settings, dir / "fallback-renders");
+        check(choices.fileType == "FLAC" && choices.encodePcm && !choices.encodeMp3 &&
+                  choices.bitDepth == 16 && choices.dither == "Rectangular" &&
+                  choices.normalize && choices.normalization.mode == render::NormalizeMode::Loudness &&
+                  std::abs(choices.normalization.targetLufs - (-16.0)) < 1e-6 &&
+                  std::abs(choices.normalization.truePeakCeilingDb - (-2.0)) < 1e-6 &&
+                  resolvedFolder == renderDir,
+              "SC-08: ExportPreferences applies every Export setting and files.renderFolder");
+        choices.lengthTicks = textproj::kPPQ * 4;
+        const engine::TempoMap exportTempo{{{0, 120.0}}};
+        const auto jobs = exportJobs(choices, dir / "Song" / "Song.adi", resolvedFolder / "Song.flac", exportTempo);
+        check(jobs.size() == 1 && jobs[0].container == render::PcmContainer::Flac &&
+                  jobs[0].encoding.format == audio::WavFormat::Pcm16 &&
+                  jobs[0].encoding.dither == audio::WavDither::Rectangular &&
+                  jobs[0].normalization.mode == render::NormalizeMode::Loudness &&
+                  std::abs(jobs[0].normalization.targetLufs - (-16.0)) < 1e-6 &&
+                  std::abs(jobs[0].normalization.truePeakCeilingDb - (-2.0)) < 1e-6 &&
+                  jobs[0].directory == renderDir,
+              "SC-08: generated RenderJob carries container, format, dither, loudness, ceiling, and render folder");
+        check(panel.change(*fType, "mp3") && panel.change(*norm, "peak"),
+              "SC-08: Settings switches Export defaults to MP3 with peak normalization");
+        const auto mp3Choices = exportPrefs.open(ExportChoices{}, settings);
+        check(!mp3Choices.encodePcm && mp3Choices.encodeMp3 && mp3Choices.normalize &&
+                  mp3Choices.normalization.mode == render::NormalizeMode::Peak,
+              "SC-08: ExportPreferences follows updated MP3 and peak normalization defaults");
+        panel.showPage("Export");
+        panel.restoreDefaults();
+        panel.showPage("File & Folder");
+    }
+    {
+        // SC-08: cache.folder, cache.maxSizeMb, and cache.minFreeSpaceMb are editable in Settings
+        // and take real effect in DecodeCache.
+        const auto *cacheFolder = settings::find("cache.folder");
+        const auto *cacheMax = settings::find("cache.maxSizeMb");
+        const auto *cacheMinFree = settings::find("cache.minFreeSpaceMb");
+        const auto *cacheRow = rowFor("cache.folder");
+        bool cacheBrowse = false;
+        if (cacheRow)
+            for (const auto *child : cacheRow->getChildren())
+                if (const auto *button = dynamic_cast<const juce::TextButton *>(child))
+                    cacheBrowse = cacheBrowse || (button->isEnabled() && button->getButtonText() == "Browse...");
+        check(cacheFolder && cacheMax && cacheMinFree &&
+                  available("cache.folder") && available("cache.maxSizeMb") && available("cache.minFreeSpaceMb") &&
+                  cacheBrowse,
+              "SC-08: cache.folder (with Browse...), cache.maxSizeMb, and cache.minFreeSpaceMb are active in Settings");
+        const auto customCache = dir / "sc08-custom-cache";
+        std::filesystem::create_directories(customCache);
+        const auto customCacheFile = juce::File(juce::String::fromUTF8(
+            reinterpret_cast<const char *>(customCache.u8string().c_str())));
+        if (cacheFolder && cacheMax && cacheMinFree && available("cache.folder")) {
+            check(panel.acceptLibraryFolder(*cacheFolder, customCacheFile) &&
+                      media::pathFromUtf8(settings.get("cache.folder").get<std::string>()) == customCache,
+                  "SC-08: Settings accepts a chosen cache.folder via Browse");
+            check(panel.change(*cacheMax, 256) && panel.change(*cacheMinFree, 32),
+                  "SC-08: Settings edits cache.maxSizeMb and cache.minFreeSpaceMb");
+            const auto limits = audio::limitsFromSettings({
+                {audio::kCacheMaxSizeKey, settings.get(audio::kCacheMaxSizeKey)},
+                {audio::kCacheMinFreeKey, settings.get(audio::kCacheMinFreeKey)},
+            });
+            check(limits.maxBytes == (std::uint64_t{256} << 20) && limits.minFreeBytes == (std::uint64_t{32} << 20),
+                  "SC-08: limitsFromSettings translates Settings MB into exact byte limits");
+            const auto aiffPath = dir / "sc08-tone.aiff";
+            {
+                constexpr std::uint32_t frames = 256;
+                const std::uint32_t ssndSize = 8 + frames * 2;
+                const std::uint32_t formSize = 4 + (8 + 18) + (8 + ssndSize);
+                std::ofstream out(aiffPath, std::ios::binary);
+                const auto be32 = [&](std::uint32_t v) {
+                    const unsigned char b[4]{static_cast<unsigned char>(v >> 24),
+                                             static_cast<unsigned char>(v >> 16),
+                                             static_cast<unsigned char>(v >> 8),
+                                             static_cast<unsigned char>(v)};
+                    out.write(reinterpret_cast<const char *>(b), 4);
+                };
+                const auto be16 = [&](std::uint16_t v) {
+                    const unsigned char b[2]{static_cast<unsigned char>(v >> 8),
+                                             static_cast<unsigned char>(v)};
+                    out.write(reinterpret_cast<const char *>(b), 2);
+                };
+                out.write("FORM", 4);
+                be32(formSize);
+                out.write("AIFF", 4);
+                out.write("COMM", 4);
+                be32(18);
+                be16(1);
+                be32(frames);
+                be16(16);
+                const unsigned char rate48k[10]{0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0};
+                out.write(reinterpret_cast<const char *>(rate48k), 10);
+                out.write("SSND", 4);
+                be32(ssndSize);
+                be32(0);
+                be32(0);
+                for (std::uint32_t i = 0; i < frames; ++i)
+                    be16(static_cast<std::uint16_t>(static_cast<std::int16_t>(i * 64)));
+            }
+            const auto decodedRoot = media::pathFromUtf8(settings.get("cache.folder").get<std::string>()) / "decoded";
+            audio::DecodeCache liveCache(decodedRoot, limits);
+            const auto cachedWav = liveCache.playable(aiffPath);
+            check(liveCache.limits().maxBytes == (std::uint64_t{256} << 20) &&
+                      liveCache.limits().minFreeBytes == (std::uint64_t{32} << 20) &&
+                      cachedWav.parent_path() == decodedRoot && std::filesystem::exists(cachedWav),
+                  "SC-08: DecodeCache uses the configured cache.folder and limits when decoding");
+            liveCache.release(cachedWav);
+            check(panel.change(*cacheMax, 0), "SC-08: Settings lowers cache.maxSizeMb to 0");
+            const auto zeroLimits = audio::limitsFromSettings({
+                {audio::kCacheMaxSizeKey, settings.get(audio::kCacheMaxSizeKey)},
+                {audio::kCacheMinFreeKey, settings.get(audio::kCacheMinFreeKey)},
+            });
+            liveCache.setLimits(zeroLimits);
+            liveCache.trim();
+            check(liveCache.entries().empty() && !std::filesystem::exists(cachedWav),
+                  "SC-08: lowering cache.maxSizeMb in Settings and trimming evicts the cached PCM");
+        }
+    }
     const auto *startTemplate = settings::find("files.startTemplate");
     const auto templateFile = systemPathText(dir / "Default.adi");
     const auto *templateRow = rowFor("files.startTemplate");
@@ -53710,6 +54242,12 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     panel.find("Chase MIDI Notes");
     check(available("midi.chaseNotes") && settingAvailable("midi.port.remote"),
           "SC-08: Chase MIDI Notes and MIDI port Remote are active in Settings");
+    panel.find("Chase controllers");
+    check(available("midi.chaseControllers"), "SC-08: Chase controllers is active in Settings");
+    panel.find("Chase pitch bend");
+    check(available("midi.chasePitchBend"), "SC-08: Chase pitch bend is active in Settings");
+    panel.find("Chase program change");
+    check(available("midi.chaseProgramChange"), "SC-08: Chase program change is active in Settings");
     panel.find("Middle C");
     check(available("music.middleC"), "SC-08: Middle C is active in Settings");
     panel.find("Pitch naming");
@@ -53733,14 +54271,31 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
         sc08Root.setSize(1200, 800);
         sc08Root.frame();
         const auto *chaseSetting = settings::find("midi.chaseNotes");
+        const auto *chaseCtrlSetting = settings::find("midi.chaseControllers");
+        const auto *chasePitchSetting = settings::find("midi.chasePitchBend");
+        const auto *chaseProgSetting = settings::find("midi.chaseProgramChange");
         const auto *middleSetting = settings::find("music.middleC");
         const auto *namingSetting = settings::find("music.pitchNaming");
         const auto *maxResSetting = settings::find("library.maxResults");
-        check(chaseSetting && panel.change(*chaseSetting, false),
-              "SC-08: Settings toggles midi.chaseNotes off");
+        check(sc08Commands.chaseMidiControllers() && sc08Commands.chaseMidiPitchBend() &&
+                  sc08Commands.chaseMidiProgramChange(),
+              "SC-08: chase controllers, pitch bend, and program change default to on in AppCommands");
+        check(chaseSetting && panel.change(*chaseSetting, false) &&
+                  chaseCtrlSetting && panel.change(*chaseCtrlSetting, false) &&
+                  chasePitchSetting && panel.change(*chasePitchSetting, false) &&
+                  chaseProgSetting && panel.change(*chaseProgSetting, false),
+              "SC-08: Settings toggles all four MIDI chase switches off");
         sc08Commands.reload();
-        check(!sc08Commands.chaseMidiNotes(),
-              "SC-08: toggling midi.chaseNotes in Settings updates AppCommands::chaseMidiNotes()");
+        check(!sc08Commands.chaseMidiNotes() && !sc08Commands.chaseMidiControllers() &&
+                  !sc08Commands.chaseMidiPitchBend() && !sc08Commands.chaseMidiProgramChange(),
+              "SC-08: toggling MIDI chase switches in Settings updates AppCommands");
+        check(panel.change(*chaseCtrlSetting, true) && panel.change(*chasePitchSetting, true) &&
+                  panel.change(*chaseProgSetting, true),
+              "SC-08: Settings toggles the three chase siblings back on");
+        sc08Commands.reload();
+        check(sc08Commands.chaseMidiControllers() && sc08Commands.chaseMidiPitchBend() &&
+                  sc08Commands.chaseMidiProgramChange(),
+              "SC-08: restoring MIDI chase switches in Settings updates AppCommands");
         check(middleSetting && panel.change(*middleSetting, "C4") && sc08Root.clipView.notes.named(60) == "C4",
               "SC-08: music.middleC = C4 labels middle C as C4 in the Note Editor");
         check(namingSetting && panel.change(*namingSetting, "german") &&
@@ -54929,6 +55484,24 @@ void playbackProblemNotices(AppCommands &commands, const std::filesystem::path &
     root.status.onPlaybackProblems = [&](const auto &list) { shown = list; };
     root.status.playbackIssues.onClick();
     check(shown == reasons, "the Status Bar action opens the complete reasons in engine order");
+
+    DevicePanelData missing;
+    missing.id = 21;
+    missing.name = "Keys";
+    missing.plugin = true;
+    missing.loadIssue = "NeedsDiscovery: CLAP identity is not in the validated catalogue";
+    DevicePanelView panel(root.devices, missing);
+    const auto hint = panel.title.getTooltip();
+    check(hint.contains("Rescan") && !hint.contains("NeedsDiscovery"),
+          "SC-151: the missing plug-in card explains how to find it");
+    const std::vector<std::string> offline{
+        reasons.front(), "devices#21 (Keys): kept as a placeholder (ADR-0011): " + missing.loadIssue};
+    root.status.setPlaybackProblems(offline);
+    root.status.playbackIssues.onClick();
+    check(shown.size() == 2 && shown.front() == reasons.front() && shown.back().find("Keys") != std::string::npos &&
+              shown.back().find("Rescan") != std::string::npos && shown.back().find("ADR-") == std::string::npos &&
+              shown.back().find("NeedsDiscovery") == std::string::npos && root.devices.hasPlaybackProblem(21),
+          "SC-151: the list identifies the missing plug-in and points to Rescan without losing its mark");
 
     root.status.setPlaybackProblems({});
     check(!root.status.playbackIssues.isVisible() && !root.arrangement.canvas.hasPlaybackProblem(17) &&
@@ -59740,6 +60313,41 @@ int main(int argc, char **argv) {
         portHost.refresh();
         check(writes == 1, "a record that agrees is not written again");
         check(settings.set("midi.ports", settings::Value::object(), {}, refused), "the records cleared again");
+    }
+    {
+        // SC-52: the saved keyboard is still connected when a second one of the same model arrives.
+        std::string refused;
+        const auto savedTrackDefault = settings.get(settings::kNewMidiInputTrackKey);
+        MidiPortHost::Port keys;
+        keys.id = "in:first";
+        keys.name = "Keyboard";
+        keys.input = true;
+        auto newcomer = keys;
+        newcomer.id = "in:second";
+        auto knownPorts = settings::Value::object();
+        knownPorts[keys.id] = {{"name", keys.name}, {"track", false}, {"mpe", true}};
+        check(settings.set("midi.ports", knownPorts, {}, refused) &&
+                  settings.set(settings::kNewMidiInputTrackKey, true, {}, refused),
+              "SC-52: enable Track for new inputs with one keyboard already configured");
+        MidiPortHost portHost([&settings] { return settings.get("midi.ports"); }, {keys, newcomer},
+                              [&](const settings::Value &ports) { return settings.set("midi.ports", ports, {}, refused); },
+                              [&settings] { return settings.get(settings::kNewMidiInputTrackKey).get<bool>(); });
+        const auto discovered = settings.get("midi.ports");
+        const auto enabled = [&] {
+            return std::ranges::any_of(portHost.ports(), [&](const auto &port) {
+                return port.id == newcomer.id && port.switches.track && !port.switches.mpe;
+            });
+        };
+        check(enabled() && discovered.contains(newcomer.id) && discovered.at(newcomer.id).at("track") == true &&
+                  discovered.at(keys.id) == knownPorts.at(keys.id),
+              "SC-52: the second keyboard takes Track from Settings without copying the first keyboard's switches");
+        check(settings.set(settings::kNewMidiInputTrackKey, false, {}, refused), "SC-52: change the new input default");
+        portHost.refresh();
+        check(enabled() && settings.get("midi.ports") == discovered,
+              "SC-52: changing the default leaves both connected keyboards alone");
+        check(settings.set("midi.ports", settings::Value::object(), {}, refused) &&
+                  settings.set(settings::kNewMidiInputTrackKey, savedTrackDefault, {}, refused),
+              "SC-52: restore MIDI port settings");
     }
     // The Settings window in Live's shape (ADR-0203 d11, Master Reference V.1).
     {

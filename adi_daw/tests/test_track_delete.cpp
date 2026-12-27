@@ -387,9 +387,7 @@ void instrumentClearsMidiTo() {
                 "INSERT INTO device_chains(id,track_id) VALUES(1,11);"
                 "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument'),"
                 "(2,'clap','test.fx','FX','effect')");
-        if (hardware)
-            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
-        else
+        if (!hardware)
             test::installMidiTrackOutputs(*store);
         const auto route = hardware
             ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
@@ -449,9 +447,7 @@ void instrumentMoveClearsMidiTo() {
                 "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument');"
                 "INSERT INTO device_chains(id,track_id) VALUES(2,13);"
                 "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(5,2,0,1,'Keys')");
-        if (hardware)
-            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
-        else
+        if (!hardware)
             test::installMidiTrackOutputs(*store);
         const auto routed = OpJournal(*store).commit(hardware
             ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
@@ -1019,5 +1015,180 @@ void libraryClipTransfer() {
           "SC-143: a linear clip lands in nanoseconds at the destination song's drop tick: " + timed.error);
 }
 
+// A track with one Arrangement clip and one clip in a Session slot. Slot rows keep their scene ids,
+// so they only mean something in their own song.
+void slotSource(Store &store, const std::filesystem::path &wav, bool launch) {
+    {
+        audio::WavWriter file(wav, 48000, 1, audio::WavFormat::Float32);
+        std::array<float, 9600> audioData{};
+        audioData.fill(.25f);
+        file.write(audioData.data(), 9600);
+    }
+    OpRequest mediaOp;
+    const auto captured = media::prepareImport(store, wav, 1, 1, mediaOp);
+    if (!captured.ok || !OpJournal(store).commit(mediaOp).ok)
+        throw std::runtime_error("Capture a sample for the slot source: " + captured.error);
+    store.db().exec(
+        "INSERT INTO media_files(id,hash_blake3,orig_name) VALUES(2,lower(hex(zeroblob(32))),'Slot.wav');"
+        "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Loops'),(9,'master','Main');"
+        "INSERT INTO scenes(id,ord,name) VALUES(7,0,'Verse'),(8,1,'Chorus');"
+        "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+        "(11,1,'audio','Placed',400,160),(12,1,'audio','Slotted',0,320);"
+        "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(11,1,0,960),(12,2,0,960);"
+        "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(12,320);"
+        "INSERT INTO clip_slots(track_id,scene_id,clip_id,has_stop) VALUES(1,7,12,1),(1,8,NULL,0);"
+        "INSERT INTO device_chains(id,track_id,name) VALUES(1,1,'Chain');"
+        "INSERT INTO devices(id,chain_id,name) VALUES(1,1,'Gain');"
+        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES"
+        "(1,'track',1,'volume'),(2,'track',1,'pan'),(3,'device',1,'gain');");
+    if (launch)
+        store.db().exec("INSERT INTO clip_launch(clip_id,launch_mode,follow_a,follow_a_scene_id) VALUES(12,1,9,8)");
+    // Volume carries an envelope of each clip, Pan only the slotted clip's, and the device only the song's.
+    const std::array<AutomationPoint, 1> points{{{12, 0.5, 0.f, 0, 0, 0, 1}}};
+    const auto stream = writeStream<AutomationPoint>(FourCC::Automation, points);
+    SQLite::Statement envelope(store.db(), "INSERT INTO automation_data(lane_id,clip_id,data) VALUES(?,?,?)");
+    for (const auto &[lane, clip] : {std::pair{1, 11}, {1, 12}, {2, 12}, {3, 0}}) {
+        envelope.bind(1, lane);
+        if (clip != 0)
+            envelope.bind(2, clip);
+        else
+            envelope.bind(2);
+        envelope.bind(3, stream.data(), static_cast<int>(stream.size()));
+        envelope.exec();
+        envelope.reset();
+    }
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+// Only the Arrangement clip and what belongs to it are on the new track, and no row points outside the song.
+bool onlyPlacedClip(SQLite::Database &db, std::int64_t track, std::int64_t position) {
+    const auto id = std::to_string(track);
+    SQLite::Statement violations(db, "PRAGMA foreign_key_check");
+    return db.execAndGet("SELECT count(*) FROM clips WHERE track_id=" + id).getInt() == 1 &&
+           db.execAndGet("SELECT count(*) FROM clips WHERE name='Placed' AND pos_ticks=" + std::to_string(position) +
+                         " AND track_id=" + id).getInt() == 1 &&
+           db.execAndGet("SELECT count(*) FROM clip_slots WHERE track_id=" + id).getInt() == 0 &&
+           !violations.executeStep();
+}
+void slotsStayInTheirSong() {
+    const auto attempt = [](const std::string &what, const auto &work) {
+        try {
+            work();
+        } catch (const std::exception &e) {
+            check(false, what + ": " + e.what());
+        }
+    };
+    for (const bool launch : {false, true}) {
+        test::TempDirectory folder("track_delete", "session-slots");
+        const std::string with = launch ? " (with launch settings)" : "";
+        StoreError error{};
+        const auto from = Store::create(folder.path() / "source.adi", error);
+        const auto noScenes = Store::create(folder.path() / "no-scenes.adi", error);
+        const auto sameScene = Store::create(folder.path() / "same-scene.adi", error);
+        if (!from || !noScenes || !sameScene)
+            throw std::runtime_error(toString(error));
+        slotSource(*from, folder.path() / "Placed.wav", launch);
+        for (auto *song : {noScenes.get(), sameScene.get()})
+            song->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Own'),(2,'audio','Empty'),(9,'master','Main');"
+                            "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(12,1,'audio','Mine',0,100)");
+        sameScene->db().exec("INSERT INTO scenes(id,ord,name) VALUES(7,0,'Unrelated');"
+                             "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,7,12)");
+        const auto source = digestProject(*from).text;
+        const auto undone = [](Store &song, const std::string &before) {
+            const auto after = digestProject(song).text;
+            return History(song).undo().ok && digestProject(song).text == before && History(song).redo().ok &&
+                   digestProject(song).text == after && History(song).undo().ok && digestProject(song).text == before;
+        };
+
+        for (auto *song : {noScenes.get(), sameScene.get()}) {
+            const auto into = (song == noScenes.get() ? " into a song without scenes" : " into a song with the same scene id") + with;
+            auto &db = song->db();
+            const auto before = digestProject(*song).text;
+            const auto slots = db.execAndGet("SELECT count(*) FROM clip_slots").getInt();
+            attempt("import a track" + into, [&] {
+                const auto item = library::capture(*from, 1, std::nullopt);
+                check(item.omittedSessionClips, "the person can be told that Session clips stay behind" + into);
+                const auto transfer = library::prepare(*song, item);
+                const auto result = library::commit(*song, transfer, Actor::User);
+                check(result.ok, "import a track" + into + ": " + result.error);
+                if (!result.ok)
+                    return;
+                const auto track = std::to_string(transfer.track);
+                check(onlyPlacedClip(db, transfer.track, 400) &&
+                          db.execAndGet("SELECT count(*) FROM clip_slots").getInt() == slots &&
+                          db.execAndGet("SELECT count(*) FROM clip_launch").getInt() == 0,
+                      "the Arrangement clip comes alone, never a slotted clip at position zero," + into);
+                check(db.execAndGet("SELECT count(*) FROM media_files").getInt() == 1 &&
+                          db.execAndGet("SELECT count(*) FROM clip_properties").getInt() == 0 &&
+                          db.execAndGet("SELECT count(*) FROM automation_data").getInt() == 2 &&
+                          db.execAndGet("SELECT count(*) FROM automation_lanes WHERE param_ref='volume' AND owner_id=" + track).getInt() == 1 &&
+                          db.execAndGet("SELECT count(*) FROM automation_lanes").getInt() == 2,
+                      "the slotted clip's sample, settings and envelopes stay out" + into);
+                check(undone(*song, before), "Undo of the track gives the song back exactly" + into);
+            });
+            for (const std::int64_t target : {0, 1, 2})
+                attempt("one clip on track " + std::to_string(target) + into, [&] {
+                    const auto item = library::capture(*from, 1, 11);
+                    check(!item.omittedSessionClips, "one clip on its own leaves nothing out to tell about");
+                    const auto transfer = library::prepare(*song, item, target, 960);
+                    const auto result = library::commit(*song, transfer, Actor::User);
+                    check(result.ok && db.execAndGet("SELECT count(*) FROM clips WHERE name='Placed' AND pos_ticks=960 AND track_id=" +
+                                                     std::to_string(transfer.track)).getInt() == 1 &&
+                              db.execAndGet("SELECT count(*) FROM clips").getInt() == 2 &&
+                              db.execAndGet("SELECT count(*) FROM clip_slots").getInt() == slots,
+                          "one Browser clip lands on track " + std::to_string(target) + into + ": " + result.error);
+                    check(result.ok && undone(*song, before), "Undo of the one clip gives the song back exactly" + into);
+                });
+        }
+
+        for (const bool single : {false, true})
+            attempt("save to the Browser" + with, [&] {
+                const auto file = folder.path() / "Library" / (single ? "Placed.clip.adi" : "Loops.adi");
+                std::filesystem::create_directories(file.parent_path());
+                const auto saved = library::save(library::capture(*from, 1, single ? std::optional<std::int64_t>(11) : std::nullopt), file);
+                check(saved.ok, "save to the Browser" + with + ": " + saved.error);
+                if (!saved.ok)
+                    return;
+                const auto copy = Store::open(file, error, true);
+                check(copy && onlyPlacedClip(copy->db(), copy->db().execAndGet("SELECT id FROM tracks WHERE name='Loops'").getInt64(),
+                                             single ? 0 : 400) &&
+                          copy->db().execAndGet("SELECT count(*) FROM clips").getInt() == 1 &&
+                          copy->db().execAndGet("SELECT count(*) FROM scenes").getInt() == 0 &&
+                          copy->db().execAndGet("SELECT count(*) FROM clip_launch").getInt() == 0,
+                      "the library file holds the Arrangement clip without Session rows" + with);
+            });
+
+        // Inside the song the clip can be copied or moved to a new track, and the slots stay where they are.
+        auto &db = from->db();
+        for (const bool copy : {true, false})
+            attempt((copy ? "copy" : "move") + std::string(" the Arrangement clip to a new track") + with, [&] {
+                auto drop = detail::copyTrackForClipDrop(db, 1, 11, copy, 0, 1);
+                std::vector<OpRequest> ops{op("track.create", {{"id", drop.id}, {"kind", "audio"}, {"contents", drop.contents}}),
+                                           op("clip.move", {{"id", drop.clip}, {"track", drop.id}, {"to", 960}})};
+                if (drop.moveEnvelopes)
+                    ops.push_back(*drop.moveEnvelopes);
+                const auto result = OpJournal(*from).commit(ops);
+                check(result.ok && onlyPlacedClip(db, drop.id, 960) &&
+                          db.execAndGet("SELECT count(*) FROM clips WHERE track_id=1").getInt() == (copy ? 2 : 1) &&
+                          db.execAndGet("SELECT count(*) FROM clip_slots WHERE track_id=1").getInt() == 2 &&
+                          db.execAndGet("SELECT count(*) FROM clip_launch").getInt() == (launch ? 1 : 0),
+                      (copy ? "copy" : "move") + std::string(" the Arrangement clip to a new track") + with + ": " + result.error);
+                check(result.ok && undone(*from, source), "Undo of the new track gives the song back exactly" + with);
+            });
+
+        attempt("duplicate the track" + with, [&] {
+            const auto contents = detail::copyTrackContents(db, detail::captureTrackForCopy(db, 1), 0, 1);
+            const auto id = std::to_string(contents.at("root").get<std::int64_t>());
+            const auto result = OpJournal(*from).commit(op("track.create", {{"id", contents.at("root")}, {"kind", "audio"}, {"contents", contents}}));
+            check(result.ok && db.execAndGet("SELECT count(*) FROM clip_slots s JOIN clips c ON c.id=s.clip_id "
+                                             "WHERE s.scene_id=7 AND c.id<>12 AND c.name='Slotted' AND c.track_id=s.track_id AND s.track_id=" + id).getInt() == 1 &&
+                      db.execAndGet("SELECT count(*) FROM clip_slots WHERE scene_id=8 AND clip_id IS NULL AND has_stop=0 AND track_id=" + id).getInt() == 1 &&
+                      db.execAndGet("SELECT count(*) FROM clip_launch WHERE follow_a_scene_id=8").getInt() == (launch ? 2 : 0) &&
+                      db.execAndGet("SELECT count(*) FROM clips WHERE track_id=" + id).getInt() == 2,
+                  "Duplicate Track in the same song keeps the slots" + with + ": " + result.error);
+            check(result.ok && undone(*from, source), "Undo of Duplicate Track gives the song back exactly" + with);
+        });
+        check(digestProject(*from).text == source, "the source song remains untouched" + with);
+    }
+}
+
+}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
