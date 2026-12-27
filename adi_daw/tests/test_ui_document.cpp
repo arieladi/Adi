@@ -13147,6 +13147,10 @@ void changedSampleStillSaves(const std::filesystem::path &dir) {
     }
     const auto [copySaved, copySaid] = save(dir / "Copy.adi", SaveKind::copy);
     check(copySaved && namesTheFile(copySaid), "SC-678: Save a Copy saves and names the changed sample");
+    const auto [siblingSaved, siblingSaid] = save(named.parent_path() / "Sibling.adi", SaveKind::copy);
+    check(siblingSaved && namesTheFile(siblingSaid), "SC-678: a copy beside the song names the changed sample");
+    const auto [renamed, renameSaid] = save(named.parent_path() / "Renamed.adi", SaveKind::as);
+    check(renamed && namesTheFile(renameSaid), "SC-678: Save As in the same folder names the changed sample");
     const auto other = dir / "Other" / "Other.adi";
     const auto [asSaved, asSaid] = save(other, SaveKind::as);
     check(asSaved && namesTheFile(asSaid), "SC-678: Save As saves and names the changed sample");
