@@ -307,6 +307,9 @@ public:
     [[nodiscard]] bool deviceActivatorAvailable(std::int64_t deviceId) const noexcept;
     [[nodiscard]] std::optional<bool> deviceActivatorPlaying(std::int64_t deviceId) const noexcept;
     bool overrideDeviceActivator(std::int64_t deviceId);
+    /// SC-302: live audition of an external plug-in's sidechain key signal (off in export).
+    bool setDeviceSidechainListen(std::int64_t deviceId, bool listen);
+    [[nodiscard]] bool deviceSidechainListen(std::int64_t deviceId) const noexcept;
 
     // Document-owner recording policy. Queue matching gate changes to each
     // recorder's producer separately; these methods never touch its SPSC ring.
@@ -1004,6 +1007,7 @@ private:
     rows::Model playbackModel_;
     std::map<std::int64_t, std::int64_t> auditionedTakeLanes_;
     std::set<std::int64_t> frozenGroupChildren_;
+    std::set<std::int64_t> sidechainListen_;
     struct FrozenMediaFile {
         std::string row;
         std::filesystem::path file;

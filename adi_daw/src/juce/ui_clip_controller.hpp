@@ -30,6 +30,8 @@ public:
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
     bool keyPressed(const juce::KeyPress&) override;
+    [[nodiscard]] bool hasSelectedBreakpoint() const noexcept;
+    bool deleteSelectedBreakpoint();
 private:
     // Hears every mouse-down in the application, also one that takes no keyboard focus.
     struct ClickElsewhere final : juce::MouseListener {

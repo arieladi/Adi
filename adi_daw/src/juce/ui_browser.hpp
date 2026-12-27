@@ -341,8 +341,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     int findLabel(std::string_view) const;
     // The list's rows for the label chosen and the search typed.
     void refill(int selectRow = -1, bool keepListPosition = false);
-    void refillRows();
-    void sortRows();
+    void refillRows(const LibraryQuery &query, std::size_t earlyCap = 0);
+    void sortRows(std::size_t flatCap = 0);
     void noteEmptySearch();
     // The rows are borrowed only while constructing a menu. Actions own the identity.
     void appendContextFavorites(juce::PopupMenu &, const Row &);
@@ -448,6 +448,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void filterRows();
     int filterHeight(int width, int height);
     bool hasTagFilters() const;
+    bool tagPanelOpen() const;
     static std::string memberKey(const Row &);
     int insertUserLabel(std::string key, juce::String title, std::set<std::string> members);
     void addUserLabel();

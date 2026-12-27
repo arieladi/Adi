@@ -479,6 +479,8 @@ class SampleEditor final : public juce::Component {
     bool keyPressed(const juce::KeyPress &) override;
     bool command(int id);
     bool canQuantize() const noexcept;
+    bool hasSelectedWarpMarker() const noexcept;
+    bool deleteWarpMarker();
     juce::PopupMenu warpContextMenu();
     bool chooseWarpContextItem(int);
     std::function<void(juce::Point<int>)> onWarpContextMenu;
@@ -520,7 +522,6 @@ class SampleEditor final : public juce::Component {
     bool markerRegionSelected_ = false;
     juce::Rectangle<int> warpMarkerArea() const noexcept;
     const WarpMarker *warpMarkerAt(int x) const noexcept;
-    bool deleteWarpMarker();
     std::shared_ptr<const std::vector<std::uint64_t>> transients();
     double setTempo() const noexcept;
     std::int64_t suggestedLoopBars(bool selection) const noexcept;

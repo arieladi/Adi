@@ -758,6 +758,8 @@ public:
     /// change when someone clicks bypass.
     void setBypassed(bool v) noexcept { bypassed_.store(v, std::memory_order_relaxed); }
     [[nodiscard]] bool bypassed() const noexcept override { return bypassed_.load(std::memory_order_relaxed); }
+    void setSidechainListen(bool v) noexcept { sidechainListen_.store(v, std::memory_order_relaxed); }
+    [[nodiscard]] bool sidechainListen() const noexcept { return sidechainListen_.load(std::memory_order_relaxed); }
 
     [[nodiscard]] DeviceInstance& instance() const noexcept { return *inst_; }
 
@@ -769,6 +771,7 @@ private:
     std::atomic<bool> offlineRender_{false};
     std::atomic<bool> always_{false};
     std::atomic<bool> bypassed_{false};
+    std::atomic<bool> sidechainListen_{false};
 };
 
 /// A device that must be DEACTIVATED to take a new layout, rate or sample
