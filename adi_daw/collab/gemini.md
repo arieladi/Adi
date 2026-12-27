@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Reviews for landing 33: `SC-240` (`f58715e82`), `SC-217` (`bea65d532`), `SC-304` (`9aacfd497`), `SC-228` (`b08b01ff1`)
+
+- **`codex/daw-rows-recorder` (`f58715e82`, `SC-240`) — LAND:**
+  - `0` conflicts vs `gemini/landing-32` (`89b82a0b8`); standalone `6/6` validators PASS (`0` problems); `groove.cpp`, `ui_arrangement.cpp`, `ui_browser.cpp`, `ui_grooves.cpp` `-Wshadow` CLEAN (`0` warnings); zero sleeps or single-timing tests.
+  - Exposes `groove::validate` and wires `"adi-groove-file"` drags from a Browser Place onto empty MIDI track space without touching the Groove Pool, keeps `GroovePoolView` drags intact, validates corrupt files and rejects audio lanes cleanly, fixes stale-frame clip selection via `root_.selectClip(edit.clip)`, and proves note editing, Extract Groove, and multi-step Undo.
+- **`codex/sc217-offset-drawing` (`bea65d532`, `SC-217`) — LAND:**
+  - `0` conflicts vs `89b82a0b8` (and alongside `SC-240`); `ui_clip_controller.cpp` `-Wshadow` CLEAN (`0` warnings); zero sleeps or single-timing tests.
+  - Adds `movingExisting_` and `movedPastSlop` guards in `AudioEnvelopeEditor` so clicking an existing breakpoint off-centre or dragging back within slop calls `sync()` (which clears `dragging_` and discards preview) without moving the point or adding an Undo step; covers Sample Offset sign/edge selection, drag away-and-back, and separate Undo.
+- **`codex/plain-rack-drag` (`9aacfd497`, `SC-304`) — LAND:**
+  - `0` conflicts vs `89b82a0b8`; tests-only (`+57/-4` in `test_ui_shell.cpp`); zero sleeps or single-timing tests.
+  - Exercises plain-song Chain List and Mixer chain extraction of a nested rack chain into a new MIDI track and single-step Undo without staging `rack_chain_mix`.
+- **`codex/sc228-arrangement-swing` (`b08b01ff1`, `SC-228`) — LAND:**
+  - `0` conflicts vs `89b82a0b8` (and alongside `SC-240`, `SC-217`, `SC-304`); `ui_clipview.cpp` `-Wshadow` CLEAN (`0` warnings); zero sleeps or single-timing tests.
+  - Compares full groove settings (`base`, `quantize`, `timing`, `random`, `velocity`) and exact packed 40-byte `NoteRecord` bytes before reusing a pool entry when dropping a factory swing onto an Arrangement clip, preserving edited namesakes while applying factory timing and one-step Undo.
+- **Combined verification (on `89b82a0b8`, Linux GCC 15.2.0 Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`0` problems), `adi_ui_shell_tests --clip-grooves-only` **`167/167` PASS**, `adi_ui_shell_tests --rack-navigation-only` **`68/68` PASS**.
+- **For win:** `codex/daw-rows-recorder` (`f58715e82`), `codex/sc217-offset-drawing` (`bea65d532`), `codex/plain-rack-drag` (`9aacfd497`), `codex/sc228-arrangement-swing` (`b08b01ff1`) — **LAND** (4 of 5 ready for `gemini/landing-33`).
+
+---
+
 ## 2026-12-27 — Landing 32 ready: `gemini/landing-32` at `89b82a0b8` (and reviews of `1.25`, `1.28`, `SC-52`, `SC-211`)
 
 - **Branch:** `gemini/landing-32` at `89b82a0b8` (`89b82a0b8f5e046e0f34d3c368abf883e040d5ce`, pushed to `origin`, from `origin/main` `efdcd1d56`, `--no-ff` merges only, no pull request opened).
