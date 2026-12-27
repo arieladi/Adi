@@ -4361,7 +4361,10 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     }
     repaint();
 }
-void SampleEditor::mouseUp(const juce::MouseEvent &) {
+void SampleEditor::mouseUp(const juce::MouseEvent &e) {
+    // Warp Selection needs the release point even when the last drag stopped short.
+    if (drag_ == Drag::SourceRange)
+        mouseDrag(e);
     const auto drag = std::exchange(drag_, Drag::None);
     const auto *clip = panel.details();
     if (!clip || clip->id != gestureClip_ || drag == Drag::SourceRange || preview_ == original_)
