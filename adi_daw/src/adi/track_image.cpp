@@ -182,7 +182,9 @@ public:
         for(const auto& value:values)bind(query,++index,value);
         while(query.executeStep())remove(name,record(query,inverseLimit_));
     }
-    void collect(const std::string& table, std::int64_t root, std::optional<std::int64_t> onlyClip = std::nullopt) {
+    // Without slots, clips in Session slots and all they own stay out: a slot's scene belongs to its song.
+    void collect(const std::string& table, std::int64_t root, std::optional<std::int64_t> onlyClip = std::nullopt,
+                 bool withoutSlots = false) {
         const auto row=current(db,catalog.get(table),Payload{{"id",root}},inverseLimit_);
         if(row.is_null())throw std::runtime_error("no matching root row in "+table);
         const auto first = pending.size();
@@ -196,6 +198,8 @@ public:
                         continue;
                     if (onlyClip && (foreign.child == "tracks" || foreign.child == "lanes" ||
                                      (foreign.child == "clips" && *onlyClip == 0)))
+                        continue;
+                    if ((onlyClip || withoutSlots) && (foreign.child == "clip_slots" || foreign.child == "clip_launch"))
                         continue;
                     if (!sourceRead && foreign.action != "CASCADE" && foreign.action != "SET NULL" &&
                         foreign.action != "SET DEFAULT")
@@ -215,8 +219,10 @@ public:
                         values.push_back(value);
                 }
                 if(null)continue;
-                if (sourceRead && foreign.child == "clips")
+                if ((sourceRead || withoutSlots) && foreign.child == "clips")
                     where += engine::excludeSlotClips(db, "clips.id");
+                if (withoutSlots && foreign.child == "automation_data")
+                    where += engine::excludeSlotClips(db, "automation_data.clip_id");
                 if (onlyClip && (foreign.child == "clips" || foreign.child == "automation_data")) {
                     where += foreign.child == "clips" ? " AND id=?" : " AND clip_id=?";
                     values.push_back(*onlyClip);
@@ -251,7 +257,8 @@ public:
                 matching("automation_lanes","owner_kind=? AND owner_id=? AND id IN "
                          "(SELECT lane_id FROM automation_data WHERE clip_id=?)",Payload::array({kind,id,*onlyClip}));
             else
-                matching("automation_lanes","owner_kind=? AND owner_id=?",Payload::array({kind,id}));
+                matching("automation_lanes","owner_kind=? AND owner_id=?"+(withoutSlots?lanesInUse():std::string{}),
+                         Payload::array({kind,id}));
             if(kind=="clip" && !sourceRead)
                 matching("extensions","scope_kind='clip' AND scope_id=? AND ns=? AND key=? AND criticality='advisory' "
                     "AND mime='application/json' AND min_reader=0",Payload::array({
@@ -265,6 +272,11 @@ public:
         return result;
     }
 private:
+  // Leaves out a lane that holds only envelopes of clips in slots.
+  std::string lanesInUse() const {
+      const std::string held = "EXISTS (SELECT 1 FROM automation_data AS held WHERE held.lane_id=automation_lanes.id";
+      return " AND (NOT " + held + ") OR " + held + engine::excludeSlotClips(db, "held.clip_id") + "))";
+  }
   void account(const Payload& row) {
       if (inverseLimit_ == 0) return;
       // Every distinct before row remains in the complete encoded inverse.
@@ -624,16 +636,19 @@ class TrackCopyImage {
     std::int64_t originalRoot_;
     bool foreignProject_;
 };
-} // namespace
-Payload captureLibraryRows(SQLite::Database &db, std::int64_t track, std::optional<std::int64_t> clip) {
+Payload captureCopyRows(SQLite::Database &db, std::int64_t track, std::optional<std::int64_t> clip, bool withoutSlots) {
     const Catalog catalog(db);
     Image image(db, catalog);
-    image.collect("tracks", track, clip);
+    image.collect("tracks", track, clip, withoutSlots);
     auto capture = image.encode(track);
     auto &rows = capture.at("rows");
     rows.erase(std::remove_if(rows.begin(), rows.end(), pitchExtractionRow), rows.end());
     capture["assets"] = pooledKeys(db, catalog, capture);
     return capture;
+}
+} // namespace
+Payload captureLibraryRows(SQLite::Database &db, std::int64_t track, std::optional<std::int64_t> clip) {
+    return captureCopyRows(db, track, clip, !clip);
 }
 ClipDropTrack cloneLibraryRows(SQLite::Database &db, const Payload &capture, std::optional<std::int64_t> clip,
                                std::int64_t index, std::int64_t retainedDeviceId, RowIds &ids) {
@@ -707,7 +722,7 @@ std::vector<Payload> takeLibraryDevices(SQLite::Database &db, Payload &rows) {
     return devices;
 }
 Payload captureTrackForCopy(SQLite::Database &db, std::int64_t root) {
-    return captureLibraryRows(db, root, std::nullopt);
+    return captureCopyRows(db, root, std::nullopt, false);
 }
 Payload copyTrackContents(SQLite::Database &db, const Payload &capture, std::int64_t parent, std::int64_t index,
                           std::int64_t retainedDeviceId, RowIds *ids) {
