@@ -1033,10 +1033,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 return notices;
             if (c.batch.advanced) {
                 // Each source alone: one that cannot be rendered is left out, by name, with its files.
+                const auto shown = shownTrackNames(root_->reader());
                 const auto files = exportPartsOn(c.batch).size() * exportFormatsOn(c.batch).size();
                 for (const auto id : c.batch.sources) {
                     const render::Source source{id, engine::OfflineTap::PostFader};
-                    const auto why = render::offlineAdmissionError(document_->session(), std::span(&source, 1));
+                    const auto why = render::offlineAdmissionError(document_->session(), std::span(&source, 1),
+                                                                   render::OfflineAdmission::Foreground, shown);
                     if (why.empty())
                         continue;
                     // The line left out by its own name, then why: a group or Main is left out for the track
@@ -1296,7 +1298,8 @@ class AdiApplication final : public juce::JUCEApplication,
         return sources;
     }
     std::string exportAdmissionError(const ExportChoices &c) {
-        auto error = render::offlineAdmissionError(document_->session(), exportSources(c));
+        auto error = render::offlineAdmissionError(document_->session(), exportSources(c),
+                                                   render::OfflineAdmission::Foreground, shownTrackNames(root_->reader()));
         if (error.empty() && !c.batch.advanced && c.tracks != ExportTracks::One && c.stemTracks.empty())
             return kExportNoAudioTracks;
         return error;
@@ -1511,6 +1514,7 @@ class AdiApplication final : public juce::JUCEApplication,
         control.stop = lease->stopToken();
         control.heavyJob = lease;
         control.pinnedProject = pinned;
+        control.shownNames = shownTrackNames(root_->reader());
         control.onHost = [host](std::function<void()> action) {
             host->invoke(std::move(action), [host] {
                 juce::MessageManager::callAsync([host] { (void)host->service(); });
