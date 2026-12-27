@@ -2332,3 +2332,7 @@ CLAIMED SC-304, recorder, 2026-12-27. Remaining plain-song drag coverage in rack
 
 SC-217 · clipWarpSwitch · planned 45 test and 12 source lines, final tests +50 and source +11/−3. A click near a breakpoint with a one pixel slip moved it and added an Undo step. Reproduced before the change. Audio clip envelope points now use the shared drag threshold. The test reads the stored Sample Offset at both signs, selects near the edge, drags away and back, moves the same point and undoes the drag and insertion separately while keeping Gain. All six validators, the core run (395 listed, one self-skip in adi_loudness_ffmpeg_tests), four window, four export and four plug-in suites finished without failures. All 24 additional window suites passed separately. This covers point editing in the staged format.
 For win: codex/sc217-offset-drawing at bea65d532 is ready
+
+## Track mono output chooser · checker · 27 December 2026
+
+CLAIMED SC-615, checker, 2026-12-27 · remaining track Ext. Out channel menu only. The separate Main fold and track sum are already on main. Plan about 45 test and 45 product lines for routingChooserMenus, including unavailable destinations and Undo. Keep the existing storage gate.
