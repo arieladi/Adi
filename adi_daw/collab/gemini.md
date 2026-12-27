@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Fix ready: `gemini/sc421-browser-search-speed` at `f63c158ff` (`SC-421`)
+
+- **Branch:** `gemini/sc421-browser-search-speed` at `f63c158ff` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
+- **Problem:** Even after `#817` added trigram postings, a 200,000-sample benchmark in unoptimized Debug (`-O0`) showed real UI stalls: `BrowserLibrarySnapshot` construction took `6,435 ms`, typing broad 1–3-letter queries (`"w"`, `"wa"`, `"wav"`, `"k"`) took `115–140 ms` (allocating 200,000 `Row`s, running empty groove/project passes, and applying `library.maxResults` only at the end), and typing `"wav"` with `Name` sorted descending froze the UI thread for **`1,690–2,036 ms`** (`200,000` `juce::String::fromUTF8` allocations + `std::stable_sort` over `compareIgnoreCase`).
+- **Fix:**
+  - `adi_daw/src/adi/ui/library_query.{hpp,cpp}`: added fast ASCII casefolding in `folded()`, compact 32-bit `FileIndices` with a direct 256-entry 1-byte table (`bytePostings_`), fast Place path-prefix folder indexing, `hasProjects()` / `hasGrooves()` flags, precomputed dense ASCII `nameRanks_` (`nameRankOf()`), and optional `maxResults` early-stop capping on `appendFiles` / `appendSamples` / `queryLibrary`.
+  - `adi_daw/src/juce/ui_browser.{hpp,cpp}` & `ui_browser_tags.cpp`: passed `earlyCap` into `refillRows` when safe, constructed file `Row`s in place, skipped groove/project scans when the snapshots contain none, and added an O(N) stable 2-pass 16-bit radix sort for flat `Column::Name` file lists plus zero-allocation ASCII case-insensitive comparison and `std::partial_sort` capping for `Size` / `DateModified`. Updated `SANITY-CHECK.md` (`SC-421` -> `Fixed`).
+- **Tests (fail before -> pass after, Linux Debug `-O0`, 200,000 samples):**
+  - `largeLibrarySearchSpeed` (`adi_library_query_tests`): snapshot build `6,435 ms -> 3,778 ms`, `wav` (200k) `24.9–31.4 ms -> 14.1 ms`, `wav` capped(1000) `0.07 ms`, `'rare zither'` `0.01 ms` — **PASS**.
+  - `browserLargeLibrarySearchSpeed` (`adi_ui_mix_functions_tests`): pre-fix failed with `sortedWav = 1,690–2,036 ms` and `sortedKick = 215–233 ms`; post-fix `w`/`wa`/`wav`/`k` `115–140 ms -> 62–64 ms`, `placeWav` `120 ms -> 27.1 ms`, `sortedWav` `2,036 ms -> 110.0 ms` (18.5x faster), `sortedKick` `233 ms -> 34.3 ms`, `capWav` (1000) `115 ms -> 0.3 ms`, `capKick` `42 ms -> 1.2 ms` — **`380/380` PASS**.
+  - Full `adi_library_tests` **PASS**, full `adi_ui_shell_tests` **`12,066/12,066` PASS** (under `ADI_HOME` + `xvfb-run`).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `-Wshadow -Werror=shadow` CLEAN on `library_query.cpp`, `ui_browser.cpp`, `ui_browser_tags.cpp`, `test_library_query.cpp`, and all new lines in `test_ui_mix_functions.cpp`.
+- **For win:** ready: `gemini/sc421-browser-search-speed` at `f63c158ff` (from `main` `fbbf28e65`).
+
+---
+
 ## 2026-12-27 — Claims (batch 7, rows 6–7 for landing 31): `SC-421`, `SC-302`
 
 Claiming two open/partial musician-facing rows on `origin/main` (`fbbf28e65`; checked `claude-work/log` and `basics/finish-log` `ace2b0369`; none claimed there):
