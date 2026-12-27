@@ -22795,6 +22795,18 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         const juce::Point<float> chance(xAt(5*beat),static_cast<float>(chanceLane.getY()+6));
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseUp(pressAt(ed,chance));
+        // Unconfirmed digits must not become the prefix of the next percentage.
+        const auto beforeChance = submitter.nextUndo()->txnId;
+        check(ed.keyPressed(key('8')) && ed.chanceReadout() == "8%" && ed.keyPressed(key(up)) &&
+              ed.chanceReadout() == "100%" && submitter.nextUndo()->txnId == beforeChance,
+              "SC-230: Up at the limit drops unfinished digits and adds no Undo step");
+        ed.select({2});
+        check(ed.keyPressed(key('3')) && ed.keyPressed(key(down,shift)) && note(2).probability == 9900 &&
+              ed.chanceReadout() == "99%", "SC-230: Shift+Down shows the fine change after typing");
+        check(ed.keyPressed(key('4')) && ed.keyPressed(key('2')) && ed.chanceReadout() == "42%",
+              "SC-230: typing after an arrow starts a fresh percentage");
+        ed.select({2});
+        check(ed.keyPressed(key(up,shift)) && note(2).probability == 10000, "SC-230: restore the upper limit");
         check(ed.selected() == Ids{2} && ed.keyPressed(key('4')) && ed.keyPressed(key('2')) && ed.chanceReadout() == "42%" &&
               note(2).probability == 10000 && ed.keyPressed(key(juce::KeyPress::returnKey)) && note(2).probability == 4200,
               "SC-230: type a percentage on a marker and commit on Enter");
