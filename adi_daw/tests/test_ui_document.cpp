@@ -10474,7 +10474,14 @@ void unannouncedPatchReachesExportAndFreeze(const std::filesystem::path &dir) {
         io.frames = 64;
         doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
         doc->mailbox().post(ui::TransportMailbox::Command::Play);
+        // Play is held at the playhead until the page reader has the first page, and until then there is
+        // nothing to prime. Run blocks as a device would until the song rolls, however busy the machine is.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         doc->process(io);
+        while (!doc->session().transport().playing() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            doc->process(io);
+        }
         if (auto *clips = doc->session().clips())
             (void)clips->prime(std::chrono::seconds(10));
         float steady = 0.0f;
@@ -10538,8 +10545,10 @@ void unannouncedPatchReachesExportAndFreeze(const std::filesystem::path &dir) {
 
     // 1. Export: mutate opaque patch 1 -> 6 silently (0.5 * 0.6 = 0.30f) with no callback.
     live->patch = 6;
-    check(live->stateEpoch() == 0 && std::abs(measurePlayback() - 0.30f) < 1e-3f,
-          "SC-09 export: silent patch 6 plays live at 0.30 without notifying the host");
+    const float livePatch6 = measurePlayback();
+    check(live->stateEpoch() == 0 && std::abs(livePatch6 - 0.30f) < 1e-3f,
+          ("SC-09 export: silent patch 6 plays live at 0.30 without notifying the host (amp=" +
+           std::to_string(livePatch6) + ")").c_str());
     const auto exported6 = runExport("sc09-captured-6", true);
     const float amp6 = measureWav(dir / "sc09-captured-6.wav");
     check(exported6.state == render::JobState::Completed && std::abs(amp6 - 0.30f) < 1e-3f,
@@ -13610,23 +13619,29 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
             block();
     }
     if (mixed) {
-        // Ensure the async audio WAV writer has flushed PCM frames to disk before the simulated crash
-        // (matching the synchronous MIDI journal write) so Windows parallel test load cannot exit at 0 bytes.
-        const auto wavDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        bool wavFlushed = false;
-        while (!wavFlushed && std::chrono::steady_clock::now() < wavDeadline) {
-            doc->tick(0);
+        // The audio writer runs on its own thread. Crash only once recorded frames are in the file: its header
+        // alone is longer than 44 bytes, and Windows may list an open file with an old size, so read the file.
+        const auto audioArrived = [&] {
             std::error_code ec;
-            for (const auto &entry : std::filesystem::recursive_directory_iterator(workFolder, ec)) {
-                if (ec) break;
-                if (entry.is_regular_file(ec) && entry.path().filename() == "take-0.wav" &&
-                    entry.file_size(ec) > 44) {
-                    wavFlushed = true;
-                    break;
-                }
+            for (std::filesystem::recursive_directory_iterator it(workFolder, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->path().filename() != "take-0.wav")
+                    continue;
+                std::ifstream in(it->path(), std::ios::binary);
+                const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const auto data = bytes.find("data", 12);
+                if (data != std::string::npos && bytes.size() >= data + 8 + 64 * 4)
+                    return true;
             }
-            if (!wavFlushed)
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return false;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!audioArrived()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "crashMidiTakeChild: no recorded audio reached the disk in 20 seconds\n");
+                std::_Exit(38);
+            }
+            doc->tick(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
     // Simulate an immediate process crash before Stop: no destructors, no stopRecording().
@@ -13692,8 +13707,10 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         const int expectedClips = mixed ? 2 : 1;
         const int clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         check(landed && landed->ok && clipsAfter == clipsBefore + expectedClips,
-              mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
-                    : "SC-680: MIDI recovery places the interrupted MIDI clip");
+              (std::string(mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
+                                 : "SC-680: MIDI recovery places the interrupted MIDI clip") +
+               " (" + std::to_string(clipsAfter - clipsBefore) + " new, " + (landed ? landed->message : "nothing landed") + ")")
+                  .c_str());
         // Verify MIDI clip contents: key 64 (released + pressure) + key 67 (held across crash) + CC 1 (+ key 72 for loop).
         std::int64_t midiClipId = 0;
         {
