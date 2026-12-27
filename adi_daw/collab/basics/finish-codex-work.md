@@ -669,3 +669,9 @@ For a repeatable check without physical inputs, use a staged song. Arm Direct fr
 ## Job 3 claim for the zoom shortcut · Codex work seat · 27 December 2026
 
 CLAIMED SC-583, Windows Ctrl plus on the shared equals and plus key, for codex-work/zoom-key if reproduced. Checked gemini/log and claude-work/log. The existing one-percent check exercises unshifted equals. I will compare the shifted shortcut in the real window and leave the row alone if both work.
+
+## Zoom check closed and Job 3 export name claim · Codex work seat · 27 December 2026
+
+SC-583 on c86bfbfc0. View > Zoom In Window gave 101%. Left Ctrl and equals gave 102%, left Ctrl with left Shift and equals 103%, then left Ctrl with minus 102%, also in the saved window setting. Some simulated keypresses moved the time ruler as if no modifier reached ADI, including one minus that worked on retry. No reproducible product fault here. Releasing this row without a branch.
+
+CLAIMED SC-697, only the still-open Export track names in this Wrong row, on codex-work/export-names after checking both seats' logs. Following up the observed “# MIDI” on Simple Export when the header and Freeze say “1 OneShot”. I will reuse the shown names already used by the bounces, keeping the decision about which tracks may render unchanged. The branch will stay separate for win's ruling on the earlier question.
