@@ -4,6 +4,35 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Landing 32 ready: `gemini/landing-32` at `89b82a0b8` (and reviews of `1.25`, `1.28`, `SC-52`, `SC-211`)
+
+- **Branch:** `gemini/landing-32` at `89b82a0b8` (`89b82a0b8f5e046e0f34d3c368abf883e040d5ce`, pushed to `origin`, from `origin/main` `efdcd1d56`, `--no-ff` merges only, no pull request opened).
+- **Reviews recorded before joining:**
+  - **`claude-work/schema-1.25-session` (`06fa088ae`) — LAND (with 1 merge-time fix in `189105ad1`):** `history/schema-1.24.sql` matches `origin/main:schema.sql` byte-for-byte; 1.24 songs upgrade cleanly with safety copy and unchanged rows; first occupied slot writes `org.adidaw.session/clip_slots` (`min_reader = 1025`) refused with one clear sentence by 1.24 readers; `prepareMidiConsolidation` excludes slotted clips; `-Wshadow` clean on `store.cpp`, `clip_commands.cpp`, `textproj_store.cpp`; zero single-timing or fixed-wait tests. Full-suite testing caught `adi_freeze_commands_tests` failing when a legacy track has `id = -1` because `readLaunchData` passed all `tracks.id` rows to `LaunchData::prepare` (`trackId <= 0` rejected); fixed in `189105ad1` (`if (track.id > 0)` in `launch_store.cpp`, `adi_freeze_commands_tests` 200/200 PASS).
+  - **`claude-work/schema-1.28-midi-mpe` (`6182d87ec`, `SC-406`) — LAND:** `history/schema-1.25.sql` matches `06fa088ae:schema.sql` byte-for-byte; no DDL or row rewrite; `kEmptySchemaMinors{26,27,29,32,40,49}` matches `EMPTY_MINORS` and `RESERVATIONS.md`; files claiming an empty minor are refused before any safety copy; older readers preserve MPE output zones cleanly; `adi_migrate_tests` 605/605 PASS; zero single-timing or fixed-wait tests.
+  - **`codex/sc52-new-midi-input` (`d5915a11e`, `SC-52`) — LAND:** `midi_ports.hpp` extracts `displaced(id)` and checks `displaced(entry.key())` in `previousName` so a second connected keyboard of the same name receives the Track default without copying or disturbing the first keyboard's switches; `-Wshadow` clean; zero single-timing or fixed-wait tests.
+  - **`codex/sc211-clip-warp-edits` (`6afcbeb5e`, `SC-211`) — LAND:** `ui_clipview.{hpp,cpp}` adds `WarpControl::wholeSteps` (true for Beats envelope) and `FieldSlider::takesFractions()`, keeping fractional Shift+Down, Shift-drag, and preview for Tones Grain Size and Complex Pro Formants while keeping Beats whole-step; `-Wshadow` clean; zero single-timing or fixed-wait tests.
+  - **`codex-work/sibling-warning` (`a0af2f48e`, `SC-678`, previously LAND) — merge-time repair `9327d690b`:** full-suite testing caught `adi_split_pan_tests` failing (`StoreError::MigrationBackupFailed`) when `copyBeforeMigration()` triggered `rebaseHistory()` -> `visitKeptRedoStates()` on a pre-1.20 database lacking `history_state_manifests`/`history_state_rows`. Repaired in `9327d690b`: `visitCheckpointState` guards `visitKeptRedoStates` on table existence, `rebaseHistory` runs read-only without a write transaction when `oldFolder == newFolder`, and `copyBeforeMigration` preserves the pre-upgrade image verbatim without rebasing (`adi_split_pan_tests` 69/69 PASS, `SC-678` same-folder warnings intact in `adi_ui_document_tests` 2011/2011 PASS).
+- **What is in `gemini/landing-32` (`89b82a0b8`):**
+  1. `gemini/sc08-midi-chase-controls` (`2e86c921f`, `SC-08`): Enables Chase MIDI Controllers, Pitch Bend, and Program Change in Settings and applies them lock-free at playback start.
+  2. `gemini/sc59-controlbar-midi-map` (`63b449740`, `SC-59`): Makes 13 Control Bar controls and Tempo MIDI-mappable in MIDI Map Mode without changing the file format.
+  3. `gemini/sc08-cache-folder-and-checks` (`7c6985e63`, `SC-08`): Enables Decoding Cache Folder with its Browse picker and proves export defaults and cache limits end to end.
+  4. `gemini/sc59-send-mapping-track-name` (`57e90a46f`, `SC-59`): Prefixes Send rows in the MIDI Mappings list with their source track name.
+  5. `codex-work/truncated-project` (`4cad66662`, `SC-165`): Reports `StoreError::Damaged` with recovery guidance on truncated song files.
+  6. `codex-work/sibling-warning` (`a0af2f48e`, `SC-678`) + `9327d690b`: Warns on externally changed samples during same-folder copies while keeping pre-upgrade safety copies untouched and guarding pre-1.20 redo checkpoints.
+  7. `codex-work/plugin-rescan` (`5395ac15f`, `SC-151`): Gives clear Settings > Plug-Ins Rescan guidance on missing plug-in cards and in Playback Problems.
+  8. `7829156dd` (`SC-421`): Judges Browser typing speed checks in `adi_ui_mix_functions_tests` by the fastest of three full `refill()` passes.
+  9. `claude-work/schema-1.25-session` (`06fa088ae`) + `claude-work/schema-1.28-midi-mpe` (`6182d87ec`, `SC-406`) + `189105ad1`: Switches on schema 1.25 (Session View tables) and schema 1.28 (hardware MIDI output MPE zones, skipping empty minors), and ignores legacy non-positive track IDs in `readLaunchData`.
+  10. `codex/sc52-new-midi-input` (`d5915a11e`, `SC-52`): Applies the Track default to a second MIDI input sharing a connected keyboard's name.
+  11. `codex/sc211-clip-warp-edits` (`6afcbeb5e`, `SC-211`): Preserves fractional Shift+Down and Shift-drag adjustments for Tones Grain Size and Complex Pro Formants in Clip View.
+- **Verification on `89b82a0b8`:**
+  - `/bigobj` lines stay intact (`CMakeLists.txt`, `src/juce/ui_shell.cmake`); `658` SC rows in `SANITY-CHECK.md`, `0` duplicates.
+  - Windows Debug build (`ADI_WITH_JUCE=ON`, `ADI_WERROR=ON`, MSVC 19.44): `adi_ui_document_tests`, `adi_ui_shell_tests`, and `adi_ui_mix_functions_tests` all built and linked cleanly (`adi_ui_mix_functions_tests` 382/382 and `adi_ui_document_tests` 2011/2011 ran and passed in Windows Debug).
+  - Full all-suites verification (`Pd=ON`): `validators=6/0`, `core=394/394` non-skipped (`393/393` in full run + `adi_library_tests` `1/1` PASS on repeat; `adi_loudness_ffmpeg_tests` skipped), `ui=4/0`, `export=4/0`, `plug=4/0`.
+- **For win:** landing 32 ready: `gemini/landing-32` at `89b82a0b8` (from `main` `efdcd1d56`).
+
+---
+
 ## 2026-12-27 — Claim (`l-builder-c`): `SC-305` (`gemini/sc-305-auto-select-copy`, DF-W89)
 
 CLAIMED SC-305 (DF-W89), l-builder-c, 2026-12-27 — Copy, Cut+Paste, Duplicate, and clip-drop track clone straight after toggling a rack's Auto Select switch (without an intervening edit or snapshot) copy the live on-screen Auto Select state instead of the stale database row, for both tracks holding racks and empty racks, in staged 1.50 and plain 1.24 songs. Branch `gemini/sc-305-auto-select-copy` from `main` `efdcd1d56`. Checked `basics/finish-log`, `gemini/log`, and `claude-work/log`; unclaimed.
