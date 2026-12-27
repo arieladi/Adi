@@ -264,6 +264,9 @@ void AppCommands::reload() {
     delayCompensation_ = flag(settings_, "audio.delayCompensation", true);
     envelopesLocked_ = !flag(settings_, "editing.automationFollowsClips", true);
     chaseMidiNotes_ = flag(settings_, "midi.chaseNotes", true);
+    chaseMidiControllers_ = flag(settings_, "midi.chaseControllers", true);
+    chaseMidiPitchBend_ = flag(settings_, "midi.chasePitchBend", true);
+    chaseMidiProgramChange_ = flag(settings_, "midi.chaseProgramChange", true);
     automationArmed_ = flag(settings_, settings::kAutomationArmedKey, true);
     wrapTab_ = flag(settings_, "lookfeel.wrapTabNavigation", true);
     arrowKeysMoveClips_ = flag(settings_, "editing.arrowKeysMoveClips", true);
@@ -1714,6 +1717,18 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.setTicked(notes.time.grid.fixed);
         }
     }
+    // SC-682 / SC-698: while the Sample Editor or Audio Envelope Editor has the keyboard, Edit > Delete
+    // acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
+    if (active_ != nullptr && active_->state().clipView && active_->clipView.audio() &&
+        !active_->mixViewPanel.stack.hasDeviceContext() && id == DeleteTrack) {
+        if (active_->clipView.sample.hasKeyboardFocus(true)) {
+            info.shortName = "Delete";
+            info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
+        } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
+            info.shortName = "Delete";
+            info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+        }
+    }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         info.setActive(false);
@@ -1878,7 +1893,7 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
         if (playbackProblems_.empty())
             return;
         if (onPlaybackProblems)
-            onPlaybackProblems(playbackProblems_);
+            onPlaybackProblems(playbackProblemMessages());
         else
             root_.showPlaybackProblems();
     };
@@ -1906,6 +1921,26 @@ void StatusBar::setAudioDeviceProblem(juce::String problem) {
     audioSettings.setTooltip(audioDeviceProblem_);
     resized();
     repaint();
+}
+std::vector<std::string> StatusBar::playbackProblemMessages() const {
+    // Keep the engine reasons intact for comparisons and item markers.
+    auto messages = playbackProblems_;
+    constexpr std::string_view tag = ": kept as a placeholder (ADR-0011): ";
+    for (auto &message : messages) {
+        const std::string_view text = message;
+        const auto pos = text.rfind(tag);
+        if (!text.starts_with("devices#") || pos == text.npos || !missingFromPluginScan(text.substr(pos + tag.size())))
+            continue;
+        const auto label = text.substr(0, pos);
+        const auto name = label.find(" (");
+        std::string plugin = "Plug-in";
+        if (name != label.npos && label.ends_with(')'))
+            plugin = label.substr(name + 2, label.size() - name - 3);
+        else
+            plugin += " " + std::string(label.substr(std::string_view("devices").size()));
+        message = plugin + " not found. " + kRescanPlugin;
+    }
+    return messages;
 }
 bool StatusBar::setPlaybackProblems(const std::vector<std::string> &problems) {
     if (playbackProblems_ == problems)
@@ -2395,7 +2430,7 @@ void AdiRootComponent::refreshPlaybackProblemList() {
         return;
     auto *list = static_cast<juce::TextEditor *>(playbackProblemsWindow_->getContentComponent());
     juce::StringArray reasons;
-    for (const auto &reason : status.playbackProblems_)
+    for (const auto &reason : status.playbackProblemMessages())
         reasons.add(juce::String(reason));
     list->setText(reasons.isEmpty() ? juce::String("No playback problems.") : reasons.joinIntoString("\n\n"), false);
 }
@@ -8734,11 +8769,16 @@ bool AdiRootComponent::command(int id) {
             clipView.sample.playFromInsert();
             return true;
         }
+        if (id == AppCommands::DeleteTrack)
+            return clipView.sample.deleteWarpMarker();
         if (clipView.sample.command(id))
             return true;
         if (id == AppCommands::Quantize)
             return fail("Warp the audio clip before quantizing it.");
     }
+    if (state_.clipView && clipView.audio() && clipView.envelopesShown() &&
+        clipView.audioEnvelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
+        return clipView.audioEnvelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
         return quantizeArrangement();
     if (id == AppCommands::QuantizeSettings) {

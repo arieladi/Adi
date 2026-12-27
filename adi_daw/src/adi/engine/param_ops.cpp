@@ -1161,17 +1161,22 @@ std::size_t ParamOps::Runtime::attachSession(Session& s) {
             if (pp.deviceId == e.deviceId) rec.paramIds.insert(pp.paramId);
         if (attachImpl(e.deviceId, *inst, &rec, &s)) ++added;
     }
-    // A new placeholder is only available after the Session realises a commit.
-    // Record that exact stored-only delivery before subsequent edits advance
-    // the Session. It will never refer to a live instance in another commit.
+    // A new device (live or placeholder) is only available after the Session realises its
+    // commit. Record its exact anchor (or stored-only mark) before subsequent edits advance
+    // the Session, so an immediate Undo before the next tick does not invalidate replay.
     for (auto& receipt : replay_->pending) {
         if (receipt.batch->sequence() != s.realisedAppliedSequence()) continue;
         for (const auto& target : receipt.batch->deviceTargets()) {
             auto& delivery = receipt.targets.at(target.deviceId);
             const auto* entry = s.entryFor(target.deviceId);
-            if (!delivery.anchor && entry && !entry->retired && entry->placeholder &&
-                Replay::matchesReference(entry, target))
-                delivery.storedOnly = true;
+            if (!delivery.anchor && entry && !entry->retired && Replay::matchesReference(entry, target)) {
+                if (entry->placeholder) {
+                    delivery.storedOnly = true;
+                } else if (device::DeviceInstance* inst = s.instanceFor(target.deviceId);
+                           inst != nullptr && isAttached(target.deviceId)) {
+                    delivery.anchor = inst;
+                }
+            }
         }
     }
     return added;

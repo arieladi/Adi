@@ -3,6 +3,7 @@
 
 #include "adi/device_presets.hpp"
 #include "adi/ui/library_listing.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -53,30 +54,49 @@ class BrowserLibrarySnapshot {
     [[nodiscard]] std::span<const Folder> folders(const std::string &volume) const noexcept;
     enum class FileFilter { All, Samples, Templates, Tunings };
     // A null volume searches all Places. A named volume includes its descendant files.
+    // maxResults == 0 returns all matches; a positive value stops once that many files are appended.
     void appendFiles(const LibraryQuery &, const std::string *volume, std::vector<const LibraryFile *> &results,
-                     FileFilter = FileFilter::All) const;
+                     FileFilter = FileFilter::All, std::size_t maxResults = 0) const;
     void appendSamples(const LibraryQuery &query, const std::string *volume,
-                       std::vector<const LibraryFile *> &results) const {
-        appendFiles(query, volume, results, FileFilter::Samples);
+                       std::vector<const LibraryFile *> &results, std::size_t maxResults = 0) const {
+        appendFiles(query, volume, results, FileFilter::Samples, maxResults);
+    }
+    [[nodiscard]] bool hasProjects() const noexcept { return hasProjects_; }
+    [[nodiscard]] bool hasGrooves() const noexcept { return hasGrooves_; }
+    // Precomputed case-insensitive name rank (dense [0, maxNameRank()]) when all names are ASCII.
+    [[nodiscard]] bool hasFastNameRanks() const noexcept { return !nameRanks_.empty(); }
+    [[nodiscard]] std::uint32_t maxNameRank() const noexcept { return maxNameRank_; }
+    [[nodiscard]] std::uint32_t nameRankOf(const LibraryFile *file) const noexcept {
+        const auto *base = listing_.files.data();
+        const auto count = listing_.files.size();
+        if (file == nullptr || nameRanks_.size() != count || file < base || file >= base + count)
+            return UINT32_MAX;
+        return nameRanks_[static_cast<std::size_t>(file - base)];
     }
     // The first matching file at this path, in listing order.
     [[nodiscard]] const LibraryFile *matchingFileAtPath(const std::filesystem::path &, const LibraryQuery &) const;
 
   private:
-    using FileIndices = std::vector<std::size_t>;
+    using FileIndices = std::vector<std::uint32_t>;
     struct PathEntry {
-        std::size_t hash, index;
+        std::size_t hash;
+        std::uint32_t index;
     };
     struct PlaceFiles {
         FileIndices ordered;
-        std::vector<bool> contains;
+        std::vector<std::uint8_t> contains;
         std::vector<Folder> folders;
     };
     LibraryListing listing_;
     std::vector<std::string> foldedNames_;
     std::vector<PathEntry> paths_;
+    std::array<FileIndices, 256> bytePostings_;
     std::unordered_map<std::uint32_t, FileIndices> postings_;
     std::unordered_map<std::string, PlaceFiles> places_;
+    std::vector<std::uint32_t> nameRanks_;
+    std::uint32_t maxNameRank_ = 0;
+    bool hasProjects_ = false;
+    bool hasGrooves_ = false;
 };
 
 struct LibraryQuerySources {
@@ -96,6 +116,6 @@ struct LibraryQueryResults {
 };
 
 // Run the same search for either surface. Reusing the result keeps the vectors' storage.
-void queryLibrary(const LibraryQuery &, const LibraryQuerySources &, LibraryQueryResults &);
+void queryLibrary(const LibraryQuery &, const LibraryQuerySources &, LibraryQueryResults &, std::size_t maxFiles = 0);
 } // namespace ui
 } // namespace adi

@@ -223,6 +223,9 @@ public:
     /// have run, before they commit, so a test can prove a failed create
     /// rolls back and leaves no file behind. One-shot; tests only.
     static void failNextCreateBeforeCommitForTest() noexcept;
+    /// Test seam: how the volume treats the safety copies this thread's opens
+    /// publish. Default hooks use the real volume again. Tests only.
+    static void setSafetyCopyVolumeForTest(const media::PublishHooks&);
 
     /// Open an existing project. Verifies `application_id` before trusting any
     /// table, and downgrades to read-only if the file's major schema is newer
@@ -234,7 +237,9 @@ public:
     /// last (ADR-0144, SPEC §11). If that fails the file is unchanged, `err` is
     /// `MigrationFailed` and nothing is returned. Opened read-only, the file is
     /// never written: each table it lacks is stood in for by an empty TEMP
-    /// table on this connection, so every reader sees "no rows".
+    /// table on this connection, so every reader sees "no rows". The same
+    /// read-only state is returned when the disk has no room for the safety copy
+    /// or the upgrade; `upgradeRefusal()` then says so.
     static std::unique_ptr<Store> open(const std::filesystem::path&, StoreError&,
                                        bool readOnly = false);
     /// The headless changeset writer must be the only holder of this project.
@@ -345,6 +350,9 @@ public:
     /// upgrade happened (ADR-0144).
     [[nodiscard]] std::optional<int> upgradedFromMinor() const { return upgradedFrom_; }
     [[nodiscard]] const std::filesystem::path& upgradeBackupPath() const { return upgradeBackup_; }
+    /// Why an older song opened read-only without its upgrade, in words for
+    /// the person; empty in every other case.
+    [[nodiscard]] const std::string& upgradeRefusal() const { return upgradeRefusal_; }
 
     [[nodiscard]] SQLite::Database& db() { return *db_; }
     [[nodiscard]] const SQLite::Database& db() const { return *db_; }
@@ -431,8 +439,15 @@ private:
                                                  bool readOnly, bool exclusive,
                                                  const media::FileIdentity* expectedPublished = nullptr);
     struct CopyState;
-    static std::filesystem::path copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
-                                                      const std::shared_ptr<media::ProjectFileLease>&);
+    struct SafetyCopy {
+        std::filesystem::path path;
+        std::optional<media::FileIdentity> identity;
+        bool sourceChanged = false; // the song at this path is no longer the one that was opened
+        void remove() noexcept;     // only the file this open published
+    };
+    /// Throws when no safety copy is left behind.
+    static void copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
+                                    const std::shared_ptr<media::ProjectFileLease>&, SafetyCopy&);
     friend class StoreFileSave;
     friend class ui::ProjectDocument;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
@@ -449,7 +464,7 @@ private:
         const std::shared_ptr<media::ProjectFileLease>&, int, StoreFileCollision, StoreSaveKind,
         const std::function<void(SQLite::Database&)>&, std::stop_token = {}, const StoreFileSave::Progress& = {},
         const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve,
-        bool verifyBackup = false, StoreFileSave::ReplacementRename = nullptr);
+        bool verifyBackup = false, StoreFileSave::ReplacementRename = nullptr, bool safetyCopy = false);
     StoreFileResult switchToCopy(const std::filesystem::path&, const CopyState&, gesture::detail::NavigationPermit&,
         std::unique_ptr<Store>& retired, const StoreFileSave* pending = nullptr);
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,
@@ -476,6 +491,7 @@ private:
     std::string clientId_;
     std::string clientLabel_;
     std::filesystem::path upgradeBackup_;
+    std::string upgradeRefusal_;
     std::optional<OpeningHistoryPoint> openingHistory_;
     std::atomic<bool> transportActive_{false};
     std::function<bool()> transportActiveCheck_;

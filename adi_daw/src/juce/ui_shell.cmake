@@ -40,6 +40,10 @@ add_executable(adi_ui_shared_analysis_tests tests/test_shared_analysis.cpp)
 target_link_libraries(adi_ui_shared_analysis_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_ui_shared_analysis_tests COMMAND adi_ui_shared_analysis_tests)
 add_executable(adi_ui_document_tests tests/test_ui_document.cpp)
+if(MSVC)
+    # Like project_document.cpp above: too many sections for a plain object file in Debug.
+    target_compile_options(adi_ui_document_tests PRIVATE /bigobj)
+endif()
 target_link_libraries(adi_ui_document_tests PRIVATE adi_settings adi_warnings)
 target_compile_definitions(adi_ui_document_tests PRIVATE ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"
     ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
@@ -163,6 +167,7 @@ if(ADI_WITH_JUCE)
     # the other platforms'.
     if (MSVC)
         target_link_options(adi_ui_shell_tests PRIVATE /STACK:8388608)
+        target_compile_options(adi_ui_shell_tests PRIVATE /bigobj)
     endif()
     # Apply our warning policy to our code, not JUCE's module translation units.
     set_source_files_properties(src/juce/ui_shell.cpp src/juce/ui_arrangement.cpp src/juce/ui_browser.cpp src/juce/ui_browser_tags.cpp src/juce/ui_grooves.cpp src/juce/ui_midi_map.cpp src/juce/ui_controlbar.cpp src/juce/ui_devices.cpp src/juce/ui_floating.cpp src/juce/ui_look.cpp src/juce/ui_controls.cpp src/juce/ui_mixer.cpp src/juce/ui_mixview.cpp src/juce/ui_mix_channels.cpp src/juce/ui_mix_meter.cpp src/juce/ui_mix_analysers.cpp src/juce/ui_mix_focus.cpp src/juce/ui_settings.cpp src/juce/ui_stack.cpp src/juce/ui_analysis.cpp src/juce/ui_channel_config.cpp src/juce/ui_history.cpp src/juce/ui_clipview.cpp src/juce/ui_clip_controller.cpp src/juce/ui_export.cpp src/juce/ui_export_advanced.cpp src/juce/app_audio_page.cpp src/juce/app_midi_ports.cpp tests/test_ui_shell.cpp PROPERTIES
@@ -181,6 +186,9 @@ if(ADI_WITH_JUCE)
     endif()
     juce_add_console_app(adi_ui_mix_functions_tests PRODUCT_NAME "adi_ui_mix_functions_tests")
     target_sources(adi_ui_mix_functions_tests PRIVATE tests/test_ui_mix_functions.cpp)
+    if (MSVC)
+        target_compile_options(adi_ui_mix_functions_tests PRIVATE /bigobj)
+    endif()
     target_link_libraries(adi_ui_mix_functions_tests PRIVATE adi_ui_shell juce::juce_audio_devices)
     set_source_files_properties(tests/test_ui_mix_functions.cpp PROPERTIES
         COMPILE_OPTIONS "$<TARGET_PROPERTY:adi_warnings,INTERFACE_COMPILE_OPTIONS>")

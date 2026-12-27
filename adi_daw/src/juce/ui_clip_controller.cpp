@@ -71,7 +71,17 @@ AudioEnvelopeEditor::~AudioEnvelopeEditor() {
 void AudioEnvelopeEditor::ClickElsewhere::mouseDown(const juce::MouseEvent& e) {
     // SC-698: a click anywhere but on the editor itself lets go of the chosen breakpoint, also a
     // click that takes no keyboard focus, such as one on the Clip View's title or clip switch.
+    // A click on the menu bar or its open popup menu keeps the choice so Edit > Delete can act on it.
     if(e.eventComponent==&editor || !editor.selected_)return;
+    if(e.eventComponent!=nullptr) {
+        if(dynamic_cast<const juce::MenuBarComponent*>(e.eventComponent)!=nullptr ||
+           e.eventComponent->findParentComponentOfClass<juce::MenuBarComponent>()!=nullptr)
+            return;
+        if(const auto* top=e.eventComponent->getTopLevelComponent();
+           top!=nullptr && top!=editor.getTopLevelComponent() && top->isCurrentlyModal() &&
+           dynamic_cast<const juce::TopLevelWindow*>(top)==nullptr)
+            return;
+    }
     editor.selected_.reset();
     editor.repaint();
 }
@@ -255,17 +265,23 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
     dragging_=false;
     commit();
 }
+bool AudioEnvelopeEditor::hasSelectedBreakpoint() const noexcept {
+    return selected_.has_value() && *selected_ < data_.points.size();
+}
+bool AudioEnvelopeEditor::deleteSelectedBreakpoint() {
+    if(!hasSelectedBreakpoint())return false;
+    data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+    selected_.reset();
+    return commit();
+}
 bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
     if(key==juce::KeyPress::escapeKey){selected_.reset();sync();return true;}
     // SC-682: Delete is the editor's while it has the keyboard, as in the Sample Editor. With no
     // breakpoint chosen it does nothing, and never deletes the open clip, whatever key it is on.
     // SC-698: with a breakpoint chosen, Delete removes it, also on a key the user gave to Delete.
     const bool erase=panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key)==AppCommands::DeleteTrack;
-    if(selected_ && (erase || key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey)){
-        data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
-        selected_.reset();
-        return commit();
-    }
+    if(hasSelectedBreakpoint() && (erase || key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey))
+        return deleteSelectedBreakpoint();
     return erase;
 }
 

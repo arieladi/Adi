@@ -220,6 +220,20 @@ bool MidiControllerProgram::changesOwnerAt(std::size_t index, std::int64_t sampl
         sample == std::numeric_limits<std::int64_t>::min() ? nullptr : intervalAt(lane, sample - 1);
     return (now ? now->span + 1 : 0) != (before ? before->span + 1 : 0);
 }
+bool MidiControllerProgram::startsAt(std::size_t index, std::int64_t sample) const noexcept {
+    if (!data_ || index >= data_->lanes.size())
+        return false;
+    const auto &lane = data_->lanes[index];
+    const auto *interval = intervalAt(lane, sample);
+    if (!interval)
+        return false;
+    if (changesOwnerAt(index, sample))
+        return true;
+    const auto &points = lane.spans[interval->span].points;
+    const auto found = std::lower_bound(points.begin(), points.end(), sample,
+                                        [](const Point &point, std::int64_t time) { return point.sample < time; });
+    return found != points.end() && found->sample == sample;
+}
 std::int64_t MidiControllerProgram::nextBoundary(std::int64_t at, std::int64_t end) const noexcept {
     if (!data_)
         return end;

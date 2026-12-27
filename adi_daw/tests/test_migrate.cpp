@@ -2118,6 +2118,178 @@ void testUpgradeSafety() {
     }
 }
 
+// --- when the safety copy or the upgrade has no room ----------------------------------
+
+/// How this thread's safety copies are published while it lives.
+struct SafetyCopyVolume {
+    explicit SafetyCopyVolume(const media::PublishHooks& hooks) { Store::setSafetyCopyVolumeForTest(hooks); }
+    ~SafetyCopyVolume() { Store::setSafetyCopyVolumeForTest({}); }
+    SafetyCopyVolume(const SafetyCopyVolume&) = delete;
+    SafetyCopyVolume& operator=(const SafetyCopyVolume&) = delete;
+};
+
+std::error_code noExclusiveRename(const fs::path&, const fs::path&) {
+    return std::make_error_code(std::errc::operation_not_supported);
+}
+const std::string kOccupant = "another program's file";
+std::error_code occupyThenRefuse(const fs::path&, const fs::path& target) {
+    std::ofstream(target, std::ios::binary) << kOccupant;
+    return std::make_error_code(std::errc::operation_not_supported);
+}
+std::error_code cannotFlush(const fs::path&) { return std::make_error_code(std::errc::operation_not_supported); }
+std::error_code flushFails(const fs::path&) { return std::make_error_code(std::errc::io_error); }
+
+/// A full disk under one folder: SQLite may add no page to a file there.
+struct FullDisk {
+    std::string folder;
+    bool roomForCopy = false; // only the upgrade itself runs out
+};
+FullDisk* activeFullDisk = nullptr;
+
+int limitPages(sqlite3* db, char**, const sqlite3_api_routines*) {
+    const auto* file = activeFullDisk ? sqlite3_db_filename(db, "main") : nullptr;
+    if (!file) return SQLITE_OK;
+    const std::string_view name(file);
+    if (name.find(activeFullDisk->folder) == std::string_view::npos ||
+        (activeFullDisk->roomForCopy && name.find(".adi-save-") != std::string_view::npos))
+        return SQLITE_OK;
+    return sqlite3_exec(db, "PRAGMA main.max_page_count=1", nullptr, nullptr, nullptr);
+}
+
+class ScopedFullDisk {
+public:
+    explicit ScopedFullDisk(FullDisk& disk) {
+        if (sqlite3_auto_extension(extension()) != SQLITE_OK)
+            throw std::runtime_error("could not install the full-disk test");
+        activeFullDisk = &disk;
+    }
+    ~ScopedFullDisk() {
+        sqlite3_cancel_auto_extension(extension());
+        activeFullDisk = nullptr;
+    }
+    ScopedFullDisk(const ScopedFullDisk&) = delete;
+    ScopedFullDisk& operator=(const ScopedFullDisk&) = delete;
+private:
+    using Extension = void (*)();
+    static Extension extension() { return reinterpret_cast<Extension>(limitPages); }
+};
+
+std::vector<std::string> namesIn(const fs::path& folder) {
+    std::vector<std::string> names;
+    for (const auto& entry : fs::directory_iterator(folder))
+        names.push_back(media::pathUtf8(entry.path().filename()));
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+/// The 1.24 song opens to look at, says what to do, is not touched, and Save
+/// As to another folder makes an editable, upgraded song of it.
+void checkOpensWithoutUpgrade(const fs::path& song, StoreError writerRefusal, const std::string& when) {
+    const auto bytes = readFile(song);
+    const auto names = namesIn(song.parent_path());
+    adi::test::TempDirectory elsewhere("migrate", "another-disk");
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        StoreError error{};
+        const auto opened = Store::open(song, error);
+        check(opened && error == StoreError::Ok && opened->readOnly(),
+              when + ": the song opens read-only (" + toString(error) + ")");
+        if (!opened) return;
+        check(opened->schemaMinor() == 24 && !opened->upgradedFromMinor() && opened->upgradeBackupPath().empty(),
+              when + ": it is not upgraded");
+        check(opened->db().execAndGet("SELECT count(*) FROM clips").getInt() == 5 &&
+                  opened->db().execAndGet("SELECT count(*) FROM scenes").getInt() == 0,
+              when + ": its music is there, and the tables it lacks read as empty");
+        check(opened->lastError().find("space") != std::string::npos &&
+                  opened->lastError().find("Save As") != std::string::npos,
+              when + ": the message names both ways out: " + opened->lastError());
+        check(!addRemark(*opened), when + ": an edit is refused");
+        if (attempt == 0) {
+            const auto saved = opened->saveAs(elsewhere.path() / "Saved.adi");
+            check(saved.ok && !opened->readOnly() && opened->schemaMinor() == kSchemaMinor &&
+                      opened->db().execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+                      opened->db().execAndGet("SELECT count(*) FROM clips").getInt() == 5,
+                  when + ": Save As on another disk gives an editable song: " + saved.error);
+            OpRequest rename;
+            rename.opType = "project.setName";
+            rename.payload = {{"name", "Kept by Save As"}};
+            check(OpJournal(*opened).commit(rename).ok, when + ": the saved song takes an edit");
+        }
+    }
+    check(namesIn(elsewhere.path()) == std::vector<std::string>{"Saved.adi"},
+          when + ": Save As leaves one file, for the song it came from is untouched");
+    StoreError writerError{};
+    const auto writer = Store::openForHeadlessApply(song, writerError);
+    check(!writer && writerError == writerRefusal, when + ": an exclusive writer is still refused");
+    check(readFile(song) == bytes && namesIn(song.parent_path()) == names,
+          when + ": repeated tries leave the song and its folder as they were");
+}
+
+void testSafetyCopyWithoutExclusiveRename() {
+    section("a volume without exclusive rename still takes the safety copy");
+    {
+        adi::test::TempDirectory temp("migrate", "no-exclusive-rename");
+        const auto song = buildSongAt24(temp.path(), "song.adi");
+        media::PublishHooks hooks;
+        hooks.rename = noExclusiveRename;
+        const SafetyCopyVolume volume(hooks);
+        StoreError error{};
+        const auto opened = Store::open(song, error);
+        check(opened && error == StoreError::Ok && !opened->readOnly() && opened->upgradedFromMinor() == 24,
+              std::string("the song is upgraded for writing (") + toString(error) + ")");
+        check(opened && fs::is_regular_file(opened->upgradeBackupPath()) &&
+                  userVersion(opened->upgradeBackupPath()) == 1024,
+              "the safety copy holds the original version");
+    }
+    adi::test::TempDirectory temp("migrate", "copy-name-taken");
+    const auto song = buildSongAt24(temp.path(), "song.adi");
+    const auto bytes = readFile(song);
+    media::PublishHooks hooks;
+    hooks.rename = occupyThenRefuse;
+    const SafetyCopyVolume volume(hooks);
+    StoreError error{};
+    const auto opened = Store::open(song, error);
+    check(opened && opened->readOnly() && readFile(song) == bytes, "a taken name stops the upgrade");
+    int kept = 0;
+    for (const auto& entry : fs::directory_iterator(temp.path()))
+        if (entry.path().filename() != song.filename()) kept += readFile(entry.path()) == kOccupant ? 1 : 100;
+    check(kept == 1, "the file that took the name is never overwritten");
+}
+
+void testSafetyCopyFlush() {
+    section("a safety copy whose flush is not confirmed");
+    for (const bool file : {false, true}) {
+        const std::string what = file ? "a volume that cannot flush files" : "a volume that cannot flush folders";
+        adi::test::TempDirectory temp("migrate", "cannot-flush");
+        const auto song = buildSongAt24(temp.path(), "song.adi");
+        media::PublishHooks hooks;
+        (file ? hooks.syncFile : hooks.syncDirectory) = cannotFlush;
+        const SafetyCopyVolume volume(hooks);
+        StoreError error{};
+        const auto opened = Store::open(song, error);
+        check(opened && !opened->readOnly() && opened->upgradedFromMinor() == 24 &&
+                  fs::is_regular_file(opened->upgradeBackupPath()),
+              what + " keeps its safety copy and the song is upgraded (" + toString(error) + ")");
+    }
+    adi::test::TempDirectory temp("migrate", "flush-fails");
+    const auto song = buildSongAt24(temp.path(), "song.adi");
+    media::PublishHooks hooks;
+    hooks.syncDirectory = flushFails;
+    const SafetyCopyVolume volume(hooks);
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a failed flush");
+}
+
+void testUpgradeOnAFullDisk() {
+    section("a full disk opens an older song read-only");
+    for (const bool roomForCopy : {false, true}) {
+        adi::test::TempDirectory temp("migrate", "full-disk");
+        const auto song = buildSongAt24(temp.path(), "song.adi");
+        FullDisk disk{media::pathUtf8(temp.path().filename()), roomForCopy};
+        const ScopedFullDisk full(disk);
+        checkOpensWithoutUpgrade(song, roomForCopy ? StoreError::MigrationFailed : StoreError::MigrationBackupFailed,
+                                 roomForCopy ? "a disk with room for the copy alone" : "a full disk");
+    }
+}
+
 int runAll() {
     std::printf("adi_migrate_tests -- ADR-0144, SPEC 11\n\n");
     testUpgradeEachMinor();
@@ -2149,6 +2321,9 @@ int runAll() {
     testFadeMigration();
     testFadeTablesInANewProject();
     testUpgradeSafety();
+    testSafetyCopyWithoutExclusiveRename();
+    testSafetyCopyFlush();
+    testUpgradeOnAFullDisk();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

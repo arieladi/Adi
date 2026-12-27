@@ -102,12 +102,18 @@ struct Active {
     std::array<std::size_t,expressionDimensions> expressionAt{};
 };
 struct ControlState {
-    double requestedValue = 0, confirmedValue = 0;
+    double requestedValue = 0, confirmedValue = 0, suppressedValue = 0;
     std::uint32_t serial = 0, confirmedSeq = 0;
     std::uint32_t retainedSerial=0;
     std::uint64_t retainedGeneration=0;
     bool requestedValid = false, pending = false, retry = false, held = false, releaseDesired = false,
-         confirmedKnown = false;
+         confirmedKnown = false, chaseSuppressed = false;
+};
+struct MidiChaseFlags {
+    std::atomic<bool> notes{true};
+    std::atomic<bool> controllers{true};
+    std::atomic<bool> pitchBend{true};
+    std::atomic<bool> programChange{true};
 };
 struct TrackState {
     std::array<ControlState, kControllerAddressCount> controls{};
@@ -128,6 +134,7 @@ struct TrackState {
     std::atomic<std::uint64_t> noteActivity{0};
 };
 struct Scheduled { std::int64_t time; std::size_t index; bool on; bool program = false; };
+struct ScheduledProgram { std::int64_t time = 0; MidiProgram program; };
 class Source final : public Node {
 public:
     Transport& transport;
@@ -140,7 +147,7 @@ public:
     // Built once on the owner; at most 128 bounded binary searches per swap.
     std::vector<std::size_t> byIdentity;
     std::vector<Scheduled> events;
-    std::vector<MidiProgram> programs;
+    std::vector<ScheduledProgram> programs;
     std::vector<ExpressionSample> expressionSamples;
     std::vector<MidiMonitorRange> monitorRanges;
     bool monitorInputOnly = false;
@@ -163,8 +170,8 @@ public:
             [](const LaunchMidiClip& clip, std::int64_t target) { return clip.id() < target; });
         return found != end && found->id() == id ? found : nullptr;
     }
-    // SC-232: Options > Chase MIDI Notes, shared by every source of the session.
-    std::shared_ptr<const std::atomic<bool>> chaseNotes;
+    // SC-232 / SC-08: MIDI chase switches, shared by every source of the session.
+    std::shared_ptr<const MidiChaseFlags> chaseFlags;
     bool retainsQueuedSourceEvents()const noexcept override{return true;}
     const Occurrence* replacement(const Active& active)const noexcept {
         if(!active.note.identity.note || byIdentity.empty())return nullptr;
@@ -266,6 +273,7 @@ public:
         c.serial = serial;
         c.requestedValue = value;
         c.requestedValid = true;
+        c.chaseSuppressed = false;
         c.pending = true;
         c.retry = false;
         if (managesRelease(address)) {
@@ -319,9 +327,12 @@ public:
             if (!controls)
                 return true;
             for (std::size_t i = 0; i < controls->size(); ++i) {
+                if (!controls->changesOwnerAt(i, time))
+                    continue;
                 const auto address = controls->address(i);
-                if (managesRelease(address) && controls->changesOwnerAt(i, time)) {
-                    auto &c = state->controls[address];
+                auto &c = state->controls[address];
+                c.chaseSuppressed = false;
+                if (managesRelease(address)) {
                     if (c.held || c.retry)
                         ok = control(out, frame, address, neutralValue(address), force) && ok;
                     c.requestedValid = false;
@@ -339,8 +350,40 @@ public:
     }
     void invalidateControls() noexcept {
         if (controls)
-            for (std::size_t i = 0; i < controls->size(); ++i)
-                state->controls[controls->address(i)].requestedValid = false;
+            for (std::size_t i = 0; i < controls->size(); ++i) {
+                auto &c = state->controls[controls->address(i)];
+                c.requestedValid = false;
+                c.chaseSuppressed = false;
+            }
+    }
+    void suppressChasedControls(std::int64_t time, bool chaseControllersOn, bool chasePitchOn) noexcept {
+        if (!controls)
+            return;
+        for (std::size_t i = 0; i < controls->size(); ++i) {
+            const auto address = controls->address(i);
+            if (address >= kWheelAddress ? chasePitchOn : chaseControllersOn)
+                continue;
+            double value = 0;
+            if (!controls->valueAt(i, time, value) || controls->startsAt(i, time))
+                continue;
+            auto &c = state->controls[address];
+            c.chaseSuppressed = true;
+            c.suppressedValue = value;
+            c.requestedValid = false;
+        }
+    }
+    bool chaseProgram(EventList &out, std::int32_t frame, std::int64_t time) noexcept {
+        if (programs.empty())
+            return true;
+        const auto *begin = programs.data();
+        const auto *end = begin + programs.size();
+        const auto *at = std::lower_bound(begin, end, time,
+                                          [](const ScheduledProgram &p, std::int64_t t) { return p.time < t; });
+        if (at != end && at->time == time)
+            return true;
+        if (at == begin)
+            return true;
+        return sendMidiProgram(out, frame, (at - 1)->program);
     }
     static std::int32_t controllerReserve(const EventList& out) noexcept {
         // Keep room for note-ons and all owned note-offs.
@@ -392,6 +435,11 @@ public:
                 continue;
             const auto address = controls->address(i);
             auto &c = state->controls[address];
+            if (c.chaseSuppressed) {
+                if (!controls->startsAt(i, time) && value == c.suppressedValue)
+                    continue;
+                c.chaseSuppressed = false;
+            }
             if (c.requestedValid && !c.retry && c.requestedValue == value)
                 continue;
             if (out.capacity() - out.size() <= reserve) {
@@ -403,7 +451,8 @@ public:
         }
         state->controlCursor = static_cast<std::uint16_t>((start + 1) % size);
     }
-    void chasePitchAtStart(EventList& out, std::int32_t frame, std::int64_t sample, bool regularChase) noexcept {
+    void chasePitchAtStart(EventList& out, std::int32_t frame, std::int64_t sample, bool regularChase,
+                           bool chasePitchOn, bool located) noexcept {
         const auto channels = std::exchange(pitchChase, std::uint16_t{0});
         if (!channels || !controls) return;
         const auto reserve = controllerReserve(out);
@@ -413,6 +462,8 @@ public:
             if (address < kWheelAddress) break;
             if (!(channels & (1u << controllerChannel(address))) || controls->changesOwnerAt(i, sample))
                 continue; // An owner change already performs its own release and chase.
+            if (located && !chasePitchOn && !controls->startsAt(i, sample))
+                continue;
             double value = 0;
             if (!controls->valueAt(i, sample, value)) continue;
             state->controls[address].requestedValid = false;
@@ -701,9 +752,12 @@ public:
         const bool newGeneration = state->generation != generation;
         const bool moved=!state->arrangement || state->revision!=transport.revision() || state->expected!=first;
         bool discontinuity=newGeneration || moved;
-        // SC-232: with Chase MIDI Notes off, a note begun before a start, a Locate or a loop wrap
-        // stays silent until its next start. A new graph alone still re-chases what it could not adopt.
-        const bool chaseNotesOn = !chaseNotes || chaseNotes->load(std::memory_order_relaxed);
+        // SC-232 / SC-08: with a chase switch off, material begun before a start, a Locate or a loop
+        // wrap stays silent until its next authored event. A new graph alone still re-chases.
+        const bool chaseNotesOn = !chaseFlags || chaseFlags->notes.load(std::memory_order_relaxed);
+        const bool chaseControllersOn = !chaseFlags || chaseFlags->controllers.load(std::memory_order_relaxed);
+        const bool chasePitchOn = !chaseFlags || chaseFlags->pitchBend.load(std::memory_order_relaxed);
+        const bool chaseProgramOn = !chaseFlags || chaseFlags->programChange.load(std::memory_order_relaxed);
         bool located = moved;
         bool controlsReset=false;
         bool controlChase=false;
@@ -747,7 +801,7 @@ public:
             if (a.used && ((a.releasing && !a.pending) || a.note.off <= first))
                 if (!stop(a, out, begin))
                     return false;
-        chasePitchAtStart(out, begin, first, controlChase);
+        chasePitchAtStart(out, begin, first, controlChase, chasePitchOn, located);
         for(auto& active:state->active)if(active.used && !active.sounding && active.retryOn && !active.releasing) {
             std::size_t owned=0;for(const auto& note:state->active)owned+=note.used?1u:0u;
             if(out.capacity()-out.size()<static_cast<std::int32_t>(owned)+3)return false;
@@ -774,7 +828,13 @@ public:
                 controlsReset=true;controlChase=true;
             }
             if (discontinuity) {
-                if(controlChase)evaluateControls(out, frame, time);
+                if (located && chaseProgramOn && !chaseProgram(out, frame, time))
+                    return false;
+                if (controlChase) {
+                    if (located && (!chaseControllersOn || !chasePitchOn))
+                        suppressChasedControls(time, chaseControllersOn, chasePitchOn);
+                    evaluateControls(out, frame, time);
+                }
                 if (chaseNotesOn || !located)
                     chase(out, frame, time);
             }
@@ -809,7 +869,7 @@ public:
                             active.occurrence == notes[it->index].start.noteId)
                             stop(active, out, at);
                 for (; it != eventEnd && it->time == due && it->program; ++it)
-                    if (!sendMidiProgram(out, at, programs[it->index]))
+                    if (!sendMidiProgram(out, at, programs[it->index].program))
                         return false;
                 if(due==controllerTime)evaluateControls(out,at,due);
                 for (; it != eventEnd && it->time == due; ++it)
@@ -925,14 +985,32 @@ struct MidiClipState {
     std::map<std::int64_t,OwnedTrack> tracks; // message thread only
     std::uint64_t generation=0,trackIdentity=0,controllerIdentity=0,routeIdentity=0;
     // SC-232: written on the message thread, read by every source on the audio thread.
-    std::shared_ptr<std::atomic<bool>> chaseNotes = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<MidiChaseFlags> chaseFlags = std::make_shared<MidiChaseFlags>();
 };
 std::shared_ptr<MidiClipState> makeMidiClipState(){return std::make_shared<MidiClipState>();}
 void setChaseMidiNotes(MidiClipState& state, bool on) noexcept {
-    state.chaseNotes->store(on, std::memory_order_relaxed);
+    state.chaseFlags->notes.store(on, std::memory_order_relaxed);
 }
 bool chaseMidiNotes(const MidiClipState& state) noexcept {
-    return state.chaseNotes->load(std::memory_order_relaxed);
+    return state.chaseFlags->notes.load(std::memory_order_relaxed);
+}
+void setChaseMidiControllers(MidiClipState& state, bool on) noexcept {
+    state.chaseFlags->controllers.store(on, std::memory_order_relaxed);
+}
+bool chaseMidiControllers(const MidiClipState& state) noexcept {
+    return state.chaseFlags->controllers.load(std::memory_order_relaxed);
+}
+void setChaseMidiPitchBend(MidiClipState& state, bool on) noexcept {
+    state.chaseFlags->pitchBend.store(on, std::memory_order_relaxed);
+}
+bool chaseMidiPitchBend(const MidiClipState& state) noexcept {
+    return state.chaseFlags->pitchBend.load(std::memory_order_relaxed);
+}
+void setChaseMidiProgramChange(MidiClipState& state, bool on) noexcept {
+    state.chaseFlags->programChange.store(on, std::memory_order_relaxed);
+}
+bool chaseMidiProgramChange(const MidiClipState& state) noexcept {
+    return state.chaseFlags->programChange.load(std::memory_order_relaxed);
 }
 struct MidiClips::Impl {
     std::map<std::int64_t,std::shared_ptr<Source>> tracks;
@@ -996,7 +1074,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
         // The realizer retains each source independently. A replacement graph
         // can share an unchanged track without keeping old changed tracks alive.
         source->owner = source;
-        source->chaseNotes = state->chaseNotes;
+        source->chaseFlags = state->chaseFlags;
         source->meterNotes = meterNotes;
         source->monitorInputOnly = monitorInputOnly;
         source->launchTrack = track.id;
@@ -1259,10 +1337,8 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                 auto& chance = source.notes[i].authored.chance;
                 if (chance.variation.playOne) chance.members = sizes.at({chance.variation.group,chance.iteration});
             }
-            if (clipEnd > clipStart && clip.midiProgram != MidiProgram{}) {
-                source.events.push_back({clipStart, source.programs.size(), false, true});
-                source.programs.push_back(clip.midiProgram);
-            }
+            if (clipEnd > clipStart && clip.midiProgram != MidiProgram{})
+                source.programs.push_back({clipStart, clip.midiProgram});
             if(unsupported)impl_->problems.push_back("clips#"+std::to_string(clip.id)+": ties not rendered; notes play independently");
             if(!expressionProblem.empty())impl_->problems.push_back("clips#"+std::to_string(clip.id)+": "+expressionProblem);
         } catch(const std::exception& e) {
@@ -1285,6 +1361,10 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                 (merged - 1)->end = std::max((merged - 1)->end, range.end);
         }
         ranges.erase(merged, ranges.end());
+        std::stable_sort(source->programs.begin(), source->programs.end(),
+                         [](const auto& a, const auto& b) { return a.time < b.time; });
+        for (std::size_t i = 0; i < source->programs.size(); ++i)
+            source->events.push_back({source->programs[i].time, i, false, true});
         std::stable_sort(source->notes.begin(),source->notes.end(),[](const auto& a,const auto& b){return a.on<b.on;});
         for(std::size_t i=0;i<source->notes.size();++i) {
             source->events.push_back({source->notes[i].on,i,true});source->events.push_back({source->notes[i].off,i,false});

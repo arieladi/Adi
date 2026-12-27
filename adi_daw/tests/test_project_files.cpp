@@ -1173,6 +1173,90 @@ void checkpointRelocation() {
     {SQLite::Transaction transaction(cached->db());history_detail::installCheckpoint(*cached,history_detail::readCheckpointContent(copy->db(),copiedHash));transaction.commit();}
     check(resolves(*cached) && digestProject(*cached).text==digestProject(*replay).text,"content-addressed checkpoint and compatibility image relocate identically");
 }
+void networkMediaBesideTheSong() {
+    // A save into the song's own folder moves nothing, so a file named on a network drive cannot stop it.
+    const std::string unc="//nas.invalid/samples/pad.wav";
+    const auto savedOk=[](const StoreFileResult& result,const char* name){
+        check(result.ok,name);if(!result.ok)std::printf("  %s\n",result.error.c_str());
+        return result.ok;
+    };
+    const auto rowOnNetwork=[&](Store& s){
+        SQLite::Statement row(s.db(),"UPDATE media_files SET rel_path=NULL,abs_path_hint=? WHERE id=10");
+        row.bind(1,unc);row.exec();
+    };
+    const auto importOnNetwork=[&](Store& s){
+        std::vector<std::byte> encoded;
+        {
+            SQLite::Statement op(s.db(),"SELECT payload FROM ops WHERE op_type='media.import'");
+            if(!op.executeStep())throw std::runtime_error("network import fixture");
+            const auto bytes=op.getColumn(0);std::string error;
+            auto captured=decodeFromLog({static_cast<const std::byte*>(bytes.getBlob()),static_cast<std::size_t>(bytes.getBytes())},error);
+            if(!captured)throw std::runtime_error(error);
+            captured->at("row")["rel_path"]=nullptr;captured->at("row")["abs_path_hint"]=unc;
+            encoded=encodePayload(*captured);
+        }
+        SQLite::Statement write(s.db(),"UPDATE ops SET payload=? WHERE op_type='media.import'");
+        write.bind(1,encoded.data(),static_cast<int>(encoded.size()));write.exec();
+    };
+    const auto hint=[](Store& s,int id){
+        return s.db().execAndGet("SELECT abs_path_hint FROM media_files WHERE id="+std::to_string(id)).getString();
+    };
+    StoreError error{};
+    {
+        Fixture f;rowOnNetwork(*f.store);
+        const auto outside=f.temp.path()/"outside.wav";
+        std::ofstream(outside,std::ios::binary)<<"changed by another program";
+        SQLite::Statement other(f.store->db(),"INSERT INTO media_files(id,hash_blake3,orig_name,abs_path_hint) VALUES(11,?,'outside.wav',?)");
+        other.bind(1,std::string(64,'0'));other.bind(2,media::pathUtf8(outside));other.exec();
+        const auto shared=f.folder/"Shared.adi";
+        const auto result=f.store->saveCopy(shared);
+        savedOk(result,"Save a Copy beside a song whose media row names a network file");
+        check(result.warning.find("outside.wav")!=std::string::npos,"the same pass still names a changed file");
+        const auto kept=Store::open(shared,error,true);
+        check(kept && hint(*kept,10)==unc && hint(*kept,11)==media::pathUtf8(outside),"the copy keeps both paths verbatim");
+        check(!f.store->saveCopy(f.target("network-row")).ok,"a copy into another folder still refuses the network row");
+#if defined(_WIN32)
+        savedOk(f.store->saveCopy(f.temp.path()/"ORIGINAL"/"Spelled.adi"),"another spelling of the folder is the same folder");
+#endif
+        other.reset();
+    }
+    {
+        Fixture f;rowOnNetwork(*f.store);
+        savedOk(f.store->saveAs(f.folder/"Renamed.adi"),"Save As beside a song whose media row names a network file");
+        check(f.store->path()==f.folder/"Renamed.adi" && hint(*f.store,10)==unc,"Save As switches and keeps the path verbatim");
+    }
+    {
+        Fixture f;importOnNetwork(*f.store);const auto history=historyBytes(*f.store);
+        const auto target=f.folder/"With Undo.adi";
+        savedOk(f.store->saveCopy(target,StoreFileCollision::Fail,StoreCopyPolicy::shareWithUndo),
+                "Save a Copy beside a song whose old import names a network file");
+        const auto copy=Store::open(target,error,true);
+        check(copy && historyBytes(*copy)==history,"the copied Undo history keeps its paths verbatim");
+        check(!f.store->saveCopy(f.target("network-op"),StoreFileCollision::Fail,StoreCopyPolicy::shareWithUndo).ok,
+              "a copy into another folder still refuses the network import");
+        savedOk(f.store->saveAs(f.folder/"Renamed.adi"),"Save As beside a song whose old import names a network file");
+        check(historyBytes(*f.store)==history,"Save As keeps the old import verbatim");
+    }
+    {
+        Fixture f;rowOnNetwork(*f.store);importOnNetwork(*f.store);
+        UndoRetentionPolicy policy;policy.maxTransactions=2;
+        check(History(*f.store).setUndoRetentionPolicy(policy).ok,"network undo state policy");
+        for(const char* name:{"A","B","C"}) {
+            OpRequest edit;edit.opType="project.setName";edit.payload={{"name",name}};
+            if(!OpJournal(*f.store).commit(edit).ok)throw std::runtime_error("network undo state edit");
+        }
+        const auto hash=f.store->db().execAndGet("SELECT state_hash FROM history_checkpoint_content WHERE id=1").getString();
+        check(history_detail::readCheckpointContent(f.store->db(),hash).dump().find(unc)!=std::string::npos,
+              "the stored undo state names the network file");
+        const auto target=f.folder/"Compacted.adi";
+        savedOk(f.store->saveCopy(target,StoreFileCollision::Fail,StoreCopyPolicy::shareWithUndo),
+                "Save a Copy beside a song whose stored undo state names a network file");
+        const auto copy=Store::open(target,error,true);
+        check(copy && copy->db().execAndGet("SELECT state_hash FROM history_checkpoint_content WHERE id=1").getString()==hash,
+              "the copied undo state is unchanged");
+        savedOk(f.store->saveAs(f.folder/"Renamed.adi"),"Save As beside a song whose stored undo state names a network file");
+    }
+}
 void unknownMajorAndReaders() {
     Fixture f;f.store->db().exec("PRAGMA busy_timeout=0");
     {
@@ -1410,6 +1494,7 @@ int main(int argc, char** argv) {
             pendingRedoCopy();
             symlinkedDestination();
             checkpointRelocation();
+            networkMediaBesideTheSong();
             unknownMajorAndReaders();
             failedFirstSaveRollsBackPublishedMedia();
             stagedFileSaves();
