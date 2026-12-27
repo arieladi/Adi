@@ -5285,6 +5285,13 @@ class AdiApplication final : public juce::JUCEApplication,
                           std::ranges::any_of(exportPage_->refusals(), monitoring) &&
                           monitoring(exportAdmissionError(exportPage_->choices())),
                       "SC-691: an audio track armed only with the button greys Export, monitoring live input");
+                const auto header = shownTrackName(root_->reader(), audio);
+                const auto namedInput = [&](const std::string &line) {
+                    return line.find(header + " monitors live audio input.") != std::string::npos;
+                };
+                check(!header.empty() && header != "# Audio" && exportPage_ &&
+                          std::ranges::any_of(exportPage_->refusals(), namedInput),
+                      "SC-697: Simple Export names the monitored track as its header shows it");
                 if (exportPage_) {
                     // The advanced side leaves the track out by its name, for the same reason.
                     exportPage_->setAdvanced(true);
@@ -5300,6 +5307,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     });
                     check(advanced.batch.advanced && advanced.batch.leftOut == std::vector<std::int64_t>{audio} && leftOut,
                           "SC-691: the advanced side leaves out the track armed only with the button");
+                    check(std::ranges::any_of(exportPage_->notes(), namedInput),
+                          "SC-697: Advanced Export names the monitored track in the reason for leaving it out");
                     exportPage_->setAdvanced(false);
                 }
                 const bool buttonOff = root_->armTrack(audio, false) && document_->synchronise();
