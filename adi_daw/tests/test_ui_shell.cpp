@@ -21813,7 +21813,29 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                       engine::readClipDetails(*store, 11).clip.has_value(),
                   "SC-243: Backspace resets focused Steps and leaves the clip intact");
             if (head() != before) return;
+            const auto sixteenths = panel.details()->notes.size();
+            const auto resetDivision = [&](int item, int code) {
+                tools->division.setSelectedId(item, juce::sendNotificationSync);
+                tools->division.grabKeyboardFocus();
+                const bool ready = tools->division.hasKeyboardFocus(true) && tools->division.getSelectedId() == item;
+                return ready && peer && peer->handleKeyPress(juce::KeyPress(code)) &&
+                       tools->division.getText() == "1/16" && head() == before;
+            };
+            check(resetDivision(5, juce::KeyPress::deleteKey) && commands.euclidean.division == 16 &&
+                      tools->image() && tools->image()->notes.size() == sixteenths &&
+                      tools->rotation[0].getValue() == 1. && engine::readClipDetails(*store, 11).clip->notes.size() == 3,
+                  "SC-243: Delete resets Division and refreshes the Euclidean preview without editing the clip");
+            if (head() != before) return;
+            tools->automatic.onClick();
+            check(resetDivision(13, juce::KeyPress::backspaceKey) && !tools->image() && commands.euclidean.division == 16,
+                  "SC-243: Backspace resets a triplet Division with Auto Apply off");
+            if (head() != before) return;
+            tools->automatic.onClick();
             tools->cancel();
+            click(panel.tabBox(3));
+            check(resetDivision(1, juce::KeyPress::deleteKey) && !tools->image() && commands.velocityShaper.division == 16,
+                  "SC-243: Delete resets Velocity Shaper Division from Grid without editing the clip");
+            if (head() != before) return;
         }
         panel.setToolsTab(0);
     }
