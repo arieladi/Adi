@@ -4,6 +4,9 @@ target_sources(adi_core PRIVATE src/adi/ui/analysis_comparison.cpp)
 if(MSVC)
     # The document's Debug template instantiations exceed the COFF section limit.
     set_property(SOURCE src/adi/ui/project_document.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+    # So do the largest window tests: each check is its own section in Debug.
+    set_property(SOURCE tests/test_ui_document.cpp tests/test_ui_shell.cpp tests/test_ui_mix_functions.cpp
+        APPEND PROPERTY COMPILE_OPTIONS /bigobj)
 endif()
 add_executable(adi_ui_analysis_comparison_tests tests/test_analysis_comparison.cpp)
 target_link_libraries(adi_ui_analysis_comparison_tests PRIVATE adi_core adi_warnings)
