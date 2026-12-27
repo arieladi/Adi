@@ -2442,3 +2442,7 @@ For win: codex/sc210-waveform-release at e3b2b8b17 is ready against landing 33. 
 ## Note variation markers · Codex Pro inspector · 2026-12-28
 
 CLAIMED SC-230, inspector, 2026-12-28 · follow-up to the landed note lanes. Check Chance and velocity deviation when the release moves past the last drag event, a click without movement and Undo. Live 12 sections 10.5.12 and 10.5.13. Plan 12 test lines and 4 source lines. No format change.
+
+## MIDI clip envelope Delete and Escape · q-builder · 2026-12-28
+
+CLAIMED SC-226, q-builder, 2026-12-28 · follow-up to `clipControllerEnvelopes`. While the MIDI Clip Controller Editor (`ClipControllerEditor`) has keyboard focus, route `Edit > Delete` and any remapped Delete key to the selected controller breakpoint (disabled and leaving the clip/track untouched when none is selected, matching `AudioEnvelopeEditor`), and clear breakpoint selection on `Escape`. Plan about 25 source lines (`ui_clip_controller`, `ui_shell`) and 45 test lines. No format change.
