@@ -140,6 +140,7 @@ struct ProjectDocument::MidiRecording {
     std::string recoveryId, recoveryProjectUuid;
     std::shared_ptr<media::ProjectFileLease> recoveryOwnership;
     bool ownsRecoveryDir = false, recoveredTake = false, hasDurableEvents = false;
+    bool recoveredWithoutAudio = false;
     std::int64_t journaledEnd = -1;
     std::vector<engine::recording_recovery::MidiJournalRecord> pendingJournal;
 
@@ -459,6 +460,7 @@ struct ProjectDocument::MidiRecording {
         midi->recoveryOwnership = recovered.ownership;
         midi->ownsRecoveryDir = recovered.ownership != nullptr;
         midi->recoveredTake = true;
+        midi->recoveredWithoutAudio = recovered.audioMissing;
         midi->state = engine::MidiCaptureState::Complete;
         using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
         const auto heldKey = [](std::size_t p, std::size_t idx) noexcept -> std::uint64_t {
@@ -6778,6 +6780,8 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
                                     : "Recovered the interrupted MIDI recording.")
             : recordedTakeMessage(edit.midiLandings.size(), audioProblem,
                                   midiRecordingFailure(midi.state), false, true, audioLocation);
+        if (midi.recoveredWithoutAudio)
+            outcome.message += " None of its audio could be recovered.";
         const auto committed = ops_.commitPrepared(edit.requests, [&](Store &store, Actor actor) {
             return recording::commit(store, edit, actor);
         });

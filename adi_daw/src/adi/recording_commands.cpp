@@ -4,6 +4,7 @@
 #include "adi/engine/audio_memory.hpp"
 #include "adi/audio/decode.hpp"
 #include "adi/engine/recording_recovery_plan.hpp"
+#include "adi/engine/recording_recovery_wave.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
@@ -1067,7 +1068,7 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
                     throw std::runtime_error("recording track "+std::to_string(mt.trackId)+" no longer accepts a take");
             }
         }
-        const bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
+        bool hasAudioStart = !owned.plan.targets.empty() && fs::exists(ownedDirectory / "start.json");
         std::optional<RecoveredMidi> midiRecovered;
         if(owned.plan.midi) {
             auto journal = engine::recording_recovery::readMidiJournal(ownedDirectory, owned.plan.recordingId);
@@ -1077,13 +1078,26 @@ RecoveryTake prepareInterrupted(Store& store,const fs::path& recordingRoot,const
             });
             if(hasEvents) {
                 midiRecovered = RecoveredMidi{*owned.plan.midi, std::move(journal), owned.plan.recordingId,
-                                              owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}};
+                                              owned.plan.projectUuid, ownedDirectory, owned.plan.sampleRate, {}, false};
             }
+        }
+        // A crash before the first audio block reached the disk leaves only empty files. The launch
+        // list offers that take for its MIDI, so the MIDI comes back alone. A take in which any
+        // file holds audio keeps the rule below: nothing on disk is given up.
+        if(hasAudioStart && midiRecovered) {
+            bool anyAudio=false;
+            for(std::size_t i=0;i<owned.plan.targets.size() && !anyAudio;++i) {
+                const auto channels=static_cast<std::uint16_t>(owned.plan.targets[i].channels.size());
+                anyAudio=engine::recording_recovery::inspectWave(ownedDirectory/("take-"+std::to_string(i)+".wav"),
+                    owned.plan.identities.at(i),{owned.plan.sampleRate,channels,owned.plan.format}).frames!=0;
+            }
+            hasAudioStart=anyAudio;
         }
         if(hasAudioStart) {
             result.capture=engine::AudioRecordingResult::fromInterrupted(std::move(owned),ownedDirectory,source,stop);
             result.midi=std::move(midiRecovered);
         } else if(midiRecovered) {
+            midiRecovered->audioMissing = !owned.plan.targets.empty();
             midiRecovered->ownership = std::move(owned.ownership);
             result.midi = std::move(midiRecovered);
         } else {

@@ -13662,7 +13662,8 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         }
         return std::nullopt;
     };
-    const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail) {
+    const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
+                             bool emptyAudio = false) {
         std::string error;
         const auto project = dir / (std::string(slug) + ".adi");
         const auto workFolder = dir / (std::string(slug) + "-work");
@@ -13686,6 +13687,25 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
                 }
             }
         }
+        if (emptyAudio) {
+            // As if the crash came before the first audio block was written: only the file's header is there.
+            bool emptied = false;
+            for (const auto &entry : fs::recursive_directory_iterator(workFolder)) {
+                if (entry.path().filename() != "take-0.wav")
+                    continue;
+                std::string bytes;
+                {
+                    std::ifstream in(entry.path(), std::ios::binary);
+                    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                const auto data = bytes.find("data", 12);
+                if (data != std::string::npos) {
+                    fs::resize_file(entry.path(), data + 8);
+                    emptied = true;
+                }
+            }
+            check(emptied, "SC-680: the interrupted take's audio file is cut back to its header");
+        }
         const auto found = findTakeIn(workFolder);
         const bool hasTrack2 = found && std::ranges::find(found->tracks, std::int64_t{2}) != found->tracks.end();
         const bool hasTrack4 = !mixed || (found && std::ranges::find(found->tracks, std::int64_t{4}) != found->tracks.end());
@@ -13704,13 +13724,15 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         check(doc->startTakeRecovery(*found) && doc->settleRecording(),
               "SC-680: Recover Interrupted Recording runs and settles");
         const auto landed = doc->takeLanded();
-        const int expectedClips = mixed ? 2 : 1;
+        const int expectedClips = mixed && !emptyAudio ? 2 : 1;
         const int clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
         check(landed && landed->ok && clipsAfter == clipsBefore + expectedClips,
               (std::string(mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
                                  : "SC-680: MIDI recovery places the interrupted MIDI clip") +
                " (" + std::to_string(clipsAfter - clipsBefore) + " new, " + (landed ? landed->message : "nothing landed") + ")")
                   .c_str());
+        check((landed && landed->message.find("None of its audio") != std::string::npos) == emptyAudio,
+              "SC-680: recovery says so when, and only when, the take's audio never reached the disk");
         // Verify MIDI clip contents: key 64 (released + pressure) + key 67 (held across crash) + CC 1 (+ key 72 for loop).
         std::int64_t midiClipId = 0;
         {
@@ -13756,6 +13778,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     };
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
+    runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
 }
 

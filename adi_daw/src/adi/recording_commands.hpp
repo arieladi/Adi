@@ -92,6 +92,7 @@ struct RecoveredMidi {
     std::filesystem::path directory;
     std::uint32_t sampleRate = 0;
     std::shared_ptr<media::ProjectFileLease> ownership;
+    bool audioMissing = false; // the take also recorded audio, but none of it reached the disk
 };
 struct RecoveryTake {
     RecoveryStatus status=RecoveryStatus::Refused;
