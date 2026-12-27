@@ -308,6 +308,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // sounding where playback starts, a Locate lands or the loop wraps to is played from there.
     bool chaseMidiNotes() const noexcept { return chaseMidiNotes_; }
     bool setChaseMidiNotes(bool on, std::string &why);
+    bool chaseMidiControllers() const noexcept { return chaseMidiControllers_; }
+    bool chaseMidiPitchBend() const noexcept { return chaseMidiPitchBend_; }
+    bool chaseMidiProgramChange() const noexcept { return chaseMidiProgramChange_; }
     // Live's Automation Arm (SC-548; `record.automationArmed`, on by default): application state,
     // kept across opening other songs and restarts and never saved in a song.
     bool automationArmed() const noexcept { return automationArmed_; }
@@ -425,6 +428,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool delayCompensation_ = true;
     bool envelopesLocked_ = false;
     bool chaseMidiNotes_ = true;
+    bool chaseMidiControllers_ = true, chaseMidiPitchBend_ = true, chaseMidiProgramChange_ = true;
     bool automationArmed_ = true;
     bool multiplePluginWindows_ = false, autoHidePluginWindows_ = true, pluginWindowsOnTop_ = true;
     bool autoOpenPluginWindows_ = true;

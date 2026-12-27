@@ -53500,6 +53500,12 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     panel.find("Chase MIDI Notes");
     check(available("midi.chaseNotes") && settingAvailable("midi.port.remote"),
           "SC-08: Chase MIDI Notes and MIDI port Remote are active in Settings");
+    panel.find("Chase controllers");
+    check(available("midi.chaseControllers"), "SC-08: Chase controllers is active in Settings");
+    panel.find("Chase pitch bend");
+    check(available("midi.chasePitchBend"), "SC-08: Chase pitch bend is active in Settings");
+    panel.find("Chase program change");
+    check(available("midi.chaseProgramChange"), "SC-08: Chase program change is active in Settings");
     panel.find("Middle C");
     check(available("music.middleC"), "SC-08: Middle C is active in Settings");
     panel.find("Pitch naming");
@@ -53523,14 +53529,31 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
         sc08Root.setSize(1200, 800);
         sc08Root.frame();
         const auto *chaseSetting = settings::find("midi.chaseNotes");
+        const auto *chaseCtrlSetting = settings::find("midi.chaseControllers");
+        const auto *chasePitchSetting = settings::find("midi.chasePitchBend");
+        const auto *chaseProgSetting = settings::find("midi.chaseProgramChange");
         const auto *middleSetting = settings::find("music.middleC");
         const auto *namingSetting = settings::find("music.pitchNaming");
         const auto *maxResSetting = settings::find("library.maxResults");
-        check(chaseSetting && panel.change(*chaseSetting, false),
-              "SC-08: Settings toggles midi.chaseNotes off");
+        check(sc08Commands.chaseMidiControllers() && sc08Commands.chaseMidiPitchBend() &&
+                  sc08Commands.chaseMidiProgramChange(),
+              "SC-08: chase controllers, pitch bend, and program change default to on in AppCommands");
+        check(chaseSetting && panel.change(*chaseSetting, false) &&
+                  chaseCtrlSetting && panel.change(*chaseCtrlSetting, false) &&
+                  chasePitchSetting && panel.change(*chasePitchSetting, false) &&
+                  chaseProgSetting && panel.change(*chaseProgSetting, false),
+              "SC-08: Settings toggles all four MIDI chase switches off");
         sc08Commands.reload();
-        check(!sc08Commands.chaseMidiNotes(),
-              "SC-08: toggling midi.chaseNotes in Settings updates AppCommands::chaseMidiNotes()");
+        check(!sc08Commands.chaseMidiNotes() && !sc08Commands.chaseMidiControllers() &&
+                  !sc08Commands.chaseMidiPitchBend() && !sc08Commands.chaseMidiProgramChange(),
+              "SC-08: toggling MIDI chase switches in Settings updates AppCommands");
+        check(panel.change(*chaseCtrlSetting, true) && panel.change(*chasePitchSetting, true) &&
+                  panel.change(*chaseProgSetting, true),
+              "SC-08: Settings toggles the three chase siblings back on");
+        sc08Commands.reload();
+        check(sc08Commands.chaseMidiControllers() && sc08Commands.chaseMidiPitchBend() &&
+                  sc08Commands.chaseMidiProgramChange(),
+              "SC-08: restoring MIDI chase switches in Settings updates AppCommands");
         check(middleSetting && panel.change(*middleSetting, "C4") && sc08Root.clipView.notes.named(60) == "C4",
               "SC-08: music.middleC = C4 labels middle C as C4 in the Note Editor");
         check(namingSetting && panel.change(*namingSetting, "german") &&
