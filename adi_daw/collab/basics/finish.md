@@ -2327,3 +2327,8 @@ For win: codex/daw-rows-recorder at f58715e82 is ready for review, with the same
 ## Rack extraction in an ordinary song · Codex Pro recorder · 27 December 2026
 
 CLAIMED SC-304, recorder, 2026-12-27. Remaining plain-song drag coverage in rackMixer, no staged rack tables. Plan about 55 lines for a chain dropped into the mixer, its devices and Undo.
+
+## Sample Offset selection · checker · 27 December 2026
+
+SC-217 · clipWarpSwitch · planned 45 test and 12 source lines, final tests +50 and source +11/−3. A click near a breakpoint with a one pixel slip moved it and added an Undo step. Reproduced before the change. Audio clip envelope points now use the shared drag threshold. The test reads the stored Sample Offset at both signs, selects near the edge, drags away and back, moves the same point and undoes the drag and insertion separately while keeping Gain. All six validators, the core run (395 listed, one self-skip in adi_loudness_ffmpeg_tests), four window, four export and four plug-in suites finished without failures. All 24 additional window suites passed separately. This covers point editing in the staged format.
+For win: codex/sc217-offset-drawing at bea65d532 is ready
