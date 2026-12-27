@@ -31356,21 +31356,29 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
         const auto id = root.arrangement.geometry.selection.clip;
         const auto details = engine::readClipDetails(document->store(), id);
         const auto &clip = details.clip;
-        check(id > 0 && clip && clip->trackId == 2 && clip->lengthTicks == 4 * quarter &&
+        check(id > 0 && clip && clip->trackId == 2 && clip->posTicks == root.arrangement.geometry.tick(x) &&
+                  clip->lengthTicks == 4 * quarter &&
                   clip->notes.size() == 2 && clip->notes[0].key == 38 && clip->notes[0].startTicks == quarter / 4 &&
                   clip->notes[0].durationTicks == quarter / 8 && clip->notes[0].velocity == 77 &&
                   clip->notes[1].startTicks == 25 * quarter / 16 && clip->notes[1].velocity == 113 &&
                   pool().patterns.empty(), "SC-240: the drop makes editable notes with the original timing and dynamics");
-        if (!clip) return;
-        check(root.command(AppCommands::ExtractGroove), "SC-240: extract the dropped MIDI clip as a new groove");
+        if (!clip || clip->notes.size() != 2) return;
+        check(root.submitEdit("note.setVelocity", {{"clip", id}, {"note", clip->notes.front().id}, {"vel", 113}},
+                              "Change Velocity"), "SC-240: edit the first hit to match the second");
+        root.frame();
+        check(root.command(AppCommands::ExtractGroove), "SC-240: extract the edited MIDI clip as a new groove");
         const auto extracted = pool();
         check(extracted.patterns.size() == 1 && extracted.patterns.begin()->second.notes.size() == 2 &&
                   extracted.patterns.begin()->second.notes[1].start_ticks == 25 * quarter / 16 &&
-                  extracted.amount == 63., "SC-240: extraction keeps the offbeat and the song amount");
-        check(root.command(AppCommands::Undo) && pool().patterns.empty() &&
-                  engine::readClipDetails(document->store(), id).clip &&
+                  extracted.patterns.begin()->second.notes[0].vel_on == 127 &&
+                  extracted.patterns.begin()->second.notes[1].vel_on == 127 && extracted.amount == 63.,
+              "SC-240: extraction keeps the offbeat, the edited accents and the song amount");
+        check(root.command(AppCommands::Undo) && pool().patterns.empty() && root.command(AppCommands::Undo),
+              "SC-240: Undo extraction and the velocity edit separately");
+        const auto restored = engine::readClipDetails(document->store(), id);
+        check(restored.clip && restored.clip->notes.size() == 2 && restored.clip->notes.front().velocity == 77 &&
                   root.command(AppCommands::Undo) && !engine::readClipDetails(document->store(), id).clip && unchanged(),
-              "SC-240: Undo extraction, then Undo the entire drop in one step");
+              "SC-240: the original accents return and one Undo removes the whole drop");
         root.frame();
     };
     dragFromPlace();
