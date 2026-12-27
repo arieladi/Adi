@@ -1195,7 +1195,11 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             } catch (const SQLite::Exception&) {}
         }
         if (!immutable) {
-            err = folderRefuses ? StoreError::ProjectFolderReadOnly : StoreError::SchemaCorrupt;
+            // A truncated file can report corruption before quick_check is reached.
+            if (code == SQLITE_CORRUPT)
+                err = StoreError::Damaged;
+            else
+                err = folderRefuses ? StoreError::ProjectFolderReadOnly : StoreError::SchemaCorrupt;
             return nullptr;
         }
     }
