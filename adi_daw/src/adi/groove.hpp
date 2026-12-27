@@ -36,6 +36,7 @@ struct Pool {
 // Negative chooser keys denote generated patterns. Stored IDs are positive.
 const std::map<Tick, Pattern>& swings();
 Pool read(const SQLite::Database&);
+void validate(const Pattern&);
 Payload edit(Tick id, const Pattern&);
 const OpDescriptor& setPattern();
 const OpDescriptor& assign();

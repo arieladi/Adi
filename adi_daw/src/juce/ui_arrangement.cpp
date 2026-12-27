@@ -12667,6 +12667,7 @@ bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     if (BrowserPanel::projectDrag(details.description))
         return true;
     if (BrowserPanel::droppedGroove(details.description)) return true;
+    if (BrowserPanel::droppedGrooveFile(details.description).isNotEmpty()) return view.root.grooves.available;
     return view.root.devices.isMovingDevice(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty() ||
            view.root.browser.acceptsDeviceDrop(details);
@@ -12777,12 +12778,16 @@ void ArrangementCanvas::itemDropped(const SourceDetails &details) {
     clearDropPreview();
     if (view.root.browser.dropProject(details.description))
         return;
-    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
+    const auto grooveFile = BrowserPanel::droppedGrooveFile(details.description);
+    if (const auto key = BrowserPanel::droppedGroove(details.description); key || grooveFile.isNotEmpty()) {
         const auto* target = view.geometry.trackAt(view.reader(), details.localPosition.y);
-        if (const auto* clip = target ? view.geometry.hit(*target, view.geometry.tick(details.localPosition.x)) : nullptr)
-            view.root.clipView.pickGroove(clip->id, key);
-        else if (target)
-            view.root.grooves.makeClip(key,target->id,std::max<std::int64_t>(0,view.geometry.tick(details.localPosition.x)));
+        if (!target) return;
+        const auto tick = view.geometry.tick(details.localPosition.x);
+        if (const auto* clip = view.geometry.hit(*target, tick)) {
+            if (key) view.root.clipView.pickGroove(clip->id, key);
+        } else {
+            view.root.grooves.makeClip(key, target->id, std::max<std::int64_t>(0, tick), grooveFile);
+        }
         return;
     }
     if (details.description.toString() == DevicePanelView::kDeviceMoveDrag) {
