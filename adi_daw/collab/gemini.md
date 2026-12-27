@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Fix ready: `gemini/sc08-cache-folder-and-checks` at `7c6985e6310` (`SC-08`)
+
+- **Branch:** `gemini/sc08-cache-folder-and-checks` at `7c6985e6310` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
+- **Problem:** `cache.folder` already had a complete backend consumer (`AppSettings::forApp` -> `appdata::setCacheFolderPreference` -> `defaultDecodeCache()` / `defaultAnalysisCache()`, verified in `test_settings.cpp`), but remained dimmed in Settings (`settings_availability.hpp`) without a working `Browse...` folder picker (`ui_settings.cpp`); in addition, the export and decoding-cache checks in `settingsAvailabilityAndTestTone` only checked that the rows were enabled rather than proving their values took effect.
+- **Fix:**
+  - `adi_daw/src/adi/ui/settings_availability.hpp`: enabled `"cache.folder"`.
+  - `adi_daw/src/juce/ui_settings.cpp`: added `"cache.folder"` to the `Browse...` folder picker, gave it the `"Choose the decoding cache folder"` dialog title, and accepted chosen directories in `SettingsPanel::acceptLibraryFolder`.
+  - `adi_daw/tests/test_ui_shell.cpp` (`settingsAvailabilityAndTestTone`): added live end-to-end consumer proofs showing `export.fileType`, `export.bitDepth`, `export.dither`, `export.normalize`, `export.loudnessTargetLufs`, `export.truePeakCeilingDb`, and `files.renderFolder` edited in Settings flow through `ExportPreferences::open`/`folder` into `ExportChoices` and generated `render::Job`s (`FLAC` 16-bit Rectangular Loudness `-16 LUFS` / `-2 dBTP` + `MP3` Peak), and showing `cache.folder` (via `Browse...`), `cache.maxSizeMb`, and `cache.minFreeSpaceMb` flow through `audio::limitsFromSettings` into a live `audio::DecodeCache` (decoding a real AIFF into `<cache.folder>/decoded` and evicting it when `cache.maxSizeMb` is lowered to `0` and trimmed). Updated `SANITY-CHECK.md` (`SC-08`).
+- **Tests (fail before -> pass after):**
+  - Pre-fix `adi_ui_shell_tests --audio-settings-only` failed (`84 checks, 1 failures`: `cache.folder` and its `Browse...` button were inactive).
+  - Post-fix `adi_ui_shell_tests --audio-settings-only`: **`90/90` PASS**; full `adi_ui_shell_tests` (clean `ADI_HOME`, Xvfb): **`12,078/12,078` PASS**; `adi_settings_tests`: **`395/395` PASS**; `adi_decode_tests`: **`71/71` PASS**.
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`0` problems), `ui_settings.cpp` `-Wshadow` CLEAN (`0` warnings).
+- **For win:** ready: `gemini/sc08-cache-folder-and-checks` at `7c6985e6310` (from `main` `fbbf28e65`).
+
+---
+
 ## 2026-12-27 — Fix ready: `gemini/sc59-controlbar-midi-map` at `63b44974025` (`SC-59`)
 
 - **Branch:** `gemini/sc59-controlbar-midi-map` at `63b44974025` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
