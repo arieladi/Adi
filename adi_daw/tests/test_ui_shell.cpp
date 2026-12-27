@@ -41523,6 +41523,23 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                     moved = child->isVisible() && child->getY() == 71;
             check(moved, "SC-242: the keyboard target moves with the output chooser below the new row");
         }
+        {
+            int countEdits = 0;
+            MidiLayoutEditor pasted({}, 7);
+            pasted.onSave = [&](const auto &, const auto &) { ++countEdits; return true; };
+            pasted.skip.selectAll();
+            pasted.skip.insertTextAtCaret("-3");
+            pasted.skip.onReturnKey();
+            check(pasted.skip.getText() == "1" && countEdits == 0, "SC-242: a pasted negative cannot set Skip Every to 3");
+            pasted.interval.selectAll();
+            pasted.interval.insertTextAtCaret("1.1");
+            pasted.interval.onFocusLost();
+            check(pasted.interval.getText() == "12" && countEdits == 0, "SC-242: a fractional interval cannot become 11 on blur");
+            pasted.skip.selectAll();
+            pasted.skip.insertTextAtCaret("03");
+            pasted.skip.onReturnKey();
+            check(pasted.skip.getText() == "3" && countEdits == 1, "SC-242: a valid pasted count commits once");
+        }
         auto first = openLayout(row(root.mixer, midiId), 68, 42);
         auto *editor = dynamic_cast<MidiLayoutEditor *>(first.get());
         check(editor && editor->key.getNumItems() == 128 && editor->key.getText() == "C3 (60)" &&
