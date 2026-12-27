@@ -16,6 +16,8 @@
 #include "adi/check.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/clip_warp_settings.hpp"
+#include "adi/engine/launch_store.hpp"
+#include "adi/engine/session.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
@@ -26,6 +28,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -864,6 +867,61 @@ void testSessionMigration() {
     check(again && error == StoreError::Ok && !again->upgradedFromMinor().has_value() &&
               again->upgradeBackupPath().empty(),
           "the next open finds a current file and makes no second copy");
+}
+
+/// A 1.24 song may hold a track with a legacy id at or below zero. Before
+/// 1.25 the player read no Session data; since 1.25 the tables always exist.
+/// The song must still open and play, and its clips stay in the Arrangement.
+void testNegativeTrackIdAfterSessionStep() {
+    section("schema 1.25: a 1.24 song with a negative legacy track id opens and plays");
+    adi::test::TempDirectory temp("migrate", "negative-track");
+    const auto file = temp.path() / "negative-track.adi";
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        old.exec("PRAGMA page_size = 4096");
+        old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / "schema-1.24.sql"));
+        old.exec("INSERT INTO project(id,name) VALUES(1,'Negative legacy track');"
+                 "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120.0);"
+                 "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,4,4);"
+                 "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'midi','Keys',0),"
+                 "(-1,'midi','Negative legacy ID',1),(2,'master','Main',2);"
+                 "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(1,0,0),(-1,0,0),(2,0,0);"
+                 "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) "
+                 "VALUES(21,-1,'midi','Old riff',0,960);");
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 24 && !project->readOnly(),
+          "the 1.24 song with track id -1 is upgraded and opens for writing");
+    if (!project) return;
+    check(project->db().execAndGet("SELECT count(*) FROM tracks WHERE id=-1").getInt() == 1 &&
+              project->db().execAndGet("SELECT track_id FROM clips WHERE id=21").getInt() == -1,
+          "the negative track and its clip are kept as they were");
+    std::string launchError;
+    try {
+        const auto data = engine::launch::readLaunchData(*project, rows::readModel(*project));
+        check(data.slots().empty() && !data.findSlotForClip(21) && !data.hasTrack(-1),
+              "the Session data is empty and the old clip stays in the Arrangement");
+    } catch (const std::exception& exception) {
+        launchError = exception.what();
+    }
+    check(launchError.empty(), "the Session data of the upgraded song is read: " + launchError);
+    engine::Session session;
+    engine::SessionSpec spec;
+    spec.maxFrames = 64;
+    const bool loaded = session.load(*project, {}, spec);
+    check(loaded, "the player loads the upgraded song: " + session.error());
+    if (loaded) {
+        session.transport().play();
+        std::array<float, 64> left{}, right{};
+        float* out[]{left.data(), right.data()};
+        engine::AudioIo io;
+        io.out = out;
+        io.numOut = 2;
+        io.frames = 64;
+        session.process(io);
+        check(session.transport().playing(), "the upgraded song plays");
+    }
 }
 
 OpRequest sessionOp(const char* type, Payload payload) {
@@ -2023,6 +2081,7 @@ int runAll() {
     testOrder();
     testEmptyMinors();
     testSessionMigration();
+    testNegativeTrackIdAfterSessionStep();
     testSessionSongSavesAndReopens();
     testOlderReaderRefusesSessionSong();
     testSessionOwnership();
