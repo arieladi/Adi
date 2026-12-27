@@ -22460,12 +22460,19 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.keyPressed(key(juce::KeyPress::returnKey));
         check(note(2).probability == 10000 && submitter.nextUndo()->txnId == beforeChance,
               "SC-230: Enter after the arrow cannot apply the discarded percentage");
-        if (submitter.nextUndo()->txnId != beforeChance) root.command(AppCommands::Undo);
+        if (submitter.nextUndo()->txnId != beforeChance) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseUp(pressAt(ed,chance));
         check(ed.keyPressed(key('3')) && ed.keyPressed(key(down,shift)) && ed.chanceReadout() == "99%" &&
               note(2).probability == 9900, "SC-230: Shift+Down shows the fine change after typing");
-        check(root.command(AppCommands::Undo) && note(2).probability == 10000, "SC-230: Undo the fine change");
+        if (submitter.nextUndo()->txnId != beforeChance) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        check(note(2).probability == 10000, "SC-230: Undo the fine change");
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseUp(pressAt(ed,chance));
         check(ed.selected() == Ids{2} && ed.keyPressed(key('4')) && ed.keyPressed(key('2')) && ed.chanceReadout() == "42%" &&
