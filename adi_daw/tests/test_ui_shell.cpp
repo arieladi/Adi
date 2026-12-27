@@ -21913,6 +21913,21 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             check(resetDivision(1, juce::KeyPress::deleteKey) && !tools->image() && commands.velocityShaper.division == 16,
                   "SC-243: Delete resets Velocity Shaper Division from Grid without editing the clip");
             if (head() != before) return;
+            tools->high.setValue(97, juce::sendNotificationSync);
+            tools->low.setValue(24, juce::sendNotificationSync);
+            const auto resetVelocity = [&](juce::Slider &slider, int code) {
+                slider.grabKeyboardFocus();
+                return slider.hasKeyboardFocus(false) && peer && peer->handleKeyPress(juce::KeyPress(code)) &&
+                       head() == before && !tools->image();
+            };
+            check(resetVelocity(tools->low, juce::KeyPress::deleteKey) && tools->low.getValue() == 1. &&
+                      tools->high.getValue() == 97.,
+                  "SC-243: Delete resets just the focused Minimum Velocity");
+            if (head() != before) return;
+            check(resetVelocity(tools->high, juce::KeyPress::backspaceKey) && tools->high.getValue() == 127. &&
+                      tools->low.getValue() == 1. && engine::readClipDetails(*store, 11).clip.has_value(),
+                  "SC-243: Backspace resets Maximum Velocity and keeps the clip");
+            if (head() != before) return;
         }
         panel.setToolsTab(0);
     }
