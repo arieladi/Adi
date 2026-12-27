@@ -49,6 +49,7 @@
 #include "adi/ui/fade_edits.hpp"
 #include "adi/ui/audio_test_tone.hpp"
 #include "adi/ui/export_preferences.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/ui/export_presets.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/track_audio_input.hpp"
@@ -53358,6 +53359,142 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
               available("export.truePeakCeilingDb"), "the export defaults used by the Export page are editable");
     panel.showPage("File & Folder");
     check(available("files.renderFolder"), "the render folder used by Export is editable");
+    {
+        // SC-08: prove Export defaults and files.renderFolder edited in Settings take effect in
+        // ExportPreferences, ExportPage, and the generated RenderJobs.
+        const auto renderDir = dir / "sc08-renders";
+        std::filesystem::create_directories(renderDir);
+        const auto renderText = systemPathText(renderDir);
+        const auto *fType = settings::find("export.fileType");
+        const auto *bDepth = settings::find("export.bitDepth");
+        const auto *dith = settings::find("export.dither");
+        const auto *norm = settings::find("export.normalize");
+        const auto *lufs = settings::find("export.loudnessTargetLufs");
+        const auto *peak = settings::find("export.truePeakCeilingDb");
+        const auto *rFolder = settings::find("files.renderFolder");
+        check(fType && bDepth && dith && norm && lufs && peak && rFolder &&
+                  panel.change(*fType, "flac") && panel.change(*bDepth, 16) &&
+                  panel.change(*dith, "rectangular") && panel.change(*norm, "loudness") &&
+                  panel.change(*lufs, -16.0) && panel.change(*peak, -2.0) &&
+                  panel.change(*rFolder, renderText),
+              "SC-08: Settings edits all Export defaults and files.renderFolder");
+        ExportPreferences exportPrefs;
+        auto choices = exportPrefs.open(ExportChoices{}, settings);
+        const auto resolvedFolder = exportPrefs.folder(settings, dir / "fallback-renders");
+        check(choices.fileType == "FLAC" && choices.encodePcm && !choices.encodeMp3 &&
+                  choices.bitDepth == 16 && choices.dither == "Rectangular" &&
+                  choices.normalize && choices.normalization.mode == render::NormalizeMode::Loudness &&
+                  std::abs(choices.normalization.targetLufs - (-16.0)) < 1e-6 &&
+                  std::abs(choices.normalization.truePeakCeilingDb - (-2.0)) < 1e-6 &&
+                  resolvedFolder == renderDir,
+              "SC-08: ExportPreferences applies every Export setting and files.renderFolder");
+        choices.lengthTicks = textproj::kPPQ * 4;
+        const engine::TempoMap exportTempo{{{0, 120.0}}};
+        const auto jobs = exportJobs(choices, dir / "Song" / "Song.adi", resolvedFolder / "Song.flac", exportTempo);
+        check(jobs.size() == 1 && jobs[0].container == render::PcmContainer::Flac &&
+                  jobs[0].encoding.format == audio::WavFormat::Pcm16 &&
+                  jobs[0].encoding.dither == audio::WavDither::Rectangular &&
+                  jobs[0].normalization.mode == render::NormalizeMode::Loudness &&
+                  std::abs(jobs[0].normalization.targetLufs - (-16.0)) < 1e-6 &&
+                  std::abs(jobs[0].normalization.truePeakCeilingDb - (-2.0)) < 1e-6 &&
+                  jobs[0].directory == renderDir,
+              "SC-08: generated RenderJob carries container, format, dither, loudness, ceiling, and render folder");
+        check(panel.change(*fType, "mp3") && panel.change(*norm, "peak"),
+              "SC-08: Settings switches Export defaults to MP3 with peak normalization");
+        const auto mp3Choices = exportPrefs.open(ExportChoices{}, settings);
+        check(!mp3Choices.encodePcm && mp3Choices.encodeMp3 && mp3Choices.normalize &&
+                  mp3Choices.normalization.mode == render::NormalizeMode::Peak,
+              "SC-08: ExportPreferences follows updated MP3 and peak normalization defaults");
+        panel.showPage("Export");
+        panel.restoreDefaults();
+        panel.showPage("File & Folder");
+    }
+    {
+        // SC-08: cache.folder, cache.maxSizeMb, and cache.minFreeSpaceMb are editable in Settings
+        // and take real effect in DecodeCache.
+        const auto *cacheFolder = settings::find("cache.folder");
+        const auto *cacheMax = settings::find("cache.maxSizeMb");
+        const auto *cacheMinFree = settings::find("cache.minFreeSpaceMb");
+        const auto *cacheRow = rowFor("cache.folder");
+        bool cacheBrowse = false;
+        if (cacheRow)
+            for (const auto *child : cacheRow->getChildren())
+                if (const auto *button = dynamic_cast<const juce::TextButton *>(child))
+                    cacheBrowse = cacheBrowse || (button->isEnabled() && button->getButtonText() == "Browse...");
+        check(cacheFolder && cacheMax && cacheMinFree &&
+                  available("cache.folder") && available("cache.maxSizeMb") && available("cache.minFreeSpaceMb") &&
+                  cacheBrowse,
+              "SC-08: cache.folder (with Browse...), cache.maxSizeMb, and cache.minFreeSpaceMb are active in Settings");
+        const auto customCache = dir / "sc08-custom-cache";
+        std::filesystem::create_directories(customCache);
+        const auto customCacheFile = juce::File(juce::String::fromUTF8(
+            reinterpret_cast<const char *>(customCache.u8string().c_str())));
+        if (cacheFolder && cacheMax && cacheMinFree && available("cache.folder")) {
+            check(panel.acceptLibraryFolder(*cacheFolder, customCacheFile) &&
+                      media::pathFromUtf8(settings.get("cache.folder").get<std::string>()) == customCache,
+                  "SC-08: Settings accepts a chosen cache.folder via Browse");
+            check(panel.change(*cacheMax, 256) && panel.change(*cacheMinFree, 32),
+                  "SC-08: Settings edits cache.maxSizeMb and cache.minFreeSpaceMb");
+            const auto limits = audio::limitsFromSettings({
+                {audio::kCacheMaxSizeKey, settings.get(audio::kCacheMaxSizeKey)},
+                {audio::kCacheMinFreeKey, settings.get(audio::kCacheMinFreeKey)},
+            });
+            check(limits.maxBytes == (std::uint64_t{256} << 20) && limits.minFreeBytes == (std::uint64_t{32} << 20),
+                  "SC-08: limitsFromSettings translates Settings MB into exact byte limits");
+            const auto aiffPath = dir / "sc08-tone.aiff";
+            {
+                constexpr std::uint32_t frames = 256;
+                const std::uint32_t ssndSize = 8 + frames * 2;
+                const std::uint32_t formSize = 4 + (8 + 18) + (8 + ssndSize);
+                std::ofstream out(aiffPath, std::ios::binary);
+                const auto be32 = [&](std::uint32_t v) {
+                    const unsigned char b[4]{static_cast<unsigned char>(v >> 24),
+                                             static_cast<unsigned char>(v >> 16),
+                                             static_cast<unsigned char>(v >> 8),
+                                             static_cast<unsigned char>(v)};
+                    out.write(reinterpret_cast<const char *>(b), 4);
+                };
+                const auto be16 = [&](std::uint16_t v) {
+                    const unsigned char b[2]{static_cast<unsigned char>(v >> 8),
+                                             static_cast<unsigned char>(v)};
+                    out.write(reinterpret_cast<const char *>(b), 2);
+                };
+                out.write("FORM", 4);
+                be32(formSize);
+                out.write("AIFF", 4);
+                out.write("COMM", 4);
+                be32(18);
+                be16(1);
+                be32(frames);
+                be16(16);
+                const unsigned char rate48k[10]{0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0};
+                out.write(reinterpret_cast<const char *>(rate48k), 10);
+                out.write("SSND", 4);
+                be32(ssndSize);
+                be32(0);
+                be32(0);
+                for (std::uint32_t i = 0; i < frames; ++i)
+                    be16(static_cast<std::uint16_t>(static_cast<std::int16_t>(i * 64)));
+            }
+            const auto decodedRoot = media::pathFromUtf8(settings.get("cache.folder").get<std::string>()) / "decoded";
+            audio::DecodeCache liveCache(decodedRoot, limits);
+            const auto cachedWav = liveCache.playable(aiffPath);
+            check(liveCache.limits().maxBytes == (std::uint64_t{256} << 20) &&
+                      liveCache.limits().minFreeBytes == (std::uint64_t{32} << 20) &&
+                      cachedWav.parent_path() == decodedRoot && std::filesystem::exists(cachedWav),
+                  "SC-08: DecodeCache uses the configured cache.folder and limits when decoding");
+            liveCache.release(cachedWav);
+            check(panel.change(*cacheMax, 0), "SC-08: Settings lowers cache.maxSizeMb to 0");
+            const auto zeroLimits = audio::limitsFromSettings({
+                {audio::kCacheMaxSizeKey, settings.get(audio::kCacheMaxSizeKey)},
+                {audio::kCacheMinFreeKey, settings.get(audio::kCacheMinFreeKey)},
+            });
+            liveCache.setLimits(zeroLimits);
+            liveCache.trim();
+            check(liveCache.entries().empty() && !std::filesystem::exists(cachedWav),
+                  "SC-08: lowering cache.maxSizeMb in Settings and trimming evicts the cached PCM");
+        }
+    }
     const auto *startTemplate = settings::find("files.startTemplate");
     const auto templateFile = systemPathText(dir / "Default.adi");
     const auto *templateRow = rowFor("files.startTemplate");

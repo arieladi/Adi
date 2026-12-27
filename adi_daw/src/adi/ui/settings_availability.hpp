@@ -28,6 +28,7 @@ inline bool settingAvailable(std::string_view key) noexcept {
         "audio.testToneFrequencyHz",
         "audio.testToneVolumeDb",
         "audio.warnOnCurrentCpuOverload",
+        "cache.folder",
         "cache.maxSizeMb",
         "cache.minFreeSpaceMb",
         "devices.freezeTailSeconds",
