@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -505,6 +507,7 @@ struct Clip {
     bool ramOverflow = false;
     // Only the page writer allocates or releases storage while it owns a slot.
     std::size_t allocatedPages = 0;
+    bool trackedInSync = false;
     std::chrono::steady_clock::time_point releaseAfter{};
     // Single request producer/renderer only. Admission is a real lease: a
     // worker must not even temporarily claim a page until rendering releases
@@ -1114,6 +1117,43 @@ struct PitchComparison : Sequenced {
     }
 };
 
+struct ClipSpanIndex {
+    std::vector<Clip*> byStart;
+    std::vector<std::int64_t> prefixMaxEnd;
+    void build(std::span<Clip* const> source) {
+        byStart.assign(source.begin(), source.end());
+        std::stable_sort(byStart.begin(), byStart.end(), [](const Clip* a, const Clip* b) {
+            return a->start < b->start;
+        });
+        prefixMaxEnd.resize(byStart.size());
+        std::int64_t maxEnd = std::numeric_limits<std::int64_t>::min();
+        for (std::size_t i = 0; i < byStart.size(); ++i) {
+            maxEnd = std::max(maxEnd, byStart[i]->end);
+            prefixMaxEnd[i] = maxEnd;
+        }
+    }
+    template <class Fn>
+    void forEachIntersecting(std::int64_t start, std::int64_t frames, Fn&& fn) const noexcept(noexcept(fn(static_cast<Clip*>(nullptr)))) {
+        if (frames <= 0 || byStart.empty()) return;
+        const auto end = start > std::numeric_limits<std::int64_t>::max() - frames
+                             ? std::numeric_limits<std::int64_t>::max()
+                             : start + frames;
+        // Raw pointers avoid MSVC Debug iterator lock overhead on the audio thread.
+        Clip* const* data = byStart.data();
+        const std::size_t n = byStart.size();
+        std::size_t lo = 0, hi = n;
+        while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            if (data[mid]->start < end) lo = mid + 1;
+            else hi = mid;
+        }
+        const std::int64_t* maxEnds = prefixMaxEnd.data();
+        for (std::size_t i = lo; i-- > 0;) {
+            if (maxEnds[i] <= start) break;
+            if (data[i]->end > start) fn(data[i]);
+        }
+    }
+};
 class TrackSource final : public Node {
 public:
     Transport& transport;
@@ -1123,7 +1163,9 @@ public:
     std::int32_t playbackDelay = 0;
     const std::span<const std::int64_t>* recordingTracks = nullptr;
     std::vector<Clip*> clips;
+    ClipSpanIndex spanIndex;
     std::weak_ptr<void> owner;
+    bool synchronousReads = false;
     std::shared_ptr<const LaunchAudioRuntime> launchAudio;
     std::shared_ptr<LaunchOverlayDelay> launchDelay;
     std::vector<float> launchNarrow;
@@ -1238,25 +1280,87 @@ public:
         // accumulator was built for; the session builds this at the graph's
         // own channels and block size.
         bool sum=false;
-        if constexpr (std::is_same_v<T,float>)
-            sum=clips.size()>1 && io.channels<=channels && io.blockOffset+io.frames<=maxFrames;
+        if constexpr (std::is_same_v<T,float>) {
+            if (clips.size()>1 && io.channels<=channels && io.blockOffset+io.frames<=maxFrames) {
+                std::size_t overlapping = 0;
+                spanIndex.forEachIntersecting(firstSample, firstFrames, [&](Clip*) noexcept { ++overlapping; });
+                if (overlapping < 2 && wrappedFrames > 0) {
+                    spanIndex.forEachIntersecting(wrappedSample, wrappedFrames, [&](Clip* c) noexcept {
+                        if (!intersects(*c, firstSample, firstFrames)) ++overlapping;
+                    });
+                }
+                sum = overlapping > 1;
+            }
+        }
         auto at=[&](std::int32_t c,std::int32_t i)->double& {
             return wide[static_cast<std::size_t>(c)*static_cast<std::size_t>(maxFrames)+static_cast<std::size_t>(io.blockOffset+i)];
         };
         if(sum) for(std::int32_t c=0;c<io.channels;++c) for(std::int32_t i=0;i<io.frames;++i) at(c,i)=0.0;
-        // Raw indices avoid MSVC Debug vector-iterator ownership locks.
-        for(std::size_t clipIndex=0;clipIndex<clips.size();++clipIndex) {
-            auto* clip=clips[clipIndex];
+        auto renderOneClip = [&](Clip* clip, bool hit) noexcept {
             const auto* compare = activeComparison && activeComparison->clip == clip ? activeComparison : nullptr;
             if(io.blockOffset==0){
                 const auto required=clip->wanted(transport,maxFrames,false);
                 clip->trimAdmission(required);
-                clip->request(clip->wanted(transport,maxFrames));
+                clip->request(synchronousReads ? required : clip->wanted(transport,maxFrames));
                 for(const auto number:required)if(number>=0)(void)clip->reserve(number);
             }
-            if((clip->pitchComparisonPlan && !compare && clip->preparationPending()) ||
-               (!intersects(*clip, firstSample, firstFrames) && !intersects(*clip, wrappedSample, wrappedFrames)))
-                continue;
+            if((clip->pitchComparisonPlan && !compare && clip->preparationPending()) || !hit)
+                return;
+            // Fast path for a contiguous unwarped, non-looping clip whose flat envelope
+            // and source span stay inside one admitted page. Bit-identical to the general loop.
+            if (!compare && !clip->streamingWarp && !clip->r3Warp && clip->loopLength == 0 &&
+                firstFrames > 0 && firstFrames == audibleFrames &&
+                firstSample >= clip->start && firstSample + firstFrames <= clip->end &&
+                clip->mode == 0 && clip->channels >= static_cast<std::uint16_t>(io.channels) &&
+                !clip->fadeClock[0] && clip->fadeIn == 0 && !clip->fadeClock[2] && clip->fadeOut == 0 &&
+                clip->volumeEnvelope.empty() && !clip->modulation &&
+                clip->automaticIn.begin >= clip->automaticIn.end &&
+                clip->automaticOut.begin >= clip->automaticOut.end) {
+                const auto srcStart = firstSample - clip->start + clip->offset;
+                if (srcStart >= 0 && srcStart + firstFrames <= clip->length) {
+                    const auto pageNum = srcStart / clip->pageFrames;
+                    if (pageNum == (srcStart + firstFrames - 1) / clip->pageFrames) {
+                        if (Page* fastPage = clip->acquire(pageNum)) {
+                            const float* src = fastPage->data.get() +
+                                               static_cast<std::size_t>(srcStart % clip->pageFrames) * clip->channels;
+                            const auto stride = static_cast<std::size_t>(clip->channels);
+                            const auto base = offset;
+                            if constexpr (std::is_same_v<T, float>) {
+                                const float g = clip->constantVolumeGain != 1
+                                                    ? clip->gain * static_cast<float>(clip->constantVolumeGain)
+                                                    : clip->gain;
+                                if (sum) {
+                                    for (std::int32_t c = 0; c < io.channels; ++c) {
+                                        double* dst = wide.data() + static_cast<std::size_t>(c) * static_cast<std::size_t>(maxFrames) + base;
+                                        const float* s = src + c;
+                                        for (std::int32_t k = 0; k < firstFrames; ++k)
+                                            dst[k] += g * s[static_cast<std::size_t>(k) * stride];
+                                    }
+                                } else {
+                                    for (std::int32_t c = 0; c < io.channels; ++c) {
+                                        float* dst = out[c] + base;
+                                        const float* s = src + c;
+                                        for (std::int32_t k = 0; k < firstFrames; ++k)
+                                            dst[k] += g * s[static_cast<std::size_t>(k) * stride];
+                                    }
+                                }
+                            } else {
+                                const double g = clip->constantVolumeGain != 1
+                                                     ? clip->gainWide * clip->constantVolumeGain
+                                                     : clip->gainWide;
+                                for (std::int32_t c = 0; c < io.channels; ++c) {
+                                    double* dst = out[c] + base;
+                                    const float* s = src + c;
+                                    for (std::int32_t k = 0; k < firstFrames; ++k)
+                                        dst[k] += g * static_cast<double>(s[static_cast<std::size_t>(k) * stride]);
+                                }
+                            }
+                            clip->release(fastPage);
+                            return;
+                        }
+                    }
+                }
+            }
             Page* page=nullptr; std::int64_t number=-1; std::uint32_t missing=0;
             Clip::StreamReader streamReader{*clip};
             const auto streamInput=streamReader.input();
@@ -1316,6 +1420,21 @@ public:
                 clip->underruns.fetch_add(missing,std::memory_order_relaxed);
                 if (BlockWork::current) BlockWork::current->disk = true;
             }
+        };
+        if (synchronousReads) {
+            spanIndex.forEachIntersecting(firstSample, firstFrames, [&](Clip* c) noexcept { renderOneClip(c, true); });
+            if (wrappedFrames > 0) {
+                spanIndex.forEachIntersecting(wrappedSample, wrappedFrames, [&](Clip* c) noexcept {
+                    if (!intersects(*c, firstSample, firstFrames)) renderOneClip(c, true);
+                });
+            }
+        } else {
+            // Raw indices avoid MSVC Debug vector-iterator ownership locks.
+            for(std::size_t clipIndex=0;clipIndex<clips.size();++clipIndex) {
+                auto* clip=clips[clipIndex];
+                const bool hit = intersects(*clip, firstSample, firstFrames) || intersects(*clip, wrappedSample, wrappedFrames);
+                renderOneClip(clip, hit);
+            }
         }
         if(sum) for(std::int32_t c=0;c<io.channels;++c) for(std::int32_t i=0;i<io.frames;++i)
             out[c][io.blockOffset+i]=static_cast<float>(at(c,i));
@@ -1342,11 +1461,26 @@ struct ClipPlayback::Impl {
     std::atomic<bool> stalled{false};
     std::atomic<bool> awaitingPrime{false};
     std::atomic<const ClipPlayback::RequestSnapshotProbeForTest*> requestProbe{nullptr};
+    mutable std::mutex wakeMutex;
+    mutable std::condition_variable wakeCv;
+    std::atomic<std::uint64_t> workSeq{0};
+    std::atomic<std::uint64_t> doneSeq{0};
+    bool syncIndexBuilt = false;
+    ClipSpanIndex syncFastIndex;
+    std::vector<Clip*> syncSpecialClips;
+    std::vector<Clip*> syncAllocatedClips;
     // Last member so all workers join before any of their clips are destroyed.
     std::vector<std::jthread> workers;
     Impl(Transport& t,std::int32_t f,std::int32_t ch,bool synchronous)
         :transport(t),maxFrames(f),channels(ch),synchronousReads(synchronous){}
-    ~Impl() { for(auto& worker:workers) worker.request_stop(); }
+    ~Impl() {
+        for(auto& worker:workers) worker.request_stop();
+        {
+            std::scoped_lock lock(wakeMutex);
+            workSeq.fetch_add(1, std::memory_order_release);
+        }
+        wakeCv.notify_all();
+    }
     std::uint32_t sampleRate = 0;
 };
 namespace {
@@ -1851,6 +1985,8 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     }
     for(auto& t:impl_->tracks) {
         t->owner=impl_;
+        t->synchronousReads=impl_->synchronousReads;
+        t->spanIndex.build(t->clips);
         if (automaticFades) prepareAutomaticFades(t->clips, project->autoFades.forTrack(t->track), rate);
         for(auto* clip:t->clips) clip->playbackDelay=t->playbackDelay;
     }
@@ -1875,6 +2011,7 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
     for(auto& shard:shards) {
         impl_->workers.emplace_back([p=impl_.get(), clips=std::move(shard), interleave=workerCount>1](std::stop_token stop){
             while(!stop.stop_requested()) {
+                const auto seenWork = p->workSeq.load(std::memory_order_acquire);
                 bool work=false;
                 if(!p->stalled.load(std::memory_order_acquire)) for(auto* clip:clips) {
                     if(stop.stop_requested()) break;
@@ -1882,7 +2019,18 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     // page before filling a clip's remaining lookahead.
                     work=clip->service(p->requestProbe.load(std::memory_order_acquire),interleave)||work;
                 }
-                if(!work) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if(work) {
+                    {
+                        std::scoped_lock lock(p->wakeMutex);
+                        p->doneSeq.fetch_add(1, std::memory_order_release);
+                    }
+                    p->wakeCv.notify_all();
+                } else {
+                    std::unique_lock lock(p->wakeMutex);
+                    p->wakeCv.wait_for(lock, std::chrono::milliseconds(1), [&] {
+                        return stop.stop_requested() || p->workSeq.load(std::memory_order_acquire) != seenWork;
+                    });
+                }
             }
         });
     }
@@ -2936,6 +3084,7 @@ bool ClipPlayback::prime(std::chrono::milliseconds timeout,std::stop_token stop)
 bool ClipPlayback::waitForWarp(std::stop_token stop) const {
     if(audio::onAudioThread)return false;
     while(!stop.stop_requested()) {
+        const auto seenDone = impl_->doneSeq.load(std::memory_order_acquire);
         bool ready=true;
         for(const auto& clip:impl_->clips) {
             if (!clip->prepared && !clip->streamingWarp && !clip->r3Warp) continue;
@@ -2952,7 +3101,10 @@ bool ClipPlayback::waitForWarp(std::stop_token stop) const {
             }
         }
         if(ready)return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::unique_lock lock(impl_->wakeMutex);
+        impl_->wakeCv.wait_for(lock, std::chrono::milliseconds(1), [&] {
+            return stop.stop_requested() || impl_->doneSeq.load(std::memory_order_acquire) != seenDone;
+        });
     }
     return false;
 }
@@ -3062,19 +3214,147 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
     // Refuse the complete preparation before posting any partial union.
     if(alternate)for(const auto& clip:impl_->clips)if(selected(*clip) && !wanted(*clip,pages))return false;
     const auto releaseAll=[&]()noexcept{for(auto& clip:impl_->clips)if(selected(*clip))clip->releaseAdmission();};
-    if(!synchronous)releaseAll();
-    for(auto& clip:impl_->clips) {
-        if(!selected(*clip))continue;
-        (void)wanted(*clip,pages);
-        if(synchronous)clip->trimAdmission(pages);
-        clip->request(pages);
-        // A queued export has no page workers and advances block by block.
-        // Release pages for clips its caller has passed.
-        if(synchronous && pages.front()<0 && clip->allocatedPages)
-            (void)clip->reclaimPages(clip->requestSeq.load(std::memory_order_seq_cst));
+    if (synchronous && !alternate) {
+        // SC-414: offline export has no background page workers. Precompute the
+        // zero-delay block window once, skip inactive unallocated clips in O(1),
+        // and trim, request, service and reserve active clips in a single pass.
+        struct BlockWindow { std::int64_t s1 = 0, s2 = 0; std::int32_t f1 = 0, f2 = 0; };
+        BlockWindow zeroWin;
+        const auto winFrames = windowFrames > 0 ? windowFrames : impl_->maxFrames;
+        if (target.playing()) {
+            const auto begin = delayLeadIn(target, 0);
+            if (begin < winFrames) {
+                zeroWin.f1 = contiguousPlayback(target, begin, winFrames - begin, 0);
+                zeroWin.s1 = playbackSample(target, begin, 0);
+                const auto wrap = begin + zeroWin.f1;
+                if (wrap < winFrames) {
+                    zeroWin.s2 = playbackSample(target, wrap, 0);
+                    zeroWin.f2 = contiguousPlayback(target, wrap, winFrames - wrap, 0);
+                }
+            }
+        }
+        const auto hitZero = [&](const Clip& c) noexcept {
+            const auto hit = [&](std::int64_t s, std::int64_t f) noexcept {
+                return f > 0 && s < c.end && (c.start <= s || c.start - s < f);
+            };
+            return hit(zeroWin.s1, zeroWin.f1) || hit(zeroWin.s2, zeroWin.f2);
+        };
+        if (!impl_->syncIndexBuilt) {
+            std::vector<Clip*> fast;
+            fast.reserve(impl_->clips.size());
+            impl_->syncSpecialClips.clear();
+            impl_->syncAllocatedClips.clear();
+            for (auto& clip : impl_->clips) {
+                clip->trackedInSync = false;
+                if (clip->playbackDelay == 0 && !clip->retainedPages && !clip->streamingWarp &&
+                    !clip->r3Warp && !clip->prepared && !clip->ram) {
+                    fast.push_back(clip.get());
+                    if (clip->allocatedPages || clip->errors.load(std::memory_order_relaxed)) {
+                        clip->trackedInSync = true;
+                        impl_->syncAllocatedClips.push_back(clip.get());
+                    }
+                } else {
+                    impl_->syncSpecialClips.push_back(clip.get());
+                }
+            }
+            impl_->syncFastIndex.build(fast);
+            impl_->syncIndexBuilt = true;
+        }
+        const bool stalledNow = impl_->stalled.load(std::memory_order_acquire);
+        const auto* probeNow = impl_->requestProbe.load(std::memory_order_acquire);
+        bool singlePassReady = true;
+        bool aborted = false;
+        auto serviceClip = [&](Clip* clip, bool trackFast) {
+            if (aborted || !selected(*clip)) return;
+            (void)wanted(*clip, pages);
+            clip->trimAdmission(pages);
+            clip->request(pages);
+            if (pages.front() < 0 && clip->allocatedPages)
+                (void)clip->reclaimPages(clip->requestSeq.load(std::memory_order_seq_cst));
+            if (clip->monitorInputOnly) return;
+            if (clip->errors.load(std::memory_order_relaxed)) {
+                if (!waitForPendingWarp && (clip->prepared || clip->streamingWarp)) return;
+                releaseAll();
+                aborted = true;
+                return;
+            }
+            if (!waitForPendingWarp && clip->sourcePreparationPending()) return;
+            if (clip->streamingWarp && !clip->streamingWarp->ready()) {
+                if (!stalledNow) (void)clip->service(probeNow, false);
+                singlePassReady = false;
+                return;
+            }
+            if (pages.front() >= 0) {
+                bool serviced = false;
+                for (const auto number : pages) {
+                    if (number < 0 || clip->reserve(number)) continue;
+                    if (!serviced && !stalledNow) {
+                        if (stop.stop_requested()) { releaseAll(); aborted = true; return; }
+                        (void)clip->service(probeNow, false);
+                        if (clip->errors.load(std::memory_order_relaxed)) { releaseAll(); aborted = true; return; }
+                        serviced = true;
+                    }
+                    if (!clip->reserve(number)) singlePassReady = false;
+                }
+            }
+            if (trackFast && !clip->trackedInSync &&
+                (clip->allocatedPages || clip->errors.load(std::memory_order_relaxed))) {
+                clip->trackedInSync = true;
+                impl_->syncAllocatedClips.push_back(clip);
+            }
+        };
+        // 1. Reclaim any previously active fast clips that left the current block window.
+        for (std::size_t i = impl_->syncAllocatedClips.size(); i-- > 0;) {
+            Clip* clip = impl_->syncAllocatedClips[i];
+            if (!selected(*clip) || hitZero(*clip)) continue;
+            serviceClip(clip, false);
+            if (aborted) return false;
+            if (!clip->allocatedPages && !clip->errors.load(std::memory_order_relaxed)) {
+                clip->trackedInSync = false;
+                impl_->syncAllocatedClips[i] = impl_->syncAllocatedClips.back();
+                impl_->syncAllocatedClips.pop_back();
+            }
+        }
+        // 2. Service only the fast clips overlapping this block window in O(log N + K).
+        impl_->syncFastIndex.forEachIntersecting(zeroWin.s1, zeroWin.f1, [&](Clip* c) { serviceClip(c, true); });
+        if (aborted) return false;
+        if (zeroWin.f2 > 0) {
+            impl_->syncFastIndex.forEachIntersecting(zeroWin.s2, zeroWin.f2, [&](Clip* c) {
+                if (!(zeroWin.f1 > 0 && zeroWin.s1 < c->end && (c->start <= zeroWin.s1 || c->start - zeroWin.s1 < zeroWin.f1)))
+                    serviceClip(c, true);
+            });
+            if (aborted) return false;
+        }
+        // 3. Service any warped/delayed/ram/retained clips.
+        for (Clip* clip : impl_->syncSpecialClips) {
+            serviceClip(clip, false);
+            if (aborted) return false;
+        }
+        if (singlePassReady) return true;
+    } else {
+        if(synchronous) impl_->syncIndexBuilt = false;
+        else releaseAll();
+        for(auto& clip:impl_->clips) {
+            if(!selected(*clip))continue;
+            (void)wanted(*clip,pages);
+            if(synchronous)clip->trimAdmission(pages);
+            clip->request(pages);
+            // A queued export has no page workers and advances block by block.
+            // Release pages for clips its caller has passed.
+            if(synchronous && pages.front()<0 && clip->allocatedPages)
+                (void)clip->reclaimPages(clip->requestSeq.load(std::memory_order_seq_cst));
+        }
+        if (!synchronous) {
+            {
+                std::scoped_lock lock(impl_->wakeMutex);
+                impl_->workSeq.fetch_add(1, std::memory_order_release);
+            }
+            impl_->wakeCv.notify_all();
+        }
     }
     do {
         if(stop.stop_requested() || (keepWaiting && !keepWaiting())){releaseAll();return false;}
+        const auto seenDone = impl_->doneSeq.load(std::memory_order_acquire);
         bool ready=true;
         for(auto& clip:impl_->clips) {
             if(!selected(*clip) || clip->monitorInputOnly)continue;
@@ -3107,9 +3387,14 @@ bool ClipPlayback::primeTargets(const Transport& snapshot,const Transport* alter
         if(ready)return true;
         // Compare elapsed milliseconds rather than adding an arbitrary timeout
         // to a nanosecond time_point, which can overflow for a large duration.
-        if(std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now()-started)>=timeout){releaseAll();return false;}
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-started);
+        if(elapsed>=timeout){releaseAll();return false;}
+        const auto remaining = std::min(std::chrono::milliseconds(1), timeout - elapsed);
+        std::unique_lock lock(impl_->wakeMutex);
+        impl_->wakeCv.wait_for(lock, remaining, [&] {
+            return stop.stop_requested() || impl_->doneSeq.load(std::memory_order_acquire) != seenDone;
+        });
     } while(true);
 }
 }

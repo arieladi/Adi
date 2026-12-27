@@ -1115,6 +1115,9 @@ bool BrowserPanel::dropProject(const juce::var &description) {
 void BrowserPanel::expandProjects() {
     if (hotSwap_)
         return;
+    if ((!library_ || !library_->hasProjects()) && (!projectLibrary_ || !projectLibrary_->hasProjects()) &&
+        !revealedSample_)
+        return;
     // Insert the tracks after the files have been sorted. A group's children
     // stay in song order even when the folder is sorted by file size or date.
     for (std::size_t i = rows_.size(); i-- > 0;) {
@@ -1540,24 +1543,33 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
             }
         }
     }
-    refillRows();
-    if (!root_.grooves.available) {
+    const LibraryQuery query{search.getText().toStdString()};
+    const auto limitValue = !query.empty() ? root_.commandSettings().get("library.maxResults") : settings::Value{};
+    const auto cap = limitValue.is_number_integer() ? limitValue.get<std::int64_t>() : 0;
+    const bool hasGrooves = (library_ && library_->hasGrooves()) || (projectLibrary_ && projectLibrary_->hasGrooves());
+    const bool customLabel = !hotSwap_ && selected_ >= 0 &&
+                             !sidebar_[static_cast<std::size_t>(selected_)].userLabel.empty();
+    const std::size_t earlyCap =
+        (cap > 0 && !query.empty() && !sortAscending_ && !hasTagFilters() && !tagPanelOpen() && !customLabel &&
+         (root_.grooves.available || !hasGrooves))
+            ? static_cast<std::size_t>(cap)
+            : 0;
+    refillRows(query, earlyCap);
+    if (!root_.grooves.available && hasGrooves) {
         // Places and searches share the library snapshot with songs that can import grooves.
         const auto isGroove = [](const LibraryFile *file) { return file && file->kind == LibraryFile::Kind::Groove; };
         std::erase_if(rows_, [&](const Row &row) { return isGroove(row.file); });
         std::erase_if(shown_, isGroove);
     }
     filterRows();
-    sortRows();
+    sortRows(cap > 0 && !query.empty() ? static_cast<std::size_t>(cap) : 0);
     expandProjects();
-    if (!LibraryQuery{search.getText().toStdString()}.empty()) {
-        const auto limit = root_.commandSettings().get("library.maxResults");
-        const auto cap = limit.is_number_integer() ? limit.get<std::int64_t>() : 0;
+    if (!query.empty()) {
         if (cap > 0) {
             const auto total = std::ranges::count_if(rows_, [](const Row &row) { return row.selectable(); });
             if (total > cap) {
                 std::vector<Row> capped;
-                capped.reserve(rows_.size());
+                capped.reserve(std::min<std::size_t>(rows_.size(), static_cast<std::size_t>(cap) + 16));
                 std::optional<Row> pendingHeading;
                 std::int64_t kept = 0;
                 for (auto &row : rows_) {
@@ -1642,7 +1654,7 @@ std::int64_t BrowserPanel::droppedGroove(const juce::var& description) {
     if (!data || data->size() != 2 || (*data)[0].toString() != "adi-groove" || !(*data)[1].isInt64()) return 0;
     return static_cast<juce::int64>((*data)[1]);
 }
-void BrowserPanel::refillRows() {
+void BrowserPanel::refillRows(const LibraryQuery &query, std::size_t earlyCap) {
     shown_.clear();
     const Entry none{};
     const auto &chosen = !hotSwap_ && selected_ >= 0 ? sidebar_[static_cast<std::size_t>(selected_)] : none;
@@ -1663,7 +1675,7 @@ void BrowserPanel::refillRows() {
         catch (const std::exception& ex) { root_.say(ex.what()); }
         if (library_ && !root_.grooves.swapping()) {
             std::vector<const LibraryFile *> files;
-            library_->appendFiles(LibraryQuery{search.getText().toStdString()}, nullptr, files);
+            library_->appendFiles(query, nullptr, files);
             for (const auto *file : files) {
                 if (file->kind != LibraryFile::Kind::Groove) continue;
                 Row row;
@@ -1678,7 +1690,6 @@ void BrowserPanel::refillRows() {
     const bool showPlugins = swappingDevices || all || chosen.glyph == PlugIns;
     using Role = ::adi::detail::DeviceRole;
     const auto swapRole = swappingDevices ? ::adi::detail::deviceRole(hotSwap_->subtype) : Role::AudioEffect;
-    const LibraryQuery query{search.getText().toStdString()};
     if (favoritesShown()) {
         refillFavorites(query);
         return;
@@ -1690,11 +1701,11 @@ void BrowserPanel::refillRows() {
     if (all) {
         hits.files.swap(shown_);
         queryLibrary(query, {library_.get(), browserCatalog(), pluginScan_.listing.plugins, &devicePresets_,
-                             projectLibrary_.get()}, hits);
+                             projectLibrary_.get()}, hits, earlyCap);
         hits.files.swap(shown_);
     } else if (chosen.glyph == Project) {
         if (projectLibrary_)
-            projectLibrary_->appendSamples(query, nullptr, shown_);
+            projectLibrary_->appendSamples(query, nullptr, shown_, earlyCap);
         if (revealedSample_ && std::ranges::none_of(shown_, [this](const LibraryFile *file) {
                 return file->path == revealedSample_->path;
             }))
@@ -1705,13 +1716,13 @@ void BrowserPanel::refillRows() {
             return *entry;
         });
     } else if (library_ && chosen.glyph == Templates) {
-        library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Templates);
+        library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Templates, earlyCap);
     } else if (library_ && chosen.glyph == Tunings) {
-        library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Tunings);
+        library_->appendFiles(query, nullptr, shown_, BrowserLibrarySnapshot::FileFilter::Tunings, earlyCap);
     } else if (library_ && samples) {
-        library_->appendSamples(query, nullptr, shown_);
+        library_->appendSamples(query, nullptr, shown_, earlyCap);
     } else if (library_ && !browsePlace && !chosen.place.empty()) {
-        library_->appendFiles(query, &chosen.place, shown_);
+        library_->appendFiles(query, &chosen.place, shown_, BrowserLibrarySnapshot::FileFilter::All, earlyCap);
     }
     if (library_ && (sounds || chosen.glyph == Drums)) {
         std::vector<const LibraryFile *> files;
@@ -1738,8 +1749,10 @@ void BrowserPanel::refillRows() {
         if (!folders.empty())
             appendPlaceRows(folders, 0, 0, openFolders_[chosen.place]);
     } else {
-        for (const auto *file : shown_)
-            rows_.push_back({file, nullptr, {}});
+        const auto base = rows_.size();
+        rows_.resize(base + shown_.size());
+        for (std::size_t i = 0; i < shown_.size(); ++i)
+            rows_[base + i].file = shown_[i];
     }
     // Audio Effects in Live's folders (manual 4.10), Pd Devices ADI's own, from the catalogue.
     const auto visiblePresets = [&](std::string_view format, std::string_view uid,
@@ -1893,10 +1906,154 @@ void BrowserPanel::noteEmptySearch() {
     rows_.push_back({nullptr, nullptr, !ready_ && library ? juce::String(kNoMatchesWhileIndexing)
                                                           : kNoMatchesIn + chosen.name});
 }
-void BrowserPanel::sortRows() {
+namespace {
+int compareUtf8NamesIgnoreCase(std::string_view a, std::string_view b) {
+    const auto n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 0x80U || cb >= 0x80U) {
+            return juce::String::fromUTF8(a.data(), static_cast<int>(a.size()))
+                .compareIgnoreCase(juce::String::fromUTF8(b.data(), static_cast<int>(b.size())));
+        }
+        const auto la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+        const auto lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+        if (la != lb)
+            return la < lb ? -1 : 1;
+    }
+    return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+}
+} // namespace
+void BrowserPanel::sortRows(std::size_t flatCap) {
     if (!sortAscending_ || hotSwap_ || rows_.size() < 2)
         return;
     const auto count = rows_.size();
+    const bool scanNotice = !favoritesShown() && pluginsShown() && pluginScan_.phase == PluginScan::Phase::Scanning;
+    const std::size_t start = scanNotice ? 1U : 0U;
+    bool flatFilesOnly = count > start;
+    for (std::size_t i = start; i < count; ++i) {
+        const auto &row = rows_[i];
+        if (row.depth != 0 || row.file == nullptr || row.folder != nullptr || row.sourceTrack != 0 ||
+            !row.heading.isEmpty() || row.savedPreset != nullptr || row.device != nullptr ||
+            row.plugin != nullptr || row.grooveId != 0) {
+            flatFilesOnly = false;
+            break;
+        }
+    }
+    if (flatFilesOnly && sortColumn_ != Column::Kind) {
+        const bool up = *sortAscending_;
+        const std::size_t flatCount = count - start;
+        const auto byNameAsc = [&](const LibraryFile *a, const LibraryFile *b) {
+            return compareUtf8NamesIgnoreCase(a->name, b->name);
+        };
+        if (sortColumn_ == Column::Name && library_ && library_->hasFastNameRanks()) {
+            const std::uint32_t maxRank = library_->maxNameRank();
+            std::vector<std::pair<std::uint32_t, const LibraryFile *>> keyed;
+            keyed.reserve(flatCount);
+            bool allRanked = true;
+            for (std::size_t i = 0; i < flatCount; ++i) {
+                const auto *file = rows_[start + i].file;
+                const auto rank = library_->nameRankOf(file);
+                if (rank == UINT32_MAX) {
+                    allRanked = false;
+                    break;
+                }
+                keyed.emplace_back(up ? rank : (maxRank - rank), file);
+            }
+            if (allRanked) {
+                // Stable 2-pass 16-bit radix sort on dense rank keys: O(N) regardless of input order.
+                const std::size_t highBuckets = static_cast<std::size_t>(maxRank >> 16U) + 1U;
+                std::vector<std::pair<std::uint32_t, const LibraryFile *>> scratch(flatCount);
+                std::vector<std::uint32_t> counts(65536U, 0);
+                for (const auto &[k, f] : keyed) {
+                    (void)f;
+                    ++counts[k & 0xFFFFU];
+                }
+                std::uint32_t sum = 0;
+                for (auto &c : counts) {
+                    const auto prev = c;
+                    c = sum;
+                    sum += prev;
+                }
+                for (const auto &entry : keyed)
+                    scratch[counts[entry.first & 0xFFFFU]++] = entry;
+                if (highBuckets > 1U) {
+                    std::vector<std::uint32_t> hiCounts(highBuckets, 0);
+                    for (const auto &[k, f] : scratch) {
+                        (void)f;
+                        ++hiCounts[k >> 16U];
+                    }
+                    std::uint32_t hiSum = 0;
+                    for (auto &c : hiCounts) {
+                        const auto prev = c;
+                        c = hiSum;
+                        hiSum += prev;
+                    }
+                    for (const auto &entry : scratch)
+                        keyed[hiCounts[entry.first >> 16U]++] = entry;
+                } else {
+                    keyed.swap(scratch);
+                }
+                const std::size_t keep = (flatCap > 0 && flatCount > flatCap) ? flatCap : flatCount;
+                rows_.resize(start + keep);
+                shown_.resize(keep);
+                for (std::size_t i = 0; i < keep; ++i) {
+                    const auto *file = keyed[i].second;
+                    rows_[start + i].file = file;
+                    shown_[i] = file;
+                }
+                return;
+            }
+        }
+        std::vector<const LibraryFile *> files(flatCount);
+        std::vector<std::uint32_t> order(flatCount);
+        for (std::size_t i = 0; i < flatCount; ++i) {
+            files[i] = rows_[start + i].file;
+            order[i] = static_cast<std::uint32_t>(i);
+        }
+        const auto beforeFlat = [&](std::uint32_t a, std::uint32_t b) {
+            const auto *fa = files[a];
+            const auto *fb = files[b];
+            const auto tieName = [&] {
+                const int cmp = byNameAsc(fa, fb);
+                if (cmp != 0)
+                    return sortColumn_ == Column::Name && !up ? cmp > 0 : cmp < 0;
+                return a < b;
+            };
+            if (sortColumn_ == Column::DateModified) {
+                const bool ha = fa->modifiedNs != 0, hb = fb->modifiedNs != 0;
+                if (ha != hb)
+                    return !ha;
+                if (!ha || fa->modifiedNs == fb->modifiedNs)
+                    return tieName();
+                return up ? fa->modifiedNs < fb->modifiedNs : fa->modifiedNs > fb->modifiedNs;
+            }
+            if (sortColumn_ == Column::Size) {
+                const bool ha = fa->size != 0, hb = fb->size != 0;
+                if (ha != hb)
+                    return !ha;
+                if (!ha || fa->size == fb->size)
+                    return tieName();
+                return up ? fa->size < fb->size : fa->size > fb->size;
+            }
+            return tieName();
+        };
+        const std::size_t keep = (flatCap > 0 && flatCount > flatCap) ? flatCap : flatCount;
+        if (keep < flatCount) {
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keep), order.end(), beforeFlat);
+            order.resize(keep);
+        } else {
+            std::sort(order.begin(), order.end(), beforeFlat);
+        }
+        rows_.resize(start + keep);
+        shown_.resize(keep);
+        for (std::size_t i = 0; i < keep; ++i) {
+            const auto *file = files[order[i]];
+            rows_[start + i].file = file;
+            shown_[i] = file;
+        }
+        return;
+    }
     std::vector<std::size_t> ends(count);
     std::vector<juce::String> names, kinds;
     names.reserve(rows_.size());
@@ -1976,7 +2133,6 @@ void BrowserPanel::sortRows() {
         }
     };
     // Favorites has no scan progress row, even when it includes plug-ins.
-    const bool scanNotice = !favoritesShown() && pluginsShown() && pluginScan_.phase == PluginScan::Phase::Scanning;
     if (scanNotice)
         append(0);
     appendSorted(appendSorted, scanNotice ? 1u : 0u, count);

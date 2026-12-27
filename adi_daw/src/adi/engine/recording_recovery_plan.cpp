@@ -29,6 +29,7 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::size_t maxJsonBytes = 256U * 1024U;
+constexpr std::size_t maxMidiJournalBytes = 16U * 1024U * 1024U;
 constexpr std::size_t maxTargets = 256;
 constexpr std::string_view stagePrefix = ".adi-take-stage-";
 constexpr std::string_view sessionPrefix = "session-";
@@ -111,13 +112,13 @@ void shape(const fs::path& directory, std::size_t targets, bool prepared) {
     }
     std::size_t count = 0;
     for (const auto& entry : fs::directory_iterator(directory)) {
-        if (++count > targets + 11)
+        if (++count > targets + 12)
             refuse("too many files in the take directory");
         ordinary(entry.path(), false);
         const auto name = entry.path().filename();
         if (expected.erase(name) != 0)
             continue;
-        if (prepared && (name == fs::path("start.json") || name == fs::path("gaps.json")))
+        if (prepared && (name == fs::path("start.json") || name == fs::path("gaps.json") || name == fs::path("midi.jsonl")))
             continue;
         // A killed atomic metadata publication can leave a private stage. It
         // is never read as a plan or deleted by inspection. Refuse all others.
@@ -278,9 +279,21 @@ void validate(const TakePlan& plan) {
     (void)textField(Json(plan.projectUuid));
     (void)textField(Json(plan.sourceProject), 65536);
     (void)formatName(plan.format);
-    if (plan.sampleRate < 8000 || plan.sampleRate > 768000 || plan.targets.empty() ||
+    const bool hasMidi = plan.midi && !plan.midi->tracks.empty();
+    if (plan.sampleRate < 8000 || plan.sampleRate > 768000 || (plan.targets.empty() && !hasMidi) ||
         plan.targets.size() > maxTargets || plan.identities.size() != plan.targets.size())
         refuse("invalid recording rate or targets");
+    if (plan.midi) {
+        if (plan.midi->tracks.empty() || plan.midi->tracks.size() > maxTargets)
+            refuse("invalid MIDI recovery target list");
+        if (plan.midi->loop && (plan.midi->loopBeginTick < 0 || plan.midi->loopEndTick <= plan.midi->loopBeginTick))
+            refuse("invalid MIDI recovery loop");
+        std::set<std::int64_t> midiTracks;
+        for (const auto& mt : plan.midi->tracks) {
+            if (mt.trackId <= 0 || !midiTracks.insert(mt.trackId).second || mt.quantizeGrid < 0 || mt.quantizeAlternate < 0)
+                refuse("invalid or duplicate MIDI recovery track");
+        }
+    }
     std::set<std::int64_t> tracks;
     std::set<media::FileIdentity> identities;
     for (std::size_t i = 0; i < plan.targets.size(); ++i) {
@@ -311,7 +324,16 @@ Json encode(const TakePlan& plan) {
         {"placementOffsetSamples", plan.placementOffsetSamples}};
     // A take beside a slow device keeps the song's delay, so a recovered take lands as it would
     // have (SC-694). Without one the plan stays at schema 2.
-    if (plan.songDelaySamples != 0) {
+    if (plan.midi) {
+        value["schema"] = 4;
+        value["songDelaySamples"] = plan.songDelaySamples;
+        auto mtracks = Json::array();
+        for (const auto& mt : plan.midi->tracks)
+            mtracks.push_back({{"trackId", mt.trackId}, {"grid", mt.quantizeGrid}, {"alternate", mt.quantizeAlternate}});
+        value["midi"] = {{"loop", plan.midi->loop}, {"overdub", plan.midi->overdub},
+                         {"loopBeginTick", plan.midi->loopBeginTick}, {"loopEndTick", plan.midi->loopEndTick},
+                         {"tracks", std::move(mtracks)}};
+    } else if (plan.songDelaySamples != 0) {
         value["schema"] = 3;
         value["songDelaySamples"] = plan.songDelaySamples;
     }
@@ -330,10 +352,14 @@ Json encode(const TakePlan& plan) {
 }
 TakePlan decode(const Json& value) {
     const auto schema = unsignedInteger(value.at("schema"));
-    const bool delayed = schema == 3;
+    const bool hasMidiSchema = schema == 4;
+    const bool delayed = schema == 3 || hasMidiSchema;
     const bool placed = schema == 2 || delayed;
     if (schema == 1)
         fields(value, {"schema", "phase", "recordingId", "projectUuid", "sourceProject", "sampleRate", "format", "targets", "loop"});
+    else if (hasMidiSchema)
+        fields(value, {"schema", "phase", "recordingId", "projectUuid", "sourceProject", "sampleRate", "format", "targets", "loop",
+                       "placementOffsetSamples", "songDelaySamples", "midi"});
     else if (delayed)
         fields(value, {"schema", "phase", "recordingId", "projectUuid", "sourceProject", "sampleRate", "format", "targets", "loop",
                        "placementOffsetSamples", "songDelaySamples"});
@@ -360,8 +386,28 @@ TakePlan decode(const Json& value) {
         plan.format = audio::WavFormat::Float32;
     else
         refuse("unsupported recording encoding");
+    if (hasMidiSchema) {
+        const auto& m = value.at("midi");
+        fields(m, {"loop", "overdub", "loopBeginTick", "loopEndTick", "tracks"});
+        if (!m.at("loop").is_boolean() || !m.at("overdub").is_boolean())
+            refuse("invalid MIDI recovery flags");
+        MidiRecoveryPlan mp;
+        mp.loop = m.at("loop").get<bool>();
+        mp.overdub = m.at("overdub").get<bool>();
+        mp.loopBeginTick = sampleInteger(m.at("loopBeginTick"));
+        mp.loopEndTick = sampleInteger(m.at("loopEndTick"));
+        const auto& mtracks = m.at("tracks");
+        if (!mtracks.is_array() || mtracks.empty() || mtracks.size() > maxTargets)
+            refuse("invalid MIDI recovery tracks");
+        for (const auto& mt : mtracks) {
+            fields(mt, {"trackId", "grid", "alternate"});
+            mp.tracks.push_back({sampleInteger(mt.at("trackId")), sampleInteger(mt.at("grid")),
+                                 sampleInteger(mt.at("alternate"))});
+        }
+        plan.midi = std::move(mp);
+    }
     const auto& targets = value.at("targets");
-    if (!targets.is_array() || targets.empty() || targets.size() > maxTargets)
+    if (!targets.is_array() || (targets.empty() && !plan.midi) || targets.size() > maxTargets)
         refuse("invalid target list");
     for (const auto& item : targets) {
         if (placed) fields(item, {"trackId", "channels", "file", "identity", "placementOffsetSamples"});
@@ -584,20 +630,28 @@ std::vector<LaunchTake> findLaunchTakes() {
                         continue;
                     const auto target=media::pathFromUtf8(textField(record.at("directory"),65536));
                     auto take=openInactive(target);
-                    if(take.plan.recordingId!=id || absent(target/"start.json"))
+                    if(take.plan.recordingId!=id)
                         continue;
-                    bool hasAudio=true;
-                    for(std::size_t i=0;i<take.plan.targets.size();++i) {
-                        const auto channels=static_cast<std::uint16_t>(take.plan.targets[i].channels.size());
-                        if(inspectWave(target/takeName(i),take.plan.identities[i],
-                                       {take.plan.sampleRate,channels,take.plan.format}).frames==0) {
-                            hasAudio=false;
-                            break;
+                    bool hasAudio=!take.plan.targets.empty() && !absent(target/"start.json");
+                    if(hasAudio) {
+                        for(std::size_t i=0;i<take.plan.targets.size();++i) {
+                            const auto channels=static_cast<std::uint16_t>(take.plan.targets[i].channels.size());
+                            if(inspectWave(target/takeName(i),take.plan.identities[i],
+                                           {take.plan.sampleRate,channels,take.plan.format}).frames==0) {
+                                hasAudio=false;
+                                break;
+                            }
                         }
                     }
-                    if(!hasAudio)continue;
+                    const bool hasMidi=take.plan.midi.has_value() && hasRecoverableMidi(target,id);
+                    if(!hasAudio && !hasMidi)continue;
                     auto& item=result.emplace_back(LaunchTake{target,take.plan.sourceProject,take.plan.projectUuid,id,{}});
                     for(const auto& track:take.plan.targets)item.tracks.push_back(track.trackId);
+                    if(hasMidi) {
+                        for(const auto& mt:take.plan.midi->tracks)
+                            if(std::find(item.tracks.begin(),item.tracks.end(),mt.trackId)==item.tracks.end())
+                                item.tracks.push_back(mt.trackId);
+                    }
                     seen.insert(id);
                 } catch(const std::exception&) {
                     // A replaced, malformed or incomplete take is neither
@@ -623,7 +677,8 @@ OwnedPlan begin(const AudioRecordingSpec& spec, const fs::path& directory, std::
     plan.songDelaySamples = spec.songDelaySamples;
     plan.targets = spec.targets;
     plan.loop = spec.loop;
-    if (plan.targets.empty() || plan.targets.size() > maxTargets)
+    plan.midi = spec.midi;
+    if ((plan.targets.empty() && (!plan.midi || plan.midi->tracks.empty())) || plan.targets.size() > maxTargets)
         refuse("invalid target list");
     shape(owned, plan.targets.size(), false);
     for (std::size_t i = 0; i < plan.targets.size(); ++i)
@@ -741,5 +796,309 @@ OwnedPlan openInactive(const fs::path& directory) {
     if (!absent(owned / "start.json"))
         (void)readStart(owned, plan.recordingId);
     return {std::move(plan), std::move(ownership), {}};
+}
+
+MidiOwnedTake beginMidiTake(const AudioRecordingSpec& spec, const fs::path& workFolder, std::string_view projectUuid) {
+    ownerOnly();
+    if (!spec.midi || spec.midi->tracks.empty())
+        refuse("MIDI recovery take has no armed tracks");
+    if (workFolder.empty())
+        refuse("MIDI recovery work folder is empty");
+    fs::create_directories(workFolder);
+    const auto root = checkedDirectory(fs::canonical(workFolder));
+    fs::path owned;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        auto candidate = root / ("adi-rec-" + newId());
+        if (fs::create_directory(candidate)) {
+            owned = checkedDirectory(fs::canonical(candidate));
+            break;
+        }
+    }
+    if (owned.empty())
+        refuse("cannot reserve private MIDI recording directory");
+    try {
+        auto plan = begin(spec, owned, projectUuid);
+        auto launchWarning = registerLaunchTake(owned, plan.plan);
+        if (!launchWarning.empty())
+            plan.warning = std::move(launchWarning);
+        return {std::move(plan), std::move(owned)};
+    } catch (...) {
+        std::error_code cleanup;
+        fs::remove_all(owned, cleanup);
+        throw;
+    }
+}
+
+std::error_code discardMidiTake(std::string_view recordingId, const fs::path& directory,
+                                std::shared_ptr<media::ProjectFileLease>& ownership) noexcept {
+    ownership.reset();
+    if (!recordingId.empty())
+        forgetLaunchTake(recordingId);
+    if (directory.empty())
+        return {};
+    std::error_code error;
+    fs::remove_all(directory, error);
+    return error;
+}
+
+void appendMidiRecords(const fs::path& directory, std::string_view recordingId,
+                       std::span<const MidiJournalRecord> records) {
+    if (records.empty())
+        return;
+    const auto owned = checkedDirectory(directory);
+    if (!hexId(recordingId))
+        refuse("invalid MIDI journal recording ID");
+    std::string payload;
+    for (const auto& rec : records) {
+        Json line{{"schema", 1}, {"recordingId", std::string(recordingId)}};
+        switch (rec.kind) {
+        case MidiJournalRecord::Kind::Span:
+            line["kind"] = "span";
+            line["capturedStart"] = rec.span.capturedStart;
+            line["capturedEnd"] = rec.span.capturedEnd;
+            line["starts"] = rec.span.starts;
+            line["ends"] = rec.span.ends;
+            break;
+        case MidiJournalRecord::Kind::Wrap:
+            line["kind"] = "wrap";
+            break;
+        case MidiJournalRecord::Kind::NoteOn:
+            line["kind"] = "on";
+            line["track"] = rec.note.track;
+            line["pass"] = rec.note.pass;
+            line["index"] = rec.note.index;
+            line["start"] = rec.note.startTicks;
+            line["key"] = rec.note.key;
+            line["vel"] = rec.note.velocity;
+            line["ch"] = rec.note.channel;
+            line["cents"] = rec.note.cents;
+            break;
+        case MidiJournalRecord::Kind::NoteOff:
+            line["kind"] = "off";
+            line["track"] = rec.note.track;
+            line["pass"] = rec.note.pass;
+            line["index"] = rec.note.index;
+            line["dur"] = rec.note.duration;
+            line["rvel"] = rec.note.releaseVelocity;
+            break;
+        case MidiJournalRecord::Kind::NoteDrop:
+            line["kind"] = "drop";
+            line["track"] = rec.note.track;
+            line["pass"] = rec.note.pass;
+            line["index"] = rec.note.index;
+            break;
+        case MidiJournalRecord::Kind::Expression:
+            line["kind"] = "expr";
+            line["track"] = rec.expr.track;
+            line["pass"] = rec.expr.pass;
+            line["index"] = rec.expr.index;
+            line["dim"] = rec.expr.dim;
+            line["time"] = rec.expr.timeTicks;
+            line["val"] = rec.expr.value;
+            break;
+        case MidiJournalRecord::Kind::Controller:
+            line["kind"] = "cc";
+            line["track"] = rec.cc.track;
+            line["pass"] = rec.cc.pass;
+            line["ch"] = rec.cc.channel;
+            line["cc"] = rec.cc.controller;
+            line["time"] = rec.cc.timeTicks;
+            line["val"] = rec.cc.value;
+            break;
+        }
+        payload += line.dump();
+        payload.push_back('\n');
+    }
+    const auto path = owned / "midi.jsonl";
+    NativeFile file;
+#if defined(_WIN32)
+    file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file.value == INVALID_HANDLE_VALUE)
+        refuse("cannot open MIDI journal for append");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.value, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+        refuse("MIDI journal is not an ordinary file");
+    DWORD written = 0;
+    if (!WriteFile(file.value, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) ||
+        static_cast<std::size_t>(written) != payload.size())
+        refuse("MIDI journal write failed");
+#else
+    file.value = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (file.value < 0)
+        refuse("cannot open MIDI journal for append");
+    struct stat info{};
+    if (::fstat(file.value, &info) != 0 || !S_ISREG(info.st_mode))
+        refuse("MIDI journal is not an ordinary file");
+    std::size_t offset = 0;
+    while (offset < payload.size()) {
+        const auto written = ::write(file.value, payload.data() + offset, payload.size() - offset);
+        if (written < 0 && errno == EINTR)
+            continue;
+        if (written <= 0)
+            refuse("MIDI journal write failed");
+        offset += static_cast<std::size_t>(written);
+    }
+#endif
+}
+
+RecoveredMidiJournal readMidiJournal(const fs::path& directory, std::string_view recordingId) {
+    const auto owned = checkedDirectory(directory);
+    if (!hexId(recordingId))
+        refuse("invalid MIDI journal recording ID");
+    const auto path = owned / "midi.jsonl";
+    if (absent(path))
+        return {};
+    ordinary(path, false);
+    NativeFile file;
+#if defined(_WIN32)
+    file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file.value == INVALID_HANDLE_VALUE)
+        refuse("cannot open MIDI journal for reading");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.value, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+        refuse("MIDI journal is not an ordinary file");
+#else
+    file.value = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (file.value < 0)
+        refuse("cannot open MIDI journal for reading");
+    struct stat info{};
+    if (::fstat(file.value, &info) != 0 || !S_ISREG(info.st_mode))
+        refuse("MIDI journal is not an ordinary file");
+#endif
+    std::string content;
+    std::array<char, 8192> buffer{};
+    for (;;) {
+#if defined(_WIN32)
+        DWORD received = 0;
+        if (!ReadFile(file.value, buffer.data(), static_cast<DWORD>(buffer.size()), &received, nullptr))
+            refuse("MIDI journal read failed");
+        const auto count = static_cast<std::size_t>(received);
+#else
+        ssize_t received;
+        do { received = ::read(file.value, buffer.data(), buffer.size()); }
+        while (received < 0 && errno == EINTR);
+        if (received < 0)
+            refuse("MIDI journal read failed");
+        const auto count = static_cast<std::size_t>(received);
+#endif
+        if (count == 0)
+            break;
+        if (count > maxMidiJournalBytes - content.size())
+            refuse("MIDI journal exceeds its byte limit");
+        content.append(buffer.data(), count);
+    }
+    RecoveredMidiJournal result;
+    std::size_t pos = 0;
+    while (pos < content.size()) {
+        const auto nl = content.find('\n', pos);
+        if (nl == std::string::npos) {
+            // Partial line left by a crash mid-write: keep every earlier complete record.
+            result.truncatedTail = true;
+            break;
+        }
+        const auto line = content.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (line.empty())
+            continue;
+        Json obj;
+        try {
+            obj = parse(line);
+        } catch (const std::exception&) {
+            if (pos >= content.size()) {
+                result.truncatedTail = true;
+                break;
+            }
+            throw;
+        }
+        if (unsignedInteger(obj.at("schema")) != 1 || textField(obj.at("recordingId")) != recordingId)
+            refuse("MIDI journal line does not belong to this recording");
+        const auto kind = textField(obj.at("kind"));
+        MidiJournalRecord rec;
+        if (kind == "span") {
+            fields(obj, {"schema", "recordingId", "kind", "capturedStart", "capturedEnd", "starts", "ends"});
+            rec.kind = MidiJournalRecord::Kind::Span;
+            rec.span.capturedStart = sampleInteger(obj.at("capturedStart"));
+            rec.span.capturedEnd = sampleInteger(obj.at("capturedEnd"));
+            const auto& starts = obj.at("starts");
+            const auto& ends = obj.at("ends");
+            if (!starts.is_array() || !ends.is_array() || starts.size() != ends.size() || starts.size() > maxTargets)
+                refuse("invalid MIDI span tracks");
+            for (const auto& s : starts) rec.span.starts.push_back(sampleInteger(s));
+            for (const auto& e : ends) rec.span.ends.push_back(sampleInteger(e));
+        } else if (kind == "wrap") {
+            fields(obj, {"schema", "recordingId", "kind"});
+            rec.kind = MidiJournalRecord::Kind::Wrap;
+        } else if (kind == "on") {
+            fields(obj, {"schema", "recordingId", "kind", "track", "pass", "index", "start", "key", "vel", "ch", "cents"});
+            rec.kind = MidiJournalRecord::Kind::NoteOn;
+            rec.note.track = static_cast<std::size_t>(unsignedInteger(obj.at("track")));
+            rec.note.pass = static_cast<std::size_t>(unsignedInteger(obj.at("pass")));
+            rec.note.index = static_cast<std::size_t>(unsignedInteger(obj.at("index")));
+            rec.note.startTicks = offsetInteger(obj.at("start"));
+            rec.note.key = static_cast<int>(unsignedInteger(obj.at("key")));
+            rec.note.velocity = static_cast<int>(unsignedInteger(obj.at("vel")));
+            rec.note.channel = static_cast<int>(unsignedInteger(obj.at("ch")));
+            rec.note.cents = obj.at("cents").is_number() ? obj.at("cents").get<double>() : 0.0;
+            if (!std::isfinite(rec.note.cents) || rec.note.key > 127 || rec.note.velocity < 1 || rec.note.velocity > 127 || rec.note.channel > 15)
+                refuse("invalid MIDI note-on record");
+        } else if (kind == "off") {
+            fields(obj, {"schema", "recordingId", "kind", "track", "pass", "index", "dur", "rvel"});
+            rec.kind = MidiJournalRecord::Kind::NoteOff;
+            rec.note.track = static_cast<std::size_t>(unsignedInteger(obj.at("track")));
+            rec.note.pass = static_cast<std::size_t>(unsignedInteger(obj.at("pass")));
+            rec.note.index = static_cast<std::size_t>(unsignedInteger(obj.at("index")));
+            rec.note.duration = std::max<std::int64_t>(1, sampleInteger(obj.at("dur")));
+            rec.note.releaseVelocity = static_cast<int>(unsignedInteger(obj.at("rvel")));
+            if (rec.note.releaseVelocity > 127)
+                refuse("invalid MIDI note-off record");
+        } else if (kind == "drop") {
+            fields(obj, {"schema", "recordingId", "kind", "track", "pass", "index"});
+            rec.kind = MidiJournalRecord::Kind::NoteDrop;
+            rec.note.track = static_cast<std::size_t>(unsignedInteger(obj.at("track")));
+            rec.note.pass = static_cast<std::size_t>(unsignedInteger(obj.at("pass")));
+            rec.note.index = static_cast<std::size_t>(unsignedInteger(obj.at("index")));
+        } else if (kind == "expr") {
+            fields(obj, {"schema", "recordingId", "kind", "track", "pass", "index", "dim", "time", "val"});
+            rec.kind = MidiJournalRecord::Kind::Expression;
+            rec.expr.track = static_cast<std::size_t>(unsignedInteger(obj.at("track")));
+            rec.expr.pass = static_cast<std::size_t>(unsignedInteger(obj.at("pass")));
+            rec.expr.index = static_cast<std::size_t>(unsignedInteger(obj.at("index")));
+            rec.expr.dim = static_cast<std::uint16_t>(unsignedInteger(obj.at("dim")));
+            rec.expr.timeTicks = sampleInteger(obj.at("time"));
+            if (!obj.at("val").is_number())
+                refuse("invalid MIDI expression value");
+            rec.expr.value = static_cast<float>(obj.at("val").get<double>());
+            if (!std::isfinite(rec.expr.value))
+                refuse("nonfinite MIDI expression value");
+        } else if (kind == "cc") {
+            fields(obj, {"schema", "recordingId", "kind", "track", "pass", "ch", "cc", "time", "val"});
+            rec.kind = MidiJournalRecord::Kind::Controller;
+            rec.cc.track = static_cast<std::size_t>(unsignedInteger(obj.at("track")));
+            rec.cc.pass = static_cast<std::size_t>(unsignedInteger(obj.at("pass")));
+            rec.cc.channel = static_cast<int>(unsignedInteger(obj.at("ch")));
+            rec.cc.controller = static_cast<int>(unsignedInteger(obj.at("cc")));
+            rec.cc.timeTicks = offsetInteger(obj.at("time"));
+            if (!obj.at("val").is_number())
+                refuse("invalid MIDI controller value");
+            rec.cc.value = obj.at("val").get<double>();
+            if (!std::isfinite(rec.cc.value) || rec.cc.value < 0.0 || rec.cc.value > 1.0 || rec.cc.channel > 15)
+                refuse("invalid MIDI controller record");
+        } else {
+            refuse("unknown MIDI journal record kind");
+        }
+        result.records.push_back(std::move(rec));
+    }
+    return result;
+}
+
+bool hasRecoverableMidi(const fs::path& directory, std::string_view recordingId) {
+    const auto journal = readMidiJournal(directory, recordingId);
+    return std::any_of(journal.records.begin(), journal.records.end(), [](const MidiJournalRecord& rec) {
+        return rec.kind == MidiJournalRecord::Kind::NoteOn || rec.kind == MidiJournalRecord::Kind::Controller;
+    });
 }
 }
