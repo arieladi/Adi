@@ -219,6 +219,9 @@ public:
     /// have run, before they commit, so a test can prove a failed create
     /// rolls back and leaves no file behind. One-shot; tests only.
     static void failNextCreateBeforeCommitForTest() noexcept;
+    /// Test seam: how the volume treats the safety copies this thread's opens
+    /// publish. Default hooks use the real volume again. Tests only.
+    static void setSafetyCopyVolumeForTest(const media::PublishHooks&);
 
     /// Open an existing project. Verifies `application_id` before trusting any
     /// table, and downgrades to read-only if the file's major schema is newer
@@ -445,7 +448,7 @@ private:
         const std::shared_ptr<media::ProjectFileLease>&, int, StoreFileCollision, StoreSaveKind,
         const std::function<void(SQLite::Database&)>&, std::stop_token = {}, const StoreFileSave::Progress& = {},
         const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve,
-        bool verifyBackup = false, StoreFileSave::ReplacementRename = nullptr);
+        bool verifyBackup = false, StoreFileSave::ReplacementRename = nullptr, bool safetyCopy = false);
     StoreFileResult switchToCopy(const std::filesystem::path&, const CopyState&, gesture::detail::NavigationPermit&,
         std::unique_ptr<Store>& retired, const StoreFileSave* pending = nullptr);
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,

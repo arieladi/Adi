@@ -961,6 +961,15 @@ std::string StoreFileSave::closeReplacedProject() {
     return folded ? std::string{} : "old project is still in use; its WAL could not be folded";
 }
 
+namespace {
+media::PublishHooks& safetyCopyVolume() {
+    thread_local media::PublishHooks hooks;
+    return hooks;
+}
+}
+
+void Store::setSafetyCopyVolumeForTest(const media::PublishHooks& hooks) { safetyCopyVolume() = hooks; }
+
 fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std::int64_t now,
                                     const std::shared_ptr<media::ProjectFileLease>& sourceLease) {
     // The migration connection holds the writer lock. Read the committed
@@ -1001,7 +1010,7 @@ fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std
         }, {}, [&](StoreSaveProgress stage) {
             if (stage.phase == StoreSavePhase::publishing)
                 checkSource(&reader);
-        });
+        }, nullptr, StoreCopyPolicy::preserve, false, nullptr, true);
     if (!copied.ok || !copied.durable)
         throw std::runtime_error("could not publish a durable safety copy");
     return backupPath;
@@ -1601,7 +1610,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
     const std::shared_ptr<media::ProjectFileLease>& sourceLease, int major, StoreFileCollision collision, StoreSaveKind kind,
     const std::function<void(SQLite::Database&)>& snapshot, std::stop_token stop, const StoreFileSave::Progress& progress,
     const StoreFileSave* pending, StoreCopyPolicy copyPolicy, bool verifyBackup,
-    StoreFileSave::ReplacementRename rename) {
+    StoreFileSave::ReplacementRename rename, bool safetyCopy) {
     try {
         const FileSaveAdmission admission(sourceLease);
         if (!admission) return {false, kExportFileSaveRefusal, {}};
@@ -1740,7 +1749,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         }else{
             if(projectDestinationReady(target))return {false,"destination acquired unrecovered SQLite sidecars",{}};
             if(mediaToMove)mediaToMove->publish();
-            media::PublishHooks hooks;
+            media::PublishHooks hooks = safetyCopy ? safetyCopyVolume() : media::PublishHooks{};
             hooks.stop = stop;
             hooks.captureDigest = captureCopyDigest;
             result=media::publishFile(staged,target,hooks,media::PublishPolicy::AtomicOnly);

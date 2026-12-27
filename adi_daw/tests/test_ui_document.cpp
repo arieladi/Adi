@@ -13459,6 +13459,51 @@ void writeProtectedProject(const std::filesystem::path &dir) {
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "write-protected: Save As gives an editable project");
 }
+// An older song whose safety copy cannot be saved opens read-only; the notice says why and what helps.
+void projectWithoutSafetyCopy(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto path = dir / "Older.adi";
+    std::string error;
+    {
+        auto made = ui::ProjectDocument::open(path, true, {}, error);
+        check(made != nullptr, "no safety copy: make the project");
+        if (!made)
+            return;
+    }
+    {
+        // The same song in format 1.24, which had no Session View tables.
+        SQLite::Database db(media::pathUtf8(path), SQLite::OPEN_READWRITE);
+        db.exec("DROP TRIGGER clips_validate_session_insert; DROP TRIGGER clips_validate_session_update;"
+                "DROP TABLE clip_launch; DROP TABLE clip_slots; DROP TABLE scenes;"
+                "UPDATE adi_meta SET value='24' WHERE key='schema_minor'; PRAGMA user_version=1024;");
+    }
+    struct Volume {
+        Volume() {
+            media::PublishHooks hooks;
+            hooks.syncDirectory = [](const fs::path &) { return std::make_error_code(std::errc::io_error); };
+            Store::setSafetyCopyVolumeForTest(hooks);
+        }
+        ~Volume() { Store::setSafetyCopyVolumeForTest({}); }
+    } volume;
+    auto doc = ui::ProjectDocument::open(path, false, {}, error);
+    check(doc != nullptr, "no safety copy: the older project opens");
+    if (!doc) {
+        std::printf("no safety copy open: %s\n", error.c_str());
+        return;
+    }
+    check(doc->store().readOnly() && doc->warning().find("safety copy") != std::string::npos &&
+              doc->warning().find("Save As") != std::string::npos &&
+              doc->warning().find("write-protected") == std::string::npos,
+          "no safety copy: the open notice says why it is read-only, without blaming file permissions");
+    OpRequest rename;
+    rename.opType = "track.rename";
+    rename.payload = {{"id", 4}, {"name", "Kept by Save As"}};
+    check(!doc->ops().submit(rename).ok, "no safety copy: an edit is refused");
+    const auto saved = dir / "Saved" / "Saved.adi";
+    fs::create_directory(saved.parent_path());
+    check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
+          "no safety copy: Save As gives an editable project");
+}
 void outsideProjectEdits(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true, {}, error);
@@ -14245,6 +14290,8 @@ int main(int argc, char **argv) {
         newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
         writeProtectedProject(protectedDir.path());
+        test::TempDirectory noSafetyCopyDir("ui_document", "no-safety-copy");
+        projectWithoutSafetyCopy(noSafetyCopyDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");
         discardRefusalSaid(refusedDir.path());
         test::TempDirectory dragDir("ui_document", "drag");
