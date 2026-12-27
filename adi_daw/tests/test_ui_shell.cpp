@@ -32336,8 +32336,18 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                                            static_cast<float>(sample.waveArea().getCentreY())};
             };
             const auto begin = waveformPoint(beat), end = waveformPoint(3 * beat);
+            // SC-210: the pointer may travel farther between the last drag and release.
+            sample.mouseDown(pressAt(sample, end, juce::ModifierKeys::leftButtonModifier));
+            sample.mouseDrag(dragAt(sample, end, begin, juce::ModifierKeys::leftButtonModifier));
+            sample.mouseUp(dragAt(sample, end, end));
+            const auto collapsedMenu = sample.warpContextMenu();
+            bool offersSelection = false;
+            for (juce::PopupMenu::MenuItemIterator it(collapsedMenu); it.next();)
+                offersSelection |= it.getItem().text.startsWith("Warp Selection as");
+            check(!offersSelection, "SC-210: releasing at the starting beat clears the waveform selection");
+
             sample.mouseDown(pressAt(sample, begin, juce::ModifierKeys::leftButtonModifier));
-            sample.mouseDrag(dragAt(sample, begin, end, juce::ModifierKeys::leftButtonModifier));
+            sample.mouseDrag(dragAt(sample, begin, waveformPoint(2 * beat), juce::ModifierKeys::leftButtonModifier));
             sample.mouseUp(dragAt(sample, begin, end));
             sample.onWarpContextMenu = [](juce::Point<int>) {};
             sample.mouseDown(pressAt(sample, begin, juce::ModifierKeys::rightButtonModifier));
