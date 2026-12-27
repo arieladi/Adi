@@ -697,7 +697,7 @@ std::vector<std::string> tablesAddedAfter(int fromMinor) {
 
 namespace {
 bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
-                   const std::function<void()>& beforeUpgrade = {}) {
+                   const std::function<void()>& beforeUpgrade = {}, bool* diskFull = nullptr) {
     const auto& steps = migrationSteps();
     // The table must cover every used minor exactly once, in order; a gap would
     // leave a file claiming a version whose objects it lacks. The numbers that
@@ -809,6 +809,10 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
         db.exec("PRAGMA user_version = " + std::to_string(kUserVersion));
         txn.commit();
         return true;
+    } catch (const SQLite::Exception& e) {
+        error = e.what();
+        if (diskFull) *diskFull = (e.getErrorCode() & 0xff) == SQLITE_FULL;
+        return false;
     } catch (const std::exception& e) {
         error = e.what();
         return false;
@@ -1340,46 +1344,76 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     // place readers are protected, rather than a guard in every reader.
     // A newer minor is never touched (SPEC §11): `minor < kSchemaMinor` only.
     std::optional<int> upgradedFrom;
-    std::filesystem::path upgradeBackup;
+    SafetyCopy safetyCopy;
+    std::string upgradeRefusal;
     int openedMinor = minor;
-    if (olderSupportedFormat) {
-        if (!effectiveReadOnly) {
-            // Refuse a still-busy WAL before any schema writes can succeed and leave a
-            // newer on-disk project after the application reports a failed open.
-            if (synchronizedProject(path)) {
-                try {
-                    prepareSynchronizedJournal(*db);
-                } catch (const std::exception&) {
-                    err = StoreError::SyncJournalUnavailable;
-                    return nullptr;
-                }
-            }
-            std::string why;
-            bool copying = false;
-            if (!migrateSchema(*db, minor, why, [&] {
-                copying = true;
-                upgradeBackup = copyBeforeMigration(*db, minor, nowUtcMicros(), lease);
-                copying = false;
-            })) {
-                err = copying ? StoreError::MigrationBackupFailed : StoreError::MigrationFailed;
+    if (olderSupportedFormat && !effectiveReadOnly) {
+        // Refuse a still-busy WAL before any schema writes can succeed and leave a
+        // newer on-disk project after the application reports a failed open.
+        if (synchronizedProject(path)) {
+            try {
+                prepareSynchronizedJournal(*db);
+            } catch (const std::exception&) {
+                err = StoreError::SyncJournalUnavailable;
                 return nullptr;
             }
-            if (!upgradeBackup.empty())
+        }
+        std::string why;
+        bool copying = false, diskFull = false;
+        if (migrateSchema(*db, minor, why, [&] {
+            copying = true;
+            copyBeforeMigration(*db, minor, nowUtcMicros(), lease, safetyCopy);
+            copying = false;
+        }, &diskFull)) {
+            if (!safetyCopy.path.empty())
                 upgradedFrom = minor;
             openedMinor = kSchemaMinor;
         } else {
+            // Everything rolled back. Where the disk took no safety copy, or had no
+            // room for the upgrade after it, the song opens read-only as it is, like
+            // one in a folder that refuses new files. An exclusive open exists only
+            // to write, and a song replaced under its name is not the one asked for.
+            const auto refusal = copying ? StoreError::MigrationBackupFailed : StoreError::MigrationFailed;
+            std::unique_ptr<SQLite::Database> reader;
             try {
-                const auto& objects = currentSchemaObjects();
-                for (const auto& table : tablesAddedAfter(minor)) {
-                    std::string sql = objects.at(table).sql;
-                    const std::string prefix = "CREATE TABLE ";
-                    if (sql.rfind(prefix, 0) != 0) throw std::runtime_error("unexpected DDL for " + table);
-                    db->exec("CREATE TEMP TABLE " + sql.substr(prefix.size()));
-                }
-            } catch (const std::exception&) {
-                err = StoreError::SqlError;
+                // Read before the writer closes: a WAL then stays as it is, too.
+                reader = std::make_unique<SQLite::Database>(databasePath, SQLite::OPEN_READONLY);
+                detail::hardenProjectDatabase(*reader);
+                std::error_code identityError;
+                if (reader->execAndGet("PRAGMA user_version").getInt() != userVersion ||
+                    (lease && media::readFileIdentity(openPath, identityError) != lease->identity()))
+                    reader.reset();
+            } catch (const SQLite::Exception&) {
+                reader.reset();
+            }
+            // The song is as it was, so a copy of it is only one more file at every try.
+            if (reader && !copying) safetyCopy.remove();
+            if (!reader || exclusive || (copying ? safetyCopy.sourceChanged : !diskFull)) {
+                err = refusal;
                 return nullptr;
             }
+            db = std::move(reader);
+            effectiveReadOnly = true;
+            upgradeRefusal = copying
+                ? "ADI could not save a safety copy of this project beside it, so the project was not upgraded and "
+                  "opened read-only. Free some space on this disk and open it again, or use Save As to save it on "
+                  "another disk."
+                : "This disk has too little space to upgrade this project, so it opened read-only. Free some space "
+                  "and open it again, or use Save As to save it on another disk.";
+        }
+    }
+    if (olderSupportedFormat && effectiveReadOnly) {
+        try {
+            const auto& objects = currentSchemaObjects();
+            for (const auto& table : tablesAddedAfter(minor)) {
+                std::string sql = objects.at(table).sql;
+                const std::string prefix = "CREATE TABLE ";
+                if (sql.rfind(prefix, 0) != 0) throw std::runtime_error("unexpected DDL for " + table);
+                db->exec("CREATE TEMP TABLE " + sql.substr(prefix.size()));
+            }
+        } catch (const std::exception&) {
+            err = StoreError::SqlError;
+            return nullptr;
         }
     }
 
@@ -1387,7 +1421,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     store->major_ = major;
     store->minor_ = openedMinor;
     store->upgradedFrom_ = upgradedFrom;
-    store->upgradeBackup_ = std::move(upgradeBackup);
+    store->upgradeBackup_ = std::move(safetyCopy.path);
     if (!store->applySessionPragmas()) {
         err = store->synchronizedLocation() ? StoreError::SyncJournalUnavailable : StoreError::SqlError;
         return nullptr;
@@ -1408,7 +1442,8 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             return nullptr;
         }
     }
-    store->lastError_ = extensionProblem;
+    store->lastError_ = upgradeRefusal.empty() ? extensionProblem : upgradeRefusal;
+    store->upgradeRefusal_ = std::move(upgradeRefusal);
     err = result;
     return store;
 }

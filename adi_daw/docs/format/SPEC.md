@@ -1811,6 +1811,9 @@ objects retain their previous definitions.
 - The objects are created from the current `schema.sql`'s own statements, so an
   upgraded file matches a fresh one, ignoring comments inside a `CREATE`
   (SQLite stores those verbatim). The 1.9 project rebuild is the exception.
+- An editor saves a safety copy of the original before it upgrades. Where the
+  disk takes no copy, or has no room for the upgrade, the file stays as it is
+  and opens **read-only**, as above.
 - A **newer** minor is never touched: no upgrade, no downgrade, no rewrite of
   `user_version`. A newer **major** opens read-only, as above.
 

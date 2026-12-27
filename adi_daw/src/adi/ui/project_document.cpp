@@ -1475,8 +1475,10 @@ void ProjectDocument::OpenJob::advance() {
         if (doc.store_->readOnly() && major == kSchemaMajor) {
             if (!doc.warning_.empty())
                 doc.warning_ += ' ';
-            doc.warning_ += "This project's file is write-protected, so it opened read-only. "
-                            "Use Save As to keep your changes.";
+            doc.warning_ += !doc.store_->upgradeRefusal().empty()
+                                ? doc.store_->upgradeRefusal()
+                                : "This project's file is write-protected, so it opened read-only. "
+                                  "Use Save As to keep your changes.";
         }
         if (!templateProblem_.empty())
             error_ = "Could not use the default template: " + templateProblem_ +

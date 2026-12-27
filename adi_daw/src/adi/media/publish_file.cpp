@@ -668,6 +668,7 @@ PublishResult publishedResult(const fs::path& target,const FileIdentity& identit
         const auto folder=target.has_parent_path()?target.parent_path():fs::current_path();
         const auto error=sync?sync(folder):syncFolder(folder);
         result.durabilityConfirmed=!error && !identityUnconfirmed;
+        result.flushUnsupported=!identityUnconfirmed && syncUnsupported(error);
         if(error) {
             auto syncWarning="file published; directory sync could not be confirmed: "+error.message();
             if(!result.warning.empty())result.warning+="\n"+syncWarning;
@@ -1437,6 +1438,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             std::string warning="file published; this volume cannot flush it to disk: "+unsupported.message();
             if(!result.warning.empty())warning+="\n"+result.warning;
             result.warning=std::move(warning);
+            result.flushUnsupported=result.flushUnsupported || result.durabilityConfirmed;
             result.durabilityConfirmed=false;
             return result;
         };

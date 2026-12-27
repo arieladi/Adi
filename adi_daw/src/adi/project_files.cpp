@@ -292,6 +292,8 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
                  const std::string& original,const std::string& expectedHash,
                  UntitledMedia* untitled=nullptr,std::set<std::string>* changed=nullptr) {
     auto before=paths;
+    // A copy beside the song moves nothing. It keeps its paths verbatim, and only gathers changed files.
+    const bool sameFolder = oldFolder==newFolder;
     const bool oldIsNetwork = media::isProjectNetworkLocation(oldFolder);
     fs::path primary;
     bool relIsExternal = false;
@@ -302,22 +304,27 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         const auto h = media::blake3File(file);
         return h && h.hex == expectedHash;
     };
+    // A path the song may not follow is never touched. It stops a move, and is passed over where nothing moves.
+    const auto mayFollow = [&](const fs::path& file, const std::string& raw, bool valid, const char* invalid) {
+        std::string pathErr = invalid;
+        if(valid && media::pathAllowedFromProject(oldFolder, file, raw, pathErr)) return true;
+        if(!sameFolder) throw std::runtime_error(pathErr);
+        return false;
+    };
     if(!paths.at("rel_path").is_null()) {
         const auto relRaw=paths.at("rel_path").get<std::string>();
         const auto relative=media::pathFromUtf8(relRaw);
-        if(media::isDevicePath(relRaw) || media::isDriveRelativePath(relRaw) ||
-           (!relRaw.empty() && relRaw[0] == '\\' && !media::isUncPath(relRaw)))
-            throw std::runtime_error("media rel_path is invalid");
+        const bool valid = !media::isDevicePath(relRaw) && !media::isDriveRelativePath(relRaw) &&
+                           (relRaw.empty() || relRaw[0] != '\\' || media::isUncPath(relRaw));
         relIsExternal = media::isUncPath(relRaw) ||
                         media::isAbsolutePathText(relRaw, relative) ||
                         media::hasParentComponent(relRaw);
         const auto relCand = media::isAbsolutePathText(relRaw, relative)
                                  ? relative
                                  : (oldFolder / relative).lexically_normal();
-        std::string pathErr;
-        if(!media::pathAllowedFromProject(oldFolder, relCand, relRaw, pathErr))
-            throw std::runtime_error(pathErr);
-        if(!relIsExternal && !oldIsNetwork) {
+        if(!mayFollow(relCand, relRaw, valid, "media rel_path is invalid")) {
+            // Passed over: only a save beside the song comes here.
+        } else if(!relIsExternal && !oldIsNetwork) {
             primary = relCand;
         } else if(fs::exists(relCand, ec) && !ec) {
             if(matchesHash(relCand)) primary = relCand;
@@ -345,13 +352,10 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         if(!paths.at("abs_path_hint").is_null()) {
             const auto hintRaw=paths.at("abs_path_hint").get<std::string>();
             const auto hint=media::pathFromUtf8(hintRaw);
-            if(media::isDevicePath(hintRaw) || media::isDriveRelativePath(hintRaw) ||
-               !media::isAbsolutePathText(hintRaw, hint))
-                throw std::runtime_error("media abs_path_hint is invalid");
-            std::string pathErr;
-            if(!media::pathAllowedFromProject(oldFolder, hint, hintRaw, pathErr))
-                throw std::runtime_error(pathErr);
-            if(primary.empty() || !fs::exists(primary,ec)) {
+            const bool valid = !media::isDevicePath(hintRaw) && !media::isDriveRelativePath(hintRaw) &&
+                               media::isAbsolutePathText(hintRaw, hint);
+            if(mayFollow(hint, hintRaw, valid, "media abs_path_hint is invalid") &&
+               (primary.empty() || !fs::exists(primary,ec))) {
                 if(fs::exists(hint,ec) && !ec) {
                     if(matchesHash(hint)) primary=hint;
                     else { mismatched = true; if(changedFile.empty()) changedFile = hint; }
@@ -366,8 +370,7 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         }
         if(primary.empty() && !safeBasename.empty())primary=oldFolder/"audio"/safeBasename;
     }
-    // A copy beside the song still warns about changed files, but keeps its paths verbatim.
-    if(oldFolder==newFolder)return false;
+    if(sameFolder)return false;
     if(!primary.empty()) {
         const auto primaryRaw = media::pathUtf8(primary);
         if(!media::isAbsolutePathText(primaryRaw, primary))throw std::runtime_error("media path hint is not absolute");
@@ -401,7 +404,13 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
 using PathTransform=std::function<bool(Payload&,const std::string&,const std::string&)>;
 // Visit both sides of every captured media op, even on inactive branches.
 // Callers own the SQL transaction when writing; a read-only pass gathers files.
-void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {}) {
+// With skipUnreadable, a captured entry that cannot be read is passed over.
+void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {},
+                bool skipUnreadable = false) {
+    const auto attempt=[skipUnreadable](const auto& step) {
+        try { step(); }
+        catch(const std::exception&) { if(!skipUnreadable)throw; }
+    };
     {
         SQLite::Statement rows(db,"SELECT id,rel_path,abs_path_hint,orig_name,hash_blake3,missing FROM media_files WHERE embedded=0");
         SQLite::Statement update(db,"UPDATE media_files SET rel_path=?,abs_path_hint=?,missing=? WHERE id=?");
@@ -418,7 +427,7 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             update.bind(4,rows.getColumn(0).getInt64());update.exec();
         }
     }
-    history_detail::visitCheckpointState(db,[&](Payload& state){
+    attempt([&]{history_detail::visitCheckpointState(db,[&](Payload& state){
         checkSaveCancellation(stop);
         bool changed=false;
         for(auto& table:state.at("tables")){
@@ -439,13 +448,13 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             }
         }
         return changed;
-    },write);
+    },write);});
     SQLite::Statement rows(db,"SELECT seq,payload,inverse FROM ops WHERE op_type IN ('media.import','media.unlink','media.relink')");
     while(rows.executeStep()) {
         checkSaveCancellation(stop);
-        for(int column=1;column<=2;++column) {
+        for(int column=1;column<=2;++column)attempt([&]{
             const auto bytes=rows.getColumn(column);
-            if(bytes.isNull())continue;
+            if(bytes.isNull())return;
             std::string error;
             auto captured=decodeFromLog({static_cast<const std::byte*>(bytes.getBlob()),static_cast<std::size_t>(bytes.getBytes())},error);
             if(!captured)throw std::runtime_error("cannot relocate captured media history: "+error);
@@ -455,24 +464,30 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
                 changed=transform(row,row.at("orig_name").get<std::string>(),row.at("hash_blake3").get<std::string>());
             }else if(captured->is_object() && captured->contains("paths"))
                 changed=transform(captured->at("paths"),{},captured->at("hash").get<std::string>());
-            if(!changed || !write)continue;
+            if(!changed || !write)return;
             const auto encoded=encodePayload(*captured);
             SQLite::Statement update(db,column==1?"UPDATE ops SET payload=? WHERE seq=?":"UPDATE ops SET inverse=? WHERE seq=?");
             if(encoded.size()>static_cast<std::size_t>(std::numeric_limits<int>::max()))throw std::runtime_error("captured media history too large");
             update.bind(1,encoded.data(),static_cast<int>(encoded.size()));update.bind(2,rows.getColumn(0).getInt64());update.exec();
-        }
+        });
     }
 }
 // The changed files it kept, by path.
 std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
                                     UntitledMedia* untitled, std::stop_token stop) {
     std::set<std::string> changed;
-    const bool write = oldFolder != newFolder;
+    // One folder can have two spellings (another case, a short name). It is still the song's own.
+    std::error_code ignored;
+    const bool write = oldFolder != newFolder && !fs::equivalent(oldFolder,newFolder,ignored);
     std::optional<SQLite::Transaction> transaction;
     if (write) transaction.emplace(db);
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
-        return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
-    },write,stop);
+        if(write)return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
+        // Nothing moves here, so a row that cannot be looked at must not stop the save.
+        try { (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed); }
+        catch(const std::exception&) {}
+        return false;
+    },write,stop,!write);
     if (transaction) transaction->commit();
     return changed;
 }
@@ -687,6 +702,7 @@ struct Store::CopyState : StoreFileResult {
     // Owned media that a later attempt can reuse while this copy remains playable.
     std::map<fs::path,media::FileIdentity> publishedMedia;
     bool durable=false;
+    bool flushUnsupported=false; // not durable only because the volume cannot flush
     CopyState(bool value,std::string why={},std::string note={},std::optional<media::FileIdentity> file={})
         :StoreFileResult{value,std::move(why),std::move(note)},identity(file){}
 };
@@ -760,6 +776,7 @@ struct StoreFileSave::Data {
     std::shared_ptr<const plugin_editor_save::Image> openEditors;
     std::shared_ptr<const RackAutoSelect> rackAutoSelect;
     bool recoveringBackup = false;
+    bool upgradeCopy = false; // Save As of a song that opened without its upgrade
     std::unique_ptr<Store> retired;
     bool cancelled = false;
     bool sourceChanged = false;
@@ -826,6 +843,7 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         }
         auto state = std::make_unique<StoreFileSave::Data>();
         state->kind = kind;
+        state->upgradeCopy = kind == StoreSaveKind::saveAs && !upgradeRefusal_.empty();
         state->collision = collision;
         state->copyPolicy = kind == StoreSaveKind::copy ? copyPolicy : StoreCopyPolicy::preserve;
         state->openEditors = std::move(openEditors);
@@ -970,8 +988,24 @@ media::PublishHooks& safetyCopyVolume() {
 
 void Store::setSafetyCopyVolumeForTest(const media::PublishHooks& hooks) { safetyCopyVolume() = hooks; }
 
-fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std::int64_t now,
-                                    const std::shared_ptr<media::ProjectFileLease>& sourceLease) {
+void Store::SafetyCopy::remove() noexcept {
+    if (!identity) return;
+    try {
+        const auto error = media::removePublishedFile(path, *identity);
+        // Without exclusive rename a POSIX volume refuses that way too: check the file once more, then unlink it.
+        if (error && media::syncUnsupported(error)) {
+            std::error_code ignored;
+            const auto current = media::readFileRevision(path, ignored);
+            if (current && current->identity == *identity) fs::remove(path, ignored);
+        }
+    } catch (...) {
+    }
+    identity.reset();
+    path.clear();
+}
+
+void Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std::int64_t now,
+                                const std::shared_ptr<media::ProjectFileLease>& sourceLease, SafetyCopy& safety) {
     // The migration connection holds the writer lock. Read the committed
     // image, including pages in a WAL, without using the writer as backup source.
     const auto* filename = sqlite3_db_filename(source.getHandle(), "main");
@@ -985,8 +1019,10 @@ fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std
     const auto checkSource = [&](SQLite::Database* reader = nullptr) {
         if (!pathHasIdentity(sourcePath, sourceLease->identity()) ||
             !pathHasIdentity(sourceLease->path(), sourceLease->identity()) ||
-            hasMoved(source) || (reader && hasMoved(*reader)))
+            hasMoved(source) || (reader && hasMoved(*reader))) {
+            safety.sourceChanged = true;
             throw std::runtime_error("the project file changed while preparing its pre-upgrade copy");
+        }
     };
     const auto folder = media::projectFolder(source);
     const auto backupPath = folder / ("Before upgrade from 1." + std::to_string(fromMinor) + "-" +
@@ -997,8 +1033,10 @@ fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std
     checkSource(&reader);
     SQLite::Transaction read(reader, SQLite::TransactionBehavior::DEFERRED);
     if (reader.execAndGet("PRAGMA application_id").getInt() != kApplicationId ||
-        reader.execAndGet("PRAGMA user_version").getInt() != kSchemaMajor * 1000 + fromMinor)
+        reader.execAndGet("PRAGMA user_version").getInt() != kSchemaMajor * 1000 + fromMinor) {
+        safety.sourceChanged = true;
         throw std::runtime_error("the pre-upgrade reader does not match the project's application and version");
+    }
     // Preserve the pre-upgrade image verbatim without rebasing or hashing external audio.
     const auto copied = writeFileCopy(backupPath, folder, sourceLease,
         0, StoreFileCollision::Fail, StoreSaveKind::copy, [&](SQLite::Database& destination) {
@@ -1011,9 +1049,14 @@ fs::path Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std
             if (stage.phase == StoreSavePhase::publishing)
                 checkSource(&reader);
         }, nullptr, StoreCopyPolicy::preserve, false, nullptr, true);
-    if (!copied.ok || !copied.durable)
-        throw std::runtime_error("could not publish a durable safety copy");
-    return backupPath;
+    if (!copied.ok) throw std::runtime_error("could not publish a safety copy: " + copied.error);
+    safety.path = backupPath;
+    safety.identity = copied.identity;
+    // A volume that cannot flush at all is as good as it gets. A flush that failed is no safety copy.
+    if (!copied.durable && !copied.flushUnsupported) {
+        safety.remove();
+        throw std::runtime_error("could not confirm the safety copy");
+    }
 }
 
 StoreFileResult Store::saveCopy(const std::filesystem::path& output, StoreFileCollision collision,
@@ -1658,6 +1701,14 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             const auto linksAtSnapshot = backupImage || recovering ? mediaLinks(destination)
                                                                    : std::map<std::int64_t, MediaLink>{};
             if (kind == StoreSaveKind::sessionCopy) renewProjectUuid(destination);
+            // The song could not be upgraded in its own folder. Save As upgrades the private copy, and the
+            // song it leaves behind untouched is the safety copy.
+            if (pending && pending->data_->upgradeCopy) {
+                const auto version = destination.execAndGet("PRAGMA user_version").getInt();
+                std::string error;
+                if (version < kUserVersion && !migrateToCurrent(destination, version % 1000, error))
+                    throw std::runtime_error("cannot upgrade the saved song: " + error);
+            }
             checkSaveCancellation(stop);
             if (progress) progress({StoreSavePhase::relocating});
             const bool sharing = copyPolicy != StoreCopyPolicy::preserve;
@@ -1752,7 +1803,10 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             media::PublishHooks hooks = safetyCopy ? safetyCopyVolume() : media::PublishHooks{};
             hooks.stop = stop;
             hooks.captureDigest = captureCopyDigest;
-            result=media::publishFile(staged,target,hooks,media::PublishPolicy::AtomicOnly);
+            // Only ADI writes a safety copy's name, which holds the microsecond, so where the volume has no
+            // exclusive rename a checked one is safe. A name the person chose keeps the exclusive rename.
+            result=media::publishFile(staged,target,hooks,safetyCopy ? media::PublishPolicy::CheckedRenameFallback
+                                                                     : media::PublishPolicy::AtomicOnly);
         }
         if(result.status!=media::PublishStatus::published)return {false,"publish project: "+result.error,{}};
         if(mediaToMove)mediaToMove->keepPublished=true;
@@ -1769,6 +1823,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         }
         CopyState copied{true,{},std::move(warning),result.identity};
         copied.digest=std::move(result.digest);
+        copied.flushUnsupported=result.flushUnsupported;
         copied.durable=result.durabilityConfirmed && (!mediaToMove || mediaToMove->durable);
         if(firstSave && targetFolder.has_relative_path() &&
            media::syncPublishedDirectory(targetFolder.parent_path()))
@@ -1866,7 +1921,9 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
         StoreError error{};
         replacement=Store::open(fs::absolute(output),error);
         if(!replacement || error!=StoreError::Ok || replacement->readOnly())
-            return {false,"copy saved but could not switch projects: "+std::string(toString(error)),{}};
+            return {false,"copy saved but could not switch projects: "+
+                (replacement && !replacement->upgradeRefusal().empty() ? replacement->upgradeRefusal()
+                                                                       : std::string(toString(error))),{}};
         if(!copied.identity || !replacement->fileLease_ || replacement->fileLease_->identity()!=*copied.identity)
             return {false,"copy saved but destination changed before switching",copied.warning};
         detail::prepareAppliedReplacement(*replacement,*this);
@@ -1950,6 +2007,7 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
     std::swap(readOnly_,replacement->readOnly_);std::swap(major_,replacement->major_);std::swap(minor_,replacement->minor_);
     std::swap(synchronizedLocation_,replacement->synchronizedLocation_);
     upgradedFrom_.swap(replacement->upgradedFrom_);lastError_.clear();
+    upgradeRefusal_.swap(replacement->upgradeRefusal_);
     if (cleanup) {
         untitledCleanupReady_ = false;
         untitledCleanup_ = std::move(cleanup);
