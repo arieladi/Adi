@@ -2309,3 +2309,7 @@ For win: codex/sc52-new-midi-input at d5915a11e is ready. Merged #1014. Warnings
 
 SC-211 · clipWarpSwitch · planned 45 test and 15 source lines, final tests +72/−1 and source +16/−7. Shift+Down and Shift drag both lost fractional edits in Tones Grain Size and Complex Pro Formants. All four failures reproduced before the fix. One Undo restores the previous value. Beats still takes ten fine steps to change the integer envelope. No format or sound change. First full run timed out in adi_library_tests. After merging #1014 that test passed in 3.12 s with the same limit. All six validators, core (395 listed, one self-skip in adi_loudness_ffmpeg_tests), four window, four export and four plug-in suites finished without failures. The 24 additional window suites passed separately, covering all 27 workflow targets.
 For win: codex/sc211-clip-warp-edits at 6afcbeb5e is ready
+
+## Arrangement groove drops · Codex Pro inspector · 2026-12-27
+
+CLAIMED SC-228, inspector, 2026-12-27 · follow-up to the landed groove picker. Drop a built-in swing on an Arrangement clip after editing a same-name pool entry. Keep the edited pattern and its other users intact. Plan 45 test lines in groovePicker and 8 source lines. No file import or format changes.
