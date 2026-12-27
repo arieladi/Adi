@@ -2401,3 +2401,9 @@ For win: codex/sc308-chain-colour at 5f3b444e4 is ready against #1014. Warnings 
 ## Hosted X-Y release · Codex Pro inspector · 2026-12-27
 
 CLAIMED SC-326, inspector, 2026-12-27 · follow-up to hostedPanelXY. Test a mouse release beyond the last drag event on a staged hosted panel. Check both final values and one Undo, without sending an extra move at an unchanged position. Plan 15 test and 9 source lines. No panel or format change.
+
+## Remove the selected tuning · checker · 27 December 2026
+
+SC-241 · `browserTunings` · planned about 35 test and 55 product lines, final tests +45/−0 and product +47/−6. Click and Delete failed first. The selected assignment can now be cleared in one edit. Undo restores the degrees. The source file, original notes and surrounding key changes stay intact. A key change clears selection. Delete in results remains harmless. After #1015 all 27 window targets passed. The scanner deadline case failed during the full run, then all four plug-in checks passed on the same commit. One loudness self-skip.
+
+For win: codex/sc241-remove-loaded-tuning at d4ae2977b is ready
