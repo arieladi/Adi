@@ -238,15 +238,17 @@ void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
         selected_.reset();
         commit();return;
     }
+    movingExisting_=selected_.has_value();
     if(!selected_) {
         selected_=data_.points.size();
         data_.points.push_back({0,0,0,1,0,0,id});
     }
     dragging_=true;
-    mouseDrag(e);
+    if(movingExisting_)repaint();
+    else mouseDrag(e);
 }
 void AudioEnvelopeEditor::mouseDrag(const juce::MouseEvent& e) {
-    if(!dragging_ || !selected_)return;
+    if(!dragging_ || !selected_ || (movingExisting_ && !movedPastSlop(e)))return;
     const auto plot=plotArea().toFloat();
     if(plot.isEmpty())return;
     auto& p=data_.points[*selected_];
@@ -257,6 +259,12 @@ void AudioEnvelopeEditor::mouseDrag(const juce::MouseEvent& e) {
 }
 void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
     if(!dragging_ || !selected_)return;
+    // SC-217: a press inside the dot can be off centre. Keep the selection and
+    // discard any drag preview if the pointer ends back within the click threshold.
+    if(movingExisting_ && !movedPastSlop(e)) {
+        sync();
+        return;
+    }
     mouseDrag(e);
     const auto id=data_.points[*selected_].point_id;
     std::stable_sort(data_.points.begin(),data_.points.end(),[](const auto& a,const auto& b){return a.time<b.time;});

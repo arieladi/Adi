@@ -6954,13 +6954,13 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     root.swapDrumPads = {};
 }
 
-void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
+void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool stageMix) {
     std::string error;
-    auto document = ProjectDocument::open(dir / "rack-mixer.adi", true, {}, error);
+    auto document = ProjectDocument::open(dir / (stageMix ? "rack-mixer.adi" : "plain-rack.adi"), true, {}, error);
     check(document != nullptr, "SC-303: open a rack mixer fixture");
     if (!document) return;
     auto &store = document->store();
-    test::installChainMix(store);
+    if (stageMix) test::installChainMix(store);
     auto &db = store.db();
     db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Layers',1,'instrument');"
@@ -7014,6 +7014,57 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
               chain(72)->getX() == track(2)->getX() + width && chain(73)->getX() == chain(72)->getX() + width &&
               track(3)->getX() == chain(73)->getX() + width && !fold(chain(73)),
           "SC-303: the track opens its two chains in order and moves the following track");
+    if (!stageMix) {
+        // SC-304: a newly created song can extract chains before the separate chain mix step ships.
+        const bool hasMix = db.tableExists("rack_chain_mix");
+        const auto count = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+        bool fromMixer = false;
+        root.mixerView.extractChain = [&](std::int64_t source, std::int64_t rack, std::int64_t branch, bool mixer) {
+            fromMixer = mixer;
+            return document->extractRackChain(source, rack, branch, mixer);
+        };
+        for (const bool title : {false, true}) {
+            auto *strip = chain(72);
+            if (!strip) return check(false, "SC-304: the ordinary song exposes the source chain");
+            juce::ListBox *list = nullptr;
+            for (auto &panel : root.devices.panels)
+                for (auto *child : panel->getChildren())
+                    if (child->getTitle() == "Rack Chains") list = dynamic_cast<juce::ListBox *>(child);
+            if (!title && (!list || !list->getListBoxModel()))
+                return check(false, "SC-304: the ordinary rack has a Chain List");
+            juce::SparseSet<int> rows;
+            rows.addRange({0, 1});
+            const auto drag = title ? strip->dragDescription() : list->getListBoxModel()->getDragSourceDescription(rows);
+            juce::Component *source = title ? static_cast<juce::Component *>(strip) : list;
+            auto &mixer = root.mixerView;
+            const juce::DragAndDropTarget::SourceDetails drop(drag, source, {mixer.getWidth() - 2, 10});
+            check(mixer.isInterestedInDragSource(drop), "SC-304: the ordinary mixer accepts the rack chain drag");
+            mixer.itemDropped(drop);
+            refresh();
+            const auto landed = root.arrangement.geometry.selection.track;
+            SQLite::Statement moved(db, "SELECT t.name,t.kind FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+                                        "JOIN devices d ON d.chain_id=c.id WHERE t.id=? AND d.id=74");
+            moved.bind(1, landed);
+            check(fromMixer == title && landed != 2 && moved.executeStep() && moved.getColumn(0).getString() == "Keys" &&
+                      moved.getColumn(1).getString() == "midi" && !moved.executeStep() &&
+                      db.execAndGet("SELECT count(*) FROM tracks").getInt() == count + 1 &&
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE id=72").getInt() == 0 &&
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=74 "
+                                    "AND id IN (75,76)").getInt() == 2 &&
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=71 "
+                                    "AND id=73").getInt() == 1,
+                  "SC-304: the new MIDI track takes Keys and its nested rack while Bass stays behind");
+            if (!root.command(AppCommands::Undo)) return check(false, "SC-304: undo the ordinary extraction");
+            refresh();
+            check(History(store).head() == history && db.execAndGet("SELECT count(*) FROM tracks").getInt() == count &&
+                      db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                                    "WHERE d.id=74 AND c.id=72 AND c.parent_device_id=71 AND c.ord=0").getInt() == 1 &&
+                      chain(72) &&
+                      db.tableExists("rack_chain_mix") == hasMix,
+                  "SC-304: one Undo restores the original branch identity without changing the song format");
+        }
+        return;
+    }
     auto *inner = fold(chain(72));
     check(inner && inner->onClick, "SC-303: a nested rack has its own switch");
     if (!inner || !inner->onClick) return;
@@ -8811,6 +8862,23 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             const auto picked = [&] { return db.execAndGet(
                 "SELECT count(*) FROM device_chain_colors WHERE chain_id=909 AND color=0").getInt() == 1; };
             check(picked(), "SC-308: the rack chain menu assigns the first palette colour");
+            const auto firstColour = document->ops().nextUndo();
+            const auto sameColourMenu = chainMenu();
+            bool clickedColour = false;
+            for (juce::PopupMenu::MenuItemIterator it(sameColourMenu); it.next();)
+                if (auto *chooser = it.getItem().customComponent.get()) {
+                    chooser->mouseUp(pressAt(*chooser, {7.f, 7.f}));
+                    clickedColour = true;
+                    break;
+                }
+            refresh();
+            const auto repeatedColour = document->ops().nextUndo();
+            check(clickedColour && firstColour && repeatedColour && firstColour->txnId == repeatedColour->txnId && picked(),
+                  "SC-308: choosing the current colour keeps Undo on the first colour edit");
+            if (firstColour && repeatedColour && firstColour->txnId != repeatedColour->txnId) {
+                root.command(AppCommands::Undo);
+                refresh();
+            }
             const auto editInfo = infoAction(chainMenu());
             check(static_cast<bool>(editInfo), "SC-308: a rack chain offers Edit Info Text");
             if (editInfo) {
@@ -22775,6 +22843,18 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         const juce::Point<float> chance(xAt(5*beat),static_cast<float>(chanceLane.getY()+6));
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseUp(pressAt(ed,chance));
+        // Unconfirmed digits must not become the prefix of the next percentage.
+        const auto beforeChance = submitter.nextUndo()->txnId;
+        check(ed.keyPressed(key('8')) && ed.chanceReadout() == "8%" && ed.keyPressed(key(up)) &&
+              ed.chanceReadout() == "100%" && submitter.nextUndo()->txnId == beforeChance,
+              "SC-230: Up at the limit drops unfinished digits and adds no Undo step");
+        ed.select({2});
+        check(ed.keyPressed(key('3')) && ed.keyPressed(key(down,shift)) && note(2).probability == 9900 &&
+              ed.chanceReadout() == "99%", "SC-230: Shift+Down shows the fine change after typing");
+        check(ed.keyPressed(key('4')) && ed.keyPressed(key('2')) && ed.chanceReadout() == "42%",
+              "SC-230: typing after an arrow starts a fresh percentage");
+        ed.select({2});
+        check(ed.keyPressed(key(up,shift)) && note(2).probability == 10000, "SC-230: restore the upper limit");
         check(ed.selected() == Ids{2} && ed.keyPressed(key('4')) && ed.keyPressed(key('2')) && ed.chanceReadout() == "42%" &&
               note(2).probability == 10000 && ed.keyPressed(key(juce::KeyPress::returnKey)) && note(2).probability == 4200,
               "SC-230: type a percentage on a marker and commit on Enter");
@@ -25805,6 +25885,45 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(panel.readings().title == "Break" && panel.readings().sampleName == "Kick.wav" &&
               panel.readings().sampleProperties == "48000 Hz   16 bit   1 ch",
           "the single audio clip shows its shared edits and its own sample");
+
+    if (!rows::clipRamAvailable(*store))
+        check(panel.ramBox().isEmpty(), "SC-219: a song without clip RAM storage hides the switch");
+    test::applyClipRamSchema(*store);
+    view.refresh(*store);
+    root.frame();
+    check(!panel.ramBox().isEmpty(), "SC-219: the single audio clip offers RAM with storage available");
+    geo.selection.pickedClips = {14};
+    root.frame();
+    check(panel.shownClips() == std::vector<std::int64_t>{13, 14} && !panel.ramBox().isEmpty(),
+          "SC-219: two selected audio clips share the RAM switch with Warp both on and off");
+    if (!panel.ramBox().isEmpty()) {
+        const auto clickRam = [&] {
+            const auto at = panel.ramBox().getCentre().toFloat();
+            panel.mouseDown(pressAt(panel, at, juce::ModifierKeys::leftButtonModifier));
+            panel.mouseUp(pressAt(panel, at));
+            root.frame();
+        };
+        const auto inRam = [&](int id) {
+            return db.execAndGet("SELECT count(*) FROM clip_ram WHERE clip_id=" + std::to_string(id)).getInt() == 1;
+        };
+        clickRam();
+        check(inRam(13) && inRam(14) && submitter.nextUndo()->opCount == 2 && root.undoTitle(false) == "Undo Set RAM Mode",
+              "SC-219: load both selected clips in a single edit");
+        check(root.command(AppCommands::Undo) && !inRam(13) && !inRam(14),
+              "SC-219: a single Undo restores streaming on both clips");
+        check(submitter.submit(op("audioClip.setRam", {{"id", 14}, {"ram", true}}, "Set RAM Mode")).ok,
+              "SC-219: load only the secondary clip");
+        root.frame();
+        check(panel.readings().ramMixed, "SC-219: a selection split between disk and RAM shows a mixed state");
+        clickRam();
+        check(inRam(13) && inRam(14) && submitter.nextUndo()->opCount == 1 && !panel.readings().ramMixed,
+              "SC-219: switching a mixed selection on edits only the streaming clip");
+        clickRam();
+        check(!inRam(13) && !inRam(14) && submitter.nextUndo()->opCount == 2,
+              "SC-219: switching the selection off restores streaming");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && !inRam(13) && inRam(14),
+              "SC-219: Undo restores the original mixed RAM selection");
+    }
 }
 // Live's time selection across tracks (manual 6.9): a drag across lanes reaches every track between,
 // Shift+click and Shift+Down extend it, it is drawn on every selected lane, and Delete and 0 act on
@@ -31817,6 +31936,63 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     const auto before = OpJournal(document->store()).headSeq();
     check(browser.rows().size() == 5 && !load("Bad grid.agr") && !load("Broken.agr") && !load("Deep.agr") &&
               OpJournal(document->store()).headSeq() == before, "SC-240: reject corrupt and out-of-range grooves");
+    const auto dragFromPlace = [&] {
+        root.setSize(1220, 800);
+        root.frame();
+        auto &canvas = root.arrangement.canvas;
+        const auto drag = [&](const char *name) {
+            const auto &items = browser.rows();
+            const auto found = std::find_if(items.begin(), items.end(), [&](const auto &row) {
+                return row.file && row.file->path == place / name;
+            });
+            if (found == items.end()) return juce::var{};
+            const auto row = static_cast<int>(found - items.begin());
+            juce::SparseSet<int> selectedRows;
+            selectedRows.addRange({row, row + 1});
+            return browser.list.getListBoxModel()->getDragSourceDescription(selectedRows);
+        };
+        constexpr auto quarter = textproj::kPPQ;
+        const auto x = static_cast<int>(std::lround(root.arrangement.geometry.x(quarter)));
+        const juce::Point<int> at{x, laneTop(root, 2) + 10};
+        const juce::DragAndDropTarget::SourceDetails good(drag("Pocket.AGR"), &browser.list, at);
+        const bool accepted = !good.description.isVoid() && canvas.isInterestedInDragSource(good);
+        check(accepted, "SC-240: a groove file in a Place drags to a MIDI lane");
+        if (!accepted) return;
+        const auto unchanged = [&] { return pool().patterns.empty() && OpJournal(document->store()).headSeq() == before; };
+        canvas.itemDropped({drag("Broken.agr"), &browser.list, at});
+        canvas.itemDropped({good.description, &browser.list, {x, laneTop(root, 1) + 10}});
+        check(unchanged(), "SC-240: a bad file or an audio lane creates no MIDI clip or pool entry");
+        canvas.itemDropped(good);
+        root.frame();
+        const auto id = root.arrangement.geometry.selection.clip;
+        const auto details = engine::readClipDetails(document->store(), id);
+        const auto &clip = details.clip;
+        check(id > 0 && clip && clip->trackId == 2 && clip->posTicks == root.arrangement.geometry.tick(x) &&
+                  clip->lengthTicks == 4 * quarter &&
+                  clip->notes.size() == 2 && clip->notes[0].key == 38 && clip->notes[0].startTicks == quarter / 4 &&
+                  clip->notes[0].durationTicks == quarter / 8 && clip->notes[0].velocity == 77 &&
+                  clip->notes[1].startTicks == 25 * quarter / 16 && clip->notes[1].velocity == 113 &&
+                  pool().patterns.empty(), "SC-240: the drop makes editable notes with the original timing and dynamics");
+        if (!clip || clip->notes.size() != 2) return;
+        check(root.submitEdit("note.setVelocity", {{"clip", id}, {"note", clip->notes.front().id}, {"vel", 113}},
+                              "Change Velocity"), "SC-240: edit the first hit to match the second");
+        root.frame();
+        check(root.command(AppCommands::ExtractGroove), "SC-240: extract the edited MIDI clip as a new groove");
+        const auto extracted = pool();
+        check(extracted.patterns.size() == 1 && extracted.patterns.begin()->second.notes.size() == 2 &&
+                  extracted.patterns.begin()->second.notes[1].start_ticks == 25 * quarter / 16 &&
+                  extracted.patterns.begin()->second.notes[0].vel_on == 127 &&
+                  extracted.patterns.begin()->second.notes[1].vel_on == 127 && extracted.amount == 63.,
+              "SC-240: extraction keeps the offbeat, the edited accents and the song amount");
+        check(root.command(AppCommands::Undo) && pool().patterns.empty() && root.command(AppCommands::Undo),
+              "SC-240: Undo extraction and the velocity edit separately");
+        const auto restored = engine::readClipDetails(document->store(), id);
+        check(restored.clip && restored.clip->notes.size() == 2 && restored.clip->notes.front().velocity == 77 &&
+                  root.command(AppCommands::Undo) && !engine::readClipDetails(document->store(), id).clip && unchanged(),
+              "SC-240: the original accents return and one Undo removes the whole drop");
+        root.frame();
+    };
+    dragFromPlace();
     const bool loaded = load("Pocket.AGR");
     const auto result = pool();
     check(loaded && result.patterns.size() == 1 && result.amount == 63. && result.assignments.empty(),
@@ -31962,6 +32138,56 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 panel.showEnvelopes(false);
                 return;
             }
+            // SC-217: draw in sixteenths on the Beats clip. Selecting a dot near its edge
+            // must neither move the offset nor insert an extra edit ahead of Undo.
+            const auto offsetEdits = [&] {
+                check(editor.choose(clip_mod::Offset), "SC-217: choose Sample Offset");
+                const auto offsets = [&] { return clip_mod::read(db, id)[id][clip_mod::Offset].points; };
+                const auto seq = [&] { return OpJournal(document->store()).headSeq(); };
+                const auto plot = editor.plotArea().toFloat();
+                const auto start = plot.getRelativePoint(.25f, .25f);
+                const auto finish = plot.getRelativePoint(.75f, .75f);
+                const auto gesture = [&](juce::Point<float> from, juce::Point<float> to) {
+                    editor.mouseDown(pressAt(editor, from, juce::ModifierKeys::leftButtonModifier));
+                    editor.mouseDrag(dragAt(editor, from, to, juce::ModifierKeys::leftButtonModifier));
+                    editor.mouseUp(dragAt(editor, from, to));
+                    root.frame();
+                };
+                gesture(start, start);
+                const auto original = offsets();
+                check(original.size() == 1 && original.front().time == textproj::kPPQ &&
+                          std::abs(original.front().value - 4.) < .001,
+                      "SC-217: a high click at beat two advances four sixteenths");
+                if (original.size() != 1)
+                    return;
+                const auto unchanged = [&] {
+                    const auto saved = offsets();
+                    return saved.size() == 1 && saved.front().time == original.front().time &&
+                           saved.front().point_id == original.front().point_id && saved.front().value == original.front().value;
+                };
+                const auto head = seq();
+                gesture(start.translated(2.f, 0.f), start.translated(2.f, 1.f));
+                check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
+                      "SC-217: selecting Sample Offset with a one pixel slip keeps the time, value and Undo history");
+                editor.mouseDown(pressAt(editor, start, juce::ModifierKeys::leftButtonModifier));
+                editor.mouseDrag(dragAt(editor, start, finish, juce::ModifierKeys::leftButtonModifier));
+                editor.mouseUp(dragAt(editor, start, start.translated(1.f, 0.f)));
+                root.frame();
+                check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
+                      "SC-217: returning to the starting dot cancels the preview without an edit");
+                gesture(start, finish);
+                const auto moved = offsets();
+                check(moved.size() == 1 && moved.front().point_id == original.front().point_id &&
+                          moved.front().time == 3 * textproj::kPPQ && std::abs(moved.front().value + 4.) < .001,
+                      "SC-217: dragging the same point to beat four shifts it back four sixteenths");
+                check(root.command(AppCommands::Undo) && unchanged(), "SC-217: undo the offset drag in one step");
+                root.frame();
+                check(root.command(AppCommands::Undo) && offsets().empty() && knot().points.size() == 1,
+                      "SC-217: undo offset drawing without removing the Gain envelope");
+                root.frame();
+                check(editor.choose(clip_mod::Gain), "SC-217: return to Gain");
+            };
+            offsetEdits();
             check(editor.toggleLink() && editor.toggleLoop(), "SC-217: unlink and enable the envelope loop");
             root.frame();
             check(!knot().linked && knot().loop, "SC-217: the envelope has its own loop");
@@ -32052,6 +32278,61 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                   root.command(AppCommands::Undo) && pool().patterns.empty(),
                   "SC-228: first drop was one Undo step including the pool entry");
             root.frame();
+            const auto arrangementSwing = [&] {
+                const auto& swing = groove::swings().at(BrowserPanel::droppedGroove(source));
+                auto& lanes = root.arrangement;
+                auto& geometry = lanes.geometry;
+                const auto dropPoint = [&] {
+                    const auto* current = panel.node();
+                    return juce::Point<int>{current ? static_cast<int>(geometry.x(current->posTicks + current->lengthTicks/2)) : 0,
+                                            laneTop(root, 4) + 6};
+                };
+                const auto tryDrop = [&](bool changed) {
+                    auto previous = swing;
+                    if (changed) previous.timing = 0;
+                    const bool inserted = root.grooves.write(1, previous);
+                    check(inserted, "SC-228: keep a swing in the pool");
+                    if (!inserted) return;
+                    root.frame();
+                    const auto at = dropPoint();
+                    const auto* lane = geometry.trackAt(root.reader(), at.y);
+                    const auto* hit = lane ? geometry.hit(*lane, geometry.tick(at.x)) : nullptr;
+                    const juce::DragAndDropTarget::SourceDetails overClip(source, &browser.list, at);
+                    const bool targeted = hit && hit->id == id && lanes.canvas.getLocalBounds().contains(at) &&
+                                          lanes.canvas.isInterestedInDragSource(overClip);
+                    check(targeted, "SC-228: Arrangement accepts the swing over the warped clip");
+                    if (targeted) {
+                        lanes.canvas.itemDropped(overClip);
+                        root.frame();
+                        const auto applied = pool();
+                        const auto* assigned = applied.forClip(id);
+                        check(assigned && assigned->timing == swing.timing && applied.patterns.contains(1) &&
+                                  applied.patterns.at(1).timing == previous.timing &&
+                                  applied.patterns.size() == (changed ? 2u : 1u),
+                              changed ? "SC-228: preserve the edited namesake and apply factory timing"
+                                      : "SC-228: reuse the unedited swing");
+                        if (assigned) {
+                            groove::Tick beat = swing.base, level = 85;
+                            assigned->apply(id, 1, beat, level, applied.amount);
+                            check(beat == swing.notes.back().start_ticks && beat != swing.base,
+                                  "SC-228: clip offbeat follows the dropped swing");
+                            check(root.command(AppCommands::Undo) && !pool().forClip(id) && pool().patterns.size() == 1,
+                                  "SC-228: one Undo leaves just the original pattern");
+                            root.frame();
+                        }
+                    }
+                    check(root.command(AppCommands::Undo) && pool().patterns.empty(), "SC-228: undo the pool fixture");
+                    root.frame();
+                };
+                const auto originalSize = root.getBounds();
+                root.setSize(1600, 1600);
+                root.frame();
+                tryDrop(true);
+                tryDrop(false);
+                root.setBounds(originalSize);
+                root.frame();
+            };
+            arrangementSwing();
         };
         groovePicker();
         const auto warpModeControls = [&] {
@@ -41073,6 +41354,18 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         check(choices[0] == "Ext. Out" && choices[1] == "Configure..." && choices[2] == "Main" &&
                   choices.contains(returnName) && choices[choices.size() - 1] == "Sends Only" && !choices.contains("No Output"),
               "SC-628: staged Audio To follows Live's order");
+        const std::array<std::pair<int, std::string>, 2> singles{{{6, "Left feed"}, {7, "Right feed"}}};
+        std::span<const std::pair<int, std::string>> configuredSingles = singles;
+        root.monoAudioOutputs = [&] { return configuredSingles; };
+        configuredPairs = {};
+        choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", "Ext. Out");
+        const bool monoOnly = root.current()->findTrack(audioId)->outputRef == "ext:mono:7";
+        check(monoOnly, "SC-615: on a mono-only device Ext. Out takes the first configured channel");
+        if (monoOnly)
+            check(root.command(AppCommands::Undo) && root.current()->findTrack(audioId)->outputRef.empty(),
+                  "SC-615: Undo returns from a mono-only output to Main");
+        root.monoAudioOutputs = {};
+        root.frame();
         const std::array<std::pair<int, std::string>, 2> available{{{3,"4/5"},{6,"Headphones"}}};
         configuredPairs = available;
         grantedOutputs = engine::OutputChannelMap{0b11011000};
@@ -41090,9 +41383,9 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         settings::ChannelConfig split;
         split.monoOutputs = {{7,true,{}},{8,true,{}}};
         split.stereoOutputs = {{4,true,{}},{7,false,{}}};
-        check(disablesTrackOutput("ext:stereo:7", available, split) &&
-              !disablesTrackOutput("ext:stereo:4", available, split) &&
-              !disablesTrackOutput("ext:stereo:7", configuredPairs, split),
+        check(disablesTrackOutput("ext:stereo:7", available, {}, split) &&
+              !disablesTrackOutput("ext:stereo:4", available, {}, split) &&
+              !disablesTrackOutput("ext:stereo:7", configuredPairs, {}, split),
               "SC-628: warn only for an active route Output Config disables, even with both monos on");
         const auto missing = popup(76);
         bool grey = false;
@@ -41118,6 +41411,44 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         check(meterColour() == look::value, "SC-628: an unavailable output keeps metering in blue");
         configuredPairs = available;
         check(meterColour() == look::meterLevel && retained(), "SC-628: restoring the pair restores green metering");
+        root.monoAudioOutputs = [&] { return configuredSingles; };
+        auto joined = split;
+        joined.monoOutputs.clear();
+        joined.stereoOutputs.back().on = true;
+        check(disablesTrackOutput("ext:mono:8", available, singles, joined) &&
+                  !disablesTrackOutput("ext:mono:8", available, singles, split) &&
+                  !disablesTrackOutput("ext:mono:8", available, std::span(singles).first(1), joined),
+              "SC-615: warn only when Output Config disables an active mono route");
+        check(items(popup(76)) == juce::StringArray{"4/5", "Headphones", "Left feed", "Right feed"},
+              "SC-615: the track channel chooser includes the two named mono outputs beside the stereo pairs");
+        choose(row(root.mixer, audioId), {12.f, 76.f}, Chooser::AudioChannel, "Headphones", "Right feed", {},
+               [&] { configuredSingles = std::span(singles).first(1); });
+        check(retained(), "SC-615: a mono destination disabled while the menu was open cannot be chosen");
+        configuredSingles = singles;
+        choose(row(root.mixer, audioId), {12.f, 76.f}, Chooser::AudioChannel, "Headphones", "Right feed");
+        root.frame();
+        const auto rightOnly = [&] { return root.current()->findTrack(audioId)->outputRef == "ext:mono:8"; };
+        check(rightOnly() && meterColour() == look::meterLevel, "SC-615: select just output eight on the track");
+        if (rightOnly()) {
+            const auto ticked = [&](const juce::String &label, bool enabled) {
+                const auto menu = popup(76);
+                for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+                    if (it.getItem().text == label)
+                        return it.getItem().isTicked && it.getItem().isEnabled == enabled;
+                return false;
+            };
+            check(ticked("Right feed", true), "SC-615: the active mono name is ticked");
+            configuredSingles = std::span(singles).first(1);
+            check(ticked("8", false) && rightOnly() && meterColour() == look::value,
+                  "SC-615: joining the pair keeps the unavailable mono number grey and the meter blue");
+            configuredSingles = singles;
+            check(ticked("Right feed", true) && meterColour() == look::meterLevel,
+                  "SC-615: the saved mono route works again when enabled");
+            check(root.command(AppCommands::Undo) && retained() && root.command(AppCommands::Redo) && rightOnly() &&
+                      root.command(AppCommands::Undo) && retained(),
+                  "SC-615: the track channel change is one undoable edit");
+        }
+        root.monoAudioOutputs = {};
         root.mixer.meter = {};
         configuredPairs = std::span(available).first(1);
         const auto groupAudio = [&] {
@@ -41239,6 +41570,23 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                 if (child->getTitle() == "Output Type")
                     moved = child->isVisible() && child->getY() == 71;
             check(moved, "SC-242: the keyboard target moves with the output chooser below the new row");
+        }
+        {
+            int countEdits = 0;
+            MidiLayoutEditor pasted({}, 7);
+            pasted.onSave = [&](const auto &, const auto &) { ++countEdits; return true; };
+            pasted.skip.selectAll();
+            pasted.skip.insertTextAtCaret("-3");
+            pasted.skip.onReturnKey();
+            check(pasted.skip.getText() == "1" && countEdits == 0, "SC-242: a pasted negative cannot set Skip Every to 3");
+            pasted.interval.selectAll();
+            pasted.interval.insertTextAtCaret("1.1");
+            pasted.interval.onFocusLost();
+            check(pasted.interval.getText() == "12" && countEdits == 0, "SC-242: a fractional interval cannot become 11 on blur");
+            pasted.skip.selectAll();
+            pasted.skip.insertTextAtCaret("03");
+            pasted.skip.onReturnKey();
+            check(pasted.skip.getText() == "3" && countEdits == 1, "SC-242: a valid pasted count commits once");
         }
         auto first = openLayout(row(root.mixer, midiId), 68, 42);
         auto *editor = dynamic_cast<MidiLayoutEditor *>(first.get());
@@ -56470,6 +56818,7 @@ int main(int argc, char **argv) {
         rackAutoSelect(commands, temp.path());
         rackAutoSelectFollowsSong(temp.path());
         rackAutoSelectPlainSong(commands, temp.path());
+        rackMixer(commands, temp.path(), false);
         std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -61100,7 +61449,8 @@ int main(int argc, char **argv) {
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
     trace("drumBrowser", [&] { drumBrowser(commands, temp.path()); });
     trace("drumEditor", [&] { drumEditor(commands, temp.path()); });
-    trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
+    trace("rackMixer", [&] { rackMixer(commands, temp.path(), true); });
+    trace("plainRackDrag", [&] { rackMixer(commands, temp.path(), false); });
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
     trace("rackAutoSelectPlainSong", [&] { rackAutoSelectPlainSong(commands, temp.path()); });
