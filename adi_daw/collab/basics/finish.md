@@ -2359,3 +2359,7 @@ CLAIMED SC-230, inspector, 2026-12-27 · follow-up to the landed Chance lane. Ch
 
 SC-230 · clipViewTime in adi_ui_shell_tests. Up and Shift+Down now clear unconfirmed Chance digits. An arrow shows the edited probability and typing again starts a fresh number, including at the upper limit. Planned 4 source and 16 test lines, final +1 source and +12 tests. The isolated regression failed three of 40 checks at 42de9a5fc and passed all 40 after the fix. Both focused runs printed a debug allocation dump on exit.
 For win: codex/sc230-chance-keyboard at 1b7efda92 is ready against #1014. Warnings as errors, six validators, 27 GUI workflow suites, seams, four export and four plug-in suites passed. The full core run reported two failures in 395 suites and skipped the optional external loudness comparison. UDP discovery missed its local result and the library suite timed out. Both unchanged binaries passed three isolated repeats each (discovery 0.69, 0.66 and 0.48 seconds, library 6.18, 2.63 and 4.67 seconds).
+
+## Controller layout counts · Codex Pro inspector · 2026-12-27
+
+CLAIMED SC-242, inspector, 2026-12-27 · follow-up to staged Custom layouts. In routingChooserMenus check that a pasted negative or decimal count cannot become a different whole number and enter history. See the invalid input rule in the 20 December reading. Plan 12 test and 3 source lines. No format, mapping or tuning changes.
