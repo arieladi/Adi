@@ -17659,6 +17659,248 @@ void midiLearnModes(const std::filesystem::path &dir) {
     root.cancelBoundDrag = {};
     document->release();
 }
+void controlBarMidiMap(const std::filesystem::path &dir) {
+    std::string error;
+    settings::AppSettings prefs(appdata::App::Daw, dir / "controlbar-midi-map-settings.json");
+    check(prefs.set("midi.takeoverMode", "none", {}, error), "SC-59 Control Bar: set jump takeover");
+    AppCommands commands(prefs);
+    const auto songPath = dir / "controlbar-midi-map.adi";
+    {
+        auto document = ProjectDocument::open(songPath, true, {}, error);
+        check(document != nullptr, "SC-59 Control Bar: open writable project");
+        if (!document)
+            return;
+        document->prepare(48000., 64);
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "controlbar-midi-map");
+        commands.activate(root);
+        root.setSize(1480, 920);
+        root.frame();
+        root.refreshMidiControls();
+
+        auto &store = document->store();
+        const auto count = [&] { return store.db().execAndGet("SELECT COUNT(*) FROM controller_maps").getInt(); };
+        const auto input = [&](int num, int raw, bool note = false) {
+            root.remoteMidi("Pad", 1, num, raw, note, juce::Time::getMillisecondCounterHiRes());
+        };
+        const auto tickAudio = [&] {
+            std::array<float, 64> left{}, right{};
+            float *outputs[]{left.data(), right.data()};
+            engine::AudioIo io;
+            io.frames = 64;
+            io.numOut = 2;
+            io.out = outputs;
+            document->process(io);
+            document->tick(0);
+            root.frame();
+            root.refreshMidiControls();
+        };
+
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        auto *surface = [&]() -> juce::Component * {
+            for (auto *child : root.getChildren())
+                if (child->getTitle() == "MIDI Map Mode" && child->isVisible())
+                    return child;
+            return nullptr;
+        }();
+        auto *list = [&]() -> juce::ListBox * {
+            if (surface)
+                for (auto *child : surface->getChildren())
+                    if (auto *box = dynamic_cast<juce::ListBox *>(child))
+                        return box;
+            return nullptr;
+        }();
+        check(surface != nullptr && list != nullptr, "SC-59 Control Bar: MIDI Map Mode overlay is visible");
+        if (!surface || !list)
+            return;
+
+        const auto centerOf = [&](const juce::Component &c) {
+            return surface->getLocalArea(&c, c.getLocalBounds()).getCentre();
+        };
+        const auto canLearn = [&](const juce::Component &c) {
+            const auto pt = centerOf(c);
+            return surface->hitTest(pt.x, pt.y);
+        };
+        check(canLearn(root.transport.play) && canLearn(root.transport.stop) && canLearn(root.transport.record) &&
+                  canLearn(root.transport.loop) && canLearn(root.transport.metronome) &&
+                  canLearn(root.transport.tap) && canLearn(root.transport.overdub) &&
+                  canLearn(root.transport.punchIn) && canLearn(root.transport.punchOut) &&
+                  canLearn(root.transport.tempo) && !canLearn(root.transport.midi),
+              "SC-59 Control Bar: transport controls are highlighted for Learn while the MIDI button stays clickable");
+        if (!canLearn(root.transport.play))
+            return;
+
+        const auto learn = [&](const juce::Component &c, int num, int raw, bool note) {
+            const auto pt = centerOf(c);
+            surface->mouseDown(pressAt(*surface, pt.toFloat(), juce::ModifierKeys::leftButtonModifier));
+            input(num, raw, note);
+            root.frame();
+            root.refreshMidiControls();
+        };
+        learn(root.transport.play, 36, 127, true);
+        learn(root.transport.stop, 64, 127, false);
+        learn(root.transport.loop, 65, 127, false);
+        learn(root.transport.metronome, 37, 127, true);
+        learn(root.transport.overdub, 38, 127, true);
+        learn(root.transport.punchIn, 66, 127, false);
+        learn(root.transport.punchOut, 67, 127, false);
+        learn(root.transport.tap, 39, 127, true);
+        learn(root.transport.tempo, 21, 64, false);
+
+        check(count() == 9 && list->getListBoxModel()->getNumRows() == 9 &&
+                  store.db().execAndGet("SELECT count(*) FROM controller_maps WHERE target_kind='project' AND target_id=1").getInt() == 9,
+              "SC-59 Control Bar: all nine Control Bar bindings persist as project targets");
+        bool sawPlayRow = false, sawTempoRow = false;
+        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i) {
+            const auto row = list->getListBoxModel()->getNameForRow(i);
+            if (row.contains("Control Bar") && row.contains("Play"))
+                sawPlayRow = true;
+            if (row.contains("Control Bar") && row.contains("Tempo"))
+                sawTempoRow = true;
+        }
+        check(sawPlayRow && sawTempoRow, "SC-59 Control Bar: MIDI Mappings list names Control Bar targets");
+
+        // Undo / Redo of a Control Bar Learn step.
+        check(document->ops().undo().ok && count() == 8 && document->ops().redo().ok && count() == 9,
+              "SC-59 Control Bar: learning a Control Bar control is one undoable edit");
+        root.frame();
+        root.refreshMidiControls();
+
+        // Exit MIDI Map Mode and drive live transport controls over MIDI.
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        check(!root.midiMapMode(), "SC-59 Control Bar: exited MIDI Map Mode");
+
+        // Play (Note 36) starts playback; Stop (CC 64 rising edge) stops it, release 0 does not re-trigger,
+        // and a second rising edge returns the insert marker to 0.
+        root.arrangement.geometry.selection.insert = textproj::kPPQ;
+        root.frame();
+        input(36, 127, true);
+        tickAudio();
+        check(root.playing(), "SC-59 Control Bar: mapped Play note starts playback");
+        input(64, 127, false);
+        tickAudio();
+        check(!root.playing(), "SC-59 Control Bar: mapped Stop CC rising edge stops playback");
+        input(64, 127, false);
+        tickAudio();
+        check(root.arrangement.geometry.selection.insert == textproj::kPPQ,
+              "SC-59 Control Bar: held Stop CC does not re-trigger before release");
+        input(64, 0, false);
+        tickAudio();
+        input(64, 127, false);
+        tickAudio();
+        check(root.arrangement.geometry.selection.insert == 0,
+              "SC-59 Control Bar: second Stop CC rising edge while stopped returns to start");
+
+        // Loop (CC 65: 127 on, 0 off).
+        check(!root.reader().transport().loopEnabled, "SC-59 Control Bar: loop starts off");
+        input(65, 127, false);
+        root.frame();
+        check(root.reader().transport().loopEnabled, "SC-59 Control Bar: mapped Loop CC >= 64 enables Loop");
+        input(65, 0, false);
+        root.frame();
+        check(!root.reader().transport().loopEnabled, "SC-59 Control Bar: mapped Loop CC < 64 disables Loop");
+
+        // Metronome (Note 37 toggle).
+        const bool metroBefore = root.reader().transport().metronome;
+        input(37, 127, true);
+        root.frame();
+        check(root.reader().transport().metronome == !metroBefore,
+              "SC-59 Control Bar: mapped Metronome note toggles metronome on");
+        input(37, 127, true);
+        root.frame();
+        check(root.reader().transport().metronome == metroBefore,
+              "SC-59 Control Bar: second Metronome note toggles metronome back");
+
+        // Overdub (Note 38 toggle).
+        const bool overdubBefore = root.midiOverdub();
+        input(38, 127, true);
+        root.frame();
+        check(root.midiOverdub() == !overdubBefore, "SC-59 Control Bar: mapped Overdub note toggles overdub");
+        input(38, 127, true);
+        root.frame();
+        check(root.midiOverdub() == overdubBefore, "SC-59 Control Bar: second Overdub note restores overdub");
+
+        // Punch-In (CC 66) and Punch-Out (CC 67).
+        input(66, 127, false);
+        input(67, 127, false);
+        root.frame();
+        check(root.reader().transport().punchIn && root.reader().transport().punchOut,
+              "SC-59 Control Bar: mapped Punch-In and Punch-Out CCs enable punch switches");
+        input(66, 0, false);
+        input(67, 0, false);
+        root.frame();
+        check(!root.reader().transport().punchIn && !root.reader().transport().punchOut,
+              "SC-59 Control Bar: mapped Punch-In and Punch-Out CCs below threshold disable punch switches");
+
+        // Tempo (CC 21: continuous 20..999 BPM, undoable).
+        input(21, 0, false);
+        root.frame();
+        check(std::abs(root.bpm() - 20.0) < 0.02, "SC-59 Control Bar: Tempo CC 0 reaches 20 BPM");
+        input(21, 127, false);
+        root.frame();
+        check(std::abs(root.bpm() - 999.0) < 0.02, "SC-59 Control Bar: Tempo CC 127 reaches 999 BPM");
+        check(document->ops().undo().ok, "SC-59 Control Bar: Tempo change is undoable");
+        root.frame();
+        check(std::abs(root.bpm() - 20.0) < 0.02, "SC-59 Control Bar: Undo restores prior Tempo");
+
+        // Tap Tempo (Note 39: deterministic 500 ms taps -> 120 BPM).
+        std::int64_t tapMs = 1000;
+        root.input.now = [&] { return tapMs; };
+        for (int t = 0; t < 4; ++t) {
+            tapMs = 1000 + t * 500;
+            input(39, 127, true);
+        }
+        root.frame();
+        check(std::abs(root.bpm() - 120.0) < 0.05, "SC-59 Control Bar: mapped Tap Tempo note sets 120 BPM");
+
+        // Delete unmaps a Control Bar binding and stops it from responding.
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        int loopRow = -1;
+        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i)
+            if (list->getListBoxModel()->getNameForRow(i).contains("Loop"))
+                loopRow = i;
+        check(loopRow >= 0, "SC-59 Control Bar: found Loop row to unmap");
+        if (loopRow >= 0) {
+            list->selectRow(loopRow);
+            list->getListBoxModel()->deleteKeyPressed(loopRow);
+            root.frame();
+            root.refreshMidiControls();
+        }
+        check(count() == 8, "SC-59 Control Bar: Delete unmaps the selected Control Bar row");
+        root.transport.midi.onClick();
+        root.frame();
+        root.refreshMidiControls();
+        input(65, 127, false);
+        root.frame();
+        check(!root.reader().transport().loopEnabled,
+              "SC-59 Control Bar: deleted Loop mapping no longer toggles Loop");
+    }
+
+    // Reopen persisted project and verify Control Bar mappings still work without entering Map Mode.
+    {
+        auto reopened = ProjectDocument::open(songPath, false, {}, error);
+        check(reopened != nullptr, "SC-59 Control Bar: reopen saved project");
+        if (!reopened)
+            return;
+        AdiRootComponent root(reopened->view(), reopened->ops(), reopened->mailbox(), commands, reopened->views(),
+                              reopened->sessionState(), "controlbar-midi-map-reopen");
+        commands.activate(root);
+        root.setSize(1480, 920);
+        root.frame();
+        root.refreshMidiControls();
+        const bool metroBefore = root.reader().transport().metronome;
+        root.remoteMidi("Pad", 1, 37, 127, true, juce::Time::getMillisecondCounterHiRes());
+        root.frame();
+        check(root.reader().transport().metronome == !metroBefore,
+              "SC-59 Control Bar: persisted Control Bar MIDI mapping works after reopen");
+    }
+}
 void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #if ADI_WITH_PD
     midiDeviceLearn(dir);
@@ -17668,6 +17910,7 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
 #endif
     midiTurnIsUndoable(dir);
     midiLearnModes(dir);
+    controlBarMidiMap(dir);
     std::string error;
     settings::AppSettings prefs(appdata::App::Daw, dir / "midi-map-settings.json");
     check(prefs.set("midi.takeoverMode", "none", {}, error) && prefs.set("midi.focusDialPort", "Keys", {}, error) &&
