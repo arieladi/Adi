@@ -2382,3 +2382,9 @@ For win: codex/sc242-layout-counts at 8deddfdf8 is ready against #1014. Warnings
 ## Rack chain colours · Codex Pro inspector · 2026-12-27
 
 CLAIMED SC-308, inspector, 2026-12-27 · follow-up on the staged chain palette in browserDevices. A second click on the current colour should leave Undo on the original colour edit. Plan 12 test and 2 source lines. No palette or format change.
+
+## RAM mode on selected audio clips · checker · 27 December 2026
+
+SC-219 · `clipViewMulti` · planned about 35 test and 25 product lines, final tests +39/−0 and product +25/−4. Adding a second audio clip hid RAM before the change. The primary clip sets the direction as for Loop. Mixed selections are half lit and only changed clips enter the Undo step. Verified the storage gate, both Warp states, mixed values and Undo. No format change. The full run and all 27 window targets passed with one loudness self-skip.
+
+For win: codex/sc219-selected-clips-ram at 6f5bf6cfa is ready
