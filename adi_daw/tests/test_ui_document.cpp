@@ -13411,6 +13411,26 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         for (int b = 0; b < 4; ++b)
             block();
     }
+    if (mixed) {
+        // Ensure the async audio WAV writer has flushed PCM frames to disk before the simulated crash
+        // (matching the synchronous MIDI journal write) so Windows parallel test load cannot exit at 0 bytes.
+        const auto wavDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool wavFlushed = false;
+        while (!wavFlushed && std::chrono::steady_clock::now() < wavDeadline) {
+            doc->pollRecording();
+            std::error_code ec;
+            for (const auto &entry : std::filesystem::recursive_directory_iterator(workFolder, ec)) {
+                if (ec) break;
+                if (entry.is_regular_file(ec) && entry.path().filename() == "take-0.wav" &&
+                    entry.file_size(ec) > 44) {
+                    wavFlushed = true;
+                    break;
+                }
+            }
+            if (!wavFlushed)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     // Simulate an immediate process crash before Stop: no destructors, no stopRecording().
     std::_Exit(37);
 }
