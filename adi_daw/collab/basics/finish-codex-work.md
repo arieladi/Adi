@@ -617,3 +617,11 @@ SC-678. Save a Copy beside the song now checks the linked external samples and w
 Rebased on fbbf28e65. Windows Debug, Pd and warnings as errors on, two jobs, local large-object build option as for the damage branch. Project files, 27 GUI tests, five native export tests and window smoke passed. The full shell run reported 12,073 checks with zero failures, then printed "Detected memory leaks!" at shutdown. This also appears in separate unmodified main focused runs, including Delete focus and MIDI Map. I have not isolated the allocations.
 
 For win: codex-work/sibling-warning at a0af2f48e is ready
+
+## Missing plug-in guidance on the card and issue list · Codex work seat · 27 December 2026
+
+SC-151. A missing catalogue identity now gives the existing Settings > Plug-Ins > Rescan action on the device, its title hint and in Playback Issues. Other errors retain their original wording and the engine's reasons and markers stay intact. Two checks of the card and list failed on the old product and all 39 focused checks passed with the fix. In the rebased window all of the instruction fit in two lines on the narrow card and one line in Playback Issues. A named device is covered by the test. With an empty device name in my real song the list says "Plug-in #1" even though its reference carries a name. The track header shows that name. The fallback is the device number from the engine message.
+
+Rebased on fbbf28e65. Windows Debug, Pd and warnings as errors on, two jobs, same local document test build option. All 27 GUI tests, five native export tests and window smoke passed. The shell reported 12,075 checks and zero failures before the shutdown memory report. The focused red and green runs both print the same two 32-byte blocks at exit.
+
+For win: codex-work/plugin-rescan at 5395ac15f is ready
