@@ -1603,11 +1603,14 @@ juce::String MixerStrip::infoTitleAt(const juce::Component *target, juce::Point<
     return {};
 }
 
-std::span<const std::pair<int, std::string>> MixerStrip::stereoOutputs() const {
-    if (panel_.root.externalAudioOutputs)
-        return panel_.root.externalAudioOutputs();
-    static const std::array<std::pair<int, std::string>, 1> defaultOutputs{{{0, "1/2"}}};
-    return defaultOutputs;
+std::span<const std::pair<int, std::string>> MixerStrip::trackOutputs(bool mono) const {
+    const auto &configured = mono ? panel_.root.monoAudioOutputs : panel_.root.externalAudioOutputs;
+    if (configured) return configured();
+    return {};
+}
+
+static std::string trackOutputRef(int first, bool mono) {
+    return (mono ? "ext:mono:" : "ext:stereo:") + std::to_string(first + 1);
 }
 
 std::string_view MixerStrip::externalOutputRef() const noexcept {
@@ -1620,12 +1623,12 @@ std::string_view MixerStrip::externalOutputRef() const noexcept {
 std::pair<juce::String, bool> MixerStrip::outputChannel() const {
     const auto ref = externalOutputRef();
     if (ref.empty()) return {};
-    if (ref.starts_with("ext:mono:")) return {juce::String(std::string(ref.substr(9))), false};
-    const auto left = std::string(ref.substr(11));
-    if (panel_.root.externalAudioOutputs)
-        for (const auto &[first, label] : stereoOutputs())
-            if (left == std::to_string(first + 1))
-                return {juce::String::fromUTF8(label.c_str()), true};
+    const bool mono = ref.starts_with("ext:mono:");
+    const auto left = std::string(ref.substr(mono ? 9 : 11));
+    for (const auto &[first, label] : trackOutputs(mono))
+        if (left == std::to_string(first + 1))
+            return {juce::String::fromUTF8(label.c_str()), true};
+    if (mono) return {juce::String(left), false};
     // The file grammar allows numbers beyond this device's address space.
     auto right = left;
     const auto digit = right.find_last_not_of('9');
@@ -1887,32 +1890,35 @@ void MixerStrip::showRoutingMenu(RoutingChooser chooser) {
     case RoutingChooser::AudioChannel: {
         const auto [label, available] = outputChannel();
         if (!available && label.isNotEmpty()) menu.addItem(label, false, true, [] {});
-        if (panel_.root.externalAudioOutputs)
-            for (const auto &[first, name] : stereoOutputs()) {
-                const auto ref = "ext:stereo:" + std::to_string(first + 1);
+        for (bool mono : {false, true}) {
+            for (const auto &[first, name] : trackOutputs(mono)) {
+                const auto ref = trackOutputRef(first, mono);
                 menu.addItem(juce::String::fromUTF8(name.c_str()), true, ref == externalOutputRef(),
-                             [safe, source = track_, first, ref] {
-                    if (!safe || safe->track_ != source || safe->externalOutputRef().empty() ||
-                        !safe->panel_.root.externalAudioOutputs) return;
-                    const auto pairs = safe->stereoOutputs();
-                    if (std::ranges::find(pairs, first, &std::pair<int, std::string>::first) != pairs.end())
+                             [safe, source = track_, first, mono, ref] {
+                    if (!safe || safe->track_ != source || safe->externalOutputRef().empty()) return;
+                    const auto outputs = safe->trackOutputs(mono);
+                    if (std::ranges::find(outputs, first, &std::pair<int, std::string>::first) != outputs.end())
                         safe->panel_.root.setTrackAudioOutputMode(source, rows::TrackAudioOutputMode::ExtOut, ref);
                 });
             }
+        }
         break;
     }
     case RoutingChooser::AudioTo: {
         const auto *track = panel_.root.reader().findTrack(track_);
         const bool staged = track && hasTrackAudioOutputStorage(panel_.root.editStore());
         if (staged) {
-            const bool enabled = panel_.root.externalAudioOutputs && !stereoOutputs().empty();
+            const bool enabled = !trackOutputs(false).empty() || !trackOutputs(true).empty();
             menu.addItem("Ext. Out", enabled, !externalOutputRef().empty(), [safe, source = track_] {
-                if (!safe || safe->track_ != source || !safe->panel_.root.externalAudioOutputs ||
-                    !safe->externalOutputRef().empty()) return;
-                const auto pairs = safe->stereoOutputs();
-                if (!pairs.empty())
+                if (!safe || safe->track_ != source || !safe->externalOutputRef().empty()) return;
+                // Prefer the first configured pair, then a single channel on mono-only devices.
+                for (bool mono : {false, true}) {
+                    const auto outputs = safe->trackOutputs(mono);
+                    if (outputs.empty()) continue;
                     safe->panel_.root.setTrackAudioOutputMode(source, rows::TrackAudioOutputMode::ExtOut,
-                                                            "ext:stereo:" + std::to_string(pairs.front().first + 1));
+                                                            trackOutputRef(outputs.front().first, mono));
+                    break;
+                }
             });
         }
         configure(menu, false);

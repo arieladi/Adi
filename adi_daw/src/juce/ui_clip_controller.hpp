@@ -47,7 +47,7 @@ private:
     std::array<juce::Label,4> fields_;
     std::optional<std::size_t> selected_;
     std::int64_t clip_=0, extent_=1;
-    bool dragging_=false;
+    bool dragging_=false, movingExisting_=false;
     ClickElsewhere elsewhere_;
     bool commit();
     void changeRegion(std::size_t);

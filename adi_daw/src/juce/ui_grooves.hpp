@@ -17,7 +17,7 @@ public:
     void itemDropped(const SourceDetails&) override;
     bool extract(Id clip, Id replace = 0);
     bool commit(Id clip);
-    bool makeClip(Id key, Id track, Id position);
+    bool makeClip(Id key, Id track, Id position, const juce::String& file);
     bool swap(Id groove, Id clip);
     bool audition(Id key);
     bool swapping() const { return swapId_ || swapClip_; }

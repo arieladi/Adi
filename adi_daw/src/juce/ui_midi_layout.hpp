@@ -15,7 +15,7 @@ class MidiLayoutEditor final : public juce::Component {
     class Count final : public juce::TextEditor {
       public:
         explicit Count(int limit) : maximum(limit) {
-            setInputRestrictions(0, "0123456789");
+            // Validate the whole entry in accept(). Filtering characters would turn a pasted -3 into 3.
             onReturnKey = onFocusLost = [this] {
                 const int previous = current;
                 if (accept() != previous && onTyped && !onTyped(current))
