@@ -2341,3 +2341,7 @@ CLAIMED SC-615, checker, 2026-12-27 · remaining track Ext. Out channel menu onl
 SC-304 · rackMixer in adi_ui_shell_tests · planned +55, final +57 / -4. Both the Chain List and mixer paths move Keys with its nested rack, leave Bass in place and restore the original branch in one Undo without staging the chain mix table. The application already supported this. Drum extraction still depends on the staged format.
 Warnings as errors, 69 focused checks and all 27 GUI targets passed. The full run had one library timeout, which passed on the same commit in 5.75 seconds in isolation. The optional FFmpeg check was skipped. The separate native export probe still cannot press Save on the private test desktop, also reproduced on main at efdcd1d56.
 For win: codex/plain-rack-drag at 9aacfd497 is ready
+
+## Native export on the private test desktop · Codex Pro recorder · 27 December 2026
+SC-506: original walk already on main, test adi_ui_native_export_tests.
+CLAIMED SC-506 follow-up, recorder, 2026-12-27. The current private desktop run reaches the native chooser on main and times out before the driver posts a click. Plan about 35 test lines to isolate the failed step and correct the driver if possible. Keep the private desktop and child identity checks and the rendered audio checks.
