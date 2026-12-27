@@ -22,6 +22,7 @@
 #include <map>
 #include <unordered_set>
 #include <numeric>
+#include <span>
 #include <string_view>
 #include <utility>
 namespace adi::ui {
@@ -5816,8 +5817,11 @@ bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
             const auto& chosen = swings.at(key);
             const auto existing = std::ranges::find_if(pool.patterns, [&](const auto& pair) {
                 const auto& p = pair.second;
-                return p.name == chosen.name && p.length == chosen.length && p.notes.size() == 2 &&
-                       p.notes.front().start_ticks == 0 && p.notes.back().start_ticks == chosen.notes.back().start_ticks;
+                // A pool edit can keep the swing's name and note positions while changing its feel.
+                return p.name == chosen.name && p.length == chosen.length && p.base == chosen.base &&
+                       p.quantize == chosen.quantize && p.timing == chosen.timing && p.random == chosen.random &&
+                       p.velocity == chosen.velocity &&
+                       std::ranges::equal(std::as_bytes(std::span{p.notes}), std::as_bytes(std::span{chosen.notes}));
             });
             if (existing == pool.patterns.end()) {
                 key = pool.nextId();

@@ -32179,6 +32179,61 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                   root.command(AppCommands::Undo) && pool().patterns.empty(),
                   "SC-228: first drop was one Undo step including the pool entry");
             root.frame();
+            const auto arrangementSwing = [&] {
+                const auto& swing = groove::swings().at(BrowserPanel::droppedGroove(source));
+                auto& lanes = root.arrangement;
+                auto& geometry = lanes.geometry;
+                const auto dropPoint = [&] {
+                    const auto* current = panel.node();
+                    return juce::Point<int>{current ? static_cast<int>(geometry.x(current->posTicks + current->lengthTicks/2)) : 0,
+                                            laneTop(root, 4) + 6};
+                };
+                const auto tryDrop = [&](bool changed) {
+                    auto previous = swing;
+                    if (changed) previous.timing = 0;
+                    const bool inserted = root.grooves.write(1, previous);
+                    check(inserted, "SC-228: keep a swing in the pool");
+                    if (!inserted) return;
+                    root.frame();
+                    const auto at = dropPoint();
+                    const auto* lane = geometry.trackAt(root.reader(), at.y);
+                    const auto* hit = lane ? geometry.hit(*lane, geometry.tick(at.x)) : nullptr;
+                    const juce::DragAndDropTarget::SourceDetails overClip(source, &browser.list, at);
+                    const bool targeted = hit && hit->id == id && lanes.canvas.getLocalBounds().contains(at) &&
+                                          lanes.canvas.isInterestedInDragSource(overClip);
+                    check(targeted, "SC-228: Arrangement accepts the swing over the warped clip");
+                    if (targeted) {
+                        lanes.canvas.itemDropped(overClip);
+                        root.frame();
+                        const auto applied = pool();
+                        const auto* assigned = applied.forClip(id);
+                        check(assigned && assigned->timing == swing.timing && applied.patterns.contains(1) &&
+                                  applied.patterns.at(1).timing == previous.timing &&
+                                  applied.patterns.size() == (changed ? 2u : 1u),
+                              changed ? "SC-228: preserve the edited namesake and apply factory timing"
+                                      : "SC-228: reuse the unedited swing");
+                        if (assigned) {
+                            groove::Tick beat = swing.base, level = 85;
+                            assigned->apply(id, 1, beat, level, applied.amount);
+                            check(beat == swing.notes.back().start_ticks && beat != swing.base,
+                                  "SC-228: clip offbeat follows the dropped swing");
+                            check(root.command(AppCommands::Undo) && !pool().forClip(id) && pool().patterns.size() == 1,
+                                  "SC-228: one Undo leaves just the original pattern");
+                            root.frame();
+                        }
+                    }
+                    check(root.command(AppCommands::Undo) && pool().patterns.empty(), "SC-228: undo the pool fixture");
+                    root.frame();
+                };
+                const auto originalSize = root.getBounds();
+                root.setSize(1600, 1600);
+                root.frame();
+                tryDrop(true);
+                tryDrop(false);
+                root.setBounds(originalSize);
+                root.frame();
+            };
+            arrangementSwing();
         };
         groovePicker();
         const auto warpModeControls = [&] {
