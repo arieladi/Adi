@@ -17680,6 +17680,40 @@ void midiMapMode(AppCommands &, const std::filesystem::path &dir) {
           "SC-59: a project edit can intervene during Learn");
     input(18, 42);
     check(count() == 1, "SC-59: an arm from an older project generation cannot bind");
+    // SC-59: send rows in the MIDI Mappings list include their source track name so two tracks' Send A rows differ.
+    check(root.submitEdit("track.create", {{"id", 41}, {"kind", "audio"}, {"name", "Second"}}, "Create Track") &&
+              root.submitEdit("track.create", {{"id", 42}, {"kind", "return"}, {"name", "Reverb"}}, "Create Return"),
+          "SC-59: add a second track and a return track for send mapping names");
+    root.frame();
+    const auto sendOp = [&](std::int64_t trackId) {
+        auto edit = setSend(*root.current(), trackId, 42, -6.0);
+        return edit.refusal.empty() && !edit.ops.empty() && root.submitEdits(std::move(edit.ops));
+    };
+    check(sendOp(40) && sendOp(41), "SC-59: create Send A routes on both tracks");
+    root.frame();
+    const auto *s40 = findSend(root.current()->sends, 40, 42);
+    const auto *s41 = findSend(root.current()->sends, 41, 42);
+    check(s40 != nullptr && s41 != nullptr, "SC-59: locate both send routes");
+    if (s40 && s41) {
+        const auto t40 = sendTarget(s40->id, root.current()->tracks, 42);
+        const auto t41 = sendTarget(s41->id, root.current()->tracks, 42);
+        check(root.armMidiMap(t40), "SC-59: arm Lead Send A");
+        input(52, 64);
+        check(root.armMidiMap(t41), "SC-59: arm Second Send A");
+        input(55, 64);
+        root.frame();
+        root.refreshMidiControls();
+        bool sawLeadSend = false, sawSecondSend = false;
+        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i) {
+            const auto name = list->getListBoxModel()->getNameForRow(i);
+            if (name.contains("Lead / Mixer / Send"))
+                sawLeadSend = true;
+            if (name.contains("Second / Mixer / Send"))
+                sawSecondSend = true;
+        }
+        check(sawLeadSend && sawSecondSend,
+              "SC-59: MIDI Mappings list prefixes Send rows with their source track name");
+    }
 }
 
 void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
