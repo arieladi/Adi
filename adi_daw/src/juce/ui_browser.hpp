@@ -254,6 +254,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void refreshGrooves();
     static juce::var grooveDescription(std::int64_t);
     static std::int64_t droppedGroove(const juce::var&);
+    static juce::String droppedGrooveFile(const juce::var&);
     void setDevicePresets(std::vector<preset::Entry>);
     std::function<bool(const std::filesystem::path &)> loadDevicePreset;
     struct HotSwapFilter {

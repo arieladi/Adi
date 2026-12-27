@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_grooves.hpp"
 #include "ui_controls.hpp"
+#include "ui_groove_file.hpp"
 #include "ui_shell.hpp"
 #include "ui_look.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -211,11 +212,17 @@ void GroovePoolView::itemDropped(const SourceDetails& source) {
 bool GroovePoolView::commit(Id clip) {
     return root_.commitEdit(clip_edit::prepareCommitGroove(root_.editStore(),clip,root_.editRate()));
 }
-bool GroovePoolView::makeClip(Id key, Id track, Id position) {
+bool GroovePoolView::makeClip(Id key, Id track, Id position, const juce::String& file) {
     const auto current = root_.current();
-    if (!current || position < 0) return false;
+    if (!available || !current || position < 0) return false;
     try {
-        const auto& p = entry(pool_,key);
+        // A file dragged to a free lane becomes notes without adding anything to the pool.
+        std::optional<groove::Pattern> imported;
+        if (file.isNotEmpty()) {
+            imported = readGrooveFile(media::pathFromUtf8(file.toStdString()));
+            groove::validate(*imported);
+        }
+        const auto& p = imported ? *imported : entry(pool_,key);
         if (position > std::numeric_limits<Id>::max()-p.length) return false;
         auto edit = insertMidiClips(*current,{track},position,position+p.length);
         if (!edit.refusal.empty()) { root_.say(edit.refusal); return false; }

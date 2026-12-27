@@ -1642,6 +1642,11 @@ std::int64_t BrowserPanel::droppedGroove(const juce::var& description) {
     if (!data || data->size() != 2 || (*data)[0].toString() != "adi-groove" || !(*data)[1].isInt64()) return 0;
     return static_cast<juce::int64>((*data)[1]);
 }
+juce::String BrowserPanel::droppedGrooveFile(const juce::var& description) {
+    const auto* data = description.getArray();
+    if (!data || data->size() != 2 || (*data)[0].toString() != "adi-groove-file" || !(*data)[1].isString()) return {};
+    return (*data)[1].toString();
+}
 void BrowserPanel::refillRows() {
     shown_.clear();
     const Entry none{};
@@ -2260,6 +2265,8 @@ juce::var BrowserPanel::getDragSourceDescription(const juce::SparseSet<int> &row
         if (const int r = rows[i]; r >= 0 && r < static_cast<int>(rows_.size())) {
             const auto &row = rows_[static_cast<std::size_t>(r)];
             if (row.grooveId) return grooveDescription(row.grooveId);
+            if (rows.size() == 1 && root_.grooves.available && row.file && row.file->kind == LibraryFile::Kind::Groove)
+                return juce::var(juce::Array<juce::var>{"adi-groove-file", nativeFilePath(row.file->path)});
             if (rows.size() == 1 && (row.project || row.sourceTrack))
                 return juce::var(juce::Array<juce::var>{"adi-project", nativeFilePath(row.file->path),
                                                        static_cast<juce::int64>(row.sourceTrack)});
