@@ -18011,6 +18011,15 @@ void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
             root.frame();
             root.refreshMidiControls();
             check(section() && section()->getText().contains("Four"), "SC-241: Undo restores the loaded tuning section");
+            if (auto *restored = section()) {
+                clickThroughPeer(peer, *restored, restored->getLocalBounds().getCentre());
+                insert = 0;
+                root.frame();
+                root.refreshMidiControls();
+                peer.getPeer()->handleKeyPress(removeKey);
+                check(!restored->hasKeyboardFocus(false) && degrees() == 9 && History(document->store()).head() == tunedHead,
+                      "SC-241: changing the active key clears the selection before another Delete");
+            }
         }
     }
     insert = 0;
