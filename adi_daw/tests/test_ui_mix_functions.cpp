@@ -17,6 +17,7 @@
 #include "ui_picture_compare.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -2677,6 +2678,154 @@ void cleanClipViewAndProgressLabels(AppCommands &commands, const std::filesystem
               saveStageLabel(ProjectDocument::SaveProgress::Phase::succeeded).empty(),
           "SC-472: all five project-saving and cancelling stage labels are clean ASCII without mojibake");
 }
+
+void browserLargeLibrarySearchSpeed(AppCommands &commands, settings::AppSettings &appSettings, const std::filesystem::path &dir) {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    std::string error;
+    auto document = ProjectDocument::open(dir / "browser-speed-200k.adi", true, {}, error);
+    check(document != nullptr, "SC-421: open song for 200,000-sample Browser search check");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "browser speed");
+    root.setSize(1280, 720);
+    auto &browser = root.browser;
+
+    constexpr std::size_t kSamples = 200'000;
+    const std::filesystem::path placeRoot = dir / "HugeLibrary";
+    LibraryListing listing;
+    listing.places.push_back({"User Library", placeRoot, "user-200k", true});
+    listing.files.reserve(kSamples);
+    static constexpr std::array<const char *, 8> kCategories = {
+        "Kick_808", "Snare_Tight", "Hat_Closed", "Bass_Sub",
+        "Pad_Warm", "Vocal_Chop", "Perc_Wood", "Lead_Saw"
+    };
+    for (std::size_t i = 0; i < kSamples; ++i) {
+        std::string name;
+        if (i >= 150'000 && i < 150'010) {
+            name = "Rare_Zither_" + std::to_string(i - 150'000) + ".wav";
+        } else {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "Pack_%03zu_%s_%06zu.wav",
+                          i % 200, kCategories[i % kCategories.size()], i);
+            name = buf;
+        }
+        const auto folder = placeRoot / ("Pack_" + std::to_string(i % 200));
+        listing.files.push_back({name, folder / name, "user-200k", LibraryFile::Kind::Audio,
+                                 static_cast<std::uintmax_t>(1000 + (i % 500000)),
+                                 static_cast<std::int64_t>(1700000000000000000LL + static_cast<std::int64_t>(i))});
+    }
+    auto snapshot = std::make_shared<const BrowserLibrarySnapshot>(std::move(listing));
+    const auto tSet0 = Clock::now();
+    browser.setLibrarySnapshot(snapshot, true);
+    const double setMs = Ms(Clock::now() - tSet0).count();
+
+    const auto samplesEntry = std::ranges::find(browser.sidebar(), juce::String("Samples"), &BrowserPanel::Entry::name);
+    check(samplesEntry != browser.sidebar().end(), "SC-421: locate Samples category");
+    if (samplesEntry == browser.sidebar().end()) return;
+    browser.choose(static_cast<int>(samplesEntry - browser.sidebar().begin()));
+
+    const auto typeQuery = [&](const char *text) {
+        const auto t0 = Clock::now();
+        browser.search.setText(text, false);
+        browser.search.onTextChange();
+        const double ms = Ms(Clock::now() - t0).count();
+        return std::pair{ms, browser.rows().size()};
+    };
+
+    const auto [msW, rowsW] = typeQuery("w");
+    const auto [msWa, rowsWa] = typeQuery("wa");
+    const auto [msWav, rowsWav] = typeQuery("wav");
+    const auto [msK, rowsK] = typeQuery("k");
+    const auto [msKick, rowsKick] = typeQuery("kick");
+    const auto [msKick808, rowsKick808] = typeQuery("kick 808");
+    const auto [msRare, rowsRare] = typeQuery("rare zither");
+    const auto [msMiss, rowsMiss] = typeQuery("zzznomatch");
+    const bool missNotice = rowsMiss == 1 && !browser.rows().empty() && !browser.rows().front().selectable();
+
+    // Also test typing in User Library Place
+    const auto userEntry = std::ranges::find(browser.sidebar(), juce::String("User Library"), &BrowserPanel::Entry::name);
+    check(userEntry != browser.sidebar().end(), "SC-421: locate User Library Place");
+    double msPlaceWav = 0, msPlaceRare = 0;
+    std::size_t rowsPlaceWav = 0, rowsPlaceRare = 0;
+    if (userEntry != browser.sidebar().end()) {
+        browser.choose(static_cast<int>(userEntry - browser.sidebar().begin()));
+        std::tie(msPlaceWav, rowsPlaceWav) = typeQuery("wav");
+        std::tie(msPlaceRare, rowsPlaceRare) = typeQuery("rare zither");
+    }
+
+    // Test typing with Name column sorted descending (first click on Name turns it descending)
+    browser.choose(static_cast<int>(samplesEntry - browser.sidebar().begin()));
+    const auto nameHeader = browser.columnHeaderArea(BrowserPanel::Column::Name);
+    double msSortedWav = 0, msSortedKick = 0;
+    std::size_t rowsSortedWav = 0, rowsSortedKick = 0;
+    std::string firstSortedWav;
+    const auto clickHeader = [&](const juce::Rectangle<int> &area) {
+        const auto pos = area.getCentre().toFloat();
+        juce::MouseEvent ev(juce::Desktop::getInstance().getMainMouseSource(), pos,
+                            juce::ModifierKeys::leftButtonModifier, 0.f, 0.f, 0.f, 0.f, 0.f,
+                            &browser, &browser, juce::Time::getCurrentTime(), pos,
+                            juce::Time::getCurrentTime(), 1, false);
+        browser.mouseDown(ev);
+    };
+    if (!nameHeader.isEmpty()) {
+        clickHeader(nameHeader); // Name descending
+        std::tie(msSortedWav, rowsSortedWav) = typeQuery("wav");
+        if (!browser.rows().empty() && browser.rows().front().file)
+            firstSortedWav = browser.rows().front().file->name;
+        std::tie(msSortedKick, rowsSortedKick) = typeQuery("kick");
+    }
+
+    // Also test capped search (library.maxResults = 1000), both sorted descending and unsorted
+    std::string capErr;
+    const bool setCapOk = appSettings.set("library.maxResults", 1000, {}, capErr);
+    double msCapSortedWav = 0, msCapWav = 0, msCapKick = 0;
+    std::size_t rowsCapSortedWav = 0, rowsCapWav = 0, rowsCapKick = 0;
+    std::string firstCapSortedWav;
+    if (setCapOk) {
+        std::tie(msCapSortedWav, rowsCapSortedWav) = typeQuery("wav");
+        if (!browser.rows().empty() && browser.rows().front().file)
+            firstCapSortedWav = browser.rows().front().file->name;
+        if (!nameHeader.isEmpty())
+            clickHeader(nameHeader); // back to ascending
+        browser.showColumn(BrowserPanel::Column::Size, true);
+        const auto sizeHeader = browser.columnHeaderArea(BrowserPanel::Column::Size);
+        if (!sizeHeader.isEmpty()) {
+            clickHeader(sizeHeader); // Size ascending
+            browser.showColumn(BrowserPanel::Column::Size, false); // restores default unsorted order
+        }
+        std::tie(msCapWav, rowsCapWav) = typeQuery("wav");
+        std::tie(msCapKick, rowsCapKick) = typeQuery("kick");
+        (void)appSettings.set("library.maxResults", 0, {}, capErr);
+    }
+
+    std::printf(
+        "SC-421 UI 200k: set=%.1fms w=%.1fms(%zu) wa=%.1fms(%zu) wav=%.1fms(%zu) "
+        "k=%.1fms(%zu) kick=%.1fms(%zu) 'kick 808'=%.1fms(%zu) 'rare zither'=%.1fms(%zu) miss=%.1fms(%zu) "
+        "placeWav=%.1fms(%zu) placeRare=%.1fms(%zu) sortedWav=%.1fms(%zu,%s) sortedKick=%.1fms(%zu) "
+        "capSortedWav=%.1fms(%zu,%s) capWav=%.1fms(%zu) capKick=%.1fms(%zu)\n",
+        setMs, msW, rowsW, msWa, rowsWa, msWav, rowsWav, msK, rowsK, msKick, rowsKick,
+        msKick808, rowsKick808, msRare, rowsRare, msMiss, rowsMiss,
+        msPlaceWav, rowsPlaceWav, msPlaceRare, rowsPlaceRare,
+        msSortedWav, rowsSortedWav, firstSortedWav.c_str(), msSortedKick, rowsSortedKick,
+        msCapSortedWav, rowsCapSortedWav, firstCapSortedWav.c_str(), msCapWav, rowsCapWav, msCapKick, rowsCapKick);
+
+    check(rowsW == kSamples && rowsWa == kSamples && rowsWav == kSamples && rowsPlaceWav == kSamples,
+          "SC-421: default unlimited library.maxResults (0) keeps all 200,000 matching samples");
+    check(rowsRare == 10 && rowsPlaceRare == 10,
+          "SC-421: selective search finds all 10 rare needles in Samples and User Library");
+    check(missNotice, "SC-421: non-matching search shows the empty-search notice");
+    check(rowsSortedWav == kSamples && firstSortedWav == "Rare_Zither_9.wav",
+          "SC-421: descending Name sort surfaces the lexicographically largest match first");
+    check(setCapOk && rowsCapSortedWav == 1000 && firstCapSortedWav == "Rare_Zither_9.wav" &&
+              rowsCapWav == 1000 && rowsCapKick == 1000,
+          "SC-421: library.maxResults = 1000 caps broad and sorted searches cleanly");
+    check(msW < 600.0 && msWa < 600.0 && msWav < 600.0 && msK < 600.0 && msKick < 300.0 && msKick808 < 300.0 &&
+              msRare < 250.0 && msPlaceWav < 600.0 && msPlaceRare < 250.0,
+          "SC-421: unsorted Browser typing across 200,000 samples stays responsive");
+    check(msSortedWav < 1000.0 && msSortedKick < 400.0 && msCapSortedWav < 800.0 && msCapWav < 150.0 && msCapKick < 150.0,
+          "SC-421: sorted and capped Browser typing across 200,000 samples avoids UI freezes");
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2702,6 +2851,7 @@ int main() {
 #endif
 
     cleanClipViewAndProgressLabels(commands, temporary.path());
+    browserLargeLibrarySearchSpeed(commands, settings, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

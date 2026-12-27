@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstdint>
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -296,6 +298,81 @@ void templateScanValidation() {
               !files[6].projectTemplate,
           "SC-161: template flag rejects view-backed adi_meta and untrusted project files");
 }
+
+void largeLibrarySearchSpeed() {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    constexpr std::size_t kSamples = 200'000;
+    const std::filesystem::path root{"/library/user"};
+    LibraryListing listing;
+    listing.places.push_back({"User Library", root, "user", true});
+    listing.files.reserve(kSamples);
+    static constexpr std::array<const char *, 8> kCategories = {
+        "Kick_808", "Snare_Tight", "Hat_Closed", "Bass_Sub",
+        "Pad_Warm", "Vocal_Chop", "Perc_Wood", "Lead_Saw"
+    };
+    for (std::size_t i = 0; i < kSamples; ++i) {
+        std::string name;
+        if (i >= 150'000 && i < 150'010) {
+            name = "Rare_Zither_" + std::to_string(i - 150'000) + ".wav";
+        } else {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "Pack_%03zu_%s_%06zu.wav",
+                          i % 200, kCategories[i % kCategories.size()], i);
+            name = buf;
+        }
+        const auto folder = root / ("Pack_" + std::to_string(i % 200));
+        listing.files.push_back({name, folder / name, "user", LibraryFile::Kind::Audio,
+                                 static_cast<std::uintmax_t>(1000 + (i % 500000)),
+                                 static_cast<std::int64_t>(1700000000000000000LL + static_cast<std::int64_t>(i))});
+    }
+
+    const auto tBuild0 = Clock::now();
+    const BrowserLibrarySnapshot snapshot(std::move(listing));
+    const double buildMs = Ms(Clock::now() - tBuild0).count();
+
+    std::vector<const LibraryFile *> hits;
+    const auto measure = [&](const char *text, const std::string *volume = nullptr) {
+        hits.clear();
+        const auto t0 = Clock::now();
+        const LibraryQuery q{text};
+        snapshot.appendFiles(q, volume, hits, BrowserLibrarySnapshot::FileFilter::Samples);
+        const double ms = Ms(Clock::now() - t0).count();
+        return std::pair{ms, hits.size()};
+    };
+
+    const std::string userVol = "user";
+    const auto [msW, countW] = measure("w");
+    const auto [msWav, countWav] = measure("wav");
+    const auto [msK, countK] = measure("k");
+    const auto [msKick, countKick] = measure("kick");
+    const auto [msKick808, countKick808] = measure("kick 808");
+    const auto [msPack042Kick, countPack042Kick] = measure("pack_042 kick");
+    const auto [msRare, countRare] = measure("rare zither");
+    const auto [msRarePlace, countRarePlace] = measure("rare zither", &userVol);
+    const auto [msMiss, countMiss] = measure("zzznomatch");
+
+    std::printf(
+        "SC-421 core 200k: build=%.1fms w=%.2fms(%zu) wav=%.2fms(%zu) k=%.2fms(%zu) "
+        "kick=%.2fms(%zu) 'kick 808'=%.2fms(%zu) 'pack_042 kick'=%.2fms(%zu) "
+        "'rare zither'=%.2fms(%zu) place=%.2fms(%zu) miss=%.2fms(%zu)\n",
+        buildMs, msW, countW, msWav, countWav, msK, countK, msKick, countKick,
+        msKick808, countKick808, msPack042Kick, countPack042Kick,
+        msRare, countRare, msRarePlace, countRarePlace, msMiss, countMiss);
+
+    check(countWav == kSamples, "SC-421: 'wav' matches all 200,000 samples");
+    check(countRare == 10 && countRarePlace == 10, "SC-421: 'rare zither' finds all 10 needles globally and in Place");
+    check(countMiss == 0, "SC-421: non-matching query returns 0 hits");
+    hits.clear();
+    const auto tCap0 = Clock::now();
+    snapshot.appendFiles(LibraryQuery{"wav"}, nullptr, hits, BrowserLibrarySnapshot::FileFilter::Samples, 1000);
+    const double msWavCapped = Ms(Clock::now() - tCap0).count();
+    std::printf("SC-421 core 200k capped(1000): wav=%.2fms(%zu)\n", msWavCapped, hits.size());
+    check(hits.size() == 1000 && hits.front() == &snapshot.listing().files.front(),
+          "SC-421: maxResults cap stops early in listing order");
+    check(msRare < 250.0 && msRarePlace < 250.0 && msMiss < 250.0 && msPack042Kick < 500.0 && msWavCapped < 100.0,
+          "SC-421: selective and capped queries over 200,000 samples stay interactive");
+}
 } // namespace
 
 int main() {
@@ -305,5 +382,6 @@ int main() {
     currentProjectAudio();
     currentProjectAfterCollection();
     templateScanValidation();
+    largeLibrarySearchSpeed();
     return failures ? 1 : 0;
 }
