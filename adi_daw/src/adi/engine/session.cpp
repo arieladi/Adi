@@ -1191,6 +1191,7 @@ void Session::syncFlags() {
     std::set<std::int64_t> keyed;
     for(const auto& route:model_.routing)
         if(route.enabled && route.kind=="sidechain" && route.dstKind=="device")keyed.insert(route.dstId);
+    std::erase_if(sidechainListen_, [&](std::int64_t id) { return !keyed.contains(id); });
     std::map<std::int64_t, std::vector<std::uint32_t>> listeners;
     for (const auto& track : model_.tracks)
         if (track.audioInput && track.audioInput->tap == Tap::PluginOutput && !track.frozen)
@@ -1209,6 +1210,7 @@ void Session::syncFlags() {
             if (node.bypassed() != bypassed) node.setBypassed(bypassed);
             if (node.alwaysProcess() != d.alwaysProcess) node.setAlwaysProcess(d.alwaysProcess);
             node.setOfflineRender(spec_.offline || spec_.exporting);
+            node.setSidechainListen(!e.placeholder && keyed.contains(d.id) && sidechainListen_.contains(d.id));
             e.trackId = deviceLayout_->trackOf(d.id).value_or(0);
             node.setInstrumentAwake(!e.placeholder && awakeTracks.contains(e.trackId) &&
                                     node.instance().eventFlow() == EventFlow::Consume);
@@ -3193,6 +3195,17 @@ std::optional<bool> Session::refreshDeviceKeys(const Store& store, const std::sh
         return false;
     }
 
+    if (!sidechainListen_.empty()) {
+        std::set<std::int64_t> activeKeyed;
+        for (const auto& route : model_.routing)
+            if (route.enabled && route.kind == "sidechain" && route.dstKind == "device")
+                activeKeyed.insert(route.dstId);
+        std::erase_if(sidechainListen_, [&](std::int64_t id) {
+            if (activeKeyed.contains(id)) return false;
+            if (auto* node = nodeFor(id)) node->setSidechainListen(false);
+            return true;
+        });
+    }
     appliedSequence_ = receipts->applied = batch.sequence();
     receipts->image = image;
     error_.clear();
@@ -5950,7 +5963,32 @@ void Session::renderMetronome(const TimingView& timing, const AudioIo& io, bool 
     }
 }
 
+bool Session::setDeviceSidechainListen(std::int64_t deviceId, bool listen) {
+    const auto* entry = entryFor(deviceId);
+    auto* node = nodeFor(deviceId);
+    if (!listen) {
+        sidechainListen_.erase(deviceId);
+        if (node) node->setSidechainListen(false);
+        return true;
+    }
+    if (!entry || entry->retired || entry->parked || entry->placeholder || !node ||
+        node->instance().sidechainInputChannels() <= 0)
+        return false;
+    const bool hasKey = std::any_of(model_.routing.begin(), model_.routing.end(), [&](const rows::Routing& r) {
+        return r.enabled && r.kind == "sidechain" && r.dstKind == "device" && r.dstId == deviceId;
+    });
+    if (!hasKey) return false;
+    sidechainListen_.insert(deviceId);
+    node->setSidechainListen(true);
+    return true;
+}
+
+bool Session::deviceSidechainListen(std::int64_t deviceId) const noexcept {
+    return sidechainListen_.contains(deviceId);
+}
+
 void Session::release() {
+    sidechainListen_.clear();
     ++runtimeEpoch_;
     if (launchAudioDriver_) {
         launchAudioDriver_->suspendSourceEdits();

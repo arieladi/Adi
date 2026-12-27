@@ -1470,8 +1470,8 @@ struct DevicePanelView::HostedXY final : juce::Component {
     }
     void choose(std::size_t);
     void sync(const DevicePanelData&);
-    void layout(int top, bool folded) {
-        auto area = juce::Rectangle<int>{6, top, width - 6, std::max(0, view.getHeight() - top - 5)};
+    void layout(int left, int top, bool folded) {
+        auto area = juce::Rectangle<int>{left, top, width - 6, std::max(0, view.getHeight() - top - 5)};
         const bool show = !folded && area.getHeight() >= 42;
         for (auto i : {1u, 0u}) {
             selectors[i].setVisible(show);
@@ -2314,7 +2314,10 @@ void DevicePanelView::present(const DevicePanelData &d) {
     updateEqPreview(d);
     const bool bypassChanged = data != nullptr && data->enabledNow() != d.enabledNow();
     data = &d;
+    const bool hadKey = static_cast<bool>(keySource_);
+    const bool hadExternalKey = static_cast<bool>(keyGain_);
     presentCompressorKey(d);
+    const bool layoutKey = hadKey != static_cast<bool>(keySource_) || hadExternalKey != static_cast<bool>(keyGain_);
     const bool showXY = !mixCard_ && d.available && d.plugin && d.axes.has_value();
     const bool layoutXY = showXY != static_cast<bool>(hostedXY_);
     if (showXY) {
@@ -2324,7 +2327,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
         hostedXY_->finish(true);
         hostedXY_.reset();
     }
-    if (layoutXY) resized();
+    if (layoutXY || layoutKey) resized();
     if (d.rack && !mixCard_) {
         if (!rack_) {
             rack_ = std::make_unique<RackView>(*this);
@@ -2643,13 +2646,36 @@ void DevicePanelView::resized() {
     const int keySpace = keySource_ ? keyWidth : 0;
     const bool switchAbove = keySource_ && getHeight() - top >= ParameterControl::kHeight + keyMenuHeight;
     if (keySource_) {
-        const int y = top + (switchAbove ? ParameterControl::kHeight : 0);
         keySource_->setVisible(!isFolded);
         keyTap_->setVisible(!isFolded);
-        keySource_->setBounds(6, y, keyWidth - 4, 18);
-        keyTap_->setBounds(6, y + 20, keyWidth - 4, 18);
+        if (keyGain_) {
+            keySource_->setBounds(6, top + 2, keyWidth - 4, 18);
+            keyTap_->setBounds(6, top + 22, keyWidth - 4, 18);
+            const int lowerY = top + 44;
+            const int lowerH = std::max(0, getHeight() - lowerY - 2);
+            const int knobW = ParameterControl::kWidth - 4;
+            const bool showLower = !isFolded && lowerH >= 24;
+            keyGain_->setVisible(showLower);
+            keyGainName_->setVisible(showLower && lowerH >= 48);
+            keyGainValue_->setVisible(showLower && lowerH >= 36);
+            keyListen_->setVisible(showLower);
+            if (showLower) {
+                const int boxH = std::min(ParameterControl::kHeight, lowerH);
+                const int nameH = lowerH >= 48 ? 14 : 0;
+                const int valH = lowerH >= 36 ? 14 : 0;
+                keyGainName_->setBounds(6, lowerY, knobW, nameH);
+                keyGain_->setBounds(6, lowerY + nameH, knobW, std::max(16, boxH - nameH - valH));
+                keyGainValue_->setBounds(6, lowerY + boxH - valH, knobW, valH);
+                const int btnY = lowerY + std::max(0, (boxH - 22) / 2);
+                keyListen_->setBounds(6 + ParameterControl::kWidth, btnY, knobW, 22);
+            }
+        } else {
+            const int y = top + (switchAbove ? ParameterControl::kHeight : 0);
+            keySource_->setBounds(6, y, keyWidth - 4, 18);
+            keyTap_->setBounds(6, y + 20, keyWidth - 4, 18);
+        }
     }
-    if (hostedXY_) hostedXY_->layout(top, isFolded);
+    if (hostedXY_) hostedXY_->layout(6 + keySpace, top, isFolded);
     const int rows = std::max(1, (getHeight() - top - 2) / ParameterControl::kHeight);
     int visible = 0;
     for (auto &control : controls) {
@@ -3163,11 +3189,40 @@ const char *keyTapName(const std::string &tap) {
 }
 } // namespace
 
+namespace {
+juce::String formatKeyGainDb(double db) {
+    char buf[32];
+    const double rounded = std::abs(db) < 0.05 ? 0.0 : db;
+    std::snprintf(buf, sizeof(buf), "%+.1f dB", rounded);
+    return juce::String(buf);
+}
+} // namespace
+
+void DevicePanelView::commitExternalKeyGain() {
+    if (!keyGain_ || !data || !validTarget() || !strip.setKeyGain) return;
+    const auto expected = *data;
+    const double db = std::clamp(keyGain_->getValue(), -24.0, 24.0);
+    if (!strip.setKeyGain(expected, db) && data) {
+        const auto active = std::find_if(data->keyRoutes.begin(), data->keyRoutes.end(), [](const auto &r) {
+            return r.enabled && r.sourceKind == "track";
+        });
+        const double revertDb = active != data->keyRoutes.end() ? active->gainDb : 0.0;
+        const juce::ScopedValueSetter<bool> guard(keyGainSyncing_, true);
+        keyGain_->setValue(revertDb, juce::dontSendNotification);
+        if (keyGainValue_) keyGainValue_->setText(formatKeyGainDb(revertDb), juce::dontSendNotification);
+    }
+}
+
 void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
     const auto keyParams = d.available && d.format == "internal" ? keyParamIdsFor(d.uid) : std::nullopt;
-    if (mixCard_ || !keyParams) {
+    const bool externalKey = !mixCard_ && d.available && d.plugin && d.sidechainChannels > 0;
+    if (mixCard_ || (!keyParams && !externalKey)) {
         keySource_.reset();
         keyTap_.reset();
+        keyGain_.reset();
+        keyGainName_.reset();
+        keyGainValue_.reset();
+        keyListen_.reset();
         return;
     }
     if (!keySource_) {
@@ -3192,17 +3247,94 @@ void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
         keySource_ = make(KeyMenu::Source, "Sidechain Input");
         keyTap_ = make(KeyMenu::Tap, "Sidechain Tap");
     }
+    if (externalKey && !keyGain_) {
+        keyGain_ = std::make_unique<ValueSlider>();
+        keyGain_->setTitle("S/C Gain");
+        keyGain_->setTooltip("Sidechain key input gain (dB)");
+        keyGain_->setSliderStyle(juce::Slider::RotaryVerticalDrag);
+        keyGain_->setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        keyGain_->setRange(-24.0, 24.0, 0.1);
+        keyGain_->enableValueEdits(0.0, 0.1);
+        keyGain_->applyInputSettings(strip.root.commandSettings());
+        keyGain_->onDragStart = [this] { keyGainDragging_ = true; };
+        keyGain_->onValueChange = [this] {
+            if (keyGainValue_)
+                keyGainValue_->setText(formatKeyGainDb(keyGain_->getValue()), juce::dontSendNotification);
+            if (!keyGainSyncing_ && !keyGainDragging_)
+                commitExternalKeyGain();
+        };
+        keyGain_->onDragEnd = [this] {
+            keyGainDragging_ = false;
+            if (!keyGainSyncing_)
+                commitExternalKeyGain();
+        };
+        addChildComponent(*keyGain_);
+
+        keyGainName_ = std::make_unique<juce::Label>();
+        keyGainName_->setText("S/C Gain", juce::dontSendNotification);
+        keyGainName_->setFont(look::font(11.f));
+        keyGainName_->setJustificationType(juce::Justification::centred);
+        keyGainName_->setInterceptsMouseClicks(false, false);
+        addChildComponent(*keyGainName_);
+
+        keyGainValue_ = std::make_unique<juce::Label>();
+        keyGainValue_->setFont(look::font(11.f));
+        keyGainValue_->setJustificationType(juce::Justification::centred);
+        keyGainValue_->setInterceptsMouseClicks(false, false);
+        addChildComponent(*keyGainValue_);
+
+        keyListen_ = std::make_unique<juce::TextButton>("Listen");
+        keyListen_->setTitle("S/C Listen");
+        keyListen_->setTooltip("Monitor the external sidechain key signal");
+        keyListen_->getProperties().set("live.small", true);
+        keyListen_->setColour(juce::TextButton::buttonColourId, look::button);
+        keyListen_->setColour(juce::TextButton::buttonOnColourId, look::accent);
+        keyListen_->onClick = [this] {
+            if (!data || !validTarget() || !strip.setKeyListen) return;
+            const auto expected = *data;
+            const bool want = !keyListen_->getToggleState();
+            if (strip.setKeyListen(expected, want))
+                keyListen_->setToggleState(want, juce::dontSendNotification);
+        };
+        addChildComponent(*keyListen_);
+    } else if (!externalKey && keyGain_) {
+        keyGain_.reset();
+        keyGainName_.reset();
+        keyGainValue_.reset();
+        keyListen_.reset();
+    }
     const auto choices = strip.keyChoices ? strip.keyChoices(d) : std::vector<DeviceKeyChoice>{};
     const auto selected = std::find_if(choices.begin(), choices.end(), [](const auto &c) {
         return c.current && c.source;
     });
-    const bool connected = selected != choices.end();
-    const bool active = builtin_card::value(d, keyParams->sidechain) >= .5 && strip.setKey && !choices.empty();
-    keySource_->setButtonText(connected ? juce::String::fromUTF8(selected->name.c_str()) : juce::String("Audio From"));
+    const auto routeIt = std::find_if(d.keyRoutes.begin(), d.keyRoutes.end(), [](const auto &r) {
+        return r.enabled && r.sourceKind == "track";
+    });
+    const bool connected = selected != choices.end() || (externalKey && routeIt != d.keyRoutes.end());
+    const bool active = externalKey
+                            ? (strip.setKey && !choices.empty())
+                            : (builtin_card::value(d, keyParams->sidechain) >= .5 && strip.setKey && !choices.empty());
+    const std::string sourceLabel = selected != choices.end() ? selected->name
+                                  : routeIt != d.keyRoutes.end() ? routeIt->name : std::string{};
+    const std::string tapLabel = selected != choices.end() ? selected->tap
+                               : routeIt != d.keyRoutes.end() ? routeIt->tap : std::string{"post_mixer"};
+    keySource_->setButtonText(connected && !sourceLabel.empty() ? juce::String::fromUTF8(sourceLabel.c_str())
+                                                                : juce::String("Audio From"));
     keySource_->setTooltip(keySource_->getButtonText());
     keySource_->setEnabled(active);
-    keyTap_->setButtonText(connected ? keyTapName(selected->tap) : "Post Mixer");
+    keyTap_->setButtonText(connected ? keyTapName(tapLabel) : "Post Mixer");
     keyTap_->setEnabled(active && connected);
+    if (keyGain_) {
+        const double gainDb = connected && routeIt != d.keyRoutes.end() ? std::clamp(routeIt->gainDb, -24.0, 24.0) : 0.0;
+        if (!keyGainDragging_) {
+            const juce::ScopedValueSetter<bool> guard(keyGainSyncing_, true);
+            keyGain_->setValue(gainDb, juce::dontSendNotification);
+            keyGainValue_->setText(formatKeyGainDb(gainDb), juce::dontSendNotification);
+        }
+        keyGain_->setEnabled(connected && static_cast<bool>(strip.setKeyGain));
+        keyListen_->setToggleState(connected && d.sidechainListen, juce::dontSendNotification);
+        keyListen_->setEnabled(connected && static_cast<bool>(strip.setKeyListen));
+    }
 }
 
 juce::PopupMenu DevicePanelView::sidechainMenu(KeyMenu kind) {
