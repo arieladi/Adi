@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Fix ready: `gemini/sc08-midi-chase-controls` at `2e86c921f86` (`SC-08`)
+
+- **Branch:** `gemini/sc08-midi-chase-controls` at `2e86c921f86` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
+- **Problem:** In Settings > Tempo & MIDI, `midi.chaseControllers`, `midi.chasePitchBend`, and `midi.chaseProgramChange` had no engine readers and stayed dimmed; in addition, `midi_clips.cpp` only emitted clip program changes at `clipStart` and never chased the active program change when playback started or located mid-song.
+- **Fix:**
+  - `adi_daw/src/adi/engine/midi_controllers.{hpp,cpp}`: added allocation-free `MidiControllerProgram::startsAt(index, sample)` to distinguish clip/point starts at the locate sample from chased prior values.
+  - `adi_daw/src/adi/engine/midi_clips.{hpp,cpp}`: replaced single `chaseNotes` atomic with lock-free shared `MidiChaseFlags` (`notes`, `controllers`, `pitchBend`, `programChange`, all defaulting to `true`); added `suppressChasedControls` + per-lane `chaseSuppressed` state (cleared on value change, new point, owner change, or invalidate so later clips with the same value still fire), gated `chasePitchAtStart` when `chasePitchBend` is off, and implemented zero-allocation `chaseProgram` (`std::lower_bound` on sorted `ScheduledProgram`s) sending the active Bank MSB/LSB + Program Change before chased controllers and notes on start/locate/loop-wrap without duplicating a program starting right at the locate sample.
+  - `adi_daw/src/adi/engine/session.hpp`, `adi_daw/src/adi/ui/project_document.hpp`, `adi_daw/src/adi/ui/settings_availability.hpp`, `adi_daw/src/juce/ui_shell.{hpp,cpp}`, `adi_daw/src/juce/ui_main.cpp`: enabled the three settings and wired them from Settings through `AppCommands`, `ProjectDocument`, and `Session` on document open and live Settings changes. Updated `SANITY-CHECK.md` (`SC-08`).
+- **Tests (fail before -> pass after):**
+  - Pre-fix check in `adi_midi_clips_tests chase-controls` failed (`FAIL -- 3 checks, 1 failure(s)`: starting mid-clip did not chase the active program change), and all three settings were dimmed in Settings.
+  - Post-fix `chaseControlsPitchProgramSwitch` (`adi_midi_clips_tests`, **`1012/1012` PASS**): covers defaults, mid-clip CC/Pitch Bend suppression while keeping the other chase switch active, subsequent authored points, exact clip/point starts, subsequent clips starting with the same CC value, loop wraps, re-enabling, mid-clip and inter-clip Program Change chasing before notes, exact Clip 1 / Clip 2 start non-duplication, `chaseProgramChange` off/on, and zero audio-thread allocations.
+  - `adi_settings_tests` **`395/395` PASS**, `adi_ui_shell_tests --audio-settings-only` **`84/84` PASS** (verifying all three settings active in Settings and live-updating `AppCommands`), `adi_ui_document_tests` **PASS**, full `adi_ui_shell_tests` (all non-`ADI_HOME` checks **`12,070/12,070` PASS**).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `6/6` touched TUs compiled clean with `-Wshadow` (`0` shadow warnings in added/modified lines).
+- **For win:** ready: `gemini/sc08-midi-chase-controls` at `2e86c921f86` (from `main` `fbbf28e65`).
+
+---
+
 ## 2026-12-27 — Claims (batch 8, for landing 32): `SC-08` (MIDI Chase), `SC-59` (Control Bar MIDI Map), `SC-08` (Cache folder & live export/cache checks)
 
 Claiming three open/partial musician-facing rows on `origin/main` (`fbbf28e65`; checked `claude-work/log` `ca2e6d25c` and `basics/finish-log` `ace2b0369`; none claimed there):
