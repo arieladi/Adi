@@ -46,7 +46,6 @@ struct Project {
         StoreError error;
         store = Store::createEmpty(file, error);
         require(static_cast<bool>(store), "create scene capture project");
-        test::applySessionSchema(store->db());
         store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
             "(1,'audio','Audio',0),(2,'midi','MIDI',1),(9,'master','Main',2);"
             "INSERT INTO plugin_refs(id,format,uid,name,subtype) "

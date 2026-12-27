@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
 #include "adi/engine/mixer.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/engine/snapshot.hpp"
@@ -130,7 +131,7 @@ void automationAndCompatibility() {
     check(session.reenableAutomation(90) && !session.automationOverridden(),"Re-Enable resumes split lane normally");
     p.store.reset();
     {SQLite::Database old((p.temporary.path()/"song.adi").string(),SQLite::OPEN_READWRITE);
-     {auto gone=adi::tablesAddedAfter(9);for(auto it=gone.rbegin();it!=gone.rend();++it) old.exec("DROP TABLE "+*it);} /* every table since 1.9: the predecessor is 1.9 itself, not this minor alone (chain) */old.exec("UPDATE adi_meta SET value='9' WHERE key='schema_minor'");old.exec("PRAGMA user_version=1009");}
+     adi::test::dropObjectsAddedAfter(old,9); /* every object since 1.9: the predecessor is 1.9 itself, not this minor alone (chain) */old.exec("UPDATE adi_meta SET value='9' WHERE key='schema_minor'");old.exec("PRAGMA user_version=1009");}
     StoreError error{};p.store=Store::open(p.temporary.path()/"song.adi",error,true);
     check(p.store && p.store->schemaMinor()==9 && p.store->db().execAndGet("SELECT count(*) FROM mixer_pan_settings").getInt()==0,"old read-only project sees empty TEMP settings without migration");
     auto snapshot=SnapshotBuilder::fromStore(*p.store);check(snapshot->tracks[0]->panMode=="stereo" && snapshot->tracks[0]->panLeft==-1 && snapshot->tracks[0]->panRight==1,"old read-only snapshot uses exact stereo defaults");

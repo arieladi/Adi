@@ -178,7 +178,7 @@ Cubase-style MixConsole view with a toggle between the two.
 
 | Feature | From | P | Fmt | Notes |
 |---|---|---|---|---|
-| Session View, docked in the main window Ableton-style, detachable | Ableton | **P2** (ADR-0203 d10; was P3, last) | ❌ | `scenes`, `clip_slots` return as whole new tables in a schema minor when Session View starts, with an essential row so older readers warn (TM-SV-02, amending ADR-0117 §2's wording), mirroring Live's shape: a scene list, one slot per track per scene, launch settings on the clip (ADR-0101, ADR-0117); the 14 ops return with the UI |
+| Session View, docked in the main window Ableton-style, detachable | Ableton | **P2** (ADR-0203 d10; was P3, last) | ❌ | `scenes`, `clip_slots` return as whole new tables in a schema minor when Session View starts, with an essential row so older readers warn (TM-SV-02, amending ADR-0117 §2's wording), mirroring Live's shape: a scene list, one slot per track per scene, launch settings on the clip (ADR-0101, ADR-0117); the 14 ops return with the UI *[26 December: the tables are schema 1.25, a finished step on `claude-work/schema-1.25-session` (ADR-0318 d12). The window is not built.]* |
 | MixConsole view toggled inside it, with its button | Cubase | **P2**, with the Session window (ADR-0203 d10; ADR-0273 d23; was P3, last) | ✅ | same strips, reparented; one `TrackOrderModel` (ADR-0063) |
 | Live performance | — | ~~ADI Live app~~ dropped | — | **Dropped by ADR-0190:** live performance is ADI's own Session view, docked and detachable (ADR-0101, ADR-0117), as in Ableton. The suite is ADI and ADiJ (ADR-0133, ADR-0188 d1, ADR-0190). ADiJ runs on ADI's engine; Mixxx is a reference, never forked (ADR-0188 d8) |
 

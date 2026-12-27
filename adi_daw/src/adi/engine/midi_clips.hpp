@@ -31,6 +31,13 @@ std::shared_ptr<MidiClipState> makeMidiClipState();
 // playback starts, a Locate lands or the loop wraps to is not played; a note starting there is.
 void setChaseMidiNotes(MidiClipState&, bool on) noexcept;
 [[nodiscard]] bool chaseMidiNotes(const MidiClipState&) noexcept;
+// SC-08 / R-15: Chase controllers, pitch bend, and program change (all on by default).
+void setChaseMidiControllers(MidiClipState&, bool on) noexcept;
+[[nodiscard]] bool chaseMidiControllers(const MidiClipState&) noexcept;
+void setChaseMidiPitchBend(MidiClipState&, bool on) noexcept;
+[[nodiscard]] bool chaseMidiPitchBend(const MidiClipState&) noexcept;
+void setChaseMidiProgramChange(MidiClipState&, bool on) noexcept;
+[[nodiscard]] bool chaseMidiProgramChange(const MidiClipState&) noexcept;
 class MidiClips {
 public:
     // Owner-only ordered union of actual event paths, ending each path at its
