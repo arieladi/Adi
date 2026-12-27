@@ -10379,6 +10379,9 @@ void unannouncedPatchReachesExportAndFreeze(const std::filesystem::path &dir) {
         io.frames = 64;
         doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
         doc->mailbox().post(ui::TransportMailbox::Command::Play);
+        doc->process(io);
+        if (auto *clips = doc->session().clips())
+            (void)clips->prime(std::chrono::seconds(10));
         float steady = 0.0f;
         for (int b = 0; b < 40; ++b) {
             doc->process(io);
