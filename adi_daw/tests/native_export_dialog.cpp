@@ -27,6 +27,14 @@ BOOL CALLBACK confirmSave(HWND window, LPARAM param) {
     if (picker.diagnostic) {
         const auto button = GetDlgItem(window, IDOK);
         const auto owner = GetWindow(window, GW_OWNER);
+        int children = 0, views = 0;
+        for (auto item = GetWindow(window, GW_CHILD); item && children < 128; item = GetWindow(item, GW_HWNDNEXT)) {
+            ++children;
+            if (GetWindowLongPtrW(item, GWL_STYLE) & WS_VISIBLE) ++views;
+        }
+        std::fprintf(stderr, "Fixture dialog style visible %d, child count %d (%d visible), button style visible %d\n",
+                     (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0, children, views,
+                     button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE) != 0);
         DWORD ownerPid = 0;
         if (owner) GetWindowThreadProcessId(owner, &ownerPid);
         const bool overExport = ownerPid == picker.pid && GetWindowTextW(owner, name, 64) &&
@@ -79,6 +87,10 @@ int wmain(int argc, wchar_t **argv) {
         return 2;
     }
     CloseHandle(child.hThread);
+    // Inspect the fixture from its own desktop without displaying it on the screen.
+    const auto original = GetThreadDesktop(GetCurrentThreadId());
+    const bool attached = original && SetThreadDesktop(desktop);
+    if (!attached) std::fprintf(stderr, "Cannot inspect the private desktop (%lu)\n", GetLastError());
     Picker picker{child.dwProcessId};
     const auto deadline = GetTickCount64() + 100000;
     DWORD status = 1;
@@ -97,6 +109,10 @@ int wmain(int argc, wchar_t **argv) {
         WaitForSingleObject(child.hProcess, 5000);
     }
     CloseHandle(child.hProcess);
+    if (attached && !SetThreadDesktop(original)) {
+        std::fprintf(stderr, "Cannot leave the private desktop (%lu)\n", GetLastError());
+        status = 1;
+    }
     CloseDesktop(desktop);
     if (!picker.pressed)
         std::fprintf(stderr, "The native Save button was never pressed (child %d, dialog %d, title %d, ready %d, "
