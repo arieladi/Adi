@@ -3108,6 +3108,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         return groupNotes(mods.isShiftDown() ? kUngroupNotes : lastPlayOne_ ? kPlayOne : kPlayAll);
     if (chanceFocus_ && !selected_.empty() && !mods.isCommandDown() && !mods.isAltDown() &&
         (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
+        typedVelocity_.clear();
         changeChance((code == juce::KeyPress::upKey ? 1 : -1) * (mods.isShiftDown() ? 1 : 10), true);
         return true;
     }
