@@ -2336,3 +2336,8 @@ For win: codex/sc217-offset-drawing at bea65d532 is ready
 ## Track mono output chooser · checker · 27 December 2026
 
 CLAIMED SC-615, checker, 2026-12-27 · remaining track Ext. Out channel menu only. The separate Main fold and track sum are already on main. Plan about 45 test and 45 product lines for routingChooserMenus, including unavailable destinations and Undo. Keep the existing storage gate.
+
+## Rack chain drag in an ordinary song · Codex Pro recorder · 27 December 2026
+SC-304 · rackMixer in adi_ui_shell_tests · planned +55, final +57 / -4. Both the Chain List and mixer paths move Keys with its nested rack, leave Bass in place and restore the original branch in one Undo without staging the chain mix table. The application already supported this. Drum extraction still depends on the staged format.
+Warnings as errors, 69 focused checks and all 27 GUI targets passed. The full run had one library timeout, which passed on the same commit in 5.75 seconds in isolation. The optional FFmpeg check was skipped. The separate native export probe still cannot press Save on the private test desktop, also reproduced on main at efdcd1d56.
+For win: codex/plain-rack-drag at 9aacfd497 is ready
