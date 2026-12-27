@@ -490,9 +490,17 @@ void twoEngines() {
     auto done = task.get_future();
     std::jthread worker(std::move(task));
     // The message thread services the export between the playing engine's
-    // blocks, as the app's does between driver callbacks.
+    // blocks, as the app's does between driver callbacks. Wait for the worker's
+    // first host request before finishing playback so both engines truly overlap
+    // even when playback blocks run faster than SQLite/thread startup.
+    const auto overlapDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const auto heard = play(live, blocks, [&] {
         while (host.service()) ++serviced;
+        while (serviced == 0 && done.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
+               std::chrono::steady_clock::now() < overlapDeadline) {
+            if (host.service()) ++serviced;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     });
     host.wait(done);
     const auto result = done.get();
