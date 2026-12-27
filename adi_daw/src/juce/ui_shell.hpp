@@ -543,6 +543,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     std::int64_t zoomReadoutUntil_ = 0;
     juce::String audioDeviceProblem_;
     std::vector<std::string> playbackProblems_;
+    std::vector<std::string> playbackProblemMessages() const;
     friend class AdiRootComponent;
     juce::String playbackIssueLabel_;
     std::optional<int> missingCueOutput_;
