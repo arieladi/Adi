@@ -456,6 +456,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::vector<DeviceKeyChoice> deviceKeyChoices(const DevicePanelData&);
     bool setDeviceKeyChoice(const DevicePanelData&,const DeviceKeyChoice&);
     bool setDeviceKey(const DevicePanelData&,std::optional<std::int64_t> source,const std::string& tap);
+    bool setDeviceKeyGain(const DevicePanelData&,double gainDb);
+    bool setDeviceSidechainListen(const DevicePanelData&,bool listen);
     bool moveMixFunction(const DevicePanelData &expected, std::int64_t track,
                          std::optional<std::int64_t> before);
     bool moveDevice(const DevicePanelData &expected, std::int64_t track,

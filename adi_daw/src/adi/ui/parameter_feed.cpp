@@ -20,7 +20,7 @@ bool samePanel(const DevicePanelData &a, const DevicePanelData &b) {
         // The instance stamp includes the preparation shape and token epoch.
         return std::tie(d.id, d.track, d.chain, d.instance, d.bankB, d.rack, d.available, d.latency,
                         d.name, d.enabled, d.activatorAvailable, d.playingEnabled,
-                        d.instrument, d.plugin, d.uid, d.route, d.mpeZone, d.sidechainChannels, d.keyRoutes,
+                        d.instrument, d.plugin, d.uid, d.route, d.mpeZone, d.sidechainChannels, d.keyRoutes, d.sidechainListen,
                         d.processingIssue, d.loadIssue,
                         d.pluginTouch, d.recentPluginTouches, d.axes,
                         d.metadata, d.cachedRecords, d.defaults, d.parameterGroups,
@@ -209,8 +209,9 @@ void ParameterFeed::publish(engine::Session &session, std::uint64_t modelRevisio
                 }
             for (const auto &key : model.routing)
                 if (key.dstId == row.id && key.kind == "sidechain" && key.dstKind == "device")
-                    data.keyRoutes.push_back({key.srcKind, key.srcId, key.keyTap, key.enabled,
+                    data.keyRoutes.push_back({key.id, key.srcKind, key.srcId, key.keyTap, key.enabled, key.gainDb,
                                               key.srcKind == "track" ? keySourceName(key.srcId) : std::string{}});
+            data.sidechainListen = session.deviceSidechainListen(row.id);
             auto *instance = session.instanceFor(row.id);
             const auto *entry = session.entryFor(row.id);
             const bool resolved = entry && !entry->retired && !entry->parked &&

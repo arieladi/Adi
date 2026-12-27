@@ -204,6 +204,34 @@ void DeviceNode::process(const engine::NodeIo& io) noexcept {
 void DeviceNode::processActive(const engine::NodeIo& io) noexcept {
     if (inst_ == nullptr) { passThrough(io); return; }
     inst_->process(io);
+    if (sidechainListen_.load(std::memory_order_relaxed) &&
+        !offlineRender_.load(std::memory_order_relaxed) && !io.exporting) {
+        if (io.wide()) {
+            if (io.out64 != nullptr) {
+                for (std::int32_t c = 0; c < io.channels; ++c) {
+                    if (!io.out64[c]) continue;
+                    auto* dst = io.out64[c] + io.blockOffset;
+                    const auto* src = io.sidechain64 && io.sidechain64[c]
+                                          ? io.sidechain64[c] + io.blockOffset : nullptr;
+                    if (src != nullptr)
+                        std::memcpy(dst, src, static_cast<std::size_t>(io.frames) * sizeof(double));
+                    else
+                        std::fill_n(dst, io.frames, 0.0);
+                }
+            }
+        } else if (io.out != nullptr) {
+            for (std::int32_t c = 0; c < io.channels; ++c) {
+                if (!io.out[c]) continue;
+                auto* dst = io.out[c] + io.blockOffset;
+                const auto* src = io.sidechain && io.sidechain[c]
+                                      ? io.sidechain[c] + io.blockOffset : nullptr;
+                if (src != nullptr)
+                    std::memcpy(dst, src, static_cast<std::size_t>(io.frames) * sizeof(float));
+                else
+                    std::fill_n(dst, io.frames, 0.0f);
+            }
+        }
+    }
 }
 void DeviceNode::didSuspend() noexcept {
     didSuspendAfterBypass(bypassed());
