@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1028;          -- schema 1.28
+PRAGMA user_version   = 1030;          -- schema 1.30
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -734,15 +734,34 @@ Readers stride by rec_size, retaining future record tails and stream trailer
 bytes in the original BLOB; a producer that needs to rewrite unknown fields
 must refuse rather than discard them.
 
-**Clip Warp controls (SC-211, reserved 1.30).** `clip_warp_settings` has
-at most one row per `audio_clips.clip_id`. An absent row or a NULL field
-uses the default. Beats defaults to Preserve Transients, Back-and-Forth
-and Envelope 100. Tones uses 30 ms grains. Texture starts at 65 ms, 25%
-fluctuation and seed zero. Complex Pro defaults to Formants 100% and
-Envelope 128. Envelope is retained for interchange without a rendering
-counterpart in R3. Switching modes leaves all saved values intact. The
-essential project marker `org.adidaw.clip-warp/settings` requires a reader
-at 1030 or later which understands the settings table.
+**Clip Warp controls (SC-211, schema 1.30).** `clip_warp_settings` has
+at most one row per `audio_clips.clip_id`. Deleting the clip deletes it.
+An absent row or a NULL field uses the default. Beats defaults to Preserve
+Transients, Back-and-Forth and Envelope 100. Tones uses 30 ms grains.
+Texture starts at 65 ms, 25% fluctuation and seed zero. Complex Pro
+defaults to Formants 100% and Envelope 128. Envelope is retained for
+interchange without a rendering counterpart in R3. Switching modes leaves
+all saved values intact. The column ranges are the table's CHECKs:
+`preserve` 0 (transients), 1 (a bar), 2, 4, 8, 16 or 32; `loop_mode` 0 to 2;
+`transient_envelope` 0 to 100; both grains 1 to 1000 ms; `fluctuation` and
+`formants` 0 to 100; `envelope` 8 to 256; `seed` zero or more.
+
+The essential project marker `org.adidaw.clip-warp/settings`, minimum
+reader 1030, says that a reader which ignores these settings would play a
+different sound. Every 1.30 song carries it: a new song from `schema.sql`,
+an older song from the 1.30 step of its upgrade. A reader below 1.30 that
+lacks the settings table is told its name. A reader that has the table and
+reads it keeps editing the song (§11).
+
+**Clip beat origin (SC-210, schema 1.30).** `clip_beat_origins` holds at
+most one row per `audio_clips.clip_id`, deleted with the clip. Its
+`origin_ticks` is the source musical tick that reads 1.1.1, from 0 to 2^50.
+No row means zero. Set 1.1.1 Here writes it and changes nothing else: the
+AWRP map, the clip's placement, its start marker and its loop keep their
+source coordinates, so a pickup before the new first bar stays addressable
+at a bar below 1. Only the numbers the Clip View shows, and the grid that
+Quantize uses, count from the origin. The row has no marker: a reader that
+ignores it plays the same sound.
 
 **Clip RAM mode (SC-219, reserved 1.34).** An optional `clip_ram` row keyed
 to `audio_clips.clip_id` requests resident playback. No row means streaming.
@@ -1780,6 +1799,12 @@ A minor normally only **adds** objects (tables, indexes, triggers). The explicit
 
 Schema 1.11 adds only `mixer_pan_settings`; the frozen mixer_strip definition
 is unchanged.
+
+Schema 1.30 adds only `clip_beat_origins` and `clip_warp_settings`, both
+empty, and writes one row: the essential project marker
+`org.adidaw.clip-warp/settings` with minimum reader 1030 (§6.4). No other
+row is written, and the Warp maps of existing clips are kept byte for byte.
+1.29 stays empty (ADR-0318 d12).
 
 Schema 1.14 adds only track_recording_options, keyed by track_id. It stores
 record_enabled/record_grid, play_enabled/play_grid/play_forgiveness_ms and

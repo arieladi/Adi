@@ -56,7 +56,7 @@ struct Project {
                   "INSERT INTO clip_properties(clip_id,end_marker_ticks) VALUES(41,333);"
                   "INSERT INTO clip_playback_details(clip_id,source_end_ns) VALUES(41,123456);"
                   "INSERT INTO clip_warp_fade_domains(clip_id,in_begin_ticks,in_end_ticks) VALUES(41,100,120);"
-                  "INSERT INTO extensions(id,ns,key,data) VALUES(1,'example.fixture','kept',X'FE00');");
+                  "INSERT INTO extensions(id,ns,key,data) VALUES(2,'example.fixture','kept',X'FE00');"); // id 1: the 1.30 marker
     }
     SQLite::Database& db() { return store->db(); }
     void edit(const char* name, Payload payload) {

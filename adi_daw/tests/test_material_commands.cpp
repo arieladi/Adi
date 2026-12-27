@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "session_schema_fixture.hpp"
+#include "older_minor_fixture.hpp"
 #include "temp_directory.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -94,16 +95,15 @@ void pasteBetweenProjects() {
           db.execAndGet("SELECT count(*) FROM media_files").getInt()==1 && History(*target.store).redo().ok,
           "SC-190: one Undo and Redo for the clip and media");
 }
-// SC-210: a warped clip with a saved beat origin (staged 1.30) still pastes
-// into a plain 1.28 project, which has no clip_beat_origins table.
+// A receiving project shaped as a 1.28 song: without the 1.30 tables and the
+// marker that 1.30 writes. A 1.28 build pastes into such a song.
+void shapeAs128(SQLite::Database& db) { test::dropObjectsAddedAfter(db,28); }
+// SC-210: a warped clip with a saved beat origin (1.30) still pastes into a
+// project without the clip_beat_origins table, as a 1.28 song is.
 void pasteBeatOriginIntoPlainProject() {
     Project source, target;
     auto& db=source.store->db();
-    {
-        std::ifstream in(std::filesystem::path(__FILE__).parent_path().parent_path()/"docs/format/pending/clip-beat-origin-1.30.sql");
-        if(!in)throw std::runtime_error("could not open the staged beat origin schema");
-        db.exec(std::string{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()});
-    }
+    check(db.tableExists("clip_beat_origins"),"SC-210: a new song has the 1.30 beat origin table");
     auto staged=clip_edit::prepareImportAudio(*source.store,source.options(),48000);
     if(!clip_edit::commitMaterial(*source.store,staged).ok)throw std::runtime_error("beat origin import failed");
     db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=123000,length_ns=NULL WHERE id=7");
@@ -119,26 +119,28 @@ void pasteBeatOriginIntoPlainProject() {
     const auto origin=clip_edit::prepareBeatOrigin(*source.store,7,40000,48000);
     check(origin.ok && clip_edit::commitPrepared(*source.store,origin).ok &&
           db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()==40000,
-          "SC-210: save a beat origin on a warped clip in a staged 1.30 project");
+          "SC-210: save a beat origin on a warped clip in a 1.30 project");
     const auto copy=clip_edit::copyClip(*source.store,7,48000);
     check(copy.ok && copy.image.at("children").contains("clip_beat_origins"),"SC-210: the copy carries the beat origin");
     source.store.reset();
     auto& plain=target.store->db();
-    check(!plain.tableExists("clip_beat_origins"),"SC-210: the receiving project is plain 1.28");
+    shapeAs128(plain);
+    check(!plain.tableExists("clip_beat_origins"),"SC-210: the receiving project is shaped as a 1.28 song");
     const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
     if(!paste.ok)std::printf("beat origin paste: %s\n",paste.error.c_str());
     check(paste.ok && clip_edit::commitPrepared(*target.store,paste).ok &&
           plain.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=9 AND warp_enabled=1").getInt()==1,
-          "SC-210: paste a warped clip with a beat origin into a 1.24 project without the staged table");
+          "SC-210: paste a warped clip with a beat origin into a project without the beat origin table");
 }
 // Every staged clip child table stays behind when the receiving project lacks
-// it, and the paste says it left settings out.
+// it, and the paste says it left settings out. clip_warp_settings has been in
+// the schema since 1.30 (no fixture); its receiver is shaped as a 1.28 song.
 void pasteStagedTablesIntoPlainProject() {
     struct Staged { const char* fixture; const char* table; bool midi; std::string row; };
     const std::array<Staged,4> cases{{
         {"midi-clip-program-1.33.sql","midi_clip_programs",true,"INSERT INTO midi_clip_programs(clip_id,program) VALUES(7,5)"},
         {"clip-ram-1.34.sql","clip_ram",false,"INSERT INTO clip_ram(clip_id) VALUES(7)"},
-        {"clip-warp-settings-1.30.sql","clip_warp_settings",false,"INSERT INTO clip_warp_settings(clip_id,preserve) VALUES(7,1)"},
+        {nullptr,"clip_warp_settings",false,"INSERT INTO clip_warp_settings(clip_id,preserve) VALUES(7,1)"},
         {"clip-pitch-edits-1.27.sql","clip_pitch_edits",false,
          "INSERT INTO clip_pitch_edits(clip_id,source_hash,sample_rate,source_frames,analysis_version,analysis_configuration,edits) "
          "VALUES(7,'"+std::string(64,'a')+"',48000,1024,1,0,X'01')"},
@@ -146,7 +148,7 @@ void pasteStagedTablesIntoPlainProject() {
     for(const auto& staged:cases) try {
         Project source,target;
         auto& db=source.store->db();
-        {
+        if(staged.fixture) {
             std::ifstream in(std::filesystem::path(__FILE__).parent_path().parent_path()/"docs/format/pending"/staged.fixture);
             if(!in)throw std::runtime_error(std::string("could not open the staged schema ")+staged.fixture);
             std::string schema{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
@@ -168,7 +170,8 @@ void pasteStagedTablesIntoPlainProject() {
               "SC-190: the copy carries the staged clip table's row");
         source.store.reset();
         auto& plain=target.store->db();
-        check(!plain.tableExists(staged.table),"SC-190: the receiving project is plain 1.28");
+        if(!staged.fixture)shapeAs128(plain);
+        check(!plain.tableExists(staged.table),"SC-190: the receiving project has no such table");
         const auto paste=clip_edit::preparePaste(*target.store,copy,9,21,{0,0},48000);
         if(!paste.ok)std::printf("%s paste: %s\n",staged.table,paste.error.c_str());
         check(paste.ok && !paste.notice.empty() && clip_edit::commitPrepared(*target.store,paste).ok &&

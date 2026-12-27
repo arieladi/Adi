@@ -78,7 +78,7 @@ struct Project {
             "INSERT INTO controller_maps(id,target_kind,target_id,target_param) VALUES(1,'track',101,'mute'),(2,'device',101,'gain'),(3,'routing',2,'gain'),(4,'track',200,'pan');"
             "INSERT INTO remarks(id,target_kind,target_id,author,text,created_utc) VALUES(1,'track',101,'user','Keep orphan',1),(2,'device',101,'agent','Keep provenance',2);"
             "INSERT INTO ui_view(id,scope_kind,scope_id,key,value) VALUES(1,'track',101,'height','80');"
-            "INSERT INTO extensions(id,ns,key,scope_kind,scope_id,data) VALUES(1,'org.test','future','track',101,X'ff00');"
+            "INSERT INTO extensions(id,ns,key,scope_kind,scope_id,data) VALUES(2,'org.test','future','track',101,X'ff00');"
             "ALTER TABLE tracks ADD COLUMN future_track BLOB;UPDATE tracks SET future_track=X'00ff' WHERE id=100;"
             "ALTER TABLE devices ADD COLUMN future_device TEXT;UPDATE devices SET future_device='keep' WHERE id=101;"
             "CREATE TABLE future_child(track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,tag TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(track_id,tag)) STRICT,WITHOUT ROWID;"
@@ -97,7 +97,7 @@ void fullInverse() {
     check(project.scalar("SELECT alias_of IS NULL AND lane_id IS NULL FROM clips WHERE id=12")==1 && project.scalar("SELECT vca_group_id IS NULL FROM mixer_strip WHERE track_id=200")==1,"surviving alias, take-lane and VCA links follow SQLite SET NULL");
     check(project.scalar("SELECT count(*) FROM future_child")==0 && project.scalar("SELECT count(*) FROM future_grandchild")==0,"future composite foreign-key descendants are captured");
     check(project.scalar("SELECT count(*) FROM media_files")==1 && project.scalar("SELECT count(*) FROM state_blobs")==1 && project.scalar("SELECT count(*) FROM plugin_refs")==1,"shared media, state bytes and plug-in identity stay pooled");
-    check(project.scalar("SELECT count(*) FROM remarks")==2 && project.scalar("SELECT count(*) FROM ui_view")==1 && project.scalar("SELECT count(*) FROM extensions")==1,"weak remarks, session views and unknown scoped extension data remain preserved");
+    check(project.scalar("SELECT count(*) FROM remarks")==2 && project.scalar("SELECT count(*) FROM ui_view")==1 && project.scalar("SELECT count(*) FROM extensions WHERE ns='org.test'")==1,"weak remarks, session views and unknown scoped extension data remain preserved");
     const auto after=digestProject(store).text;
     for(int cycle=0;cycle<2;++cycle) {
         const auto undone=history.undo();check(undone.ok,"undo full track image: "+undone.error);

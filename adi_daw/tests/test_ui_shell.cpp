@@ -77,7 +77,6 @@
 #include "track_render_wait.hpp"
 #include "chain_mix_fixture.hpp"
 #include "clip_ram_fixture.hpp"
-#include "warp_settings_fixture.hpp"
 #include "return_project_fixture.hpp"
 #include "ui_fake_peer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -11710,11 +11709,6 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         return;
     test::applyClipModulation(document->store().db());
     test::applyGrooves(document->store().db());
-    if (!document->store().db().tableExists("clip_beat_origins")) {
-        std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
-        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
-    }
-    test::applyWarpSettings(document->store().db());
     test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-view-delete.wav";
     {
@@ -11866,11 +11860,6 @@ void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem:
         return;
     test::applyClipModulation(document->store().db());
     test::applyGrooves(document->store().db());
-    if (!document->store().db().tableExists("clip_beat_origins")) {
-        std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
-        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
-    }
-    test::applyWarpSettings(document->store().db());
     test::applyClipRamSchema(document->store());
     const auto wav = dir / "envelope-choice.wav";
     {
@@ -31351,11 +31340,6 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         return;
     test::applyClipModulation(document->store().db());
     test::applyGrooves(document->store().db());
-    if (!document->store().db().tableExists("clip_beat_origins")) {
-        std::ifstream schema(ADI_CLIP_BEAT_ORIGIN_SCHEMA);
-        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
-    }
-    test::applyWarpSettings(document->store().db());
     test::applyClipRamSchema(document->store());
     const auto wav = dir / "clip-warp.wav";
     {
@@ -31586,6 +31570,42 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         const auto textureValues = panel.details()->warpSettings;
         check(textureValues && textureValues->textureGrain == 32.5 && textureValues->fluctuation == 70 &&
                   textureValues->transientEnvelope == 45, "SC-211: switching modes retains independent controls");
+        // Tones and Complex Pro each show their one control in the same place, as Live 12's Clip View does.
+        const auto modeItem = [&](const char *name) {
+            int item = 0;
+            const auto modes = panel.warpModeMenu();
+            for (juce::PopupMenu::MenuItemIterator it(modes); it.next();)
+                if (it.getItem().text == name)
+                    item = it.getItem().itemID;
+            return item;
+        };
+        check(panel.chooseWarpMode(modeItem("Tones")), "SC-211: choose Tones");
+        root.frame();
+        check(panel.node()->audio->warpMode == "tones" && !panel.fieldBox(grain).isEmpty() &&
+                  panel.fieldBox(flux).isEmpty() && panel.beatsBox(false).isEmpty() && panel.typeField(grain, "80"),
+              "SC-211: Tones shows one field, its Grain Size, and takes a typed value");
+        root.frame();
+        check(panel.details()->warpSettings && panel.details()->warpSettings->tonesGrain == 80 &&
+                  panel.details()->warpSettings->textureGrain == 32.5,
+              "SC-211: the Tones grain is its own setting");
+        check(panel.chooseWarpMode(modeItem("Complex Pro")), "SC-211: choose Complex Pro");
+        root.frame();
+        check(panel.node()->audio->warpMode == "complexPro" && !panel.fieldBox(grain).isEmpty() &&
+                  panel.fieldBox(flux).isEmpty() && panel.typeField(grain, "40"),
+              "SC-211: Complex Pro shows one field, its Formants, and takes a typed value");
+        root.frame();
+        check(panel.details()->warpSettings && panel.details()->warpSettings->formants == 40 &&
+                  panel.details()->warpSettings->tonesGrain == 80 &&
+                  root.undoTitle(false) == "Undo Change Warp Settings",
+              "SC-211: Formants is saved in one edit beside the other modes' values");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  root.command(AppCommands::Undo),
+              "SC-211: Undo Formants, Complex Pro, the Tones grain and Tones");
+        root.frame();
+        check(panel.node()->audio->warpMode == "texture" && panel.details()->warpSettings &&
+                  panel.details()->warpSettings->tonesGrain == 30 && panel.details()->warpSettings->formants == 100 &&
+                  panel.details()->warpSettings->textureGrain == 32.5,
+              "SC-211: Undo returns to Texture with its own values and the defaults of the others");
         check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
               "SC-211: Undo Texture flux and grain separately");
         root.frame();
@@ -32695,7 +32715,9 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
         check(original.size() == 2 && waveforms.transients(*panel.node()->audio),
               "the warped clip has only its two fixed anchors and a cached onset map");
         panel.sample.time.grid.fixed = true;
-        if (!document->store().db().tableExists("clip_beat_origins")) {
+        {
+            // Since 1.30 every new song stores a beat origin and Warp settings:
+            // no table is installed by hand here, and the window offers both.
             auto &sample = panel.sample;
             sample.onWarpContextMenu = [](juce::Point<int>) {};
             sample.mouseDown(pressAt(sample, sample.waveArea().getCentre().toFloat(), juce::ModifierKeys::rightButtonModifier));
@@ -32704,7 +32726,11 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
             bool available = false;
             for (juce::PopupMenu::MenuItemIterator it(items); it.next();)
                 available |= it.getItem().text == "Set 1.1.1 Here" && it.getItem().isEnabled;
-            check(!available, "SC-210: the released schema cannot write an unstaged beat origin");
+            check(1000 + document->store().schemaMinor() >= kClipBeatOriginSchemaUserVersion && available,
+                  "SC-210: a new 1.30 song offers Set 1.1.1 Here on a warped clip");
+            check(panel.details() && panel.details()->warpSettings && !panel.beatsBox(false).isEmpty() &&
+                      !panel.beatsBox(true).isEmpty() && !panel.fieldBox(ClipViewPanel::Field::WarpValue).isEmpty(),
+                  "SC-211: a new 1.30 song shows the Beats mode's Preserve, loop and Envelope controls");
         }
         panel.sample.time.grid.fixedQuarters = 1.;
         const juce::KeyPress quantizeKey('u', juce::ModifierKeys::commandModifier, 0);

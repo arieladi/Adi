@@ -202,6 +202,8 @@ std::span<const TableCoverage> coverage() {
         {"clip_fade_shapes", Coverage::Excluded, "an authored fade shape has no text syntax yet (schema 1.24, ADR-0273)"},
         {"auto_fade_settings", Coverage::Excluded, "Auto Fades settings have no text syntax yet (schema 1.24, ADR-0273 d6)"},
         {"audio_clips", Coverage::Projected, "inlined on its clip"},
+        {"clip_warp_settings", Coverage::Excluded, "a clip's own Warp settings have no text syntax yet (schema 1.30, SC-211)"},
+        {"clip_beat_origins", Coverage::Excluded, "a clip's beat origin has no text syntax yet (schema 1.30, SC-210)"},
         {"event_streams", Coverage::Projected, "notes decoded; other stream kinds excluded"},
         {"markers", Coverage::Projected, ""},
         {"marker_details", Coverage::Projected, "inlined on its marker"},

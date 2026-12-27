@@ -17,6 +17,7 @@ byte for byte, taken from git history:
 | `schema-1.23.sql` | `056ac81b8` | individual send taps (ADR-0245 d10); frozen when 1.24 took the fade tables |
 | `schema-1.24.sql` | `30e87b1ba` | the fade system's stored part (ADR-0272, ADR-0278); frozen when 1.25 took Session View's tables |
 | `schema-1.25.sql` | `06fa088ae` | Session View's data (TM-SV-02, ADR-0318 d12); frozen when 1.28 took the MPE zone of a MIDI output |
+| `schema-1.28.sql` | `78626b20f` | the MPE zone of a hardware MIDI output (SC-406, ADR-0309 d6); frozen when 1.30 took a clip's beat origin and Warp settings |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -65,6 +66,24 @@ older song only gets its new version stamp. Check 9d proves that 1.28 adds
 nothing over 1.25. `adi_migrate_tests` proves that a 1.25 song with MIDI
 outputs, Session data and fades opens unchanged, with a safety copy beside
 it.
+
+**1.30 is a clip's beat origin and its own Warp settings** (TM-WT-02,
+SC-210, SC-211, ADR-0273 d14): `clip_beat_origins` and `clip_warp_settings`,
+both keyed to the audio clip and deleted with it. They were staged in
+`../pending/clip-beat-origin-1.30.sql` and `../pending/clip-warp-settings-1.30.sql`;
+both files moved into `schema.sql` and were removed. `schema-1.28.sql` was
+frozen, and the 1.30 entry of `migrationSteps()` creates the two empty
+tables in an older song. As staged, it also writes the essential project
+marker `org.adidaw.clip-warp/settings` with minimum reader 1030, which every
+1.30 song carries. No other row is written; the Warp maps of existing clips
+stay byte for byte, so pickups keep their coordinates. A reader below 1.30
+without the settings table is told the marker's name. Main's 1.28 build is
+not such a reader: it reads both tables when a song has them, so it opens a
+1.30 song under SPEC §11 with the sentence for a newer format. Check 9i
+proves that 1.30 only adds its two tables over 1.28 and keeps their rules.
+`adi_migrate_tests` proves that a 1.28 song with warped clips, an MPE
+output, Session data and fades opens unchanged apart from that marker, with
+a safety copy beside it.
 
 **The empty numbers.** ADR-0318 d12 leaves 1.26, 1.27, 1.29, 1.32, 1.40 and
 1.49 empty. An empty number has no frozen file here and no step in

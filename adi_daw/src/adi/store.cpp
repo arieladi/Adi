@@ -468,7 +468,8 @@ bool hasInvalidTimingMaps(SQLite::Database& db) {
     return false;
 }
 
-constexpr int clipWarpSettingsVersion = 1030; // SC-211, staged
+// SC-211: the first format whose clips keep their own Warp settings (1.30).
+constexpr int clipWarpSettingsVersion = kClipBeatOriginSchemaUserVersion;
 std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) {
     try {
         SQLite::Statement exists(db, "SELECT 1 FROM main.sqlite_master "
@@ -631,12 +632,13 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 (SC-406, ADR-0309 d6): a hardware MIDI output's channel_map may
         // hold an MPE zone. Optional keys only: no object, no row rewritten.
         {kMidiMpeSchemaUserVersion % 1000, {}},
+        // 1.29 stays empty (ADR-0318 d12).
+        // 1.30 (TM-WT-02): a clip's beat origin for Set 1.1.1 Here (SC-210)
+        // and its own Warp settings (SC-211), one step. Two empty tables; the
+        // step also writes the essential marker org.adidaw.clip-warp/settings
+        // with minimum reader 1030, as staged (below, in migrateSchema()).
+        {kClipBeatOriginSchemaUserVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}},
         };
-        // 1.30 is one staged step: the clip beat origin (SC-210) and the clip
-        // warp settings (SC-211) arrive together.
-        static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion);
-        if constexpr (kUserVersion >= clipWarpSettingsVersion)
-            released.push_back({clipWarpSettingsVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
