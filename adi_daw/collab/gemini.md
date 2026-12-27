@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Claim (`l-builder-c`): `SC-305` (`gemini/sc-305-auto-select-copy`, DF-W89)
+
+CLAIMED SC-305 (DF-W89), l-builder-c, 2026-12-27 — Copy, Cut+Paste, Duplicate, and clip-drop track clone straight after toggling a rack's Auto Select switch (without an intervening edit or snapshot) copy the live on-screen Auto Select state instead of the stale database row, for both tracks holding racks and empty racks, in staged 1.50 and plain 1.24 songs. Branch `gemini/sc-305-auto-select-copy` from `main` `efdcd1d56`. Checked `basics/finish-log`, `gemini/log`, and `claude-work/log`; unclaimed.
+
+---
+
 ## 2026-12-27 — Fix ready: `gemini/sc59-send-mapping-track-name` at `57e90a46ff4` (`SC-59`)
 
 - **Branch:** `gemini/sc59-send-mapping-track-name` at `57e90a46ff4` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
