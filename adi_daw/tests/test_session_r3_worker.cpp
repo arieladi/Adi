@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -147,7 +146,6 @@ void workerTempoScene(SceneCase variant) {
     StoreError error{};
     auto store = Store::createEmpty(folder.path()/"r3_slot.adi",error);
     require(static_cast<bool>(store),"create worker R3 project");
-    test::applySessionSchema(store->db());
     auto& db = store->db();
     db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Worker R3 slots',48000);"
             "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
@@ -240,7 +238,6 @@ void workerExternalTempo(ExternalCase variant) {
     StoreError error{};
     auto store = Store::createEmpty(folder.path()/"r3_external.adi",error);
     require(static_cast<bool>(store),"create the external-tempo R3 project");
-    test::applySessionSchema(store->db());
     auto& db = store->db();
     db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'External Worker R3',48000);"
             "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
@@ -317,7 +314,6 @@ void preparedWarpToRawScene(bool loop) {
         StoreError error{};
         auto store = Store::createEmpty(folder.path()/"song.adi",error);
         require(static_cast<bool>(store),"create worker-to-raw scene project");
-        test::applySessionSchema(store->db());
         auto& db = store->db();
         db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Worker Warp to raw',48000);"
                 "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"

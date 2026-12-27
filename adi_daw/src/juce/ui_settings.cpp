@@ -193,7 +193,8 @@ SettingRow::SettingRow(SettingsPanel &panel, const settings::Setting &s)
     control->setEnabled(s.scope == Scope::App && available_);
     control->setTitle(getTitle());
     addAndMakeVisible(*control);
-    if (s.key == "library.userLibrary" || s.key == "library.contentFolders" || s.key == "files.startTemplate") {
+    if (s.key == "library.userLibrary" || s.key == "library.contentFolders" || s.key == "files.startTemplate" ||
+        s.key == "cache.folder") {
         pathPicker_ = std::make_unique<juce::TextButton>(s.type == Type::PathList ? "Add Folder..." : "Browse...");
         pathPicker_->setColour(juce::TextButton::buttonColourId, look::button);
         pathPicker_->onClick = [this] { panel_.choosePath(setting); };
@@ -744,7 +745,8 @@ void SettingsPanel::choosePath(const settings::Setting &setting) {
     }
     const char *title = choosingTemplate ? "Choose the default project template"
                       : setting.type == Type::PathList ? "Add a sample folder"
-                                                       : "Choose the User Library";
+                      : setting.key == "cache.folder" ? "Choose the decoding cache folder"
+                                                      : "Choose the User Library";
     pathChooser_ = std::make_unique<juce::FileChooser>(title, start, choosingTemplate ? "*.adi" : "*");
     juce::Component::SafePointer<SettingsPanel> safe(this);
     const int chooserFlags = juce::FileBrowserComponent::openMode |
@@ -775,7 +777,7 @@ bool SettingsPanel::acceptLibraryFolder(const settings::Setting &setting, const 
         setHelp("Choose an existing folder.");
         return false;
     }
-    if (setting.key == "library.userLibrary")
+    if (setting.key == "library.userLibrary" || setting.key == "cache.folder")
         return change(setting, folder.getFullPathName().toStdString());
     if (setting.key != kContentFolders)
         return false;

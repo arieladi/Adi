@@ -41,30 +41,41 @@ Checks, in order:
      from ADR-0274 on: an entry adds its line in the same change (ADR-0274 d2).
   9. Every older minor is frozen under docs/format/history/, each minor
      only ADDS objects except the 1.9 project-default rebuild, and migrating each frozen
-     file yields this schema, ignoring order and comments (ADR-0144).
-  9b. The reserved Session schema adds only its own objects to the current
-     schema and enforces Session clip ownership before its version is activated.
+     file yields this schema, ignoring order and comments (ADR-0144). The
+     numbers ADR-0318 d12 leaves empty have no frozen file and are passed over.
+  9b. Schema 1.25 adds only Session View's named objects over the frozen 1.24,
+     and the current schema enforces Session clip ownership and keeps dormant
+     scene settings (TM-SV-02, ADR-0318 d12).
   9c. Schema 1.24 adds only the fade tables and their marker triggers over the
      frozen 1.23, keeps their ownership rules, and stamps no minimum reader on
      its essential markers (min_reader stays 0, ADR-0278 d16), so a 1.23 build
      still deletes tracks and edits quickly in a 1.24 song; a build without the
      fade code is still refused by the essential marker the first curve or
      shape writes, which it does not know.
-  9d. Reserved MIDI output 1.28 adds optional fields to the existing
-     routing.channel_map BLOB, with no DDL.
+  9d. Schema 1.28 (SC-406, ADR-0309 d6) adds the MPE zone of a hardware MIDI
+     output as optional keys of the existing routing.channel_map BLOB. It adds
+     no object over the frozen 1.25, and its staged note in pending/ is gone.
   9e. Reserved track routing 1.31 adds two owned tables, a source index and
      an essential 1.31 reader marker while leaving the released minor intact.
+  9h. Check 9 itself fails when a used lower minor has no frozen file or an
+     empty number has one, and passes over only the six empty numbers. It
+     removes the highest used frozen minor, here and again one used number
+     on (1.30, above the empty 1.29). The empty numbers are those the table
+     of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)", and
+     kEmptySchemaMinors in src/adi/store.hpp, which the migration passes over.
 """
 
 from __future__ import annotations
 
 import pathlib
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 
 SPEC_APPLICATION_ID = 1094994225  # 0x41444931 == 'ADI1'
-SPEC_USER_VERSION = 1024   # schema 1.24 (the fade system's stored part, ADR-0272, ADR-0278); SPEC §3.1 and the DDL say the same
+SPEC_USER_VERSION = 1028   # schema 1.28 (the MPE zone of a hardware MIDI output, SC-406, ADR-0309 d6); SPEC §3.1 and the DDL say the same
 ADI_PPQ = 5765760  # SPEC 4.2
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -90,6 +101,118 @@ def clip_migration_order(source: str) -> bool:
     return re.findall(r"released\.push_back\(\{\s*(k(?:ClipModulation|Groove)SchemaUserVersion)", steps) == [
         "kClipModulationSchemaUserVersion", "kGrooveSchemaUserVersion"
     ]
+
+
+# ADR-0318 d12: numbers that stay empty. An empty number has no frozen file,
+# and check 9 passes over it. Check 9h compares this with collab/RESERVATIONS.md.
+EMPTY_MINORS = {26, 27, 29, 32, 40, 49}
+
+
+def frozen_minors(spec_minor: int) -> list[int]:
+    """The lower minors that must each have a frozen schema file."""
+    return [minor for minor in range(spec_minor) if minor not in EMPTY_MINORS]
+
+
+def missing_frozen_file_caught(history: pathlib.Path, spec_minor: int, cur_objects, cur_rows) -> str | None:
+    """Check 9h: remove the highest used frozen minor from a copy of history.
+
+    Returns the name of the removed file when check 9 failed to report it, else
+    None. The highest used minor is taken, not spec_minor - 1, which may be an
+    empty number that never had a file.
+    """
+    last = frozen_minors(spec_minor)[-1]
+    name = f"schema-1.{last}.sql"
+    with tempfile.TemporaryDirectory() as scratch:
+        missing = pathlib.Path(scratch) / "history"
+        shutil.copytree(history, missing)
+        (missing / name).unlink(missing_ok=True)
+        found = history_problems(missing, spec_minor, cur_objects, cur_rows)
+    return None if any(f"{name} is missing" in p for p in found) else name
+
+
+def store_empty_minors(header: pathlib.Path) -> set[int] | None:
+    """kEmptySchemaMinors in src/adi/store.hpp, the list the migration passes over."""
+    match = re.search(r"kEmptySchemaMinors\s*\{([0-9,\s]*)\}", header.read_text(encoding="utf-8"))
+    return None if match is None else {int(m) for m in re.findall(r"\d+", match.group(1))}
+
+
+def reserved_empty_minors(reservations: pathlib.Path) -> set[int]:
+    """The minors that the "Schema minors" table of RESERVATIONS.md marks as staying empty."""
+    text = reservations.read_text(encoding="utf-8")
+    section = text.split("## Schema minors", 1)[-1].split("\n## ", 1)[0]
+    return {int(m) for m in re.findall(r"^\| 1\.(\d+) \|.*stays empty \(ADR-0318 d12\)", section, re.M)}
+
+
+def normalise(sql: str) -> str:
+    sql = re.sub(r"--[^\n]*", " ", sql or "")
+    return " ".join(sql.split())
+
+
+def objects(conn):
+    return {(t_, n_, tb, normalise(s_)) for t_, n_, tb, s_ in
+            conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master")}
+
+
+def history_problems(history: pathlib.Path, spec_minor: int, cur_objects, cur_rows) -> list[str]:
+    """Check 9: every used lower minor is frozen, only adds, and upgrades to this schema."""
+    problems: list[str] = []
+    for minor in sorted(EMPTY_MINORS):
+        if (history / f"schema-1.{minor}.sql").exists():
+            problems.append(f"history/schema-1.{minor}.sql exists, but 1.{minor} stays empty (ADR-0318 d12)")
+    previous = None
+    for minor in frozen_minors(spec_minor) + [spec_minor]:
+        if minor < spec_minor:
+            path = history / f"schema-1.{minor}.sql"
+            if not path.exists():
+                problems.append(f"docs/format/history/{path.name} is missing: freeze each minor's schema.sql "
+                                f"before bumping, or 1.{minor} files cannot be tested")
+                continue
+            old = sqlite3.connect(":memory:")
+            old.executescript(path.read_text(encoding="utf-8"))
+            uv = old.execute("PRAGMA user_version").fetchone()[0]
+            if uv != 1000 + minor:
+                problems.append(f"{path.name} has user_version {uv}, not {1000 + minor}")
+            objs = objects(old)
+        else:
+            old, objs = None, cur_objects
+        if previous is not None:
+            lost = sorted(n for _t, n, _b, _s in previous[1] - objs
+                          if n not in {n2 for _t2, n2, _b2, _s2 in objs})
+            changed = sorted(n for _t, n, _b, _s in previous[1] - objs
+                             if n in {n2 for _t2, n2, _b2, _s2 in objs})
+            if lost:
+                problems.append(f"1.{minor} drops objects 1.{previous[0]} had: {lost} -- a minor may only add")
+            # ADR-0203 d18 explicitly changes only project's sample-rate default
+            # in 1.9. Every other DDL change remains forbidden.
+            if minor == 9 and changed == ["project"]:
+                before = next(o for o in previous[1] if o[1] == "project")
+                after = next(o for o in objs if o[1] == "project")
+                if before[:3] == after[:3] and before[3].replace(
+                        "sample_rate INTEGER NOT NULL DEFAULT 48000",
+                        "sample_rate INTEGER NOT NULL DEFAULT 44100") == after[3]:
+                    changed = []
+            if changed:
+                problems.append(f"1.{minor} changes the DDL of {changed} -- a CREATE cannot migrate that")
+        if old is not None:
+            have = {n for (n,) in old.execute("SELECT name FROM sqlite_master")}
+            try:
+                for name, sql in cur_rows:
+                    if name not in have:
+                        old.execute(sql)
+                # The same one-time rebuild as Store's 1.9 migration, with data
+                # copied rather than replaced by the new-project default.
+                old.execute("CREATE TEMP TABLE adi_project_upgrade AS SELECT * FROM project")
+                old.execute("DROP TABLE project")
+                old.execute(next(sql for name, sql in cur_rows if name == "project"))
+                old.execute("INSERT INTO project SELECT * FROM temp.adi_project_upgrade")
+                old.execute("DROP TABLE temp.adi_project_upgrade")
+            except sqlite3.Error as exc:
+                problems.append(f"upgrading a 1.{minor} file failed: {exc}")
+            if objects(old) != cur_objects:
+                diff = sorted(n for _t, n, _b, _s in objects(old) ^ cur_objects)
+                problems.append(f"an upgraded 1.{minor} file differs from a fresh one: {diff}")
+        previous = (minor, objs)
+    return problems
 
 
 def main() -> int:
@@ -743,151 +866,143 @@ def main() -> int:
     before_9 = fail.count  # type: ignore[attr-defined]
     history = SCHEMA.parent / "history"
 
-    def normalise(sql: str) -> str:
-        sql = re.sub(r"--[^\n]*", " ", sql or "")
-        return " ".join(sql.split())
-
-    def objects(conn):
-        return {(t_, n_, tb, normalise(s_)) for t_, n_, tb, s_ in
-                conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master")}
-
     current = sqlite3.connect(":memory:")
     current.executescript(SCHEMA.read_text(encoding="utf-8"))
     cur_objects = objects(current)
     cur_rows = current.execute(
         "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid").fetchall()
     spec_minor = SPEC_USER_VERSION % 1000
-    previous = None
-    for minor in range(spec_minor + 1):
-        if minor < spec_minor:
-            path = history / f"schema-1.{minor}.sql"
-            if not path.exists():
-                fail(f"{path.relative_to(HERE.parent)} is missing: freeze each minor's schema.sql "
-                     f"before bumping, or 1.{minor} files cannot be tested")
-                continue
-            old = sqlite3.connect(":memory:")
-            old.executescript(path.read_text(encoding="utf-8"))
-            uv = old.execute("PRAGMA user_version").fetchone()[0]
-            if uv != 1000 + minor:
-                fail(f"{path.name} has user_version {uv}, not {1000 + minor}")
-            objs = objects(old)
-        else:
-            old, objs = None, cur_objects
-        if previous is not None:
-            lost = sorted(n for _t, n, _b, _s in previous[1] - objs
-                          if n not in {n2 for _t2, n2, _b2, _s2 in objs})
-            changed = sorted(n for _t, n, _b, _s in previous[1] - objs
-                             if n in {n2 for _t2, n2, _b2, _s2 in objs})
-            if lost:
-                fail(f"1.{minor} drops objects 1.{previous[0]} had: {lost} -- a minor may only add")
-            # ADR-0203 d18 explicitly changes only project's sample-rate default
-            # in 1.9. Every other DDL change remains forbidden.
-            if minor == 9 and changed == ["project"]:
-                before = next(o for o in previous[1] if o[1] == "project")
-                after = next(o for o in objs if o[1] == "project")
-                if before[:3] == after[:3] and before[3].replace(
-                        "sample_rate INTEGER NOT NULL DEFAULT 48000",
-                        "sample_rate INTEGER NOT NULL DEFAULT 44100") == after[3]:
-                    changed = []
-            if changed:
-                fail(f"1.{minor} changes the DDL of {changed} -- a CREATE cannot migrate that")
-        if old is not None:
-            have = {n for (n,) in old.execute("SELECT name FROM sqlite_master")}
-            try:
-                for name, sql in cur_rows:
-                    if name not in have:
-                        old.execute(sql)
-                # The same one-time rebuild as Store's 1.9 migration, with data
-                # copied rather than replaced by the new-project default.
-                old.execute("CREATE TEMP TABLE adi_project_upgrade AS SELECT * FROM project")
-                old.execute("DROP TABLE project")
-                old.execute(next(sql for name, sql in cur_rows if name == "project"))
-                old.execute("INSERT INTO project SELECT * FROM temp.adi_project_upgrade")
-                old.execute("DROP TABLE temp.adi_project_upgrade")
-            except sqlite3.Error as exc:
-                fail(f"upgrading a 1.{minor} file failed: {exc}")
-            if objects(old) != cur_objects:
-                diff = sorted(n for _t, n, _b, _s in objects(old) ^ cur_objects)
-                fail(f"an upgraded 1.{minor} file differs from a fresh one: {diff}")
-        previous = (minor, objs)
+    for problem in history_problems(history, spec_minor, cur_objects, cur_rows):
+        fail(problem)
     if fail.count == before_9:  # type: ignore[attr-defined]
-        ok(f"1.0 to 1.{spec_minor - 1} are frozen and upgrade (including the 1.9 default rebuild) to 1.{spec_minor}")
+        skipped = sorted(m for m in EMPTY_MINORS if m < spec_minor)
+        passed = f", passing over the empty {', '.join(f'1.{m}' for m in skipped)}" if skipped else ""
+        ok(f"1.0 to 1.{frozen_minors(spec_minor)[-1]} are frozen and upgrade (including the 1.9 default rebuild) "
+           f"to 1.{spec_minor}{passed}")
 
-    # Session's reserved minor is 1.25 (ADR-0278). Until its seat lands it,
-    # keep the frozen-history test above strict and exercise the staged DDL
-    # as a separate additive step, without changing the production version.
-    # The staged file keeps the name it was reserved under.
-    if spec_minor < 25:
-        print("[9b] reserved Session 1.25 additions")
-        before_9b = fail.count  # type: ignore[attr-defined]
-        staged_file = SCHEMA.with_name("schema-session-1.26.sql")
-        try:
-            current.executescript(staged_file.read_text(encoding="utf-8"))
-            staged_objects = objects(current)
-            wanted = {
-                "scenes", "clip_slots", "clip_launch", "idx_clip_slots_scene",
-                "clip_slots_validate_insert", "clip_slots_validate_update",
-                "clips_validate_session_insert", "clips_validate_session_update",
-                "scenes_delete_clips",
-            }
-            additions = {name for _type, name, _table, _sql in staged_objects - cur_objects
-                         if not name.startswith("sqlite_")}
-            if not cur_objects <= staged_objects or additions != wanted:
-                fail("the reserved Session step must only add its named tables, index and triggers")
-            if current.execute("PRAGMA user_version").fetchone()[0] != SPEC_USER_VERSION:
-                fail("the reserved test DDL rewrote the current production version")
-            for table in ("scenes", "clip_slots", "clip_launch"):
-                table_info = current.execute(f"PRAGMA table_list({table})").fetchone()
-                if table_info is None or table_info[5] != 1:
-                    fail(f"pending {table} is not STRICT")
+    print("[9h] check 9 refuses a missing frozen file and passes over only the empty numbers")
+    before_9h = fail.count  # type: ignore[attr-defined]
+    accepted = missing_frozen_file_caught(history, spec_minor, cur_objects, cur_rows)
+    if accepted:
+        fail(f"check 9 accepted a history without {accepted}")
+    # The same proof one used number on: at 1.30 the highest used minor below
+    # is 1.28, because 1.29 stays empty. A history frozen up to 1.28 is built
+    # from this one and the current schema.
+    next_minor = next(m for m in range(spec_minor + 1, 1000) if m not in EMPTY_MINORS)
+    with tempfile.TemporaryDirectory() as scratch:
+        ahead = pathlib.Path(scratch) / "ahead"
+        shutil.copytree(history, ahead)
+        shutil.copyfile(SCHEMA, ahead / f"schema-1.{spec_minor}.sql")
+        accepted = missing_frozen_file_caught(ahead, next_minor, cur_objects, cur_rows)
+        if accepted:
+            fail(f"at 1.{next_minor}, check 9 would accept a history without {accepted}")
+    with tempfile.TemporaryDirectory() as scratch:
+        planted = pathlib.Path(scratch) / "planted"
+        shutil.copytree(history, planted)
+        empty = min(EMPTY_MINORS)
+        shutil.copyfile(SCHEMA, planted / f"schema-1.{empty}.sql")
+        if not any(f"schema-1.{empty}.sql" in p for p in
+                   history_problems(planted, spec_minor, cur_objects, cur_rows)):
+            fail(f"check 9 accepted a frozen file for the empty number 1.{empty}")
+    if frozen_minors(28) != [m for m in range(28) if m not in (26, 27)]:
+        fail("check 9 would ask a 1.28 schema for the empty 1.26 or 1.27, or skip a used number")
+    reserved = reserved_empty_minors(HERE.parent / "collab" / "RESERVATIONS.md")
+    if EMPTY_MINORS != reserved:
+        fail(f"EMPTY_MINORS {sorted(EMPTY_MINORS)} differs from the rows of collab/RESERVATIONS.md "
+             f"that stay empty (ADR-0318 d12): {sorted(reserved)}")
+    in_store = store_empty_minors(HERE.parent / "src" / "adi" / "store.hpp")
+    if EMPTY_MINORS != in_store:
+        fail(f"EMPTY_MINORS {sorted(EMPTY_MINORS)} differs from kEmptySchemaMinors in src/adi/store.hpp: "
+             f"{sorted(in_store) if in_store is not None else 'not found'}")
+    if fail.count == before_9h:  # type: ignore[attr-defined]
+        ok("a missing frozen file fails check 9, and only the six empty numbers are passed over")
 
-            current.executescript("""
-                INSERT INTO tracks(id, kind) VALUES (1, 'midi'), (2, 'audio');
-                INSERT INTO clips(id, track_id, kind, pos_ticks) VALUES (1, 1, 'midi', 0),
-                    (2, 1, 'audio', 1), (3, 1, 'midi', 0);
-                INSERT INTO scenes(id, ord, tempo_bpm, signature_numerator,
-                    signature_denominator) VALUES (1, 0, 132.5, 7, 8), (2, 1, 120.0, 4, 4);
-                INSERT INTO clip_slots(track_id, scene_id, clip_id) VALUES (1, 1, 1);
-                INSERT INTO clip_slots(track_id, scene_id, has_stop) VALUES (2, 1, 0), (2, 2, 1);
-                INSERT INTO clip_launch(clip_id, launch_quant, follow_a, follow_a_scene_id)
-                    VALUES (1, 14, 9, 2);
-            """)
+    # Session View's data is schema 1.25 (ADR-0278, ADR-0318 d12). It only adds
+    # its named objects over the frozen 1.24, and the current schema keeps its
+    # ownership rules.
+    print("[9b] Session 1.25 migration and ownership")
+    before_9b = fail.count  # type: ignore[attr-defined]
+    session_minor = 25
+    try:
+        with sqlite3.connect(":memory:") as before_session:
+            before_session.executescript(
+                (history / f"schema-1.{session_minor - 1}.sql").read_text(encoding="utf-8"))
+            old_objects = objects(before_session)
+        released = SCHEMA if spec_minor == session_minor else history / f"schema-1.{session_minor}.sql"
+        with sqlite3.connect(":memory:") as first_session:
+            first_session.executescript(released.read_text(encoding="utf-8"))
+            session_objects = objects(first_session)
+            if first_session.execute("PRAGMA user_version").fetchone()[0] != 1000 + session_minor:
+                fail("the schema that releases Session View is not 1.25")
+        wanted = {
+            "scenes", "clip_slots", "clip_launch", "idx_clip_slots_scene",
+            "clip_slots_validate_insert", "clip_slots_validate_update",
+            "clips_validate_session_insert", "clips_validate_session_update",
+            "scenes_delete_clips",
+        }
+        additions = {name for _type, name, _table, _sql in session_objects - old_objects
+                     if not name.startswith("sqlite_")}
+        if not old_objects <= session_objects or additions != wanted:
+            fail("Session 1.25 must only add its named tables, index and triggers")
+        if ({obj for obj in session_objects if obj[1] in wanted}
+                != {obj for obj in cur_objects if obj[1] in wanted}):
+            fail("a later minor changed the Session objects that 1.25 released")
+        if SCHEMA.with_name("schema-session-1.26.sql").exists():
+            fail("docs/format/schema-session-1.26.sql is back: since 1.25 schema.sql is its only home")
+        for table in ("scenes", "clip_slots", "clip_launch"):
+            table_info = current.execute(f"PRAGMA table_list({table})").fetchone()
+            if table_info is None or table_info[5] != 1:
+                fail(f"{table} is not STRICT")
+            if current.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
+                fail(f"the schema authors rows in {table}")
 
-            def reject_session_edit(sql: str, explanation: str) -> None:
-                try:
-                    with current:
-                        current.execute(sql)
-                except sqlite3.IntegrityError:
-                    return
-                fail(explanation)
+        current.executescript("""
+            INSERT INTO tracks(id, kind) VALUES (1, 'midi'), (2, 'audio');
+            INSERT INTO clips(id, track_id, kind, pos_ticks) VALUES (1, 1, 'midi', 0),
+                (2, 1, 'audio', 1), (3, 1, 'midi', 0);
+            INSERT INTO scenes(id, ord, tempo_bpm, signature_numerator,
+                signature_denominator) VALUES (1, 0, 132.5, 7, 8), (2, 1, 120.0, 4, 4);
+            INSERT INTO clip_slots(track_id, scene_id, clip_id) VALUES (1, 1, 1);
+            INSERT INTO clip_slots(track_id, scene_id, has_stop) VALUES (2, 1, 0), (2, 2, 1);
+            INSERT INTO clip_launch(clip_id, launch_quant, follow_a, follow_a_scene_id)
+                VALUES (1, 14, 9, 2);
+        """)
 
-            reject_session_edit("INSERT INTO clip_slots VALUES(1, 2, 1, 1)",
-                                "the same clip occupied two Session cells")
-            reject_session_edit("INSERT INTO clip_slots VALUES(1, 2, 2, 1)",
-                                "a nonzero arrangement clip entered Session")
-            reject_session_edit("UPDATE clip_slots SET clip_id=3 WHERE track_id=2 AND scene_id=1",
-                                "a slot accepted a clip owned by another track")
-            reject_session_edit("UPDATE clips SET pos_ticks=1 WHERE id=1",
-                                "a slotted clip gained an arrangement position")
-            reject_session_edit("INSERT INTO clip_launch(clip_id) VALUES(3)",
-                                "an arrangement clip kept Session launch settings")
-            reject_session_edit("DELETE FROM scenes WHERE id=2",
-                                "deleting a Jump target discarded its authored reference")
-            dormant = current.execute("SELECT tempo_bpm, tempo_enabled, signature_numerator, "
-                                      "signature_denominator, signature_enabled FROM scenes "
-                                      "WHERE id=1").fetchone()
-            if dormant != (132.5, 0, 7, 8, 0):
-                fail("dormant scene tempo or signature was discarded")
-            with current:
-                current.execute("DELETE FROM scenes WHERE id=1")
-            if (current.execute("SELECT count(*) FROM clips WHERE id=1").fetchone()[0]
-                    or current.execute("SELECT count(*) FROM clip_launch").fetchone()[0]
-                    or current.execute("PRAGMA foreign_key_check").fetchall()):
-                fail("scene deletion left an orphan clip, launch setting or foreign key")
-            if fail.count == before_9b:  # type: ignore[attr-defined]
-                ok("reserved additions preserve the production version and enforce Session ownership")
-        except (OSError, sqlite3.Error) as exc:
-            fail(f"pending Session schema could not be validated: {exc}")
+        def reject_session_edit(sql: str, explanation: str) -> None:
+            try:
+                with current:
+                    current.execute(sql)
+            except sqlite3.IntegrityError:
+                return
+            fail(explanation)
+
+        reject_session_edit("INSERT INTO clip_slots VALUES(1, 2, 1, 1)",
+                            "the same clip occupied two Session cells")
+        reject_session_edit("INSERT INTO clip_slots VALUES(1, 2, 2, 1)",
+                            "a nonzero arrangement clip entered Session")
+        reject_session_edit("UPDATE clip_slots SET clip_id=3 WHERE track_id=2 AND scene_id=1",
+                            "a slot accepted a clip owned by another track")
+        reject_session_edit("UPDATE clips SET pos_ticks=1 WHERE id=1",
+                            "a slotted clip gained an arrangement position")
+        reject_session_edit("INSERT INTO clip_launch(clip_id) VALUES(3)",
+                            "an arrangement clip kept Session launch settings")
+        reject_session_edit("DELETE FROM scenes WHERE id=2",
+                            "deleting a Jump target discarded its authored reference")
+        dormant = current.execute("SELECT tempo_bpm, tempo_enabled, signature_numerator, "
+                                  "signature_denominator, signature_enabled FROM scenes "
+                                  "WHERE id=1").fetchone()
+        if dormant != (132.5, 0, 7, 8, 0):
+            fail("dormant scene tempo or signature was discarded")
+        with current:
+            current.execute("DELETE FROM scenes WHERE id=1")
+        if (current.execute("SELECT count(*) FROM clips WHERE id=1").fetchone()[0]
+                or current.execute("SELECT count(*) FROM clip_launch").fetchone()[0]
+                or current.execute("PRAGMA foreign_key_check").fetchall()):
+            fail("scene deletion left an orphan clip, launch setting or foreign key")
+        if fail.count == before_9b:  # type: ignore[attr-defined]
+            ok("1.25 only adds Session objects over 1.24, enforces ownership and keeps dormant settings")
+    except (OSError, sqlite3.Error) as exc:
+        fail(f"Session schema could not be validated: {exc}")
 
     print("[9c] fade schema 1.24: additive, owned, and marked for older readers")
     before_fades = fail.count  # type: ignore[attr-defined]
@@ -993,13 +1108,32 @@ def main() -> int:
     except (OSError, sqlite3.Error) as exc:
         fail(f"fade schema could not be validated: {exc}")
 
-    print("[9d] reserved MIDI output 1.28")
+    print("[9d] MIDI output MPE 1.28")
+    before_mpe = fail.count  # type: ignore[attr-defined]
+    mpe_minor = 28
     channel_map = next((column for column in current.execute("PRAGMA table_info(routing)")
                         if column[1] == "channel_map"), None)
     if channel_map is None or channel_map[2] != "BLOB":
-        fail("reserved MIDI MPE settings need the existing routing.channel_map BLOB")
-    elif spec_minor < 28:
-        ok("1.28 reuses the MIDI hardware route with no DDL or rewrite of older rows")
+        fail("MIDI MPE settings need the existing routing.channel_map BLOB")
+    if spec_minor >= mpe_minor:
+        if (SCHEMA.parent / "pending" / "midi-output-1.28.md").exists():
+            fail("docs/format/pending/midi-output-1.28.md is back: since 1.28 SPEC 6.7 is its only home")
+        try:
+            below = max(m for m in frozen_minors(mpe_minor))
+            with sqlite3.connect(":memory:") as before_mpe_db:
+                before_mpe_db.executescript((history / f"schema-1.{below}.sql").read_text(encoding="utf-8"))
+                before_objects = objects(before_mpe_db)
+            released = SCHEMA if spec_minor == mpe_minor else history / f"schema-1.{mpe_minor}.sql"
+            with sqlite3.connect(":memory:") as mpe_db:
+                mpe_db.executescript(released.read_text(encoding="utf-8"))
+                if objects(mpe_db) != before_objects:
+                    fail(f"schema 1.28 must add no object over 1.{below}: its zone lives in channel_map")
+                if mpe_db.execute("PRAGMA user_version").fetchone()[0] != 1000 + mpe_minor:
+                    fail("the schema that releases the MIDI output MPE zone is not 1.28")
+        except (OSError, sqlite3.Error) as exc:
+            fail(f"MIDI output MPE schema could not be validated: {exc}")
+    if fail.count == before_mpe:  # type: ignore[attr-defined]
+        ok("1.28 keeps the MPE zone in the MIDI hardware route's channel_map, with no DDL or rewrite of older rows")
 
     print("[9e] reserved track routing 1.31")
     if spec_minor < 31:

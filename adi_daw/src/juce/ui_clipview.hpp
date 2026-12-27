@@ -923,6 +923,7 @@ class ClipViewPanel final : public juce::Component,
     struct WarpControl {
         const char *key, *label;
         double value, low, high, initial;
+        bool wholeSteps = false;
     };
     std::optional<WarpControl> warpControl(Field) const noexcept;
     bool commitWarpValue(const char *key, double value);

@@ -260,8 +260,9 @@ void copyHistoryRestoreState(SQLite::Database& source, SQLite::Database& target,
         throw std::runtime_error("recorded restore hash changed during copy");
 }
 void visitCheckpointState(SQLite::Database& db,const std::function<bool(Payload&)>& visitor,bool write) {
-    visitKeptRedoStates(db, visitor, write);
     const auto exists=[&](const char* table){SQLite::Statement query(db,"SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");query.bind(1,table);return query.executeStep();};
+    if (exists("history_state_manifests") && exists("history_state_rows"))
+        visitKeptRedoStates(db, visitor, write);
     if (exists("history_roots") &&
         db.execAndGet("SELECT count(*) FROM history_roots").getInt64() != 0) {
         std::map<std::string, std::vector<std::int64_t>> roots;
