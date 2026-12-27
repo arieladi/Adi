@@ -9,13 +9,14 @@
 // file must then match a fresh one object for object.
 
 #include "adi/media/media_ops.hpp"
-#include "temp_directory.hpp"
 #include "session_schema_fixture.hpp"
+#include "temp_directory.hpp"
 
 #include "adi/check.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -26,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -155,6 +157,8 @@ bool addRemark(Store& s) {
 
 void testUpgradeEachMinor() {
     for (int minor = 0; minor < kSchemaMinor; ++minor) {
+        // ADR-0318 d12: no format is 1.26 or 1.27, so no file of theirs exists.
+        if (emptySchemaMinor(minor)) continue;
         const std::string v = "1." + std::to_string(minor);
         std::printf("[a %s file opened for writing is upgraded to 1.%d]\n", v.c_str(),
                     kSchemaMinor);
@@ -516,12 +520,17 @@ int traceStatement(unsigned, void*, void* stmt, void*) {
 }
 
 void testOrder() {
-    section("one step per minor, in order, user_version last");
+    section("one step per used minor, in order, user_version last");
     const auto& steps = migrationSteps();
     bool contiguous = !steps.empty() && steps.back().toMinor == kSchemaMinor;
-    for (std::size_t i = 0; i < steps.size(); ++i)
-        contiguous = contiguous && steps[i].toMinor == static_cast<int>(i) + 1;
-    check(contiguous, "the step table covers 1.1 to the current minor, once each");
+    int expected = 1;
+    for (const auto& step : steps) {
+        while (emptySchemaMinor(expected)) ++expected;
+        contiguous = contiguous && step.toMinor == expected++;
+    }
+    check(contiguous, "the step table covers 1.1 to the current minor, once each, passing over the empty numbers");
+    check(std::none_of(steps.begin(), steps.end(), [](const auto& step) { return emptySchemaMinor(step.toMinor); }),
+          "no step is written for a number ADR-0318 d12 leaves empty");
 
     adi::test::TempDirectory temp("migrate", "order");
     const auto p = buildOld(temp.path(), 0);
@@ -551,36 +560,410 @@ void testOrder() {
     check(!migrateToCurrent(db, kSchemaMinor, err), "there is nothing to upgrade at the current minor");
 }
 
-void testReservedSessionSchema() {
-    section("reserved Session 1.25 additive objects");
+/// The numbers in `text` after the first `marker`, up to the closing brace.
+std::set<int> numbersAfter(const std::string& text, const std::string& marker) {
+    std::set<int> out;
+    const auto at = text.find(marker);
+    if (at == std::string::npos) return out;
+    const auto open = text.find('{', at);
+    const auto close = text.find('}', open);
+    if (open == std::string::npos || close == std::string::npos) return out;
+    std::istringstream list(text.substr(open + 1, close - open - 1));
+    for (std::string item; std::getline(list, item, ',');)
+        if (item.find_first_of("0123456789") != std::string::npos) out.insert(std::stoi(item));
+    return out;
+}
+
+/// ADR-0318 d12: the empty numbers. The migration, check 9 of
+/// tools/validate_schema.py and the table of collab/RESERVATIONS.md must name
+/// the same six; a difference would leave a step that no file can reach or a
+/// file that no step upgrades.
+void testEmptyMinors() {
+    section("the empty numbers of ADR-0318 d12 are one list, passed over by the migration");
+    const std::set<int> cpp(kEmptySchemaMinors.begin(), kEmptySchemaMinors.end());
+    const auto root = fs::path(ADI_SCHEMA_HISTORY_DIR).parent_path().parent_path().parent_path();
+    const auto python = numbersAfter(readFile(root / "tools" / "validate_schema.py"), "\nEMPTY_MINORS =");
+    check(cpp == std::set<int>{26, 27, 29, 32, 40, 49} && python == cpp,
+          "kEmptySchemaMinors is EMPTY_MINORS of tools/validate_schema.py");
+    std::set<int> reserved;
+    {
+        std::istringstream table(readFile(root / "collab" / "RESERVATIONS.md"));
+        for (std::string line; std::getline(table, line);)
+            if (line.rfind("| 1.", 0) == 0 && line.find("stays empty (ADR-0318 d12)") != std::string::npos)
+                reserved.insert(std::stoi(line.substr(4)));
+    }
+    check(reserved == cpp, "and the rows of collab/RESERVATIONS.md that stay empty");
+    for (const int minor : kEmptySchemaMinors)
+        check(!fs::exists(fs::path(ADI_SCHEMA_HISTORY_DIR) / ("schema-1." + std::to_string(minor) + ".sql")),
+              "no frozen file exists for the empty 1." + std::to_string(minor));
+
+    // A file that claims an empty number was not written by ADI: refuse it,
+    // rather than guess which objects it has.
+    adi::test::TempDirectory temp("migrate", "empty-minor");
+    const auto p = buildOld(temp.path(), 25);
+    {
+        SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
+        db.exec("PRAGMA user_version = 1026");
+    }
+    StoreError error{};
+    auto s = Store::open(p, error);
+    check(!s && error == StoreError::MigrationFailed, "a file that claims 1.26 is not upgraded");
+    s.reset();
+    bool copied = false;
+    for (const auto& entry : fs::directory_iterator(temp.path()))
+        copied = copied || entry.path().filename().string().rfind("Before upgrade", 0) == 0;
+    check(userVersion(p) == 1026 && !copied, "it keeps its number, and no safety copy is made for it");
+    SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READWRITE);
+    std::string err;
+    check(!migrateToCurrent(db, 27, err) && err.find("1.27") != std::string::npos,
+          "the migration names the empty number it refuses: " + err);
+}
+
+/// A 1.24 song as that format made it, from the frozen schema: tracks, an
+/// Arrangement with audio and MIDI clips, fades, a clip volume curve, a fade
+/// shape, Auto Fades, automation, a marker and a foreign extension row. No
+/// Session table exists in it.
+fs::path buildSongAt24(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    old.exec("PRAGMA page_size = 4096");
+    old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / "schema-1.24.sql"));
+    old.exec("INSERT INTO project(id,name) VALUES(1,'Song before Session View');"
+             "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120.0),(23063040,96.5);"
+             "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,4,4),(23063040,7,8);"
+             "INSERT INTO tracks(id,kind,name) VALUES(11,'audio','Voice'),(12,'midi','Keys'),(13,'group','Bus');"
+             "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(11,-6.0,0.25),(12,0,0),(13,0,0);"
+             "INSERT INTO lanes(id,track_id,ord,name) VALUES(31,11,0,'Take 1');"
+             "INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
+             "VALUES(70,'session-migration-source','voice.wav',48000,1,96000);"
+             "INSERT INTO clips(id,track_id,lane_id,kind,name,pos_ticks,length_ticks,fade_in_ticks,fade_out_ticks,gain_db) "
+             "VALUES(21,11,NULL,'audio','Verse',0,5765760,720720,1441440,-3.5),"
+             "(22,11,31,'audio','Take',5765760,5765760,0,0,0),"
+             "(23,12,NULL,'midi','Riff',0,23063040,0,0,0),"
+             "(24,12,NULL,'midi','Fill',23063040,5765760,0,0,0);"
+             "INSERT INTO clips(id,track_id,kind,name,time_base,pos_ns,length_ns) "
+             "VALUES(25,11,'audio','Linear',1,0,2000000000);"
+             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+             "VALUES(21,70,0,48000),(22,70,48000,48000),(25,70,0,96000);"
+             "INSERT INTO event_streams(id,clip_id,stream_kind,data) VALUES(101,23,'notes',X'00FF00FF');"
+             "INSERT INTO clip_volume_envelopes(clip_id,data) VALUES(21,X'0102');"
+             "INSERT INTO clip_fade_shapes(clip_id,in_shape,out_shape) VALUES(21,X'03',NULL);"
+             "INSERT INTO auto_fade_settings VALUES(0,NULL,1,1,0,4.0,6.0,'equalPower');"
+             "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,param_name,value_domain) "
+             "VALUES(81,'track',11,'volume','Volume','real');"
+             "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(91,81,NULL,X'00010203');"
+             "INSERT INTO markers(id,pos_ticks,name) VALUES(61,5765760,'Chorus');"
+             "INSERT INTO extensions(ns,key,criticality,data) VALUES('example.addon','notes','advisory',X'0102');");
+    return file;
+}
+
+/// Every row of every table, as text, keyed by table. BLOBs are hex.
+std::map<std::string, std::vector<std::string>> allRows(SQLite::Database& db) {
+    std::map<std::string, std::vector<std::string>> out;
+    std::vector<std::string> tables;
+    {
+        SQLite::Statement names(db, "SELECT name FROM main.sqlite_master WHERE type='table' "
+                                    "AND name NOT LIKE 'sqlite_%' ORDER BY name");
+        while (names.executeStep())
+            tables.push_back(names.getColumn(0).getString());
+    }
+    for (const auto& table : tables) {
+        auto& rows = out[table];
+        SQLite::Statement query(db, "SELECT * FROM main.\"" + table + "\"");
+        while (query.executeStep()) {
+            std::string row;
+            for (int column = 0; column < query.getColumnCount(); ++column) {
+                const auto value = query.getColumn(column);
+                if (value.isNull()) {
+                    row += "NULL|";
+                } else if (value.isBlob()) {
+                    static constexpr char digits[] = "0123456789ABCDEF";
+                    const auto* bytes = static_cast<const unsigned char*>(value.getBlob());
+                    row += "x'";
+                    for (int i = 0; i < value.getBytes(); ++i) {
+                        row += digits[bytes[i] >> 4];
+                        row += digits[bytes[i] & 15];
+                    }
+                    row += "'|";
+                } else {
+                    row += value.getString() + "|";
+                }
+            }
+            rows.push_back(std::move(row));
+        }
+        std::sort(rows.begin(), rows.end());
+    }
+    return out;
+}
+
+const std::vector<std::string> kSessionTables{"scenes", "clip_slots", "clip_launch"};
+
+void testSessionMigration() {
+    section("schema 1.25: a 1.24 song opens and nothing in it changes (step test a)");
+    const auto& steps = migrationSteps();
+    const auto sessionStep = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
+        return step.toMinor == kSessionSchemaUserVersion % 1000;
+    });
+    check(kSessionSchemaUserVersion == 1025 && kUserVersion >= kSessionSchemaUserVersion &&
+              sessionStep != steps.end() && sessionStep->objects.size() == 9,
+          "the Session step is the released 1.25 step: three tables, an index and five triggers");
+
     adi::test::TempDirectory temp("migrate", "session");
-    const auto file = temp.path() / "session.adi";
-    StoreError error = StoreError::Ok;
-    auto project = Store::createEmpty(file, error);
-    check(project && error == StoreError::Ok, "base project created for pending Session migration");
-    if (!project)
-        return;
+    const auto file = buildSongAt24(temp.path(), "before-session.adi");
+    {
+        // A song saved by an older ADI was last written by an older SQLite.
+        // Its number sits in header bytes 96-99; SQLite only reads it there.
+        std::fstream header(file, std::ios::in | std::ios::out | std::ios::binary);
+        header.seekp(96);
+        const char olderSqlite[4]{0x00, 0x2E, 0x3F, static_cast<char>(0xD9)}; // 3031001
+        header.write(olderSqlite, sizeof olderSqlite);
+    }
+    std::set<Object> objectsBefore;
+    std::map<std::string, std::vector<std::string>> rowsBefore;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        objectsBefore = objectsOf(old);
+        rowsBefore = allRows(old);
+        check(old.execAndGet("PRAGMA user_version").getInt() == 1024 && !old.tableExists("scenes") &&
+                  !old.tableExists("clip_slots") && !old.tableExists("clip_launch") &&
+                  old.execAndGet("SELECT count(*) FROM clips").getInt() == 5 &&
+                  old.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 2,
+              "the fixture is a real, non-empty 1.24 file without a Session table");
+    }
+    const auto bytesBefore = readFile(file);
+
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly(), "the 1.24 song opens for writing");
+    if (!project) return;
+    auto& db = project->db();
+    check(project->schemaMinor() == kSchemaMinor &&
+              db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "both version fields advance to the current minor");
+    const auto objectsAfter = objectsOf(db);
+    check(std::includes(objectsAfter.begin(), objectsAfter.end(), objectsBefore.begin(), objectsBefore.end()),
+          "the Session step rewrites no existing definition:" + describeDiff(objectsBefore, objectsAfter));
+    auto rowsAfter = allRows(db);
+    for (const auto& table : kSessionTables) {
+        check(rowsAfter.count(table) == 1 && rowsAfter.at(table).empty(),
+              "the new table " + table + " is there and empty");
+        rowsAfter.erase(table);
+    }
+    // adi_meta holds the version stamp; the rest of it must stay.
+    const auto meta = [](std::vector<std::string> rows) {
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [](const std::string& row) {
+            return row.rfind("schema_minor|", 0) == 0 || row.rfind("project_uuid|", 0) == 0;
+        }), rows.end());
+        return rows;
+    };
+    auto expected = rowsBefore;
+    expected["adi_meta"] = meta(expected["adi_meta"]);
+    rowsAfter["adi_meta"] = meta(rowsAfter["adi_meta"]);
+    std::string changed;
+    for (const auto& [table, rows] : expected)
+        if (!rowsAfter.count(table) || rowsAfter.at(table) != rows) changed += " " + table;
+    for (const auto& [table, rows] : rowsAfter)
+        if (!expected.count(table)) changed += " +" + table;
+    check(changed.empty(), "every row of every table is unchanged, the version stamp aside:" +
+                               (changed.empty() ? std::string(" <none>") : changed));
+    check(project->essentialExtensionProblem().empty(),
+          "the upgraded song has nothing a reader must be warned of");
+
+    section("schema 1.25: a safety copy of the 1.24 file lies beside it (step test b)");
+    const auto backup = project->upgradeBackupPath();
+    std::error_code ec;
+    check(project->upgradedFromMinor() == 24 && !backup.empty() && fs::is_regular_file(backup) &&
+              fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
+              backup.filename().string().rfind("Before upgrade from 1.24-", 0) == 0,
+          "the upgrade is reported and its copy sits in the song's own folder");
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        // SQLite's backup writes four fields of the file header anew: the
+        // change counter (bytes 24-27), the schema cookie (40-43), the
+        // version-valid-for number (92-95) and the number of the SQLite that
+        // wrote the file (96-99), which differs when an older ADI saved the
+        // song. Every other byte is the 1.24 file.
+        auto copyBytes = readFile(backup);
+        auto originalBytes = bytesBefore;
+        const bool sized = copyBytes.size() == originalBytes.size() && copyBytes.size() > 100;
+        if (sized) {
+            for (const std::ptrdiff_t at :
+                 {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}, std::ptrdiff_t{96}}) {
+                std::fill_n(copyBytes.begin() + at, 4, '\0');
+                std::fill_n(originalBytes.begin() + at, 4, '\0');
+            }
+        }
+        check(sized && copyBytes == originalBytes,
+              "the safety copy is byte for byte the 1.24 file, SQLite's header bookkeeping aside");
+        SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
+        check(original.execAndGet("PRAGMA user_version").getInt() == 1024 && !original.tableExists("scenes") &&
+                  allRows(original) == rowsBefore,
+              "the copy is still a 1.24 song with every row it had");
+    }
+    check(project->close(), "the upgraded song closes");
+    project.reset();
+
+    auto again = Store::open(file, error);
+    check(again && error == StoreError::Ok && !again->upgradedFromMinor().has_value() &&
+              again->upgradeBackupPath().empty(),
+          "the next open finds a current file and makes no second copy");
+}
+
+OpRequest sessionOp(const char* type, Payload payload) {
+    OpRequest request;
+    request.opType = type;
+    request.payload = std::move(payload);
+    return request;
+}
+
+/// The song's Session data as text, for comparing before and after.
+std::string sessionRows(SQLite::Database& db) {
+    std::string out;
+    const auto rows = allRows(db);
+    for (const auto* table : {"scenes", "clip_slots", "clip_launch"}) {
+        out += std::string(table) + ":";
+        for (const auto& row : rows.at(table)) out += " " + row;
+        out += "\n";
+    }
+    SQLite::Statement marker(db, "SELECT criticality, min_reader FROM extensions "
+                                 "WHERE ns='org.adidaw.session' AND key='clip_slots'");
+    out += "marker:";
+    while (marker.executeStep())
+        out += " " + marker.getColumn(0).getString() + "/" + marker.getColumn(1).getString();
+    SQLite::Statement clips(db, "SELECT id, track_id, IFNULL(lane_id,'-'), IFNULL(pos_ticks,'-') FROM clips ORDER BY id");
+    out += "\nclips:";
+    while (clips.executeStep())
+        out += " " + clips.getColumn(0).getString() + "@" + clips.getColumn(1).getString() + "/" +
+               clips.getColumn(2).getString() + "/" + clips.getColumn(3).getString();
+    return out;
+}
+
+void testSessionSongSavesAndReopens() {
+    section("schema 1.25: a new song with Session data saves, closes and opens again with Undo (step test c)");
+    adi::test::TempDirectory temp("migrate", "session-new");
+    const auto file = temp.path() / "session-song.adi";
+    StoreError error{};
+    auto project = Store::create(file, error);
+    check(project && error == StoreError::Ok && project->schemaMinor() == kSchemaMinor,
+          "a new song is created at the current minor with the Session tables");
+    if (!project) return;
+    project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(21,'audio','Drums'),(22,'midi','Bass');"
+                       "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                       "(41,21,'audio','Loop',5765760,5765760),(51,22,'midi','Line',0,23063040);");
+    const auto empty = sessionRows(project->db());
+    const std::vector<OpRequest> requests{
+        sessionOp("scene.create", {{"id", 11}, {"ord", 0}, {"name", "Verse"}, {"color", 17}}),
+        sessionOp("scene.create", {{"id", 12}, {"ord", 1}, {"name", "Chorus"}}),
+        sessionOp("scene.setTempo", {{"id", 12}, {"bpm", 132.5}}),
+        sessionOp("scene.setEnabled", {{"id", 12}, {"tempo", true}}),
+        sessionOp("session.setSlotClip", {{"track", 21}, {"scene", 11}, {"clip", 41}}),
+        sessionOp("session.setSlotClip", {{"track", 22}, {"scene", 12}, {"clip", 51}}),
+        sessionOp("session.setLaunchMode", {{"clip", 41}, {"mode", 2}}),
+        sessionOp("session.setLaunchQuant", {{"clip", 41}, {"quant", 14}}),
+        sessionOp("session.setStopButton", {{"track", 22}, {"scene", 11}, {"on", false}}),
+    };
+    std::vector<std::string> states{empty};
+    for (const auto& request : requests) {
+        const auto result = OpJournal(*project).commit(request);
+        check(result.ok, request.opType + " commits: " + result.error);
+        if (!result.ok) return;
+        states.push_back(sessionRows(project->db()));
+    }
+    const auto authored = states.back();
+    check(project->db().execAndGet("SELECT count(*) FROM clips WHERE id=41 AND pos_ticks=0 AND lane_id IS NULL").getInt() == 1 &&
+              project->db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.session' AND "
+                                       "key='clip_slots' AND criticality='essential' AND min_reader=1025").getInt() == 1,
+          "the slotted clip moved to zero and the first occupied slot wrote the 1.25 marker");
+    check(project->close(), "the Session song closes");
+    project.reset();
+
+    project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor(),
+          "the Session song opens again for writing, with no upgrade");
+    if (!project) return;
+    check(sessionRows(project->db()) == authored, "scenes, slots, launch settings and the marker are intact");
+    check(project->essentialExtensionProblem().empty(), "this build reads the Session marker");
+    const auto model = rows::readModel(*project);
+    check(model.slotClips.size() == 2 && model.clips.empty(),
+          "the slotted clips stay out of the Arrangement's model");
+
+    // History rules: the journal is in the file, so Undo reaches past the reopen.
+    History history(*project);
+    bool undone = true;
+    for (auto state = states.size() - 1; state > 0; --state) {
+        const auto result = history.undo();
+        undone = undone && result.ok && sessionRows(project->db()) == states[state - 1];
+        if (!undone) {
+            check(false, "Undo after reopen restores step " + std::to_string(state - 1) + ": " + result.error);
+            break;
+        }
+    }
+    check(undone && sessionRows(project->db()) == empty && !history.canUndo(),
+          "after reopening, Undo takes every Session edit back, one by one, to the song without them");
+    bool redone = true;
+    for (std::size_t state = 1; state < states.size() && redone; ++state)
+        redone = history.redo().ok && sessionRows(project->db()) == states[state];
+    check(redone && sessionRows(project->db()) == authored, "Redo brings every edit back");
+    check(project->close(), "the song closes after Undo and Redo");
+}
+
+void testOlderReaderRefusesSessionSong() {
+    section("schema 1.25: an older reader refuses a Session song in one sentence (step test d)");
+    adi::test::TempDirectory temp("migrate", "session-older");
+    const auto file = temp.path() / "session-song.adi";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create a Session song");
+        if (!project) return;
+        project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(21,'audio','Drums');"
+                           "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES"
+                           "(41,21,'audio','Loop',0,5765760);");
+        for (const auto& request : {sessionOp("scene.create", {{"id", 11}, {"ord", 0}}),
+                                    sessionOp("session.setSlotClip", {{"track", 21}, {"scene", 11}, {"clip", 41}})}) {
+            const auto result = OpJournal(*project).commit(request);
+            check(result.ok, request.opType + " commits: " + result.error);
+        }
+        check(project->close(), "the Session song closes");
+    }
+    const auto bytes = readFile(file);
+    StoreError error{};
+    auto project = Store::open(file, error, true);
+    check(project && error == StoreError::Ok, "the song opens read-only to be read by an older reader's gate");
+    if (!project) return;
+    // The reader's version gate: the same inspection Store::open runs, at 1.24.
+    const auto older = project->essentialExtensionProblem(kSessionSchemaUserVersion - 1);
+    // This is a reader without Session code. Main's own 1.24 build is not one:
+    // it already knew the marker and opens a 1.25 song under SPEC 11 with the
+    // sentence for a newer format.
+    check(older == "Unsupported essential project extension org.adidaw.session/clip_slots (minimum reader 1.25)",
+          "a reader without Session code is told in one sentence what it cannot read: " + older);
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+          "a 1.25 reader has nothing to refuse");
+    project.reset();
+    check(readFile(file) == bytes, "the refused song is byte for byte unchanged");
+}
+
+/// The Session tables' ownership rules and extension gate, in a 1.24 song
+/// upgraded to 1.25: what testReservedSessionSchema proved on the staged
+/// tables before 1.25 was switched on.
+void testSessionOwnership() {
+    section("schema 1.25: an upgraded song keeps Session View's ownership rules");
+    adi::test::TempDirectory temp("migrate", "session-rules");
+    const auto file = buildSongAt24(temp.path(), "rules.adi");
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 24,
+          "the 1.24 song is upgraded to the current minor");
+    if (!project) return;
     auto& db = project->db();
     db.exec("INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
             "INSERT INTO lanes(id,track_id) VALUES(1,10);"
             "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) "
             "VALUES(1,10,'midi',0,500),(2,10,'midi',20,500),(3,10,'midi',0,500);"
-            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(10,20,'audio',1,0,2000);");
-    const auto before = objectsOf(db);
-    adi::test::applySessionSchema(db, fs::path(ADI_SCHEMA_HISTORY_DIR).parent_path() /
-                                       "schema-session-1.26.sql");
-    const auto after = objectsOf(db);
-    check(std::includes(after.begin(), after.end(), before.begin(), before.end()),
-          "Session objects do not rewrite an existing SQLite definition");
-    check(db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
-          db.execAndGet("SELECT count(*) FROM clips").getInt() == 4,
-          "staged migration preserves version bookkeeping and old clips");
-    check(db.execAndGet("SELECT count(*) FROM scenes").getInt() == 0 &&
-          db.execAndGet("SELECT count(*) FROM clip_slots").getInt() == 0 &&
-          db.execAndGet("SELECT count(*) FROM clip_launch").getInt() == 0,
-          "old arrangement upgrades with an empty Session");
-
-    db.exec("INSERT INTO scenes(id,ord,name,tempo_bpm,signature_numerator,signature_denominator) "
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(10,20,'audio',1,0,2000);"
+            "INSERT INTO scenes(id,ord,name,tempo_bpm,signature_numerator,signature_denominator) "
             "VALUES(1,0,'first',128.25,7,8),(2,1,'second',140,4,4),(3,2,'third',120,4,4);"
             "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(10,1,1),(20,2,10);"
             "INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(10,2,0),(10,3,1);"
@@ -591,7 +974,7 @@ void testReservedSessionSchema() {
                    .getDouble() == 128.25,
           "stored dormant tempo and signature keep their authored values");
     check(db.execAndGet("SELECT sum(has_stop) FROM clip_slots").getInt() == 3 &&
-          db.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NULL").getInt() == 2,
+              db.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NULL").getInt() == 2,
           "sparse empty cells and their Stop overrides coexist");
 
     const auto denied = [&](const char* sql) {
@@ -607,21 +990,18 @@ void testReservedSessionSchema() {
     check(denied("UPDATE clip_slots SET clip_id=1 WHERE scene_id=2 AND track_id=10"),
           "one clip cannot occupy two cells");
     check(denied("UPDATE clip_slots SET clip_id=2 WHERE scene_id=2 AND track_id=10"),
-          "nonzero arrangement clip cannot appear in a slot");
+          "a nonzero Arrangement clip cannot appear in a slot");
     check(denied("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,3,3)"),
-          "slot rejects another track's clip");
-    check(denied("UPDATE clips SET pos_ticks=1 WHERE id=1") &&
-          denied("UPDATE clips SET track_id=20 WHERE id=1") &&
-          denied("UPDATE clips SET lane_id=1 WHERE id=1") &&
-          denied("UPDATE clips SET pos_ticks=1 WHERE id=10"),
-          "owned clip cannot change its track, lane or zero origin");
+          "a slot refuses another track's clip");
+    check(denied("UPDATE clips SET pos_ticks=1 WHERE id=1") && denied("UPDATE clips SET track_id=20 WHERE id=1") &&
+              denied("UPDATE clips SET lane_id=1 WHERE id=1") && denied("UPDATE clips SET pos_ticks=1 WHERE id=10") &&
+              denied("UPDATE clips SET pos_ns=1 WHERE id=10"),
+          "an owned clip cannot change its track, its lane or its zero origin");
     check(denied("INSERT INTO clip_launch(clip_id) VALUES(3)") &&
-          denied("UPDATE clip_launch SET launch_quant=15 WHERE clip_id=1"),
-          "launch row requires slot ownership and valid quantization");
-    check(denied("DELETE FROM scenes WHERE id=3") &&
-          denied("UPDATE scenes SET follow_a=9 WHERE id=2"),
-          "a Jump keeps its stable target identity until explicitly changed");
-
+              denied("UPDATE clip_launch SET launch_quant=15 WHERE clip_id=1"),
+          "a launch row needs slot ownership and a valid quantization");
+    check(denied("DELETE FROM scenes WHERE id=3") && denied("UPDATE scenes SET follow_a=9 WHERE id=2"),
+          "a Jump keeps its stable target until it is changed");
     {
         SQLite::Transaction transaction(db);
         db.exec("INSERT INTO clip_launch(clip_id) VALUES(90);"
@@ -631,20 +1011,20 @@ void testReservedSessionSchema() {
         transaction.commit();
     }
     check(db.execAndGet("SELECT count(*) FROM clip_launch WHERE clip_id=90").getInt() == 1,
-          "alphabetical history ingest can restore settings before slots, clips and scenes");
+          "alphabetical history ingest can restore launch settings before slots, clips and scenes");
     check(denied("INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(20,3,91);"
                  "INSERT INTO clips(id,track_id,kind,pos_ticks) VALUES(91,20,'midi',5);"),
-          "reverse-order history ingest still validates a slotted clip's origin");
+          "reverse-order history ingest still checks a slotted clip's origin");
     check(SQLite::Statement(db, "PRAGMA foreign_key_check").executeStep() == false,
           "Session foreign keys are clean");
 
     adi::test::seedSessionMarker(db);
-    const auto outdated = project->essentialExtensionProblem(1023);
+    const auto outdated = project->essentialExtensionProblem(kSessionSchemaUserVersion - 1);
     check(outdated.find("org.adidaw.session/clip_slots") != std::string::npos &&
-          outdated.find("minimum reader 1.25") != std::string::npos,
-          "protected reader names the Session marker and required minor");
+              outdated.find("minimum reader 1.25") != std::string::npos,
+          "a reader without Session code names the Session marker and the minor it needs");
     check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
-          "1.25 reader recognizes the Session marker");
+          "a 1.25 reader recognizes the Session marker");
     db.exec("INSERT INTO extensions(ns,key,criticality) VALUES('example.addon','metadata','advisory')");
     check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
           "advisory rows do not block playback");
@@ -653,15 +1033,349 @@ void testReservedSessionSchema() {
     check(project->essentialExtensionProblem(kSessionSchemaUserVersion).find("example.addon/performance") !=
               std::string::npos,
           "unknown essential data stays unknown even when its minimum version is older");
-    check(project->close(), "Session fixture closes");
+    const auto extensions = db.execAndGet("SELECT count(*) FROM extensions").getInt();
+    check(project->close(), "the Session song closes");
     project = Store::open(file, error, true);
     check(project && error == StoreError::Ok &&
-          project->lastError().find("example.addon/performance") != std::string::npos,
-          "open leaves the project readable and records the warning");
-    if (!project)
-        return;
-    check(project->db().execAndGet("SELECT count(*) FROM extensions").getInt() == 3,
-          "open preserves essential and advisory rows");
+              project->lastError().find("example.addon/performance") != std::string::npos,
+          "open leaves the song readable and records the warning");
+    if (!project) return;
+    check(project->db().execAndGet("SELECT count(*) FROM extensions").getInt() == extensions,
+          "open keeps the essential and advisory rows");
+    check(project->db().execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              project->db().execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "and says it is the current schema");
+}
+
+// --- schema 1.28: the MPE zone sent to a hardware MIDI output ----------------
+
+/// A hardware MIDI output's channel_map as ADI writes it: CBOR with the port
+/// and channel, and since 1.28 an optional zone and member count.
+std::vector<std::byte> midiMap(const std::string& port, int channel, const char* zone = nullptr, int members = 0) {
+    Payload map{{"midiPort", port}, {"midiChannel", channel}};
+    if (zone) {
+        map["mpeZone"] = zone;
+        map["mpeMembers"] = members;
+    }
+    return encodePayload(map);
+}
+
+void insertMidiOutput(SQLite::Database& db, std::int64_t id, std::int64_t track, const std::vector<std::byte>& map) {
+    SQLite::Statement insert(db, "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,channel_map) "
+                                 "VALUES(?, 'track', ?, 'hw_out', 0, 'main', ?)");
+    insert.bind(1, id);
+    insert.bind(2, track);
+    insert.bind(3, map.data(), static_cast<int>(map.size()));
+    insert.exec();
+}
+
+/// A 1.25 song as that format made it, from the frozen schema: two MIDI
+/// tracks playing hardware synths, an audio route, Arrangement clips with
+/// fades and a clip volume curve, Session scenes with a slotted clip, its
+/// launch settings and the Session marker, automation and a foreign
+/// extension row.
+fs::path buildSongAt25(const fs::path& dir, const char* name) {
+    const auto file = dir / name;
+    SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    old.exec("PRAGMA page_size = 4096");
+    old.exec(readFile(fs::path(ADI_SCHEMA_HISTORY_DIR) / "schema-1.25.sql"));
+    old.exec("INSERT INTO project(id,name) VALUES(1,'Song before MPE outputs');"
+             "INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120.0),(23063040,96.5);"
+             "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,4,4);"
+             "INSERT INTO tracks(id,kind,name) VALUES(11,'audio','Voice'),(12,'midi','Keys'),"
+             "(13,'group','Bus'),(14,'midi','Lead');"
+             "INSERT INTO mixer_strip(track_id,volume_db,pan) VALUES(11,-6.0,0.25),(12,0,0),(13,0,0),(14,-1.5,0);"
+             "INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames) "
+             "VALUES(70,'mpe-migration-source','voice.wav',48000,1,96000);"
+             "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks,fade_in_ticks,fade_out_ticks,gain_db) "
+             "VALUES(21,11,'audio','Verse',0,5765760,720720,1441440,-3.5),"
+             "(23,12,'midi','Riff',0,23063040,0,0,0),(24,14,'midi','Line',5765760,5765760,0,0,0),"
+             "(26,12,'midi','Slot',0,5765760,0,0,0);"
+             "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(21,70,0,48000);"
+             "INSERT INTO event_streams(id,clip_id,stream_kind,data) VALUES(101,23,'notes',X'00FF00FF'),"
+             "(102,26,'notes',X'01020304');"
+             "INSERT INTO auto_fade_settings VALUES(0,NULL,1,1,0,4.0,6.0,'equalPower');"
+             "INSERT INTO scenes(id,ord,name,tempo_bpm,tempo_enabled) VALUES(1,0,'Intro',120.0,0),(2,1,'Drop',132.5,1);"
+             "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(12,1,26);"
+             "INSERT INTO clip_slots(track_id,scene_id,has_stop) VALUES(14,2,0);"
+             "INSERT INTO clip_launch(clip_id,launch_mode,launch_quant) VALUES(26,2,14);"
+             "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(203,'track',11,'track',13,'main');"
+             "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,param_name,value_domain) "
+             "VALUES(81,'track',11,'volume','Volume','real');"
+             "INSERT INTO automation_data(id,lane_id,clip_id,data) VALUES(91,81,NULL,X'00010203');"
+             "INSERT INTO markers(id,pos_ticks,name) VALUES(61,5765760,'Chorus');"
+             "INSERT INTO extensions(ns,key,criticality,data) VALUES('example.addon','notes','advisory',X'0102');");
+    // The clip volume curve and the fade-in shape as 1.24 and 1.25 write them.
+    const auto curve = encodePayload({{"version", 1}, {"points", Payload::array({
+        {{"frame", 0.0}, {"db", -6.0}, {"tension", 0.0}}, {{"frame", 24000.0}, {"db", 0.0}, {"tension", 0.5}}})}});
+    const auto shape = encodePayload({{"version", 1}, {"points", Payload::array({
+        {{"position", 0.0}, {"gain", 0.0}, {"tension", 0.25}}, {{"position", 1.0}, {"gain", 1.0}, {"tension", 0.0}}})}});
+    SQLite::Statement fades(old, "INSERT INTO clip_volume_envelopes(clip_id,data) VALUES(21,?)");
+    fades.bind(1, curve.data(), static_cast<int>(curve.size()));
+    fades.exec();
+    SQLite::Statement shapes(old, "INSERT INTO clip_fade_shapes(clip_id,in_shape,out_shape) VALUES(21,?,NULL)");
+    shapes.bind(1, shape.data(), static_cast<int>(shape.size()));
+    shapes.exec();
+    insertMidiOutput(old, 201, 12, midiMap("out:synth-a", 3));
+    insertMidiOutput(old, 202, 14, midiMap("out:synth-b", 10));
+    adi::test::seedSessionMarker(old);
+    return file;
+}
+
+/// The hardware MIDI outputs a reader sees, as text: route, port, channel and zone.
+std::string midiOutputs(const Store& store) {
+    std::string out;
+    const auto model = rows::readModel(store);
+    for (const auto& route : model.routing) {
+        if (!route.midiOutput) continue;
+        const auto& output = *route.midiOutput;
+        out += std::to_string(route.id) + ":" + std::to_string(route.srcId) + ">" + output.port + "/" +
+               std::to_string(output.channel);
+        if (output.mpeZone)
+            out += std::string(output.mpeZone->upper ? "/upper" : "/lower") + std::to_string(output.mpeZone->memberCount);
+        out += " ";
+    }
+    return out;
+}
+
+void testMpeMigration() {
+    section("schema 1.28: a 1.25 song opens and nothing in it changes (step test a)");
+    const auto& steps = migrationSteps();
+    const auto mpeStep = std::find_if(steps.begin(), steps.end(), [](const auto& step) {
+        return step.toMinor == kMidiMpeSchemaUserVersion % 1000;
+    });
+    check(kMidiMpeSchemaUserVersion == 1028 && kUserVersion >= kMidiMpeSchemaUserVersion && mpeStep != steps.end() &&
+              mpeStep->objects.empty() && std::prev(mpeStep)->toMinor == 25,
+          "the MPE step is the released 1.28 step, right after 1.25, and adds no object");
+
+    adi::test::TempDirectory temp("migrate", "mpe");
+    const auto file = buildSongAt25(temp.path(), "before-mpe.adi");
+    {
+        // A song saved by an older ADI was last written by an older SQLite.
+        std::fstream header(file, std::ios::in | std::ios::out | std::ios::binary);
+        header.seekp(96);
+        const char olderSqlite[4]{0x00, 0x2E, 0x3F, static_cast<char>(0xD9)}; // 3031001
+        header.write(olderSqlite, sizeof olderSqlite);
+    }
+    std::set<Object> objectsBefore;
+    std::map<std::string, std::vector<std::string>> rowsBefore;
+    {
+        SQLite::Database old(media::pathUtf8(file), SQLite::OPEN_READONLY);
+        objectsBefore = objectsOf(old);
+        rowsBefore = allRows(old);
+        check(old.execAndGet("PRAGMA user_version").getInt() == 1025 &&
+                  old.execAndGet("SELECT count(*) FROM routing WHERE dst_kind='hw_out' AND channel_map IS NOT NULL").getInt() == 2 &&
+                  old.execAndGet("SELECT count(*) FROM clip_slots WHERE clip_id IS NOT NULL").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM clip_volume_envelopes").getInt() == 1 &&
+                  old.execAndGet("SELECT count(*) FROM extensions WHERE criticality='essential'").getInt() == 3,
+              "the fixture is a real 1.25 song with hardware MIDI outputs, Session data and fades");
+    }
+    const auto bytesBefore = readFile(file);
+
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly(), "the 1.25 song opens for writing");
+    if (!project) return;
+    auto& db = project->db();
+    check(project->schemaMinor() == 28 && db.execAndGet("PRAGMA user_version").getInt() == 1028 &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() == "28",
+          "both version fields advance to 1.28");
+    check(objectsOf(db) == objectsBefore,
+          "the step adds no object and rewrites no definition:" + describeDiff(objectsBefore, objectsOf(db)));
+    auto rowsAfter = allRows(db);
+    const auto meta = [](std::vector<std::string> rows) {
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [](const std::string& row) {
+            return row.rfind("schema_minor|", 0) == 0 || row.rfind("project_uuid|", 0) == 0;
+        }), rows.end());
+        return rows;
+    };
+    auto expected = rowsBefore;
+    expected["adi_meta"] = meta(expected["adi_meta"]);
+    rowsAfter["adi_meta"] = meta(rowsAfter["adi_meta"]);
+    std::string changed;
+    for (const auto& [table, rows] : expected)
+        if (!rowsAfter.count(table) || rowsAfter.at(table) != rows) changed += " " + table;
+    for (const auto& [table, rows] : rowsAfter)
+        if (!expected.count(table)) changed += " +" + table;
+    check(changed.empty(), "every row of every table is unchanged, the version stamp aside, CBOR byte for byte:" +
+                               (changed.empty() ? std::string(" <none>") : changed));
+    check(midiOutputs(*project) == "201:12>out:synth-a/3 202:14>out:synth-b/10 ",
+          "both hardware outputs still play on their channel, with no zone: " + midiOutputs(*project));
+    const auto model = rows::readModel(*project);
+    check(model.slotClips.size() == 1 && project->essentialExtensionProblem().empty(),
+          "the Session clip stays in its slot and the song has nothing a reader must be warned of");
+
+    section("schema 1.28: a safety copy of the 1.25 file lies beside it (step test b)");
+    const auto backup = project->upgradeBackupPath();
+    std::error_code ec;
+    check(project->upgradedFromMinor() == 25 && !backup.empty() && fs::is_regular_file(backup) &&
+              fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
+              backup.filename().string().rfind("Before upgrade from 1.25-", 0) == 0,
+          "the upgrade is reported and its copy sits in the song's own folder");
+    if (!backup.empty() && fs::is_regular_file(backup)) {
+        // SQLite's backup writes the change counter (24-27), the schema cookie
+        // (40-43), the version-valid-for number (92-95) and the writer's
+        // SQLite number (96-99) anew. Every other byte is the 1.25 file.
+        auto copyBytes = readFile(backup);
+        auto originalBytes = bytesBefore;
+        const bool sized = copyBytes.size() == originalBytes.size() && copyBytes.size() > 100;
+        if (sized) {
+            for (const std::ptrdiff_t at :
+                 {std::ptrdiff_t{24}, std::ptrdiff_t{40}, std::ptrdiff_t{92}, std::ptrdiff_t{96}}) {
+                std::fill_n(copyBytes.begin() + at, 4, '\0');
+                std::fill_n(originalBytes.begin() + at, 4, '\0');
+            }
+        }
+        check(sized && copyBytes == originalBytes,
+              "the safety copy is byte for byte the 1.25 file, SQLite's header bookkeeping aside");
+        SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
+        check(original.execAndGet("PRAGMA user_version").getInt() == 1025 && allRows(original) == rowsBefore,
+              "the copy is still a 1.25 song with every row it had");
+    }
+    check(project->close(), "the upgraded song closes");
+    project.reset();
+    auto again = Store::open(file, error);
+    check(again && error == StoreError::Ok && !again->upgradedFromMinor().has_value() &&
+              again->upgradeBackupPath().empty() && midiOutputs(*again) == "201:12>out:synth-a/3 202:14>out:synth-b/10 ",
+          "the next open finds a 1.28 file, makes no second copy and reads the same outputs");
+}
+
+OpRequest hardwareOutput(std::int64_t id, std::int64_t track, const std::string& port, int channel,
+                         const char* zone = nullptr, int members = 0) {
+    Payload payload{{"id", id}, {"srcKind", "track"}, {"src", track}, {"dstKind", "hw_out"}, {"dst", 0},
+                    {"kind", "main"}, {"midiPort", port}, {"midiChannel", channel}};
+    if (zone) {
+        payload["mpeZone"] = zone;
+        payload["mpeMembers"] = members;
+    }
+    return sessionOp("routing.connect", std::move(payload));
+}
+
+void testMpeSongSavesAndReopens() {
+    section("schema 1.28: a new song with MPE outputs saves, closes and opens again with Undo (step test c)");
+    adi::test::TempDirectory temp("migrate", "mpe-new");
+    const auto file = temp.path() / "mpe-song.adi";
+    StoreError error{};
+    auto project = Store::create(file, error);
+    check(project && error == StoreError::Ok && project->schemaMinor() == 28 &&
+              rows::midiMpeRoutingAvailable(*project),
+          "a new song is created at 1.28 and takes an MPE zone");
+    if (!project) return;
+    project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(21,'midi','Keys'),(22,'midi','Lead');"
+                       "INSERT INTO mixer_strip(track_id) VALUES(21),(22);");
+    // The edits as the MIDI To chooser makes them: a change of output is the
+    // old route's disconnect and the new route's connect, in one step.
+    const std::vector<std::vector<OpRequest>> edits{
+        {hardwareOutput(81, 21, "out:synth", 1, "lower", 15)},
+        {sessionOp("routing.disconnect", {{"id", 81}}), hardwareOutput(82, 21, "out:synth", 1, "upper", 3)},
+        {hardwareOutput(83, 22, "out:keys", 5, "upper", 1)},
+        {sessionOp("routing.disconnect", {{"id", 83}}), hardwareOutput(84, 22, "out:keys", 5, "lower", 1)},
+    };
+    const auto state = [&] {
+        const auto rows = allRows(project->db());
+        std::string routes;
+        for (const auto& row : rows.at("routing")) routes += row + "\n";
+        return midiOutputs(*project) + "\n" + routes;
+    };
+    std::vector<std::string> states{state()};
+    for (const auto& edit : edits) {
+        const auto result = OpJournal(*project).commit(edit);
+        check(result.ok, edit.back().opType + " commits: " + result.error);
+        if (!result.ok) return;
+        states.push_back(state());
+    }
+    const auto authored = states.back();
+    check(midiOutputs(*project) == "82:21>out:synth/1/upper3 84:22>out:keys/5/lower1 ",
+          "the zones are written: " + midiOutputs(*project));
+    check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+          "an MPE output writes no marker");
+    check(project->close(), "the MPE song closes");
+    project.reset();
+
+    project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor(),
+          "the MPE song opens again for writing, with no upgrade");
+    if (!project) return;
+    check(state() == authored, "both outputs and their zones are intact after reopening");
+
+    History history(*project);
+    bool undone = true;
+    for (auto step = states.size() - 1; step > 0 && undone; --step) {
+        const auto result = history.undo();
+        undone = result.ok && state() == states[step - 1];
+        check(undone, "Undo after reopen restores step " + std::to_string(step - 1) + ": " + result.error);
+    }
+    check(undone && midiOutputs(*project).empty() && !history.canUndo(),
+          "after reopening, Undo takes every output edit back, one by one, to the song without them");
+    bool redone = true;
+    for (std::size_t step = 1; step < states.size() && redone; ++step)
+        redone = history.redo().ok && state() == states[step];
+    check(redone && state() == authored, "Redo brings every zone back");
+
+    const auto refused = OpJournal(*project).commit(hardwareOutput(85, 21, "out:synth", 1, "upper", 16));
+    const auto halfPair = [&] {
+        auto request = hardwareOutput(86, 21, "out:synth", 1, "upper", 2);
+        request.payload.erase("mpeMembers");
+        return OpJournal(*project).commit(request);
+    }();
+    check(!refused.ok && !halfPair.ok && state() == authored,
+          "sixteen members or half a pair are refused and change nothing");
+    check(project->close(), "the song closes after Undo and Redo");
+}
+
+/// Step test d. An older ADI does not refuse a 1.28 song. A newer minor opens
+/// read-write (SPEC 11), 1.28 writes no marker, and the MPE reader on main
+/// since #872 asks the song's own version, not the build's. This build
+/// stands in for a 1.25 build by opening a song one minor newer than itself.
+void testOlderReaderKeepsMpe() {
+    section("schema 1.28: an older ADI opens an MPE song read-write and keeps the zone (step test d)");
+    adi::test::TempDirectory temp("migrate", "mpe-older");
+    const auto file = temp.path() / "mpe-song.adi";
+    std::vector<std::byte> zoned;
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create an MPE song");
+        if (!project) return;
+        project->db().exec("INSERT INTO tracks(id,kind,name) VALUES(21,'midi','Keys');"
+                           "INSERT INTO mixer_strip(track_id) VALUES(21);");
+        const auto result = OpJournal(*project).commit(hardwareOutput(81, 21, "out:synth", 4, "upper", 7));
+        check(result.ok, "store an upper zone of seven members: " + result.error);
+        check(project->essentialExtensionProblem(kSessionSchemaUserVersion).empty(),
+              "a 1.25 reader's extension gate finds nothing to refuse");
+        zoned = midiMap("out:synth", 4, "upper", 7);
+        // As a 1.25 build sees a 1.28 song: one minor newer than itself.
+        // One minor newer than this build (it may be an empty number; SPEC 11 treats every newer minor alike).
+        project->db().exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+        check(project->close(), "the MPE song closes");
+    }
+    const auto blob = [](Store& store) {
+        SQLite::Statement row(store.db(), "SELECT channel_map FROM routing WHERE id=81");
+        if (!row.executeStep() || row.getColumn(0).isNull()) return std::vector<std::byte>{};
+        const auto* bytes = static_cast<const std::byte*>(row.getColumn(0).getBlob());
+        return std::vector<std::byte>(bytes, bytes + row.getColumn(0).getBytes());
+    };
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && !project->readOnly() && !project->upgradedFromMinor() &&
+              project->schemaMinor() == kSchemaMinor + 1,
+          "the older build opens the newer song for writing and upgrades nothing");
+    if (!project) return;
+    check(rows::midiMpeRoutingAvailable(*project) && midiOutputs(*project) == "81:21>out:synth/4/upper7 ",
+          "it reads the zone, because the reader asks the song's version");
+    const auto rename = OpJournal(*project).commit(sessionOp("track.rename", {{"id", 21}, {"name", "Keys 2"}}));
+    const auto removed = OpJournal(*project).commit(sessionOp("routing.disconnect", {{"id", 81}}));
+    History history(*project);
+    const auto restored = history.undo();
+    check(rename.ok && removed.ok && restored.ok && blob(*project) == zoned,
+          "an edit, a disconnect and its Undo keep the CBOR byte for byte");
+    check(project->close(), "the older build closes the song");
+    project.reset();
+    check(userVersion(file) == kUserVersion + 1, "and leaves the newer version stamp as it was");
+    project = Store::open(file, error);
+    check(project && blob(*project) == zoned && midiOutputs(*project) == "81:21>out:synth/4/upper7 ",
+          "the zone is still there when the song opens again");
 }
 
 /// A 1.23 song as that format made it, with an audio clip, a faded clip and the
@@ -821,9 +1535,10 @@ void testFadeTablesInANewProject() {
                             "('clip_volume_mark_essential','clip_volume_unmark_essential',"
                             "'clip_fade_shapes_mark_essential','clip_fade_shapes_unmark_essential')").getInt() == 4,
           "a fresh project has all three tables and both pairs of marker triggers");
-    check(db.execAndGet("PRAGMA user_version").getInt() == 1024 &&
-              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() == "24",
-          "and says it is schema 1.24");
+    check(db.execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+              db.execAndGet("SELECT value FROM adi_meta WHERE key='schema_minor'").getString() ==
+                  std::to_string(kSchemaMinor),
+          "and says it is the current schema");
 }
 
 void testUpgradeSafety() {
@@ -881,7 +1596,14 @@ int runAll() {
     testUpgradeRequiresSafetyCopy();
 #endif
     testOrder();
-    testReservedSessionSchema();
+    testEmptyMinors();
+    testSessionMigration();
+    testSessionSongSavesAndReopens();
+    testOlderReaderRefusesSessionSong();
+    testSessionOwnership();
+    testMpeMigration();
+    testMpeSongSavesAndReopens();
+    testOlderReaderKeepsMpe();
     testFadeMigration();
     testFadeTablesInANewProject();
     testUpgradeSafety();

@@ -620,18 +620,18 @@ const std::vector<MigrationStep>& migrationSteps() {
         {24, {"auto_fade_settings", "clip_volume_envelopes", "clip_volume_mark_essential",
               "clip_volume_unmark_essential", "clip_fade_shapes", "clip_fade_shapes_mark_essential",
               "clip_fade_shapes_unmark_essential"}},
+        // 1.25 (TM-SV-02, ADR-0318 d12): Session View's data. Three empty
+        // tables, the scene index and five triggers; every existing clip stays
+        // in the Arrangement. The first occupied slot writes the marker.
+        {25, {"scenes", "clip_slots", "idx_clip_slots_scene", "clip_launch",
+              "clip_slots_validate_insert", "clip_slots_validate_update",
+              "clips_validate_session_insert", "clips_validate_session_update",
+              "scenes_delete_clips"}},
+        // 1.26 and 1.27 stay empty (ADR-0318 d12): no step, no file.
+        // 1.28 (SC-406, ADR-0309 d6): a hardware MIDI output's channel_map may
+        // hold an MPE zone. Optional keys only: no object, no row rewritten.
+        {kMidiMpeSchemaUserVersion % 1000, {}},
         };
-        // The Session branch stages its exact DDL over the released schema in
-        // tests. Only the real format bump to its minor activates this step.
-        if constexpr (kUserVersion >= kSessionSchemaUserVersion)
-            released.push_back({kSessionSchemaUserVersion % 1000,
-                {"scenes", "clip_slots", "idx_clip_slots_scene", "clip_launch",
-                 "clip_slots_validate_insert", "clip_slots_validate_update",
-                 "clips_validate_session_insert", "clips_validate_session_update",
-                 "scenes_delete_clips"}});
-        // 1.28 adds optional keys to the existing channel_map. No row rewrites.
-        if constexpr (kUserVersion >= kMidiMpeSchemaUserVersion)
-            released.push_back({kMidiMpeSchemaUserVersion % 1000, {}});
         // 1.30 is one staged step: the clip beat origin (SC-210) and the clip
         // warp settings (SC-211) arrive together.
         static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion);
@@ -699,13 +699,17 @@ namespace {
 bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                    const std::function<void()>& beforeUpgrade = {}) {
     const auto& steps = migrationSteps();
-    // The table must cover every minor exactly once, in order; a gap would
-    // leave a file claiming a version whose objects it lacks.
-    for (std::size_t i = 0; i < steps.size(); ++i) {
-        if (steps[i].toMinor != static_cast<int>(i) + 1) {
-            error = "migration table is not contiguous at minor " + std::to_string(i + 1);
+    // The table must cover every used minor exactly once, in order; a gap would
+    // leave a file claiming a version whose objects it lacks. The numbers that
+    // ADR-0318 d12 leaves empty have no step and are passed over.
+    int expected = 1;
+    for (const auto& step : steps) {
+        while (emptySchemaMinor(expected)) ++expected;
+        if (step.toMinor != expected) {
+            error = "migration table is not contiguous at minor " + std::to_string(expected);
             return false;
         }
+        ++expected;
     }
     if (steps.empty() || steps.back().toMinor != kSchemaMinor) {
         error = "migration table does not reach minor " + std::to_string(kSchemaMinor);
@@ -713,6 +717,10 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
     }
     if (fromMinor < 0 || fromMinor >= kSchemaMinor) {
         error = "nothing to upgrade from minor " + std::to_string(fromMinor);
+        return false;
+    }
+    if (emptySchemaMinor(fromMinor)) {
+        error = "no ADI format is 1." + std::to_string(fromMinor) + ", so the file cannot be upgraded";
         return false;
     }
 

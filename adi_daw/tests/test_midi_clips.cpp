@@ -492,7 +492,6 @@ void stageVariations(Store& store) {
 void variationPlayback(bool slot, bool outside = false, bool chase = false, bool prefix = false) {
     Fixture f(48000, 64);
     auto& db = f.store->db();
-    if (slot) test::applySessionSchema(db);
     f.clip(1, 0, 6006, 64 * 24024);
     stageVariations(*f.store);
     std::vector<NoteRecord> notes;
@@ -1184,18 +1183,23 @@ void hardwareMpeOutput() {
     auto zoned = route(1, 1, 7);
     zoned.payload["mpeZone"] = "upper";
     zoned.payload["mpeMembers"] = 2;
-    check(!OpJournal(*f.store).commit(zoned).ok, "the production minor refuses new MPE zone writes");
-    f.store->db().exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
+    // Below 1.28 the route keeps its conventional channel. Since 1.28 every
+    // writable song is at least 1.28, so the older number is stamped here.
+    f.store->db().exec("PRAGMA user_version = " + std::to_string(kSessionSchemaUserVersion));
+    check(!OpJournal(*f.store).commit(zoned).ok, "a 1.25 song refuses new MPE zone writes");
+    f.store->db().exec("PRAGMA user_version = " + std::to_string(kUserVersion));
+    check(kUserVersion >= kMidiMpeSchemaUserVersion && rows::midiMpeRoutingAvailable(*f.store),
+          "the production minor takes MPE zones on hardware routes");
     auto incomplete = zoned;
     incomplete.payload.erase("mpeMembers");
-    check(!OpJournal(*f.store).commit(incomplete).ok, "the reserved minor refuses an incomplete zone");
-    check(OpJournal(*f.store).commit(zoned).ok, "the reserved minor writes MPE on the existing hardware route");
+    check(!OpJournal(*f.store).commit(incomplete).ok, "the production minor refuses an incomplete zone");
+    check(OpJournal(*f.store).commit(zoned).ok, "the production minor writes MPE on the existing hardware route");
     const auto staged = encodePayload({{"midiPort", port}, {"midiChannel", 7},
                                        {"mpeZone", "upper"}, {"mpeMembers", 2}});
     const auto decoded = rows::decodeMidiOutput(staged);
     check(decoded && decoded->mpeZone == MpeOutputZone{true, 2} &&
               !rows::decodeMidiOutput(encodePayload({{"midiPort", port}, {"midiChannel", 7}, {"mpeZone", "upper"}})),
-          "the staged reader recognises complete MPE settings and rejects an incomplete pair");
+          "the reader recognises complete MPE settings and rejects an incomplete pair");
 
     f.load();
     ui::MidiOutputFeed feed;
@@ -3769,7 +3773,6 @@ void clipPrograms() {
     // No Arrangement take or bank controls. A loop seam is not another launch.
     Fixture slots(48000, 64);
     auto& sd = slots.store->db();
-    test::applySessionSchema(sd);
     slots.clip(11, 0, 12012);
     sd.exec(migration);
     sd.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'One');"
@@ -3809,7 +3812,6 @@ void clipPrograms() {
 void storedSessionSlots() {
     constexpr std::int64_t quarterTicks = 5765760;
     Fixture f(48000, 64);
-    test::applySessionSchema(f.store->db());
     f.clip(1, 0, 2 * quarterTicks, 4 * quarterTicks, 60);
     f.clip(11, 0, 480480, quarterTicks, 64);
     f.clip(12, 0, 480480, quarterTicks, 67);
@@ -3900,7 +3902,6 @@ void storedSessionMidiCurves() {
     const std::array<ExpressionPoint,2> points{{{0,1.0f,0,1,0,{}},{knotTicks,3.0f,0,0,0,{}}}};
     for (const auto width : {257,4096}) {
         Fixture f(48000,width);
-        test::applySessionSchema(f.store->db());
         f.clip(11,0,2*quarter,4*quarter,64);
         auto& db = f.store->db();
         db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'Native data');"
@@ -3978,7 +3979,6 @@ void storedSessionMidiCurves() {
 
 void storedSessionMidiPitchBend() {
     Fixture f(48000,257);
-    test::applySessionSchema(f.store->db());
     f.clip(11,0,2*textproj::kPPQ,4*textproj::kPPQ,64);
     const std::array bends{controllers::Point{0,0,.75,0,1,0}, controllers::Point{0,48048,.25}};
     const auto pitch = controllers::prepareWrite(*f.store,11,15,kCtrlPitchBend,bends);

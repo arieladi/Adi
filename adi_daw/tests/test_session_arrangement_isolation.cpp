@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/wav_file.hpp"
@@ -14,6 +13,8 @@
 #include "adi/render/queue.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
+
+#include <SQLiteCpp/SQLiteCpp.h>
 
 #include <algorithm>
 #include <array>
@@ -70,7 +71,6 @@ struct Fixture {
     }
 
     void addSlots() {
-        test::applySessionSchema(owner->db());
         writeMedia(2, "session.wav", 2.0f);
         owner->db().exec(
             "INSERT INTO scenes(id,ord,name) VALUES(10,0,'First'),(20,1,'Second');"

@@ -35,7 +35,6 @@
 #include "adi/ui/automation_mode.hpp"
 #include "knobs_device.hpp"
 #include "plugin_window_undo_fixture.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "chain_mix_fixture.hpp"
 #include "adi/drum_pad.hpp"
@@ -111,6 +110,58 @@ class WorkerTone final : public engine::Node {
     }
     const char *name() const noexcept override { return "device graph worker tone"; }
 };
+// Step 1.28, test d: an older ADI opens a song one minor newer than itself
+// read-write (SPEC 11), says so in one sentence, and keeps the MPE zone of a
+// hardware MIDI output through an edit and a reopen. This build stands in for
+// a 1.25 build facing a 1.28 song.
+void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
+    const auto file = dir / "newer-mpe.adi";
+    std::int64_t keys = 0;
+    {
+        std::string error;
+        auto made = ui::ProjectDocument::open(file, true, {}, error);
+        check(made != nullptr, "1.28 test d: create a song");
+        if (!made) return;
+        for (const auto &track : made->view().current()->tracks)
+            if (!keys && track->kind == "midi") keys = track->id;
+        OpRequest route;
+        route.opType = "routing.connect";
+        route.payload = {{"id", 81}, {"srcKind", "track"}, {"src", keys}, {"dstKind", "hw_out"}, {"dst", 0},
+                         {"kind", "main"}, {"midiPort", "out:synth"}, {"midiChannel", 1},
+                         {"mpeZone", "lower"}, {"mpeMembers", 5}};
+        check(keys != 0 && made->ops().submit(route).ok && made->synchronise(),
+              "1.28 test d: store a lower zone of five members");
+        // One minor newer than this build. The number may be one ADR-0318 d12 leaves empty;
+        // the SPEC 11 path for a newer minor is the same for every number.
+        made->store().db().exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+        made->release();
+    }
+    const rows::MidiOutput zoned{"out:synth", 1, engine::MpeOutputZone{false, 5}};
+    const auto expected = "This project was made by a newer ADI (format 1." + std::to_string(kSchemaMinor + 1) +
+                          ", this build supports 1." + std::to_string(kSchemaMinor) +
+                          "). This build cannot show everything in the project. Unseen data is kept as it is.";
+    for (int pass = 0; pass < 2; ++pass) {
+        std::string error;
+        auto document = ui::ProjectDocument::open(file, false, {}, error);
+        check(document != nullptr && !document->store().readOnly(),
+              "1.28 test d: the older build opens it for writing");
+        if (!document) return;
+        check(document->warning().find(expected) != std::string::npos,
+              "1.28 test d: it says in one sentence that a newer ADI made the song");
+        const auto *track = document->view().current()->findTrack(keys);
+        check(track && track->midiOutput == zoned, "1.28 test d: it reads and keeps the MPE zone");
+        if (pass == 0) {
+            OpRequest rename;
+            rename.opType = "track.rename";
+            rename.payload = {{"id", keys}, {"name", "Keys 2"}};
+            check(document->ops().submit(rename).ok && document->synchronise() &&
+                      document->view().current()->findTrack(keys)->midiOutput == zoned,
+                  "1.28 test d: an edit in the older build keeps the zone");
+        }
+        document->release();
+    }
+}
+
 // SC-384: a rate or buffer the engine cannot use is said in plain words, once, and cleared when a usable
 // format runs again.
 void unusableFormatSaid(const std::filesystem::path &dir) {
@@ -2007,7 +2058,6 @@ void extractDrumChain(const std::filesystem::path &dir) {
     if (!doc) return;
     auto &store = doc->store();
     auto &db = store.db();
-    test::applySessionSchema(db);
     if (!test::installDrumChains(store)) {
         check(false, "SC-304: install drum chain storage");
         return;
@@ -6360,7 +6410,6 @@ void mixerDragAfterSessionLaunchKeepsOverride(const std::filesystem::path &dir) 
         check(store != nullptr, "SC-549 drag: create fixture project");
         if (!store)
             return;
-        test::applySessionSchema(store->db());
         store->db().exec(
             "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Launch');"
             "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'tone','tone.wav','wav');"
@@ -15268,6 +15317,7 @@ int main(int argc, char **argv) {
     }
     deviceGraphWorkers(temp.path());
     unusableFormatSaid(temp.path());
+    newerSongKeepsMpeOutput(temp.path());
     refusedBeginOwnership(temp.path());
     playbackProblemProjection();
     interruptedStartup(temp.path());

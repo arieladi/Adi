@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1024;          -- schema 1.24
+PRAGMA user_version   = 1028;          -- schema 1.28
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -792,11 +792,12 @@ Warp off the editor hides them and the player bypasses them. The separate
 physical-frame gain curve in schema 1.24 keeps its own clock. The project marker
 `org.adidaw.clip-modulation/envelopes` requires a reader at 1035 or later.
 
-### 6.5 Session scenes, slots and clip launch settings (reserved schema 1.25)
+### 6.5 Session scenes, slots and clip launch settings (schema 1.25)
 
 Through schema 1.24, clips are placed on the Arrangement timeline. ADR-0101 and
-ADR-0117 restore the Session matrix in reserved schema 1.25, the next minor
-after the fade system (ADR-0272 d8, ADR-0278). The migration adds three tables.
+ADR-0117 restore the Session matrix in schema 1.25, the next minor after the
+fade system (ADR-0272 d8, ADR-0278, ADR-0318 d12). The migration adds three
+empty tables and keeps every existing clip in the Arrangement.
 
 - `scenes` stores a stable ID and unique nonnegative ordinal for every scene. It
   stores the name, optional palette index, the authored tempo and time signature
@@ -846,6 +847,16 @@ direction-qualified Settings identifier and `midiChannel` set to 1–16.
 The row receives the track's MIDI after its MIDI effects. The app sends it
 while that port's Track switch is enabled. The audio output route remains
 independent.
+
+Since schema 1.28 (SC-406, ADR-0309 d6) the map may also hold an MPE zone
+sent to that port: `mpeZone` is `lower` or `upper`, and `mpeMembers` is an
+integer from 1 to 15. The two keys come as a pair. A row without them sends
+on `midiChannel`. A reader refuses a row with only one of them, or with a
+value out of range. The zone's manager and member channels follow from the
+pair: the lower zone manages on channel 1 with members from 2, the upper
+zone on 16 with members down from 15. The 1.28 step adds no object and
+rewrites no row. Audio channel maps are untouched. A store below 1.28
+reads only the conventional route.
 
 
 Track hardware audio endpoints use physical channel references. External

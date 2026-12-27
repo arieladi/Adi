@@ -387,9 +387,7 @@ void instrumentClearsMidiTo() {
                 "INSERT INTO device_chains(id,track_id) VALUES(1,11);"
                 "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument'),"
                 "(2,'clap','test.fx','FX','effect')");
-        if (hardware)
-            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
-        else
+        if (!hardware)
             test::installMidiTrackOutputs(*store);
         const auto route = hardware
             ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},
@@ -449,9 +447,7 @@ void instrumentMoveClearsMidiTo() {
                 "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(1,'clap','test.keys','Keys','instrument');"
                 "INSERT INTO device_chains(id,track_id) VALUES(2,13);"
                 "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(5,2,0,1,'Keys')");
-        if (hardware)
-            db.exec("PRAGMA user_version = " + std::to_string(kMidiMpeSchemaUserVersion));
-        else
+        if (!hardware)
             test::installMidiTrackOutputs(*store);
         const auto routed = OpJournal(*store).commit(hardware
             ? op("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 11}, {"dstKind", "hw_out"},

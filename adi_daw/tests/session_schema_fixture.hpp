@@ -13,29 +13,9 @@
 
 namespace adi::test {
 
-inline std::filesystem::path sessionSchemaFixturePath() {
-    return std::filesystem::path(__FILE__).parent_path().parent_path() /
-        "docs" / "format" / "schema-session-1.26.sql";
-}
-
-inline void applySessionSchema(SQLite::Database& db,
-                               const std::filesystem::path& sqlFile = sessionSchemaFixturePath()) {
-    if (db.execAndGet("PRAGMA user_version").getInt() >= kSessionSchemaUserVersion) {
-        const auto count = db.execAndGet("SELECT count(*) FROM main.sqlite_master WHERE type='table' "
-                                         "AND name IN ('scenes','clip_slots','clip_launch')").getInt();
-        if (count != 3)
-            throw std::runtime_error("Session migration is incomplete");
-        return;
-    }
-    std::ifstream in(sqlFile, std::ios::binary);
-    if (!in)
-        throw std::runtime_error("could not open the reserved Session schema");
-    const std::string ddl{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    SQLite::Transaction transaction(db);
-    db.exec(ddl);
-    transaction.commit();
-}
-
+// Since schema 1.25 every project holds Session View's tables, so no test
+// installs them by hand any more. This writes the marker the first occupied
+// slot writes, for fixtures that put rows straight into clip_slots.
 inline void seedSessionMarker(SQLite::Database& db) {
     SQLite::Statement insert(db, "INSERT INTO extensions(ns,key,criticality,min_reader) "
                                  "VALUES('org.adidaw.session','clip_slots','essential',?)");
