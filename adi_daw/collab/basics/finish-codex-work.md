@@ -653,3 +653,9 @@ The first renders themselves passed. Two one-second copies of the same repeating
 
 In src/adi/engine/clip_playback.cpp:1404 the new clip has no authored fade and gets the song fade again. tests/test_auto_fade_renders.cpp around line 257 explicitly allows this and checks only the middle of the bounce.
 QUESTION FOR WIN: Is a second fade on a freshly bounced edge intended? I recommend preserving the attack through Bounce in Place and testing its playback edges. A cut later can still create a new edge needing a fade. Distinguishing these cases looks larger than a local fix.
+
+## Held notes across Loop, Move, Hot-Swap and Undo · Codex work seat · 27 December 2026
+
+Main c86bfbfc0, real window at 48 kHz. SC-685 and SC-686. Dropped a synthetic tone from the Browser onto a MIDI track with two held notes, OneShot in Classic with Loop on. Turned Chase MIDI Notes off. Played from bar one with a 128-bar brace. Switched Arrangement Loop off, on, then dragged the brace two bars to the right. The playhead advanced, and the instrument, track and Main meters stayed active. Dragged OneShot to the empty MIDI track. The meters settled to silence there, still silent after Stop and Undo. From bar one again, Hot-Swap Device to empty Sampler while the notes were held, then Stop and Undo. A brief meter response on restore died away. No sustained note. Meter checks alone cannot rule out a short retrigger. The hanging-notes document check passed 23 checks including removal and Undo. Held-note mode passed 34. The MIDI clips, transport, render slices and clip playback suites passed, including the warped-clip case covered by the tests.
+
+SC-615. Main offered only 1/2 and Configure. Output Config listed mono 1 and 2 and the single stereo pair 1/2. Cancelled unchanged. Could not test a half-open pair with a further output open on this device. The cue monitor suite passed including the asymmetric mix in hardwareMainOut with an unrelated output still open.
