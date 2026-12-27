@@ -6953,13 +6953,13 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     root.swapDrumPads = {};
 }
 
-void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
+void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool stageMix) {
     std::string error;
-    auto document = ProjectDocument::open(dir / "rack-mixer.adi", true, {}, error);
+    auto document = ProjectDocument::open(dir / (stageMix ? "rack-mixer.adi" : "plain-rack.adi"), true, {}, error);
     check(document != nullptr, "SC-303: open a rack mixer fixture");
     if (!document) return;
     auto &store = document->store();
-    test::installChainMix(store);
+    if (stageMix) test::installChainMix(store);
     auto &db = store.db();
     db.exec("INSERT INTO device_chains(id,track_id) VALUES(70,2);"
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(71,70,'Layers',1,'instrument');"
@@ -7013,6 +7013,51 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir) {
               chain(72)->getX() == track(2)->getX() + width && chain(73)->getX() == chain(72)->getX() + width &&
               track(3)->getX() == chain(73)->getX() + width && !fold(chain(73)),
           "SC-303: the track opens its two chains in order and moves the following track");
+    if (!stageMix) {
+        // SC-304: a newly created song can extract chains before the separate chain mix step ships.
+        const bool hasMix = db.tableExists("rack_chain_mix");
+        const auto count = db.execAndGet("SELECT count(*) FROM tracks").getInt();
+        bool fromMixer = false;
+        root.mixerView.extractChain = [&](std::int64_t source, std::int64_t rack, std::int64_t branch, bool mixer) {
+            fromMixer = mixer;
+            return document->extractRackChain(source, rack, branch, mixer);
+        };
+        for (const bool title : {false, true}) {
+            auto *strip = chain(72);
+            if (!strip) return check(false, "SC-304: the ordinary song exposes the source chain");
+            juce::ListBox *list = nullptr;
+            for (auto &panel : root.devices.panels)
+                for (auto *child : panel->getChildren())
+                    if (child->getTitle() == "Rack Chains") list = dynamic_cast<juce::ListBox *>(child);
+            if (!title && !list) return check(false, "SC-304: the ordinary rack has a Chain List");
+            juce::SparseSet<int> rows;
+            rows.addRange({0, 1});
+            const auto drag = title ? strip->dragDescription() : list->getListBoxModel()->getDragSourceDescription(rows);
+            juce::Component *source = title ? static_cast<juce::Component *>(strip) : list;
+            auto &mixer = root.mixerView;
+            const juce::DragAndDropTarget::SourceDetails drop(drag, source, {mixer.getWidth() - 2, 10});
+            check(mixer.isInterestedInDragSource(drop), "SC-304: the ordinary mixer accepts the rack chain drag");
+            mixer.itemDropped(drop);
+            refresh();
+            const auto landed = root.arrangement.geometry.selection.track;
+            SQLite::Statement moved(db, "SELECT t.name,t.kind FROM tracks t JOIN device_chains c ON c.track_id=t.id "
+                                        "JOIN devices d ON d.chain_id=c.id WHERE t.id=? AND d.id=74");
+            moved.bind(1, landed);
+            check(fromMixer == title && landed != 2 && moved.executeStep() && moved.getColumn(0).getString() == "Keys" &&
+                      moved.getColumn(1).getString() == "midi" && !moved.executeStep() &&
+                      db.execAndGet("SELECT count(*) FROM tracks").getInt() == count + 1 &&
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=74 AND id IN (75,76)").getInt() == 2 &&
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=71 AND id=73").getInt() == 1,
+                  "SC-304: the new MIDI track takes Keys and its nested rack while Bass stays behind");
+            if (!root.command(AppCommands::Undo)) return check(false, "SC-304: undo the ordinary extraction");
+            refresh();
+            check(History(store).head() == history && db.execAndGet("SELECT count(*) FROM tracks").getInt() == count &&
+                      db.execAndGet("SELECT chain_id FROM devices WHERE id=74").getInt() == 72 && chain(72) &&
+                      db.tableExists("rack_chain_mix") == hasMix,
+                  "SC-304: one Undo restores the original branch identity without changing the song format");
+        }
+        return;
+    }
     auto *inner = fold(chain(72));
     check(inner && inner->onClick, "SC-303: a nested rack has its own switch");
     if (!inner || !inner->onClick) return;
@@ -55866,6 +55911,7 @@ int main(int argc, char **argv) {
         rackAutoSelect(commands, temp.path());
         rackAutoSelectFollowsSong(temp.path());
         rackAutoSelectPlainSong(commands, temp.path());
+        rackMixer(commands, temp.path(), false);
         std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -60461,7 +60507,8 @@ int main(int argc, char **argv) {
     trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
     trace("drumBrowser", [&] { drumBrowser(commands, temp.path()); });
     trace("drumEditor", [&] { drumEditor(commands, temp.path()); });
-    trace("rackMixer", [&] { rackMixer(commands, temp.path()); });
+    trace("rackMixer", [&] { rackMixer(commands, temp.path(), true); });
+    trace("plainRackDrag", [&] { rackMixer(commands, temp.path(), false); });
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
     trace("rackAutoSelectPlainSong", [&] { rackAutoSelectPlainSong(commands, temp.path()); });
