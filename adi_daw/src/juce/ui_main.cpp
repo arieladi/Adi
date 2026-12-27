@@ -5916,7 +5916,8 @@ class AdiApplication final : public juce::JUCEApplication,
                         page->onOutputConfig = [this](const settings::ChannelConfig &edited) {
                             const auto song = root_ ? root_->current() : nullptr;
                             if (song && std::ranges::any_of(song->tracks, [&](const auto &track) {
-                                    return track && disablesTrackOutput(track->outputRef, audioOutputs_, edited);
+                                    return track && disablesTrackOutput(track->outputRef, audioOutputs_,
+                                                                        monoAudioOutputs_, edited);
                                 }))
                                 report("This change will disable active track routings. To view and modify track "
                                        "routings, choose In/Out from the View menu.");

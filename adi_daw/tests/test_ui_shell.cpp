@@ -40704,9 +40704,9 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         settings::ChannelConfig split;
         split.monoOutputs = {{7,true,{}},{8,true,{}}};
         split.stereoOutputs = {{4,true,{}},{7,false,{}}};
-        check(disablesTrackOutput("ext:stereo:7", available, split) &&
-              !disablesTrackOutput("ext:stereo:4", available, split) &&
-              !disablesTrackOutput("ext:stereo:7", configuredPairs, split),
+        check(disablesTrackOutput("ext:stereo:7", available, {}, split) &&
+              !disablesTrackOutput("ext:stereo:4", available, {}, split) &&
+              !disablesTrackOutput("ext:stereo:7", configuredPairs, {}, split),
               "SC-628: warn only for an active route Output Config disables, even with both monos on");
         const auto missing = popup(76);
         bool grey = false;
@@ -40736,9 +40736,9 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         auto joined = split;
         joined.monoOutputs.clear();
         joined.stereoOutputs.back().on = true;
-        check(disablesTrackOutput("ext:mono:8", singles, joined) &&
-                  !disablesTrackOutput("ext:mono:8", singles, split) &&
-                  !disablesTrackOutput("ext:mono:8", std::span(singles).first(1), joined),
+        check(disablesTrackOutput("ext:mono:8", available, singles, joined) &&
+                  !disablesTrackOutput("ext:mono:8", available, singles, split) &&
+                  !disablesTrackOutput("ext:mono:8", available, std::span(singles).first(1), joined),
               "SC-615: warn only when Output Config disables an active mono route");
         check(items(popup(76)) == juce::StringArray{"4/5", "Headphones", "Left feed", "Right feed"},
               "SC-615: the track channel chooser includes the two named mono outputs beside the stereo pairs");

@@ -246,7 +246,7 @@ class MixerStrip final : public juce::Component,
     juce::PopupMenu midiOutputMenu();
     juce::String midiOutputLabel() const;
     juce::String audioDestinationLabel(const engine::TrackNode &) const;
-    std::span<const std::pair<int, std::string>> stereoOutputs() const;
+    std::span<const std::pair<int, std::string>> trackOutputs(bool mono) const;
     std::string_view externalOutputRef() const noexcept;
     std::pair<juce::String, bool> outputChannel() const;
     std::pair<int, bool> selectedOutput(RoutingChooser) const;
