@@ -3477,7 +3477,7 @@ juce::PopupMenu DevicePanelView::commands() {
                     // The preset takes a mapped knob's turn that has not rested yet.
                     if (!safe->strip.root.settleHeldEdits() || !safe) return;
                     if (auto save = safe->strip.saveChainPreset) save(expected, *found);
-                } else if (current.colors && found->color == chain.color) {
+                } else if (current.colors && found->color == chain.color && found->color.value_or(-1) != color) {
                     safe->strip.action("chain.setColor", {{"id", chain.id}, {"color", color < 0 ? Payload(nullptr) : Payload(color)}});
                 }
             };
