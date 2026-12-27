@@ -2290,3 +2290,7 @@ For win: codex/note-chance-deviation at d1a95456d is ready, merge of main only (
 ## Drag a groove file into a MIDI track · Codex Pro recorder · 27 December 2026
 
 CLAIMED SC-240, recorder, 2026-12-27. Follow-up to grooveFileImport. Live 12 chapter 14.2, drag a groove file from a Browser Place to empty MIDI track space, edit the notes and extract a new groove. Test grooveFileImport, about 110 lines planned.
+
+## MIDI input discovery · Codex Pro inspector · 2026-12-27
+
+CLAIMED SC-52, inspector, 2026-12-27 · Apply the chosen Track preference to a second input of the same name when the saved keyboard is still connected. Leave the factory choice pending its Live reading. Plan 6 source lines and 36 checks and setup lines in the MIDI ports test.
