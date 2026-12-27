@@ -21818,8 +21818,14 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                 tools->division.setSelectedId(item, juce::sendNotificationSync);
                 tools->division.grabKeyboardFocus();
                 const bool ready = tools->division.hasKeyboardFocus(true) && tools->division.getSelectedId() == item;
-                return ready && peer && peer->handleKeyPress(juce::KeyPress(code)) &&
-                       tools->division.getText() == "1/16" && head() == before;
+                const bool consumed = ready && peer && peer->handleKeyPress(juce::KeyPress(code));
+                check(ready && consumed, "SC-243: the focused Division chooser handles the reset key");
+                if (head() != before) {
+                    const auto message = "SC-243: Division reset changed song history to " + root.undoTitle(false);
+                    check(false, message.c_str());
+                    return false;
+                }
+                return consumed && tools->division.getText() == "1/16";
             };
             check(resetDivision(5, juce::KeyPress::deleteKey) && commands.euclidean.division == 16 &&
                       tools->image() && tools->image()->notes.size() == sixteenths &&
