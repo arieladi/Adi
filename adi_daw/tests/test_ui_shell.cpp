@@ -17977,6 +17977,42 @@ void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
               db.execAndGet("SELECT count(*) FROM key_map_degrees WHERE key_map_id=20").getInt() == 4 &&
               db.execAndGet("SELECT count(*) FROM key_map_tunings WHERE key_map_id=21").getInt() == 0,
           "SC-241: load on the active key only, preserving its root, compatibility mask and later changes");
+
+    UiPeerRoot peer;
+    peer.setSize(1440, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.frame();
+    const auto tunedHead = History(document->store()).head();
+    const auto removeKey = juce::KeyPress(juce::KeyPress::deleteKey);
+    list.grabKeyboardFocus();
+    peer.getPeer()->handleKeyPress(removeKey);
+    root.frame();
+    check(History(document->store()).head() == tunedHead && degrees() == 9 && section(),
+          "SC-241: Delete in the results list leaves the loaded tuning and song alone");
+    if (auto *active = section()) {
+        clickThroughPeer(peer, *active, active->getLocalBounds().getCentre());
+        check(active->hasKeyboardFocus(false), "SC-241: click the loaded tuning to select it for removal");
+        peer.getPeer()->handleKeyPress(removeKey);
+        root.frame();
+        root.refreshMidiControls();
+        const bool removed = !section() && degrees() == 5 &&
+            db.execAndGet("SELECT count(*) FROM key_map_tunings WHERE key_map_id=20").getInt() == 0;
+        check(removed && db.execAndGet("SELECT count(*) FROM key_map WHERE id=20 AND pos_ticks=960 AND root=5 "
+                                       "AND scale_id='major' AND scale_mask=2741").getInt() == 1 &&
+                  db.execAndGet("SELECT count(*) FROM key_map WHERE id=21 AND pos_ticks=2880").getInt() == 1 &&
+                  db.execAndGet("SELECT count(*) FROM clips WHERE id=50 AND track_id=40").getInt() == 1 &&
+                  std::filesystem::is_regular_file(four),
+              "SC-241: Delete restores standard tuning on this key only and keeps the clip and source file");
+        if (removed) {
+            check(root.command(AppCommands::Undo) && History(document->store()).head() == tunedHead && degrees() == 9,
+                  "SC-241: one Undo restores the tuning and its degrees");
+            root.frame();
+            root.refreshMidiControls();
+            check(section() && section()->getText().contains("Four"), "SC-241: Undo restores the loaded tuning section");
+        }
+    }
     insert = 0;
     root.frame();
     root.refreshMidiControls();
