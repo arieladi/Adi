@@ -31424,13 +31424,17 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         check(warped() && std::abs(panel.sample.sourceBpm() - 120.) < .01, "typing BPM enables Warp with the specified source tempo");
         const auto menu = panel.warpModeMenu();
-        int texture = 0, choices = 0;
+        int texture = 0, choices = 0, tonesItem = 0, complexProItem = 0;
         bool beats = false;
         for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
             const auto &entry = it.getItem();
             ++choices;
             if (entry.text == "Texture")
                 texture = entry.itemID;
+            if (entry.text == "Tones")
+                tonesItem = entry.itemID;
+            if (entry.text == "Complex Pro")
+                complexProItem = entry.itemID;
             if (entry.text == "Beats")
                 beats = entry.isTicked;
         }
@@ -31586,6 +31590,44 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         const auto textureValues = panel.details()->warpSettings;
         check(textureValues && textureValues->textureGrain == 32.5 && textureValues->fluctuation == 70 &&
                   textureValues->transientEnvelope == 45, "SC-211: switching modes retains independent controls");
+        // These controls accept fractional values, unlike the Beats transient envelope.
+        const auto continuousWarpEdits = [&](int item, bool isTones) {
+            using F = ClipViewPanel::Field;
+            check(item > 0 && panel.chooseWarpMode(item), "SC-211: choose Tones or Complex Pro");
+            root.frame();
+            const auto box = panel.fieldBox(F::WarpValue);
+            check(!box.isEmpty() && panel.fieldBox(F::WarpFlux).isEmpty() && panel.beatsBox(false).isEmpty(),
+                  "SC-211: the single mode control replaces Beats and Texture controls");
+            const auto matches = [&](double expected) {
+                const auto values = panel.details()->warpSettings;
+                return values && std::abs((isTones ? values->tonesGrain : values->formants) - expected) < 1.e-6 &&
+                       (isTones ? values->formants == 100. : values->tonesGrain == 30.) &&
+                       values->textureGrain == 32.5 && values->fluctuation == 70. && values->transientEnvelope == 45;
+            };
+            ClipFieldGesture control(panel, box.getCentre().toFloat());
+            check(control.open() && panel.editing() == F::WarpValue, "SC-211: open the Warp value for typing");
+            panel.fieldEditor().setText("42.5");
+            panel.fieldEditor().onReturnKey();
+            root.frame();
+            check(matches(42.5), "SC-211: typing changes just the selected Warp control");
+            const auto fine = juce::KeyPress(juce::KeyPress::downKey, juce::ModifierKeys::shiftModifier, 0);
+            check(control.slider() && control.slider()->keyPressed(fine), "SC-211: accept a fine step");
+            root.frame();
+            check(matches(42.4), isTones ? "SC-211: Shift+Down lowers Tones Grain Size by one tenth"
+                                         : "SC-211: Shift+Down lowers Complex Pro Formants by one tenth");
+            if (!matches(42.5)) {
+                check(root.command(AppCommands::Undo), "SC-211: undo the fine step");
+                root.frame();
+                check(matches(42.5), "SC-211: one Undo restores the typed value");
+            }
+            check(root.command(AppCommands::Undo), "SC-211: undo typed entry");
+            root.frame();
+            check(matches(isTones ? 30. : 100.), "SC-211: restore the original value without touching Texture");
+            check(root.command(AppCommands::Undo), "SC-211: undo the mode switch");
+            root.frame();
+        };
+        continuousWarpEdits(tonesItem, true);
+        continuousWarpEdits(complexProItem, false);
         check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
               "SC-211: Undo Texture flux and grain separately");
         root.frame();
