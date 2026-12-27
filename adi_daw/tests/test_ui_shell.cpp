@@ -31574,6 +31574,22 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             const auto saved = panel.details()->warpSettings;
             check(saved && saved->preserve == 16 && saved->loopMode == 1 && saved->transientEnvelope == 45 &&
                       !panel.typeField(F::WarpValue, "101"), "SC-211: read the three controls and reject an invalid level");
+            ClipFieldGesture envelopeField(panel, env.getCentre().toFloat());
+            const auto fineUp = juce::KeyPress(juce::KeyPress::upKey, juce::ModifierKeys::shiftModifier, 0);
+            if (auto *slider = envelopeField.slider(); slider && saved && document->ops().nextUndo()) {
+                const auto previousEdit = document->ops().nextUndo()->txnId;
+                for (int step = 0; step < 9; ++step)
+                    slider->keyPressed(fineUp);
+                check(panel.details()->warpSettings && panel.details()->warpSettings->transientEnvelope == 45 &&
+                          document->ops().nextUndo() && document->ops().nextUndo()->txnId == previousEdit,
+                      "SC-211: Beats keeps fractional steps out of the project");
+                check(slider->keyPressed(fineUp) && panel.details()->warpSettings &&
+                          panel.details()->warpSettings->transientEnvelope == 46,
+                      "SC-211: ten fine steps move the Beats envelope by one");
+                if (document->ops().nextUndo() && document->ops().nextUndo()->txnId != previousEdit)
+                    check(root.command(AppCommands::Undo), "SC-211: undo a whole Beats envelope step");
+                root.frame();
+            }
         };
         warpModeControls();
         check(panel.chooseWarpMode(texture), "choose Texture for the already-placed clip");
@@ -31619,6 +31635,19 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 check(root.command(AppCommands::Undo), "SC-211: undo the fine step");
                 root.frame();
                 check(matches(42.5), "SC-211: one Undo restores the typed value");
+            }
+            constexpr int fineDrag = juce::ModifierKeys::shiftModifier;
+            const auto endPoint = box.getCentre().toFloat().translated(0.f, -8.f);
+            control.down(fineDrag);
+            control.drag(endPoint, fineDrag);
+            check(matches(42.5), "SC-211: dragging only previews the fine adjustment");
+            control.up(endPoint, fineDrag);
+            root.frame();
+            check(matches(42.7), "SC-211: releasing a Shift drag keeps the fractional change");
+            if (!matches(42.5)) {
+                check(root.command(AppCommands::Undo), "SC-211: undo one fine drag");
+                root.frame();
+                check(matches(42.5), "SC-211: one Undo restores the value before the drag");
             }
             check(root.command(AppCommands::Undo), "SC-211: undo typed entry");
             root.frame();
