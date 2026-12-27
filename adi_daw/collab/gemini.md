@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Fix ready: `gemini/sc59-send-mapping-track-name` at `57e90a46ff4` (`SC-59`)
+
+- **Branch:** `gemini/sc59-send-mapping-track-name` at `57e90a46ff4` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
+- **Problem:** Reported on `basics/finish-log` (`3cfbf1eaf8a`): in the MIDI Mappings list (and to screen readers), send bindings (`target_kind == "routing"`) only displayed `"Mixer / Send A"` with no source track prefix, making Send A mappings on two different tracks indistinguishable.
+- **Fix:**
+  - `adi_daw/src/juce/ui_midi_map.cpp`: in `MidiMapPanel::getNameForRow()`, look up the send's source track in `snapshot->sends` (`send->sourceKind == "track"`) and prepend `track->name + " / "` to `"Mixer / Send A"` just as `target_kind == "track"` rows do.
+- **Tests (fail before -> pass after):**
+  - Pre-fix `midiMapMode` check failed (`302 checks, 1 failures`: Send rows omitted their source track names).
+  - Post-fix `adi_ui_shell_tests --midi-map-only`: **`302/302` PASS** (verifying `"Lead / Mixer / Send"` and `"Second / Mixer / Send"` appear distinctly for Send A on two tracks).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS (`0` problems), `ui_midi_map.cpp` `-Wshadow` CLEAN (`0` warnings).
+- **For win:** ready: `gemini/sc59-send-mapping-track-name` at `57e90a46ff4` (from `main` `fbbf28e65`).
+
+---
+
 ## 2026-12-27 — Reviews for landing 32: `codex-work/truncated-project` (`4cad66662`), `codex-work/sibling-warning` (`a0af2f48e`), `codex-work/plugin-rescan` (`5395ac15f`)
 
 - **`codex-work/truncated-project` (`4cad66662`, `SC-165`) — LAND:**
