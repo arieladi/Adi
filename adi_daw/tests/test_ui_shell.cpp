@@ -7029,7 +7029,8 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
             for (auto &panel : root.devices.panels)
                 for (auto *child : panel->getChildren())
                     if (child->getTitle() == "Rack Chains") list = dynamic_cast<juce::ListBox *>(child);
-            if (!title && !list) return check(false, "SC-304: the ordinary rack has a Chain List");
+            if (!title && (!list || !list->getListBoxModel()))
+                return check(false, "SC-304: the ordinary rack has a Chain List");
             juce::SparseSet<int> rows;
             rows.addRange({0, 1});
             const auto drag = title ? strip->dragDescription() : list->getListBoxModel()->getDragSourceDescription(rows);
@@ -7046,13 +7047,18 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
             check(fromMixer == title && landed != 2 && moved.executeStep() && moved.getColumn(0).getString() == "Keys" &&
                       moved.getColumn(1).getString() == "midi" && !moved.executeStep() &&
                       db.execAndGet("SELECT count(*) FROM tracks").getInt() == count + 1 &&
-                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=74 AND id IN (75,76)").getInt() == 2 &&
-                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=71 AND id=73").getInt() == 1,
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE id=72").getInt() == 0 &&
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=74 "
+                                    "AND id IN (75,76)").getInt() == 2 &&
+                      db.execAndGet("SELECT count(*) FROM device_chains WHERE parent_device_id=71 "
+                                    "AND id=73").getInt() == 1,
                   "SC-304: the new MIDI track takes Keys and its nested rack while Bass stays behind");
             if (!root.command(AppCommands::Undo)) return check(false, "SC-304: undo the ordinary extraction");
             refresh();
             check(History(store).head() == history && db.execAndGet("SELECT count(*) FROM tracks").getInt() == count &&
-                      db.execAndGet("SELECT chain_id FROM devices WHERE id=74").getInt() == 72 && chain(72) &&
+                      db.execAndGet("SELECT count(*) FROM devices d JOIN device_chains c ON d.chain_id=c.id "
+                                    "WHERE d.id=74 AND c.id=72 AND c.parent_device_id=71 AND c.ord=0").getInt() == 1 &&
+                      chain(72) &&
                       db.tableExists("rack_chain_mix") == hasMix,
                   "SC-304: one Undo restores the original branch identity without changing the song format");
         }
