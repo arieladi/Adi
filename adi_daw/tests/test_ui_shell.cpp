@@ -25511,8 +25511,9 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         check(submitter.submit(op("audioClip.setRam", {{"id", 14}, {"ram", true}}, "Set RAM Mode")).ok,
               "SC-219: load only the secondary clip");
         root.frame();
+        check(panel.readings().ramMixed, "SC-219: a selection split between disk and RAM shows a mixed state");
         clickRam();
-        check(inRam(13) && inRam(14) && submitter.nextUndo()->opCount == 1,
+        check(inRam(13) && inRam(14) && submitter.nextUndo()->opCount == 1 && !panel.readings().ramMixed,
               "SC-219: switching a mixed selection on edits only the streaming clip");
         clickRam();
         check(!inRam(13) && !inRam(14) && submitter.nextUndo()->opCount == 2,

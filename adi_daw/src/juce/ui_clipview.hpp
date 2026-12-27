@@ -43,6 +43,7 @@ struct ClipLayer {
     juce::Colour colour;
     bool warped = false;
     std::optional<engine::AudioMediaIdentity> media = {};
+    std::optional<bool> ramMode = {};
 };
 
 // Live's MIDI Note Editor (manual 10.1): the time ruler along the top, the note ruler with its
@@ -871,6 +872,7 @@ class ClipViewPanel final : public juce::Component,
         juce::String sampleName, sampleProperties;
         bool loop = false;
         bool loopMixed = false;
+        bool ramMixed = false;
         bool activatorMixed = false;
         bool scaleModeMixed = false;
     };

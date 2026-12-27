@@ -5678,6 +5678,7 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
                 for (const auto &clip : track->clips)
                     if (clip->id == id && clip->audio) {
                         layer.warped = clip->audio->warpEnabled;
+                        layer.ramMode = clip->audio->ramMode;
                         layer.media = clip->audio->mediaInfo;
                         break;
                     }
@@ -6021,6 +6022,8 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     bool sameRoot = true, sameScaleName = true;
     for (const auto &layer : others_) {
         out.loopMixed = out.loopMixed || layer.details.loopEnabled != d.loopEnabled;
+        if (node_ && node_->audio && layer.ramMode != node_->audio->ramMode)
+            out.ramMixed = true;
         out.activatorMixed = out.activatorMixed || layer.details.muted != d.muted;
         const auto &other = clipScaleChoice(layer.details);
         sameRoot = sameRoot && other.root == shownScale.root;
@@ -6730,7 +6733,8 @@ juce::Rectangle<int> ClipViewPanel::warpBox() const noexcept {
 }
 juce::Rectangle<int> ClipViewPanel::ramBox() const noexcept {
     const auto mode = warpModeBox();
-    if (mode.isEmpty() || !node_->audio->ramMode.has_value() || !others_.empty())
+    if (mode.isEmpty() || !node_->audio->ramMode.has_value() ||
+        std::any_of(others_.begin(), others_.end(), [](const ClipLayer &layer) { return !layer.ramMode.has_value(); }))
         return {};
     const auto left = mode.getRight() + 4;
     if (headerArea().getRight() - left < 36 + 84)
@@ -7450,8 +7454,17 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
         }
     }
     if (ramBox().contains(at)) {
-        if (root.submitEdit("audioClip.setRam", {{"id", clip_}, {"ram", !*node_->audio->ramMode}}, "Set RAM Mode"))
-            reread();
+        // As with Loop, the primary clip sets the direction for the whole selection.
+        const bool ram = !*node_->audio->ramMode;
+        TrackEdit edit;
+        const auto addRam = [&](std::int64_t id) {
+            edit.ops.push_back(track_edits_detail::op("audioClip.setRam", {{"id", id}, {"ram", ram}}, "Set RAM Mode"));
+        };
+        addRam(clip_);
+        for (const auto &layer : others_)
+            if (*layer.ramMode != ram)
+                addRam(layer.details.id);
+        commit(std::move(edit));
         return;
     }
     if (const auto mode = warpModeBox(); mode.contains(at)) {
@@ -8287,8 +8300,14 @@ void ClipViewPanel::paint(juce::Graphics &g) {
         labels_.push_back(box);
     }
     if (const auto box = ramBox(); !box.isEmpty()) {
-        controls::button(g, box.toFloat(), *node_->audio->ramMode ? controls::ButtonState::On : controls::ButtonState::Rest,
+        const bool ram = *node_->audio->ramMode;
+        controls::button(g, box.toFloat(), ram && !r.ramMixed ? controls::ButtonState::On : controls::ButtonState::Rest,
                          "RAM", look::fontSmall);
+        if (r.ramMixed) {
+            juce::Graphics::ScopedSaveState half(g);
+            g.reduceClipRegion(box.withWidth(box.getWidth() / 2));
+            controls::button(g, box.toFloat(), controls::ButtonState::On, "RAM", look::fontSmall);
+        }
         labels_.push_back(box);
     }
     if (const auto box = warpModeBox(); !box.isEmpty()) {
