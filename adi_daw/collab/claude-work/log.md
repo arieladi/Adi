@@ -4,6 +4,79 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-27 22:45 UTC · Job 11, step 1.30: a clip's Warp settings (SC-211) and beat origin (SC-210)
+
+**Branch:** `claude-work/schema-1.30-clip-warp` at `5840674ba`. It began stacked on `claude-work/schema-1.28-midi-mpe` at `6182d87ec`. Landing 32 then brought 1.25 and 1.28 to main, so main at `1d32e9b19` was merged in once (`38ffd6e9a`). It merges cleanly with today's main `e0ef47cb4` (landing 33) by `git merge-tree`. First-parent commits:
+- `94878f7c0`: switches 1.30 on.
+- `6f0bf708a`: registers the step.
+- `93201b75f`: restoring an older history state keeps the marker.
+- `e082a5764`: a song with a negative legacy track id plays after 1.25. Main already had the same fix (`189105ad1`), and the merge kept one copy.
+- `180d6e80e`: the marker gets a reserved id (first try, -1030).
+- `38ffd6e9a`: merges main `1d32e9b19`.
+- `723e8f8ce`: fits main's new safety-copy test to 1.30.
+- `5840674ba`: the marker goes under id 0 (final design).
+
+**Verdict:** 1.30 needs only its own staged parts: `clip_beat_origins`, `clip_warp_settings` and the essential marker `org.adidaw.clip-warp/settings` (minimum reader 1030). The two staged files are one step, as the RESERVATIONS row says. No other reserved minor and no reading of Live was needed. The Warp settings keep their values while Warp is off.
+
+**What changed:**
+- **`store.hpp` / `store.cpp`:** `kSchemaMinor` is 30. `migrationSteps()` releases `{30, {clip_beat_origins, clip_warp_settings}}` after 1.28, passing over the empty 1.29. A new `writeSchemaMarkers()` writes the marker. The migration step and `installCheckpoint` (history restore) both call it.
+- **Schema:** `schema.sql` is 1.30 (user_version 1030), with both tables and the marker copied from the staged files. `history/schema-1.28.sql` is frozen, byte-equal to the 1.28 `schema.sql`. Both pending files and the `ADI_CLIP_BEAT_ORIGIN_SCHEMA` define are retired.
+- **The marker's row id is 0.** That id took two repair rounds:
+  - **First, as staged:** the upgrade wrote the marker with SQLite's max(id)+1. A 1.28 song whose last edit deleted the extension row with the highest id then lost that Undo: "new clip child id is occupied".
+  - **Then -1030:** a lone marker at -1030 became max(id), so the next row inserted without an id got -1029 where 1.28 gave 1. The Redo of a 1.28 Insert Silence then failed.
+  - **Now 0:** no allocator hands out 0. RowIds starts from max(0, max(id)), and markOccupiedSlots takes the first free id above 0. A row inserted without an id gets max(id)+1, which is 1 when the marker is the only row. So every id comes out as in 1.28, on this branch and in main's build. If a foreign row already holds 0, the marker goes under min(id)-1.
+  - Every `extensions` reader and writer on the branch and on main was read. Nothing treats 0 as special.
+- **`validate_schema.py`:** 1.30 is accepted. New check 9i covers the two tables over the frozen 1.28: STRICT, the CHECK ranges, the cascade on clip delete, the marker at (0, essential, 1030, project), the next implicit id being 1, and no pending file coming back.
+- **SPEC:** §3.1, §6.4 (both tables, the marker and its id), §8.6 (a restore writes the marker back) and §11.1. Also the history README, TEXT-PROJECTION (both tables excluded, no text syntax yet) and OPS.
+- **Fixtures:** no test installs these tables by hand any more. `older_minor_fixture.hpp` also drops the marker when it shapes a file below 1.30. Two fixtures moved their own extension row off the marker's id. After the merge, main's new `projectWithoutSafetyCopy` test makes its 1.24 song through the shared fixture.
+
+**The five step tests** (`adi_migrate_tests` through `Store::open` and `Store::create`, plus history, playback and the window):
+1. **A 1.28 song opens at 1.30 and nothing changes, Undo history included.**
+   - `testWarpMigration` builds the song from the frozen 1.28 file: warped clips with markers and a pickup, Complex Pro, an MPE output, a Session scene, fades, automation and a foreign extension. Every row of every table is equal, blobs as hex. The exceptions are the version stamp, the two new empty tables and the one marker row.
+   - `testWarpMarkerKeepsOlderUndo` and `testWarpMarkerKeepsOlderRedo` run real 1.28 files with deletes and Insert Silence in their op log through the upgrade, then Undo and Redo.
+   - `olderStateKeepsUndoIds` and `olderStateKeepsRedoIds` (history_stored) do the same after a 1.28 state is restored.
+   - `testWarpMarkerBesideRowAtZero` covers a foreign row at 0.
+2. **A safety copy lies beside it.** "Before upgrade from 1.28-…" in the song's folder (resolved paths), byte-identical apart from SQLite's header counters, still 1028. Main's new SC-678 safety-copy tests also pass at 1.30.
+3. **A new song with the features saves, closes and opens again with Undo.**
+   - `testWarpSongSavesAndReopens`: seven `audioClip.setWarpSettings` commits (Beats Preserve, Loop and Envelope; Tones grain; Texture grain, Flux and seed; Complex Pro Formants and Envelope), then Set 1.1.1 Here on the pickup loop through the waveform menu's producer. After the reopen, Undo goes through all eight steps and Redo brings them back.
+   - `warpSettingsPlayAfterReopen` (warp_playback) renders each of the four modes, reopens the song and renders again. The audio is equal, sample for sample. Undo after the reopen gives the default render.
+   - `duplicateAndDeleteWarpRows` (material_commands): Duplicate and track.delete carry and restore both rows with Undo.
+4. **An older ADI:** `essentialExtensionProblem(1028)` gives "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30)", and the file stays byte-identical. A 1.30 song with no settings carries the marker too and gets the same sentence. But see the question below: no real older build is such a reader.
+5. **The validators pass**, all six, after the merge. Without `schema-1.28.sql`, check 9 fails. With the marker at a positive id or at -1030, 9i fails.
+
+**Fails without:** with the marker back at max(id)+1, 8 migrate checks fail, the Undo among them. At -1030, 3 fail ("redoing arranger.splice: extensions changed after edit preparation"). Without the restore rule, 2 history_stored checks fail. With the 1.30 step removed, 48 fail.
+
+**The window:** two parts on main waited only for the 1.30 tables, and they are now on. No window code changed.
+- The Clip View's Warp controls (#948): Preserve and Loop, Envelope for Beats, Grain Size for Tones, Grain Size and Flux for Texture, Formants for Complex Pro. Main's fractional Tones and Complex Pro edits (89b82a0b8) now run on the real table.
+- "Set 1.1.1 Here" in the waveform's Warp menu (#959).
+- `clipWarpSwitch` and `clipWarpSwitchWithOnsets` (ui_shell) drive these through the panel's own controls and menu, with Undo. The old check that Set 1.1.1 Here is absent is gone. The refusal "This project format cannot save a beat origin." stays, and it can no longer be reached in a writable song.
+- Not on main, so not built: a control for Complex Pro's Envelope. It is stored and the op accepts it, but the Clip View has no field. Live 12 shows Formants and Envelope. SC-211 records the gap.
+
+**For win:**
+- **The two steps below landed.** Landing 32 brought 1.25 and 1.28 to main, including the 1.25 fix for negative track ids. A repair round here had also asked for that fix to be cherry-picked onto 1.25; that is no longer needed.
+- QUESTION FOR WIN: every 1.30 song carries the Warp marker, even one with no settings, as staged. The upgrade adds that one row outside the op log. Writing it only with the first setting, as the fade markers do, would need triggers or marker code on every write path. Triggers would make every older build call the song corrupt. Keep it as staged?
+- QUESTION FOR WIN: no real ADI build refuses a 1.30 song. Main's build reads both tables, and its gate accepts the marker once `clip_warp_settings` exists. Under SPEC 11 it opens the song read-write with "This project was made by a newer ADI (format 1.30, this build supports 1.28)…". Only a reader without the Warp code would refuse, and none exists. Is that enough for "an older ADI refuses the new file"? Steps 1.25 and 1.28 have the same shape.
+- If main's build restores a pre-1.30 history state inside a 1.30 song, the marker is lost, because main has no `writeSchemaMarkers`. That sits in the older reader, so it can be fixed only on main or settled by the ruling above.
+- **Later steps:** the staged project markers of 1.31 (track routing), 1.35 (clip modulation) and 1.36 (grooves) still use max(id)+1. Each will need its own fixed id and a line in `writeSchemaMarkers()` when its step is switched on. I will do that for 1.31.
+
+**New faults seen, not changed:**
+- A beat origin changes a track's freeze fingerprint, though the engine never reads it. On a frozen track it would mark the freeze cache as out of date with nothing to re-render.
+- Two SPEC sentences hold only for songs ADI wrote: they say the ids stay as before. If a foreign tool left only negative ids in an older song, the marker at 0 becomes max(id).
+- A stale comment in `test_session_ops.cpp` still says "id 1: the 1.30 marker". With the marker at 0, that fixture no longer exercises markOccupiedSlots' skip.
+
+**Checks:** two separate checkers per round, one on the format and one on the user path, each in its own worktree. They checked three times. Round 1 found the lost-marker restore and the 1.25 fault. Round 2 found the -1030 Redo hole. Round 3, on `5840674ba`, passed both lenses with nits only.
+
+**Built** (GCC Debug, Pd ON, -Werror, named targets only): about 30 suites and ADI.
+
+**Ran** on the final tip: migrate (777 checks), store, history_stored (150), history, history_compaction, history_list, history_move, history_policy, track_delete, freeze_commands, edit_plan, warp_playback, clip_properties, session_warp_integration, fade_format, collect_export, session, session_ops, launch_audio, launch_store, material_commands (180), ops, check, textproj_store, clip_edit, ui_document and ui_shell, all passing. Also the six validators. After the merge, project_files, param_automation, library_query and midi_clips passed too.
+
+**Not run:**
+- The full ctest set. That includes streaming_warp_playback, edit_plan_playback, render_queue and export_while_playing.
+- A real older ADI build, and a build of main: there was not enough disk for a second build.
+- macOS, Windows, clang and Pure Data off. The new tests use no Pure Data device.
+
+For win: ready: claude-work/schema-1.30-clip-warp at 5840674ba (began on claude-work/schema-1.28-midi-mpe at 6182d87ec; main 1d32e9b19 merged in once, which holds 1.25 and 1.28; merges cleanly with main e0ef47cb4).
+
 ## 2026-12-27 09:07 UTC · Job 13: faster checks on Windows (Ninja, the suites in two halves)
 
 **Branch:** `claude-work/faster-windows` at `043706d4a`, from main at `c86bfbfc0`. It merges cleanly with main at `fbbf28e65` (`git merge-tree`), but is not merged, so the two proving rounds stay on this head. Three commits:
