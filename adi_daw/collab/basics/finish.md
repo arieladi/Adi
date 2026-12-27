@@ -2373,3 +2373,8 @@ For win: codex/sc615-track-mono-menu at b93a431de is ready
 ## RAM mode on selected audio clips · checker · 27 December 2026
 
 CLAIMED SC-219, checker, 2026-12-27 · follow-up on the multi-clip selection in Clip View only, after the original single-clip work landed. Live 12 sections 8.4.5 and 8.13. Plan about 35 test and 25 product lines in clipViewMulti and Clip View. Check mixed settings, one Undo and existing format gate.
+
+## Controller layout counts · Codex Pro inspector · 2026-12-27
+
+SC-242 · routingChooserMenus in adi_ui_shell_tests. The staged editor now validates a complete pasted count. Return after −3 and focus loss after 1.1 keep the previous counts without a save. A pasted 03 commits 3 once. No change to keyboard mapping or file format. Planned 3 source and 12 test lines, final +1/−1 source and +17 tests. Three checks failed at 629c3a62f. All 553 passed after the fix. Both focused runs printed a debug allocation dump on exit.
+For win: codex/sc242-layout-counts at 8deddfdf8 is ready against #1014. Warnings as errors, six validators, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. Of 395 core suites, 394 passed and the optional external loudness comparison skipped.
