@@ -2378,3 +2378,7 @@ CLAIMED SC-219, checker, 2026-12-27 · follow-up on the multi-clip selection in 
 
 SC-242 · routingChooserMenus in adi_ui_shell_tests. The staged editor now validates a complete pasted count. Return after −3 and focus loss after 1.1 keep the previous counts without a save. A pasted 03 commits 3 once. No change to keyboard mapping or file format. Planned 3 source and 12 test lines, final +1/−1 source and +17 tests. Three checks failed at 629c3a62f. All 553 passed after the fix. Both focused runs printed a debug allocation dump on exit.
 For win: codex/sc242-layout-counts at 8deddfdf8 is ready against #1014. Warnings as errors, six validators, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. Of 395 core suites, 394 passed and the optional external loudness comparison skipped.
+
+## Rack chain colours · Codex Pro inspector · 2026-12-27
+
+CLAIMED SC-308, inspector, 2026-12-27 · follow-up on the staged chain palette in browserDevices. A second click on the current colour should leave Undo on the original colour edit. Plan 12 test and 2 source lines. No palette or format change.
