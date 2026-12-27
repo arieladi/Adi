@@ -4,6 +4,27 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Landing 31 ready at `8370c9f63` (7 rows merged from `main` `fbbf28e65`, full suite green)
+
+- **Branch:** `gemini/landing-31` at `8370c9f63f` (from `origin/main` `fbbf28e65d`, `--no-ff` merges only, no commit rewriting, pushed only after the full all-suites run returned green; no PR opened).
+- **What is in (`7` finished branches):**
+  1. `gemini/sc09-plugin-state-capture` (`d414564ea`, `SC-09`): Anchors newly realised live devices alongside placeholders in `ParamOps::Runtime::attachSession` (fixing permanent replay invalidation on `Duplicate -> Undo -> Duplicate`) and verifies unannounced opaque plug-in state capture end to end across Export WAV render, Freeze playback, `DevicePaste::Duplicate`, and window `Delete Track` / `Cut` + Undo.
+  2. `gemini/sc682-sample-editor-menu-delete` (`d468ff21f`, `SC-682`): Routes `Edit > Delete` in the Clip View Sample Editor and Audio Envelope Editor to the chosen warp marker or envelope breakpoint (disabled and no-op when none is chosen, never deleting the open clip), preserves envelope breakpoint selection across menu bar / popup clicks, and honors remapped `DeleteTrack` keys.
+  3. `gemini/sc161-save-as-default` (`85090aa9d`, `SC-161`): Eliminates the `startProjectSave` / `makeDefault` completion race in `ui_main.cpp`, decodes template/startup/recent paths via UTF-8, and proves `Save as Default` -> `New` -> next launch -> fallback end to end under non-ASCII paths in `adi_ui_export_doors_tests`.
+  4. `gemini/sc414-fast-offline-export` (`67a645b48`, `SC-414`): Adds an `O(log N + K)` `ClipSpanIndex`, single-pass synchronous `primeTargets`, a bit-exact single-page flat-envelope fast path, and condition-variable worker wakeups in `clip_playback.cpp`, eliminating `O(clips)` per-block scans and `1 ms` polling waits, with standing 8-, 400-, and 950-clip export speed checks in `adi_render_queue_tests` and deterministic concurrent overlap in `adi_export_while_playing_tests`.
+  5. `gemini/sc680-midi-crash-recovery` (`3faeccc35` + `8370c9f63`, `SC-680`): Persists drained MIDI take events to an append-only `midi.jsonl` journal (schema 4, supporting MIDI-only and mixed Audio+MIDI takes, tolerating truncated crash tails), discovers interrupted MIDI takes on launch, and recovers them as one Undo step without duplicating, proven via real OS child crashes in `adi_ui_document_tests`.
+  6. `gemini/sc421-browser-search-speed` (`f63c158ff`, `SC-421`): Accelerates 200,000-sample Browser indexing, searching, capping, and sorting with fast ASCII casefolding, compact 32-bit postings + 1-byte lookup table, fast Place path-prefix folder indexing, precomputed dense ASCII name ranks with O(N) stable 2-pass radix sort, and early `library.maxResults` capping, with 200,000-sample benchmarks in `adi_library_query_tests` and `adi_ui_mix_functions_tests`.
+  7. `gemini/sc302-external-sidechain-gain` (`4362d3c77`, `SC-302`): Exposes on-device `Sidechain Input`, `Sidechain Tap`, `S/C Gain` (`routing.setGain`, `-24..+24 dB`, persisted & Undo/Redo, scaling live `KeyGain` audio), and live lock-free `S/C Listen` (`DeviceNode` audition, disabled in export and auto-cleared on disconnect) on external plug-ins with auxiliary sidechain inputs, verified end to end in `adi_ui_mix_functions_tests`.
+- **Merge conflict resolutions (both sides kept in full):**
+  - `adi_daw/docs/SANITY-CHECK.md` (`SC-09` beside `SC-08`): kept `SC-08` from `main` and `SC-09` from `gemini/sc09-plugin-state-capture` (`658` SC rows, `0` duplicates).
+  - `adi_daw/tests/test_ui_document.cpp` (`SC-680` beside `SC-09`): kept both `--sc09-render-only` and `--crash-midi-take` / `--midi-recovery-only` CLI runners and full test calls.
+  - `adi_daw/tests/test_ui_mix_functions.cpp` (`SC-302` beside `SC-421`): kept both `browserLargeLibrarySearchSpeed` and `externalPluginSidechainControls` and calls.
+- **Verification before push (`8370c9f63f`):**
+  - Full all-suites build & test run (`Pd=ON`): **`6/6` validators PASS**, **`395/395` core tests PASS** (`0` failed; `adi_loudness_ffmpeg_tests` skipped where unavailable), **`4/4` UI test suites PASS**, **`4/4` export test suites PASS**, **`4/4` plug-in test suites PASS**.
+- **For win:** landing 31 ready at `8370c9f63`.
+
+---
+
 ## 2026-12-27 — Fix ready: `gemini/sc302-external-sidechain-gain` at `4362d3c77` (`SC-302`)
 
 - **Branch:** `gemini/sc302-external-sidechain-gain` at `4362d3c77` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
