@@ -7,7 +7,7 @@
 namespace {
 struct Picker {
     DWORD pid;
-    bool pressed = false;
+    bool pressed = false, diagnostic = false;
     bool sawChild = false, sawDialog = false, sawTitle = false, sawReady = false, sawSave = false;
     DWORD postError = 0, enumerationError = 0;
 };
@@ -23,8 +23,23 @@ BOOL CALLBACK confirmSave(HWND window, LPARAM param) {
     wchar_t name[64]{};
     if (!GetClassNameW(window, name, 64) || std::wstring_view(name) != L"#32770") return TRUE;
     picker.sawDialog = true;
-    if (!GetWindowTextW(window, name, 64) || std::wstring_view(name) != L"Export Audio")
-        return TRUE;
+    const bool exporting = GetWindowTextW(window, name, 64) && std::wstring_view(name) == L"Export Audio";
+    if (picker.diagnostic) {
+        const auto button = GetDlgItem(window, IDOK);
+        const auto owner = GetWindow(window, GW_OWNER);
+        DWORD ownerPid = 0;
+        if (owner) GetWindowThreadProcessId(owner, &ownerPid);
+        const bool overExport = ownerPid == picker.pid && GetWindowTextW(owner, name, 64) &&
+                                std::wstring_view(name) == L"Export Audio";
+        std::fprintf(stderr, "Fixture dialog: export %d, owned by export %d, visible %d, enabled %d, "
+                             "hung %d, IDOK %d visible %d enabled %d, Cancel %d, direct UI %d, shell view %d\n",
+                     exporting, overExport, IsWindowVisible(window), IsWindowEnabled(window), IsHungAppWindow(window),
+                     button != nullptr, button && IsWindowVisible(button), button && IsWindowEnabled(button),
+                     GetDlgItem(window, IDCANCEL) != nullptr,
+                     FindWindowExW(window, nullptr, L"DirectUIHWND", nullptr) != nullptr,
+                     FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr);
+    }
+    if (!exporting) return TRUE;
     picker.sawTitle = true;
     if (!IsWindowVisible(window) || !IsWindowEnabled(window)) return TRUE;
     picker.sawReady = true;
@@ -67,9 +82,13 @@ int wmain(int argc, wchar_t **argv) {
     Picker picker{child.dwProcessId};
     const auto deadline = GetTickCount64() + 100000;
     DWORD status = 1;
-    while (WaitForSingleObject(child.hProcess, 50) == WAIT_TIMEOUT && GetTickCount64() < deadline)
+    auto next = GetTickCount64() + 4000;
+    while (WaitForSingleObject(child.hProcess, 50) == WAIT_TIMEOUT && GetTickCount64() < deadline) {
+        picker.diagnostic = GetTickCount64() >= next;
+        if (picker.diagnostic) next += 7000;
         if (!picker.pressed && !EnumDesktopWindows(desktop, confirmSave, reinterpret_cast<LPARAM>(&picker)) && !picker.pressed)
             picker.enumerationError = GetLastError();
+    }
     if (WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0)
         GetExitCodeProcess(child.hProcess, &status);
     else {
