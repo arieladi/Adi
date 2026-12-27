@@ -912,13 +912,17 @@ bool BrowserPanel::selectExported(const std::filesystem::path &file) {
     list.scrollToEnsureRowIsOnscreen(static_cast<int>(found - rows_.begin()));
     return true;
 }
+namespace {
+constexpr const char *kSessionClipsOmitted =
+    "Session clips were not brought along: only clips in the Arrangement can go with a track.";
+}
 // SC-143, SC-144. Only owned data crosses to the worker. The open song is read
 // and the prepared import committed on its owner thread.
 struct BrowserPanel::LibraryJob {
     std::filesystem::path path;
     std::int64_t track = 0, tick = 0;
     std::optional<std::int64_t> clip;
-    bool insertFromList = false;
+    bool insertFromList = false, omittedSessionClips = false;
     std::future<std::optional<library::Item>> work;
     std::future<TrackTree> tracks;
 };
@@ -1017,6 +1021,7 @@ void BrowserPanel::confirmLibrarySave() {
         auto &job = *libraryJob_;
         job.path /= media::pathFromUtf8(title.toStdString() + (job.clip ? ".clip.adi" : ".adi"));
         auto item = library::capture(root_.editStore(), job.track, job.clip);
+        job.omittedSessionClips = item.omittedSessionClips;
         job.work = std::async(std::launch::async, [item = std::move(item), path = job.path]() -> std::optional<library::Item> {
             const auto result = library::save(item, path);
             if (!result.ok)
@@ -1195,8 +1200,12 @@ void BrowserPanel::pollLibraryTransfer() {
                 }
             }
             root_.placeLibraryItem(*item, job->track, job->tick);
-        } else
+        } else {
+            const SafePointer<BrowserPanel> alive(this);
             revealExported(job->path);
+            if (alive && job->omittedSessionClips)
+                root_.say(kSessionClipsOmitted);
+        }
     } catch (const std::exception &e) {
         root_.say(e.what());
     }
@@ -1220,8 +1229,11 @@ bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t 
             selection.clearMaterial();
             publishSelection();
         }
+        std::string notice = item.omittedSessionClips ? kSessionClipsOmitted : "";
         if (omittedVariations)
-            say("Imported without clip settings this project's format cannot hold.");
+            notice += std::string(notice.empty() ? "" : " ") + "Imported without clip settings this project's format cannot hold.";
+        if (!notice.empty())
+            say(std::move(notice));
         return true;
     } catch (const std::exception &e) {
         return fail(e.what());
