@@ -264,6 +264,9 @@ void AppCommands::reload() {
     delayCompensation_ = flag(settings_, "audio.delayCompensation", true);
     envelopesLocked_ = !flag(settings_, "editing.automationFollowsClips", true);
     chaseMidiNotes_ = flag(settings_, "midi.chaseNotes", true);
+    chaseMidiControllers_ = flag(settings_, "midi.chaseControllers", true);
+    chaseMidiPitchBend_ = flag(settings_, "midi.chasePitchBend", true);
+    chaseMidiProgramChange_ = flag(settings_, "midi.chaseProgramChange", true);
     automationArmed_ = flag(settings_, settings::kAutomationArmedKey, true);
     wrapTab_ = flag(settings_, "lookfeel.wrapTabNavigation", true);
     arrowKeysMoveClips_ = flag(settings_, "editing.arrowKeysMoveClips", true);

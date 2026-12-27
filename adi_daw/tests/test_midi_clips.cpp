@@ -2158,6 +2158,285 @@ void maximumLocate(){
 // starts, where a Locate lands and where the loop wraps to is played from there. Off, it is not;
 // a note that starts at that very point still plays. The default clip's note sounds from sample 100
 // to 2100 (Fixture::clip, 120 BPM at 48 kHz).
+void chaseControlsPitchProgramSwitch() {
+    constexpr std::int64_t quarter = textproj::kPPQ; // 24,000 samples at 120 BPM, 48 kHz
+    const auto findCtrl = [](const Fixture &f, std::size_t from, std::uint32_t param, int ch, double expected) {
+        for (std::size_t i = from; i < f.instrument->count; ++i) {
+            const auto &e = f.instrument->heard[i].e;
+            if (e.type == EventType::Controller && e.paramId == param && e.channel == ch &&
+                std::abs(e.value - expected) < 1e-6)
+                return static_cast<std::int64_t>(f.instrument->heard[i].clock);
+        }
+        return std::int64_t{-1};
+    };
+    const auto countCtrl = [](const Fixture &f, std::size_t from, std::uint32_t param, int ch) {
+        int n = 0;
+        for (std::size_t i = from; i < f.instrument->count; ++i) {
+            const auto &e = f.instrument->heard[i].e;
+            if (e.type == EventType::Controller && e.paramId == param && e.channel == ch)
+                ++n;
+        }
+        return n;
+    };
+    const auto addLane = [](Store &store, std::int64_t clipId, int ch, int ctrl,
+                            std::span<const controllers::Point> pts) {
+        auto prep = controllers::prepareWrite(store, clipId, ch, ctrl, pts);
+        if (!prep.ok || !controllers::commitPrepared(store, prep).ok)
+            throw std::runtime_error("SC-08 controller prepare/commit: " + prep.error);
+    };
+
+    // Part 1: midi.chaseControllers and midi.chasePitchBend
+    {
+        Fixture f(48000, 64);
+        // Clip 1: [0, 48000), CC 7 = 0.8 at 0 (Hold) then 0.2 at 24000; Pitch Bend = 0.75 at 0 (Hold) then 0.25 at 24000.
+        f.clip(1, 0, 2 * quarter, 2 * quarter);
+        const std::array<controllers::Point, 2> cc1{{{0, 0, 0.8, 0, 0, 0}, {0, quarter, 0.2, 0, 0, 0}}};
+        const std::array<controllers::Point, 2> pb1{{{0, 0, 0.75, 0, 0, 0}, {0, quarter, 0.25, 0, 0, 0}}};
+        addLane(*f.store, 1, 3, 7, cc1);
+        addLane(*f.store, 1, 3, kCtrlPitchBend, pb1);
+        f.load();
+        check(f.session.chaseMidiControllers() && f.session.chaseMidiPitchBend() && f.session.chaseMidiProgramChange(),
+              "SC-08: chase controllers, pitch bend, and program change default to on");
+
+        // Default on: starting mid-clip chases both CC 7 and Pitch Bend.
+        f.session.transport().play(false);
+        f.session.transport().locate(1000);
+        f.session.transport().play();
+        f.clock = 1000;
+        f.render();
+        check(findCtrl(f, 0, 7, 3, 0.8) == 1000 && findCtrl(f, 0, kCtrlPitchBend, 3, 0.75) == 1000,
+              "SC-08: with chase on, starting mid-clip chases both CC and pitch bend");
+
+        // Chase controllers OFF, pitch bend ON: CC 7 is not chased at 1000, pitch bend still is,
+        // and CC 7's later authored point at 24000 still fires.
+        f.session.setChaseMidiControllers(false);
+        check(!f.session.chaseMidiControllers(), "SC-08: chaseMidiControllers reads off");
+        f.session.transport().play(false);
+        f.render();
+        auto mark = f.instrument->count;
+        f.session.transport().locate(1000);
+        f.session.transport().play();
+        f.clock = 1000;
+        while (f.clock < 23936)
+            f.render();
+        check(countCtrl(f, mark, 7, 3) == 0 && findCtrl(f, mark, kCtrlPitchBend, 3, 0.75) == 1000,
+              "SC-08: chaseControllers off suppresses mid-clip CC chase while keeping pitch bend chase");
+        while (f.clock < 24128)
+            f.render();
+        check(findCtrl(f, mark, 7, 3, 0.2) == 24000,
+              "SC-08: chaseControllers off still fires subsequent authored CC points");
+
+        // Starting right AT a clip's start (0) or authored CC point (24000) still sends it even with chase off.
+        f.session.transport().play(false);
+        f.render();
+        mark = f.instrument->count;
+        f.session.transport().locate(0);
+        f.session.transport().play();
+        f.clock = 0;
+        f.render();
+        check(findCtrl(f, mark, 7, 3, 0.8) == 0,
+              "SC-08: chaseControllers off still sends CC when playback lands on the clip start");
+        f.session.transport().play(false);
+        f.render();
+        mark = f.instrument->count;
+        f.session.transport().locate(24000);
+        f.session.transport().play();
+        f.clock = 24000;
+        f.render();
+        check(findCtrl(f, mark, 7, 3, 0.2) == 24000,
+              "SC-08: chaseControllers off still sends an authored CC point located on directly");
+
+        // Suppressing Clip 1's 0.8 must NOT prevent Clip 2 from sending 0.8 at its own start (48000).
+        {
+            Fixture sameVal(48000, 64);
+            sameVal.clip(1, 0, quarter, quarter);
+            sameVal.clip(2, 0, quarter, quarter);
+            sameVal.store->db().exec("UPDATE clips SET pos_ticks=" + std::to_string(2 * quarter) + " WHERE id=2");
+            const std::array<controllers::Point, 1> hold{{{0, 0, 0.8, 0, 0, 0}}};
+            addLane(*sameVal.store, 1, 3, 7, hold);
+            addLane(*sameVal.store, 2, 3, 7, hold);
+            sameVal.load();
+            sameVal.session.setChaseMidiControllers(false);
+            sameVal.session.transport().play(false);
+            sameVal.session.transport().locate(1000);
+            sameVal.session.transport().play();
+            sameVal.clock = 1000;
+            while (sameVal.clock < 47936)
+                sameVal.render();
+            check(countCtrl(sameVal, 0, 7, 3) == 0,
+                  "SC-08: suppressed Clip 1 CC stays silent through Clip 1 and the gap");
+            while (sameVal.clock < 48128)
+                sameVal.render();
+            check(findCtrl(sameVal, 0, 7, 3, 0.8) == 48000,
+                  "SC-08: Clip 2 starting with the same CC value still emits at Clip 2 start");
+        }
+
+        // Loop wrap inside Clip 1 with chaseControllers off does not chase CC 7.
+        f.session.transport().play(false);
+        f.render();
+        f.session.transport().loop(1000, 1200);
+        f.session.transport().locate(1000);
+        mark = f.instrument->count;
+        f.session.transport().play();
+        f.clock = 1000;
+        for (int b = 0; b < 8; ++b)
+            f.render();
+        check(countCtrl(f, mark, 7, 3) == 0,
+              "SC-08: chaseControllers off does not chase CC across loop wraps");
+        f.session.transport().loop(0, 0);
+
+        // Switching chaseControllers back on takes effect on the next Locate.
+        f.session.setChaseMidiControllers(true);
+        mark = f.instrument->count;
+        f.session.transport().locate(1500);
+        f.clock = 1500;
+        f.render();
+        check(findCtrl(f, mark, 7, 3, 0.8) == 1500,
+              "SC-08: re-enabling chaseControllers chases CC on the next Locate");
+
+        // Chase pitch bend OFF, controllers ON: pitch bend suppressed at 1000, CC 7 still chased,
+        // and pitch bend's authored point at 24000 still fires.
+        f.session.setChaseMidiPitchBend(false);
+        check(!f.session.chaseMidiPitchBend(), "SC-08: chaseMidiPitchBend reads off");
+        f.session.transport().play(false);
+        f.render();
+        mark = f.instrument->count;
+        f.session.transport().locate(1000);
+        f.session.transport().play();
+        f.clock = 1000;
+        while (f.clock < 23936)
+            f.render();
+        check(findCtrl(f, mark, 7, 3, 0.8) == 1000 && countCtrl(f, mark, kCtrlPitchBend, 3) == 0,
+              "SC-08: chasePitchBend off suppresses mid-clip pitch bend while keeping CC chase");
+        while (f.clock < 24128)
+            f.render();
+        check(findCtrl(f, mark, kCtrlPitchBend, 3, 0.25) == 24000,
+              "SC-08: chasePitchBend off still fires subsequent authored pitch bend points");
+
+        // Re-enabling chasePitchBend takes effect on the next Locate.
+        f.session.setChaseMidiPitchBend(true);
+        mark = f.instrument->count;
+        f.session.transport().locate(1500);
+        f.clock = 1500;
+        f.render();
+        check(findCtrl(f, mark, kCtrlPitchBend, 3, 0.75) == 1500,
+              "SC-08: re-enabling chasePitchBend chases pitch bend on the next Locate");
+    }
+
+    // Part 2: midi.chaseProgramChange
+    {
+        const auto ddl = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                         "docs/format/pending/midi-clip-program-1.33.sql";
+        std::ifstream sql(ddl);
+        const std::string migration{std::istreambuf_iterator<char>{sql}, {}};
+        if (migration.empty())
+            throw std::runtime_error("missing clip program migration");
+        Fixture f(48000, 64);
+        // Clip 1: [100, 24100) with Bank 1, Sub-Bank 17, Program 128; Clip 2: [48000, 72000) with Program 5.
+        f.clip(1, 0, quarter, quarter);
+        f.clip(2, 0, quarter, quarter);
+        f.store->db().exec("UPDATE clips SET pos_ticks=24024 WHERE id=1");
+        f.store->db().exec("UPDATE clips SET pos_ticks=" + std::to_string(2 * quarter) + " WHERE id=2");
+        f.store->db().exec(migration);
+        f.store->db().exec(
+            "INSERT INTO midi_clip_programs(clip_id,bank,sub_bank,program) VALUES(1,1,17,128),(2,NULL,NULL,5)");
+        f.load();
+
+        const auto countProg = [&](std::size_t from) {
+            int n = 0;
+            for (std::size_t i = from; i < f.instrument->count; ++i)
+                if (f.instrument->heard[i].e.type == EventType::ProgramChange)
+                    ++n;
+            return n;
+        };
+        const auto findProg = [&](std::size_t from, double expected) {
+            for (std::size_t i = from; i < f.instrument->count; ++i)
+                if (f.instrument->heard[i].e.type == EventType::ProgramChange &&
+                    std::abs(f.instrument->heard[i].e.value - expected) < 1e-6)
+                    return static_cast<std::int64_t>(f.instrument->heard[i].clock);
+            return std::int64_t{-1};
+        };
+
+        // Default on: starting mid-Clip 1 (sample 1000) chases Bank MSB, Bank LSB, Program 128 before chased note.
+        const auto allocBefore = allocations.load();
+        f.session.transport().play(false);
+        f.session.transport().locate(1000);
+        f.session.transport().play();
+        f.clock = 1000;
+        f.render();
+        check(allocations.load() == allocBefore, "SC-08: chasing program change allocates nothing in the callback");
+        const auto &heard = f.instrument->heard;
+        check(f.instrument->count >= 4 &&
+                  heard[0].clock == 1000 && heard[0].e.type == EventType::Controller &&
+                  heard[0].e.paramId == 0 && heard[0].e.value == 0.0 &&
+                  heard[1].clock == 1000 && heard[1].e.paramId == 32 &&
+                  std::abs(heard[1].e.value - 16.0 / 127.0) < 1e-6 &&
+                  heard[2].clock == 1000 && heard[2].e.type == EventType::ProgramChange &&
+                  heard[2].e.value == 1.0 &&
+                  heard[3].clock == 1000 && heard[3].e.type == EventType::NoteOn,
+              "SC-08: chaseProgramChange on chases bank MSB, LSB, and program before the chased note");
+
+        // Starting between Clip 1 and Clip 2 (sample 30000) chases Clip 1's active program.
+        auto mark = f.instrument->count;
+        f.session.transport().locate(30000);
+        f.clock = 30000;
+        f.render();
+        check(countProg(mark) == 1 && findProg(mark, 1.0) == 30000,
+              "SC-08: starting after Clip 1 and before Clip 2 chases Clip 1's program");
+
+        // Landing exactly on Clip 1's start (100) sends Program once (no chase duplicate).
+        f.session.transport().play(false);
+        f.render();
+        mark = f.instrument->count;
+        f.session.transport().locate(100);
+        f.session.transport().play();
+        f.clock = 100;
+        f.render();
+        check(countProg(mark) == 1,
+              "SC-08: landing on Clip 1's exact start sends its program once without duplicating");
+
+        // Landing exactly on Clip 2's start (48000) sends only Clip 2's Program 5 (not Clip 1's 128).
+        f.session.transport().play(false);
+        f.render();
+        mark = f.instrument->count;
+        f.session.transport().locate(48000);
+        f.session.transport().play();
+        f.clock = 48000;
+        f.render();
+        check(countProg(mark) == 1 && heard[mark].e.type == EventType::ProgramChange &&
+                  std::abs(heard[mark].e.value - 4.0 / 127.0) < 1e-6,
+              "SC-08: landing on Clip 2's exact start sends Clip 2's program without chasing Clip 1");
+
+        // With chaseProgramChange OFF: mid-Clip 1 and between clips send no program;
+        // reaching Clip 2's start at 48000 still sends Clip 2's Program 5.
+        f.session.setChaseMidiProgramChange(false);
+        check(!f.session.chaseMidiProgramChange(), "SC-08: chaseMidiProgramChange reads off");
+        f.session.transport().play(false);
+        f.render();
+        mark = f.instrument->count;
+        f.session.transport().locate(1000);
+        f.session.transport().play();
+        f.clock = 1000;
+        f.render();
+        check(countProg(mark) == 0,
+              "SC-08: chaseProgramChange off sends no program when starting mid-clip");
+        mark = f.instrument->count;
+        f.session.transport().locate(47968);
+        f.clock = 47968;
+        f.render();
+        check(countProg(mark) == 1 && findProg(mark, 4.0 / 127.0) == 48000,
+              "SC-08: chaseProgramChange off still sends a subsequent clip's program at its start");
+
+        // Re-enabling chaseProgramChange chases Clip 1's program on the next Locate.
+        f.session.setChaseMidiProgramChange(true);
+        mark = f.instrument->count;
+        f.session.transport().locate(1000);
+        f.clock = 1000;
+        f.render();
+        check(countProg(mark) == 1,
+              "SC-08: re-enabling chaseProgramChange chases program on the next Locate");
+    }
+}
 void chaseNotesSwitch(){
     const auto ons=[](const Fixture& f,std::size_t from){
         int n=0;
@@ -3843,7 +4122,7 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "pitch-bend") livePitchBendOwnership(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="chase-notes")chaseNotesSwitch();if(only=="all"||only=="loop-edit")loopEditKeepsHeldNotes();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
+    try{if(only=="all"||only=="split")twoPointSplits();if(only=="all"||only=="controllers")sessionControllers();if(only=="all"||only=="active")activeFlag();if(only=="all"||only=="markers")sourceMarkers();if(only=="all"||only=="placement")placement();if(only=="all"||only=="cleanup")cleanup();if(only=="all"||only=="musical")musical();if(only=="all"||only=="pending")pendingRelease();if(only=="all"||only=="concurrent")concurrentPublication();if(only=="all"||only=="capacity")capacity();if(only=="all"||only=="overflow")overflowRelease();if(only=="all"||only=="ns"){nanosecondEnd();trimSourcePrefix();}if(only=="all"||only=="maximum")maximumLocate();if(only=="all"||only=="entry")loopEntry();if(only=="all"||only=="chase-notes")chaseNotesSwitch();if(only=="all"||only=="chase-controls")chaseControlsPitchProgramSwitch();if(only=="all"||only=="loop-edit")loopEditKeepsHeldNotes();if(only=="all"||only=="held")heldNote();}catch(const std::exception& e){check(false,e.what());}
     try { if (only == "all" || only == "knot-clock") expressionKnotFollowsNoteClock(); }
     catch (const std::exception& e) { check(false,e.what()); }
     try { if (only == "all" || only == "session-slots") storedSessionSlots(); }

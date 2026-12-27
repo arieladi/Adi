@@ -3349,6 +3349,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 document_->setChaseMidiNotes(on);
         };
         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+        document_->setChaseMidiControllers(commands_->chaseMidiControllers());
+        document_->setChaseMidiPitchBend(commands_->chaseMidiPitchBend());
+        document_->setChaseMidiProgramChange(commands_->chaseMidiProgramChange());
         root->overrideLane = [this](std::int64_t lane) {
             const bool ok = document_->overrideAutomationLane(lane);
             if (!ok && root_)
@@ -5973,8 +5976,12 @@ class AdiApplication final : public juce::JUCEApplication,
                     if (root_ && root_->applyDelayCompensation)
                         root_->applyDelayCompensation(commands_->delayCompensation());
                     // The Tempo & MIDI page's Chase MIDI Notes row is the Options menu's switch (SC-232).
-                    if (document_)
+                    if (document_) {
                         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+                        document_->setChaseMidiControllers(commands_->chaseMidiControllers());
+                        document_->setChaseMidiPitchBend(commands_->chaseMidiPitchBend());
+                        document_->setChaseMidiProgramChange(commands_->chaseMidiProgramChange());
+                    }
                     if (document_)
                         document_->setAutomationArmed(commands_->automationArmed());
                     if (document_)
