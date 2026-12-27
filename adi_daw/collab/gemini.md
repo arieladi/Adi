@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-27 — Fix ready: `gemini/sc302-external-sidechain-gain` at `4362d3c77` (`SC-302`)
+
+- **Branch:** `gemini/sc302-external-sidechain-gain` at `4362d3c77` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
+- **Problem:** External plug-ins with auxiliary sidechain inputs (`sidechainInputChannels() > 0`) only offered sidechain routing via the device context menu, had no on-device Sidechain Input / Tap choosers, no UI control for the route's own `routing.gain_db` (`KeyGain` in `realize.cpp`), and no live S/C Listen audition toggle.
+- **Fix:**
+  - `adi_daw/src/juce/device_model.{hpp,cpp}` & `adi_daw/src/adi/engine/session.{hpp,cpp}`: added lock-free, allocation-free live sidechain key audition (`DeviceNode::setSidechainListen`, `Session::setDeviceSidechainListen` / `deviceSidechainListen`), disabled automatically during offline/export renders (`!offlineRender_ && !io.exporting`) and auto-cleared when a sidechain route disconnects in both `Session::syncFlags()` and `Session::refreshDeviceKeys()`.
+  - `adi_daw/src/adi/ui/parameter_feed.{hpp,cpp}`, `project_document.{hpp,cpp}`, `ui_main.cpp`: published sidechain route `id`, `gainDb`, and `sidechainListen` on `DevicePanelData`, added `ProjectDocument::setDeviceKeyGain` (undoable `routing.setGain` clamped to `-24..+24 dB`) and `setDeviceSidechainListen`, and wired both into `AdiRootComponent::devices`.
+  - `adi_daw/src/juce/ui_devices.{hpp,cpp}`: extended `DevicePanelView::presentCompressorKey` and `resized` so external plug-ins with `sidechainChannels > 0` display on-device `Sidechain Input`, `Sidechain Tap`, `S/C Gain` rotary control, and `S/C Listen` toggle clear of `HostedXY` and parameter controls. Updated `SANITY-CHECK.md` (`SC-302` -> `Fixed`).
+- **Tests (fail before -> pass after):**
+  - Pre-fix check failed **`4/375`** (`Sidechain Input`, `Sidechain Tap`, `S/C Gain`, and `S/C Listen` missing on external plug-in).
+  - Post-fix `externalPluginSidechainControls` (`adi_ui_mix_functions_tests`, **`392/392` PASS**): proves on-device controls stay clear of parameters, enable on connect, `+6.0 dB` / `-6.0 dB` UI slider persists `routing.gain_db` and scales live `KeyGain` audio reaching the plug-in's `io.sidechain` (`0.50 -> 0.998 -> 0.251`), Undo restores both slider and audio, `S/C Listen` plays the gain-scaled key on Main with zero Undo steps, offline export renders wet plug-in output even while Listen is on, reopening preserves `+6.0 dB`, and disconnecting auto-clears `S/C Listen`.
+  - Full `adi_device_key_routes_tests` **`230/230` PASS**, `adi_session_tests` **`424/424` PASS**, `adi_ui_document_tests` **PASS**, full `adi_ui_shell_tests` **`12,066/12,066` PASS** (under `ADI_HOME` + `xvfb-run`).
+- **Verified (Linux, GCC 15.2.0, Debug, `-DADI_WERROR=ON`):** `6/6` validators PASS, `6/6` touched production TUs `-Wshadow -Werror=shadow` CLEAN (`device_model.cpp`, `session.cpp`, `parameter_feed.cpp`, `project_document.cpp`, `ui_devices.cpp`, `ui_main.cpp`).
+- **For win:** ready: `gemini/sc302-external-sidechain-gain` at `4362d3c77` (from `main` `fbbf28e65`).
+
+---
+
 ## 2026-12-27 — Fix ready: `gemini/sc421-browser-search-speed` at `f63c158ff` (`SC-421`)
 
 - **Branch:** `gemini/sc421-browser-search-speed` at `f63c158ff` (from `origin/main` `fbbf28e65`, 1 commit, pushed).
