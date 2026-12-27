@@ -31631,6 +31631,54 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 panel.showEnvelopes(false);
                 return;
             }
+            // SC-217: draw in sixteenths on the Beats clip. Selecting a dot near its edge
+            // must neither move the offset nor insert an extra edit ahead of Undo.
+            const auto offsetEdits = [&] {
+                check(editor.choose(clip_mod::Offset), "SC-217: choose Sample Offset");
+                const auto offsets = [&] { return clip_mod::read(db, id)[id][clip_mod::Offset].points; };
+                const auto seq = [&] { return OpJournal(document->store()).headSeq(); };
+                const auto plot = editor.plotArea().toFloat();
+                const auto start = plot.getRelativePoint(.25f, .25f);
+                const auto finish = plot.getRelativePoint(.75f, .75f);
+                const auto gesture = [&](juce::Point<float> from, juce::Point<float> to) {
+                    editor.mouseDown(pressAt(editor, from, juce::ModifierKeys::leftButtonModifier));
+                    editor.mouseDrag(dragAt(editor, from, to, juce::ModifierKeys::leftButtonModifier));
+                    editor.mouseUp(dragAt(editor, from, to));
+                    root.frame();
+                };
+                gesture(start, start);
+                const auto original = offsets();
+                check(original.size() == 1 && original.front().time == textproj::kPPQ &&
+                          std::abs(original.front().value - 4.) < .001,
+                      "SC-217: a high click at beat two advances four sixteenths");
+                if (original.size() != 1)
+                    return;
+                const auto unchanged = [&] {
+                    const auto saved = offsets();
+                    return saved.size() == 1 && saved.front().time == original.front().time &&
+                           saved.front().point_id == original.front().point_id && saved.front().value == original.front().value;
+                };
+                const auto head = seq();
+                gesture(start.translated(2.f, 0.f), start.translated(2.f, 1.f));
+                check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
+                      "SC-217: selecting Sample Offset with a one pixel slip keeps the time, value and Undo history");
+                if (seq() != head) {
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                }
+                gesture(start, finish);
+                const auto moved = offsets();
+                check(moved.size() == 1 && moved.front().point_id == original.front().point_id &&
+                          moved.front().time == 3 * textproj::kPPQ && std::abs(moved.front().value + 4.) < .001,
+                      "SC-217: dragging the same point to beat four shifts it back four sixteenths");
+                check(root.command(AppCommands::Undo) && unchanged(), "SC-217: undo the offset drag in one step");
+                root.frame();
+                check(root.command(AppCommands::Undo) && offsets().empty() && knot().points.size() == 1,
+                      "SC-217: undo offset drawing without removing the Gain envelope");
+                root.frame();
+                check(editor.choose(clip_mod::Gain), "SC-217: return to Gain");
+            };
+            offsetEdits();
             check(editor.toggleLink() && editor.toggleLoop(), "SC-217: unlink and enable the envelope loop");
             root.frame();
             check(!knot().linked && knot().loop, "SC-217: the envelope has its own loop");
