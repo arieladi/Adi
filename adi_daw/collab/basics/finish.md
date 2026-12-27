@@ -2392,3 +2392,8 @@ For win: codex/sc219-selected-clips-ram at 6f5bf6cfa is ready
 ## Remove the selected tuning · checker · 27 December 2026
 
 CLAIMED SC-241, checker, 2026-12-27 · follow-up after #1004 for the loaded Tuning section only. Live 12 chapter 15 allows Delete on the selected tuning. Plan about 35 test and 55 product lines for browserTunings, preserving other keys and notes, Undo and the Browser Delete guard elsewhere. No change to tuning file support or the format.
+
+## Rack chain colours · Codex Pro inspector · 2026-12-27
+
+SC-308 · browserDevices in adi_ui_shell_tests. Clicking the current rack chain colour a second time now keeps Undo on the original colour edit. No change to the staged format or palette. Planned 2 source and 12 test lines, final +1/−1 source and +17 tests. One check failed at 9bbed6f16, then all 206 passed. Both focused runs printed a debug allocation dump on exit.
+For win: codex/sc308-chain-colour at 5f3b444e4 is ready against #1014. Warnings as errors, six validators, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. Of 395 core suites, 394 passed and the optional external loudness comparison skipped.
