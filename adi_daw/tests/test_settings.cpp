@@ -1584,6 +1584,23 @@ void testAnalysisCacheSettings() {
           "a saved folder preference takes effect at next startup while current cache paths remain valid");
 }
 
+
+void testDefaultTimeSignatureValidation() {
+    section("SC-08: music.defaultTimeSignature validation");
+    adi::test::TempDirectory temp("settings", "default_time_sig");
+    AppSettings settings(appdata::App::Daw, temp.path() / "settings.json");
+    std::string why;
+    for (const char *valid : {"4/4", "3/4", "7/8", "12/8", "5/16", "6/2", "2/1", " 7 / 8 "}) {
+        check(settings.set("music.defaultTimeSignature", valid, {}, why),
+              std::string("SC-08: accepts valid time signature ") + valid);
+    }
+    for (const char *invalid : {"", "abc", "0/4", "4/0", "4/3", "100/4", "4", "4/4/4", "-3/4"}) {
+        why.clear();
+        check(!settings.set("music.defaultTimeSignature", invalid, {}, why) && !why.empty(),
+              std::string("SC-08: refuses invalid time signature ") + invalid);
+    }
+}
+
 int runAll() {
     std::printf("adi_settings_tests -- ADR-0125, ADR-0127 d5, ADR-0145, ADR-0152, ADR-0203, ADR-0214, ADR-0232\n\n");
     testRegistry();
@@ -1613,6 +1630,7 @@ int runAll() {
     testBundlePublication();
     testBundleSchemas();
     testAnalysisCacheSettings();
+    testDefaultTimeSignatureValidation();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

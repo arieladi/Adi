@@ -211,6 +211,19 @@ void testCompensatedInputClock() {
     const auto next = e.block(1024, 1024);
     check(next.size() == 1 && next[0].frame == 648 && next[0].value == 0.2,
           "the next callback chases at the receiving device's own wrap");
+
+    // SC-685: when Loop turns off just after the playhead wraps, a delayed device's automation
+    // block still splits at the prior loop end rather than running past it.
+    Emitter off(laneModel({{0, 0.2, 0}, {500, 0.8, 0}}, 48000.0), 48000.0);
+    off.transport.loop(0, 1536);
+    off.transport.locate(1400);
+    const auto beforeOff = off.block(512, 1024);
+    check(beforeOff.size() == 2 && beforeOff[1].value == 0.8,
+          "SC-685: delayed automation advances past 500 before Loop turns off");
+    off.transport.editLoop(0, 1536, false);
+    const auto afterOff = off.block(1024, 1024);
+    check(afterOff.size() == 1 && afterOff[0].frame == 648 && afterOff[0].value == 0.2,
+          "SC-685: turning Loop off just after a wrap still splits delayed device automation at the prior loop end");
 }
 
 void testFullListAndAudit() {

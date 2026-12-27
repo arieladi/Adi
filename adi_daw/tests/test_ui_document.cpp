@@ -388,6 +388,213 @@ void historyCompactsBetweenEdits(const std::filesystem::path &path) {
               document->ops().undo().ok,
           "SC-171: the compacted history still takes edits and undoes them");
 }
+
+// SC-170: never VACUUM while the song is playing, recording, or during a quiet tick;
+// reclaim freed pages on song close when >= 25% of the file and >= 4 MiB are free.
+void historyFileCompactionRespectsTransportAndClose(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-170 doc: open a project");
+    if (!doc) return;
+    doc->store().db().exec(
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(91,'vst3','sc170.sampler','Sampler','instrument');"
+        "INSERT INTO device_chains(id,track_id) VALUES(91,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(91,91,0,91,'Sampler')");
+    const auto addPresets = [&](int startIndex, int count) {
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 25000000;
+        check(History(doc->store()).setUndoRetentionPolicy(generous).ok, "SC-170 doc: generous cap");
+        for (int i = 0; i < count; ++i) {
+            std::vector<std::uint8_t> bytes(512 * 1024);
+            std::uint64_t x = static_cast<std::uint64_t>(startIndex + i + 1) * std::uint64_t{0x9e3779b97f4a7c15ULL};
+            for (std::size_t off = 0; off < bytes.size(); off += 8) {
+                x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+                const std::uint64_t v = x * std::uint64_t{0x2545f4914f6cdd1dULL};
+                std::memcpy(bytes.data() + off, &v, 8);
+            }
+            const auto hash = media::blake3Bytes(std::span<const std::byte>(
+                reinterpret_cast<const std::byte *>(bytes.data()), bytes.size()));
+            check(static_cast<bool>(hash), "SC-170 doc: hash blob");
+            SQLite::Statement ins(doc->store().db(),
+                                  "INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+            ins.bind(1, hash.hex);
+            ins.bind(2, bytes.data(), static_cast<int>(bytes.size()));
+            ins.bind(3, static_cast<std::int64_t>(bytes.size()));
+            ins.exec();
+            OpRequest op;
+            op.opType = "device.loadState";
+            op.payload = {{"dev", 91}, {"role", "chunk"}, {"hash", hash.hex}, {"hint", "preset"}};
+            check(doc->ops().submit(op).ok, "SC-170 doc: commit preset");
+        }
+        (void)doc->store().db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    };
+
+    int vacuums = 0;
+    sqlite3_trace_v2(
+        doc->store().db().getHandle(), SQLITE_TRACE_STMT,
+        [](unsigned, void *ctx, void *, void *x) -> int {
+            if (x && std::strcmp(static_cast<const char *>(x), "VACUUM") == 0)
+                ++(*static_cast<int *>(ctx));
+            return 0;
+        },
+        &vacuums);
+
+    doc->prepare(48000.0, 64);
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+
+    // 1. Playing: lowering the undo cap trims rows but never VACUUMs.
+    addPresets(0, 18);
+    const auto sizeBeforePlay = std::filesystem::file_size(path);
+    check(sizeBeforePlay > 8000000, "SC-170 doc: song grew past 8 MB before play");
+    doc->mailbox().post(ui::TransportMailbox::Command::Play);
+    doc->process(io);
+    check(doc->mailbox().playing(), "SC-170 doc: transport is playing");
+    UndoRetentionPolicy tight;
+    tight.maxBytes = 200000;
+    const auto playCap = History(doc->store()).setUndoRetentionPolicy(tight);
+    const auto blobsAfterPlay = doc->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+    check(playCap.ok && blobsAfterPlay <= 5 && vacuums == 0,
+          (std::string("SC-170 doc: setUndoRetentionPolicy while playing prunes rows with 0 VACUUMs (vacuums=") +
+              std::to_string(vacuums) + ")").c_str());
+    doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+    doc->process(io);
+    check(!doc->mailbox().playing(), "SC-170 doc: transport stopped");
+
+    // 2. Recording: lowering the undo cap trims rows but never VACUUMs.
+    addPresets(100, 18);
+    vacuums = 0;
+    doc->setAutomationArmed(true);
+    check(doc->startRecording(0, 0, false) && doc->recording(), "SC-170 doc: recording started");
+    const auto recCap = History(doc->store()).setUndoRetentionPolicy(tight);
+    const auto blobsAfterRec = doc->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+    check(recCap.ok && blobsAfterRec <= 5 && vacuums == 0,
+          (std::string("SC-170 doc: setUndoRetentionPolicy while recording prunes rows with 0 VACUUMs (vacuums=") +
+              std::to_string(vacuums) + ")").c_str());
+    doc->stopRecording();
+    for (int i = 0; i < 10 && (doc->recording() || doc->landingTake()); ++i) {
+        doc->process(io);
+        doc->tick(1000 + i * 50);
+    }
+
+    // 3. Quiet tick compaction never VACUUMs.
+    doc->tick(10'000);
+    doc->tick(10'000 + ui::ProjectDocument::kHistoryCompactionQuietMs);
+    check(vacuums == 0,
+          (std::string("SC-170 doc: quiet tick compaction never runs VACUUM (vacuums=") + std::to_string(vacuums) + ")").c_str());
+
+    // 4. Closing the document compacts the >= 25% & >= 4 MiB freed pages cleanly.
+    const auto sizeBeforeClose = std::filesystem::file_size(path);
+    doc.reset();
+    const auto sizeAfterClose = std::filesystem::file_size(path);
+    StoreError openErr{};
+    auto reopened = Store::open(path, openErr);
+    const auto freelist = reopened ? reopened->db().execAndGet("PRAGMA freelist_count").getInt64() : -1;
+    check(reopened != nullptr && sizeAfterClose < sizeBeforeClose / 2 && freelist == 0 &&
+              reopened->db().execAndGet("PRAGMA integrity_check").getString() == "ok",
+          (std::string("SC-170 doc: closing the song compacts freed pages cleanly (before=") +
+              std::to_string(sizeBeforeClose) + ", after=" + std::to_string(sizeAfterClose) +
+              ", freelist=" + std::to_string(freelist) + ")").c_str());
+}
+
+// SC-358: Phase Nudge Down / Up temporarily slows or speeds playback without modifying
+// the song's authored tempo_map or Undo history, and returns cleanly on release or Stop.
+void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-358 doc: open project");
+    if (!doc) return;
+    doc->prepare(48000.0, 64);
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+
+    const auto authoredBpm = [&] {
+        return doc->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+    };
+    const auto undoBefore = History(doc->store()).head();
+
+    // Stopped: nudge does nothing.
+    check(!doc->setPhaseNudge(-1) && !doc->setPhaseNudge(1) && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: phase nudge does nothing while stopped");
+
+    // Playing at 120 BPM: measure normal tick advance over 40 blocks.
+    doc->mailbox().post(ui::TransportMailbox::Command::Play);
+    doc->process(io);
+    check(doc->mailbox().playing(), "SC-358 doc: playback started");
+    const auto tick0 = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto tickNormalEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto normalDelta = tickNormalEnd - tick0;
+    check(normalDelta > 0, "SC-358 doc: normal playback advances musical ticks");
+
+    // Nudge Down (-4% -> 115.2 BPM): slows tick advance without altering tempo_map or Undo.
+    check(doc->setPhaseNudge(-1) && doc->phaseNudge() == -1, "SC-358 doc: engage Phase Nudge Down");
+    const auto downBpm = doc->session().beginRender().externalTempoBpm();
+    check(downBpm.has_value() && std::abs(*downBpm - 115.2) < 1e-6,
+          "SC-358 doc: Phase Nudge Down runs playback at 115.2 BPM");
+    const auto downStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto downEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto downDelta = downEnd - downStart;
+    check(downDelta > 0 && downDelta < normalDelta,
+          "SC-358 doc: Phase Nudge Down advances fewer musical ticks over 40 blocks than 120 BPM");
+    check(std::abs(authoredBpm() - 120.0) < 1e-6 && History(doc->store()).head() == undoBefore,
+          "SC-358 doc: Phase Nudge Down leaves tempo_map at 120 BPM with zero Undo steps");
+
+    // Release back to authored tempo (120 BPM) while still playing.
+    check(doc->setPhaseNudge(0) && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: releasing Phase Nudge restores authored tempo while playing");
+    const auto resumeStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto resumeEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto resumeDelta = resumeEnd - resumeStart;
+    check(std::abs(resumeDelta - normalDelta) <= 10,
+          "SC-358 doc: after release playback resumes advancing at 120 BPM");
+
+    // Nudge Up (+4% -> 124.8 BPM): speeds tick advance.
+    check(doc->setPhaseNudge(1) && doc->phaseNudge() == 1, "SC-358 doc: engage Phase Nudge Up");
+    const auto upBpm = doc->session().beginRender().externalTempoBpm();
+    check(upBpm.has_value() && std::abs(*upBpm - 124.8) < 1e-6,
+          "SC-358 doc: Phase Nudge Up runs playback at 124.8 BPM");
+    const auto upStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto upEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto upDelta = upEnd - upStart;
+    check(upDelta > normalDelta,
+          "SC-358 doc: Phase Nudge Up advances more musical ticks over 40 blocks than 120 BPM");
+
+    // Stopping clears any active nudge and resets performed tempo on tick().
+    doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+    doc->process(io);
+    doc->tick(1000);
+    check(!doc->mailbox().playing() && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: Stop + tick clears active nudge and restores pure authored timing");
+
+    // Recording: phase nudge is refused while recording.
+    doc->setAutomationArmed(true);
+    check(doc->startRecording(0, 0, false) && doc->recording(), "SC-358 doc: start recording");
+    check(!doc->setPhaseNudge(1) && doc->phaseNudge() == 0,
+          "SC-358 doc: phase nudge is refused while recording");
+    doc->stopRecording();
+    for (int i = 0; i < 10 && (doc->recording() || doc->landingTake()); ++i) {
+        doc->process(io);
+        doc->tick(2000 + i * 50);
+    }
+    check(std::abs(authoredBpm() - 120.0) < 1e-6 && History(doc->store()).head() == undoBefore,
+          "SC-358 doc: authored tempo_map and Undo history remain untouched after all nudges");
+}
+
 void keptRedoReload(const std::filesystem::path &path) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
@@ -11193,6 +11400,86 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
             check(false, "SC-684: play the unfrozen track");
         }
         check(stopFrozen(), "stop the unfrozen track");
+        // SC-684 (Undo History multi-step jumps while playing): jumping to a step, opening state,
+        // or snapshot that crosses a freeze change is refused with "Stop playback first." before
+        // modifying the project; jumping across non-frozen edits while playing still succeeds.
+        {
+            const auto beforeFreezeSnap = doc->takeSnapshot("Before Freeze", 1000, 0);
+            const auto unfrozenTxn = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+            check(beforeFreezeSnap.ok && unfrozenTxn != 0 && doc->ops().redo().ok && doc->synchronise() && stillFrozen(),
+                  "SC-684 jump: capture pre-freeze snapshot and re-apply freeze while stopped");
+            OpRequest editA;
+            editA.opType = "mixer.setVolume";
+            editA.payload = {{"id", 2}, {"db", -4.0}};
+            editA.label = "Volume A";
+            OpRequest editB;
+            editB.opType = "track.rename";
+            editB.payload = {{"id", 2}, {"name", "Frozen Lead"}};
+            editB.label = "Rename B";
+            check(doc->ops().submit(editA).ok && doc->synchronise(), "SC-684 jump: commit edit A over freeze");
+            const auto afterAHead = OpJournal(doc->store()).headSeq();
+            check(doc->ops().submit(editB).ok && doc->synchronise(), "SC-684 jump: commit edit B over freeze");
+            const auto afterBHead = OpJournal(doc->store()).headSeq();
+            const auto afterFreezeSnap = doc->takeSnapshot("After Freeze", 2000, 0);
+            check(afterFreezeSnap.ok, "SC-684 jump: capture post-freeze snapshot");
+            if (playFrozen()) {
+                // Positive: jumping back across non-frozen edit B -> afterAHead while playing still succeeds.
+                const auto safeBack = doc->ops().restoreHistoryHead(afterAHead, 3000);
+                check(safeBack.ok && doc->synchronise() && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterAHead,
+                      "SC-684 jump: Undo History step jump across non-frozen edits succeeds while playing");
+                // Re-jump forward to afterBHead (also non-frozen).
+                const auto safeFwd = doc->ops().restoreHistoryHead(afterBHead, 3100);
+                check(safeFwd.ok && doc->synchronise() && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead,
+                      "SC-684 jump: Undo History forward jump across non-frozen edits succeeds while playing");
+                // Negative 1: restoreHistoryHead back across the freeze -> refused before writing.
+                const auto backStep = doc->ops().restoreHistoryHead(unfrozenHead, 3200);
+                check(!backStep.ok && backStep.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restoreHistoryHead across freeze while playing is refused before writing");
+                // Negative 2: restore(txnId) back across the freeze -> refused with zero partial undo.
+                const auto backTxn = doc->ops().restore(unfrozenTxn);
+                check(!backTxn.ok && backTxn.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restore(txnId) across freeze while playing is refused without partial undo");
+                // Negative 3: restoreHistoryHead(std::nullopt) (opening/origin) across freeze -> refused.
+                const auto toOrigin = doc->ops().restoreHistoryHead(std::nullopt, 3300);
+                check(!toOrigin.ok && toOrigin.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restoreHistoryHead(origin) across freeze while playing is refused");
+                // Negative 4: revertSnapshot to pre-freeze snapshot -> refused before writing.
+                const auto toPreSnap = doc->ops().revertSnapshot(beforeFreezeSnap.id, 3400);
+                check(!toPreSnap.ok && toPreSnap.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: revertSnapshot across freeze while playing is refused before writing");
+            } else {
+                check(false, "SC-684 jump: play frozen track for multi-step jump checks");
+            }
+            check(stopFrozen(), "SC-684 jump: stop before reverting to pre-freeze state");
+            // Stopped: jumping to pre-freeze snapshot succeeds cleanly.
+            const auto stoppedPre = doc->ops().revertSnapshot(beforeFreezeSnap.id, 3500);
+            check(stoppedPre.ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
+                  "SC-684 jump: after Stop, revertSnapshot restores pre-freeze state");
+            // Negative 5: playing while unfrozen, forward jump/snapshot across freeze -> refused.
+            if (playFrozen()) {
+                const auto headBefore = OpJournal(doc->store()).headSeq();
+                const auto fwdHead = doc->ops().restoreHistoryHead(afterBHead, 3600);
+                const auto fwdSnap = doc->ops().revertSnapshot(afterFreezeSnap.id, 3700);
+                check(!fwdHead.ok && fwdHead.error == "Stop playback first." &&
+                          !fwdSnap.ok && fwdSnap.error == "Stop playback first." &&
+                          !doc->view().current()->findTrack(2)->frozen &&
+                          OpJournal(doc->store()).headSeq() == headBefore && doc->synchronise(),
+                      "SC-684 jump: forward restoreHistoryHead and revertSnapshot across freeze while playing are refused");
+            } else {
+                check(false, "SC-684 jump: play unfrozen track for forward jump checks");
+            }
+            check(stopFrozen(), "SC-684 jump: stop after forward jump checks");
+            // Leave history back at unfrozenHead so the rest of trackRenderLifecycle runs unchanged.
+            check(doc->ops().restoreHistoryHead(unfrozenHead, 3800).ok && doc->synchronise() &&
+                      !doc->view().current()->findTrack(2)->frozen,
+                  "SC-684 jump: restore unfrozenHead for remaining lifecycle checks");
+        }
         auto arm = OpRequest{};
         arm.opType = "session.setTrackArm";
         arm.payload = {{"id", 2}, {"armed", true}};
@@ -13105,6 +13392,18 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--sc170-compaction-only") {
+        test::TempDirectory dir("ui_document", "sc170-compaction");
+        historyFileCompactionRespectsTransportAndClose(dir.path() / "sc170.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--phase-nudge-only") {
+        test::TempDirectory dir("ui_document", "phase-nudge");
+        phaseNudgeDuringPlayback(dir.path() / "phase-nudge.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--swap-zone-only") {
         test::TempDirectory dir("ui_document", "swap-zone");
         hotSwapLiveState(dir.path());
@@ -14598,6 +14897,8 @@ int main(int argc, char **argv) {
     capturedPluginState(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
     historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
+    historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
+    phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());

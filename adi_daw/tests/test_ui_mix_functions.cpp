@@ -5,6 +5,7 @@
 #include "../src/juce/ui_look.hpp"
 #include "../src/juce/ui_stack_picker.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/progress_labels.hpp"
 #include "temp_directory.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/mix_function_host.hpp"
@@ -12,6 +13,7 @@
 #include "adi/gesture_presentation.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include "ui_fake_peer.hpp"
+#include "ui_test_hygiene.hpp"
 #include "ui_picture_compare.hpp"
 #include <algorithm>
 #include <array>
@@ -2466,6 +2468,215 @@ void compressorKeyFollowsSong(AppCommands &commands, const std::filesystem::path
     peer.removeChildComponent(&root);
     peer.removeFromDesktop();
 }
+
+#if ADI_WITH_PD
+void multibandKeyFollowsSong(AppCommands &commands, const std::filesystem::path &directory) {
+    StoreError status{};
+    const auto path = directory / "multiband-key.adi";
+    auto store = Store::createEmpty(path, status);
+    check(bool(store), "SC-293: multiband key fixture opens");
+    if (!store) return;
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','# Audio',1),"
+                     "(3,'audio','Bass',2),(4,'audio','First',0);"
+                     "INSERT INTO device_chains(id,track_id,name) VALUES(3,3,'Devices');"
+                     "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','org.adidaw.builtin.multiband-dynamics','Multiband Dynamics');"
+                     "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(30,3,0,'Multiband Dynamics',77);");
+    store.reset();
+    std::string error;
+    auto document = ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    check(bool(document), "SC-293: multiband key document opens");
+    if (!document) return;
+    document->tick(0);
+    auto *instance = document->session().instanceFor(30);
+    check(instance && instance->sidechainInputChannels() == 2 &&
+              instance->setParam("35", device::ParamValue::fromNormalized(1.)),
+          "SC-293: real Multiband Dynamics advertises stereo sidechain and enables S/C On");
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "multiband-key");
+    root.setSize(1200, 800);
+    UiPeerRoot peer;
+    peer.setSize(1200, 800);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    peer.addAndMakeVisible(root);
+    auto &strip = root.devices;
+    strip.setVisible(true);
+    strip.publication = [&] { return document->parameterFeed().current(); };
+    strip.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+    strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+        return document->deviceTargetCurrent(id, token, stamp);
+    };
+    strip.keyChoices = [&](const DevicePanelData &target) { return document->deviceKeyChoices(target); };
+    strip.setKey = [&](const DevicePanelData &target, const DeviceKeyChoice &choice) {
+        return document->setDeviceKeyChoice(target, choice);
+    };
+    std::int64_t now = 0;
+    const auto shows = [&](const char *source) {
+        document->tick(now += 20);
+        strip.frame(3);
+        std::string from;
+        bool enabled = false;
+        for (const auto &panel : strip.panels)
+            for (auto *child : panel->getChildren())
+                if (auto *button = dynamic_cast<juce::Button *>(child); button && button->getTitle() == "Sidechain Input") {
+                    from = button->getButtonText().toStdString();
+                    enabled = button->isEnabled();
+                }
+        return enabled && from == source;
+    };
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return document->ops().submit(std::move(request)).ok && document->synchronise();
+    };
+    check(shows("Audio From"), "SC-293: Multiband Dynamics on-device chooser starts at Audio From");
+    const auto target = document->parameterFeed().current()->front();
+    check(document->setDeviceKey(target, 2, "post_fx") && shows("2 Audio"),
+          "SC-293: Multiband Dynamics on-device chooser displays the chosen key source");
+    check(edit("track.delete", {{"id", 4}}) && shows("1 Audio"),
+          "SC-293: Multiband Dynamics chooser follows track renumbering");
+    check(edit("track.rename", {{"id", 2}, {"name", "Kick"}}) && shows("Kick"),
+          "SC-293: Multiband Dynamics chooser follows track rename");
+    check(edit("track.delete", {{"id", 2}}) && shows("Audio From"),
+          "SC-293: deleting the key source clears Multiband Dynamics chooser");
+    check(document->ops().undo().ok && document->synchronise() && shows("Kick"),
+          "SC-293: Undo restores the key source on Multiband Dynamics chooser");
+    check(document->ops().redo().ok && document->synchronise() && shows("Audio From"),
+          "SC-293: Redo clears the key source on Multiband Dynamics chooser");
+    peer.removeChildComponent(&root);
+    peer.removeFromDesktop();
+}
+void glueAndGateKeyFollowsSong(AppCommands &commands, const std::filesystem::path &directory) {
+    for (const auto &[uid, label] : std::array<std::pair<const char *, const char *>, 2>{{
+             {"org.adidaw.builtin.glue-compressor", "Glue Compressor"},
+             {"org.adidaw.builtin.gate", "Gate"}}}) {
+        StoreError status{};
+        const auto path = directory / (std::string(label) + "-key.adi");
+        auto store = Store::createEmpty(path, status);
+        check(bool(store), "SC-302: dynamics key fixture opens");
+        if (!store) continue;
+        store->db().exec(
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','Kick',1),(3,'audio','Bass',2);"
+            "INSERT INTO device_chains(id,track_id,name) VALUES(3,3,'Devices');"
+            "INSERT INTO plugin_refs(id,format,uid,name) VALUES(77,'internal','" + std::string(uid) + "','" + std::string(label) + "');"
+            "INSERT INTO devices(id,chain_id,ord,name,plugin_ref_id) VALUES(30,3,0,'" + std::string(label) + "',77);");
+        store.reset();
+        std::string error;
+        auto document = ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+        check(bool(document), "SC-302: dynamics key document opens");
+        if (!document) continue;
+        document->tick(0);
+        auto *instance = document->session().instanceFor(30);
+        check(instance && instance->sidechainInputChannels() == 2 &&
+                  instance->setParam("9", device::ParamValue::fromNormalized(1.)),
+              "SC-302: real Glue Compressor / Gate advertises stereo sidechain and enables Sidechain");
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "dynamics-key");
+        root.setSize(1200, 800);
+        UiPeerRoot peer;
+        peer.setSize(1200, 800);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        peer.addAndMakeVisible(root);
+        auto &strip = root.devices;
+        strip.setVisible(true);
+        strip.publication = [&] { return document->parameterFeed().current(); };
+        strip.parameterDemand = [&](const void *owner, const auto &ids) { document->setParameterDemand(owner, ids); };
+        strip.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
+            return document->deviceTargetCurrent(id, token, stamp);
+        };
+        strip.keyChoices = [&](const DevicePanelData &target) { return document->deviceKeyChoices(target); };
+        strip.setKey = [&](const DevicePanelData &target, const DeviceKeyChoice &choice) {
+            return document->setDeviceKeyChoice(target, choice);
+        };
+        std::int64_t now = 0;
+        const auto shows = [&](const char *source, const char *tap) {
+            document->tick(now += 20);
+            strip.frame(3);
+            std::string from, point;
+            for (const auto &panel : strip.panels)
+                for (auto *child : panel->getChildren())
+                    if (auto *button = dynamic_cast<juce::TextButton *>(child)) {
+                        if (button->getTitle() == "Sidechain Input") from = button->getButtonText().toStdString();
+                        if (button->getTitle() == "Sidechain Tap") point = button->getButtonText().toStdString();
+                    }
+            return from == source && point == tap;
+        };
+        check(shows("Audio From", "Post Mixer"), "SC-302: on-device chooser starts at Audio From / Post Mixer");
+        const auto target = document->parameterFeed().current()->front();
+        check(document->setDeviceKey(target, 2, "post_fx") && shows("Kick", "Post FX"),
+              "SC-302: on-device chooser displays chosen source and tap on Glue Compressor / Gate");
+        peer.removeChildComponent(&root);
+        peer.removeFromDesktop();
+    }
+}
+#endif
+
+void cleanClipViewAndProgressLabels(AppCommands &commands, const std::filesystem::path &directory) {
+    StoreError status{};
+    const auto path = directory / "sc472-labels.adi";
+    auto store = Store::createEmpty(path, status);
+    check(bool(store), "SC-472: clip label fixture opens");
+    if (!store) return;
+    store->db().exec(
+        "INSERT INTO project(id,name) VALUES(1,'SC472');"
+        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'master','Main',9),(2,'audio','Audio',0);"
+        "INSERT INTO media_files(id,hash_blake3,orig_name,rel_path,sample_rate,channels,frames,format) "
+        "VALUES(1,'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef','a.wav','a.wav',48000,2,96000,'wav');"
+        "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(10,2,'audio','Beat',0,15360);"
+        "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(10,1,0,96000);");
+    store.reset();
+    std::string error;
+    auto document = ProjectDocument::open(path, false, {}, error);
+    check(bool(document), "SC-472: clip label document opens");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "sc472");
+    root.setSize(1200, 800);
+    root.selectClip(10);
+    root.clipView.setBounds(0, 0, 1200, 320);
+    root.clipView.setVisible(true);
+    root.frame();
+    check(!root.clipView.sourceTempoFactorBox(true).isEmpty(),
+          "SC-472: audio clip view lays out the x2 source-tempo button");
+    juce::Image canvas(juce::Image::ARGB, 1200, 320, true);
+    juce::Graphics g(canvas);
+    adi::uitest::AssertionWatch watch;
+    root.clipView.paintEntireComponent(g, true);
+    check(watch.count() == 0,
+          ("SC-472: painting ClipViewPanel with source tempo x2 triggers no UTF-8/ASCII assertion (" +
+           watch.last().toStdString() + ")").c_str());
+    const auto isCleanAsciiStage = [&](const std::string &label) {
+        if (label.size() < 4 || label.compare(label.size() - 3, 3, "...") != 0)
+            return false;
+        for (const char raw : label) {
+            const auto ch = static_cast<unsigned char>(raw);
+            if (ch < 0x20 || ch > 0x7E)
+                return false;
+        }
+        if (false)
+                return false;
+        adi::uitest::AssertionWatch labelWatch;
+        const juce::String direct(label.c_str());
+        const juce::String utf8 = juce::String::fromUTF8(label.c_str());
+        return labelWatch.count() == 0 && direct == utf8 && direct.toStdString() == label;
+    };
+    check(isCleanAsciiStage(openReadingProjectLabel()) &&
+              openReadingProjectLabel() == "Reading the project..." &&
+              isCleanAsciiStage(openLoadingDevicesLabel(2, 5)) &&
+              openLoadingDevicesLabel(2, 5) == "Loading devices 2 of 5..." &&
+              isCleanAsciiStage(openBuildingGraphLabel()) &&
+              openBuildingGraphLabel() == "Building the playback graph...",
+          "SC-472: all three project-opening stage labels are clean ASCII without mojibake");
+    check(isCleanAsciiStage(saveCancellingLabel()) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::waitingForRecording)) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::copying)) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::relocating)) &&
+              isCleanAsciiStage(saveStageLabel(ProjectDocument::SaveProgress::Phase::finishing)) &&
+              saveStageLabel(ProjectDocument::SaveProgress::Phase::succeeded).empty(),
+          "SC-472: all five project-saving and cancelling stage labels are clean ASCII without mojibake");
+}
 } // namespace
 int main() {
     juce::ScopedJuceInitialiser_GUI init;
@@ -2485,6 +2696,12 @@ int main() {
     cleanCompressor(commands, temporary.path());
     keyMenus(commands, temporary.path());
     compressorKeyFollowsSong(commands, temporary.path());
+#if ADI_WITH_PD
+    multibandKeyFollowsSong(commands, temporary.path());
+    glueAndGateKeyFollowsSong(commands, temporary.path());
+#endif
+
+    cleanClipViewAndProgressLabels(commands, temporary.path());
     std::printf("%d checks, %d failures (software-peer components)\n", checks, failures);
     return failures ? 1 : 0;
 }

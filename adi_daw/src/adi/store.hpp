@@ -19,6 +19,7 @@
 #include "adi/media/publish_file.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -208,7 +209,8 @@ public:
     /// Capture the caller's app recording defaults for the four initial
     /// tracks in the history root. Invalid choices create no file.
     static std::unique_ptr<Store> createNewProject(const std::filesystem::path&, StoreError&,
-        std::string_view recordQuantize, bool keepMonitoringLatency);
+        std::string_view recordQuantize, bool keepMonitoringLatency,
+        double defaultTempo = 120.0, int defaultTimeSigNumerator = 4, int defaultTimeSigDenominator = 4);
 
     /// Schema-only creation for converters and low-level fixtures that supply
     /// their own project rows. Application New commands use create().
@@ -315,6 +317,19 @@ public:
     [[nodiscard]] bool historyCompactionDeferred() const noexcept { return deferHistoryCompaction_; }
     [[nodiscard]] bool historyCompactionDue() const noexcept { return historyCompactionDue_; }
     void setHistoryCompactionDue(bool due) noexcept { historyCompactionDue_ = due; }
+    /// SC-170: while playback or recording is active, whole-file page reclamation
+    /// (VACUUM) must not run; SQLite reuses freed pages until the song stops/closes.
+    void setTransportActive(bool active) noexcept { transportActive_.store(active, std::memory_order_release); }
+    void setTransportActiveCheck(std::function<bool()> probe) { transportActiveCheck_ = std::move(probe); }
+    [[nodiscard]] bool transportActive() const noexcept {
+        if (transportActive_.load(std::memory_order_acquire))
+            return true;
+        try {
+            return transportActiveCheck_ && transportActiveCheck_();
+        } catch (...) {
+            return true;
+        }
+    }
     /// Stable across Save As and copies using the preserve policy. Empty on
     /// an unassigned read-only legacy project or a schema without an identity.
     [[nodiscard]] std::string projectUuid() const;
@@ -458,6 +473,8 @@ private:
     std::string clientLabel_;
     std::filesystem::path upgradeBackup_;
     std::optional<OpeningHistoryPoint> openingHistory_;
+    std::atomic<bool> transportActive_{false};
+    std::function<bool()> transportActiveCheck_;
 };
 
 // --- upgrading an older 1.x file (ADR-0144, SPEC §11) -------------------------

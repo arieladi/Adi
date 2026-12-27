@@ -1550,6 +1550,38 @@ void BrowserPanel::refill(int selectRow, bool keepListPosition) {
     filterRows();
     sortRows();
     expandProjects();
+    if (!LibraryQuery{search.getText().toStdString()}.empty()) {
+        const auto limit = root_.commandSettings().get("library.maxResults");
+        const auto cap = limit.is_number_integer() ? limit.get<std::int64_t>() : 0;
+        if (cap > 0) {
+            const auto total = std::ranges::count_if(rows_, [](const Row &row) { return row.selectable(); });
+            if (total > cap) {
+                std::vector<Row> capped;
+                capped.reserve(rows_.size());
+                std::optional<Row> pendingHeading;
+                std::int64_t kept = 0;
+                for (auto &row : rows_) {
+                    if (!row.selectable()) {
+                        pendingHeading = std::move(row);
+                        continue;
+                    }
+                    if (kept >= cap)
+                        break;
+                    if (pendingHeading) {
+                        capped.push_back(std::move(*pendingHeading));
+                        pendingHeading.reset();
+                    }
+                    capped.push_back(std::move(row));
+                    ++kept;
+                }
+                rows_.swap(capped);
+                shown_.clear();
+                for (const auto &row : rows_)
+                    if (row.file != nullptr)
+                        shown_.push_back(row.file);
+            }
+        }
+    }
     noteEmptySearch();
     if (previous) {
         juce::SparseSet<int> selected;

@@ -206,6 +206,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::function<void(const std::filesystem::path &)> revealInFileManager;
     std::function<void(juce::PopupMenu, juce::Point<int>)> onContextMenu;
     void searchAll();
+    // Re-applies the active search (e.g. after library.maxResults changes in Settings).
+    void refreshResults() { refill(-1, true); }
     // SC-139: Live's Browser history. A label chosen, or a search taken into the list, is a visit;
     // Back and Forward (Ctrl+[ and Ctrl+]) return to the label and the search of the one before or
     // after. A label that has gone since returns to All. Hot-Swap keeps no history.

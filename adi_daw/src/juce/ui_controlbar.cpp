@@ -357,17 +357,43 @@ void BarItem::clicked(const juce::ModifierKeys &modifiers) {
 }
 void BarItem::mouseDown(const juce::MouseEvent &event) {
     dropdownPress_ = onDropdown && (event.mods.isPopupMenu() || event.x >= getWidth() - 10);
-    if (dropdownPress_)
+    if (dropdownPress_) {
         onDropdown();
-    else
-        juce::Button::mouseDown(event);
+        return;
+    }
+    if (onHold && isEnabled() && !event.mods.isPopupMenu() && !event.mods.isRightButtonDown() && !event.mods.isMiddleButtonDown()) {
+        held_ = true;
+        onHold(true);
+    }
+    juce::Button::mouseDown(event);
 }
 void BarItem::mouseUp(const juce::MouseEvent &event) {
     if (dropdownPress_) {
         dropdownPress_ = false;
         return;
     }
+    if (held_) {
+        held_ = false;
+        if (onHold)
+            onHold(false);
+    }
     juce::Button::mouseUp(event);
+}
+void BarItem::enablementChanged() {
+    juce::Button::enablementChanged();
+    if (held_ && !isEnabled()) {
+        held_ = false;
+        if (onHold)
+            onHold(false);
+    }
+}
+void BarItem::visibilityChanged() {
+    juce::Button::visibilityChanged();
+    if (held_ && !isShowing()) {
+        held_ = false;
+        if (onHold)
+            onHold(false);
+    }
 }
 void BarItem::paintButton(juce::Graphics &g, bool over, bool down) {
     auto r = getLocalBounds().toFloat();
@@ -627,8 +653,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
         {&tap, "Tap Tempo", "Click once every beat: the tempo follows your clicking."},
         {&tempo, "Tempo", "The tempo at the play location, from 20 to 999 BPM. Drag anywhere to adjust whole BPM. "
                           "Scroll or use Up and Down to adjust whole BPM or hundredths. Click to type."},
-        {&nudgeDown, "Phase Nudge Down", "Unavailable until playback supports temporary tempo changes.", false},
-        {&nudgeUp, "Phase Nudge Up", "Unavailable until playback supports temporary tempo changes.", false},
+        {&nudgeDown, "Phase Nudge Down", "Hold while playing to temporarily slow playback and bring it into phase with another source."},
+        {&nudgeUp, "Phase Nudge Up", "Hold while playing to temporarily speed up playback and bring it into phase with another source."},
         {&signature, "Time Signature", "Drag, scroll or use Up and Down to adjust the numerator or denominator "
                                        "at the play location. Click to type a signature such as 3/4."},
         {&metronome, "Metronome", "O toggles the metronome. Its menu sets the click, Count-In, Metronome level and Cue Volume."},
@@ -739,6 +765,8 @@ TransportBar::TransportBar(AdiRootComponent &root) : root_(root) {
     // On the press, so each tap is timed when it lands.
     tap.setTriggeredOnMouseDown(true);
     tap.onClick = [this] { root_.tapTempo(root_.input.ms()); };
+    nudgeDown.onHold = [this](bool held) { root_.nudgePhase(held ? -1 : 0); };
+    nudgeUp.onHold = [this](bool held) { root_.nudgePhase(held ? 1 : 0); };
     signature.onClick = [this] { beginSignatureEdit(); };
     signature.adjust = [this](int part, double steps, bool commit) -> juce::String {
         const auto current = root_.current();
@@ -852,8 +880,8 @@ void TransportBar::resized() {
     };
     std::array left{
         Slot{link, 43, 2, Overflow::Placeholders}, Slot{tap, 25, 2, Overflow::Secondary},
-        Slot{tempo, 41, 4, Overflow::Fields}, Slot{nudgeDown, 17, 2, Overflow::Placeholders},
-        Slot{nudgeUp, 16, 2, Overflow::Placeholders}, Slot{signature, 40, 2, Overflow::Fields},
+        Slot{tempo, 41, 4, Overflow::Fields}, Slot{nudgeDown, 17, 2, Overflow::Secondary},
+        Slot{nudgeUp, 16, 2, Overflow::Secondary}, Slot{signature, 40, 2, Overflow::Fields},
         Slot{metronome, 40, 2, Overflow::Fields}, Slot{quantize, 45, 2, Overflow::Placeholders},
         Slot{scaleMode, scaleAvailable_ ? 19 : 0, 2, Overflow::Secondary},
         Slot{scaleRoot, scaleAvailable_ ? 52 : 0, 2, Overflow::Secondary},
@@ -1119,6 +1147,9 @@ void TransportBar::refresh() {
     loop.setToggleState(transport.loopEnabled, juce::dontSendNotification);
     punchOut.setToggleState(transport.punchOut, juce::dontSendNotification);
     play.setToggleState(root_.playing(), juce::dontSendNotification);
+    const int nudge = root_.phaseNudge ? root_.phaseNudge() : 0;
+    nudgeDown.setToggleState(nudge < 0, juce::dontSendNotification);
+    nudgeUp.setToggleState(nudge > 0, juce::dontSendNotification);
     record.setToggleState(root_.arrangementRecordEnabled(), juce::dontSendNotification);
     overdub.setToggleState(root_.midiOverdub(), juce::dontSendNotification);
     keyboard.setToggleState(root_.computerMidiEnabled(), juce::dontSendNotification);

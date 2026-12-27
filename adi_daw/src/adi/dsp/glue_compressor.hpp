@@ -32,12 +32,13 @@ namespace adi::dsp {
 
 class GlueCompressor {
 public:
-    enum Param { Threshold, Ratio, Attack, Release, Makeup, Range, DryWet, SoftClip, Count };
+    enum Param { Threshold, Ratio, Attack, Release, Makeup, Range, DryWet, SoftClip, Sidechain, KeyGain, KeyMix, Listen, Count };
     struct Bounds {
         double low, high, initial;
     };
-    static constexpr Bounds ranges[Count] = {{-40, 0, -20}, {0, 2, 1},  {0, 6, 2},     {0, 6, 6},
-                                             {0, 20, 0},    {0, 70, 70}, {0, 100, 100}, {0, 1, 0}};
+    static constexpr Bounds ranges[Count] = {{-40, 0, -20}, {0, 2, 1},   {0, 6, 2},     {0, 6, 6},
+                                             {0, 20, 0},    {0, 70, 70}, {0, 100, 100}, {0, 1, 0},
+                                             {0, 1, 0},     {-24, 24, 0}, {0, 100, 100}, {0, 1, 0}};
     static constexpr double kRatios[3] = {2, 4, 10};
     static constexpr double kAttackMs[7] = {0.01, 0.1, 0.3, 1, 3, 10, 30};
     static constexpr double kReleaseS[6] = {0.1, 0.2, 0.4, 0.6, 0.8, 1.2};
@@ -53,13 +54,14 @@ public:
     [[nodiscard]] double staticGainDb(double levelDb) const noexcept;
     /// The reduction now, in dB (0 or negative), for a meter.
     [[nodiscard]] double gainReductionDb() const noexcept { return reductionDb_; }
-    void process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames) noexcept;
+    void process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames,
+                 const float* keyL = nullptr, const float* keyR = nullptr) noexcept;
 
 private:
     void update() noexcept;
     std::array<double, Count> p_{};
     double rate_ = 48000, threshold_ = -20, slope_ = 0.75, attack_ = 0, release_ = 0, fast_ = 0, slow_ = 0;
-    double range_ = 70, makeup_ = 1, wet_ = 1, ceiling_ = 1;
+    double range_ = 70, makeup_ = 1, wet_ = 1, ceiling_ = 1, keyGain_ = 1;
     double reductionDb_ = 0, slowDb_ = 0;
     bool autoRelease_ = true, soft_ = false;
 };

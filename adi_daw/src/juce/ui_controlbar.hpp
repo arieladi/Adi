@@ -42,8 +42,11 @@ class BarItem : public juce::Button {
     void paintButton(juce::Graphics &, bool over, bool down) override;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    void enablementChanged() override;
+    void visibilityChanged() override;
     void clicked(const juce::ModifierKeys &) override;
     std::function<void(const juce::ModifierKeys &)> onModifiedClick;
+    std::function<void(bool)> onHold;
     void focusGained(FocusChangeType) override;
     void focusLost(FocusChangeType) override;
     void setText(const juce::String &t);
@@ -66,6 +69,7 @@ class BarItem : public juce::Button {
     bool ring_ = false;
     bool countIn_ = false, pulse_ = false;
     bool dropdownPress_ = false;
+    bool held_ = false;
 };
 // A numeric field keeps its typed entry and lets the digits be adjusted independently.
 class BarValue final : public ValueSlider {

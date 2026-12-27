@@ -241,8 +241,12 @@ void authoredLoopEdits() {
         {"the brace moved just after a wrap", 100, 400, true, 150, {{260, 50, 600, true}}},
         {"the brace shortened just after a wrap", 100, 400, true, 150, {{260, 100, 300, true}}},
         {"Loop switched on, then wrapping", 0, 300, false, 200, {{40, 0, 300, true}}},
-        {"two edits after wraps forget the older laps", 100, 200, true, 100,
-         {{250, 100, 300, true}, {700, 100, 300, false}}},
+        {"two edits after wraps keep both prior eras", 100, 200, true, 100,
+         {{250, 100, 300, true}, {520, 100, 300, false}}},
+        {"three edits after wraps keep every prior era", 100, 180, true, 100,
+         {{110, 100, 220, true}, {260, 100, 260, true}, {440, 100, 260, false}}},
+        {"Loop switched off on the exact wrap boundary", 100, 205, true, 100,
+         {{105, 100, 205, false}}},
         {"a quick second edit before any new wrap", 100, 400, true, 150,
          {{260, 100, 500, true}, {270, 100, 450, true}}},
     };
@@ -265,7 +269,6 @@ void authoredLoopEdits() {
                 const auto wrapped = t.looping() && std::adjacent_find(played.begin() + lastEraStart, played.end(),
                     [](std::int64_t a, std::int64_t b) { return b != a + 1; }) != played.end();
                 if (wrapped) {
-                    if (next > 1) forgotten = lastEraStart;
                     lastEraStart = static_cast<std::int64_t>(played.size());
                 }
                 t.editLoop(edit.begin, edit.end, edit.on);
@@ -281,7 +284,8 @@ void authoredLoopEdits() {
                 exact = exact && t.delayedSample(0, delay) == expected;
                 if (index < forgotten) continue;
                 const auto count = t.delayedContiguousFrames(0, delay, delay);
-                bool linear = count > 0;
+                const auto inputCount = t.inputContiguousFrames(0, delay, delay);
+                bool linear = count > 0 && inputCount == count;
                 for (std::int32_t j = 1; linear && j < count; ++j)
                     linear = played[static_cast<std::size_t>(index + j)] == expected + j;
                 const bool ends = count == delay || played[static_cast<std::size_t>(index + count)] != expected + count;
@@ -291,6 +295,41 @@ void authoredLoopEdits() {
         check(kept, std::string("SC-685: ") + script.name + " keeps the position, the revision and the stream");
         check(exact, std::string("SC-685: ") + script.name + " leaves every delayed sample as it was played");
         check(runs, std::string("SC-685: ") + script.name + " ends each delayed run where the played history jumps");
+    }
+    // Ring overflow (>16 consecutive post-wrap edits): the latest 16 eras stay exact, and
+    // older eras cleanly return -1 via historyFrames() instead of fabricating unplayed samples.
+    {
+        Transport ring;
+        ring.loop(100, 140, true);
+        ring.locate(100);
+        ring.play();
+        std::vector<std::int64_t> played;
+        std::vector<std::int64_t> eraStarts;
+        for (int e = 0; e < 20; ++e) {
+            for (int k = 0; k < 50; ++k) {
+                played.push_back(ring.sampleAt(0));
+                ring.advance(1);
+            }
+            eraStarts.push_back(static_cast<std::int64_t>(played.size()));
+            ring.editLoop(100, 140 + (e % 3) * 10, true);
+        }
+        for (int k = 0; k < 20; ++k) {
+            played.push_back(ring.sampleAt(0));
+            ring.advance(1);
+        }
+        const auto streamed = static_cast<std::int64_t>(played.size());
+        const auto expectedForgotten = eraStarts[20 - 16 - 1]; // 4th evicted era's end
+        bool ringExact = true;
+        for (std::int32_t delay = 1; delay <= streamed; ++delay) {
+            const auto idx = streamed - delay;
+            const auto expected = idx < expectedForgotten ? -1 : played[static_cast<std::size_t>(idx)];
+            if (ring.delayedSample(0, delay) != expected) {
+                ringExact = false;
+                break;
+            }
+        }
+        check(ringExact && ring.historyFrames() == streamed - expectedForgotten,
+              "SC-685: ring capacity keeps 16 post-wrap loop-edit eras exact and cleanly bounds older history");
     }
     Transport stopped;
     stopped.loop(0, 100);

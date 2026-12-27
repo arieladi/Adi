@@ -3767,9 +3767,46 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     check(submitter.nextUndo() && submitter.nextUndo()->label == R"(Change "Song Tempo")",
           "SC-530: releasing a Control Bar tempo drag names Song Tempo in Undo");
 
-    BarItem *const unavailable[] = {&bar.link, &bar.nudgeDown, &bar.nudgeUp, &bar.quantize,
+    BarItem *const unavailable[] = {&bar.link, &bar.quantize,
                                     &bar.sessionRecord,
                                     &bar.key};
+    check(bar.nudgeDown.isEnabled() && bar.nudgeDown.getAlpha() == 1.f &&
+              !bar.nudgeDown.getTooltip().contains("Unavailable until") &&
+              bar.nudgeUp.isEnabled() && bar.nudgeUp.getAlpha() == 1.f &&
+              !bar.nudgeUp.getTooltip().contains("Unavailable until"),
+          "SC-358: Phase Nudge Down and Phase Nudge Up are enabled with live descriptions");
+    {
+        std::vector<int> nudgeEvents;
+        int currentNudge = 0;
+        root.setPhaseNudge = [&](int dir) {
+            currentNudge = dir;
+            nudgeEvents.push_back(dir);
+            return true;
+        };
+        root.phaseNudge = [&] { return currentNudge; };
+        const auto centreDown = bar.nudgeDown.getLocalBounds().getCentre().toFloat();
+        const auto centreUp = bar.nudgeUp.getLocalBounds().getCentre().toFloat();
+        bar.nudgeDown.mouseDown(pressAt(bar.nudgeDown, centreDown));
+        check(currentNudge == -1 && bar.nudgeDown.getToggleState() && !bar.nudgeUp.getToggleState(),
+              "SC-358: holding Phase Nudge Down engages -1 nudge and lights the button");
+        bar.nudgeDown.mouseUp(pressAt(bar.nudgeDown, centreDown));
+        check(currentNudge == 0 && !bar.nudgeDown.getToggleState(),
+              "SC-358: releasing Phase Nudge Down returns to 0 and clears the button");
+        bar.nudgeUp.mouseDown(pressAt(bar.nudgeUp, centreUp));
+        check(currentNudge == 1 && bar.nudgeUp.getToggleState() && !bar.nudgeDown.getToggleState(),
+              "SC-358: holding Phase Nudge Up engages +1 nudge and lights the button");
+        bar.nudgeUp.mouseUp(pressAt(bar.nudgeUp, centreUp));
+        check(currentNudge == 0 && !bar.nudgeUp.getToggleState() &&
+                  nudgeEvents == std::vector<int>{-1, 0, 1, 0},
+              "SC-358: releasing Phase Nudge Up restores normal tempo cleanly");
+        // Disabling a held nudge button auto-releases so tempo never gets stuck.
+        bar.nudgeUp.mouseDown(pressAt(bar.nudgeUp, centreUp));
+        bar.nudgeUp.setEnabled(false);
+        check(currentNudge == 0, "SC-358: disabling a held nudge button releases it cleanly");
+        bar.nudgeUp.setEnabled(true);
+        root.setPhaseNudge = {};
+        root.phaseNudge = {};
+    }
     for (auto *item : unavailable)
         check(!item->isEnabled() && item->getAlpha() < 1.f && !item->onClick && !item->onDropdown &&
                   item->getTooltip().startsWith(item->getTitle() + ". Unavailable until "),
@@ -40924,8 +40961,81 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
         for (auto which : {Chooser::MainOut, Chooser::CueOut})
             check(list(which) == juce::StringArray{"1/2*", "1", "2", "|", "Configure..."},
                   "SC-624: Main and Cue both offer 1/2, 1, 2, a separator and Configure");
+        // SC-624: measure bright chooser text luminance while 1/2 is available, then prove
+        // disabling 1/2 greys both Cue Out and Main Out choosers and repaints the Master strip
+        // even without a song edit.
+        const auto chooserPeakBrightness = [&](MixerStrip &strip, int yTop) {
+            juce::Image img(juce::Image::ARGB, std::max(1, strip.getWidth()), std::max(1, strip.getHeight()),
+                            true, juce::SoftwareImageType{});
+            juce::Graphics g(img);
+            strip.paint(g);
+            float peak = 0.f;
+            const int x0 = 6, x1 = std::max(x0 + 1, strip.getWidth() - 18);
+            const int y0 = std::max(0, yTop + 1), y1 = std::min(img.getHeight(), yTop + 12);
+            for (int yy = y0; yy < y1; ++yy)
+                for (int xx = x0; xx < x1; ++xx)
+                    peak = std::max(peak, img.getPixelAt(xx, yy).getBrightness());
+            return peak;
+        };
+        const float cueBright = chooserPeakBrightness(*master, 24 + 73);
+        const float mainBright = chooserPeakBrightness(*master, 24 + 103);
+        struct TrackingPeer final : UiFakePeer {
+            explicit TrackingPeer(juce::Component &c) : UiFakePeer(c) {}
+            void repaint(const juce::Rectangle<int> &area) override {
+                UiFakePeer::repaint(area);
+                dirty.add(area);
+            }
+            juce::RectangleList<int> dirty;
+        };
+        struct TrackingHost final : juce::Component {
+#if JUCE_VERSION >= 0x090005
+            juce::ComponentPeer *createNewPeer(const juce::DesktopWindowOptions &) override { return new TrackingPeer(*this); }
+#else
+            juce::ComponentPeer *createNewPeer(int, void *) override { return new TrackingPeer(*this); }
+#endif
+        } peerHost;
+        peerHost.setSize(1440, 900);
+        peerHost.addAndMakeVisible(root);
+        peerHost.setVisible(true);
+        peerHost.addToDesktop(0);
+        auto *fakePeer = dynamic_cast<TrackingPeer *>(peerHost.getPeer());
+        const auto masterRect = [&]() {
+            return master ? peerHost.getLocalArea(master, master->getLocalBounds()) : juce::Rectangle<int>{};
+        };
+        root.frame();
+        if (fakePeer) fakePeer->dirty.clear();
         configuredPairs = {};
         grantedOutputs->trackStereoPairs = 0;
+        root.frame();
+        const bool repaintedOnDisable = fakePeer && fakePeer->dirty.intersectsRectangle(masterRect());
+        const float cueDim = chooserPeakBrightness(*master, 24 + 73);
+        const float mainDim = chooserPeakBrightness(*master, 24 + 103);
+        check(fakePeer != nullptr && repaintedOnDisable,
+              "SC-624: disabling 1/2 in Output Config repaints the Master strip choosers without a song edit");
+        check(cueDim < cueBright - 0.1f && mainDim < mainBright - 0.1f,
+              "SC-624: stored unavailable 1/2 renders greyed on both Cue Out and Main Out choosers");
+        // Verify Arrangement Master strip also shows Cue Out greyed (alpha < 0.6) when 1/2 is disabled.
+        root.command(AppCommands::ToggleMixerView);
+        root.frame();
+        auto *arrMaster = row(root.mixer, mainId);
+        check(arrMaster != nullptr && arrMaster->cueOut.getButtonText() == "1/2" && arrMaster->cueOut.getAlpha() < 0.6f,
+              "SC-624: Arrangement Cue Out button keeps stored 1/2 greyed when unavailable");
+        root.command(AppCommands::ToggleMixerView);
+        root.frame();
+        master = row(root.mixerView, mainId);
+        if (fakePeer) fakePeer->dirty.clear();
+        configuredPairs = speakers;
+        grantedOutputs->trackStereoPairs = 1;
+        root.frame();
+        const bool repaintedOnRestore = fakePeer && fakePeer->dirty.intersectsRectangle(masterRect());
+        const float mainRestored = master ? chooserPeakBrightness(*master, 24 + 103) : 0.f;
+        check(repaintedOnRestore && mainRestored > mainDim + 0.1f,
+              "SC-624: re-enabling 1/2 repaints the Master strip and restores bright chooser text");
+        peerHost.removeChildComponent(&root);
+        peerHost.removeFromDesktop();
+        configuredPairs = {};
+        grantedOutputs->trackStereoPairs = 0;
+        root.frame();
         for (auto which : {Chooser::MainOut, Chooser::CueOut})
             check(list(which) == juce::StringArray{"1", "2", "|", "Configure..."},
                   "SC-629: disabling the pair leaves both monos without retargeting the saved pair");
@@ -45102,6 +45212,43 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
           "SC-460: Edit MIDI Map on Volume arms MIDI Map Mode and binds Track Volume");
     check(learnFromMenu(*row, row->pan, 22) && boundTarget(pan, 22),
           "SC-460: Edit MIDI Map on Pan arms MIDI Map Mode and binds Track Pan");
+    const auto activator = activatorTarget(4);
+    const auto openButtonMenu = [&](juce::Component &button) {
+        const int before = requests;
+        captured.clear();
+        button.mouseDown(pressAt(button, button.getLocalBounds().getCentre().toFloat(),
+                                 juce::ModifierKeys::rightButtonModifier));
+        return requests == before + 1;
+    };
+    const auto learnFromButtonMenu = [&](juce::Component &button, int cc) {
+        if (!openButtonMenu(button))
+            return false;
+        const auto entry = item("Edit MIDI Map");
+        if (!entry || !entry->isEnabled || entry->shortcutKeyDescription != "Ctrl+M" || !entry->action)
+            return false;
+        entry->action();
+        if (!root.midiMapMode())
+            return false;
+        root.remoteMidi("Keys", 1, cc, 64, false, juce::Time::getMillisecondCounterHiRes() + 10.);
+        root.toggleMidiMap();
+        return !root.midiMapMode();
+    };
+    check(openButtonMenu(row->active) && groups() == base + maps &&
+              unavailable("Show Modulation Source 1: Clip Envelope") && unavailable("Edit Key Map") &&
+              item("Edit MIDI Map") && item("Edit MIDI Map")->isEnabled &&
+              item("Edit MIDI Map")->shortcutKeyDescription == "Ctrl+M" &&
+              item("Edit Key Map")->shortcutKeyDescription == "Ctrl+K",
+          "SC-460: unautomated Track Activator opens the full menu with Edit MIDI Map enabled and reasons on disabled entries");
+    check(learnFromButtonMenu(row->active, 27) && boundTarget(activator, 27),
+          "SC-460: Edit MIDI Map on Track Activator arms MIDI Map Mode and binds mute");
+    root.activateTrack(4);
+    root.frame();
+    row = rowFor(root.mixer);
+    check(row && root.current()->findTrack(4)->muted && openButtonMenu(row->active) &&
+              item("Return to Default") && item("Return to Default")->isEnabled &&
+              item("Return to Default")->shortcutKeyDescription == "Del" &&
+              invoke("Return to Default") && !root.current()->findTrack(4)->muted,
+          "SC-460: muted Track Activator offers Return to Default (Del) and unmutes the track");
     check(root.command(AppCommands::ToggleMixerView), "SC-460: open the docked Mixer View");
     root.frame();
     auto *column = rowFor(root.mixerView);
@@ -45140,6 +45287,27 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
     check(existingSend && learnFromMenu(*column, *column->sendKnobs().front(), 24) &&
               boundTarget(sendTarget(existingSend->id, {}), 24),
           "SC-460: Edit MIDI Map on an existing Send in Mixer View binds that Send route");
+
+    // SC-460: Track Activator in Mixer View (automated) keeps enabled Edit MIDI Map (Ctrl+M),
+    // tooltip reasons on unavailable items, Return to Default (Del), and Delete Automation (Ctrl+Del).
+    root.showAutomation(4, activator);
+    check(root.addAutomationPoint(4, 0, 1.) && authored(activator),
+          "SC-460: author a Track Activator envelope");
+    root.frame();
+    column = rowFor(root.mixerView);
+    check(column && openButtonMenu(column->active) &&
+              groups() == base + "Delete Automation / Return to Default / | / " + maps &&
+              unavailable("Show Modulation Source 1: Clip Envelope") && unavailable("Edit Key Map") &&
+              item("Delete Automation") && item("Delete Automation")->shortcutKeyDescription == "Ctrl+Del" &&
+              item("Edit MIDI Map") && item("Edit MIDI Map")->isEnabled &&
+              item("Edit MIDI Map")->shortcutKeyDescription == "Ctrl+M" &&
+              item("Edit Key Map")->shortcutKeyDescription == "Ctrl+K",
+          "SC-460: automated Track Activator in Mixer View keeps enabled Edit MIDI Map and reasons on unavailable items");
+    check(column && learnFromButtonMenu(column->active, 28) && boundTarget(activator, 28),
+          "SC-460: Edit MIDI Map on automated Track Activator in Mixer View binds mute");
+    check(column && openButtonMenu(column->active) && invoke("Delete Automation") && !authored(activator) &&
+              root.command(AppCommands::Undo) && authored(activator),
+          "SC-460: Delete Automation from Track Activator menu deletes and Undo restores the envelope");
 }
 void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -53252,6 +53420,70 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     check(sampleEditor && sampleEditorOpens && settings.get(sampleEditor->key) == sampleEditor->defaultValue &&
               settings.get(sampleEditorOpens->key) == "inPlace",
           "SC-213: File & Folder Restore Defaults clears the editor and restores opening in place");
+
+    // SC-08: Permanent Scrub Areas, Warn on Current CPU Overload, Default tempo, and Default time signature
+    // are available in Settings, validated, and applied to new projects (while templates keep their own).
+    check(settingAvailable("lookfeel.permanentScrubAreas") &&
+              settingAvailable("audio.warnOnCurrentCpuOverload") &&
+              settingAvailable("music.defaultTempo") &&
+              settingAvailable("music.defaultTimeSignature"),
+          "SC-08: scrub areas, CPU overload warning, default tempo and default time signature are available");
+    panel.showPage("Display & Input");
+    const auto *scrub = settings::find("lookfeel.permanentScrubAreas");
+    check(scrub && available(scrub->key) && panel.change(*scrub, false) && settings.get(scrub->key) == false &&
+              panel.change(*scrub, true) && settings.get(scrub->key) == true,
+          "SC-08: Permanent Scrub Areas is editable on Display & Input");
+    panel.showPage("Music");
+    const auto *defTempo = settings::find("music.defaultTempo");
+    const auto *defSig = settings::find("music.defaultTimeSignature");
+    check(defTempo && available(defTempo->key) && panel.change(*defTempo, 138.5) &&
+              settings.get(defTempo->key) == 138.5,
+          "SC-08: Default tempo is editable on Music");
+    check(defSig && available(defSig->key) && panel.change(*defSig, "7/8") &&
+              settings.get(defSig->key) == "7/8" &&
+              !panel.change(*defSig, "4/3") && settings.get(defSig->key) == "7/8",
+          "SC-08: Default time signature is editable on Music and refuses invalid meters");
+    {
+        AppCommands musicCommands(settings);
+        musicCommands.reload();
+        std::string openError;
+        const auto songPath = dir / "music-defaults-new.adi";
+        auto doc = ProjectDocument::open(songPath, true, {}, openError, &musicCommands.recordingDefaults());
+        check(doc != nullptr, "SC-08: new project opens with music defaults");
+        if (doc) {
+            const auto bpm = doc->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+            const auto num = doc->store().db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto den = doc->store().db().execAndGet("SELECT denominator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto snap = doc->view().current();
+            const auto liveBpm = (snap && snap->tempo) ? snap->tempo->bpmAt(0) : 0.0;
+            const auto liveMeter = snap && !snap->meters.empty() ? snap->meters.front() : textproj::Meter{};
+            check(std::abs(bpm - 138.5) < 1e-6 && num == 7 && den == 8 &&
+                      std::abs(liveBpm - 138.5) < 1e-6 && liveMeter.numerator == 7 && liveMeter.denominator == 8,
+                  "SC-08: new project starts at configured Default tempo (138.5) and Default time signature (7/8)");
+        }
+        // A saved template keeps its own tempo and time signature rather than adopting global music defaults.
+        const auto tplPath = dir / "music-defaults-template.adi";
+        {
+            StoreError tplErr{};
+            auto tpl = Store::createNewProject(tplPath, tplErr);
+            check(tpl != nullptr, "SC-08: create template fixture at 120 BPM / 4/4");
+        }
+        const auto fromTplPath = dir / "music-defaults-from-template.adi";
+        auto fromTpl = ProjectDocument::open(fromTplPath, true, {}, openError, &musicCommands.recordingDefaults(), tplPath);
+        check(fromTpl != nullptr, "SC-08: project from template opens");
+        if (fromTpl) {
+            const auto bpm = fromTpl->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+            const auto num = fromTpl->store().db().execAndGet("SELECT numerator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            const auto den = fromTpl->store().db().execAndGet("SELECT denominator FROM time_signature_map WHERE pos_ticks=0").getInt();
+            check(std::abs(bpm - 120.0) < 1e-6 && num == 4 && den == 4,
+                  "SC-08: opening from a template keeps the template's own tempo and time signature");
+        }
+    }
+    panel.restoreDefaults();
+    check(defTempo && defSig && settings.get(defTempo->key) == defTempo->defaultValue &&
+              settings.get(defSig->key) == defSig->defaultValue,
+          "SC-08: Music Restore Defaults resets default tempo and time signature");
+
     panel.showPage("Devices");
     const auto *freezeTail = settings::find("devices.freezeTailSeconds");
     check(freezeTail && available(freezeTail->key) && panel.change(*freezeTail, 7.0) &&
@@ -53292,6 +53524,70 @@ void settingsAvailabilityAndTestTone(const std::filesystem::path &dir) {
     oscillator.mix(io, 48000.);
     check(!panel.testTone() && left[401] == 0.1f && left == right,
           "closing Settings ramps the tone out and leaves project audio alone");
+    // SC-08: midi.chaseNotes, midi.port.remote, music.middleC, music.pitchNaming, and
+    // library.maxResults are available in Settings and take live effect in their consumers.
+    panel.find("Chase MIDI Notes");
+    check(available("midi.chaseNotes") && settingAvailable("midi.port.remote"),
+          "SC-08: Chase MIDI Notes and MIDI port Remote are active in Settings");
+    panel.find("Middle C");
+    check(available("music.middleC"), "SC-08: Middle C is active in Settings");
+    panel.find("Pitch naming");
+    check(available("music.pitchNaming"), "SC-08: Pitch naming is active in Settings");
+    panel.find("Maximum browser results");
+    check(available("library.maxResults"), "SC-08: Maximum browser results is active in Settings");
+    StoreError sc08Err{};
+    auto sc08Store = Store::createEmpty(dir / "sc08-settings.adi", sc08Err);
+    check(sc08Store != nullptr, "SC-08: create settings consumer fixture");
+    if (sc08Store) {
+        sc08Store->db().exec("INSERT INTO project(id,name) VALUES(1,'SC08')");
+        engine::ProjectView sc08View;
+        sc08View.refresh(*sc08Store);
+        OpSubmitter sc08Submit(*sc08Store, sc08View);
+        TransportMailbox sc08Mailbox;
+        ViewStateStore sc08Views(*sc08Store);
+        SessionState sc08Session(*sc08Store);
+        AppCommands sc08Commands(settings);
+        AdiRootComponent sc08Root(sc08View, sc08Submit, sc08Mailbox, sc08Commands, sc08Views, sc08Session, "sc08");
+        sc08Commands.activate(sc08Root);
+        sc08Root.setSize(1200, 800);
+        sc08Root.frame();
+        const auto *chaseSetting = settings::find("midi.chaseNotes");
+        const auto *middleSetting = settings::find("music.middleC");
+        const auto *namingSetting = settings::find("music.pitchNaming");
+        const auto *maxResSetting = settings::find("library.maxResults");
+        check(chaseSetting && panel.change(*chaseSetting, false),
+              "SC-08: Settings toggles midi.chaseNotes off");
+        sc08Commands.reload();
+        check(!sc08Commands.chaseMidiNotes(),
+              "SC-08: toggling midi.chaseNotes in Settings updates AppCommands::chaseMidiNotes()");
+        check(middleSetting && panel.change(*middleSetting, "C4") && sc08Root.clipView.notes.named(60) == "C4",
+              "SC-08: music.middleC = C4 labels middle C as C4 in the Note Editor");
+        check(namingSetting && panel.change(*namingSetting, "german") &&
+                  sc08Root.clipView.notes.named(71) == "H4",
+              "SC-08: music.pitchNaming = german labels B natural as H in the Note Editor");
+        sc08Root.clipView.notes.spelling = NoteSpelling::Flats;
+        check(sc08Root.clipView.notes.named(70) == "B4",
+              "SC-08: music.pitchNaming = german with Flats labels Bb as B");
+        check(namingSetting && panel.change(*namingSetting, "solfege") &&
+                  sc08Root.clipView.notes.named(60) == "Do4" && sc08Root.clipView.notes.named(71) == "Si4",
+              "SC-08: music.pitchNaming = solfege labels C as Do and B as Si");
+        const auto selectableRows = [&] {
+            return std::ranges::count_if(sc08Root.browser.rows(), [](const auto &r) { return r.selectable(); });
+        };
+        sc08Root.browser.search.setText("e", true);
+        const auto unlimitedRows = selectableRows();
+        check(unlimitedRows > 2 && maxResSetting && panel.change(*maxResSetting, std::int64_t{2}),
+              "SC-08: Browser search yields > 2 results with default unlimited maxResults and accepts cap = 2");
+        sc08Commands.reload();
+        check(selectableRows() == 2 && !sc08Root.browser.rows().empty() && sc08Root.browser.rows().back().selectable(),
+              "SC-08: library.maxResults = 2 caps Browser search results to 2 selectable rows with no orphaned heading");
+        check(maxResSetting && panel.change(*maxResSetting, std::int64_t{0}),
+              "SC-08: restore library.maxResults = 0 (unlimited)");
+        sc08Commands.reload();
+        check(selectableRows() == unlimitedRows,
+              "SC-08: library.maxResults = 0 restores all matching Browser search results");
+        sc08Commands.detach(sc08Root);
+    }
 }
 // The keyboard into the session (N60's window half): the feed drains every port's ring on the
 // audio thread, in time order across ports, each event stamped in the block's stream samples.

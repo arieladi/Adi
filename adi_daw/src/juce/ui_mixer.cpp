@@ -558,7 +558,7 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     active.onMenu = [this] {
         auto m = activatorMenuItems();
         if (m.getNumItems() > 0)
-            m.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(&active));
+            panel_.showContextMenu(std::move(m), juce::PopupMenu::Options{}.withTargetComponent(&active));
     };
     // Live's Solo (manual 18.1): exclusive unless Ctrl/Cmd is held; the selected tracks together.
     // With Options > Cue Switches it is Live's Cue button (manual 18.6; MX-08): the track to Cue Out.
@@ -736,10 +736,52 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
                 cueOut.setButtonText(cueMono_ ? juce::String(cueFirstChannel_ + 1) : cuePairLabel(cueFirstChannel_));
             }
         }
-    if (!panel_.vertical() && kind_ == "master") {
+    if (kind_ == "master") {
         const auto &root = panel_.root;
         const auto grant = root.physicalOutputChannels ? root.physicalOutputChannels() : std::nullopt;
-        cueOut.setAlpha(monitorAvailable(root, cueFirstChannel_, cueMono_, grant) ? 1.f : .45f);
+        if (!panel_.vertical())
+            cueOut.setAlpha(monitorAvailable(root, cueFirstChannel_, cueMono_, grant) ? 1.f : .45f);
+        // SC-624: Output Config changes can flip a stored Main Out or Cue Out between available and
+        // greyed without changing the song snapshot; hash the display state without allocating so
+        // steady frames stay allocation-free and repaint only when either display changes.
+        std::uint64_t hash = 14695981039346656037ULL;
+        const auto mixByte = [&](std::uint8_t byte) noexcept {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        };
+        const auto mixInt = [&](int value) noexcept {
+            const auto bits = static_cast<std::uint32_t>(value);
+            for (int shift = 0; shift < 32; shift += 8)
+                mixByte(static_cast<std::uint8_t>((bits >> shift) & 0xffu));
+        };
+        const auto hashChooser = [&](RoutingChooser which) noexcept {
+            const auto [first, mono] = selectedOutput(which);
+            const bool avail = monitorAvailable(root, first, mono, grant);
+            mixInt(first);
+            mixByte(mono ? 1u : 0u);
+            mixByte(avail ? 1u : 0u);
+            const auto &configured = mono ? root.monoAudioOutputs : root.externalAudioOutputs;
+            if (configured) {
+                for (const auto &[channel, name] : configured()) {
+                    if (channel == first) {
+                        for (const char ch : name)
+                            mixByte(static_cast<std::uint8_t>(ch));
+                        break;
+                    }
+                }
+            }
+            mixByte(0xffu);
+        };
+        hashChooser(RoutingChooser::MainOut);
+        hashChooser(RoutingChooser::CueOut);
+        const auto signature = static_cast<juce::int64>(hash);
+        static const juce::Identifier kMonitorDisplay("adi.monitorDisplay");
+        auto &props = getProperties();
+        const auto *stored = props.getVarPointer(kMonitorDisplay);
+        if (stored == nullptr || !stored->isInt64() || static_cast<juce::int64>(*stored) != signature) {
+            props.set(kMonitorDisplay, signature);
+            repaint();
+        }
     }
     if (changed && t && !dragging_) {
         volume.setValue(std::max(kFloorDb, static_cast<double>(t->volumeDb)),
@@ -2663,28 +2705,8 @@ void MixerStrip::enableAllSends() {
         panel_.root.submitEdits(std::move(edit.ops));
 }
 namespace {
-// Popup items have no tooltip property. Keep the ordinary menu drawing
-// and give disabled commands a component that can explain the missing action.
-class UnavailableMixerCommand final : public juce::PopupMenu::CustomComponent, public juce::SettableTooltipClient {
-  public:
-    explicit UnavailableMixerCommand(const juce::String &reason) { setTooltip(reason); }
-    void getIdealSize(int &width, int &height) override {
-        if (const auto *entry = getItem())
-            getLookAndFeel().getIdealPopupMenuItemSize(entry->text + "  " + entry->shortcutKeyDescription,
-                                                       false, 0, width, height);
-    }
-    void paint(juce::Graphics &g) override {
-        if (const auto *entry = getItem())
-            getLookAndFeel().drawPopupMenuItem(g, getLocalBounds(), false, false, false, false, false, entry->text,
-                                                entry->shortcutKeyDescription, nullptr, nullptr);
-    }
-};
 void unavailableMixerItem(juce::PopupMenu &menu, const char *text, const char *reason, const char *shortcut = "") {
-    juce::PopupMenu::Item entry(text);
-    entry.isEnabled = false;
-    entry.shortcutKeyDescription = shortcut;
-    entry.customComponent = new UnavailableMixerCommand(reason);
-    menu.addItem(std::move(entry));
+    addUnavailableMenuItem(menu, text, reason, shortcut);
 }
 void addMixerActions(juce::PopupMenu &menu, AdiRootComponent &root, const AutomationTarget &target,
                      bool changed, std::function<void()> reset, std::function<void()> midiMap = {}) {
@@ -2758,10 +2780,6 @@ void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, cons
         else
             safe->submitEdit("mixer.setVolume", {{"id", track}, {"db", 0.}}, "Change Track Volume");
     };
-    if (target.paramRef == "mute") {
-        addControlAutomationItems(menu, root, track, target, reset);
-        return;
-    }
     menu.addItem("Show Automation In New Lane", !root.editStore().readOnly(), false, [safe, track, target] {
         if (safe)
             safe->addAutomationLane(track, target);
@@ -2931,11 +2949,16 @@ void MixerMenuButton::mouseDown(const juce::MouseEvent &e) {
 }
 juce::PopupMenu MixerStrip::activatorMenuItems() {
     juce::PopupMenu m;
+    if (kind_ == "master")
+        return m;
+    const auto current = panel_.root.current();
+    const auto *strip = current ? current->findTrack(track_) : nullptr;
+    if (!strip)
+        return m;
     const auto target = activatorTarget(track_);
-    if (const auto current = panel_.root.current(); current && envelopeOf(*current, target).lane) {
-        addMixerAutomationItems(m, panel_.root, target, track_);
-    } else
-        panel_.root.addAutomationDeleteItem(m, target);
+    const auto followed = followedLane(*current, "track", track_, "mute", panel_.root.timelineTick());
+    const bool changed = strip->muted || (followed.value && *followed.value != 0.);
+    addMixerAutomationItems(m, panel_.root, target, track_, changed);
     return m;
 }
 juce::PopupMenu MixerStrip::panMenuItems() {
