@@ -78,6 +78,20 @@ struct AudioRecordingSpec;
 // the file holds nothing of it: a last pass shorter than the correction.
 [[nodiscard]] std::optional<RecordedPass> loopPassPlacement(const RecordedPass& captured,
     std::uint64_t sourceFrames,std::int64_t offsetSamples) noexcept;
+struct MidiRecoveryTrack {
+    std::int64_t trackId = 0;
+    std::int64_t quantizeGrid = 0;
+    std::int64_t quantizeAlternate = 0;
+    bool operator==(const MidiRecoveryTrack&) const = default;
+};
+struct MidiRecoveryPlan {
+    bool loop = false;
+    bool overdub = false;
+    std::int64_t loopBeginTick = 0;
+    std::int64_t loopEndTick = 0;
+    std::vector<MidiRecoveryTrack> tracks;
+    bool operator==(const MidiRecoveryPlan&) const = default;
+};
 struct AudioRecordingSpec {
     std::filesystem::path workFolder;
     std::string sourceProject; // Session supplies its resolved project identity
@@ -90,6 +104,7 @@ struct AudioRecordingSpec {
     // The document owner supplies this through recording::configureRecovery.
     // Empty keeps transient callers and custom recorder sinks unchanged.
     std::string recoveryProjectUuid{};
+    std::optional<MidiRecoveryPlan> midi;
     // Gaps a take may hold before an overflow stops it instead (0: the first overflow stops it).
     std::uint32_t maxGaps=1024;
     // Free bytes on the take's disk, nothing when unknown. Empty uses std::filesystem::space.
@@ -242,6 +257,8 @@ public:
                                  RenderSlice) noexcept;
     // Owner-thread status queries.
     [[nodiscard]] bool pending()const noexcept;
+    [[nodiscard]] std::filesystem::path recoveryDirectory()const;
+    [[nodiscard]] std::string recoveryId()const;
     [[nodiscard]] std::uint64_t acceptedFrames()const noexcept;
     // Accepted frames the writer has not taken from the ring yet.
     [[nodiscard]] std::uint64_t queuedFrames()const noexcept;
