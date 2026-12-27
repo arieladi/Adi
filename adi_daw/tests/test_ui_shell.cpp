@@ -31356,6 +31356,11 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
         const auto id = root.arrangement.geometry.selection.clip;
         const auto details = engine::readClipDetails(document->store(), id);
         const auto &clip = details.clip;
+        if (!clip)
+            std::printf("SC-240: selected %lld, clips on MIDI track %d, last message %s\n",
+                        static_cast<long long>(id),
+                        document->store().db().execAndGet("SELECT COUNT(*) FROM clips WHERE track_id=2").getInt(),
+                        root.error().c_str());
         check(id > 0 && clip && clip->trackId == 2 && clip->posTicks == root.arrangement.geometry.tick(x) &&
                   clip->lengthTicks == 4 * quarter &&
                   clip->notes.size() == 2 && clip->notes[0].key == 38 && clip->notes[0].startTicks == quarter / 4 &&
