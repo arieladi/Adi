@@ -8796,6 +8796,23 @@ void browserDevices(AppCommands &commands, const std::filesystem::path &dir) {
             const auto picked = [&] { return db.execAndGet(
                 "SELECT count(*) FROM device_chain_colors WHERE chain_id=909 AND color=0").getInt() == 1; };
             check(picked(), "SC-308: the rack chain menu assigns the first palette colour");
+            const auto firstColour = document->ops().nextUndo();
+            const auto sameColourMenu = chainMenu();
+            bool clickedColour = false;
+            for (juce::PopupMenu::MenuItemIterator it(sameColourMenu); it.next();)
+                if (auto *chooser = it.getItem().customComponent.get()) {
+                    chooser->mouseUp(pressAt(*chooser, {7.f, 7.f}));
+                    clickedColour = true;
+                    break;
+                }
+            refresh();
+            const auto repeatedColour = document->ops().nextUndo();
+            check(clickedColour && firstColour && repeatedColour && firstColour->txnId == repeatedColour->txnId && picked(),
+                  "SC-308: choosing the current colour keeps Undo on the first colour edit");
+            if (firstColour && repeatedColour && firstColour->txnId != repeatedColour->txnId) {
+                root.command(AppCommands::Undo);
+                refresh();
+            }
             const auto editInfo = infoAction(chainMenu());
             check(static_cast<bool>(editInfo), "SC-308: a rack chain offers Edit Info Text");
             if (editInfo) {
