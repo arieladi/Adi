@@ -9,6 +9,7 @@
 // file must then match a fresh one object for object.
 
 #include "adi/media/media_ops.hpp"
+#include "older_minor_fixture.hpp"
 #include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
@@ -706,9 +707,10 @@ std::map<std::string, std::vector<std::string>> allRows(SQLite::Database& db) {
 
 const std::vector<std::string> kSessionTables{"scenes", "clip_slots", "clip_launch"};
 
-/// The marker every 1.30 song carries, as allRows() prints its row after the id.
+/// The marker every 1.30 song carries, as allRows() prints its row, under
+/// its reserved id below 0.
 const std::string kWarpMarkerRow =
-    "org.adidaw.clip-warp|settings|project|NULL|essential|1030|application/octet-stream|NULL|";
+    "-1030|org.adidaw.clip-warp|settings|project|NULL|essential|1030|application/octet-stream|NULL|";
 /// What a reader below 1.30 is told about that marker alone.
 const std::string kWarpRefusal =
     "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30)";
@@ -739,10 +741,7 @@ std::string takeUpgradeRows(std::map<std::string, std::vector<std::string>>& bef
     meta(after["adi_meta"]);
     if (fromMinor < kClipBeatOriginSchemaUserVersion % 1000) {
         auto& rows = after["extensions"];
-        const auto marker = std::find_if(rows.begin(), rows.end(), [](const std::string& row) {
-            const auto bar = row.find('|');
-            return bar != std::string::npos && row.compare(bar + 1, std::string::npos, kWarpMarkerRow) == 0;
-        });
+        const auto marker = std::find(rows.begin(), rows.end(), kWarpMarkerRow);
         if (marker == rows.end()) wrong += " the 1.30 step wrote no clip-warp marker;";
         else rows.erase(marker);
     }
@@ -1624,8 +1623,8 @@ void testWarpMigration() {
           "both new tables are there and empty: no clip gains an origin or a setting");
     check(db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-warp' AND key='settings' "
                         "AND criticality='essential' AND min_reader=1030 AND scope_kind='project' "
-                        "AND scope_id IS NULL AND data IS NULL").getInt() == 1,
-          "the step writes the essential marker clip-warp/settings at 1030, as staged");
+                        "AND scope_id IS NULL AND data IS NULL AND id=-1030").getInt() == 1,
+          "the step writes the essential marker clip-warp/settings at 1030, as staged, under its reserved id -1030");
     auto expected = rowsBefore;
     const auto changed = takeUpgradeRows(expected, rowsAfter, 28);
     check(changed.empty(), "every other row of every table is unchanged, the version stamp aside, "
@@ -1856,6 +1855,61 @@ void testOlderReaderAndWarpSong() {
     check(project->close(), "the newer song closes");
     project.reset();
     check(userVersion(file) == kUserVersion + 1, "and keeps its newer version stamp");
+}
+
+/// The upgrade writes the clip-warp marker outside the op log. In 1.28 an id a
+/// delete frees is free again, so the marker must not take one: the saved
+/// inverse of an earlier delete puts its row back under that very id.
+void testWarpMarkerKeepsOlderUndo() {
+    section("schema 1.30: Undo of an edit made before the upgrade that freed an extension id");
+    adi::test::TempDirectory temp("migrate", "warp-marker-id");
+    const auto file = temp.path() / "freed-extension-id.adi";
+    const char* memory = "SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-scale' "
+                         "AND key='last-local-scale' AND scope_kind='clip' AND scope_id=21";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create the song that becomes a 1.28 song");
+        if (!project) return;
+        auto& db = project->db();
+        adi::test::dropObjectsAddedAfter(db, 28);
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys');"
+                "INSERT INTO mixer_strip(track_id) VALUES(11);"
+                "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(21,11,'midi','Riff',0,960);"
+                "INSERT INTO extensions(id,ns,key,scope_kind,scope_id,mime,data) VALUES(1,'org.adidaw.clip-scale',"
+                "'last-local-scale','clip',21,'application/json',CAST('{\"mask\":2741,\"root\":2,\"scale\":\"Major\"}' AS BLOB))");
+        db.exec("PRAGMA user_version=1028; UPDATE adi_meta SET value='28' WHERE key='schema_minor'");
+        check(db.execAndGet("SELECT max(id) FROM extensions").getInt() == 1,
+              "the clip's remembered scale holds the highest extension id");
+        const auto deleted = OpJournal(*project).commit(sessionOp("clip.delete", {{"id", 21}}));
+        check(deleted.ok && db.execAndGet("SELECT count(*) FROM extensions").getInt() == 0,
+              "a 1.28 edit deletes the clip and its remembered scale, freeing id 1: " + deleted.error);
+        check(project->close(), "the 1.28 song closes");
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 28 && !project->readOnly(),
+          "the 1.28 song with the delete in its history is upgraded");
+    if (!project) return;
+    auto& db = project->db();
+    check(db.execAndGet("SELECT id FROM extensions WHERE ns='org.adidaw.clip-warp' AND key='settings'").getInt64() ==
+              kClipWarpMarkerId,
+          "the marker sits at its reserved id, outside every id an allocator hands out");
+    History history(*project);
+    const auto undone = history.undo();
+    check(undone.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=21").getInt() == 1 &&
+              db.execAndGet(memory).getInt() == 1 && db.execAndGet("SELECT id FROM extensions WHERE scope_id=21").getInt() == 1,
+          "Undo after the upgrade brings the clip and its remembered scale back under id 1: " + undone.error);
+    const auto redone = history.redo();
+    check(redone.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=21").getInt() == 0 &&
+              db.execAndGet(memory).getInt() == 0,
+          "Redo deletes them again: " + redone.error);
+    check(db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-warp' AND key='settings' "
+                        "AND id=" + std::to_string(kClipWarpMarkerId) + " AND criticality='essential' AND min_reader=1030")
+                  .getInt() == 1 &&
+              checkProject(*project).clean(),
+          "the marker is untouched throughout and the song checks clean");
+    check(project->close(), "the upgraded song closes");
 }
 
 /// A 1.23 song as that format made it, with an audio clip, a faded clip and the
@@ -2091,6 +2145,7 @@ int runAll() {
     testWarpMigration();
     testWarpSongSavesAndReopens();
     testOlderReaderAndWarpSong();
+    testWarpMarkerKeepsOlderUndo();
     testFadeMigration();
     testFadeTablesInANewProject();
     testUpgradeSafety();

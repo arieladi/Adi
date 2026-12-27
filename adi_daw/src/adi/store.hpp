@@ -69,6 +69,10 @@ inline constexpr std::array<int, 6> kEmptySchemaMinors{26, 27, 29, 32, 40, 49};
     return false;
 }
 inline constexpr int kClipBeatOriginSchemaUserVersion = 1030; // SC-210, SC-211: the first format that stores a clip's beat origin and its own Warp settings (TM-WT-02)
+/// The id of the essential marker org.adidaw.clip-warp/settings. Every
+/// allocator hands out ids above 0, so a saved inverse, a replayed edit or a
+/// copied row can never claim it; nor can the marker claim theirs.
+inline constexpr std::int64_t kClipWarpMarkerId = -kClipBeatOriginSchemaUserVersion;
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kScaleModeSchemaUserVersion = 1039; // SC-362, staged
 inline constexpr int kTimeRulerSchemaUserVersion = 1038; // SC-361, staged
@@ -502,7 +506,8 @@ std::vector<std::string> tablesAddedAfter(int fromMinor);
 /// Writes the markers every song of minor `minor` carries, as schema.sql and
 /// the migration write them (today: org.adidaw.clip-warp/settings from 1.30).
 /// The migration and a restored history state share it, so a state saved
-/// before 1.30 cannot leave a 1.30 song without its marker.
+/// before 1.30 cannot leave a 1.30 song without its marker. Each marker goes
+/// under its reserved id below 0 (kClipWarpMarkerId).
 void writeSchemaMarkers(SQLite::Database&, int minor);
 
 }  // namespace adi

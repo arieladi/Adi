@@ -685,9 +685,13 @@ const std::vector<MigrationStep>& migrationSteps() {
 }
 
 void writeSchemaMarkers(SQLite::Database& db, int minor) {
+    // The marker is written outside the op log, under its reserved id below 0.
+    // Under max(id)+1 it could take an id that a saved inverse or a replayed
+    // edit puts a row back under, and that Undo or Redo would then fail.
+    static_assert(kClipWarpMarkerId == -1030, "schema.sql writes the marker under id -1030");
     if (minor >= clipWarpSettingsVersion % 1000)
-        db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
-                "VALUES('org.adidaw.clip-warp','settings','essential',1030) "
+        db.exec("INSERT INTO extensions(id,ns,key,criticality,min_reader) "
+                "VALUES(-1030,'org.adidaw.clip-warp','settings','essential',1030) "
                 "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
                 "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
 }

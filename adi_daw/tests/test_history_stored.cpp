@@ -823,6 +823,51 @@ void olderStateKeepsWarpMarker() {
           "a 1.28 state restored into a 1.30 song leaves the clip-warp marker in place");
 }
 
+// The marker a restored older state gets back is written outside the op
+// log. It must not take an id that the edits around that state put a row
+// back under: here the Undo of a delete after a stored root is installed.
+void olderStateKeepsUndoIds() {
+    Project p;
+    auto &db = p.store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys');"
+            "INSERT INTO mixer_strip(track_id) VALUES(11);"
+            "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(21,11,'midi','A',0,960),"
+            "(22,11,'midi','B',960,960);"
+            "INSERT INTO extensions(ns,key,scope_kind,scope_id,mime,data) VALUES"
+            "('org.adidaw.clip-scale','last-local-scale','clip',21,'application/json',"
+            "CAST('{\"mask\":2741,\"root\":2,\"scale\":\"Major\"}' AS BLOB)),"
+            "('org.adidaw.clip-scale','last-local-scale','clip',22,'application/json',"
+            "CAST('{\"mask\":2741,\"root\":4,\"scale\":\"Major\"}' AS BLOB))");
+    const auto freed = db.execAndGet("SELECT id FROM extensions WHERE scope_id=22").getInt64();
+    require(freed == db.execAndGet("SELECT max(id) FROM extensions").getInt64(),
+            "clip B's remembered scale holds the highest extension id");
+    p.commit("clip.delete", {{"id", 22}});
+    // The stored root of the song after the delete, as 1.28 saved it.
+    auto state = history_detail::checkpointState(*p.store);
+    state["schema_minor"] = 28;
+    const auto later = tablesAddedAfter(28);
+    Payload known = Payload::array();
+    for (const auto &table : state.at("tables"))
+        if (std::find(later.begin(), later.end(), table.at("name").get<std::string>()) == later.end())
+            known.push_back(table);
+    state["tables"] = std::move(known);
+    dropLaterMarkers(state, 1028);
+    {
+        SQLite::Transaction transaction(db);
+        history_detail::installCheckpoint(*p.store, state, true);
+        transaction.commit();
+    }
+    check(warpMarkers(*p.store) == 1 &&
+              db.execAndGet("SELECT count(*) FROM extensions WHERE id=" + std::to_string(freed)).getInt() == 0,
+          "the restored 1.28 state gets its marker back, and not under the id the delete freed");
+    History history(*p.store);
+    const auto undone = history.undo();
+    check(undone.ok && rows(*p.store, "clips") == 2 &&
+              db.execAndGet("SELECT scope_id FROM extensions WHERE id=" + std::to_string(freed)).getInt64() == 22,
+          "Undo of the delete puts clip B and its remembered scale back under their ids: " + undone.error);
+    check(warpMarkers(*p.store) == 1 && checkProject(*p.store).clean(), "the marker stays and the song checks clean");
+}
+
 void corruptionRollback() {
     Project p;
     History h(*p.store);
@@ -1475,6 +1520,7 @@ int main(int argc, char **argv) {
         incompleteAnchor();
         legacyCheckpoint();
         olderStateKeepsWarpMarker();
+        olderStateKeepsUndoIds();
         corruptionRollback();
     } catch (const std::exception &error) {
         check(false, std::string("exception: ") + error.what());
