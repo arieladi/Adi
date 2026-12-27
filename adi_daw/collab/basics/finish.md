@@ -2369,3 +2369,7 @@ CLAIMED SC-242, inspector, 2026-12-27 · follow-up to staged Custom layouts. In 
 SC-615 · `routingChooserMenus` · planned about 45 test and 45 product lines, final tests +53/−3 and product +50/−36. Seven failures first. The track menu offers configured singles after pairs and rechecks a choice before applying it. Mono-only devices start on their first enabled single. Output Config warns on disabling an active mono route. Undo, retained routes and meter colour passed. Existing 1.31 gate unchanged. All 27 window targets passed. The full run had a Session Warp transition failure and library timeout, both passed on the same commit when retried. Loudness self-skipped.
 
 For win: codex/sc615-track-mono-menu at b93a431de is ready
+
+## RAM mode on selected audio clips · checker · 27 December 2026
+
+CLAIMED SC-219, checker, 2026-12-27 · follow-up on the multi-clip selection in Clip View only, after the original single-clip work landed. Live 12 sections 8.4.5 and 8.13. Plan about 35 test and 25 product lines in clipViewMulti and Clip View. Check mixed settings, one Undo and existing format gate.
