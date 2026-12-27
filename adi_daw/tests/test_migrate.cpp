@@ -17,6 +17,7 @@
 #include "adi/check.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/clip_warp_settings.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/engine/launch_store.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
@@ -708,9 +709,9 @@ std::map<std::string, std::vector<std::string>> allRows(SQLite::Database& db) {
 const std::vector<std::string> kSessionTables{"scenes", "clip_slots", "clip_launch"};
 
 /// The marker every 1.30 song carries, as allRows() prints its row, under
-/// its reserved id below 0.
+/// its id 0, which no allocator hands out.
 const std::string kWarpMarkerRow =
-    "-1030|org.adidaw.clip-warp|settings|project|NULL|essential|1030|application/octet-stream|NULL|";
+    "0|org.adidaw.clip-warp|settings|project|NULL|essential|1030|application/octet-stream|NULL|";
 /// What a reader below 1.30 is told about that marker alone.
 const std::string kWarpRefusal =
     "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30)";
@@ -1623,8 +1624,8 @@ void testWarpMigration() {
           "both new tables are there and empty: no clip gains an origin or a setting");
     check(db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-warp' AND key='settings' "
                         "AND criticality='essential' AND min_reader=1030 AND scope_kind='project' "
-                        "AND scope_id IS NULL AND data IS NULL AND id=-1030").getInt() == 1,
-          "the step writes the essential marker clip-warp/settings at 1030, as staged, under its reserved id -1030");
+                        "AND scope_id IS NULL AND data IS NULL AND id=0").getInt() == 1,
+          "the step writes the essential marker clip-warp/settings at 1030, as staged, under id 0");
     auto expected = rowsBefore;
     const auto changed = takeUpgradeRows(expected, rowsAfter, 28);
     check(changed.empty(), "every other row of every table is unchanged, the version stamp aside, "
@@ -1894,7 +1895,7 @@ void testWarpMarkerKeepsOlderUndo() {
     auto& db = project->db();
     check(db.execAndGet("SELECT id FROM extensions WHERE ns='org.adidaw.clip-warp' AND key='settings'").getInt64() ==
               kClipWarpMarkerId,
-          "the marker sits at its reserved id, outside every id an allocator hands out");
+          "the marker sits at id 0, which no allocator hands out");
     History history(*project);
     const auto undone = history.undo();
     check(undone.ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=21").getInt() == 1 &&
@@ -1909,6 +1910,105 @@ void testWarpMarkerKeepsOlderUndo() {
                   .getInt() == 1 &&
               checkProject(*project).clean(),
           "the marker is untouched throughout and the song checks clean");
+    check(project->close(), "the upgraded song closes");
+}
+
+/// The extension ids a 1.28 song's edits give out, as text: "id:ns" per row.
+std::string extensionIds(SQLite::Database& db) {
+    std::string out;
+    SQLite::Statement query(db, "SELECT id,ns FROM extensions ORDER BY id");
+    while (query.executeStep())
+        out += std::to_string(query.getColumn(0).getInt64()) + ":" + query.getColumn(1).getString() + " ";
+    return out;
+}
+
+/// Some edits let SQLite choose an extension id: max(id)+1. A 1.28 song with
+/// no extension row gives its first one id 1, and the edits recorded after it
+/// name that id. The marker the upgrade adds must not change the id that Redo
+/// gives the row back, or the Redo of the later edit is refused.
+void testWarpMarkerKeepsOlderRedo() {
+    section("schema 1.30: Undo and Redo across the upgrade of edits that let SQLite choose an extension id");
+    adi::test::TempDirectory temp("migrate", "warp-marker-redo");
+    const auto file = temp.path() / "loop-then-silence.adi";
+    std::string loopAt28;
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create the song that becomes a 1.28 song");
+        if (!project) return;
+        auto& db = project->db();
+        adi::test::dropObjectsAddedAfter(db, 28);
+        db.exec("PRAGMA user_version=1028; UPDATE adi_meta SET value='28' WHERE key='schema_minor'");
+        check(db.execAndGet("SELECT count(*) FROM extensions").getInt() == 0,
+              "the 1.28 song has no extension row, as many 1.28 songs have none");
+        const auto loop = OpJournal(*project).commit(sessionOp("arranger.setLoopRange", {{"start", 0}, {"end", 7680}}));
+        check(loop.ok, "a 1.28 edit sets the Arrangement loop: " + loop.error);
+        loopAt28 = extensionIds(db);
+        check(loopAt28 == "1:org.adidaw.arranger ", "1.28 gives the loop row id 1: " + loopAt28);
+        const auto silence = clip_edit::prepareInsertSilence(*project, 0, 1920, 48000);
+        const auto inserted = clip_edit::commitPrepared(*project, silence);
+        check(silence.ok && inserted.ok, "a 1.28 Insert Silence moves the loop, naming its row by id: " + inserted.error);
+        check(project->close(), "the 1.28 song closes");
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 28 && !project->readOnly(),
+          "the 1.28 song with both edits in its history is upgraded");
+    if (!project) return;
+    auto& db = project->db();
+    History history(*project);
+    const auto first = history.undo();
+    const auto second = history.undo();
+    check(first.ok && second.ok && !arranger_loop::loopRow(db),
+          "Undo twice after the upgrade takes back the Insert Silence and the loop: " + first.error + second.error);
+    const auto loopAgain = history.redo();
+    check(loopAgain.ok && arranger_loop::loopRow(db) &&
+              arranger_loop::loopRow(db)->at("id") == 1,
+          "Redo sets the loop again under id 1, as in 1.28: " + loopAgain.error + " ids " + extensionIds(db));
+    const auto silenceAgain = history.redo();
+    check(silenceAgain.ok, "Redo of the Insert Silence finds the loop row it names: " + silenceAgain.error);
+    const auto moved = arranger_loop::loopRow(db);
+    const auto region = moved ? arranger_loop::parseLoopData(*moved) : std::nullopt;
+    check(region && region->at("start") == 1920 && region->at("end") == 7680 + 1920 &&
+              db.execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-warp' AND key='settings' "
+                            "AND id=" + std::to_string(kClipWarpMarkerId) + " AND min_reader=1030").getInt() == 1 &&
+              checkProject(*project).clean(),
+          "the loop moved by the silence, the marker stays, and the song checks clean");
+    check(project->close(), "the upgraded song closes");
+}
+
+/// No ADI writes an extension row under id 0, but another tool may have. The
+/// upgrade keeps that row as it is and puts the marker one below the lowest
+/// id. The row at 0 keeps max(id) where it was, so the next id is still 1.
+void testWarpMarkerBesideRowAtZero() {
+    section("schema 1.30: an older song that already holds an extension row under id 0");
+    adi::test::TempDirectory temp("migrate", "warp-marker-zero");
+    const auto file = temp.path() / "row-at-zero.adi";
+    {
+        StoreError error{};
+        auto project = Store::create(file, error);
+        check(project != nullptr, "create the song that becomes a 1.28 song");
+        if (!project) return;
+        auto& db = project->db();
+        adi::test::dropObjectsAddedAfter(db, 28);
+        db.exec("INSERT INTO extensions(id,ns,key,data) VALUES(0,'org.test','kept',x'01')");
+        db.exec("PRAGMA user_version=1028; UPDATE adi_meta SET value='28' WHERE key='schema_minor'");
+        check(project->close(), "the 1.28 song closes");
+    }
+    StoreError error{};
+    auto project = Store::open(file, error);
+    check(project && error == StoreError::Ok && project->upgradedFromMinor() == 28 && !project->readOnly(),
+          "the song is upgraded, not refused");
+    if (!project) return;
+    auto& db = project->db();
+    check(extensionIds(db) == "-1:org.adidaw.clip-warp 0:org.test ",
+          "the row at 0 stays, and the marker goes one below it: " + extensionIds(db));
+    const auto loop = OpJournal(*project).commit(sessionOp("arranger.setLoopRange", {{"start", 0}, {"end", 7680}}));
+    check(loop.ok && arranger_loop::loopRow(db) && arranger_loop::loopRow(db)->at("id") == 1,
+          "the next row with no id still gets 1: " + loop.error + " ids " + extensionIds(db));
+    check(project->essentialExtensionProblem(kUserVersion).empty() && !project->essentialExtensionProblem(1028).empty() &&
+              checkProject(*project).clean(),
+          "the song carries its marker, a 1.28 reader is still refused, and the song checks clean");
     check(project->close(), "the upgraded song closes");
 }
 
@@ -2318,6 +2418,8 @@ int runAll() {
     testWarpSongSavesAndReopens();
     testOlderReaderAndWarpSong();
     testWarpMarkerKeepsOlderUndo();
+    testWarpMarkerKeepsOlderRedo();
+    testWarpMarkerBesideRowAtZero();
     testFadeMigration();
     testFadeTablesInANewProject();
     testUpgradeSafety();

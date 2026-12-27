@@ -1411,10 +1411,11 @@ CREATE TABLE clip_warp_settings (
 
 -- A reader which ignores these parameters would play a different sound. Every
 -- 1.30 song carries this marker; the 1.30 step writes it into an older song.
--- Its id is reserved and below 0: no allocator, saved inverse or copied row
--- ever holds an id below 1, so the marker never takes the id of a row that
--- Undo or Redo puts back.
+-- Its id is 0. No allocator hands out 0, and SQLite gives a row with no id
+-- max(id)+1, which the marker leaves as the song had it. So the marker never
+-- takes the id of a row that Undo or Redo puts back, and it changes no id an
+-- edit gets.
 INSERT INTO extensions(id,ns,key,criticality,min_reader)
-VALUES(-1030,'org.adidaw.clip-warp','settings','essential',1030)
+VALUES(0,'org.adidaw.clip-warp','settings','essential',1030)
 ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET
     criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader);

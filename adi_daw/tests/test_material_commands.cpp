@@ -2,6 +2,7 @@
 #include "session_schema_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "temp_directory.hpp"
+#include "adi/check.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -131,6 +132,56 @@ void pasteBeatOriginIntoPlainProject() {
     check(paste.ok && clip_edit::commitPrepared(*target.store,paste).ok &&
           plain.execAndGet("SELECT count(*) FROM audio_clips WHERE clip_id=9 AND warp_enabled=1").getInt()==1,
           "SC-210: paste a warped clip with a beat origin into a project without the beat origin table");
+}
+// SC-210, SC-211: Duplicate copies a clip's beat origin and its own Warp
+// settings, and Undo takes the copies away. Deleting the track takes both
+// rows with the clip; Undo puts them back as they were, and Redo deletes them.
+void duplicateAndDeleteWarpRows() {
+    Project p;
+    auto& db=p.store->db();
+    auto staged=clip_edit::prepareImportAudio(*p.store,p.options(),48000);
+    if(!clip_edit::commitMaterial(*p.store,staged).ok)throw std::runtime_error("warp rows import failed");
+    db.exec("UPDATE clips SET time_base=0,pos_ticks=0,pos_ns=NULL,length_ticks=123000,length_ns=NULL WHERE id=7");
+    const std::vector<WarpMarker> markers{{0,0},{1024,123000}};
+    const auto encoded=audio::writeWarpMap(markers,1024);
+    if(!encoded)throw std::runtime_error("warp rows marker fixture failed");
+    {
+        SQLite::Statement warp(db,"UPDATE audio_clips SET warp_enabled=1,warp_mode=?,warp_markers=? WHERE clip_id=7");
+        warp.bind(1,audio::warpModeName(audio::WarpMode::Beats));
+        warp.bind(2,encoded.bytes.data(),static_cast<int>(encoded.bytes.size()));
+        warp.exec();
+    }
+    db.exec("INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,8,1,40)");
+    const auto origin=clip_edit::prepareBeatOrigin(*p.store,7,40000,48000);
+    check(origin.ok && clip_edit::commitPrepared(*p.store,origin).ok,"SC-210: save a beat origin on the warped clip");
+    const auto rowsOf=[&](std::int64_t clip) {
+        std::string out;
+        SQLite::Statement settings(db,"SELECT preserve,loop_mode,transient_envelope FROM clip_warp_settings WHERE clip_id=?");
+        settings.bind(1,clip);
+        if(settings.executeStep())
+            out+="w"+std::to_string(settings.getColumn(0).getInt())+"/"+std::to_string(settings.getColumn(1).getInt())+"/"+
+                 std::to_string(settings.getColumn(2).getInt());
+        SQLite::Statement origins(db,"SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=?");
+        origins.bind(1,clip);
+        if(origins.executeStep())out+=" o"+std::to_string(origins.getColumn(0).getInt64());
+        return out;
+    };
+    const std::string both="w8/1/40 o40000";
+    check(rowsOf(7)==both,(std::string("SC-211: the clip holds its own Warp settings and its beat origin: ")+rowsOf(7)).c_str());
+    const auto duplicate=clip_edit::prepareDuplicate(*p.store,7,9,21,{0,240000},48000);
+    check(duplicate.ok && clip_edit::commitPrepared(*p.store,duplicate).ok && rowsOf(9)==both && rowsOf(7)==both,
+          (std::string("SC-210, SC-211: Duplicate gives the copy the same Warp settings and beat origin: ")+duplicate.error+" "+rowsOf(9)).c_str());
+    check(History(*p.store).undo().ok && db.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt()==0 &&
+          rowsOf(9).empty() && rowsOf(7)==both,
+          "Undo of the Duplicate takes the copy and its two rows away, and leaves the original's");
+    OpRequest remove;remove.opType="track.delete";remove.payload={{"id",21}};
+    const auto deleted=OpJournal(*p.store).commit(remove);
+    check(deleted.ok && rowsOf(7).empty() &&
+          db.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt()+db.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==0,
+          (std::string("deleting the track takes the clip's Warp settings and beat origin with it: ")+deleted.error).c_str());
+    check(History(*p.store).undo().ok && rowsOf(7)==both,"Undo of the track delete puts both rows back as they were");
+    check(History(*p.store).redo().ok && rowsOf(7).empty(),"Redo deletes them again");
+    check(History(*p.store).undo().ok && rowsOf(7)==both && checkProject(*p.store).clean(),"and the song checks clean");
 }
 // Every staged clip child table stays behind when the receiving project lacks
 // it, and the paste says it left settings out. clip_warp_settings has been in
@@ -1083,4 +1134,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

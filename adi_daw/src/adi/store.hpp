@@ -69,10 +69,12 @@ inline constexpr std::array<int, 6> kEmptySchemaMinors{26, 27, 29, 32, 40, 49};
     return false;
 }
 inline constexpr int kClipBeatOriginSchemaUserVersion = 1030; // SC-210, SC-211: the first format that stores a clip's beat origin and its own Warp settings (TM-WT-02)
-/// The id of the essential marker org.adidaw.clip-warp/settings. Every
-/// allocator hands out ids above 0, so a saved inverse, a replayed edit or a
-/// copied row can never claim it; nor can the marker claim theirs.
-inline constexpr std::int64_t kClipWarpMarkerId = -kClipBeatOriginSchemaUserVersion;
+/// The id of the essential marker org.adidaw.clip-warp/settings. No
+/// allocator hands out 0: RowIds and the Session marker take ids above 0, and
+/// SQLite gives a row with no id max(id)+1. Under 0 the marker leaves max(id)
+/// as the song had it, so every id an edit gets is the one 1.28 gave, and a
+/// saved inverse, a replayed edit or a copied row never meets the marker.
+inline constexpr std::int64_t kClipWarpMarkerId = 0;
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kScaleModeSchemaUserVersion = 1039; // SC-362, staged
 inline constexpr int kTimeRulerSchemaUserVersion = 1038; // SC-361, staged
@@ -522,8 +524,10 @@ std::vector<std::string> tablesAddedAfter(int fromMinor);
 /// Writes the markers every song of minor `minor` carries, as schema.sql and
 /// the migration write them (today: org.adidaw.clip-warp/settings from 1.30).
 /// The migration and a restored history state share it, so a state saved
-/// before 1.30 cannot leave a 1.30 song without its marker. Each marker goes
-/// under its reserved id below 0 (kClipWarpMarkerId).
+/// before 1.30 cannot leave a 1.30 song without its marker. The marker goes
+/// under id 0 (kClipWarpMarkerId). Should an older song hold another row at
+/// id 0, it goes one below the lowest id: that row already keeps max(id) at 0
+/// or above, so the marker still changes no id an edit gets.
 void writeSchemaMarkers(SQLite::Database&, int minor);
 
 }  // namespace adi

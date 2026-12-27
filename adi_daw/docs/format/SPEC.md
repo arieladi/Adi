@@ -749,10 +749,16 @@ all saved values intact. The column ranges are the table's CHECKs:
 The essential project marker `org.adidaw.clip-warp/settings`, minimum
 reader 1030, says that a reader which ignores these settings would play a
 different sound. Every 1.30 song carries it: a new song from `schema.sql`,
-an older song from the 1.30 step of its upgrade. Its row id is reserved:
--1030. Row ids are allocated above 0, so no saved inverse, replayed edit or
-copied row can hold the marker's id, and the marker never takes theirs. A
-writer MUST NOT write the marker under any other id. A history state saved
+an older song from the 1.30 step of its upgrade. Its row id is 0. No
+allocator hands out 0: ADI's allocators take ids above 0, and SQLite gives
+a row inserted with no id max(id)+1. A marker under 0 leaves max(id) as the
+song had it, so every edit gets the id it got before 1.30, and no saved
+inverse, replayed edit or copied row meets the marker. A marker below 0
+would not do: in a table with no other row it becomes max(id), and the next
+row would get -1029 where 1.28 gave 1. A writer MUST NOT write the marker
+under any other id, with one exception: when an older song already holds
+another row under id 0, the marker goes one below the lowest id. That row
+keeps max(id) at 0 or above, so ids stay as they were. A history state saved
 before 1.30 has no marker; restoring it into a 1.30 song keeps the marker
 (§8.6). A reader below 1.30 that lacks the settings table is told its
 name. A reader that has the table and reads it keeps editing the song
@@ -1548,10 +1554,11 @@ A file older than 1.3 has no `history_snapshots` table; a 1.3 reader treats that
 as "no snapshots".
 
 A history state saved by an older minor lacks the markers that the song's
-own minor writes. Restoring it, by any path, writes them again under their
-reserved ids: in a 1.30 song, `org.adidaw.clip-warp/settings` at id -1030
-(§6.4). The id lies outside every allocated id, so the edits recorded
-around that state still Undo and Redo.
+own minor writes. Restoring it, by any path, writes them again: in a 1.30
+song, `org.adidaw.clip-warp/settings` at id 0 (§6.4). No allocator hands out
+0 and the marker leaves max(id) as it was, so the edits recorded around that
+state still Undo and Redo, and a row inserted with no id gets the id it got
+before.
 
 ### 8.7 Agent requests (schema 1.4)
 
@@ -1813,9 +1820,10 @@ is unchanged.
 
 Schema 1.30 adds only `clip_beat_origins` and `clip_warp_settings`, both
 empty, and writes one row: the essential project marker
-`org.adidaw.clip-warp/settings` with minimum reader 1030, under its
-reserved id -1030 (§6.4). The upgrade writes it outside the op log, so it
-must not take an id that an older edit's Undo puts a row back under. No
+`org.adidaw.clip-warp/settings` with minimum reader 1030, under id 0
+(§6.4). The upgrade writes it outside the op log, so it must not take an id
+that an older edit's Undo puts a row back under, nor change the id that
+SQLite gives a row inserted with no id (max(id)+1). No
 other row is written, and the Warp maps of existing clips are kept byte for
 byte.
 1.29 stays empty (ADR-0318 d12).

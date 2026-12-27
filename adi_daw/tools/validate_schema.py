@@ -58,9 +58,9 @@ Checks, in order:
   9i. Schema 1.30 (TM-WT-02) adds only clip_beat_origins (SC-210) and
      clip_warp_settings (SC-211) over the frozen 1.28, both STRICT, owned by
      their audio clip and empty in a new song, with the essential project
-     marker org.adidaw.clip-warp/settings at minimum reader 1030, under its
-     reserved id -1030 below every allocated id. Its staged files in
-     pending/ are gone.
+     marker org.adidaw.clip-warp/settings at minimum reader 1030, under id 0,
+     which no allocator hands out and which leaves max(id) as it was. Its
+     staged files in pending/ are gone.
   9e. Reserved track routing 1.31 adds two owned tables, a source index and
      an essential 1.31 reader marker while leaving the released minor intact.
   9h. Check 9 itself fails when a used lower minor has no frozen file or an
@@ -1179,11 +1179,16 @@ def main() -> int:
                 marker = warp.execute(
                     "SELECT id, criticality, min_reader, scope_kind, scope_id, data FROM extensions "
                     "WHERE ns='org.adidaw.clip-warp' AND key='settings'").fetchall()
-                # The id is reserved below 0, where no allocator, saved inverse
-                # or copied row ever reaches, so Undo across the upgrade works.
-                if before_markers or marker != [(-1030, "essential", 1030, "project", None, None)]:
+                # Id 0: no allocator hands it out, and it leaves max(id) as it
+                # was, so a row inserted with no id gets 1 in an otherwise empty
+                # table, as in 1.28, and Undo and Redo across the upgrade work.
+                if before_markers or marker != [(0, "essential", 1030, "project", None, None)]:
                     fail("a new 1.30 song must carry the essential marker clip-warp/settings at 1030 "
-                         f"under id -1030: {marker}")
+                         f"under id 0: {marker}")
+                warp.execute("INSERT INTO extensions(ns, key) VALUES ('org.test', 'next')")
+                if warp.execute("SELECT id FROM extensions WHERE ns='org.test'").fetchone() != (1,):
+                    fail("in a new 1.30 song the first row inserted with no id must get id 1, as in 1.28")
+                warp.execute("DELETE FROM extensions WHERE ns='org.test'")
                 warp.executescript("""
                     INSERT INTO tracks(id, kind) VALUES (11, 'audio'), (12, 'midi');
                     INSERT INTO media_files(id, hash_blake3) VALUES (70, 'warp-settings');
