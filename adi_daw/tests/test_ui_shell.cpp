@@ -49990,6 +49990,27 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (!resetTo(beforeDrag))
         return;
 
+    // SC-347: compare with a full preview at the same release height.
+    const auto opposite = start.translated(0.f, -12.f);
+    canvas.mouseDown(pressAt(canvas, start, bend));
+    canvas.mouseDrag(dragAt(canvas, start, opposite, bend));
+    canvas.mouseUp(dragAt(canvas, start, dragged, bend));
+    root.frame();
+    check(points() == edited, "SC-347: release on the other side of the line commits the final bend");
+    check(root.command(AppCommands::Undo) && undoStep() == beforeDrag && points() == original,
+          "SC-347: the final bend is a single Undo step");
+    if (!resetTo(beforeDrag))
+        return;
+
+    canvas.mouseDown(pressAt(canvas, start, bend));
+    canvas.mouseDrag(dragAt(canvas, start, dragged, bend));
+    canvas.mouseUp(dragAt(canvas, start, start, bend));
+    root.frame();
+    check(points() == original && undoStep() == beforeDrag,
+          "SC-347: returning to the press height on release leaves the line and Undo unchanged");
+    if (!resetTo(beforeDrag))
+        return;
+
     const auto envelope = load();
     constexpr double tension = .75;
     auto curve = automation::setCurve(envelope.data->id, envelope.lane->id, nullptr,
