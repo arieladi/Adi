@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #5/14 (landing 34): `codex/sc241-remove-loaded-tuning` at `d4ae2977b` — LAND
+
+Checked full diff against origin/main (ui_browser.{hpp,cpp}, test_ui_shell.cpp). key_map columns are NOT NULL STRICT; syncTuning() drops tuningSection_ focus if the active key or tuning changes (including after Undo); Delete/Backspace (via DeleteTrack mapping) re-syncs, verifies current generation/position, submits project.setKeyScale preserving root/scale/mask, and moves focus back to BrowserPanel without leaking to clip/track deletion. No findings.
+
+---
+
 ## 2026-12-28 — Review #4/14 (landing 34): `gemini/sc455-graph-release` at `2e0e4a1bb` — LAND
 
 Checked full diff against origin/main (ui_builtin_cards.cpp, ui_devices.{hpp,cpp}, test_ui_eq_pages.cpp, test_ui_shell.cpp). Both BuiltinCard::Drag and EqPreview::Edit record lastPoint at press and update it on every drag (both single-axis and pair branches). mouseUp invokes dragBuiltinGraph/dragEqHandle only when event.position != lastPoint, guarded by SafePointer<DevicePanelView> before endBuiltinGraph/releaseEqHandle. No findings (will also check ui_devices.cpp together with #12 sc326-xy-release).
