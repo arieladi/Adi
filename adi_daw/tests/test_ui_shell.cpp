@@ -32353,7 +32353,42 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
                   clip->notes[0].durationTicks == quarter / 8 && clip->notes[0].velocity == 77 &&
                   clip->notes[1].startTicks == 25 * quarter / 16 && clip->notes[1].velocity == 113 &&
                   pool().patterns.empty(), "SC-240: the drop makes editable notes with the original timing and dynamics");
-        if (!clip || clip->notes.size() != 2) return;
+        if (!clip || !clip->posTicks || clip->notes.size() != 2) return;
+        // The same file dropped onto the new clip applies a groove without inserting more notes.
+        const auto inserted = OpJournal(document->store()).headSeq();
+        const auto &geometry = root.arrangement.geometry;
+        const juce::Point<int> inside{static_cast<int>(geometry.x(*clip->posTicks + quarter)), laneTop(root, 2) + 10};
+        const auto *lane = geometry.trackAt(root.reader(), inside.y);
+        const auto *hit = lane ? geometry.hit(*lane, geometry.tick(inside.x)) : nullptr;
+        check(hit && hit->id == id, "SC-240: the drop targets the existing MIDI clip");
+        if (!hit || hit->id != id) return;
+        canvas.itemDropped({drag("Broken.agr"), &browser.list, inside});
+        check(pool().patterns.empty() && OpJournal(document->store()).headSeq() == inserted,
+              "SC-240: a broken groove on a clip changes nothing");
+        const auto applyFile = [&](juce::DragAndDropTarget &target, juce::Point<int> point) {
+            const juce::DragAndDropTarget::SourceDetails file(good.description, &browser.list, point);
+            if (!target.isInterestedInDragSource(file)) return false;
+            target.itemDropped(file);
+            root.frame();
+            const auto applied = pool();
+            const auto *assigned = applied.forClip(id);
+            if (!assigned) return false;
+            const auto after = engine::readClipDetails(document->store(), id);
+            check(applied.patterns.size() == 1 && assigned->name == "Shuffle & Skip" && assigned->timing == 72. &&
+                      applied.amount == 63. && after.clip && after.clip->notes.size() == 2 && after.clip->notes[0].velocity == 77,
+                  "SC-240: apply the file's timing and keep the song amount and editable notes");
+            check(root.command(AppCommands::Undo) && pool().patterns.empty() && !pool().forClip(id) &&
+                      OpJournal(document->store()).headSeq() == inserted,
+                  "SC-240: one Undo removes both the assignment and import");
+            root.frame();
+            return true;
+        };
+        check(applyFile(canvas, inside), "SC-240: apply a groove file from a Place to a clip in Arrangement");
+        root.arrangement.selectClip(2, id);
+        if (!root.state().clipView) root.command(AppCommands::ToggleClipView);
+        root.frame();
+        check(applyFile(root.clipView, root.clipView.getLocalBounds().getCentre()),
+              "SC-240: apply a groove file from a Place in Clip View");
         check(root.submitEdit("note.setVelocity", {{"clip", id}, {"note", clip->notes.front().id}, {"vel", 113}},
                               "Change Velocity"), "SC-240: edit the first hit to match the second");
         root.frame();

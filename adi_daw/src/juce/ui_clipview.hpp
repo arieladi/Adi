@@ -903,7 +903,7 @@ class ClipViewPanel final : public juce::Component,
     bool envelopesShown() const noexcept { return (midi() || audioLanes()) && envelopesShown_; }
     juce::Button &envelopesTab() noexcept { return envelopesTab_; }
     juce::ComboBox &grooveChooser() noexcept { return grooveChooser_; }
-    bool pickGroove(std::int64_t target, std::int64_t key);
+    bool pickGroove(std::int64_t target, std::int64_t key, const juce::String &file = {});
     void visibilityChanged() override;
 
   private:

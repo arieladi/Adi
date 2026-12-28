@@ -12792,7 +12792,7 @@ void ArrangementCanvas::itemDropped(const SourceDetails &details) {
         if (!target) return;
         const auto tick = view.geometry.tick(details.localPosition.x);
         if (const auto* clip = view.geometry.hit(*target, tick)) {
-            if (key) view.root.clipView.pickGroove(clip->id, key);
+            view.root.clipView.pickGroove(clip->id, key, grooveFile);
         } else {
             view.root.grooves.makeClip(key, target->id, std::max<std::int64_t>(0, tick), grooveFile);
         }
