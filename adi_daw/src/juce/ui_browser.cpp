@@ -926,6 +926,43 @@ struct BrowserPanel::LibraryJob {
     std::future<std::optional<library::Item>> work;
     std::future<TrackTree> tracks;
 };
+std::filesystem::path BrowserPanel::dropFolderAt(juce::Point<int> point) const {
+    std::filesystem::path destination;
+    int label = selected_;
+    const bool sidebar = sidebarArea_.contains(point);
+    if (sidebar) {
+        label = -1;
+        for (int i = 0; i < static_cast<int>(sidebar_.size()); ++i)
+            if (sidebarRowBounds(i).contains(point)) {
+                label = i;
+                break;
+            }
+    }
+    if (label >= 0 && label < static_cast<int>(sidebar_.size())) {
+        const auto &entry = sidebar_[static_cast<std::size_t>(label)];
+        if (entry.glyph == Project)
+            destination = media::projectFolder(root_.editStore());
+        else if (!entry.place.empty()) {
+            for (const auto &place : listing().places)
+                if (entry.place == place.volumeId && !place.starterDrums && place.problem.empty())
+                    destination = place.root;
+        }
+    }
+    if (!sidebar) {
+        if (!list.getBounds().contains(point))
+            return {};
+        const auto at = point - list.getPosition();
+        const int row = list.getRowContainingPosition(at.x, at.y);
+        if (!destination.empty() && row >= 0 && row < static_cast<int>(rows_.size())) {
+            const auto &result = rows_[static_cast<std::size_t>(row)];
+            if (result.folder)
+                destination /= result.folder->path;
+            else if (result.file)
+                destination = result.file->path.parent_path();
+        }
+    }
+    return destination;
+}
 bool BrowserPanel::saveLibraryItemAt(juce::Point<int> point, std::int64_t track,
                                      std::optional<std::int64_t> clip) {
     if (!isVisible() || !getLocalBounds().contains(point))
@@ -933,40 +970,9 @@ bool BrowserPanel::saveLibraryItemAt(juce::Point<int> point, std::int64_t track,
     if (hotSwap_ || libraryJob_)
         return true;
     try {
-        std::filesystem::path destination;
-        int label = selected_;
-        const bool sidebar = sidebarArea_.contains(point);
-        if (sidebar) {
-            label = -1;
-            for (int i = 0; i < static_cast<int>(sidebar_.size()); ++i)
-                if (sidebarRowBounds(i).contains(point)) {
-                    label = i;
-                    break;
-                }
-        }
-        if (label >= 0 && label < static_cast<int>(sidebar_.size())) {
-            const auto &entry = sidebar_[static_cast<std::size_t>(label)];
-            if (entry.glyph == Project)
-                destination = media::projectFolder(root_.editStore());
-            else if (!entry.place.empty()) {
-                for (const auto &place : listing().places)
-                    if (entry.place == place.volumeId && !place.starterDrums && place.problem.empty())
-                        destination = place.root;
-            }
-        }
-        if (!sidebar) {
-            if (!list.getBounds().contains(point))
-                return true;
-            const auto at = point - list.getPosition();
-            const int row = list.getRowContainingPosition(at.x, at.y);
-            if (!destination.empty() && row >= 0 && row < static_cast<int>(rows_.size())) {
-                const auto &result = rows_[static_cast<std::size_t>(row)];
-                if (result.folder)
-                    destination /= result.folder->path;
-                else if (result.file)
-                    destination = result.file->path.parent_path();
-            }
-        }
+        if (!sidebarArea_.contains(point) && !list.getBounds().contains(point))
+            return true;
+        auto destination = dropFolderAt(point);
         if (destination.empty()) {
             root_.say(clip ? "Drop the clip on Current Project or a folder in Places."
                            : "Drop the track on Current Project or a folder in Places.");
@@ -3317,10 +3323,33 @@ std::optional<bool> BrowserPanel::sampleDropFolder(const SourceDetails &details)
     return {};
 }
 bool BrowserPanel::isInterestedInDragSource(const SourceDetails &details) {
-    return sampleDropFolder(details).has_value();
+    return sampleDropFolder(details).has_value() ||
+           (!hotSwap_ && root_.grooves.available && droppedGroove(details.description) != 0);
 }
 void BrowserPanel::itemDropped(const SourceDetails &details) {
-    if (const auto drumRack = sampleDropFolder(details)) root_.devices.saveSampleDrop(details, *drumRack);
+    if (const auto drumRack = sampleDropFolder(details)) {
+        root_.devices.saveSampleDrop(details, *drumRack);
+        return;
+    }
+    const auto grooveKey = droppedGroove(details.description);
+    if (!grooveKey || hotSwap_ || !root_.grooves.available)
+        return;
+    const auto pattern = root_.grooves.patternFor(grooveKey);
+    if (!pattern)
+        return;
+    const auto folder = dropFolderAt(details.localPosition);
+    if (folder.empty()) {
+        root_.say("Drop the groove on Current Project or a folder in Places.");
+        return;
+    }
+    try {
+        const auto saved = saveGrooveFile(folder, *pattern);
+        if (requestLibraryRescan)
+            requestLibraryRescan();
+        root_.say("Saved groove \"" + media::pathUtf8(saved.filename()) + "\".");
+    } catch (const std::exception &e) {
+        root_.say(e.what());
+    }
 }
 bool BrowserPanel::isInterestedInFileDrag(const juce::StringArray &files) {
     if (files.size() == 1 && libraryFileKind(media::pathFromUtf8(files[0].toStdString())) == LibraryFile::Kind::Tuning &&

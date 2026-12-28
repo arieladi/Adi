@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/groove.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include <juce_core/juce_core.h>
 #include <algorithm>
 #include "ui_decimal.hpp"
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
+#include <vector>
 
 namespace adi::ui {
 // SC-240. Import the pattern and its own controls. Global Amount belongs to the song.
@@ -85,5 +90,96 @@ inline groove::Pattern readGrooveFile(const std::filesystem::path &path) {
         return a.start_ticks < b.start_ticks;
     });
     return pattern; // groove::edit validates the resulting notes, length and amounts as a unit.
+}
+// SC-240 (LIVE-READINGS-20-December-2026): save a groove pattern as gzipped Live .agr XML without
+// Global Amount, choosing a free numbered filename so an existing file is never overwritten.
+inline std::filesystem::path saveGrooveFile(const std::filesystem::path &folder, const groove::Pattern &pattern) {
+    groove::validate(pattern);
+    const auto div = std::ranges::find(groove::divisions, pattern.base, &groove::Division::ticks);
+    if (div == groove::divisions.end())
+        throw std::runtime_error("This groove uses a grid division that cannot be saved.");
+    const auto gridIndex = static_cast<int>(div - groove::divisions.begin());
+    const auto beats = [](groove::Tick ticks) {
+        return decimal::format(static_cast<double>(ticks) / static_cast<double>(textproj::kPPQ));
+    };
+    const auto addValue = [](juce::XmlElement &parent, const char *tag, const juce::String &value) {
+        auto *child = parent.createNewChildElement(tag);
+        child->setAttribute("Value", value);
+    };
+    juce::XmlElement ableton("Ableton");
+    auto *grooveXml = ableton.createNewChildElement("Groove");
+    addValue(*grooveXml, "Name", juce::String::fromUTF8(pattern.name.c_str()));
+    addValue(*grooveXml, "Annotation", "");
+    addValue(*grooveXml, "Grid", juce::String(gridIndex));
+    addValue(*grooveXml, "QuantizationAmount", juce::String(decimal::format(pattern.quantize)));
+    addValue(*grooveXml, "TimingAmount", juce::String(decimal::format(pattern.timing)));
+    addValue(*grooveXml, "RandomAmount", juce::String(decimal::format(pattern.random)));
+    addValue(*grooveXml, "VelocityAmount", juce::String(decimal::format(pattern.velocity)));
+    auto *clipVal = grooveXml->createNewChildElement("Clip")->createNewChildElement("Value");
+    auto *midiClip = clipVal->createNewChildElement("MidiClip");
+    auto *loop = midiClip->createNewChildElement("Loop");
+    addValue(*loop, "LoopStart", "0");
+    addValue(*loop, "LoopEnd", juce::String(beats(pattern.length)));
+    auto *keyTracks = midiClip->createNewChildElement("Notes")->createNewChildElement("KeyTracks");
+    std::map<std::uint8_t, std::vector<const NoteRecord *>> byKey;
+    for (const auto &note : pattern.notes)
+        byKey[note.key].push_back(&note);
+    for (auto &[key, notes] : byKey) {
+        std::stable_sort(notes.begin(), notes.end(), [](const NoteRecord *a, const NoteRecord *b) {
+            return a->start_ticks < b->start_ticks;
+        });
+        auto *track = keyTracks->createNewChildElement("KeyTrack");
+        addValue(*track, "MidiKey", juce::String(static_cast<int>(key)));
+        auto *notesXml = track->createNewChildElement("Notes");
+        for (const auto *note : notes) {
+            auto *ev = notesXml->createNewChildElement("MidiNoteEvent");
+            ev->setAttribute("Time", juce::String(beats(note->start_ticks)));
+            ev->setAttribute("Duration", juce::String(beats(note->dur_ticks)));
+            ev->setAttribute("Velocity", juce::String(static_cast<int>(note->vel_on)));
+            ev->setAttribute("OffVelocity", juce::String(static_cast<int>(note->vel_off)));
+        }
+    }
+    const auto text = ableton.toString(juce::XmlElement::TextFormat().withoutHeader());
+    juce::MemoryOutputStream compressed;
+    {
+        juce::GZIPCompressorOutputStream gzip(compressed, 6, juce::GZIPCompressorOutputStream::windowBitsGZIP);
+        if (!gzip.write(text.toRawUTF8(), text.getNumBytesAsUTF8()))
+            throw std::runtime_error("Could not compress groove file.");
+    }
+    static std::atomic<std::uint64_t> serial{0};
+    const auto stage = folder / media::pathFromUtf8(
+        ".adi-groove-" + std::to_string(juce::Time::currentTimeMillis()) + "-" + std::to_string(++serial) + ".tmp");
+    {
+        std::ofstream out(stage, std::ios::binary | std::ios::trunc);
+        if (!out.write(static_cast<const char *>(compressed.getData()),
+                       static_cast<std::streamsize>(compressed.getDataSize())) || !out.flush()) {
+            std::error_code ignore;
+            std::filesystem::remove(stage, ignore);
+            throw std::runtime_error("Could not write groove file.");
+        }
+    }
+    auto stem = juce::File::createLegalFileName(juce::String::fromUTF8(pattern.name.c_str())).trim();
+    if (stem.endsWithIgnoreCase(".agr"))
+        stem = stem.dropLastCharacters(4).trim();
+    while (stem.endsWithChar('.') || stem.endsWithChar(' '))
+        stem = stem.dropLastCharacters(1);
+    if (stem.isEmpty() || stem == "." || stem == "..")
+        stem = "Groove";
+    const auto stemUtf8 = stem.toStdString();
+    for (int index = 1; index <= 9999; ++index) {
+        const auto name = index == 1 ? stemUtf8 + ".agr" : stemUtf8 + " " + std::to_string(index) + ".agr";
+        const auto target = folder / media::pathFromUtf8(name);
+        const auto published = media::publishFile(stage, target);
+        if (published.status == media::PublishStatus::published)
+            return target;
+        if (published.status != media::PublishStatus::exists) {
+            std::error_code ignore;
+            std::filesystem::remove(stage, ignore);
+            throw std::runtime_error(published.error.empty() ? "Could not save groove file." : published.error);
+        }
+    }
+    std::error_code ignore;
+    std::filesystem::remove(stage, ignore);
+    throw std::runtime_error("Too many groove files share that name in this folder.");
 }
 } // namespace adi::ui
