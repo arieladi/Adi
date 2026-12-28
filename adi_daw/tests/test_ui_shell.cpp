@@ -39687,8 +39687,10 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     root.devices.submit = [&](const std::string &op, Payload payload) {
         return document->deviceAction(op, std::move(payload));
     };
+    int xyUpdates = 0;
     root.devices.guardedPairGesture = [&](auto dev, const auto &values, auto event, const auto &runtime,
                                           auto instance, auto &owner) {
+        if (event == engine::ParameterPairEvent::Value) ++xyUpdates;
         return document->parameterPairGestureExpected(dev, values, event, runtime, instance, owner);
     };
     std::int64_t now = 0;
@@ -39732,7 +39734,9 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     mouse(centre, {});
     mouse(centre, juce::ModifierKeys::leftButtonModifier);
     mouse(corner, juce::ModifierKeys::leftButtonModifier);
+    const int beforeRelease = xyUpdates;
     mouse(corner, {});
+    check(beforeRelease > 0 && xyUpdates == beforeRelease, "SC-326: no duplicate move on a stationary release");
     frame();
     check(knobs->getParam("0000001f").normalized > .85 && knobs->getParam("gain").normalized > .85 && head() != before,
           "SC-326: an upper-right drag raises both parameters on the hosted device");
@@ -39742,6 +39746,19 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     frame();
     check(undone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
               knobs->getParam("gain").normalized == .25, "SC-326: one Undo restores both controls");
+    // A quick movement can put the release beyond the last drag update.
+    const auto opposite = surface.getLocalPoint(pad, juce::Point<int>{4, pad->getHeight() - 4}).toFloat();
+    mouse(centre, {});
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(centre.translated(6.f, -4.f), juce::ModifierKeys::leftButtonModifier);
+    mouse(opposite, {});
+    frame();
+    check(knobs->getParam("0000001f").normalized < .1 && knobs->getParam("gain").normalized < .1 && head() != before,
+          "SC-326: both X-Y values follow the release beyond the last drag update");
+    const bool releaseUndone = head() != before && root.command(AppCommands::Undo);
+    frame();
+    check(releaseUndone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
+              knobs->getParam("gain").normalized == .25, "SC-326: undo the whole quick gesture once");
     check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", Payload::array({"gain"})}}),
           "SC-326: hide Cutoff");
     frame();

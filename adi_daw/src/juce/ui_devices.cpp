@@ -1455,6 +1455,7 @@ struct DevicePanelView::HostedXY final : juce::Component {
         DevicePanelData target;
         std::shared_ptr<const gesture::OwnerToken> owner;
         engine::ParameterPair pair;
+        juce::Point<float> lastPosition{};
     };
     std::shared_ptr<Drag> drag;
 
@@ -1524,6 +1525,7 @@ struct DevicePanelView::HostedXY final : juce::Component {
             v = std::clamp(v, 0., 1.);
             return count > 1 ? std::round(v * (count - 1)) / (count - 1) : v;
         };
+        edit->lastPosition = event.position;
         edit->pair[0].second = quantize((event.position.x - bounds.getX()) / bounds.getWidth(), steps[0]);
         edit->pair[1].second = quantize((bounds.getBottom() - event.position.y) / bounds.getHeight(), steps[1]);
         repaint();
@@ -1531,7 +1533,13 @@ struct DevicePanelView::HostedXY final : juce::Component {
         if (!view.strip.editPairExpected(edit->target, edit->pair, Event::Value, edit->owner) && safe)
             finish(true);
     }
-    void mouseUp(const juce::MouseEvent&) override { finish(false); }
+    void mouseUp(const juce::MouseEvent& event) override {
+        const auto edit = drag;
+        if (!edit) return;
+        const auto safe = SafePointer<HostedXY>(this);
+        if (event.position != edit->lastPosition) mouseDrag(event);
+        if (safe && drag == edit) finish(false);
+    }
     void visibilityChanged() override { if (!isShowing()) finish(true); }
     void finish(bool cancel) {
         const auto edit = std::move(drag);
