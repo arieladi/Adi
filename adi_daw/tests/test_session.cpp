@@ -1516,10 +1516,10 @@ void testTrackAudioOutputModes() {
     play(0.25f, "Undo after reopening clears the receiver's tap; the return still plays");
     check(afterReopen.redo().ok && reopened.refresh(*store), "Redo the Audio From after reopening");
     play(0.5f, "Redo brings the tap back");
-    OpRequest remove;
-    remove.opType = "track.delete";
-    remove.payload = {{"id", 1}};
-    check(OpJournal(*store).commit(remove).ok && reopened.refresh(*store) &&
+    OpRequest deletion;
+    deletion.opType = "track.delete";
+    deletion.payload = {{"id", 1}};
+    check(OpJournal(*store).commit(deletion).ok && reopened.refresh(*store) &&
               store->db().execAndGet("SELECT count(*) FROM track_inputs").getInt() == 0,
           "deleting the source track clears the receiver's route");
     play(0.f, "with the source gone nothing plays");
