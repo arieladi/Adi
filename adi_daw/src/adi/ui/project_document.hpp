@@ -275,6 +275,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     // follows from the next block. Not an op and not an undo step.
     void setChaseMidiNotes(bool on) noexcept { session_.setChaseMidiNotes(on); }
     [[nodiscard]] bool chaseMidiNotes() const noexcept { return session_.chaseMidiNotes(); }
+    void setChaseMidiControllers(bool on) noexcept { session_.setChaseMidiControllers(on); }
+    [[nodiscard]] bool chaseMidiControllers() const noexcept { return session_.chaseMidiControllers(); }
+    void setChaseMidiPitchBend(bool on) noexcept { session_.setChaseMidiPitchBend(on); }
+    [[nodiscard]] bool chaseMidiPitchBend() const noexcept { return session_.chaseMidiPitchBend(); }
+    void setChaseMidiProgramChange(bool on) noexcept { session_.setChaseMidiProgramChange(on); }
+    [[nodiscard]] bool chaseMidiProgramChange() const noexcept { return session_.chaseMidiProgramChange(); }
     // The parameter's context menu in Live (manual 25.4): one overridden lane follows its envelope
     // again; the others stay overridden. Session state as above, no undo step. False with `error()`
     // when the lane was not overridden or the rebuild failed.

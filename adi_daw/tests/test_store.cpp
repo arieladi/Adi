@@ -1226,6 +1226,15 @@ void testDamagedProjectIsRefused() {
         auto st = Store::create(path, err);
         check(st != nullptr && st->close(), "create the fixture");
     }
+    // A short copy can fail on the header read, before the page check runs.
+    const auto shortCopy = s / "truncated.adi";
+    fs::copy_file(path, shortCopy);
+    fs::resize_file(shortCopy, 6000);
+    auto truncated = Store::open(shortCopy, err);
+    check(!truncated && err == StoreError::Damaged,
+          "SC-165: a truncated project gets the damage warning and backup advice");
+    check(fs::file_size(shortCopy) == 6000, "opening the short copy leaves its length alone");
+
     std::int64_t pageSize = 0, pages = 0;
     {
         SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE);

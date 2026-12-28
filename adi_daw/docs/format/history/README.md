@@ -15,6 +15,8 @@ byte for byte, taken from git history:
 | `schema-1.7.sql` | `7585a9c` | group summing (ADR-0174) |
 | `schema-1.9.sql` | `61eb28d` | 44.1 kHz project default (ADR-0203 d18); frozen before undo checkpoint |
 | `schema-1.23.sql` | `056ac81b8` | individual send taps (ADR-0245 d10); frozen when 1.24 took the fade tables |
+| `schema-1.24.sql` | `30e87b1ba` | the fade system's stored part (ADR-0272, ADR-0278); frozen when 1.25 took Session View's tables |
+| `schema-1.25.sql` | `06fa088ae` | Session View's data (TM-SV-02, ADR-0318 d12); frozen when 1.28 took the MPE zone of a MIDI output |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
@@ -40,8 +42,37 @@ from every frozen minor. Check 9c proves that 1.24 only adds, that the rows
 follow their owners, and that the markers leave `min_reader` at 0 as the fades
 seat staged them, so a reader that has the tables keeps editing the song.
 
-**1.25 is reserved for Session View.** Its staged `../schema-session-1.26.sql`
-keeps the name it was first reserved under and is tested over the current
-schema (check 9b). To switch it on: freeze `schema-1.24.sql`, append the
-Session statements to `schema.sql`, change the version in the five places, and
-the registry entry activates at that bump (`kSessionSchemaUserVersion`, 1025).
+**1.25 is Session View's data** (TM-SV-02, ADR-0101 d2 and d4, ADR-0318 d12):
+`scenes`, `clip_slots`, `clip_launch`, the scene index and five triggers. It
+was first written in `76baa905f` on 29 November, when it had the number 1.24.
+The tables are the same. `schema-1.24.sql` was frozen, the staged
+`../schema-session-1.26.sql` moved into `schema.sql` and was removed, and the
+1.25 entry of `migrationSteps()` creates the nine objects in an existing song.
+The tables start empty, so every clip of an older song stays in the
+Arrangement. The first occupied slot writes the essential marker
+`org.adidaw.session/clip_slots` with minimum reader 1025, so a reader without
+Session code is told what it cannot read. Main's 1.24 build is not such a
+reader: it already knew the marker, so it opens a 1.25 song under SPEC §11
+with the sentence for a newer format. Check 9b and `testSessionOwnership`
+prove that 1.25 only adds its objects and keeps their ownership rules.
+
+**1.28 is the MPE zone sent to a hardware MIDI output** (SC-406, ADR-0309
+d6). It adds no object. A hardware MIDI output's `routing.channel_map` may
+hold the optional pair `mpeZone` and `mpeMembers` (SPEC §6.7). The staged
+note `../pending/midi-output-1.28.md` was removed. `schema-1.25.sql` was
+frozen, and the 1.28 entry of `migrationSteps()` names no object, so an
+older song only gets its new version stamp. Check 9d proves that 1.28 adds
+nothing over 1.25. `adi_migrate_tests` proves that a 1.25 song with MIDI
+outputs, Session data and fades opens unchanged, with a safety copy beside
+it.
+
+**The empty numbers.** ADR-0318 d12 leaves 1.26, 1.27, 1.29, 1.32, 1.40 and
+1.49 empty. An empty number has no frozen file here and no step in
+`migrationSteps()`. The list is `EMPTY_MINORS` in `tools/validate_schema.py`
+and `kEmptySchemaMinors` in `src/adi/store.hpp`. Check 9 passes over it, and
+so do the contiguity check of `migrateSchema()` and `testOrder` in
+`tests/test_migrate.cpp`. A file that claims an empty number is refused,
+because no ADI wrote it. Check 9h proves that a missing frozen file fails,
+that a file for an empty number is refused, and that the two lists and the
+table of `collab/RESERVATIONS.md` agree. `testEmptyMinors` proves the same
+for the C++ list.

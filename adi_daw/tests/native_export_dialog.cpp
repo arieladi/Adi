@@ -10,20 +10,33 @@ struct Picker {
     bool pressed = false;
 };
 
+// On a noninteractive window station IsWindowVisible can report false for
+// the whole private desktop. Only the top-level picker and its direct Save
+// child qualify here. Both still have to be shown and enabled by the fixture.
+bool shown(HWND window) {
+    if (!IsWindowEnabled(window)) return false;
+    if (IsWindowVisible(window)) return true;
+    USEROBJECTFLAGS flags{};
+    return GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), nullptr) &&
+           (flags.dwFlags & WSF_VISIBLE) == 0 && (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0;
+}
+
 // SC-506. Only confirm the fixture's own Export Audio dialog on its private
 // desktop. The command ID for Save is independent of the Windows language.
 BOOL CALLBACK confirmSave(HWND window, LPARAM param) {
     auto &picker = *reinterpret_cast<Picker *>(param);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid != picker.pid || !IsWindowVisible(window) || !IsWindowEnabled(window))
+    if (pid != picker.pid || !shown(window))
         return TRUE;
     wchar_t name[64]{};
     if (!GetClassNameW(window, name, 64) || std::wstring_view(name) != L"#32770" ||
         !GetWindowTextW(window, name, 64) || std::wstring_view(name) != L"Export Audio")
         return TRUE;
     const auto save = GetDlgItem(window, IDOK);
-    if (!save || !IsWindowVisible(save) || !IsWindowEnabled(save))
+    DWORD savePid = 0;
+    if (!save || !GetWindowThreadProcessId(save, &savePid) || savePid != picker.pid ||
+        GetParent(save) != window || !shown(save))
         return TRUE;
     picker.pressed = PostMessageW(save, BM_CLICK, 0, 0) != FALSE;
     return picker.pressed ? FALSE : TRUE;

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -502,7 +501,6 @@ std::unique_ptr<Store> createClipStore(const std::filesystem::path& folder, cons
 
     auto& db = store->db();
     if (spec.sessionSlot) {
-        test::applySessionSchema(db);
         db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Slot Pitch',48000);"
                 "INSERT INTO scenes(id,ord) VALUES(10,0);");
     }

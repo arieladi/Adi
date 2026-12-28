@@ -322,6 +322,12 @@ public:
     /// SC-232: Options > Chase MIDI Notes (`midi.chaseNotes`, on by default), in force from the next block.
     void setChaseMidiNotes(bool on) noexcept { adi::engine::setChaseMidiNotes(*midiState_, on); }
     [[nodiscard]] bool chaseMidiNotes() const noexcept { return adi::engine::chaseMidiNotes(*midiState_); }
+    void setChaseMidiControllers(bool on) noexcept { adi::engine::setChaseMidiControllers(*midiState_, on); }
+    [[nodiscard]] bool chaseMidiControllers() const noexcept { return adi::engine::chaseMidiControllers(*midiState_); }
+    void setChaseMidiPitchBend(bool on) noexcept { adi::engine::setChaseMidiPitchBend(*midiState_, on); }
+    [[nodiscard]] bool chaseMidiPitchBend() const noexcept { return adi::engine::chaseMidiPitchBend(*midiState_); }
+    void setChaseMidiProgramChange(bool on) noexcept { adi::engine::setChaseMidiProgramChange(*midiState_, on); }
+    [[nodiscard]] bool chaseMidiProgramChange() const noexcept { return adi::engine::chaseMidiProgramChange(*midiState_); }
     struct DriverClock {
         std::int64_t sample = 0, streamedFrames = 0, loopBegin = 0, loopEnd = 0;
         std::uint64_t revision = 0;

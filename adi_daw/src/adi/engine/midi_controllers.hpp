@@ -35,6 +35,7 @@ class MidiControllerProgram {
     std::uint16_t address(std::size_t index) const noexcept;
     bool valueAt(std::size_t index, std::int64_t sample, double &value) const noexcept;
     bool changesOwnerAt(std::size_t index, std::int64_t sample) const noexcept;
+    bool startsAt(std::size_t index, std::int64_t sample) const noexcept;
     std::int64_t nextBoundary(std::int64_t at, std::int64_t end) const noexcept;
 
   private:

@@ -13,6 +13,7 @@ struct Item {
     std::filesystem::path folder;
     std::map<std::int64_t, Payload> media, plugins;
     std::map<std::string, std::vector<std::byte>> states;
+    bool omittedSessionClips = false; // clips in slots stay in their song, whose scenes they belong to
 };
 // Track zero captures all ordinary top-level tracks, including each group as a unit.
 Item capture(Store &, std::int64_t track, std::optional<std::int64_t> clip);

@@ -163,13 +163,20 @@ std::vector<std::pair<int, std::string>> readExternalAudioOutputs(juce::AudioDev
     std::ranges::sort(choices, {}, &std::pair<int, std::string>::first);
     return choices;
 }
-bool disablesTrackOutput(std::string_view ref, std::span<const std::pair<int, std::string>> active,
-                         const settings::ChannelConfig &edited) {
-    for (const auto &[first, name] : active)
-        if (ref == "ext:stereo:" + std::to_string(first + 1))
-            return std::ranges::none_of(edited.stereoOutputs, [first](const auto &pair) {
-                return pair.on && pair.left == first + 1;
+bool disablesTrackOutput(std::string_view ref, std::span<const std::pair<int, std::string>> pairs,
+                         std::span<const std::pair<int, std::string>> singles, const settings::ChannelConfig &edited) {
+    const bool mono = ref.starts_with("ext:mono:");
+    const auto active = mono ? singles : pairs;
+    for (const auto &[first, name] : active) {
+        if (ref != (mono ? "ext:mono:" : "ext:stereo:") + std::to_string(first + 1)) continue;
+        if (mono)
+            return std::ranges::none_of(edited.monoOutputs, [first](const auto &channel) {
+                return channel.on && channel.channel == first + 1;
             });
+        return std::ranges::none_of(edited.stereoOutputs, [first](const auto &pair) {
+            return pair.on && pair.left == first + 1;
+        });
+    }
     return false;
 }
 bool keepChannelConfig(settings::AppSettings &store, const std::string &device, bool inputs,

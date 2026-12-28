@@ -16,6 +16,7 @@ namespace adi::groove {
 namespace {
 constexpr auto maxLength = Tick{1} << 52;
 constexpr std::size_t budget = 1000000;
+}
 void validate(const Pattern& p) {
     if (p.name.empty() || p.name.size() > 4096 || p.length <= 0 || p.length > maxLength ||
         p.base <= 0 || p.base > 4 * textproj::kPPQ || p.notes.empty() || p.notes.size() > budget)
@@ -31,6 +32,7 @@ void validate(const Pattern& p) {
         last = n.start_ticks;
     }
 }
+namespace {
 Tick positiveMod(Tick time, Tick span) {
     const auto remainder = time % span;
     return remainder < 0 ? remainder + span : remainder;

@@ -127,9 +127,11 @@ struct PublishResult {
     std::optional<FileIdentity> identity{};
     bool durabilityConfirmed = false;
     std::string digest{}; // BLAKE3 hex when supplied or captured at publication.
+    bool flushUnsupported = false; // Unconfirmed only because this volume cannot flush.
 };
 // CheckedRenameFallback is for a private file returning to a name it left
-// moments ago (an export rollback on exFAT, FAT32 or SMB). When the volume
+// moments ago (an export rollback on exFAT, FAT32 or SMB), or taking a name
+// nobody else uses (a pre-upgrade safety copy). When the volume
 // refuses the exclusive rename as unsupported, it checks that the name is
 // still free and renames without the atomic guarantee: a file arriving in that
 // small window could be replaced. usedFallback reports it so the owner can say so.

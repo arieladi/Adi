@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "temp_directory.hpp"
 #include "clip_ram_fixture.hpp"
-#include "session_schema_fixture.hpp"
 
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
@@ -40,8 +39,6 @@ struct Project {
         StoreError error{};
         store = Store::create(temp.path()/"session.adi",error);
         require(store != nullptr,"create a Session project");
-        if (scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='scenes'") == 0)
-            test::applySessionSchema(db());
         db().exec("INSERT INTO tracks(id,kind,name) VALUES(21,'audio','A'),(22,'midi','M'),(23,'group','G');"
                   "INSERT INTO lanes(id,track_id,ord,name) VALUES(31,21,0,'Take');"
                   "INSERT INTO clips(id,track_id,lane_id,kind,name,pos_ticks,length_ticks) VALUES"
