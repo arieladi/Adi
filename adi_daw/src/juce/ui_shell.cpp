@@ -1717,16 +1717,22 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.setTicked(notes.time.grid.fixed);
         }
     }
-    // SC-682 / SC-698: while the Sample Editor or Audio Envelope Editor has the keyboard, Edit > Delete
-    // acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
-    if (active_ != nullptr && active_->state().clipView && active_->clipView.audio() &&
-        !active_->mixViewPanel.stack.hasDeviceContext() && id == DeleteTrack) {
-        if (active_->clipView.sample.hasKeyboardFocus(true)) {
+    // SC-682 / SC-698 / SC-226: while the Sample Editor or Clip Envelope Editor has the keyboard,
+    // Edit > Delete acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
+    if (active_ != nullptr && active_->state().clipView && !active_->mixViewPanel.stack.hasDeviceContext() &&
+        id == DeleteTrack) {
+        if (active_->clipView.audio()) {
+            if (active_->clipView.sample.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
+            } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+            }
+        } else if (active_->clipView.midi() && active_->clipView.envelopesShown() &&
+                   active_->clipView.envelopes.hasKeyboardFocus(true)) {
             info.shortName = "Delete";
-            info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
-        } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
-            info.shortName = "Delete";
-            info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+            info.setActive(active_->clipView.envelopes.hasSelectedBreakpoint());
         }
     }
     // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
@@ -8793,6 +8799,9 @@ bool AdiRootComponent::command(int id) {
     if (state_.clipView && clipView.audio() && clipView.envelopesShown() &&
         clipView.audioEnvelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
         return clipView.audioEnvelopes.deleteSelectedBreakpoint();
+    if (state_.clipView && clipView.midi() && clipView.envelopesShown() &&
+        clipView.envelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
+        return clipView.envelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
         return quantizeArrangement();
     if (id == AppCommands::QuantizeSettings) {

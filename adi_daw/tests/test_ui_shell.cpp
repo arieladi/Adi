@@ -21441,6 +21441,87 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
               std::abs(editor.lane()->points.front().value - .25) < .01,
           "SC-596: drag an existing pressure breakpoint in time and value");
 
+    // SC-226: Edit > Delete, a remapped Delete key, and Escape while the MIDI Clip Controller Editor has focus.
+    {
+        UiPeerRoot peer;
+        peer.setSize(root.getWidth(), root.getHeight());
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        commands.activate(root);
+        check(editor.chooseLane(mod.id), "SC-226: switch back to the mod wheel lane with a peer");
+        root.frame();
+
+        const auto clipKept = [&] {
+            return document->store().db().execAndGet("SELECT COUNT(*) FROM clips WHERE id=" + std::to_string(clip)).getInt() == 1;
+        };
+        const auto deleteMenuActive = [&] {
+            juce::ApplicationCommandInfo info(AppCommands::DeleteTrack);
+            commands.getCommandInfo(AppCommands::DeleteTrack, info);
+            return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && info.shortName == "Delete";
+        };
+
+        // Select the first mod-wheel breakpoint, then press Escape to clear selection.
+        auto modNow = current(mod.id);
+        check(modNow.size() == 2, "SC-226: two mod-wheel breakpoints present before Escape/Delete checks");
+        const auto pt0 = editor.pointPosition(modNow[0]);
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        root.frame();
+        editor.grabKeyboardFocus();
+        check(editor.hasKeyboardFocus(true) && deleteMenuActive(),
+              "SC-226: Edit > Delete is active while a controller breakpoint is selected");
+        check(editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !deleteMenuActive(),
+              "SC-226: Escape clears the selected controller breakpoint and disables Edit > Delete");
+        const auto headAfterEsc = OpJournal(document->store()).headSeq();
+        root.command(AppCommands::DeleteTrack);
+        root.frame();
+        check(clipKept() && current(mod.id).size() == 2 && OpJournal(document->store()).headSeq() == headAfterEsc,
+              "SC-226: Edit > Delete with no controller breakpoint selected leaves the clip and Undo untouched");
+
+        // Select again and invoke Edit > Delete from the menu: removes only that breakpoint.
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        root.frame();
+        editor.grabKeyboardFocus();
+        const bool activeBeforeMenu = deleteMenuActive();
+        root.command(AppCommands::DeleteTrack);
+        root.frame();
+        check(activeBeforeMenu && clipKept() && current(mod.id).size() == 1 && !deleteMenuActive(),
+              "SC-226: Edit > Delete removes only the selected controller breakpoint and leaves the clip");
+        check(root.command(AppCommands::Undo) && current(mod.id).size() == 2,
+              "SC-226: Undo restores the controller breakpoint removed via Edit > Delete");
+        root.frame();
+
+        // A custom key remapped to Delete deletes only the selected breakpoint, then leaves the clip alone.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                      juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+        check(mappings->findCommandForKeyPress(remapped) == 0, "SC-226: a free key for remapped Delete");
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapped);
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        root.frame();
+        editor.grabKeyboardFocus();
+        peer.getPeer()->handleKeyPress(remapped);
+        root.frame();
+        check(clipKept() && current(mod.id).size() == 1,
+              "SC-226: a remapped Delete key removes only the selected controller breakpoint");
+        const auto headAfterRemap = OpJournal(document->store()).headSeq();
+        peer.getPeer()->handleKeyPress(remapped);
+        root.frame();
+        check(clipKept() && current(mod.id).size() == 1 && OpJournal(document->store()).headSeq() == headAfterRemap,
+              "SC-226: a second remapped Delete with no breakpoint selected leaves the clip and Undo untouched");
+        mappings->removeKeyPress(remapped);
+        check(root.command(AppCommands::Undo) && current(mod.id).size() == 2,
+              "SC-226: Undo restores the controller breakpoint removed by the remapped Delete key");
+        root.frame();
+
+        commands.detach(root);
+        peer.removeChildComponent(&root);
+        peer.removeFromDesktop();
+    }
+
     allocations = 0;
     audit = true;
     root.frame();
@@ -57350,6 +57431,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--clip-multi-only") {
         clipViewMulti(commands, temp.path());
         std::printf("%d checks, %d failures (multi-clip Clip View)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--clip-controller-only") {
+        clipControllerEnvelope(commands, temp.path());
+        std::printf("%d checks, %d failures (MIDI clip controller envelopes)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
