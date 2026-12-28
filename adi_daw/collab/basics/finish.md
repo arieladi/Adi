@@ -2598,3 +2598,6 @@ CLAIMED SC-243, repairs, 2026-12-28 · Follow-up to clipViewTools, separate from
 
 SC-304 already on main, test `rackMixer` covers chain extraction in an ordinary song.
 CLAIMED SC-699, l-builder-d, 2026-12-28 · Follow-up to `statusSaysThroughViewSave`. A pending window save from scrolling can clear a newer octave message. Keep that message through the delayed save, and clear it on the next gesture that saves the view. Plan about 20 test lines and 10 source lines.
+
+## Time edits during a take · Codex Pro recorder · 28 December 2026
+CLAIMED SC-692, recorder, 2026-12-28 · remaining cases in takeKeepsBraceThroughTimeEdits. Check Cut Time, Paste Time, Duplicate Time and both fragmentary bar commands while recording with a brace that would move. Include the clipboard after a refused cut, one logged refusal and recording continuing. Plan about 50 test lines and a minimal correction only if needed.
