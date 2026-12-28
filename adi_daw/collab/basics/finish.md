@@ -2516,3 +2516,9 @@ CLAIMED SC-203, q-builder, 2026-12-28 · follow-up to `clipVolumeCurveVisibility
 ## Fine slider drags · Codex Pro inspector · 2026-12-28
 
 CLAIMED SC-82, inspector, 2026-12-28 · follow-up on Shift at its fixed finer step. A release can carry movement beyond the last drag event. Check a quick release, a final fine adjustment, a return to the start and a small slip on the shared slider, with one edit boundary. Plan 24 test and 8 source lines.
+
+## Drum pad drags across banks · checker · 28 December 2026
+
+SC-309 · `drumEditor` · planned about 30 test and 12 product lines, final tests +44/−15 and product +11/−8. Two failures at 2beafe65a. The pressed note now moves to the visible target after scrolling, one Undo restores it, and a press on an empty pad cannot pick up another drum. Arrow and overview scrolling use Alt on Windows and Command on Mac for single rows. Tested on Windows only. No change to format or layering rules. Warnings as errors, 6 validators, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. Of 395 core suites, 392 passed first time and the optional external loudness test skipped. `adi_library_tests` timed out and `adi_library_analysis_worker_tests` missed callback starts. Both passed together on retry at the same commit.
+
+For win: codex/sc309-drum-pad-scroll at b0af3fbc0 is ready
