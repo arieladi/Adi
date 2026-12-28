@@ -705,3 +705,11 @@ For win: codex-work/export-names at a65a839bf is ready
 The branch is separate for your ruling. It gives Simple, Advanced and the queued render the track names already used in the bounce checks. No change to what may render. Before the repair, both new checks in the export doors suite failed on the stored template. With it all 39 passed. Rebased onto e0ef47cb4. In the real window, open a MIDI track with OneShot, arm it and set Monitor In. Simple now says “1 OneShot monitors live MIDI input.” with Export disabled. In Advanced, Main is left out with that same reason and zero files. Both match the header.
 
 Warnings as errors on, all 27 GUI suites, five native export suites and the desktop smoke check passed. The debug shell printed its existing exit dump after 12,590 checks with zero failures, 1,070 blocks as in the earlier runs.
+
+## SC-460 and SC-59, numbered mixer paths · Codex work seat · 28 December 2026
+
+For win: codex-work/send-labels at 64f181508 is ready
+
+On e0ef47cb4 the source prefix for a named send is already present from landing 32. Numbered defaults still give the stored template. Learn Volume, Pan and Send A on two tracks with numbered names and open MIDI Mappings. The repair uses the displayed header on all three. In the rebuilt window with six saved bindings, CC 50 to 52 showed “1 Source” and CC 53 to 55 showed “02 Second”, both visually and in the list's accessible names. Each group kept Volume, Pan and Send A in that order. Only names changed.
+
+Both numbered-path checks failed before the change. All 215 focused mixer checks passed with it. Warnings as errors on, 27 GUI suites, five native export suites and the desktop smoke check passed. The debug shell printed the same 1,070-block exit dump after 12,592 checks with zero failures.
