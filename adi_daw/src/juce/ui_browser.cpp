@@ -228,7 +228,9 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     setTitle("Browser");
     setFocusContainerType(FocusContainerType::focusContainer);
     tuningSection_.setTitle("Tuning");
-    tuningSection_.setInterceptsMouseClicks(false, false);
+    tuningSection_.setWantsKeyboardFocus(true);
+    tuningSection_.setMouseClickGrabsKeyboardFocus(true);
+    tuningSection_.setInterceptsMouseClicks(true, false);
     tuningSection_.setJustificationType(juce::Justification::centredLeft);
     addChildComponent(tuningSection_);
     setTooltip("Live's browser: your sounds, devices, plug-ins and files.");
@@ -356,6 +358,13 @@ const LibraryFile *BrowserPanel::selectedSample() const noexcept {
     const auto *file = rows_[static_cast<std::size_t>(row)].file;
     return file && file->isSample() ? file : nullptr;
 }
+void BrowserPanel::TuningSection::paintOverChildren(juce::Graphics &g) {
+    if (hasKeyboardFocus(false)) {
+        g.setColour(look::focus);
+        g.drawRect(getLocalBounds(), 2);
+    }
+}
+
 // SC-241, ADR-0178 d3: the active key at the insertion point owns this tuning.
 // Re-read after Undo, a change in another view, or a move to another key.
 void BrowserPanel::syncTuning() {
@@ -363,14 +372,18 @@ void BrowserPanel::syncTuning() {
                                     std::max<std::int64_t>(0, root_.arrangement.geometry.selection.insert)};
     if (tuningPosition_ == position) return;
     juce::String text;
+    std::optional<LoadedTuning> loaded;
     try {
         SQLite::Statement key(root_.editStore().db(),
-            "SELECT t.name FROM key_map k LEFT JOIN key_map_tunings a ON a.key_map_id=k.id "
+            "SELECT t.name,k.id,t.id,k.root,k.scale_mask,k.scale_id "
+            "FROM key_map k LEFT JOIN key_map_tunings a ON a.key_map_id=k.id "
             "LEFT JOIN tuning_systems t ON t.id=a.tuning_id "
             "WHERE k.pos_ticks<=? ORDER BY k.pos_ticks DESC LIMIT 1");
         key.bind(1, position.second);
         if (key.executeStep() && !key.isColumnNull(0)) {
             const auto name = key.getColumn(0).getString();
+            loaded = LoadedTuning{key.getColumn(1).getInt64(), key.getColumn(2).getInt64(),
+                                  key.getColumn(3).getInt64(), key.getColumn(4).getInt64(), key.getColumn(5).getString()};
             text = "Tuning    " + juce::String::fromUTF8(name.c_str()) +
                    "\nRef. Pitch    A3 = 440 Hz (12-TET)\nRange    MIDI keys 0 to 127";
         }
@@ -378,6 +391,11 @@ void BrowserPanel::syncTuning() {
     } catch (const std::exception &) {
         return; // Retry a busy project on the next timer tick.
     }
+    // A different key can have the same tuning name. Never carry selection across a change.
+    if (tuningSection_.hasKeyboardFocus(false) &&
+        (!loaded || !loadedTuning_ || loaded->key != loadedTuning_->key || loaded->tuning != loadedTuning_->tuning))
+        grabKeyboardFocus();
+    loadedTuning_ = std::move(loaded);
     if (tuningSection_.getText() == text) return;
     tuningSection_.setText(text, juce::dontSendNotification);
     tuningSection_.setDescription(text);
@@ -3521,10 +3539,24 @@ bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
         beginLabelRename(selected_);
         return true;
     }
-    // SC-681: Delete is the Browser's while it has the keyboard. The Browser deletes nothing, and
-    // the key never reaches the song's selected track or clip.
-    if (command == AppCommands::DeleteTrack)
+    // SC-681: the Browser consumes Delete before it reaches the selected track or clip.
+    if (command == AppCommands::DeleteTrack) {
+        if (tuningSection_.hasKeyboardFocus(false)) {
+            syncTuning();
+            const auto position = std::max<std::int64_t>(0, root_.arrangement.geometry.selection.insert);
+            if (tuningSection_.hasKeyboardFocus(false) && loadedTuning_ &&
+                tuningPosition_ == std::pair{root_.projectViewGeneration(), position}) {
+                // Live 12 chapter 15. Drop only this key's assignment, keeping the ordinary scale.
+                const auto &entry = *loadedTuning_;
+                Payload changes{{"id", entry.key},
+                                {"scale", {{"root", entry.root}, {"scale", entry.scale}, {"mask", entry.mask}}}};
+                grabKeyboardFocus();
+                if (root_.submitEdit("project.setKeyScale", std::move(changes), "Remove Tuning"))
+                    syncTuning();
+            }
+        }
         return true;
+    }
     if (k == juce::KeyPress::escapeKey && cancelHotSwap())
         return true;
     if (k == juce::KeyPress::returnKey && addFolderFocused_ && !hotSwap_) {

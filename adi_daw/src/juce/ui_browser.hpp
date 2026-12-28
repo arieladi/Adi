@@ -376,7 +376,16 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::shared_ptr<const PreviewPeaks> previewPeaks_;
     std::optional<double> previewPosition_;
     bool previewRowShown_ = false;
-    juce::Label tuningSection_;
+    struct TuningSection final : juce::Label {
+        void focusGained(FocusChangeType) override { repaint(); }
+        void focusLost(FocusChangeType) override { repaint(); }
+        void paintOverChildren(juce::Graphics &) override;
+    } tuningSection_;
+    struct LoadedTuning {
+        std::int64_t key, tuning, root, mask;
+        std::string scale;
+    };
+    std::optional<LoadedTuning> loadedTuning_;
     std::optional<std::pair<std::uint64_t, std::int64_t>> tuningPosition_;
     bool canRepeatPreview_ = false;
     // Empty: the order the rows were made in, which is by name (SC-136, SC-138).
