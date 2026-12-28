@@ -47565,6 +47565,35 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     geometry.left = 0;
     root.arrangement.changed();
     root.frame();
+    const auto dragTempo = [&](bool preview, bool cancel) {
+        for (const auto &body : canvas.laneBodies()) {
+            if (body.track->id != 1 || body.target != tempo)
+                continue;
+            const auto level = static_cast<float>(automationLevel(automationRange(tempo), 100.));
+            const juce::Point<float> press{static_cast<float>(geometry.x(beat)),
+                                           body.scaleBottom - level * (body.scaleBottom - body.top)};
+            const juce::Point<float> release{static_cast<float>(geometry.x(2 * beat)), press.y};
+            const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+            const auto id = pointAt(beat);
+            const auto before = OpJournal(document->store()).headSeq();
+            canvas.mouseDown(pressAt(canvas, press, left));
+            if (preview) canvas.mouseDrag(dragAt(canvas, press, release, left));
+            if (cancel) canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+            canvas.mouseUp(dragAt(canvas, press, release, left));
+            root.frame();
+            if (cancel)
+                return id && pointAt(beat) == id && OpJournal(document->store()).headSeq() == before;
+            const bool moved = id && !pointAt(beat) && pointAt(2 * beat) == id &&
+                               root.current()->tempo->bpmAt(2 * beat) == 100.;
+            if (OpJournal(document->store()).headSeq() != before && !undoTempo()) return false;
+            root.frame();
+            return moved && pointAt(beat) == id && root.current()->tempo->bpmAt(2 * beat) == 130.;
+        }
+        return false;
+    };
+    check(dragTempo(true, false), "SC-547: drag a Song Tempo point one beat and undo the move");
+    check(dragTempo(false, false), "SC-547: the first motion at release also moves the Song Tempo point");
+    check(dragTempo(false, true), "SC-547: Escape before release protects the tempo map and Undo");
     const auto selectTempo = [&] {
         for (const auto &body : canvas.laneBodies()) {
             if (body.track->id != 1 || body.target != tempo)
