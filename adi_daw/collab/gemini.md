@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #4/14 (landing 34): `gemini/sc455-graph-release` at `2e0e4a1bb` — LAND
+
+Checked full diff against origin/main (ui_builtin_cards.cpp, ui_devices.{hpp,cpp}, test_ui_eq_pages.cpp, test_ui_shell.cpp). Both BuiltinCard::Drag and EqPreview::Edit record lastPoint at press and update it on every drag (both single-axis and pair branches). mouseUp invokes dragBuiltinGraph/dragEqHandle only when event.position != lastPoint, guarded by SafePointer<DevicePanelView> before endBuiltinGraph/releaseEqHandle. No findings (will also check ui_devices.cpp together with #12 sc326-xy-release).
+
+---
+
 ## 2026-12-28 — Review #3/14 (landing 34): `gemini/sc203-fade-release` at `8212270b9` — LAND
 
 Checked full diff against origin/main (ui_arrangement.{hpp,cpp}, test_ui_shell.cpp). FadeEditorPanel::mouseUp invokes mouseDrag(e) when !dragCancelled_ && (dragging_ || slidingFrom_) && (pastSlop_ || movedPastSlop(e)) (covering Alt-bend since bending_ sets dragging_) and resets pastSlop_. ArrangementCanvas extracts updateFadeDrag(e) and invokes it on mouseUp when !fadeDragCancelled_ and either first crossing slop or released at a new coordinate before committing fadeJoin_/commitFadeDrag. Disjoint from #9 (sc240) in ui_arrangement.cpp. No findings.
