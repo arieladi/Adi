@@ -2498,3 +2498,8 @@ SC-295: already on main, test `drumEditor` for occupied pads and the note ruler.
 SC-303: already on main, test `rackMixer` for chain strips, folds and controls. Ordinary chain levels await the staged format.
 
 CLAIMED SC-309, checker, 2026-12-28 · follow-up on changing the overview during a pad drag. Keep the original source note when moving a bank or a row. Check the platform modifier in Live 12 chapter 24. Plan about 30 test lines in `drumEditor` and 12 product lines. No change to the mapping rules or format.
+
+## Applying a groove file · Codex Pro inspector · 2026-12-28
+
+SC-240 · grooveFileImport in adi_ui_shell_tests. In songs with Groove storage, a Browser file dropped on an existing clip in Arrangement or Clip View uses the same assignment and Warp checks as a pool groove. One Undo removes the assignment and any new pool entry. Empty MIDI space still gets notes. Planned 28 source and 35 test lines, final +19/−10 source and +36/−1 tests. Two failures at a068133f3, then 176/176 passed. Focused runs printed the deliberate assertion probe and debug allocations with identical counts and sizes.
+For win: codex/sc240-groove-file-on-clip at e14e6d3e3 is ready for review against landing 33. The full run was red. The shell failed SC-20 live recording peaks once and then passed three full isolated runs. All 27 GUI workflow suites passed including those repeats. Six validators, seams, four export and four plug-in suites passed with warnings as errors. Core had 393 passes, one optional loudness skip and adi_library_tests over its 120-second limit. Four isolated CTest attempts also timed out. The same core-only executable passed 77/77 directly three times with the same test home in 170, 158 and 122 seconds. No core or timeout changes.
