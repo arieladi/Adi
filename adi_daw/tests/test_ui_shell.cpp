@@ -79,6 +79,7 @@
 #include "chain_mix_fixture.hpp"
 #include "clip_ram_fixture.hpp"
 #include "return_project_fixture.hpp"
+#include "older_minor_fixture.hpp"
 #include "ui_fake_peer.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -4466,7 +4467,9 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0;
         };
         const auto originalGrant = root.physicalOutputChannels;
-        engine::OutputChannelMap grant{0b110000}; // only physical outputs 5/6
+        // Only physical output 5. Since 1.31 one pair is also two mono outputs, so Main and Cue
+        // could share no channel on 5/6 (ADR-0291 d5); one output leaves no room for Cue.
+        engine::OutputChannelMap grant{0b010000};
         root.physicalOutputChannels = [&] { return std::optional{grant}; };
         const auto enabled = [&](int id) {
             juce::ApplicationCommandInfo info(id);
@@ -4477,7 +4480,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         const auto before = opCount();
         check(!enabled(AppCommands::SoloSwitches) && !enabled(AppCommands::CueSwitches) &&
                   !root.command(AppCommands::CueSwitches) && !root.current()->cue.cueMode && opCount() == before,
-              "SC-625: one physical output pair disables both options and refuses the Cue switch without an edit");
+              "SC-625: one physical output disables both options and refuses the Cue switch without an edit");
         grant.enabled = 0b110011; // two nonadjacent physical pairs, 1/2 and 5/6
         root.command(AppCommands::SoloSwitches);
         check(enabled(AppCommands::SoloSwitches) && enabled(AppCommands::CueSwitches) && root.setCueOutput(4),
@@ -4541,19 +4544,22 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             check(std::abs(root.current()->cue.volumeDb - kCueSilenceDb) < 1e-9, "Cue Volume reads -inf as silence");
             cueVolume.setValue(cueVolume.getValueFromText("-12 dB"), juce::sendNotificationSync);
         }
-        check(root.setCueOutput(2) && root.current()->cue.firstOutputChannel == 2 && !root.setCueOutput(3) &&
+        // Since 1.31 a stereo pair may start on any channel (ADR-0291 d2): 4/5 as well as 3/4.
+        check(root.setCueOutput(2) && root.current()->cue.firstOutputChannel == 2 && root.setCueOutput(3) &&
+                  root.current()->cue.firstOutputChannel == 3 && !root.current()->cue.monoOutput &&
+                  !root.setCueOutput(63) && root.current()->cue.firstOutputChannel == 3 && root.setCueOutput(2) &&
                   root.current()->cue.firstOutputChannel == 2,
-              "Cue Out takes a stereo pair (3/4); an odd first channel is refused");
+              "Cue Out takes a stereo pair (3/4 or 4/5); a pair past the last channel is refused");
         check(root.command(AppCommands::SoloSwitches) && !root.current()->cue.cueMode, "Solo Switches again");
         root.frame();
         column = rowOf(root.mixerView, 3);
         check(column != nullptr && column->solo.getButtonText() == "S" && column->solo.getTitle() == "Solo",
               "the Solo button is Solo's again");
         check(root.command(AppCommands::CueSwitches), "use Cue with both output pairs");
-        grant.enabled = 0b110000;
+        grant.enabled = 0b010000;
         root.frame();
         check(!root.current()->cue.cueMode && !enabled(AppCommands::CueSwitches),
-              "SC-625: reducing the device to one pair restores ordinary Solo switches");
+              "SC-625: reducing the device to one output restores ordinary Solo switches");
         root.physicalOutputChannels = originalGrant;
         root.say({});
     }
@@ -4699,7 +4705,8 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             const auto capture = [&cueMenu](juce::PopupMenu menu) { cueMenu = std::move(menu); };
             root.mixer.contextMenuPresenter = capture;
             root.mixerView.contextMenuPresenter = capture;
-            const auto pairsMatch = [&cueMenu](bool firstSelected) {
+            juce::String offered;
+            const auto pairsMatch = [&cueMenu, &offered](bool firstSelected) {
                 juce::StringArray choices;
                 bool hasSettings = false;
                 for (juce::PopupMenu::MenuItemIterator it(cueMenu); it.next();) {
@@ -4712,6 +4719,7 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                     }
                     choices.add(item.text + (item.isTicked ? " *" : ""));
                 }
+                offered = choices.joinIntoString(", ");
                 return hasSettings && choices == (firstSelected ? juce::StringArray{"1/2 *", "3/4"}
                                                                 : juce::StringArray{"1/2", "3/4 *"});
             };
@@ -4727,7 +4735,8 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             };
             cueOut->onClick();
             check(cueOut->getButtonText() == "3/4" && pairsMatch(false) && choose("1/2"),
-                  "SC-273: Arrangement Cue Out ticks the current pair and can select the other full pair");
+                  ("SC-273: Arrangement Cue Out ticks the current pair and can select the other full pair: " +
+                   offered.toStdString()).c_str());
             root.frame();
             cueMenu.clear();
             mainStrip->cueOutMenu();
@@ -25897,10 +25906,6 @@ void clipToTrack(AppCommands &commands, const std::filesystem::path &dir) {
     if (!store)
         return;
     store->db().exec("INSERT INTO project(id,name) VALUES(1,'Clip To Track')");
-    if (!store->db().tableExists("track_inputs")) {
-        std::ifstream routing(ADI_TRACK_ROUTING_SCHEMA);
-        store->db().exec(std::string{std::istreambuf_iterator<char>(routing), std::istreambuf_iterator<char>()});
-    }
     engine::ProjectView view;
     view.refresh(*store);
     OpSubmitter submitter(*store, view);
@@ -41337,18 +41342,20 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                 if (!it.getItem().isSeparator) labels.add(it.getItem().text);
             return labels;
         };
+        // A song without the 1.31 tables (one saved before 1.31) hides both
+        // modes; the upgrade Store::open runs brings them.
+        test::reshapeAsMinor(document->store().db(), 30);
         const auto before = items(popup(59));
         check(!before.contains("Ext. Out") && !before.contains("Sends Only") && !before.contains("No Output"),
-              "SC-628: 1.24 hides both staged output modes");
+              "SC-628: a 1.30 song hides both output modes");
         choose(row(root.mixer, audioId), {12.f, 59.f}, Chooser::AudioTo, "Main", "Configure...");
         check(audioSettings == 1 && !root.current()->findTrack(audioId)->audioOutput,
               "SC-628: Configure opens Audio Settings without editing a route");
-        std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-        document->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
+        test::upgradeInPlace(document->store().db(), 30);
         const auto choices = items(popup(59));
         check(choices[0] == "Ext. Out" && choices[1] == "Configure..." && choices[2] == "Main" &&
                   choices.contains(returnName) && choices[choices.size() - 1] == "Sends Only" && !choices.contains("No Output"),
-              "SC-628: staged Audio To follows Live's order");
+              "SC-628: Audio To in a 1.31 song follows Live's order");
         const std::array<std::pair<int, std::string>, 2> singles{{{6, "Left feed"}, {7, "Right feed"}}};
         std::span<const std::pair<int, std::string>> configuredSingles = singles;
         root.monoAudioOutputs = [&] { return configuredSingles; };
@@ -42129,18 +42136,19 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
                 return true;
         return false;
     };
+    // A song without the 1.31 tables (one saved before 1.31) offers no track
+    // source; the upgrade Store::open runs brings them.
+    test::reshapeAsMinor(db, 30);
     auto *feederBefore = stripFor(10);
-    check(feederBefore && !hasSource(feederBefore->audioInputMenu(), 4),
-          "SC-277: schema 1.24 offers no track Audio From sources");
-
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-    if (!schema)
-        throw std::runtime_error("Cannot read staged Track Audio From schema");
-    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
-    db.exec(sql);
+    check(feederBefore && !hasSource(feederBefore->audioInputMenu(), 4) &&
+              !hasSource(feederBefore->audioInputMenu(), 9),
+          "SC-277: a 1.30 song offers no track Audio From sources");
+    test::upgradeInPlace(db, 30);
+    check(feederBefore && hasSource(feederBefore->audioInputMenu(), 9),
+          "SC-277: a 1.31 song offers the other tracks as Audio From sources");
     // Track 10 feeds track 5 through Audio To. Add a monitor tap from track 5 to track 4.
     const bool tapped = root.setTrackAudioInput(4, rows::TrackAudioInput{5, engine::Tap::PostMixer});
-    check(tapped, "SC-277: the staged project taps a track that already receives an Audio To route");
+    check(tapped, "SC-277: a 1.31 song taps a track that already receives an Audio To route");
     if (tapped) {
         check(root.undoTitle(false) == "Undo Change \"Routing\"", "SC-526: a track audio input uses the same routing label");
         root.frame();

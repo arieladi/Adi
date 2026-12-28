@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/plan.hpp"
@@ -97,7 +98,7 @@ void fullInverse() {
     check(project.scalar("SELECT alias_of IS NULL AND lane_id IS NULL FROM clips WHERE id=12")==1 && project.scalar("SELECT vca_group_id IS NULL FROM mixer_strip WHERE track_id=200")==1,"surviving alias, take-lane and VCA links follow SQLite SET NULL");
     check(project.scalar("SELECT count(*) FROM future_child")==0 && project.scalar("SELECT count(*) FROM future_grandchild")==0,"future composite foreign-key descendants are captured");
     check(project.scalar("SELECT count(*) FROM media_files")==1 && project.scalar("SELECT count(*) FROM state_blobs")==1 && project.scalar("SELECT count(*) FROM plugin_refs")==1,"shared media, state bytes and plug-in identity stay pooled");
-    check(project.scalar("SELECT count(*) FROM remarks")==2 && project.scalar("SELECT count(*) FROM ui_view")==1 && project.scalar("SELECT count(*) FROM extensions WHERE ns='org.test'")==1 && project.scalar("SELECT count(*) FROM extensions")==2 && project.scalar("SELECT count(*) FROM extensions WHERE id=0 AND ns='org.adidaw.clip-warp' AND key='settings' AND min_reader=1030")==1,"weak remarks, session views and unknown scoped extension data remain preserved");
+    check(project.scalar("SELECT count(*) FROM remarks")==2 && project.scalar("SELECT count(*) FROM ui_view")==1 && project.scalar("SELECT count(*) FROM extensions WHERE ns='org.test'")==1 && project.scalar("SELECT count(*) FROM extensions")==3 && project.scalar("SELECT count(*) FROM extensions WHERE id=0 AND ns='org.adidaw.clip-warp' AND key='settings' AND min_reader=1030")==1 && project.scalar("SELECT count(*) FROM extensions WHERE id=-1031 AND ns='org.adidaw.track-routing' AND key='audio_io' AND min_reader=1031")==1,"weak remarks, session views and unknown scoped extension data remain preserved");
     const auto after=digestProject(store).text;
     for(int cycle=0;cycle<2;++cycle) {
         const auto undone=history.undo();check(undone.ok,"undo full track image: "+undone.error);
@@ -334,10 +335,7 @@ void outputModeFollowsTrackLifecycle() {
     check(store != nullptr, "create project for track output mode lifecycle");
     if (!store) return;
     store->db().exec("INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Source'),(9,'master','Main')");
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
-    check(static_cast<bool>(schema), "open staged output mode schema");
-    if (!schema) return;
-    store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    check(hasTrackAudioOutputStorage(*store), "a 1.31 song stores Audio To modes");
 
     const std::array<std::int64_t, 1> source{1};
     const auto route = [&](const char* ref) {
@@ -588,18 +586,21 @@ void audioInputFollowsReceiverLifecycle() {
     const auto write = [&](std::int64_t receiver, std::optional<TrackAudioInput> input) {
         return OpJournal(*store).commit(setTrackAudioInput(receiver, input)).ok;
     };
+    // A song saved before 1.31 has no table for the route and refuses it;
+    // opening it for writing upgrades it.
+    test::reshapeAsMinor(store->db(), 30);
     check(!hasTrackAudioInputStorage(*store) && !write(12, internal),
-          "a canonical project without the staged table refuses the staged edit");
-
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
-    check(static_cast<bool>(schema), "open staged track audio input schema");
-    if (!schema) return;
-    store->db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+          "a 1.30 song without the routing table refuses the edit");
+    store.reset();
+    store = Store::open(path, error);
+    check(store && !store->readOnly() && store->upgradedFromMinor() == 30,
+          "opening the 1.30 song for writing upgrades it to 1.31");
+    if (!store) return;
     const auto olderProblem = store->essentialExtensionProblem(kSessionSchemaUserVersion);
     check(olderProblem.find("org.adidaw.track-routing/audio_io") != std::string::npos &&
               olderProblem.find("minimum reader 1.31") != std::string::npos &&
               store->essentialExtensionProblem(kPlaybackSchemaUserVersion).empty(),
-          "the essential routing marker blocks older playback and is understood by staged playback");
+          "the essential routing marker blocks older playback and is understood by this build's playback");
     check(hasTrackAudioInputStorage(*store) && !write(12, {TrackAudioInput{12, Tap::PreFx}}) &&
               !write(12, {TrackAudioInput{90, Tap::PreFx}}) && !write(22, internal),
           "the audio route rejects self-routing, Main as a source, and a MIDI receiver");

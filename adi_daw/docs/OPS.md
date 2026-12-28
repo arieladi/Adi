@@ -2062,14 +2062,17 @@ an external MIDI destination on a MIDI or instrument track. Use `dstKind`
 port identifier and its selected channel. Minor 1.28 also allows paired
 `mpeZone` (`lower` or `upper`) and `mpeMembers` (1–15) on the same hardware route.
 
-`routing.setTrackAudioInput {id, source, tap}` requires staged minor 1.31.
-The input comes from another track at `pre_fx`, `post_fx`, or `post_mixer`.
+`routing.setTrackAudioInput {id, source, tap, device?, output?}` requires
+minor 1.31 (`track_inputs`). The input comes from another track at `pre_fx`,
+`post_fx`, or `post_mixer`, or from one output of a hosted instrument on it:
+`plugin_output` with `device` and `output`, the VST3 output bus index or the
+CLAP output port id (ADR-0292).
 Clearing the source restores the track's usual input. The tap is used for
 recording and is captured before playback is suppressed on the receiver.
 
-`routing.setTrackAudioOutputMode {id, mode, ref?}` requires the staged
-`track_outputs` table. Only `ext_out` requires and accepts `ref`, a physical
-`ext:stereo:L` pair (SPEC §6.7). Mono edits wait for SC-615. Both `ext_out`
+`routing.setTrackAudioOutputMode {id, mode, ref?}` requires minor 1.31
+(`track_outputs`). Only `ext_out` requires and accepts `ref`, a physical
+`ext:stereo:L` pair or `ext:mono:N` channel (SPEC §6.7, SC-615). Both `ext_out`
 and `sends_only` bypass the saved direct route. Sends, sidechain keys and
 hardware MIDI keep their routes. `normal` removes the optional row and
 restores the direct route. Undo restores the prior mode and reference.
@@ -2368,6 +2371,8 @@ zero-based stereo pair (even 0..62); `cue.setVolume {db}` accepts -150..+6 dB.
 `cue.changeVolume {db}` uses the same range and captures the previous value for
 Undo when a focused value control is reset, stepped, or edited by typing.
 `mixer.setMainOutput {first}` selects Main's stereo pair using the same numbering.
+From minor 1.31 both also take `output_ref`, `ext:stereo:L` or `ext:mono:N`
+(ADR-0291, SPEC §8.4); an older song opened read-only keeps `first`.
 `cue.setReference {on,id?}` selects/engages exclusive reference audition. Omitted
 id retains the target (or the native reference role when present). Invalid or
 non-audio/Main targets fail. `mixer.setSoloInPlace {on}` controls return audibility

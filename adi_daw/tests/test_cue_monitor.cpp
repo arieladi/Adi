@@ -9,6 +9,8 @@
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "temp_directory.hpp"
+#include "older_minor_fixture.hpp"
+#include "adi/track_audio_output.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <algorithm>
@@ -136,8 +138,6 @@ void referenceSwap(Precision precision) {
 void trackExternalOutput(Precision precision, bool mono) {
     {
         Fixture slow;
-        std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-        slow.store->db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
         slow.effects(100);
         slow.store->db().exec("UPDATE device_chains SET track_id=1 WHERE id=9;"
                               "INSERT INTO track_outputs VALUES(1,'ext_out','ext:stereo:1')");
@@ -148,8 +148,6 @@ void trackExternalOutput(Precision precision, bool mono) {
               "SC-628: Main waits for the slower external path and both sum on a shared output");
     }
     Fixture f;
-    std::ifstream ddl(ADI_TRACK_ROUTING_SCHEMA);
-    f.store->db().exec(std::string{std::istreambuf_iterator<char>(ddl), {}});
     f.main.rightFactor = .5;
     f.effects(100);
     const auto choose = [&](const char* ref) {
@@ -845,12 +843,19 @@ void filterListenLifecycle() {
     prepare(96000.);
     check(run(true), "96 kHz monitor follows its prepared weighting");
 }
-void stageMonitorOutputs(Fixture& fixture) {
-    std::ifstream ddl(ADI_TRACK_ROUTING_SCHEMA);
-    fixture.store->db().exec(std::string{std::istreambuf_iterator<char>(ddl), {}});
+// A song saved before 1.31, opened for writing, is upgraded to 1.31.
+void upgradeMonitorOutputs(Fixture& fixture) {
+    const auto path = fixture.store->path();
+    fixture.store.reset();
+    StoreError error{};
+    fixture.store = Store::open(path, error);
+    if (!fixture.store || fixture.store->upgradedFromMinor() != 30 || !hasTrackAudioOutputStorage(*fixture.store))
+        throw std::runtime_error("upgrade the 1.30 cue fixture to 1.31");
 }
 void monitorDestinations() {
     Fixture old;
+    // The legacy pair indices of a song saved before 1.31.
+    test::reshapeAsMinor(old.store->db(), 30);
     old.store->db().exec(R"(INSERT OR REPLACE INTO session_state(key,value) VALUES('cue.controls',
         '{"cue":false,"sip":true,"first":2,"main_first":6,"db":0,"reference":0,"reference_on":false}'))");
     const auto legacy = readCueSettings(*old.store);
@@ -865,7 +870,7 @@ void monitorDestinations() {
     check(old.op("cue.setVolume", {{"db", -1.0}}) && controls(old).value("first", -1) == 2 &&
           controls(old).value("main_first", -1) == 6 && !OpJournal(*old.store).commit(mono).ok,
           "SC-624: before 1.31 keep writing legacy pairs and refuse mono");
-    stageMonitorOutputs(old);
+    upgradeMonitorOutputs(old);
     check(old.op("cue.setVolume", {{"db", -3.0}}) && controls(old).value("output_ref", "") == "ext:stereo:3" &&
           controls(old).value("main_output_ref", "") == "ext:stereo:7", "SC-624: save the same physical stereo pairs as references");
     check(old.op("cue.setOutput", {{"output_ref", "ext:stereo:4"}}) && readCueSettings(*old.store).firstOutputChannel == 3,
@@ -878,7 +883,6 @@ void monitorDestinations() {
     }
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
         Fixture f;
-        stageMonitorOutputs(f);
         f.main.rightFactor = -0.5;
         const bool mainOk = f.op("mixer.setMainOutput", {{"output_ref", "ext:mono:8"}});
         const bool cueOk = f.op("cue.setOutput", {{"output_ref", "ext:mono:1"}});
@@ -1086,7 +1090,6 @@ void allocation() {
     check(f.load(Precision::Float64),"allocation fixture loads off-thread");f.session.transport().play();Block b(128);
     allocations.store(0);countAllocations.store(true);for(int i=0;i<50;++i)f.process(b);countAllocations.store(false);
     check(allocations.load()==0,"Cue graph copy, reference ramp, volume and metronome allocate nothing");
-    stageMonitorOutputs(f);
     check(f.op("mixer.setMainOutput", {{"output_ref", "ext:mono:2"}}) &&
           f.op("cue.setOutput", {{"output_ref", "ext:mono:3"}}), "switch both outputs to mono");
     allocations.store(0);

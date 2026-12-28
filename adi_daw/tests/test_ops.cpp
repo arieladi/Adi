@@ -897,10 +897,7 @@ void testSetKind() {
           "the empty chain a deleted device leaves holds nothing");
     // On its own it never leaves what the old kind routed on the new kind: an audio track's input and
     // Audio From, a MIDI track's MIDI To. Cleared first, the track changes kind.
-    if (!st->db().tableExists("track_inputs"))
-        st->db().exec("CREATE TABLE track_inputs(track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE, "
-                      "source_track_id INTEGER NOT NULL REFERENCES tracks(id), tap TEXT NOT NULL CHECK (tap IN "
-                      "('pre_fx','post_fx','post_mixer')), CHECK (track_id <> source_track_id)) STRICT");
+    check(st->db().tableExists("track_inputs"), "a 1.31 song stores Audio From");
     for (auto [id, name] : {std::tuple<std::int64_t, const char*>{7, "audio"}, {8, "midi"}, {9, "audio"}})
         commit("track.create", {{"id", id}, {"kind", name}, {"name", name}});
     check(commit("routing.setTrackAudioInput", {{"id", 7}, {"source", 9}, {"tap", "post_mixer"}}).ok &&

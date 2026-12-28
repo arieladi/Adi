@@ -802,8 +802,6 @@ void pluginOutputs(const engine::DeviceLoader& loader, bool clap) {
     auto store = Store::create(folder.path() / "outputs.adi", error);
     if (!store) throw std::runtime_error(toString(error));
     auto& db = store->db();
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA, std::ios::binary);
-    db.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
     db.exec("INSERT INTO tracks(id,kind,name,monitor_mode) VALUES(1,'master','Main',0),"
             "(2,'instrument','Drums',0),(3,'audio','Kick',1),(4,'audio','Snare',1);"
             "INSERT INTO device_chains(id,track_id) VALUES(7,2)");
@@ -922,6 +920,79 @@ void pluginOutputs(const engine::DeviceLoader& loader, bool clap) {
     document->release();
 }
 
+// Schema 1.31, step test c with a real hosted instrument: a song routing two
+// of its outputs to tracks of their own saves, closes and opens again, plays
+// the same, keeps Undo and Redo, and removing the device clears both routes
+// until Undo brings them back.
+void pluginOutputsReopen(const engine::DeviceLoader& loader, bool clap) {
+    test::TempDirectory folder("vst3_key", clap ? "clap_outputs_reopen" : "vst3_outputs_reopen");
+    const auto path = folder.path() / "outputs.adi";
+    const std::uint32_t kickPort = clap ? 37u : 1u, snarePort = clap ? 11u : 2u;
+    {
+        StoreError error{};
+        auto store = Store::create(path, error);
+        if (!store) throw std::runtime_error(toString(error));
+        auto& db = store->db();
+        db.exec("INSERT INTO tracks(id,kind,name,monitor_mode) VALUES(1,'master','Main',0),"
+                "(2,'instrument','Drums',0),(3,'audio','Kick',1),(4,'audio','Snare',1);"
+                "INSERT INTO device_chains(id,track_id) VALUES(7,2)");
+        db.exec(clap ? "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'clap','org.adi.test.native-host')"
+                     : "INSERT INTO plugin_refs(id,format,uid) VALUES(1,'vst3','expression')");
+        db.exec("INSERT INTO devices(id,chain_id,plugin_ref_id,always_process) VALUES(8,7,1,1)");
+        const auto route = [&](std::int64_t track, std::uint32_t port) {
+            return OpJournal(*store).commit(setTrackAudioInput(track,
+                rows::TrackAudioInput{2,engine::Tap::PluginOutput,8,port})).ok;
+        };
+        check(route(3, kickPort) && route(4, snarePort) && store->close(),
+              "1.31: route both additional outputs through the op and close the song");
+    }
+    StoreError error{};
+    auto store = Store::open(path, error);
+    check(store && !store->readOnly() && !store->upgradedFromMinor(), "1.31: the song opens again for writing");
+    if (!store) return;
+    const float kick = clap ? 0.25f : 0.75f;
+    const float snare = clap ? -0.125f : -0.25f;
+    const float mainLevel = clap ? 0.0f : 0.125f;
+    StereoConstant signal(.125f,.125f);
+    engine::Session session;
+    session.setSourcesFor([&](std::int64_t id) {
+        return id == 2 ? std::vector<engine::Node*>{&signal} : std::vector<engine::Node*>{};
+    });
+    session.graph().setFadeFrames(0);
+    if (!session.load(*store, loader, engine::SessionSpec{2,48000,128}))
+        throw std::runtime_error(session.error());
+    session.transport().play();
+    const auto hears = [&](float expected) {
+        std::array<float,128> left{},right{};
+        std::array<float*,2> outs{left.data(),right.data()};
+        engine::AudioIo io;
+        io.out=outs.data(); io.numOut=2; io.frames=128;
+        for (int i=0;i<16;++i) session.process(io);
+        return left.back()==expected && right.back()==expected;
+    };
+    const auto routes = [&] {
+        return store->db().execAndGet("SELECT group_concat(track_id||':'||output_index, ' ') FROM "
+                                      "(SELECT * FROM track_inputs WHERE tap='plugin_output' AND source_device_id=8 "
+                                      "ORDER BY track_id)").getString();
+    };
+    const auto both = "3:" + std::to_string(kickPort) + " 4:" + std::to_string(snarePort);
+    check(routes() == both && hears(mainLevel+kick+snare),
+          "1.31: after reopening both outputs play on their tracks as before");
+    History history(*store);
+    check(history.undo().ok && session.refresh(*store) && hears(mainLevel+kick),
+          "1.31: Undo after reopening takes the Snare route back");
+    check(history.redo().ok && session.refresh(*store) && hears(mainLevel+kick+snare),
+          "1.31: Redo brings it back");
+    OpRequest removal;
+    removal.opType = "device.remove";
+    removal.payload = {{"id", 8}};
+    check(OpJournal(*store).commit(removal).ok && routes().empty(),
+          "1.31: removing the instrument clears both of its output routes");
+    check(history.undo().ok && routes() == both && session.refresh(*store) && hears(mainLevel+kick+snare),
+          "1.31: Undo brings the instrument and both routes back, and both outputs play");
+    session.release();
+}
+
 void contract() {
     declaredMidiMap();
     monoOnStereo();
@@ -979,9 +1050,20 @@ void contract() {
     pluginOutputs([&](const engine::DeviceRequest& request, std::string& error) {
         return host.makeDevice(*expression,request.sampleRate,request.maxFrames,error);
     },false);
+    pluginOutputsReopen([&](const engine::DeviceRequest& request, std::string& error) {
+        return host.makeDevice(*expression,request.sampleRate,request.maxFrames,error);
+    },false);
 #ifdef ADI_OUTPUT_CLAP
     device::ClapHost clapHost;
     pluginOutputs([&](const engine::DeviceRequest& request, std::string& error) {
+        device::ClapPluginRef ref;
+        ref.bundlePath=ADI_OUTPUT_CLAP;
+        ref.id="org.adi.test.native-host";
+        ref.name="Native host test";
+        ref.isInstrument=true;
+        return clapHost.makeDevice(ref,request.sampleRate,request.maxFrames,error);
+    },true);
+    pluginOutputsReopen([&](const engine::DeviceRequest& request, std::string& error) {
         device::ClapPluginRef ref;
         ref.bundlePath=ADI_OUTPUT_CLAP;
         ref.id="org.adi.test.native-host";

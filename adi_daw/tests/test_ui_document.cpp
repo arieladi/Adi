@@ -5737,13 +5737,9 @@ void trackAudioInputRecording(const std::filesystem::path &dir) {
     check(doc != nullptr, "SC-277: open a document for Track Audio From");
     if (!doc)
         return;
-    check(!hasTrackAudioInputStorage(doc->store()), "SC-277: default projects leave the new format inactive");
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-    if (!schema)
-        throw std::runtime_error("Cannot read staged Track Audio From schema");
-    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    check(hasTrackAudioInputStorage(doc->store()) && 1000 + doc->store().schemaMinor() >= kTrackRoutingSchemaUserVersion,
+          "SC-277: a new 1.31 song stores Audio From without any table installed by hand");
     auto &db = doc->store().db();
-    db.exec(sql);
     const auto edit = [&](const char *type, Payload payload) {
         OpRequest request;
         request.opType = type;
