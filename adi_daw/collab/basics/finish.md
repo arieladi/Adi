@@ -2565,3 +2565,8 @@ For win: codex/native-save-private-desktop at b0efc63b6 is ready and already on 
 
 ## MIDI output timing behind a slow device · Codex Pro recorder · 28 December 2026
 CLAIMED SC-702, recorder, 2026-12-28 · MIDI port follow-up. The audio and meter checks already landed. Test the open MIDI output case with ProjectDocument, the window's MIDI output feed and a held note crossing an automated Track Activator step. Compare the exact release with and without a slow device at two block sizes. Plan about 85 lines in adi_slow_device_tests. No physical ports or format changes.
+
+## Saving a groove to a file · repairs · 2026-12-28
+
+SC-240 · Took over the save portion of l-builder-b’s claim. In grooveFileImport, a Groove Pool drop on a writable Browser folder writes a compressed .agr file. The checks cover collision numbering, nested folders, names, notes and settings in a fresh song. Planned 75 source and 80 test lines, final +174/−36 source and +102/−0 tests. The handover recorded five failures at 46d726898. At b78aea707 warnings were errors, six validators passed and all 27 GUI workflow suites plus seams, four export suites and four plug-in suites passed. No format change.
+For win: codex/sc240-save-groove at b78aea707 is ready against #1016 (e0ef47cb4).
