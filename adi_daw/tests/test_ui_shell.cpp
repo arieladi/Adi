@@ -30610,6 +30610,23 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     editor->setText("Bridge");
     check(root.command(AppCommands::TakeSnapshot) && saved == "Bridge" && !editor->isVisible(),
           "SC-367: a snapshot sees the latest Info Text");
+
+    // The object can go away while its box is open: the box closes and nothing stays blocked.
+    make.payload = {{"id", 9}, {"track", 2}, {"kind", "midi"}, {"pos", 2 * textproj::kWhole}, {"length", textproj::kWhole}};
+    check(document->ops().submit(make).ok && document->synchronise(), "SC-367: insert another clip");
+    root.frame();
+    const int savesBefore = saves;
+    check(root.editObjectInfo("clip", 9), "SC-367: open the new clip's note");
+    editor->setText("Fill");
+    check(root.command(AppCommands::Undo) && db.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt() == 0,
+          "SC-367: Undo removes the clip while its note is open");
+    check(root.command(AppCommands::CollectAllAndSave) && saves == savesBefore + 1 && !editor->isVisible() &&
+              root.error().find("no longer exists") != std::string::npos &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE text='Fill'").getInt() == 0,
+          "SC-367: saving goes on after the noted object is gone, and says so");
+    check(root.editObjectInfo("clip", 8) && editor->isVisible() && editor->getText() == "Bridge",
+          "SC-367: another object's Info Text opens afterwards");
+    editor->onEscapeKey();
     root.applicationCommand = {};
 }
 

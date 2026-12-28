@@ -2956,6 +2956,20 @@ bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) 
     return true;
 }
 
+namespace {
+// True when it cannot tell, so that a busy file never drops a note.
+bool infoOwnerExists(Store &store, const engine::Snapshot::InfoOwner &owner) {
+    const std::string table = owner.first == "track" ? "tracks" : owner.first == "clip" ? "clips" :
+                              owner.first == "device" ? "devices" : "device_chains";
+    try {
+        SQLite::Statement row(store.db(), "SELECT 1 FROM " + table + " WHERE id=?");
+        row.bind(1, owner.second);
+        return row.executeStep();
+    } catch (const std::exception &) {
+        return true;
+    }
+}
+} // namespace
 bool AdiRootComponent::finishObjectInfo(bool commit) {
     const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
     if (!owner.second)
@@ -2964,8 +2978,12 @@ bool AdiRootComponent::finishObjectInfo(bool commit) {
     if (commit && text != originalInfo_ &&
         !submitEdits({track_edits_detail::op("info.setText",
             {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
-        editedOwner_ = owner;
-        return false;
+        if (infoOwnerExists(submitter_.store(), owner)) {
+            editedOwner_ = owner;
+            return false;
+        }
+        // Undo or another edit removed the object while its box was open. Nothing can take this note.
+        say("This object no longer exists. Its Info Text was not saved.");
     }
     infoEditor_.setVisible(false);
     return true;
