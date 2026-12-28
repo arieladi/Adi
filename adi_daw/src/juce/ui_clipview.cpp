@@ -2978,6 +2978,10 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
 }
 void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     releasePianoPreview();
+    // Finish the marker at the release height. A plain click only selects it.
+    if ((drag_ == Drag::Chance || drag_ == Drag::Deviation) && e.y != to_.y &&
+        (!shapePreview_.empty() || e.mouseWasDraggedSinceMouseDown()))
+        mouseDrag(e);
     const auto kind = std::exchange(drag_, Drag::None);
     const auto ticks = std::exchange(dragTicks_, 0);
     const int keysBy = std::exchange(dragKeys_, 0);
