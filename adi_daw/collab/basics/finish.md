@@ -2452,3 +2452,8 @@ CLAIMED SC-226, q-builder, 2026-12-28 · follow-up to `clipControllerEnvelopes`.
 SC-243 · `clipViewTools` · planned about 25 test and 15 product lines, final tests +46/−0 and product +15/−7 including both Velocity Shaper limits. Delete with Division focused recorded Delete Clip before the fix. Delete and Backspace now restore 1/16, preserve the clip and history and update an active preview. Minimum and Maximum Velocity reset independently. After #1016 all 27 window targets passed. The library timeout in the full run passed on retry at the same commit. One loudness self-skip.
 
 For win: codex/sc243-division-reset at 9f9e0b39a is ready
+
+## Note variation markers · Codex Pro inspector · 2026-12-28
+
+SC-230 · clipViewTime in adi_ui_shell_tests. Chance and velocity deviation follow the release height even when the last preview stops elsewhere. A plain click leaves the value alone. One Undo restores the original Chance. Planned 4 source and 12 test lines, final +4 source and +11/−2 tests. Two failures at 74755ba19, then all 44 passed. The focused runs printed the intentional assertion probe and a debug dump of two 32-byte allocations before and after.
+For win: codex/sc230-marker-release at 88a3cedbe is ready against landing 33. Warnings as errors, six validators, 394 core suites, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. The optional external loudness test skipped. No format or engine changes.
