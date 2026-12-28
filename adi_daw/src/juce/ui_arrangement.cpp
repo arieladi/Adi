@@ -10964,12 +10964,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         if (!pressMoved(e))
             return;
         const bool scrolled = view.edgeScroll(e.x, e.y, true, false);
-        const auto step = static_cast<std::int64_t>(view.geometry.gridQuarters() * textproj::kPPQ);
-        const auto raw = view.geometry.tick(e.x);
-        const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
-        const bool snaps = view.snaps(e.mods);
-        const auto tick = !snaps ? raw : (raw - down <= up - raw ? down : up);
-        resizeTo(tick, snaps || resizeEdge_ == ResizeEdge::Right ? std::max<std::int64_t>(1, step) : 1);
+        resizeAtPointer(e);
         if (scrolled)
             view.frame(true);
         repaint();
@@ -11247,6 +11242,9 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (resizing_ != 0 && !keyResize_) {
+        // The last movement can arrive on release. Use the current view without scrolling it again.
+        if (pressMoved(e))
+            resizeAtPointer(e);
         auto &sel = view.geometry.selection;
         if (const auto tick = commitResize()) {
             if (resizeEdge_ == ResizeEdge::Left)
@@ -11434,6 +11432,15 @@ void ArrangementCanvas::beginResize(const engine::ClipNode &clip, std::int64_t t
 
 std::int64_t ArrangementCanvas::resizedLength() const noexcept {
     return resizeLimit_ ? std::min(resizeLength_, *resizeLimit_) : resizeLength_;
+}
+
+void ArrangementCanvas::resizeAtPointer(const juce::MouseEvent &e) {
+    const auto step = static_cast<std::int64_t>(view.geometry.gridQuarters() * textproj::kPPQ);
+    const auto raw = view.geometry.tick(e.x);
+    const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
+    const bool snaps = view.snaps(e.mods);
+    const auto tick = !snaps ? raw : (raw - down <= up - raw ? down : up);
+    resizeTo(tick, snaps || resizeEdge_ == ResizeEdge::Right ? std::max<std::int64_t>(1, step) : 1);
 }
 
 void ArrangementCanvas::resizeTo(std::int64_t tick, std::int64_t minLength) {
