@@ -1715,9 +1715,9 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
     juce::PopupMenu menu;
     const auto internal = trackNode ? trackNode->midiTrackOutput : std::optional<rows::MidiTrackOutput>{};
     const bool routed = current.has_value() || internal.has_value();
-    menu.addItem("No Output", routed, !routed, [safe] {
-        if (safe)
-            safe->panel_.root.setTrackMidiOutput(safe->track_, {});
+    menu.addItem("No Output", routed, !routed, [safe, id = track_] {
+        if (safe && safe->track_ == id)
+            safe->panel_.root.setTrackMidiOutput(id, {});
     });
     const bool allowMpe = rows::midiMpeRoutingAvailable(panel_.root.editStore());
     for (const auto& port : ports) {
@@ -1726,9 +1726,9 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
         for (int channel = 1; channel <= 16; ++channel) {
             channels.addItem("Channel " + juce::String(channel), true,
                 selectedPort && !current->mpeZone && current->channel == channel,
-                [safe, route = rows::MidiOutput{port.id, channel}] {
-                    if (safe)
-                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                [safe, id = track_, route = rows::MidiOutput{port.id, channel}] {
+                    if (safe && safe->track_ == id)
+                        safe->panel_.root.setTrackMidiOutput(id, route);
                 });
         }
         if (allowMpe) {
@@ -1736,10 +1736,10 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
             const auto zone = selectedPort ? current->mpeZone : std::nullopt;
             const auto channel = selectedPort ? current->channel : 1;
             channels.addSubMenu("MPE", mpeOutputZoneMenu(zone,
-                [safe, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
-                    if (safe) {
+                [safe, id = track_, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
+                    if (safe && safe->track_ == id) {
                         route.mpeZone = next;
-                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                        safe->panel_.root.setTrackMidiOutput(id, route);
                     }
                 }));
         }
