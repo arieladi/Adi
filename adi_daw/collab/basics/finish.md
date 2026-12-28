@@ -2589,3 +2589,7 @@ SC-547: already on main, test `songTempoEnvelope` for the tempo map. DF-W83 has 
 SC-629: already on main, test `routingChooserMenus` for Main and Cue pairs and mono outputs in the staged format.
 
 CLAIMED SC-347, checker, 2026-12-28 · follow-up to `automationCurveGestures`. An Alt or Option drag should commit the bend at release even when the last preview was elsewhere, and returning to the starting height should leave the curve and Undo alone. Plan about 20 test lines and 9 product lines. No new controls or storage.
+
+## Velocity Shaper release · repairs · 2026-12-28
+
+CLAIMED SC-243, repairs, 2026-12-28 · Follow-up to clipViewTools, separate from the Division chooser. A Velocity Shaper point currently stops at the last drag event even if released farther on. Check a quick endpoint movement, an interior point, returning to the start and Auto Apply. Plan 6 source and 45 test lines. No format change.
