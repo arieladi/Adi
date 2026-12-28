@@ -2512,3 +2512,7 @@ For win: gemini/sc455-graph-release at 2e0e4a1bb is ready against #1016 (`e0ef47
 ## Fade editor and clip fade handle release · q-builder · 2026-12-28
 
 CLAIMED SC-203, q-builder, 2026-12-28 · follow-up to `clipVolumeCurveVisibility` (with SC-196 crossfade slide). Apply the final mouse release position when dragging a Fade Editor curve point, Alt-bending a curve segment, sliding a crossfade cut, or dragging an Arrangement clip fade handle (peak or curve) beyond the last drag event, while preserving drag-threshold clicks, return-to-origin cancellation, stationary release modifiers, and Escape cancel. Plan about 18 source lines in `ui_arrangement.cpp` and 65 test lines in `test_ui_shell.cpp`. No format change.
+
+## Fine slider drags · Codex Pro inspector · 2026-12-28
+
+CLAIMED SC-82, inspector, 2026-12-28 · follow-up on Shift at its fixed finer step. A release can carry movement beyond the last drag event. Check a quick release, a final fine adjustment, a return to the start and a small slip on the shared slider, with one edit boundary. Plan 24 test and 8 source lines.
