@@ -4,6 +4,7 @@
 #include "adi/engine/plan.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <set>
@@ -56,6 +57,12 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
             else write.bind(3);
             write.exec();
         }
+        // Back to Normal restores the edge to the parent, which can close a
+        // loop through an Audio From route. The other modes only remove it.
+        // The window asks the session first; an agent's call reaches only this.
+        if (mode == keys.front() && !context.replay &&
+            engine::planGraph(rows::readModel(context.store)).cycleWithInputs)
+            throw std::runtime_error("This output would create a routing loop.");
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();
@@ -128,7 +135,7 @@ TrackAudioOutputEdit prepareTrackAudioOutputMode(const Store& store, std::span<c
         }
         if (!edit.requests.empty()) {
             const auto after = engine::planGraph(edit.candidate);
-            if (after.cycle)
+            if (after.cycleWithInputs)
                 throw std::runtime_error("This output would create a routing loop.");
             for (const auto& problem : after.problems)
                 if (std::ranges::find(before.problems, problem) == before.problems.end())

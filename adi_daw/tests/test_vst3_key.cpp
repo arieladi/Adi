@@ -988,6 +988,10 @@ void pluginOutputsReopen(const engine::DeviceLoader& loader, bool clap) {
     removal.payload = {{"id", 8}};
     check(OpJournal(*store).commit(removal).ok && routes().empty(),
           "1.31: removing the instrument clears both of its output routes");
+    // With the instrument gone the Drums track plays its source dry, and Kick
+    // and Snare fall silent.
+    check(session.refresh(*store) && hears(.125f),
+          "1.31: after the removal only the dry Drums track plays, both outputs are silent");
     check(history.undo().ok && routes() == both && session.refresh(*store) && hears(mainLevel+kick+snare),
           "1.31: Undo brings the instrument and both routes back, and both outputs play");
     session.release();

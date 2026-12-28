@@ -4,6 +4,7 @@
 #include "adi/engine/plan.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
@@ -97,6 +98,10 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
         write.bind(2, source);
         write.bind(3, tap);
         write.exec();
+        // The window asks the session first. An agent's call reaches only the
+        // op, so the op refuses a loop by the same plan the MIDI To op uses.
+        if (!context.replay && engine::planGraph(rows::readModel(context.store)).cycleWithInputs)
+            throw std::runtime_error("This Audio From source would create a feedback loop.");
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();

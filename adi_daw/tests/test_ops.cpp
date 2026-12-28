@@ -920,6 +920,103 @@ void testSetKind() {
           "a MIDI track playing to MIDI hardware keeps its kind until that route goes");
 }
 
+
+// An agent's routing op reaches the store without the window's preflight. It
+// refuses a route that closes a feedback loop as the window and MIDI To do,
+// with a reason and nothing written; legal routes still pass and Undo works.
+void testAudioRoutingRefusesLoops() {
+    section("1.31 -- Audio From and Audio To refuse a feedback loop from an agent");
+    Scratch s("routing_loops");
+    auto st = freshProject(s / "p.adi");
+    if (!st) return;
+    OpJournal j(*st);
+    const auto commit = [&](const char* type, Payload payload) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = std::move(payload);
+        r.actor = Actor::Agent;
+        r.actorDetail = "adi-agent/test";
+        return j.commit(r);
+    };
+    for (auto [id, kind] : {std::tuple<std::int64_t, const char*>{1, "master"}, {21, "audio"}, {22, "audio"},
+                            {23, "group"}, {24, "audio"}, {25, "return"}, {26, "audio"}, {27, "audio"}})
+        commit("track.create", {{"id", id}, {"kind", kind}, {"name", kind}});
+    check(commit("track.setParent", {{"id", 24}, {"parent", 23}}).ok, "24 Audio plays into 23 Group");
+    st->db().exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES(60,'track',26,'track',25,'send')");
+    st->db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','loop-test','Synth')");
+    st->db().exec("INSERT INTO device_chains(id,track_id) VALUES(62,21)");
+    st->db().exec("INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(63,62,61,'Synth')");
+    const auto inputs = [&] {
+        std::string rows;
+        SQLite::Statement q(st->db(), "SELECT track_id,source_track_id,tap FROM track_inputs ORDER BY track_id");
+        while (q.executeStep())
+            rows += std::to_string(q.getColumn(0).getInt64()) + "<" + std::to_string(q.getColumn(1).getInt64()) +
+                    ":" + q.getColumn(2).getString() + " ";
+        return rows;
+    };
+    const auto refuses = [&](const char* type, Payload payload, const std::string& what) {
+        const auto before = inputs();
+        const auto count = j.count();
+        const auto result = commit(type, std::move(payload));
+        check(!result.ok && result.error.find("loop") != std::string::npos && inputs() == before &&
+                  j.count() == count,
+              what + ": " + result.error);
+    };
+
+    const auto self = commit("routing.setTrackAudioInput", {{"id", 22}, {"source", 22}, {"tap", "post_fx"}});
+    check(!self.ok && inputs().empty(), "a track cannot hear itself: " + self.error);
+    check(commit("routing.setTrackAudioInput", {{"id", 22}, {"source", 21}, {"tap", "post_mixer"}}).ok &&
+              inputs() == "22<21:post_mixer ",
+          "22 Audio hears 21 Audio");
+    refuses("routing.setTrackAudioInput", {{"id", 21}, {"source", 22}, {"tap", "pre_fx"}},
+            "21 Audio cannot then hear 22 Audio, which hears it");
+    check(commit("routing.setTrackAudioInput", {{"id", 27}, {"source", 22}, {"tap", "post_fx"}}).ok,
+          "a chain 21 to 22 to 27 is legal");
+    refuses("routing.setTrackAudioInput", {{"id", 21}, {"source", 27}, {"tap", "post_mixer"}},
+            "and closing it back into 21 Audio is not");
+    refuses("routing.setTrackAudioInput", {{"id", 24}, {"source", 23}, {"tap", "post_mixer"}},
+            "24 Audio cannot hear the group it plays into");
+    refuses("routing.setTrackAudioInput", {{"id", 26}, {"source", 25}, {"tap", "pre_fx"}},
+            "26 Audio cannot hear the return its send feeds");
+    check(commit("routing.setTrackAudioInput", {{"id", 26}, {"source", 23}, {"tap", "post_mixer"}}).ok,
+          "26 Audio may hear the group it does not feed");
+
+    // A plug-in output is a route from its track like any other tap.
+    check(commit("routing.setTrackAudioInput", {{"id", 22}}).ok &&
+              commit("routing.setTrackAudioInput", {{"id", 27}}).ok,
+          "clear 22 and 27");
+    check(commit("routing.setTrackAudioInput", {{"id", 21}, {"source", 22}, {"tap", "post_mixer"}}).ok,
+          "21 Audio hears 22 Audio");
+    refuses("routing.setTrackAudioInput", {{"id", 22}, {"source", 21}, {"tap", "plugin_output"}, {"device", 63},
+                                           {"output", 1}},
+            "22 Audio cannot hear a plug-in output on 21 Audio, which hears it");
+    check(commit("routing.setTrackAudioInput", {{"id", 27}, {"source", 21}, {"tap", "plugin_output"}, {"device", 63},
+                                                {"output", 1}}).ok,
+          "27 Audio may hear that plug-in output");
+
+    // Audio To: back to Normal restores the edge into the group.
+    check(commit("routing.setTrackAudioOutputMode", {{"id", 24}, {"mode", "sends_only"}}).ok &&
+              commit("routing.setTrackAudioInput", {{"id", 24}, {"source", 23}, {"tap", "post_mixer"}}).ok,
+          "with Sends Only, 24 Audio no longer feeds its group and may hear it");
+    const auto mode = [&] {
+        return st->db().execAndGet("SELECT coalesce((SELECT mode FROM track_outputs WHERE track_id=24),'normal')")
+            .getString();
+    };
+    const auto back = commit("routing.setTrackAudioOutputMode", {{"id", 24}, {"mode", "normal"}});
+    check(!back.ok && back.error.find("loop") != std::string::npos && mode() == "sends_only",
+          "and cannot go back to its group while it hears it: " + back.error);
+    check(commit("routing.setTrackAudioOutputMode", {{"id", 24}, {"mode", "ext_out"}, {"ref", "ext:stereo:1"}}).ok &&
+              mode() == "ext_out",
+          "Ext. Out removes the edge too, so it passes");
+
+    History h(*st);
+    check(h.undo().ok && mode() == "sends_only" && h.redo().ok && mode() == "ext_out",
+          "Undo and Redo of a legal Audio To pass");
+    const auto routed = inputs();
+    check(h.undo().ok && h.undo().ok && h.undo().ok && inputs() != routed && h.redo().ok && h.redo().ok &&
+              h.redo().ok && inputs() == routed,
+          "Undo and Redo of legal Audio From routes pass: " + routed);
+}
 }  // namespace
 
 int runAll() {
@@ -949,6 +1046,7 @@ int runAll() {
     testSetParentUndoRestoresBoth();
     testSetParentRefusesACycle();
     testSetKind();
+    testAudioRoutingRefusesLoops();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

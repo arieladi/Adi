@@ -2069,13 +2069,17 @@ minor 1.31 (`track_inputs`). The input comes from another track at `pre_fx`,
 CLAP output port id (ADR-0292).
 Clearing the source restores the track's usual input. The tap is used for
 recording and is captured before playback is suppressed on the receiver.
+A route that would close a feedback loop is refused and nothing changes: the
+receiver may not hear a track that already hears it, through another Audio
+From, its group, a send or MIDI To.
 
 `routing.setTrackAudioOutputMode {id, mode, ref?}` requires minor 1.31
 (`track_outputs`). Only `ext_out` requires and accepts `ref`, a physical
 `ext:stereo:L` pair or `ext:mono:N` channel (SPEC §6.7, SC-615). Both `ext_out`
 and `sends_only` bypass the saved direct route. Sends, sidechain keys and
 hardware MIDI keep their routes. `normal` removes the optional row and
-restores the direct route. Undo restores the prior mode and reference.
+restores the direct route. It is refused when that route would close a
+feedback loop through an Audio From. Undo restores the prior mode and reference.
 
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is

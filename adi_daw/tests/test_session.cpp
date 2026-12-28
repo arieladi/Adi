@@ -1481,6 +1481,16 @@ void testTrackAudioOutputModes() {
     if (source != loop.tracks.end()) source->audioInput = rows::TrackAudioInput{3, Tap::PostMixer};
     check(source != loop.tracks.end() && !session.validateRouting(loop, reason),
           "Audio From preflight refuses a feedback loop");
+    // An agent's op has no session to ask. Its plan refuses the same loop,
+    // and passes the routing the preflight passes.
+    const auto agent = journal.commit(setTrackAudioInput(1, rows::TrackAudioInput{3, Tap::PostMixer}));
+    const auto kept = rows::readModel(*store);
+    const auto first = std::ranges::find(kept.tracks, 1, &rows::Track::id);
+    check(planGraph(loop).cycleWithInputs && !agent.ok && agent.error.find("loop") != std::string::npos &&
+              first != kept.tracks.end() && !first->audioInput,
+          "the Audio From op refuses that loop too, and stores nothing: " + agent.error);
+    check(!planGraph(kept).cycleWithInputs && session.validateRouting(kept, reason),
+          "the op's plan and the preflight both pass the legal routing");
 
     // Schema 1.31, step test c: the routed song saves, closes and opens again,
     // plays the same, and Undo and Redo work after the reopen.

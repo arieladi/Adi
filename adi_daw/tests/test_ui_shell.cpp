@@ -4467,8 +4467,9 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             return (info.flags & juce::ApplicationCommandInfo::isTicked) != 0;
         };
         const auto originalGrant = root.physicalOutputChannels;
-        // Only physical output 5. Since 1.31 one pair is also two mono outputs, so Main and Cue
-        // could share no channel on 5/6 (ADR-0291 d5); one output leaves no room for Cue.
+        // Only physical output 5: one output leaves no room for Cue. Since 1.31 one pair counts
+        // as two mono outputs only when Output Config offers them as mono, as this synthetic
+        // map's default does. The stereo-only pair is checked just below.
         engine::OutputChannelMap grant{0b010000};
         root.physicalOutputChannels = [&] { return std::optional{grant}; };
         const auto enabled = [&](int id) {
@@ -4481,6 +4482,13 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         check(!enabled(AppCommands::SoloSwitches) && !enabled(AppCommands::CueSwitches) &&
                   !root.command(AppCommands::CueSwitches) && !root.current()->cue.cueMode && opCount() == before,
               "SC-625: one physical output disables both options and refuses the Cue switch without an edit");
+        // One physical pair, 5/6, that Output Config offers only as stereo, as the device bridge
+        // starts (no mono outputs). Main and Cue cannot share it, so both options stay grey.
+        grant = engine::OutputChannelMap{0b110000, ~std::uint64_t{0}, 0};
+        check(!enabled(AppCommands::SoloSwitches) && !enabled(AppCommands::CueSwitches) &&
+                  !root.command(AppCommands::CueSwitches) && !root.current()->cue.cueMode && opCount() == before,
+              "SC-625: one stereo pair with a stereo-only Output Config disables both options too");
+        grant = engine::OutputChannelMap{0b010000};
         grant.enabled = 0b110011; // two nonadjacent physical pairs, 1/2 and 5/6
         root.command(AppCommands::SoloSwitches);
         check(enabled(AppCommands::SoloSwitches) && enabled(AppCommands::CueSwitches) && root.setCueOutput(4),
@@ -4734,7 +4742,9 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                 return false;
             };
             cueOut->onClick();
-            check(cueOut->getButtonText() == "3/4" && pairsMatch(false) && choose("1/2"),
+            // The menu is read before the message is built, so the message names what it offered.
+            const bool arrangementPairs = cueOut->getButtonText() == "3/4" && pairsMatch(false) && choose("1/2");
+            check(arrangementPairs,
                   ("SC-273: Arrangement Cue Out ticks the current pair and can select the other full pair: " +
                    offered.toStdString()).c_str());
             root.frame();

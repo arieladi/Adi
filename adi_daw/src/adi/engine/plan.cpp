@@ -448,27 +448,47 @@ GraphPlan planGraph(const rows::Model& m) {
             ++indegree[target->second];
         }
 
-        std::vector<std::size_t> ready;
-        for (std::size_t i = 0; i < n; ++i)
-            if (indegree[i] == 0) ready.push_back(i);
-
-        std::size_t seen = 0;
-        while (!ready.empty()) {
-            const std::size_t id = ready.back();
-            ready.pop_back();
-            ++seen;
-            if (const auto target = midiTargets.find(id); target != midiTargets.end() && --indegree[target->second] == 0)
-                ready.push_back(target->second);
-            for (const auto& e : plan.edges)
-                if (e.keyDevice==0 && e.from == id && e.to < n && --indegree[e.to] == 0)
-                    ready.push_back(e.to);
+        // An Audio From route makes its receiver wait for its source as
+        // well. The realiser drops the input that would close a loop instead
+        // of refusing the whole plan, so it counts only for `cycleWithInputs`.
+        std::vector<std::pair<std::size_t, std::size_t>> inputs;
+        for (const auto& [receiver, input] : plan.trackInputs) {
+            const auto from = byId.find(input.sourceTrack);
+            const auto to = byId.find(receiver);
+            if (from != byId.end() && to != byId.end()) inputs.emplace_back(from->second, to->second);
         }
+        const auto ordered = [&](bool withInputs) {
+            auto waiting = indegree;
+            if (withInputs)
+                for (const auto& input : inputs) ++waiting[input.second];
+            std::vector<std::size_t> ready;
+            for (std::size_t i = 0; i < n; ++i)
+                if (waiting[i] == 0) ready.push_back(i);
+            std::size_t seen = 0;
+            const auto release = [&](std::size_t to) {
+                if (--waiting[to] == 0) ready.push_back(to);
+            };
+            while (!ready.empty()) {
+                const std::size_t id = ready.back();
+                ready.pop_back();
+                ++seen;
+                if (const auto target = midiTargets.find(id); target != midiTargets.end()) release(target->second);
+                for (const auto& e : plan.edges)
+                    if (e.keyDevice==0 && !e.feedback && e.from == id && e.to < n) release(e.to);
+                if (withInputs)
+                    for (const auto& input : inputs)
+                        if (input.first == id) release(input.second);
+            }
+            return seen;
+        };
+        const std::size_t seen = ordered(false);
         if (seen != n) {
             plan.cycle = true;
             plan.problems.push_back(
                 "the routing has a cycle; " + std::to_string(seen) + " of " +
                 std::to_string(n) + " nodes are reachable in order");
         }
+        plan.cycleWithInputs = plan.cycle || (!inputs.empty() && ordered(true) != n);
     }
 
     return plan;

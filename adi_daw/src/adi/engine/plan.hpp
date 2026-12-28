@@ -106,6 +106,12 @@ struct GraphPlan {
     /// makes the refusal depend on the wording of an error message.
     bool cycle = false;
 
+    /// True when the routing has a cycle once each Audio From route counts as
+    /// its receiver waiting for its source (`cycle` implies it). `cycle` leaves
+    /// those routes out: the realiser drops the input that would close a loop
+    /// rather than refuse the plan. Ops refuse to store such a route.
+    bool cycleWithInputs = false;
+
     /// Everything that could not be planned, named rather than dropped: a
     /// routing row pointing at a track that is not there, a cycle, an endpoint
     /// kind this version does not understand. A plan that silently omitted them
