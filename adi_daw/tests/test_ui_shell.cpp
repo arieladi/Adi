@@ -30227,11 +30227,15 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     }
     const auto prior = clipText();
     type("Coda");
-    check(song.command(AppCommands::Undo) && !draft->isVisible() && clipText() == prior &&
-              song.command(AppCommands::Redo) && clipText() == "Coda",
-          "SC-367: menu Undo takes back the draft alone and Redo restores it");
+    check(song.command(AppCommands::Undo) && !draft->isVisible() && clipText() == prior,
+          "SC-367: menu Undo takes back the draft alone");
+    type(prior);
+    check(song.command(AppCommands::Redo) && !draft->isVisible() && clipText() == "Coda",
+          "SC-367: Redo finishes an unchanged editor and restores the note");
     check(song.command(AppCommands::Undo), "SC-367: leave a redo step");
     type("Final take");
+    check(song.undoTitle(false) == "Undo Edit Info Text" && !song.canUndo(true),
+          "SC-367: history offers the draft instead of the superseded step");
     song.command(AppCommands::Redo);
     check(!draft->isVisible() && clipText() == "Final take" && !song.canUndo(true) &&
               song.command(AppCommands::Undo) && clipText() == prior,
