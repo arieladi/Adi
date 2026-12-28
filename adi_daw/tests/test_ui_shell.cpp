@@ -10778,6 +10778,32 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     checkSpan(start, "Undo restores the clip start and sample offset");
 
+    // The last movement may arrive with the release, with or without a preview.
+    const juce::Point<float> edgePress{x(start) + 1.f, y};
+    const auto downEvent = pressAt(canvas, edgePress, juce::ModifierKeys::leftButtonModifier);
+    canvas.mouseDown(downEvent);
+    canvas.mouseUp(downEvent.withNewPosition(edgePress.translated(2.f, 0.f)));
+    root.frame();
+    checkSpan(start, "SC-30: a small slip at the left edge leaves the audio in place");
+    for (const bool preview : {true, false}) {
+        canvas.mouseDown(downEvent);
+        if (preview) {
+            canvas.mouseDrag(dragAt(canvas, edgePress, {x(start + beat), y}, downEvent.mods));
+            check(canvas.resizedLength() == end - start - beat, "SC-30: preview a one-beat trim");
+        }
+        const auto target = start + 2 * beat;
+        canvas.mouseUp(downEvent.withNewPosition(juce::Point<float>{x(target), y}));
+        root.frame();
+        checkSpan(target, preview ? "SC-30: the released edge sets the offset beyond the last preview"
+                                  : "SC-30: a quick release trims the start without a preview");
+        check(geo.selection.start == target && geo.selection.end == end, "SC-30: selection follows the released edge");
+        if (audioClip() && audioClip()->posTicks != start) {
+            check(root.command(AppCommands::Undo), "SC-30: Undo the trim");
+            root.frame();
+        }
+        checkSpan(start, "SC-30: one Undo restores the original offset and both edges");
+    }
+
     // Keep the stretch destinations inside the canvas, away from drag autoscroll.
     geo.scale = 60.;
     geo.left = 0.;
@@ -56565,6 +56591,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--take-time-edits-only") {
         takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
         std::printf("%d checks, %d failures (time edits during a take)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--trim-start-only") {
+        trimClipStart(commands, temp.path());
+        std::printf("%d checks, %d failures (trim clip start)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-crop-only") {
