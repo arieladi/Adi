@@ -2601,3 +2601,7 @@ CLAIMED SC-699, l-builder-d, 2026-12-28 · Follow-up to `statusSaysThroughViewSa
 
 ## Time edits during a take · Codex Pro recorder · 28 December 2026
 CLAIMED SC-692, recorder, 2026-12-28 · remaining cases in takeKeepsBraceThroughTimeEdits. Check Cut Time, Paste Time, Duplicate Time and both fragmentary bar commands while recording with a brace that would move. Include the clipboard after a refused cut, one logged refusal and recording continuing. Plan about 50 test lines and a minimal correction only if needed.
+
+## Moving a Song Tempo breakpoint · checker · 28 December 2026
+
+CLAIMED SC-547, checker, 2026-12-28 · follow-up to `songTempoEnvelope` on Main only. A single breakpoint currently ignores a move if the first event past the drag threshold is the release. Compare a fast drag to a normal move, cancellation and one Undo. Plan about 25 test and 5 product lines. No storage or Groove Pool change. SC-347 is pushed and waiting for the full run to resume.
