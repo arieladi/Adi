@@ -2575,3 +2575,9 @@ For win: codex/sc240-save-groove at b78aea707 is ready against #1016 (e0ef47cb4)
 
 SC-682 and SC-698 already on main, tests clipViewDeleteKeepsClip and envelopeBreakpointStaysChosen. SC-678 already on main, test changedSampleStillSaves.
 CLAIMED SC-240, repairs, 2026-12-28 · Separate follow-up to groovePoolControls. Editing Quantize, Timing, Random and Velocity currently stores the last drag event instead of the final pointer position. Cover release after a shorter drag, a quick move, returning to the start, Shift and one-step Undo. About 10 source and 65 test lines. No storage or file change.
+
+## Saving from Info Text · checker · 28 December 2026
+
+SC-367 · `objectInfoText` · planned about 30 test and 16 product lines, final tests +32 and product +15/−8. Three failures at 90ac7401f. Save and snapshot now see the visible draft. A rejected edit keeps the draft open and blocks saving. After retry one Undo restores the old text. No format change. Warnings as errors, 6 validators, 394 core suites, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. `adi_library_tests` timed out at 123.61 s in the full run and passed alone at the same commit. The optional external loudness test skipped.
+
+For win: codex/sc367-save-info-text at 383db72b3 is ready
