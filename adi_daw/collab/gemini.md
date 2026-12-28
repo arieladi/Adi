@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #3/14 (landing 34): `gemini/sc203-fade-release` at `8212270b9` — LAND
+
+Checked full diff against origin/main (ui_arrangement.{hpp,cpp}, test_ui_shell.cpp). FadeEditorPanel::mouseUp invokes mouseDrag(e) when !dragCancelled_ && (dragging_ || slidingFrom_) && (pastSlop_ || movedPastSlop(e)) (covering Alt-bend since bending_ sets dragging_) and resets pastSlop_. ArrangementCanvas extracts updateFadeDrag(e) and invokes it on mouseUp when !fadeDragCancelled_ and either first crossing slop or released at a new coordinate before committing fadeJoin_/commitFadeDrag. Disjoint from #9 (sc240) in ui_arrangement.cpp. No findings.
+
+---
+
 ## 2026-12-28 — Review #2/14 (landing 34): `gemini/sc226-midi-envelopes` at `e4373f96a` — LAND
 
 Checked full diff against origin/main (ui_clip_controller.{hpp,cpp}, ui_shell.cpp, test_ui_shell.cpp). rebuildPoints clears stale selection; Escape cancels an active gesture first, then clears breakpoint selection, else lets Escape bubble; Delete/Backspace/remapped DeleteTrack deletes the chosen breakpoint and swallows the key when none is chosen; AppCommands::getCommandInfo and AdiRootComponent::command mirror AudioEnvelopeEditor so Edit > Delete activates only with a chosen breakpoint and never falls through to clip/track deletion. No findings.
