@@ -360,6 +360,18 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     configureLayout_.setTooltip("Configure MIDI Layout");
     configureLayout_.onClick = [this] { configureLayout(); };
     if (!panel.vertical()) {
+        // Button help is read on demand. A port can change its name between project edits,
+        // and the display frame must not allocate strings.
+        inputType_.currentHelp = [this] {
+            return midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel();
+        };
+        inputChannel_.currentHelp = [this]() -> juce::String {
+            if (midi_) return midiInputLabel(RoutingChooser::MidiChannel);
+            if (const auto input = trackAudioInput()) return inputTapLabel(*input);
+            return audioInputIsResampling() ? "Stereo" : audioInputLabel();
+        };
+        outputType_.currentHelp = [this] { return outputLabel(); };
+        outputChannel_.currentHelp = [this] { return outputChannel().first; };
         for (auto *button : {&inputType_, &inputChannel_, &outputType_, &outputChannel_}) {
             addChildComponent(button);
             button->onClick = [this, button] { openRoutingAt(button->getBounds().getCentre()); };
@@ -670,19 +682,6 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
     if (changed || devices.get() != devices_) {
         devices_ = devices.get();
         syncSends(devices.get());
-    }
-    if (changed && t && !panel_.vertical() && (midi_ || kind_ == "audio")) {
-        // The narrow painted choices can cut a name. Keep the complete value alongside each button's title.
-        const auto input = trackAudioInput();
-        inputType_.setDescription(midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel());
-        inputChannel_.setDescription(midi_ ? midiInputLabel(RoutingChooser::MidiChannel) :
-                                     input ? inputTapLabel(*input) :
-                                     audioInputIsResampling() ? "Stereo" : audioInputLabel());
-        outputType_.setDescription(outputLabel());
-        outputChannel_.setDescription(outputChannel().first);
-        // The button accessibility handler uses the tooltip for its help text.
-        for (auto *button : {&inputType_, &inputChannel_, &outputType_, &outputChannel_})
-            button->setTooltip(button->getDescription());
     }
     if (changed) {
         // The Track Activator shows the track's number, its place in the arrangement's order,
