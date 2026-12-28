@@ -21929,7 +21929,53 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                       engine::readClipDetails(*store, 11).clip.has_value(),
                   "SC-243: Backspace resets focused Steps and leaves the clip intact");
             if (head() != before) return;
+            const auto sixteenths = panel.details()->notes.size();
+            const auto resetDivision = [&](int item, int code) {
+                tools->division.setSelectedId(item, juce::sendNotificationSync);
+                tools->division.grabKeyboardFocus();
+                const bool ready = tools->division.hasKeyboardFocus(true) && tools->division.getSelectedId() == item;
+                check(head() == before, "SC-243: choosing Division leaves the pending pattern in preview");
+                const bool consumed = ready && peer && peer->handleKeyPress(juce::KeyPress(code));
+                check(ready && consumed, "SC-243: the focused Division chooser handles the reset key");
+                if (head() != before) {
+                    const auto lastEdit = submitter.nextUndo();
+                    const auto message = "SC-243: Division reset changed song history to " +
+                                         (lastEdit ? lastEdit->label : std::string("empty"));
+                    check(false, message.c_str());
+                    return false;
+                }
+                return consumed && tools->division.getText() == "1/16";
+            };
+            check(resetDivision(5, juce::KeyPress::deleteKey) && commands.euclidean.division == 16 &&
+                      tools->image() && tools->image()->notes.size() == sixteenths &&
+                      tools->rotation[0].getValue() == 1. && engine::readClipDetails(*store, 11).clip->notes.size() == 3,
+                  "SC-243: Delete resets Division and refreshes the Euclidean preview without editing the clip");
+            if (head() != before) return;
+            tools->automatic.onClick();
+            check(resetDivision(13, juce::KeyPress::backspaceKey) && !tools->image() && commands.euclidean.division == 16,
+                  "SC-243: Backspace resets a triplet Division with Auto Apply off");
+            if (head() != before) return;
+            tools->automatic.onClick();
             tools->cancel();
+            click(panel.tabBox(3));
+            check(resetDivision(1, juce::KeyPress::deleteKey) && !tools->image() && commands.velocityShaper.division == 16,
+                  "SC-243: Delete resets Velocity Shaper Division from Grid without editing the clip");
+            if (head() != before) return;
+            tools->high.setValue(97, juce::sendNotificationSync);
+            tools->low.setValue(24, juce::sendNotificationSync);
+            const auto resetVelocity = [&](juce::Slider &slider, int code) {
+                slider.grabKeyboardFocus();
+                return slider.hasKeyboardFocus(false) && peer && peer->handleKeyPress(juce::KeyPress(code)) &&
+                       head() == before && !tools->image();
+            };
+            check(resetVelocity(tools->low, juce::KeyPress::deleteKey) && tools->low.getValue() == 1. &&
+                      tools->high.getValue() == 97.,
+                  "SC-243: Delete resets just the focused Minimum Velocity");
+            if (head() != before) return;
+            check(resetVelocity(tools->high, juce::KeyPress::backspaceKey) && tools->high.getValue() == 127. &&
+                      tools->low.getValue() == 1. && engine::readClipDetails(*store, 11).clip.has_value(),
+                  "SC-243: Backspace resets Maximum Velocity and keeps the clip");
+            if (head() != before) return;
         }
         panel.setToolsTab(0);
     }

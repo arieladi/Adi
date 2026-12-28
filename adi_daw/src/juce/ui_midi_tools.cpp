@@ -19,6 +19,11 @@ void valueBox(juce::Slider& slider, const juce::String& title, int minimum, int 
 int integer(const juce::Slider& slider) {
     return static_cast<int>(std::lround(slider.getValue()));
 }
+bool resetKey(const juce::KeyPress& key) {
+    const auto code = key.getKeyCode();
+    return (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) &&
+           !key.getModifiers().isAnyModifierKeyDown();
+}
 } // namespace
 
 void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlighted, bool pressed) {
@@ -49,9 +54,7 @@ void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlight
 }
 
 bool MidiToolPanel::Parameter::keyPressed(const juce::KeyPress& key) {
-    const auto code = key.getKeyCode();
-    if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) &&
-        !key.getModifiers().isAnyModifierKeyDown()) {
+    if (resetKey(key)) {
         setValue(resetValue, juce::sendNotificationSync);
         return true;
     }
@@ -70,8 +73,9 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     addAndMakeVisible(high);
     addAndMakeVisible(amount);
     addAndMakeVisible(offset);
-    amount.setWantsKeyboardFocus(true);
-    offset.setWantsKeyboardFocus(true);
+    for (auto* control : {&low, &high, &amount, &offset}) control->setWantsKeyboardFocus(true);
+    low.resetValue = 1;
+    high.resetValue = 127;
     valueBox(low, "Minimum Velocity", 1, 127);
     valueBox(high, "Maximum Velocity", 1, 127);
     low.onValueChange = [this] { shaper_.low = std::min(integer(low), shaper_.high); change(); };
@@ -276,6 +280,11 @@ bool MidiToolPanel::apply() {
     return (image() || prepare()) && finish();
 }
 bool MidiToolPanel::keyPressed(const juce::KeyPress& key) {
+    if (division.hasKeyboardFocus(true) && resetKey(key)) {
+        // Both tools start at 1/16. The chooser reserves ID 1 for Grid.
+        division.setSelectedId(16 + 1, juce::sendNotificationSync);
+        return true;
+    }
     if (key.getKeyCode() == juce::KeyPress::escapeKey && image()) { cancel(); return true; }
     if (key.getKeyCode() == juce::KeyPress::returnKey && key.getModifiers().isCommandDown()) {
         apply();
