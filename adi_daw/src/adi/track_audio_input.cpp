@@ -67,6 +67,9 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
 
         if (!payload.contains("source") || !payload.contains("tap"))
             throw std::runtime_error("An audio input route needs both a source and a tap");
+        // The window asks the session first. An agent's call reaches only the
+        // op, so the op refuses a loop by the same plan the MIDI To op uses.
+        const AudioLoopGuard loops(context.store, !context.replay);
         const auto source = detail::signedInteger(payload.at("source"));
         const auto tap = payload.at("tap").get<std::string>();
         if (!findTap(tap))
@@ -98,10 +101,7 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
         write.bind(2, source);
         write.bind(3, tap);
         write.exec();
-        // The window asks the session first. An agent's call reaches only the
-        // op, so the op refuses a loop by the same plan the MIDI To op uses.
-        if (!context.replay && engine::planGraph(rows::readModel(context.store)).cycleWithInputs)
-            throw std::runtime_error("This Audio From source would create a feedback loop.");
+        loops.refuseAdded("This Audio From source would create a feedback loop.");
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();
@@ -146,6 +146,23 @@ const std::array<OpDescriptor, 1> descriptors{{
 
 bool hasTrackAudioInputStorage(const Store& store) {
     return store.db().tableExists("track_inputs");
+}
+
+bool storesTrackAudioInputs(const Store& store) {
+    if (!hasTrackAudioInputStorage(store)) return false;
+    SQLite::Statement any(store.db(), "SELECT 1 FROM track_inputs LIMIT 1");
+    return any.executeStep();
+}
+
+namespace {
+bool audioLoop(const Store& store) { return engine::planGraph(rows::readModel(store)).cycleWithInputs; }
+} // namespace
+
+AudioLoopGuard::AudioLoopGuard(const Store& store, bool active)
+    : store_(store), active_(active), before_(active && audioLoop(store)) {}
+
+void AudioLoopGuard::refuseAdded(const char* error) const {
+    if (active_ && !before_ && audioLoop(store_)) throw std::runtime_error(error);
 }
 
 bool supportsTrackAudioInputSource(std::string_view kind) noexcept {

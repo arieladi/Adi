@@ -1200,6 +1200,7 @@ bool setMidiTrackOutput(OpContext& c, const Payload& p, std::string& error) {
         if (channel < 1 || channel > 16)
             throw std::runtime_error("Choose a MIDI channel from 1 to 16.");
         requireMidiSender(c, source);
+        const bool loopBefore = !c.replay && engine::planGraph(rows::readModel(c.store)).cycleWithInputs;
         SQLite::Statement write(c.db,
             "INSERT INTO midi_track_outputs(track_id,destination_track_id,channel) VALUES(?,?,?) "
             "ON CONFLICT(track_id) DO UPDATE SET destination_track_id=excluded.destination_track_id,channel=excluded.channel");
@@ -1212,7 +1213,10 @@ bool setMidiTrackOutput(OpContext& c, const Payload& p, std::string& error) {
             for (const auto& route : model.routing)
                 if (route.enabled && route.srcId == source && route.midiOutput)
                     throw std::runtime_error("Disconnect the hardware MIDI output first.");
-            if (engine::planGraph(model).cycle)
+            // Audio From routes count too. A loop through one that was already
+            // stored does not block this edit, as with the Audio From op.
+            const auto plan = engine::planGraph(model);
+            if (plan.cycle || (plan.cycleWithInputs && !loopBefore))
                 throw std::runtime_error("This MIDI destination would create a feedback loop.");
         }
         return true;
@@ -1272,6 +1276,13 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
         }
         const bool newTrackMain = !c.replay && p.at("kind") == "main" &&
                                   p.at("srcKind") == "track" && p.at("dstKind") == "track";
+        // A track's main route or send to another track can close a loop
+        // through an Audio From route (1.31), which the realiser then drops.
+        // Without one stored, the tree and the plan's own send rule decide.
+        const AudioLoopGuard loops(c.store, !c.replay && p.at("srcKind") == "track" && p.at("dstKind") == "track" &&
+                                               (p.at("kind") == "main" || p.at("kind") == "send") &&
+                                               storesTrackAudioInputs(c.store));
+        constexpr auto loopError = "This route would create a feedback loop.";
         if (!c.replay && p.at("kind") == "send" && p.at("srcKind") == "track")
             requireNewSendSourceTrack(c.db, detail::signedInteger(p.at("src")));
         if (p.at("kind") == "send" && p.at("srcKind") == "track" && p.at("dstKind") == "track" &&
@@ -1325,6 +1336,7 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
                 if (p.contains("keyTap"))
                     writeRoutingKeyTap(c.db, id, p.at("keyTap"));
             }
+            loops.refuseAdded(loopError);
             return true;
         }
         if (newTrackMain &&
@@ -1359,6 +1371,7 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
         if(p.at("kind")=="sidechain" && p.at("dstKind")=="device")
             writeRoutingKeyTap(c.db,p.at("id").get<std::int64_t>(),p.value("keyTap",Payload{}));
         else if(p.contains("keyTap"))throw std::runtime_error("keyTap needs a device sidechain");
+        loops.refuseAdded(loopError);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -2252,6 +2265,10 @@ bool trackSetParentApply(OpContext& c, const Payload& p, std::string& err) {
             }
         }
 
+        // A track moved into a group plays into it, which can close a loop
+        // through an Audio From route (1.31). The window's drag commits this op
+        // too, so both get the same answer.
+        const AudioLoopGuard loops(c.store, !c.replay && storesTrackAudioInputs(c.store));
         const auto lostSends = disconnectedGroupSends(c, moves);
         const auto recorded = recordedRoutingInverse(c, "track.setParent");
         const bool recordedScope = recorded && recorded->contains("routingCaptureVersion");
@@ -2308,6 +2325,7 @@ bool trackSetParentApply(OpContext& c, const Payload& p, std::string& err) {
                 }
             }
         }
+        loops.refuseAdded("This would create a feedback loop.");
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }

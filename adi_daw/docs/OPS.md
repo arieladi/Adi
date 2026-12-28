@@ -2081,6 +2081,15 @@ hardware MIDI keep their routes. `normal` removes the optional row and
 restores the direct route. It is refused when that route would close a
 feedback loop through an Audio From. Undo restores the prior mode and reference.
 
+Three more ops can close a loop through an Audio From: `track.setParent`
+(a track moved into a group it hears), `routing.connect` with `kind` `main`
+or `send` between two tracks, and `routing.setMidiTrackOutput`. Each refuses
+the loop with a sentence and changes nothing; the window's drag into a group
+commits the same op. A loop counts only when the edit adds it. A song that
+already holds one, from an older or edited file, still takes every edit
+that adds none, and the edit that clears it. Undo and Redo are not checked.
+Each op of a batch is checked in turn, so the order of a batch can matter.
+
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is
 allowed. Historical scalar payloads retain their old apply semantics. Absent

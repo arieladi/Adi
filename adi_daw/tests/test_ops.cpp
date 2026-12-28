@@ -8,11 +8,15 @@
 //   * DETERMINISM -- identical payloads encode to identical bytes, or ADR-0007's
 //     text projection and ADR-0021's replay test both become impossible.
 
+#include "midi_destinations_fixture.hpp"
 #include "temp_directory.hpp"
 
+#include "adi/engine/plan.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
+#include "adi/store_rows.hpp"
+#include "adi/track_audio_output.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -1017,6 +1021,120 @@ void testAudioRoutingRefusesLoops() {
               h.redo().ok && inputs() == routed,
           "Undo and Redo of legal Audio From routes pass: " + routed);
 }
+
+// A loop can also close through an Audio From from the other side: a track
+// moved into a group it hears, a send or an Audio To into a track that hears
+// the sender, a MIDI To. Each op refuses the loop it adds. A loop that is
+// already stored never blocks an edit that adds none, so it can be repaired.
+void testAudioLoopsThroughOtherOps() {
+    section("1.31 -- group moves, sends, Audio To and MIDI To refuse an Audio From loop");
+    Scratch s("routing_loops_other_ops");
+    auto st = freshProject(s / "p.adi");
+    if (!st) return;
+    adi::test::installMidiTrackOutputs(*st);
+    OpJournal j(*st);
+    const auto request = [](const char* type, Payload payload) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = std::move(payload);
+        r.actor = Actor::Agent;
+        r.actorDetail = "adi-agent/test";
+        return r;
+    };
+    const auto commit = [&](const char* type, Payload payload) { return j.commit(request(type, std::move(payload))); };
+    for (auto [id, kind] : {std::tuple<std::int64_t, const char*>{1, "master"}, {21, "audio"}, {22, "audio"},
+                            {23, "group"}, {24, "audio"}, {25, "return"}, {26, "audio"}, {27, "audio"},
+                            {28, "audio"}, {31, "midi"}, {32, "midi"}, {33, "audio"}})
+        commit("track.create", {{"id", id}, {"kind", kind}, {"name", kind}});
+    const auto song = [&] {
+        std::string text;
+        for (const char* sql : {"SELECT id,coalesce(parent_id,0) FROM tracks ORDER BY id",
+                                "SELECT id,src_id,dst_id,kind FROM routing ORDER BY id",
+                                "SELECT track_id,source_track_id FROM track_inputs ORDER BY track_id",
+                                "SELECT track_id,mode FROM track_outputs ORDER BY track_id",
+                                "SELECT track_id,destination_track_id FROM midi_track_outputs ORDER BY track_id"}) {
+            SQLite::Statement q(st->db(), sql);
+            while (q.executeStep())
+                for (int c = 0; c < q.getColumnCount(); ++c) text += q.getColumn(c).getString() + (c + 1 < q.getColumnCount() ? "," : ";");
+            text += "|";
+        }
+        return text;
+    };
+    const auto refuses = [&](const std::vector<OpRequest>& batch, const std::string& what) {
+        const auto before = song();
+        const auto count = j.count();
+        const auto result = j.commit(batch);
+        check(!result.ok && result.error.find("loop") != std::string::npos && song() == before && j.count() == count,
+              what + ": " + result.error);
+    };
+    const auto passes = [&](const char* type, Payload payload, const std::string& what) {
+        const auto result = commit(type, std::move(payload));
+        check(result.ok, what + (result.ok ? "" : ": " + result.error));
+    };
+
+    passes("routing.setTrackAudioInput", {{"id", 26}, {"source", 23}, {"tap", "post_mixer"}}, "26 Audio hears 23 Group");
+    refuses({request("track.setParent", {{"id", 26}, {"parent", 23}})},
+            "26 Audio cannot then move into the group it hears");
+    passes("routing.setTrackAudioInput", {{"id", 22}, {"source", 25}, {"tap", "post_fx"}}, "22 Audio hears 25 Return");
+    refuses({request("routing.connect", {{"id", 80}, {"srcKind", "track"}, {"src", 22}, {"dstKind", "track"},
+                                         {"dst", 25}, {"kind", "send"}})},
+            "22 Audio cannot send to the return it hears");
+    passes("routing.setTrackAudioInput", {{"id", 22}, {"source", 21}, {"tap", "post_fx"}}, "22 Audio hears 21 Audio");
+    refuses({request("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 22}, {"dstKind", "track"},
+                                         {"dst", 21}, {"kind", "main"}})},
+            "22 Audio cannot play its Audio To into 21 Audio, which it hears");
+    passes("routing.setTrackAudioInput", {{"id", 22}, {"source", 23}, {"tap", "post_mixer"}}, "22 Audio hears 23 Group");
+    refuses({request("routing.connect", {{"id", 82}, {"srcKind", "track"}, {"src", 22}, {"dstKind", "track"},
+                                         {"dst", 23}, {"kind", "main"}})},
+            "22 Audio cannot play its Audio To into the group it hears");
+    refuses({request("routing.setTrackAudioInput", {{"id", 27}, {"source", 23}, {"tap", "post_mixer"}}),
+             request("track.setParent", {{"id", 27}, {"parent", 23}})},
+            "one batch cannot hear a group and then move into it");
+
+    // MIDI To counts the Audio From routes as well: 31 MIDI plays its audio
+    // into 33 Audio, 33 hears 32 MIDI, so 31 cannot send MIDI to 32.
+    passes("routing.connect", {{"id", 83}, {"srcKind", "track"}, {"src", 33}, {"dstKind", "track"}, {"dst", 31},
+                               {"kind", "main"}},
+           "33 Audio plays into 31 MIDI");
+    passes("routing.setTrackAudioInput", {{"id", 33}, {"source", 32}, {"tap", "post_fx"}}, "33 Audio hears 32 MIDI");
+    refuses({request("routing.setMidiTrackOutput", {{"id", 31}, {"destination", 32}, {"channel", 1}})},
+            "31 MIDI cannot send MIDI to 32 MIDI");
+
+    // Legal edits beside those routes still pass.
+    passes("track.setParent", {{"id", 28}, {"parent", 23}}, "28 Audio, which hears nothing, moves into the group");
+    passes("routing.connect", {{"id", 84}, {"srcKind", "track"}, {"src", 21}, {"dstKind", "track"}, {"dst", 25},
+                               {"kind", "send"}},
+           "21 Audio sends to the return");
+    passes("routing.connect", {{"id", 85}, {"srcKind", "track"}, {"src", 26}, {"dstKind", "track"}, {"dst", 21},
+                               {"kind", "main"}},
+           "26 Audio plays its Audio To into 21 Audio");
+
+    // A loop stored already, as an older or hand-edited song may hold it:
+    // 24 Audio plays into 23 Group and hears it.
+    passes("track.setParent", {{"id", 24}, {"parent", 23}}, "24 Audio moves into the group");
+    st->db().exec("INSERT INTO track_inputs(track_id,source_track_id,tap) VALUES(24,23,'post_mixer')");
+    check(engine::planGraph(rows::readModel(*st)).cycleWithInputs, "the song now holds a loop");
+    passes("routing.setTrackAudioInput", {{"id", 27}, {"source", 21}, {"tap", "post_fx"}},
+           "an unrelated Audio From still passes");
+    passes("routing.setTrackAudioOutputMode", {{"id", 21}, {"mode", "sends_only"}}, "an unrelated Sends Only passes");
+    passes("routing.setTrackAudioOutputMode", {{"id", 21}, {"mode", "normal"}}, "and back to Normal");
+    for (auto [mode, ref, name] : {std::tuple<rows::TrackAudioOutputMode, const char*, const char*>
+             {rows::TrackAudioOutputMode::SendsOnly, "", "Sends Only"},
+             {rows::TrackAudioOutputMode::ExtOut, "ext:stereo:1", "Ext. Out"}}) {
+        const std::int64_t id = 21;
+        const auto edit = prepareTrackAudioOutputMode(*st, std::span{&id, 1}, mode, ref);
+        check(edit.ok && edit.requests.size() == 1, std::string("the window prepares ") + name +
+                                                        " on an unrelated track: " + edit.error);
+    }
+    passes("track.setParent", {{"id", 28}, {"parent", nullptr}}, "an unrelated track leaves the group");
+    passes("routing.connect", {{"id", 86}, {"srcKind", "track"}, {"src", 27}, {"dstKind", "track"}, {"dst", 25},
+                               {"kind", "send"}},
+           "an unrelated send passes");
+    passes("routing.setTrackAudioInput", {{"id", 24}}, "clearing the loop's own Audio From repairs it");
+    check(!engine::planGraph(rows::readModel(*st)).cycleWithInputs, "the loop is gone");
+    refuses({request("routing.setTrackAudioInput", {{"id", 24}, {"source", 23}, {"tap", "post_mixer"}})},
+            "and it cannot be set again");
+}
 }  // namespace
 
 int runAll() {
@@ -1047,6 +1165,7 @@ int runAll() {
     testSetParentRefusesACycle();
     testSetKind();
     testAudioRoutingRefusesLoops();
+    testAudioLoopsThroughOtherOps();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

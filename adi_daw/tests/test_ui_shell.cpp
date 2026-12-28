@@ -41248,6 +41248,31 @@ void mixedRoutingChoices(AppCommands &commands, const std::filesystem::path &dir
           "SC-277: reverse the direction with an audio route");
     root.frame();
     check(midiChoice() == false, "SC-277: MIDI To excludes feedback over an Audio To edge");
+    check(root.command(AppCommands::Undo) && midiChoice() == true &&
+              root.setTrackAudioInput(4, rows::TrackAudioInput{3, engine::Tap::PostFx}) && root.setTrackAudioOutput(4, 2),
+          "1.31: 4 Audio hears the receiver and plays into the sender");
+    root.frame();
+    check(midiChoice() == false, "1.31: MIDI To excludes feedback through an Audio From");
+    // The drag into a group commits track.setParent, which refuses the loop
+    // like the agent's op: 4 Audio hears the group, so it cannot go inside.
+    root.arrangement.geometry.selection.track = 5;
+    check(root.command(AppCommands::GroupTracks), "1.31: group 5 Audio");
+    root.frame();
+    std::int64_t group = 0;
+    for (const auto &track : root.reader().tracks())
+        if (track && track->kind == "group") group = track->id;
+    const auto parentOf4 = [&] {
+        return doc->store().db().execAndGet("SELECT coalesce(parent_id,0) FROM tracks WHERE id=4").getInt64();
+    };
+    check(group != 0 && root.setTrackAudioOutput(4, 1) &&
+              root.setTrackAudioInput(4, rows::TrackAudioInput{group, engine::Tap::PostMixer}),
+          "1.31: 4 Audio plays to Main again and hears the new group");
+    root.frame();
+    check(!root.moveTracks(4, {group, 0}) && root.error().find("loop") != std::string::npos && parentOf4() == 0,
+          "1.31: 4 Audio cannot be dragged into the group it hears, and the Status Bar says why");
+    std::printf("1.31: the drag says \"%s\"\n", root.error().c_str());
+    check(root.command(AppCommands::Undo) && root.moveTracks(4, {group, 0}) && parentOf4() == group,
+          "1.31: with its Audio From undone it goes inside");
 }
 
 void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir) {
