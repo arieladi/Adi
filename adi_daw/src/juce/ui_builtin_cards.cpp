@@ -344,6 +344,7 @@ struct DevicePanelView::BuiltinCard {
         double last = 0.;
         float pressY = 0.f;
         double initialY = 0.;
+        juce::Point<float> lastPoint{};
     };
     std::optional<Drag> drag;
 };
@@ -812,7 +813,7 @@ bool DevicePanelView::pressBuiltinGraph(juce::Point<float> point) {
         resized();
         repaint();
     }
-    BuiltinCard::Drag drag{*hit, *data, {}, {}, {}, 0., point.y, builtin_card::value(*data, hit->yParameter)};
+    BuiltinCard::Drag drag{*hit, *data, {}, {}, {}, 0., point.y, builtin_card::value(*data, hit->yParameter), point};
     if (!hit->xParameter.empty() && !hit->yParameter.empty() && strip.guardedPairGesture) {
         drag.pair.emplace(engine::ParameterPair{{{std::string(hit->xParameter), builtin_card::value(*data, hit->xParameter)},
                                                 {std::string(hit->yParameter), builtin_card::value(*data, hit->yParameter)}}});
@@ -848,6 +849,7 @@ bool DevicePanelView::dragBuiltinGraph(juce::Point<float> point) {
         return std::clamp(card.profile->dragValue ? card.profile->dragValue(parameter, *data, card.selection, normalized)
                                                   : normalized, 0., 1.);
     };
+    drag.lastPoint = point;
     bool accepted = false;
     if (drag.pair) {
         for (auto &[parameter, amount] : *drag.pair) amount = parameterValue(parameter);
@@ -858,6 +860,15 @@ bool DevicePanelView::dragBuiltinGraph(juce::Point<float> point) {
     }
     if (safe && !accepted) endBuiltinGraph(true);
     return true;
+}
+void DevicePanelView::releaseBuiltinGraph(juce::Point<float> point) {
+    if (!builtinCard_ || !builtinCard_->drag) return;
+    const SafePointer<DevicePanelView> safe(this);
+    if (point != builtinCard_->drag->lastPoint) {
+        dragBuiltinGraph(point);
+        if (!safe) return;
+    }
+    endBuiltinGraph();
 }
 void DevicePanelView::endBuiltinGraph(bool cancel) {
     if (!builtinCard_ || !builtinCard_->drag) return;

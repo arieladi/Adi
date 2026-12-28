@@ -152,7 +152,9 @@ void plottedGestures(AppCommands &commands, const std::filesystem::path &directo
 
     card.setSize(480, 246);
     std::shared_ptr<const gesture::OwnerToken> pairOwner;
+    int pairValueMoves = 0;
     card.parameterPairGesture = [&](const engine::ParameterPair &values, engine::ParameterPairEvent event) {
+        if (event == engine::ParameterPairEvent::Value) ++pairValueMoves;
         return doc->parameterPairGestureExpected(id, values, event, found->runtime, found->instance, pairOwner);
     };
     check(card.pressEqGraph(point) && pairOwner &&
@@ -167,6 +169,38 @@ void plottedGestures(AppCommands &commands, const std::filesystem::path &directo
     doc->tick(1);
     check(committed && undo.ok && std::abs(real("38") - 1000.) < .01 && std::abs(real("39")) < .001,
           "one Undo restores both coordinates of the diagonal gesture");
+
+    // SC-455: mouseUp past the last drag event updates both EQ preview axes in one Undo step,
+    // while a stationary release sends no duplicate move.
+    const auto mouse = [&](juce::Point<float> from, juce::Point<float> at, juce::ModifierKeys mods, bool dragged) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent{juce::Desktop::getInstance().getMainMouseSource(), at, mods, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                &card, &card, now, from, now, 1, dragged};
+    };
+    const auto mid = point.translated(12.f, -6.f), release = point.translated(24.f, -12.f);
+    pairValueMoves = 0;
+    card.mouseDown(mouse(point, point, juce::ModifierKeys::leftButtonModifier, false));
+    card.mouseDrag(mouse(point, mid, juce::ModifierKeys::leftButtonModifier, true));
+    card.mouseUp(mouse(point, release, {}, true));
+    const bool releaseCommitted = !pairOwner && doc->synchronise();
+    check(releaseCommitted && pairValueMoves == 2 &&
+              std::abs(real("38") - 1000. * std::pow(3000., 24. / graph.getWidth())) < .01 &&
+              std::abs(real("39") - 12.f * 36.f / graph.getHeight()) < .001,
+          "SC-455: releasing an EQ preview drag beyond the last move updates both axes");
+    const auto undoRelease = doc->ops().undo();
+    doc->tick(1);
+    check(undoRelease.ok && doc->synchronise() && std::abs(real("38") - 1000.) < .01 && std::abs(real("39")) < .001,
+          "SC-455: one Undo restores an EQ preview drag finished on mouse release");
+    pairValueMoves = 0;
+    card.mouseDown(mouse(point, point, juce::ModifierKeys::leftButtonModifier, false));
+    card.mouseDrag(mouse(point, mid, juce::ModifierKeys::leftButtonModifier, true));
+    card.mouseUp(mouse(point, mid, {}, true));
+    check(!pairOwner && doc->synchronise() && pairValueMoves == 1 &&
+              std::abs(real("38") - 1000. * std::pow(3000., 12. / graph.getWidth())) < .01 &&
+              std::abs(real("39") - 6.f * 36.f / graph.getHeight()) < .001,
+          "SC-455: a stationary EQ preview release sends no duplicate movement");
+    check(doc->ops().undo().ok && doc->synchronise(), "SC-455: undo stationary EQ preview drag");
+    doc->tick(1);
 
     check(card.pressEqGraph(point) && card.dragEqHandle(point.translated(6.f, 6.f)),
           "the next direct drag acquires a fresh paired owner");

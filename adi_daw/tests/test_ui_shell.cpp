@@ -39418,6 +39418,89 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
               "Auto Filter shows the current external source clear of the other controls");
         if (auto *tab = button("Envelope")) tab->onClick();
         check(!button("Sidechain Input"), "returning to Envelope hides Audio From");
+
+        // SC-455: releasing a built-in graph drag beyond the last drag event applies the release point,
+        // while a stationary release sends no duplicate move.
+        filter.records = {{.id="1", .name="Type", .playing=0., .text={}},
+                          {.id="3", .name="Frequency", .playing=.5, .text={}},
+                          {.id="4", .name="Resonance", .playing=.3, .text={}}};
+        filter.declared.clear();
+        filter.resolved.entries.clear();
+        for (const auto &r : filter.records) {
+            filter.declared.push_back({r.id, r.name});
+            filter.resolved.entries.push_back({r.id});
+        }
+        auto published = std::make_shared<std::vector<DevicePanelData>>(1, filter);
+        strip.publication = [published] { return published; };
+        view.targetValid = [] { return true; };
+        view.present(filter);
+        view.setSize(892, 247);
+        const auto area = builtin_card::profileFor(filter.uid)->face.graph;
+        const juce::Rectangle<float> graph{892.f * static_cast<float>(area.x) / 1000.f,
+                                           static_cast<float>(DevicePanelView::kTitleHeight) +
+                                               230.f * static_cast<float>(area.y) / 1000.f,
+                                           892.f * static_cast<float>(area.w) / 1000.f,
+                                           230.f * static_cast<float>(area.h) / 1000.f};
+        const auto graphAt = [&](float x, float y) {
+            return juce::Point<float>{graph.getX() + x * graph.getWidth(), graph.getBottom() - y * graph.getHeight()};
+        };
+        const auto start = graphAt(.5f, .3f), mid = graphAt(.65f, .5f), release = graphAt(.8f, .7f);
+        struct PairRecord { engine::ParameterPair pair; engine::ParameterPairEvent event; };
+        std::vector<PairRecord> pairLog;
+        strip.guardedPairGesture = [&](std::int64_t, const engine::ParameterPair &pair, engine::ParameterPairEvent event,
+                                       const engine::DeviceRuntimeToken &, std::uint64_t,
+                                       std::shared_ptr<const gesture::OwnerToken> &) {
+            pairLog.push_back({pair, event});
+            return true;
+        };
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, release));
+        const auto pairValues = [&] {
+            return std::count_if(pairLog.begin(), pairLog.end(),
+                                 [](const PairRecord &r) { return r.event == engine::ParameterPairEvent::Value; });
+        };
+        check(pairLog.size() == 4 && pairLog.front().event == engine::ParameterPairEvent::Begin &&
+                  pairLog.back().event == engine::ParameterPairEvent::End &&
+                  std::abs(pairLog.back().pair[0].second - .8) < .02 &&
+                  std::abs(pairLog.back().pair[1].second - .7) < .02,
+              "SC-455: releasing a paired built-in graph drag beyond the last move updates both axes");
+        pairLog.clear();
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, mid));
+        check(pairValues() == 1 && pairLog.back().event == engine::ParameterPairEvent::End &&
+                  std::abs(pairLog.back().pair[0].second - .65) < .02 &&
+                  std::abs(pairLog.back().pair[1].second - .5) < .02,
+              "SC-455: a stationary release on a paired built-in graph sends no duplicate movement");
+
+        // Same release rule for a single-axis built-in graph handle.
+        strip.guardedPairGesture = {};
+        struct SingleRecord { engine::ParamEventKind kind; double value; };
+        std::vector<SingleRecord> singleLog;
+        strip.guardedGesture = [&](std::int64_t, const std::string &, engine::ParamEventKind kind, double value,
+                                   const engine::DeviceRuntimeToken &, std::uint64_t) {
+            singleLog.push_back({kind, value});
+            return true;
+        };
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, release));
+        const auto singleValues = [&] {
+            return std::count_if(singleLog.begin(), singleLog.end(),
+                                 [](const SingleRecord &r) { return r.kind == engine::ParamEventKind::Value; });
+        };
+        check(singleLog.size() == 4 && singleLog.front().kind == engine::ParamEventKind::Begin &&
+                  singleLog.back().kind == engine::ParamEventKind::End &&
+                  std::abs(singleLog.back().value - .8) < .02,
+              "SC-455: releasing a single-axis built-in graph drag beyond the last move updates its parameter");
+        singleLog.clear();
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, mid));
+        check(singleValues() == 1 && singleLog.back().kind == engine::ParamEventKind::End &&
+                  std::abs(singleLog.back().value - .65) < .02,
+              "SC-455: a stationary release on a single-axis built-in graph sends no duplicate movement");
     }
     DevicePanelData hosted;
     hosted.id = 17;
