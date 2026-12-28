@@ -2548,3 +2548,7 @@ For win: gemini/sc203-fade-release at 8212270b9 is ready against #1016 (`e0ef47c
 
 SC-82 · sharedValueSlider and mixerDragLive in adi_ui_shell_tests. The final motion on release counts at the current Shift rate. A quick drag moves selected faders together and one Undo restores both. A one-pixel slip stays a click. Planned 8 source and 24 test lines, final +21/−13 source and +48/−3 tests. Four failures at 354c4b822 and a fifth on selected faders at abaefd844. Then 895/895 and 217/217 passed. Focused runs printed the intentional assertion probe and two 32-byte debug allocations before and after.
 For win: codex/sc82-slider-release at 01b992e97 is ready for review against landing 33. Warnings as errors. All 27 GUI suites, seams, six validators, four export and four plug-in suites passed. The full run was red in core with 392 passes, one optional loudness skip, adi_library_tests over 120 seconds and adi_audio_recording_tests reporting “recording did not finalize”. Each passed three isolated CTest runs on the same commit with unchanged deadlines.
+
+## Rack Auto Select · l-builder-d · 28 December 2026
+
+CLAIMED SC-305, l-builder-d, 2026-12-28 · DF-W89 copy before edit, taking over the existing test from l-builder-c. Planned +242 test lines and about +100 implementation lines.
