@@ -31998,8 +31998,8 @@ void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId) {
     const auto gesture = [&](int column, int previewY, int releaseY, bool fine, double value, const char *why) {
         // The first pattern starts below the heading. Base precedes the four percentages.
         const juce::Point<float> down{132.f + (static_cast<float>(column) + 1.5f) * 62.f, 31.f};
-        const auto mods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier |
-                                             (fine ? juce::ModifierKeys::shiftModifier : 0));
+        constexpr int shift = juce::ModifierKeys::shiftModifier;
+        const auto mods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | (fine ? shift : 0));
         table->mouseDown(pressAt(*table, down, mods));
         if (previewY != 0)
             table->mouseDrag(dragAt(*table, down, down.translated(0.f, static_cast<float>(previewY)), mods));
