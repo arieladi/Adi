@@ -26408,6 +26408,34 @@ void statusSaysThroughViewSave(AppCommands &commands, const std::filesystem::pat
     root.frame();
     check(root.error().empty() && !root.status.messageText().contains("Computer Keyboard"),
           "SC-699: a wheel scroll clears the octave sentence when it saves the view");
+    // Reverse the order: the scroll's pending save must not erase a newer message.
+    const auto savedLeft = persistence.load("status-says").timelineLeft;
+    root.arrangement.mouseWheelMove(pressAt(root.arrangement, {300.f, 200.f}, juce::ModifierKeys::shiftModifier),
+                                    {0.f, -0.05f, false, false, false});
+    check(std::abs(geo.left - savedLeft) > 1e-6 && persistence.load("status-says").timelineLeft == savedLeft,
+          "SC-699: the second scroll has moved the view but its save is pending");
+    logged.clear();
+    check(root.keyPressed(juce::KeyPress('x', 0, 'x')), "SC-699: X changes octave while the scroll save is pending");
+    const auto newer = root.error();
+    root.frame();
+    check(root.flushPersist() && std::abs(persistence.load("status-says").timelineLeft - geo.left) < 1e-6,
+          "SC-699: flushing the pending scroll saves the new position");
+    root.frame();
+    check(newer.starts_with("Computer Keyboard: Your current octave is ") && root.error() == newer &&
+              root.status.messageText() == juce::String(newer) && logged == std::vector<std::string>{newer},
+          "SC-699: the earlier scroll save leaves the newer octave message on screen and logs it once");
+    // A gesture can also say something before scheduling its own save on release.
+    says("a save on release after another frame", [&] {
+        root.say(kept);
+        root.arrangement.changed(ArrangementView::Persist::OnRelease);
+        root.frame();
+        root.arrangement.changed(ArrangementView::Persist::OnRelease);
+        root.frame();
+        check(root.flushPersist(), "SC-699: the release saves the view");
+        root.frame();
+    });
+    root.arrangement.changed(ArrangementView::Persist::OnRelease);
+    check(root.flushPersist() && root.error().empty(), "SC-699: the next release clears the old message");
     octave("a zoom key");
     check(root.keyPressed(juce::KeyPress('=', 0, '=')), "SC-699: = zooms in");
     root.frame();
