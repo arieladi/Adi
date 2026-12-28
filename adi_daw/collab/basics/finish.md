@@ -2605,3 +2605,7 @@ CLAIMED SC-692, recorder, 2026-12-28 · remaining cases in takeKeepsBraceThrough
 ## Moving a Song Tempo breakpoint · checker · 28 December 2026
 
 CLAIMED SC-547, checker, 2026-12-28 · follow-up to `songTempoEnvelope` on Main only. A single breakpoint currently ignores a move if the first event past the drag threshold is the release. Compare a fast drag to a normal move, cancellation and one Undo. Plan about 25 test and 5 product lines. No storage or Groove Pool change. SC-347 is pushed and waiting for the full run to resume.
+
+## Browser width on release · Codex Pro inspector · 2026-12-28
+
+CLAIMED SC-108, inspector, 2026-12-28 · follow-up to browserEdgeResize. A quick drag on the Browser edge should keep the released width on either side, including a drag back to its original width. Check that the saved width waits for release and does not enter song Undo. Plan 4 source and 25 test lines.
