@@ -2593,3 +2593,8 @@ CLAIMED SC-347, checker, 2026-12-28 · follow-up to `automationCurveGestures`. A
 ## Velocity Shaper release · repairs · 2026-12-28
 
 CLAIMED SC-243, repairs, 2026-12-28 · Follow-up to clipViewTools, separate from the Division chooser. A Velocity Shaper point currently stops at the last drag event even if released farther on. Check a quick endpoint movement, an interior point, returning to the start and Auto Apply. Plan 6 source and 45 test lines. No format change.
+
+## Status Bar and deferred saves · l-builder-d · 28 December 2026
+
+SC-304 already on main, test `rackMixer` covers chain extraction in an ordinary song.
+CLAIMED SC-699, l-builder-d, 2026-12-28 · Follow-up to `statusSaysThroughViewSave`. A pending window save from scrolling can clear a newer octave message. Keep that message through the delayed save, and clear it on the next gesture that saves the view. Plan about 20 test lines and 10 source lines.
