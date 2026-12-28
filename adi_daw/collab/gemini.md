@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #14/14 (landing 34): `codex/sc230-marker-release` at `88a3cedbe` — LAND
+
+Checked full diff against origin/main (ui_clipview.cpp, test_ui_shell.cpp) and cross-checked all 5 mouse-release branches (sc455, sc203, sc210, sc230, sc326). NoteEditor::mouseUp calls mouseDrag(e) for Drag::Chance/Drag::Deviation only when e.y != to_.y and (!shapePreview_.empty() || e.mouseWasDraggedSinceMouseDown()), preserving plain-click selection and updating shapePreview_ to the exact release height before applyVariation(). Verified 0-conflict git merge-tree and disjoint component/handler boundaries for ui_clipview.cpp (#13 SampleEditor vs #14 NoteEditor, plus #1/#9) and ui_devices.cpp (#4 DevicePanelView vs #12 HostedXY). No findings.
+
+---
+
 ## 2026-12-28 — Review #13/14 (landing 34): `codex/sc210-waveform-release` at `e3b2b8b17` — LAND
 
 Checked full diff against origin/main (ui_clipview.cpp, test_ui_shell.cpp). In SampleEditor::mouseUp, calling mouseDrag(e) when drag_ == Drag::SourceRange respects pressMoved_/movedPastSlop(e) (stationary clicks remain no-ops), updates sourceRange_ to the release tick when moved, and clears sourceRange_ when released back at downTick_. No findings (cross-checking ui_clipview.cpp with #14 sc230 next).
