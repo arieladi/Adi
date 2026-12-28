@@ -702,7 +702,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = clipView.hasToolPreview() || editHeld();
+        const bool held = clipView.hasToolPreview() || editHeld() || infoTextChanged();
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -938,6 +938,7 @@ class AdiRootComponent final : public juce::Component,
     // What the Info View shows: the element under the mouse, read in the frame.
     bool hasObjectInfo() const;
     bool editObjectInfo(const std::string &kind, std::int64_t id);
+    bool commitInfoText() { return !editedOwner_.second || finishObjectInfo(true); }
     const juce::String &infoText() const noexcept { return infoText_; }
     void hover(juce::Component *, juce::Point<int> position = {});
     void refreshInfoFor(juce::Component &control) {
@@ -1532,6 +1533,7 @@ class AdiRootComponent final : public juce::Component,
     std::uint64_t infoGeneration_ = 0;
     juce::TextEditor infoEditor_;
     juce::String originalInfo_;
+    bool infoTextChanged() const { return editedOwner_.second && infoEditor_.getText() != originalInfo_; }
     bool finishObjectInfo(bool commit);
     void refreshHoveredInfo();
     struct HistoryControlState {
@@ -1653,6 +1655,8 @@ class AdiWindow final : public juce::DocumentWindow, private juce::KeyListener {
     using juce::DocumentWindow::keyStateChanged;
     std::function<void()> onClose;
     void closeButtonPressed() override {
+        if (!root_->commitInfoText())
+            return;
         if (onClose)
             onClose();
         else
