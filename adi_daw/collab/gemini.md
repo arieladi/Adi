@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #9/14 (landing 34): `codex/sc240-groove-file-on-clip` at `e14e6d3e3` — LAND
+
+Checked full diff against origin/main (ui_arrangement.cpp, ui_clipview.{hpp,cpp}, test_ui_shell.cpp). pickGroove validates via readGrooveFile + groove::validate, matches existing pool entries by full settings and 40-byte NoteRecord bytes, and submits pool insert + assignment in one atomic edit; corrupt files are caught cleanly via root.say without changing project state; ClipViewPanel::isInterestedInDragSource gates on !grooveIds_.empty(). Disjoint from #1/#3/#13/#14. No findings.
+
+---
+
 ## 2026-12-28 — Review #8/14 (landing 34): `codex/sc309-drum-pad-scroll` at `b0af3fbc0` — LAND
 
 Checked full diff against origin/main (ui_drum_pads.hpp, test_ui_shell.cpp). Pad::dragKey captures the pressed occupied note (or -1 for empty pads) so bank scrolling during a drag cannot lose the source pad or turn an empty-pad drag into a move; mouseUp clears dragKey/moving via std::exchange and swaps/layers from->to cleanly; keyPressed and overview mouseDrag share padModifierDown. No findings.
