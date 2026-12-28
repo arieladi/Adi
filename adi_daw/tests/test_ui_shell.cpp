@@ -30135,6 +30135,38 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     } else {
         check(false, "SC-367: device controls are published");
     }
+
+    const auto clipText = [&] {
+        return db.execAndGet("SELECT text FROM object_info WHERE clip_id=8").getString();
+    };
+    int saves = 0;
+    std::string saved;
+    root.applicationCommand = [&](int id) {
+        if (id != AppCommands::CollectAllAndSave && id != AppCommands::TakeSnapshot) return false;
+        ++saves;
+        saved = clipText();
+        return true;
+    };
+    check(root.editObjectInfo("clip", 8), "SC-367: reopen the clip note before saving");
+    editor->setText("Loud chorus");
+    const auto before = OpJournal(document->store()).headSeq();
+    db.exec("CREATE TEMP TRIGGER refuse_info BEFORE UPDATE ON object_info "
+            "BEGIN SELECT RAISE(ABORT,'refuse info'); END;");
+    check(!root.command(AppCommands::CollectAllAndSave) && saves == 0 && editor->isVisible() &&
+              editor->getText() == "Loud chorus" && clipText() == "Quiet verse" &&
+              OpJournal(document->store()).headSeq() == before,
+          "SC-367: a rejected Info Text write stops saving and leaves the draft open");
+    db.exec("DROP TRIGGER refuse_info");
+    check(root.command(AppCommands::CollectAllAndSave) && saves == 1 && saved == "Loud chorus" && !editor->isVisible(),
+          "SC-367: retry saves the visible draft without waiting for focus loss");
+    editor->onFocusLost();
+    check(root.command(AppCommands::Undo) && clipText() == "Quiet verse",
+          "SC-367: one Undo restores the clip note after saving");
+    check(root.editObjectInfo("clip", 8), "SC-367: reopen the note before a snapshot");
+    editor->setText("Bridge");
+    check(root.command(AppCommands::TakeSnapshot) && saved == "Bridge" && !editor->isVisible(),
+          "SC-367: a snapshot sees the latest Info Text");
+    root.applicationCommand = {};
 }
 
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
