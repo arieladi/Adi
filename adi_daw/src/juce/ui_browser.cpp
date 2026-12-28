@@ -944,7 +944,7 @@ struct BrowserPanel::LibraryJob {
     std::future<std::optional<library::Item>> work;
     std::future<TrackTree> tracks;
 };
-std::filesystem::path BrowserPanel::dropFolderAt(juce::Point<int> point) const {
+std::filesystem::path BrowserPanel::dropFolderAt(juce::Point<int> point, bool currentProject) const {
     std::filesystem::path destination;
     int label = selected_;
     const bool sidebar = sidebarArea_.contains(point);
@@ -958,9 +958,10 @@ std::filesystem::path BrowserPanel::dropFolderAt(juce::Point<int> point) const {
     }
     if (label >= 0 && label < static_cast<int>(sidebar_.size())) {
         const auto &entry = sidebar_[static_cast<std::size_t>(label)];
-        if (entry.glyph == Project)
-            destination = media::projectFolder(root_.editStore());
-        else if (!entry.place.empty()) {
+        if (entry.glyph == Project) {
+            if (currentProject)
+                destination = media::projectFolder(root_.editStore());
+        } else if (!entry.place.empty()) {
             for (const auto &place : listing().places)
                 if (entry.place == place.volumeId && !place.starterDrums && place.problem.empty())
                     destination = place.root;
@@ -3355,9 +3356,10 @@ void BrowserPanel::itemDropped(const SourceDetails &details) {
     const auto pattern = root_.grooves.patternFor(grooveKey);
     if (!pattern)
         return;
-    const auto folder = dropFolderAt(details.localPosition);
+    // Current Project lists only the song's samples: a groove saved there would be out of sight.
+    const auto folder = dropFolderAt(details.localPosition, false);
     if (folder.empty()) {
-        root_.say("Drop the groove on Current Project or a folder in Places.");
+        root_.say("Drop the groove on a folder in Places.");
         return;
     }
     try {

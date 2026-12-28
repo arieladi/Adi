@@ -32555,6 +32555,20 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
         check(!std::filesystem::exists(place / "Shuffle & Skip.agr") && rescanCount == 0 &&
                   OpJournal(document->store()).headSeq() == headBeforeSave,
               "SC-240: dropping a groove on a non-folder Browser label writes no file and adds no Undo step");
+        // Current Project lists no groove files, so a groove dropped there would be out of sight.
+        browser.setCurrentProjectSnapshot(std::make_shared<const BrowserLibrarySnapshot>(LibraryListing{}));
+        int projectRow = -1;
+        for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i)
+            if (browser.sidebar()[static_cast<std::size_t>(i)].name == "Current Project")
+                projectRow = i;
+        check(projectRow >= 0, "SC-240: the Browser shows Current Project");
+        if (projectRow >= 0) {
+            browser.itemDropped({grooveDrag, &root.grooves, browser.sidebarRowBounds(projectRow).getCentre()});
+            check(!std::filesystem::exists(media::projectFolder(document->store()) / "Shuffle & Skip.agr") &&
+                      rescanCount == 0 && root.error() == "Drop the groove on a folder in Places.",
+                  "SC-240: a groove dropped on Current Project writes no hidden file and names the right target");
+        }
+        browser.setCurrentProjectSnapshot(nullptr);
         browser.itemDropped(placeDrop);
         const auto firstFile = place / "Shuffle & Skip.agr";
         check(std::filesystem::exists(firstFile) && rescanCount == 1 &&

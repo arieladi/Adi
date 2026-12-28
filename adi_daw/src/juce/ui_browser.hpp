@@ -320,7 +320,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void selectRevealedSampleLabel();
     void clearRevealedSample();
     int sidebarCursor() const noexcept;
-    std::filesystem::path dropFolderAt(juce::Point<int> point) const;
+    std::filesystem::path dropFolderAt(juce::Point<int> point, bool currentProject = true) const;
     void sidebarClick(int row, const juce::MouseEvent &);
     void presentContextMenu(juce::PopupMenu, const juce::MouseEvent &);
     void addRevealItem(juce::PopupMenu &, const std::filesystem::path &, bool builtin = false);
