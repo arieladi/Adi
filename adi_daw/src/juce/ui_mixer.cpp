@@ -671,6 +671,16 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
         devices_ = devices.get();
         syncSends(devices.get());
     }
+    if (changed && t && !panel_.vertical() && (midi_ || kind_ == "audio")) {
+        // The narrow painted choices can cut a name. Keep the complete value alongside each button's title.
+        const auto input = trackAudioInput();
+        inputType_.setDescription(midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel());
+        inputChannel_.setDescription(midi_ ? midiInputLabel(RoutingChooser::MidiChannel) :
+                                     input ? inputTapLabel(*input) :
+                                     audioInputIsResampling() ? "Stereo" : audioInputLabel());
+        outputType_.setDescription(outputLabel());
+        outputChannel_.setDescription(outputChannel().first);
+    }
     if (changed) {
         // The Track Activator shows the track's number, its place in the arrangement's order,
         // as Live's (and as a # in its name does); the text changes only when it moves.

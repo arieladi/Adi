@@ -2386,6 +2386,12 @@ bool ArrangementView::toggleTakeLanes(std::int64_t track) {
         }
         geometry.shownTakeLanes.insert(track);
         geometry.foldedTracks.erase(track);
+        // The switch can be visible while the first pass lies entirely behind the pinned tracks.
+        if (geometry.lanesHeight > 0) {
+            const int bottom = geometry.rowTop(reader(), track) + geometry.stackHeightFor(track) +
+                               ArrangementGeometry::takeLaneHeight;
+            geometry.scrollY += std::max(0, bottom - geometry.footTop(reader()));
+        }
     } else {
         geometry.shownTakeLanes.erase(track);
         if (takeSelection && takeSelection->track == track)
@@ -5359,7 +5365,8 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             const auto name = juce::String::fromUTF8(take.name.c_str());
             const juce::String action = audition ? "Auditioning" : take.muted ? "Muted" : "Audition";
             auto box = juce::Rectangle<int>{x + 7, y, std::max(0, getWidth() - x - 12), laneHeight - 2};
-            g.drawText(action, box.removeFromRight(std::min(68, box.getWidth() / 2)), juce::Justification::centredRight);
+            g.drawFittedText(action, box.removeFromRight(std::min(68, box.getWidth() / 2)),
+                             juce::Justification::centredRight, 1);
             g.drawFittedText(name, box, juce::Justification::centredLeft, 1);
             if (keyboardFocus_ && view.takeHeaderTarget && view.takeHeaderTarget->track == t->id &&
                 view.takeHeaderTarget->lane == take.id) {
@@ -5377,9 +5384,12 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             const auto button = takeLaneInsertBox(row.place.depth, y);
             // Its key stands beside it, in the track controls' column (MixerPanel::paint), as the sheet
             // draws it.
-            if (!button.isEmpty())
-                controls::button(g, button.toFloat(), controls::ButtonState::Rest, "+ Insert Take Lane",
-                                 look::fontSmall);
+            if (!button.isEmpty()) {
+                controls::button(g, button.toFloat(), controls::ButtonState::Rest);
+                g.setColour(controls::labelColour(controls::ButtonState::Rest));
+                g.setFont(look::font(look::fontSmall, true));
+                g.drawFittedText("+ Insert Take Lane", button.reduced(2, 0), juce::Justification::centred, 1);
+            }
             y += height;
         }
     }
