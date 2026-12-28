@@ -374,10 +374,14 @@ void ValueSlider::mouseDrag(const juce::MouseEvent &event) {
     if (delta != 0. || base != proportion_)
         applyDragProportion(base + delta);
 }
-void ValueSlider::mouseUp(const juce::MouseEvent &) {
-    if (!std::exchange(pressed_, false))
-        return;
+void ValueSlider::mouseUp(const juce::MouseEvent &event) {
     const SafePointer<ValueSlider> alive(this);
+    // JUCE can send the last movement only on release, even before the first drag event.
+    // Keep the same drag boundary and let mouseDrag enforce the click threshold.
+    if (event.mouseWasDraggedSinceMouseDown() || movedPastSlop(event))
+        ValueSlider::mouseDrag(event);
+    if (!alive || !std::exchange(pressed_, false))
+        return;
     if (unboundedMouse_) {
         unboundedMouse_->enableUnboundedMouseMovement(false);
         unboundedMouse_.reset();

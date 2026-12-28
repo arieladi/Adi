@@ -45148,7 +45148,8 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         auto &fader = three->volume;
         const auto centre = fader.getLocalBounds().getCentre().toFloat();
-        const auto down = pressAt(fader, centre, juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+        const auto down = pressAt(fader, centre,
+                                  juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
         juce::ModifierKeys::currentModifiers = down.mods;
         fader.mouseDown(down);
         letGo();
@@ -45417,7 +45418,8 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         const double fine = dragFader(juce::ModifierKeys::shiftModifier) - start;
         check(plain > 0 && fine > 0 && fine < plain, "SC-82: Shift makes an equal fader drag finer");
-        check(root.command(AppCommands::Undo) && volumeOf(4) == start, "SC-82: Undo restores the fader after a fine drag");
+        check(root.command(AppCommands::Undo) && volumeOf(4) == start,
+              "SC-82: Undo restores the fader after a fine drag");
         root.frame();
         const double quick = dragFader(juce::ModifierKeys::shiftModifier, -10.f) - start;
         check(std::abs(quick - fine) < 1e-9 && document->ops().nextUndo() && document->ops().nextUndo()->opCount == 1,
