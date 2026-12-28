@@ -45143,6 +45143,25 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
           "with 2 MIDI and 3 Audio selected, a drag on 2 MIDI moves both by -6 dB, in one step");
     check(root.command(AppCommands::Undo) && std::abs(volumeOf(3)) < 1e-6 && std::abs(volumeOf(4) + 9) < 1e-6,
           "one Undo takes both back");
+    // No intervening drag. The button is already up when the first movement reaches the fader.
+    {
+        root.frame();
+        auto &fader = three->volume;
+        const auto centre = fader.getLocalBounds().getCentre().toFloat();
+        const auto down = pressAt(fader, centre, juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+        juce::ModifierKeys::currentModifiers = down.mods;
+        fader.mouseDown(down);
+        letGo();
+        fader.mouseUp(down.withNewPosition(centre.translated(0, -25)));
+        root.frame();
+        const double change = volumeOf(4) + 9.;
+        check(change > 0. && std::abs(volumeOf(3) - change) < 1e-6 && document->ops().nextUndo() &&
+                  document->ops().nextUndo()->opCount == 2,
+              "SC-82: a quick Shift drag still moves both selected faders by the same amount");
+        if (change > 0.)
+            check(root.command(AppCommands::Undo) && std::abs(volumeOf(3)) < 1e-6 && std::abs(volumeOf(4) + 9) < 1e-6,
+                  "SC-82: one Undo restores both faders after a quick drag");
+    }
     // AU-04: the right button opens the fader's menu and moves nothing (JUCE's Slider would drag on it).
     {
         root.frame();
