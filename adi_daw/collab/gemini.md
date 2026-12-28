@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #10/14 (landing 34): `codex/sc277-midi-route-menu` at `cac1cd8d0` — LAND
+
+Checked full diff against origin/main (ui_mixer.cpp, test_ui_shell.cpp). All three midiOutputMenu() async callbacks (No Output, Channel 1..16, MPE zone) capture id = track_ and verify safe && safe->track_ == id before calling setTrackMidiOutput(id, ...), preventing stale menu actions from modifying another track after strip rebinding. No findings.
+
+---
+
 ## 2026-12-28 — Review #9/14 (landing 34): `codex/sc240-groove-file-on-clip` at `e14e6d3e3` — LAND
 
 Checked full diff against origin/main (ui_arrangement.cpp, ui_clipview.{hpp,cpp}, test_ui_shell.cpp). pickGroove validates via readGrooveFile + groove::validate, matches existing pool entries by full settings and 40-byte NoteRecord bytes, and submits pool insert + assignment in one atomic edit; corrupt files are caught cleanly via root.say without changing project state; ClipViewPanel::isInterestedInDragSource gates on !grooveIds_.empty(). Disjoint from #1/#3/#13/#14. No findings.
