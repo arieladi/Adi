@@ -2923,8 +2923,8 @@ bool AdiRootComponent::hasObjectInfo() const {
 bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) {
     if (!hasObjectInfo() || !id)
         return false;
-    if (infoEditor_.isVisible())
-        finishObjectInfo(true);
+    if (infoEditor_.isVisible() && !finishObjectInfo(true))
+        return false;
     if (infoArea_.isEmpty() && !command(AppCommands::ToggleInfoView))
         return false;
     if (infoArea_.isEmpty())
@@ -2942,15 +2942,19 @@ bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) 
     return true;
 }
 
-void AdiRootComponent::finishObjectInfo(bool commit) {
+bool AdiRootComponent::finishObjectInfo(bool commit) {
     const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
     if (!owner.second)
-        return;
+        return true;
     const auto text = infoEditor_.getText();
+    if (commit && text != originalInfo_ &&
+        !submitEdits({track_edits_detail::op("info.setText",
+            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
+        editedOwner_ = owner;
+        return false;
+    }
     infoEditor_.setVisible(false);
-    if (commit && text != originalInfo_)
-        submitEdits({track_edits_detail::op("info.setText",
-            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")});
+    return true;
 }
 
 void AdiRootComponent::refreshHoveredInfo() {
@@ -8732,6 +8736,9 @@ bool AdiRootComponent::command(int id) {
     const bool saving = id == AppCommands::TakeSnapshot || id == AppCommands::SaveAs ||
                         id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
     if ((starting || saving) && !clipView.finishTool())
+        return false;
+    // A file command can read the Set before the Info Text editor loses focus.
+    if ((saving || id == AppCommands::SaveTemplate || id == AppCommands::SaveDefaultSet) && !finishObjectInfo(true))
         return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
