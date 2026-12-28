@@ -41777,16 +41777,18 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.midiInputPorts = {{"in:keys", "Keyboard"}, {"in:pads", "Drum Pads"}};
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Keyboard");
     root.frame(); // menu labels and actions use the frame's pinned snapshot
-    const auto routeDescription = [&](const juce::String &title) {
+    const auto routeReads = [&](const juce::String &title, const juce::String &value) {
         if (auto *strip = row(root.mixer, midiId))
             for (auto *child : strip->getChildren())
                 if (child->getTitle() == title)
-                    return child->getDescription();
-        return juce::String();
+                    if (auto *button = dynamic_cast<juce::Button *>(child))
+                        // The button accessibility handler reads its help from the tooltip.
+                        return button->getDescription() == value && button->getTooltip() == value;
+        return false;
     };
-    check(routeDescription("Input Type") == "Keyboard" && routeDescription("Input Channel") == "All Channels" &&
-              routeDescription("Output Type") == "No Output",
-          "SC-590: Arrangement routing buttons describe their full current choices");
+    check(routeReads("Input Type", "Keyboard") && routeReads("Input Channel", "All Channels") &&
+              routeReads("Output Type", "No Output"),
+          "SC-590: Arrangement routing buttons describe their full current choices in accessible help");
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "2");
     const auto *routedMidi = root.current()->findTrack(midiId);
     check(routedMidi && routedMidi->inputRef == engine::midiInputRef({"in:keys", 2}),
