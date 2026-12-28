@@ -47577,10 +47577,11 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
             const auto id = pointAt(beat);
             const auto before = OpJournal(document->store()).headSeq();
             canvas.mouseDown(pressAt(canvas, press, left));
-            if (preview) canvas.mouseDrag(dragAt(canvas, press, release, left));
+            if (preview) canvas.mouseDrag(dragAt(canvas, press, press.translated(12.f, 0.f), left));
             if (cancel) canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
             canvas.mouseUp(dragAt(canvas, press, release, left));
             root.frame();
+            check(canvas.automationValueReadout().isEmpty(), "SC-547: release clears the tempo drag readout");
             if (cancel)
                 return id && pointAt(beat) == id && OpJournal(document->store()).headSeq() == before;
             const bool moved = id && !pointAt(beat) && pointAt(2 * beat) == id &&
