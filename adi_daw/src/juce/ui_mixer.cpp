@@ -680,6 +680,9 @@ void MixerStrip::frame(bool changed, MixerPeakFrame *peaks) noexcept {
                                      audioInputIsResampling() ? "Stereo" : audioInputLabel());
         outputType_.setDescription(outputLabel());
         outputChannel_.setDescription(outputChannel().first);
+        // The button accessibility handler uses the tooltip for its help text.
+        for (auto *button : {&inputType_, &inputChannel_, &outputType_, &outputChannel_})
+            button->setTooltip(button->getDescription());
     }
     if (changed) {
         // The Track Activator shows the track's number, its place in the arrangement's order,
