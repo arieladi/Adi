@@ -154,15 +154,13 @@ bool storesTrackAudioInputs(const Store& store) {
     return any.executeStep();
 }
 
-namespace {
-bool audioLoop(const Store& store) { return engine::planGraph(rows::readModel(store)).cycleWithInputs; }
-} // namespace
-
-AudioLoopGuard::AudioLoopGuard(const Store& store, bool active)
-    : store_(store), active_(active), before_(active && audioLoop(store)) {}
+AudioLoopGuard::AudioLoopGuard(const Store& store, bool active) : store_(store), active_(active) {
+    if (active_) before_ = engine::planGraph(rows::readModel(store_)).loopTracks;
+}
 
 void AudioLoopGuard::refuseAdded(const char* error) const {
-    if (active_ && !before_ && audioLoop(store_)) throw std::runtime_error(error);
+    if (active_ && engine::addsLoopTrack(before_, engine::planGraph(rows::readModel(store_))))
+        throw std::runtime_error(error);
 }
 
 bool supportsTrackAudioInputSource(std::string_view kind) noexcept {

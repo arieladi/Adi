@@ -2071,7 +2071,7 @@ Clearing the source restores the track's usual input. The tap is used for
 recording and is captured before playback is suppressed on the receiver.
 A route that would close a feedback loop is refused and nothing changes: the
 receiver may not hear a track that already hears it, through another Audio
-From, its group, a send or MIDI To.
+From, its group, a send, a device key, a drum return send or MIDI To.
 
 `routing.setTrackAudioOutputMode {id, mode, ref?}` requires minor 1.31
 (`track_outputs`). Only `ext_out` requires and accepts `ref`, a physical
@@ -2081,14 +2081,43 @@ hardware MIDI keep their routes. `normal` removes the optional row and
 restores the direct route. It is refused when that route would close a
 feedback loop through an Audio From. Undo restores the prior mode and reference.
 
-Three more ops can close a loop through an Audio From: `track.setParent`
-(a track moved into a group it hears), `routing.connect` with `kind` `main`
-or `send` between two tracks, and `routing.setMidiTrackOutput`. Each refuses
-the loop with a sentence and changes nothing; the window's drag into a group
-commits the same op. A loop counts only when the edit adds it. A song that
-already holds one, from an older or edited file, still takes every edit
-that adds none, and the edit that clears it. Undo and Redo are not checked.
-Each op of a batch is checked in turn, so the order of a batch can matter.
+Other edits can close a loop through an Audio From too. These ops refuse it
+with a sentence and change nothing:
+
+- `routing.setTrackAudioInput` and `routing.setTrackAudioOutputMode` (above).
+- `track.setParent`: a track moved into a group it hears. The window's drag
+  into a group commits the same op.
+- `routing.connect`: a main route or send between two tracks, and a device
+  key (`kind` `sidechain`) from a track.
+- `routing.disconnect`: removing a track's main route brings back its edge
+  into its group or the Main, and removing any route can let a send the plan
+  had dropped play again.
+- `routing.setEnabled`, either way: switching a main route off brings back
+  that edge, and switching a main route or a key on adds its own.
+- `routing.setMidiTrackOutput`.
+
+The journal then asks once more for the whole commit, whenever it holds an op
+that can move an edge: a `routing.*` op, `track.create`, `track.delete`,
+`track.setParent`, `device.insert`, `device.remove`, `device.move`,
+`chain.create`, `chain.delete`, `chain.setDrum` or `chain.setDrumSend`. So a
+deleted track whose sender would play into a group it hears, a keyed device
+moved onto a track that hears the key's source, and a batch whose steps each
+pass alone are refused with "This edit would create a feedback loop." Each op
+of a batch is still checked in turn, so the order of a batch can matter.
+
+The count takes device keys and drum return sends, which the realiser joins
+before any Audio From. A key or a drum send enters the middle of a chain, so a
+track that keys a device on another track may still hear it at `pre_fx`. A
+plug-in output tap counts as the end of its track, which may refuse a route
+from a plug-in placed before the keyed device. Keys alone that go round, with
+no Audio From, are left to the realiser as before, and a song without an
+Audio From is checked as before.
+
+An edit adds a loop when it puts a track on one that was not on one before. A
+song that already holds a loop, from an older or edited file, still takes
+every edit that adds none, and the edit that clears it; a second loop
+elsewhere is refused. Undo and Redo are not checked: each returns to a state
+the song has held.
 
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is

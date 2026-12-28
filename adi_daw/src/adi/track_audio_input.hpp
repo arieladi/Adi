@@ -4,6 +4,9 @@
 #include "adi/ops.hpp"
 #include "adi/store_rows.hpp"
 
+#include <cstdint>
+#include <vector>
+
 namespace adi {
 
 [[nodiscard]] bool hasTrackAudioInputStorage(const Store&);
@@ -18,9 +21,10 @@ namespace adi {
 
 /// Guards an op against closing a feedback loop through an Audio From route
 /// (`engine::GraphPlan::cycleWithInputs`). Made before the op writes, it reads
-/// whether the song already holds such a loop; `refuseAdded` after the write
-/// throws only when the write closed a new one. So a loop already stored never
-/// blocks an unrelated edit, and the edit that clears it stays possible. An
+/// which tracks are already on such a loop; `refuseAdded` after the write
+/// throws when the write put another track on one (`engine::addsLoopTrack`).
+/// So a loop already stored never blocks an unrelated edit, the edit that
+/// clears it stays possible, and a second loop elsewhere is still refused. An
 /// inactive guard (replay, or an op that cannot reach a loop) reads nothing.
 class AudioLoopGuard {
 public:
@@ -30,7 +34,7 @@ public:
 private:
     const Store& store_;
     bool active_;
-    bool before_;
+    std::vector<std::int64_t> before_;
 };
 
 } // namespace adi

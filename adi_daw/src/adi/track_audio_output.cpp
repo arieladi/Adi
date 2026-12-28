@@ -137,7 +137,7 @@ TrackAudioOutputEdit prepareTrackAudioOutputMode(const Store& store, std::span<c
             const auto after = engine::planGraph(edit.candidate);
             // A loop through an Audio From that was already there does not
             // block another track's Audio To; the op asks the same.
-            if (after.cycle || (after.cycleWithInputs && !before.cycleWithInputs))
+            if (after.cycle || engine::addsLoopTrack(before.loopTracks, after))
                 throw std::runtime_error("This output would create a routing loop.");
             for (const auto& problem : after.problems)
                 if (std::ranges::find(before.problems, problem) == before.problems.end())
