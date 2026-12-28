@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #1/14 (landing 34): `gemini/sc208-audio-multi` at `60a94ca8f` — LAND
+
+Checked full diff against origin/main (ui_clipview.{hpp,cpp}, test_ui_shell.cpp). others_ filters to matching clip kind; commitForAll batches all clips into one atomic Undo step; Gain/Pitch/Detune preserve per-clip relative offsets and detune, clamp independently, show '*' (and Gain range bar) when mixed, disable Pitch/Detune if any selected clip uses Re-Pitch, and apply Time Signature across selected audio clips. No findings.
+
+---
+
 ## 2026-12-27 — Reviews for landing 33: `SC-240` (`f58715e82`), `SC-217` (`bea65d532`), `SC-304` (`9aacfd497`), `SC-228` (`b08b01ff1`)
 
 - **`codex/daw-rows-recorder` (`f58715e82`, `SC-240`) — LAND:**
