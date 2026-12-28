@@ -24,6 +24,7 @@ public:
     bool forClip(Id clip) const { return pool_.assignments.contains(clip); }
     bool write(Id, const groove::Pattern&);
     bool setAmount(double);
+    std::optional<groove::Pattern> patternFor(Id key) const;
     const groove::Pool& pool() const { return pool_; }
     juce::Slider amount;
 private:

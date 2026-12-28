@@ -20,6 +20,7 @@
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
+#include "../src/juce/ui_groove_file.hpp"
 #include "../src/juce/ui_midi_tools.hpp"
 #include "../src/juce/ui_midi_layout.hpp"
 #include "adi/history.hpp"
@@ -32425,6 +32426,107 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     check(document->ops().undo().ok && document->synchronise() && pool().patterns.empty() &&
               OpJournal(document->store()).headSeq() == before && document->ops().redo().ok &&
               document->synchronise() && pool().patterns.size() == 1, "SC-240: Undo and Redo one groove import");
+    // SC-240 (LIVE-READINGS-20-December-2026): drag a groove from the Groove Pool to a Browser folder
+    // to save it as <name>.agr, then load it into a fresh song and verify every field round-trips.
+    root.frame();
+    const auto savedPool = pool();
+    const auto poolId = savedPool.patterns.empty() ? std::int64_t{0} : savedPool.patterns.begin()->first;
+    int placeRow = -1, effectsRow = -1;
+    for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i) {
+        if (browser.sidebar()[static_cast<std::size_t>(i)].place == "rhythms")
+            placeRow = i;
+        if (browser.sidebar()[static_cast<std::size_t>(i)].name == "Audio Effects")
+            effectsRow = i;
+    }
+    int rescanCount = 0;
+    browser.requestLibraryRescan = [&] { ++rescanCount; };
+    const auto headBeforeSave = OpJournal(document->store()).headSeq();
+    const auto grooveDrag = BrowserPanel::grooveDescription(poolId);
+    const auto effectsAt = effectsRow >= 0 ? browser.sidebarRowBounds(effectsRow).getCentre() : juce::Point<int>{};
+    const auto placeAt = placeRow >= 0 ? browser.sidebarRowBounds(placeRow).getCentre() : juce::Point<int>{};
+    const juce::DragAndDropTarget::SourceDetails placeDrop(grooveDrag, &root.grooves, placeAt);
+    check(poolId > 0 && placeRow >= 0 && effectsRow >= 0 && browser.isInterestedInDragSource(placeDrop),
+          "SC-240: Browser accepts a Groove Pool drag to save a groove file");
+    if (poolId > 0 && placeRow >= 0 && effectsRow >= 0) {
+        browser.itemDropped({grooveDrag, &root.grooves, effectsAt});
+        check(!std::filesystem::exists(place / "Shuffle & Skip.agr") && rescanCount == 0 &&
+                  OpJournal(document->store()).headSeq() == headBeforeSave,
+              "SC-240: dropping a groove on a non-folder Browser label writes no file and adds no Undo step");
+        browser.itemDropped(placeDrop);
+        const auto firstFile = place / "Shuffle & Skip.agr";
+        check(std::filesystem::exists(firstFile) && rescanCount == 1 &&
+                  OpJournal(document->store()).headSeq() == headBeforeSave,
+              "SC-240: dropping a pool groove on a Place writes <name>.agr, rescans, and keeps Undo unchanged");
+        browser.itemDropped(placeDrop);
+        const auto secondFile = place / "Shuffle & Skip 2.agr";
+        check(std::filesystem::exists(secondFile) && rescanCount == 2,
+              "SC-240: saving the same groove name again creates a numbered copy without overwriting");
+        // Drop onto a subfolder row inside the Place with Live-reading amounts (Base 1/8T, 35/82/13/-45).
+        const auto subFolder = place / "Swings";
+        std::filesystem::create_directories(subFolder);
+        auto edited = savedPool.patterns.at(poolId);
+        edited.name = "Groove";
+        edited.base = beat / 3;
+        edited.quantize = 35.;
+        edited.timing = 82.;
+        edited.random = 13.;
+        edited.velocity = -45.;
+        check(root.grooves.write(poolId, edited), "SC-240: update groove amounts before subfolder save");
+        root.frame();
+        showPlace(browser);
+        int subRow = -1;
+        for (int i = 0; i < static_cast<int>(browser.rows().size()); ++i)
+            if (browser.rows()[static_cast<std::size_t>(i)].folder &&
+                browser.rows()[static_cast<std::size_t>(i)].folder->name == "Swings")
+                subRow = i;
+        if (subRow >= 0) {
+            const auto subPoint = browser.list.getPosition() +
+                                  browser.list.getRowPosition(subRow, true).getCentre();
+            browser.itemDropped({grooveDrag, &root.grooves, subPoint});
+        }
+        check(subRow >= 0 && std::filesystem::exists(subFolder / "Groove.agr"),
+              "SC-240: dropping a pool groove on a Place subfolder saves Groove.agr inside that folder");
+        // Load the saved files into a brand-new song with a different Global Amount and verify full parity.
+        auto fresh = ProjectDocument::open(dir / "reload-groove.adi", true, {}, error);
+        check(fresh != nullptr, "SC-240: open a fresh song to reload saved grooves");
+        if (fresh) {
+            test::applyGrooves(fresh->store().db());
+            AdiRootComponent freshRoot(fresh->view(), fresh->ops(), fresh->mailbox(), commands, fresh->views(),
+                                       fresh->sessionState(), "groove-reload");
+            freshRoot.afterEdit = [&] { fresh->synchronise(); };
+            freshRoot.frame();
+            check(freshRoot.grooves.setAmount(88.), "SC-240: set a distinct Global Amount in the fresh song");
+            showPlace(freshRoot.browser);
+            const auto &rows = freshRoot.browser.rows();
+            const auto savedHit = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
+                return row.file && row.file->path == firstFile;
+            });
+            const bool reloaded = savedHit != rows.end() &&
+                                  freshRoot.browser.load(static_cast<int>(savedHit - rows.begin()));
+            const auto freshPool = groove::read(fresh->store().db());
+            check(reloaded && freshPool.patterns.size() == 1 && freshPool.amount == 88.,
+                  "SC-240: reloading saved Shuffle & Skip.agr imports it without changing the fresh song's Global Amount");
+            if (!freshPool.patterns.empty()) {
+                const auto &got = freshPool.patterns.begin()->second;
+                check(got.name == "Shuffle & Skip" && got.base == beat / 6 && got.length == 4 * beat &&
+                          got.quantize == 12.5 && got.timing == 72. && got.random == 9. && got.velocity == -27.,
+                      "SC-240: saved groove round-trips name, grid, length and all four percentages");
+                check(got.notes.size() == 2 && got.notes[0].key == 38 && got.notes[0].vel_on == 77 &&
+                          got.notes[0].start_ticks == beat / 4 && got.notes[0].dur_ticks == beat / 8 &&
+                          got.notes[1].start_ticks == 25 * beat / 16 && got.notes[1].dur_ticks == beat / 4 &&
+                          got.notes[1].vel_on == 113 && got.notes[1].vel_off == 52,
+                      "SC-240: saved groove round-trips every note's position, duration, pitch and velocities");
+            }
+            if (std::filesystem::exists(subFolder / "Groove.agr")) {
+                const auto subPattern = readGrooveFile(subFolder / "Groove.agr");
+                check(subPattern.name == "Groove" && subPattern.base == beat / 3 && subPattern.quantize == 35. &&
+                          subPattern.timing == 82. && subPattern.random == 13. && subPattern.velocity == -45.,
+                      "SC-240: subfolder Groove.agr round-trips Base 1/8T and Live-reading amounts");
+            }
+            fresh->release();
+        }
+    }
+    browser.requestLibraryRescan = {};
 }
 void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
