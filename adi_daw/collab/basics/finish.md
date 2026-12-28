@@ -2446,3 +2446,9 @@ CLAIMED SC-230, inspector, 2026-12-28 · follow-up to the landed note lanes. Che
 ## MIDI clip envelope Delete and Escape · q-builder · 2026-12-28
 
 CLAIMED SC-226, q-builder, 2026-12-28 · follow-up to `clipControllerEnvelopes`. While the MIDI Clip Controller Editor (`ClipControllerEditor`) has keyboard focus, route `Edit > Delete` and any remapped Delete key to the selected controller breakpoint (disabled and leaving the clip/track untouched when none is selected, matching `AudioEnvelopeEditor`), and clear breakpoint selection on `Escape`. Plan about 25 source lines (`ui_clip_controller`, `ui_shell`) and 45 test lines. No format change.
+
+## MIDI tool reset keys · checker · 28 December 2026
+
+SC-243 · `clipViewTools` · planned about 25 test and 15 product lines, final tests +46/−0 and product +15/−7 including both Velocity Shaper limits. Delete with Division focused recorded Delete Clip before the fix. Delete and Backspace now restore 1/16, preserve the clip and history and update an active preview. Minimum and Maximum Velocity reset independently. After #1016 all 27 window targets passed. The library timeout in the full run passed on retry at the same commit. One loudness self-skip.
+
+For win: codex/sc243-division-reset at 9f9e0b39a is ready
