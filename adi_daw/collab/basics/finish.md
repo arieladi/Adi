@@ -2557,3 +2557,8 @@ CLAIMED SC-305, l-builder-d, 2026-12-28 · DF-W89 copy before edit, taking over 
 
 SC-02 is on main, lane presses preserve playback and recording. SC-30 already has trimClipStart for matching drag and release positions.
 CLAIMED SC-30, inspector, 2026-12-28 · follow-up on a left-edge trim released beyond the last preview or before the first drag event. Check the saved source offset, fixed end, selection and Undo. Plan 16 source and 28 test lines.
+
+## Native Save on a private desktop · Codex Pro recorder · 28 December 2026
+SC-506 follow-up · adi_ui_native_export_tests · planned +35, final +15 / -2 in the driver only. A noninteractive window station hid both controls from IsWindowVisible despite both having WS_VISIBLE. The driver checks the fixture, parent and enabled state and keeps the original deadline. Five passes verified Save, stopped playback and audio in the stereo WAV.
+At b0efc63b6 with warnings as errors, all 27 GUI targets passed. The full run had a library timeout and a recording completion failure. Both passed alone on the same commit in 3.44 s and 75.51 s respectively. The optional FFmpeg comparison was skipped.
+For win: codex/native-save-private-desktop at b0efc63b6 is ready and already on main in landing 33 (#1016). No second landing needed.
