@@ -25,6 +25,7 @@
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include "adi/ui/export_choices.hpp"
+#include "adi/ui/midi_output_feed.hpp"
 #include "adi/ui/project_document.hpp"
 #include "adi/ui/track_edits.hpp"
 #include "juce/builtin_host.hpp"
@@ -892,6 +893,79 @@ void groupOffSignBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
     }
 }
 
+// SC-702. Drive ProjectDocument as the window does and read the port worker's queue, without a
+// physical port. The held note crosses beat 5. A second note begins exactly on the muted side.
+void midiPortBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
+    for (const bool slow : {false, true}) {
+        const auto label = std::string("T6 MIDI port, blocks of ") + std::to_string(frames) +
+                           (slow ? ", slow device" : ", no slow device");
+        auto doc = openSong(folder / ((slow ? "slow-port-" : "plain-port-") + std::to_string(frames) + ".adi"));
+        constexpr std::int64_t track = 2;
+        if (slow) loadSlowDevice(*doc, track);
+        require(edit(*doc, "routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", track}, {"dstKind", "hw_out"},
+                                                {"dst", 0}, {"kind", "main"}, {"midiPort", "out:test"}, {"midiChannel", 7}}),
+                label + ": choose MIDI To");
+        require(edit(*doc, "clip.create", {{"id", 1}, {"track", track}, {"kind", "midi"}, {"pos", 0},
+                                             {"length", 2 * kBarTicks}}), label + ": make a MIDI clip");
+        for (int i = 0; i < 2; ++i)
+            require(edit(*doc, "note.insert", {{"clip", 1}, {"note", i + 1}, {"start", (3 + i) * textproj::kPPQ},
+                                               {"dur", 2 * textproj::kPPQ}, {"key", 60 + i}, {"vel", 100}}),
+                    label + ": draw a note");
+        const auto activator = ui::activatorTarget(track);
+        const std::array<std::pair<std::int64_t, double>, 3> points{{{0, 0.0}, {kBarTicks, 0.0}, {kBarTicks, 1.0}}};
+        for (const auto &[tick, value] : points) {
+            const auto snap = doc->view().current();
+            ui::AutomationIds ids;
+            ids.lane = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_lanes").getInt64();
+            ids.data = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_data").getInt64();
+            ids.point = 1;
+            auto ops = ui::addAutomationPoint(ui::envelopeOf(*snap, activator), activator, tick, value, 0.0, ids);
+            require(!ops.empty() && doc->ops().submit(std::move(ops)).ok && doc->synchronise(),
+                    label + ": add an activator breakpoint");
+        }
+        doc->prepare(kRate, frames);
+        auto feed = std::make_unique<ui::MidiOutputFeed>();
+        std::vector<float> left(static_cast<std::size_t>(frames)), right(left.size());
+        float *channels[]{left.data(), right.data()};
+        engine::AudioIo io;
+        io.frames = frames;
+        io.out = channels;
+        io.numOut = 2;
+        require(doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0) &&
+                    doc->mailbox().post(ui::TransportMailbox::Command::Play), label + ": play");
+        std::int64_t start = -1, attack = -1, release = -1;
+        int notes = 0, releases = 0;
+        for (std::int64_t first = 0; start < 0 || first - start < kBar + 2 * kSlow; first += frames) {
+            require(first < 4 * kBar, label + ": playback did not start");
+            io.streamTimeSamples = first;
+            {
+                ui::MidiOutputFeed::Block output(*feed, first, static_cast<double>(first) * 1000.0 / kRate, kRate);
+                io.midiHardware = &output.sink;
+                doc->process(io);
+            }
+            if (start < 0 && doc->mailbox().playing()) start = first;
+            for (ui::MidiOutputFeed::Packet packet; feed->pop(packet);) {
+                if (packet.epoch != feed->revision()) continue;
+                require(packet.port == engine::midiPortKey("out:test") && packet.track == track, label + ": right output");
+                const auto sample = std::llround(packet.dueMs * kRate / 1000.0) - start;
+                if ((packet.word & 0xfff00000u) == 0x20900000u) {
+                    ++notes;
+                    if (packet.word == 0x20963c64u) attack = sample; // channel 7, C, velocity 100
+                } else if (packet.word == engine::kMidiHardwareRelease) {
+                    ++releases;
+                    release = sample;
+                }
+            }
+        }
+        doc->release();
+        const auto delay = slow ? kSlow : 0;
+        std::printf("%s: note at %lld, release at %lld\n", label.c_str(), static_cast<long long>(attack),
+                    static_cast<long long>(release));
+        check(notes == 1 && attack == 3 * kBeat + delay, label + ": only the first note goes out, on beat 4");
+        check(releases == 1 && release == kBar + delay, label + ": beat 5 releases the held note exactly once");
+    }
+}
+
 void runAll(const fs::path &folder, std::string_view only) {
     for (const auto frames : kBlocks) {
         if (only.empty() || only == "T1") takeBesideSlowDevice(folder, frames);
@@ -899,23 +973,24 @@ void runAll(const fs::path &folder, std::string_view only) {
         if (only.empty() || only == "T3") freezeSlowTrack(folder, frames);
         if (only.empty() || only == "T4") builtinStepBehindSlowDevice(folder, frames);
         if (only.empty() || only == "T5") groupOffSignBehindSlowDevice(folder, frames);
+        if (only.empty() || only == "T6") midiPortBehindSlowDevice(folder, frames);
     }
 }
 } // namespace
 
-// No argument runs every test. --slow-device-only runs them too, alone, and takes T1 to T5 to run one;
+// No argument runs every test. --slow-device-only runs them too, alone, and takes T1 to T6 to run one;
 // any other name is refused, so a typo never passes with no checks.
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string_view only;
     if (argc >= 2 && std::string_view(argv[1]) != "--slow-device-only") {
-        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5]]\n", argv[0]);
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5|T6]]\n", argv[0]);
         return 2;
     }
     if (argc >= 3) only = argv[2];
     if (argc > 3 || (argc == 3 && only != "T1" && only != "T2" && only != "T3" && only != "T4" &&
-                       only != "T5")) {
-        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5]]\n", argv[0]);
+                       only != "T5" && only != "T6")) {
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5|T6]]\n", argv[0]);
         return 2;
     }
     try {
