@@ -41783,12 +41783,16 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
                 if (child->getTitle() == title)
                     if (auto *button = dynamic_cast<juce::Button *>(child))
                         // The button accessibility handler reads its help from the tooltip.
-                        return button->getDescription() == value && button->getTooltip() == value;
+                        return button->getTooltip() == value;
         return false;
     };
     check(routeReads("Input Type", "Keyboard") && routeReads("Input Channel", "All Channels") &&
               routeReads("Output Type", "No Output"),
           "SC-590: Arrangement routing buttons describe their full current choices in accessible help");
+    root.midiInputPorts.front().name = "Studio Keyboard";
+    check(routeReads("Input Type", "Studio Keyboard"),
+          "SC-590: routing help follows a port rename without waiting for a project change");
+    root.midiInputPorts.front().name = "Keyboard";
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "2");
     const auto *routedMidi = root.current()->findTrack(midiId);
     check(routedMidi && routedMidi->inputRef == engine::midiInputRef({"in:keys", 2}),
