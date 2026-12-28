@@ -2570,3 +2570,8 @@ CLAIMED SC-702, recorder, 2026-12-28 · MIDI port follow-up. The audio and meter
 
 SC-240 · Took over the save portion of l-builder-b’s claim. In grooveFileImport, a Groove Pool drop on a writable Browser folder writes a compressed .agr file. The checks cover collision numbering, nested folders, names, notes and settings in a fresh song. Planned 75 source and 80 test lines, final +174/−36 source and +102/−0 tests. The handover recorded five failures at 46d726898. At b78aea707 warnings were errors, six validators passed and all 27 GUI workflow suites plus seams, four export suites and four plug-in suites passed. No format change.
 For win: codex/sc240-save-groove at b78aea707 is ready against #1016 (e0ef47cb4).
+
+## Groove Pool controls through release · repairs · 2026-12-28
+
+SC-682 and SC-698 already on main, tests clipViewDeleteKeepsClip and envelopeBreakpointStaysChosen. SC-678 already on main, test changedSampleStillSaves.
+CLAIMED SC-240, repairs, 2026-12-28 · Separate follow-up to groovePoolControls. Editing Quantize, Timing, Random and Velocity currently stores the last drag event instead of the final pointer position. Cover release after a shorter drag, a quick move, returning to the start, Shift and one-step Undo. About 10 source and 65 test lines. No storage or file change.
