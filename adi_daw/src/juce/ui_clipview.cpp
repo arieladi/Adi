@@ -4948,9 +4948,12 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     editor_.onReturnKey = [this] {
         const auto field = editing_;
         const auto text = editor_.getText();
+        // SC-208: an untouched asterisk means the clips differ. Enter leaves each its own value.
+        const bool untouched = text == "*" && editorReading_ == "*";
         closeEditor();
         if (field != Field::None) {
-            typeField(field, text);
+            if (!untouched)
+                typeField(field, text);
             if (const auto &slider = valueFields_[static_cast<std::size_t>(field)])
                 focusIfShowing(*slider);
         }
@@ -7337,15 +7340,21 @@ juce::String ClipViewPanel::fieldText(Field field) {
     case Field::Length:
         return lengthText(fieldTicks(field), meter_).removeCharacters(" ");
     case Field::Signature:
+        if (readings().signature == "*")
+            return "*";
         return juce::String(meter_.numerator) + "/" + juce::String(meter_.denominator);
     case Field::Transpose:
         return "0";
     case Field::Stretch:
         return "100";
     case Field::Gain:
-        return juce::String(details_->gainDb, 2);
+        return gainText_ == "*" ? gainText_ : juce::String(details_->gainDb, 2);
     case Field::Pitch:
     case Field::Detune:
+        if (std::any_of(others_.begin(), others_.end(), [&](const ClipLayer &layer) {
+                return clipPitchPart(layer.details, field) != pitchPart(field);
+            }))
+            return "*";
         return juce::String(pitchPart(field));
     case Field::SourceTempo: {
         const auto bpm = sample.sourceBpm();

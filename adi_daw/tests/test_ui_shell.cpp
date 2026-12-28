@@ -26250,6 +26250,47 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-208: one Undo restores Time Signature on both audio clips");
         check(root.command(AppCommands::Redo) && sigOf(13) == "song" && sigOf(14) == "song",
               "SC-208: Redo restores inherited Time Signature on both audio clips");
+
+        // Enter on a field that differs keeps every clip's own value unless something was typed.
+        const auto mixedBase = submitter.nextUndo()->txnId;
+        check(submitter.submit(std::vector<OpRequest>{
+                  op("clip.setGain", {{"id", 14}, {"gain", 2.}}, "Set Clip Gain"),
+                  op("audioClip.setTranspose", {{"id", 14}, {"semitones", 7.25}}, "Set Clip Pitch"),
+                  op("clip.setTimeSignature", {{"id", 14}, {"num", 3}, {"den", 4}}, "Change Clip Time Signature")}).ok,
+              "SC-208: give the secondary clip its own Gain, Pitch, Detune and Time Signature");
+        root.frame();
+        const auto enterOn = [&](Field field, bool stepFirst) {
+            const auto opened = submitter.nextUndo()->txnId;
+            const bool star = ClipFieldGesture(panel, panel.fieldBox(field).getCentre().toFloat()).open() &&
+                              panel.editing() == field && panel.fieldEditor().getText() == "*";
+            if (stepFirst)
+                panel.fieldEditor().keyPressed(juce::KeyPress(juce::KeyPress::upKey));
+            const auto stepped = submitter.nextUndo()->txnId;
+            panel.fieldEditor().onReturnKey();
+            const bool kept = panel.editing() == Field::None && submitter.nextUndo()->txnId == stepped;
+            root.frame();
+            return star && kept && (stepped != opened) == stepFirst;
+        };
+        for (const auto field : {Field::Gain, Field::Pitch, Field::Detune, Field::Signature})
+            check(enterOn(field, false) && closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 2.) &&
+                      closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 7.25) && sigOf(13) == "song" && sigOf(14) == "3/4",
+                  "SC-208: a click and Enter on a differing field shows an asterisk and changes no clip");
+        check(enterOn(Field::Gain, true) && closeTo(gainOf(13), 1.) && closeTo(gainOf(14), 3.),
+              "SC-208: Up, then Enter, keeps the Gain difference between the clips");
+        check(enterOn(Field::Pitch, true) && closeTo(pitchOf(13), 1.) && closeTo(pitchOf(14), 8.25),
+              "SC-208: Up, then Enter, keeps the Pitch difference between the clips");
+        check(enterOn(Field::Detune, true) && closeTo(pitchOf(13), 1.01) && closeTo(pitchOf(14), 8.26),
+              "SC-208: Up, then Enter, keeps the Detune difference between the clips");
+        check(ClipFieldGesture(panel, panel.fieldBox(Field::Gain).getCentre().toFloat()).open(),
+              "SC-208: open the differing Gain for typing");
+        panel.fieldEditor().setText("4", false);
+        panel.fieldEditor().onReturnKey();
+        check(closeTo(gainOf(13), 4.) && closeTo(gainOf(14), 4.),
+              "SC-208: a number typed over the asterisk still goes to every selected clip");
+        for (int step = 0; step < 8 && submitter.nextUndo()->txnId != mixedBase; ++step)
+            root.command(AppCommands::Undo);
+        root.frame();
+        check(submitter.nextUndo()->txnId == mixedBase, "SC-208: undo the differing values");
     }
 
     geo.selection.pickedClips.clear();
