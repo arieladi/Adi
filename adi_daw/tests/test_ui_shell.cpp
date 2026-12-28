@@ -32581,6 +32581,15 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
         check(!std::filesystem::exists(place / "Shuffle & Skip.agr") && rescanCount == 0 &&
                   OpJournal(document->store()).headSeq() == headBeforeSave,
               "SC-240: dropping a groove on a non-folder Browser label writes no file and adds no Undo step");
+        browser.itemDropped(placeDrop);
+        const auto firstFile = place / "Shuffle & Skip.agr";
+        check(std::filesystem::exists(firstFile) && rescanCount == 1 &&
+                  OpJournal(document->store()).headSeq() == headBeforeSave,
+              "SC-240: dropping a pool groove on a Place writes <name>.agr, rescans, and keeps Undo unchanged");
+        browser.itemDropped(placeDrop);
+        const auto secondFile = place / "Shuffle & Skip 2.agr";
+        check(std::filesystem::exists(secondFile) && rescanCount == 2,
+              "SC-240: saving the same groove name again creates a numbered copy without overwriting");
         // Current Project lists no groove files, so a groove dropped there would be out of sight.
         browser.setCurrentProjectSnapshot(std::make_shared<const BrowserLibrarySnapshot>(LibraryListing{}));
         int projectRow = -1;
@@ -32591,19 +32600,10 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
         if (projectRow >= 0) {
             browser.itemDropped({grooveDrag, &root.grooves, browser.sidebarRowBounds(projectRow).getCentre()});
             check(!std::filesystem::exists(media::projectFolder(document->store()) / "Shuffle & Skip.agr") &&
-                      rescanCount == 0 && root.error() == "Drop the groove on a folder in Places.",
+                      rescanCount == 2 && root.error() == "Drop the groove on a folder in Places.",
                   "SC-240: a groove dropped on Current Project writes no hidden file and names the right target");
         }
         browser.setCurrentProjectSnapshot(nullptr);
-        browser.itemDropped(placeDrop);
-        const auto firstFile = place / "Shuffle & Skip.agr";
-        check(std::filesystem::exists(firstFile) && rescanCount == 1 &&
-                  OpJournal(document->store()).headSeq() == headBeforeSave,
-              "SC-240: dropping a pool groove on a Place writes <name>.agr, rescans, and keeps Undo unchanged");
-        browser.itemDropped(placeDrop);
-        const auto secondFile = place / "Shuffle & Skip 2.agr";
-        check(std::filesystem::exists(secondFile) && rescanCount == 2,
-              "SC-240: saving the same groove name again creates a numbered copy without overwriting");
         // Drop onto a subfolder row inside the Place with Live-reading amounts (Base 1/8T, 35/82/13/-45).
         const auto subFolder = place / "Swings";
         std::filesystem::create_directories(subFolder);
