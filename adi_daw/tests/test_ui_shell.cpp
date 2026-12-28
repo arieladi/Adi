@@ -11641,6 +11641,31 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
         }
         return kept;
     };
+    const auto menuActive = [&](AppCommands::Id id) {
+        commands.activate(root);
+        juce::ApplicationCommandInfo info(id);
+        commands.getCommandInfo(id, info);
+        return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+    };
+    const auto menuDelete = [&] {
+        const auto head = OpJournal(document->store()).headSeq();
+        root.command(AppCommands::DeleteTrack);
+        root.frame();
+        const bool kept = songKept() && OpJournal(document->store()).headSeq() == head;
+        if (!kept) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        return kept;
+    };
+    const auto clickMenuBar = [&] {
+        juce::MenuBarComponent menuBar(nullptr);
+        peer.addAndMakeVisible(menuBar);
+        menuBar.setBounds(0, 0, 200, 24);
+        clickThroughPeer(peer, menuBar, {20, 12});
+        peer.removeChildComponent(&menuBar);
+        root.frame();
+    };
     // The track title is clicked, then a Place in the Browser's left list.
     const juce::Point<float> header{42.f, static_cast<float>(laneTop(root, 2) + 9)};
     arrangement.headers.mouseDown(pressAt(arrangement.headers, header, juce::ModifierKeys::leftButtonModifier));
@@ -11657,11 +11682,17 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(sel.track == 2 && sel.clip == 0 && clickPlace(), "SC-681: track 2 is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected track");
+    clickMenuBar();
+    check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected track");
     arrangement.selectClip(2, 50);
     root.frame();
     check(sel.clip == 50 && clickPlace(), "SC-681: the clip is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected clip");
+    clickMenuBar();
+    check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected clip");
     // The results list with no row chosen passes its keys to the Browser. A click below its rows
     // gives it the keyboard.
     browser.list.deselectAllRows();
@@ -11670,6 +11701,14 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(browser.list.getNumSelectedRows() == 0 && browser.list.hasKeyboardFocus(true) &&
               press(juce::KeyPress::deleteKey),
           "SC-681: Delete in the Browser's results list leaves the selected clip");
+    clickMenuBar();
+    check(browser.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's results list is disabled and leaves the selected clip");
+    clickThroughPeer(peer, browser.search, browser.search.getLocalBounds().getCentre());
+    root.frame();
+    clickMenuBar();
+    check(browser.search.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's search box is disabled and leaves the selected clip");
     // The Undo History, opened as the window opens it, with one of its tabs clicked: Delete and
     // Backspace delete neither the selected track nor the selected clip behind it.
     root.showUndoHistory();
@@ -11694,8 +11733,21 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
                 check(press(code), ("SC-681: Delete or Backspace with " + what + " leaves the selected " +
                                     (clip ? "clip" : "track")).c_str());
+            clickMenuBar();
+            check(tab->hasKeyboardFocus(false) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+                  ("SC-681: Edit > Delete from the menu with " + what + " is disabled and leaves the selected " +
+                   (clip ? "clip" : "track")).c_str());
         }
     }
+    // The Undo History's list focused: Edit > Delete from the menu stays disabled while Undo stays active.
+    clickThroughPeer(peer, history.list, {history.list.getWidth() / 2, 10});
+    root.frame();
+    clickMenuBar();
+    check(history.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete() &&
+              menuActive(AppCommands::Undo),
+          "SC-681: Edit > Delete from the menu in the Undo History list is disabled while Undo stays active");
+    clickThroughPeer(peer, history.stepsTab, history.stepsTab.getLocalBounds().getCentre());
+    root.frame();
     // The panel keeps the Undo and Redo keys for the song.
     {
         auto *mappings = commands.manager.getKeyMappings();
@@ -11714,6 +11766,19 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     }
     history.setVisible(false);
     root.frame();
+    // Returning focus to the Arrangement restores Edit > Delete from the menu.
+    arrangement.selectClip(2, 50);
+    arrangement.canvas.grabKeyboardFocus();
+    root.frame();
+    check(menuActive(AppCommands::DeleteTrack),
+          "SC-681: Edit > Delete from the menu is active again once the Arrangement has focus");
+    root.command(AppCommands::DeleteTrack);
+    root.frame();
+    check(trackOf(2) && trackOf(2)->clips.empty(),
+          "SC-681: Edit > Delete from the menu deletes the selected clip once the Arrangement has focus");
+    root.command(AppCommands::Undo);
+    root.frame();
+    check(songKept(), "SC-681: Undo restores the clip after Arrangement Edit > Delete");
     // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
     // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
