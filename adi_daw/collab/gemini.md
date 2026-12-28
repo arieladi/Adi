@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #11/14 (landing 34): `gemini/sc681-menu-delete` at `dbc81efa6` — LAND
+
+Checked full diff against origin/main (ui_shell.cpp, test_ui_shell.cpp). Both AppCommands::getCommandInfo and AdiRootComponent::command guard DeleteTrack when browser or undoHistory is showing and holds keyboard focus, keeping Arrangement/Clip View Edit > Delete working once focus leaves. Checked interaction with #5 (sc241): keyboard Delete on TuningSection is handled by BrowserPanel::keyPressed before ApplicationCommandManager, so #5 still works. Note for landing 34 merge: ui_shell.cpp:1729 sits immediately adjacent to #2 (sc226); keep both blocks. No findings.
+
+---
+
 ## 2026-12-28 — Review #10/14 (landing 34): `codex/sc277-midi-route-menu` at `cac1cd8d0` — LAND
 
 Checked full diff against origin/main (ui_mixer.cpp, test_ui_shell.cpp). All three midiOutputMenu() async callbacks (No Output, Channel 1..16, MPE zone) capture id = track_ and verify safe && safe->track_ == id before calling setTrackMidiOutput(id, ...), preventing stale menu actions from modifying another track after strip rebinding. No findings.
