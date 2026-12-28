@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #6/14 (landing 34): `gemini/sc691-offline-tracks-arm` at `0c48da799` — LAND
+
+Checked full diff against origin/main (render/queue.cpp, test_ui_document.cpp) and verified all callers of offlineTracks(). Adding optional ShownArm callback preserves model-only fallback to track.recordArmed while updating every session-aware caller (forEachUnavailable, offlineAdmissionError, unplayableForExport) to follow session.buttonArmed(track) for Auto-monitored PluginOutput taps. No findings.
+
+---
+
 ## 2026-12-28 — Review #5/14 (landing 34): `codex/sc241-remove-loaded-tuning` at `d4ae2977b` — LAND
 
 Checked full diff against origin/main (ui_browser.{hpp,cpp}, test_ui_shell.cpp). key_map columns are NOT NULL STRICT; syncTuning() drops tuningSection_ focus if the active key or tuning changes (including after Undo); Delete/Backspace (via DeleteTrack mapping) re-syncs, verifies current generation/position, submits project.setKeyScale preserving root/scale/mask, and moves focus back to BrowserPanel without leaking to clip/track deletion. No findings.
