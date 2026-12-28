@@ -6705,7 +6705,44 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         to=b;
         return document->swapDrumPads(track,rack,a,b);
     };
+#if JUCE_MAC
+    const int layerModifier = juce::ModifierKeys::commandModifier;
+#else
+    const int layerModifier = juce::ModifierKeys::altModifier;
+#endif
+    const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
     const auto target = kick->getLocalPoint(hat, centre(*hat));
+    kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
+    kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
+    advance(juce::KeyPress::upKey, 0);
+    kick->mouseUp(pressAt(*kick, target));
+    refresh();
+    check(from==36 && to==58 && hat->getName()=="Kick",
+          "SC-309: scrolling during a drag moves the original C1 kick to the visible A#2");
+    if (hat->getName()=="Kick") {
+        check(document->ops().undo().ok, "SC-309: undo the cross-bank move");
+        refresh();
+    }
+    advance(juce::KeyPress::downKey, 0);
+    check(kick->getName()=="Kick" && hat->getName()=="Hat", "SC-309: both original pads are intact");
+
+    auto *blank = child(*pads, "E1");
+    check(blank != nullptr, "SC-309: the empty pad above C1 is visible");
+    if (blank) {
+        from = -1;
+        const auto before = OpJournal(store).headSeq();
+        blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
+        advance(juce::KeyPress::downKey, layerModifier);
+        const auto dropAt = blank->getLocalPoint(hat, centre(*hat));
+        blank->mouseDrag(pressAt(*blank, dropAt, juce::ModifierKeys::leftButtonModifier));
+        blank->mouseUp(pressAt(*blank, dropAt));
+        const bool unchanged = OpJournal(store).headSeq()==before;
+        check(from==-1 && unchanged, "SC-309: scrolling a kick under an empty drag cannot pick it up");
+        if (!unchanged) check(document->ops().undo().ok, "SC-309: restore the original kick");
+        advance(juce::KeyPress::upKey, layerModifier);
+        refresh();
+    }
+    from = to = -1;
     kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
     kick->mouseUp(pressAt(*kick, target));
@@ -6730,13 +6767,8 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-309: a file drop delivers all samples in order starting at the pointed key");
     check(!stacked, "SC-309: an ordinary drop fills successive pads");
     {
-#if JUCE_MAC
-        const int modifier = juce::ModifierKeys::commandModifier;
-#else
-        const int modifier = juce::ModifierKeys::altModifier;
-#endif
         const juce::ScopedValueSetter<juce::ModifierKeys> held(juce::ModifierKeys::currentModifiers,
-                                                             juce::ModifierKeys(modifier));
+                                                             juce::ModifierKeys(layerModifier));
         auto *drop = dynamic_cast<juce::DragAndDropTarget *>(pads);
         const juce::DragAndDropTarget::SourceDetails details("adi-sample:hat.wav\nkick.wav", nullptr,
                                                              hat->getBounds().getCentre());
@@ -6768,10 +6800,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(muted()==0 && document->ops().undo().ok && muted()==2,
           "SC-295: unmute both chains in one undoable step");
     refresh();
-    const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
     check(advance(juce::KeyPress::upKey,0) && child(*pads, "E2")==kick &&
-              advance(juce::KeyPress::downKey,juce::ModifierKeys::altModifier) && child(*pads, "C2")==kick,
-          "SC-309: the overview moves sixteen keys with an arrow or a row with Alt");
+              advance(juce::KeyPress::downKey,layerModifier) && child(*pads, "C2")==kick,
+          "SC-309: the overview moves sixteen keys with an arrow or a row with the platform modifier");
     for (int i = 0; i < 10; ++i) advance(juce::KeyPress::upKey,0);
     check(child(*pads, "G8")==last, "SC-309: the last page ends at key 127");
     for (int i = 0; i < 10; ++i) advance(juce::KeyPress::downKey,0);
@@ -6780,6 +6811,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     pads->mouseDown(pressAt(*pads, {8.f, bottom*.95f}));
     pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
     check(child(*pads, "E-1")==kick, "SC-309: dragging the overview moves a bank of sixteen");
+    pads->mouseDrag(pressAt(*pads, {8.f, bottom*.92f}, juce::ModifierKeys::leftButtonModifier|layerModifier));
+    check(child(*pads, "E-2")==kick, "SC-309: a modified overview drag moves just one row");
+    pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
     root.stopMidiPreview = {};
     root.previewMidiNote = {};
 
@@ -6813,7 +6847,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
                              "AND receive_note=36 AND play_note=60 AND choke_group=16").getInt()==1;
     };
     advance(juce::KeyPress::upKey,0);
-    advance(juce::KeyPress::upKey,juce::ModifierKeys::altModifier);
+    advance(juce::KeyPress::upKey,layerModifier);
     check(mapped() && kick->getName()=="Kick", "SC-295: the chain plays middle C from C1 in choke group 16");
     receive()->setSelectedId(129, juce::sendNotificationSync);
     refresh();
@@ -6930,11 +6964,6 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         combine = layerPads && track==2 && rack==71 && a==36 && b==42;
         return true;
     };
-#if JUCE_MAC
-    const int layerModifier = juce::ModifierKeys::commandModifier;
-#else
-    const int layerModifier = juce::ModifierKeys::altModifier;
-#endif
     const auto end = kick->getLocalPoint(hat,centre(*hat));
     kick->mouseDown(pressAt(*kick,centre(*kick),juce::ModifierKeys::leftButtonModifier|layerModifier));
     kick->mouseDrag(pressAt(*kick,end,juce::ModifierKeys::leftButtonModifier|layerModifier));
