@@ -43274,6 +43274,11 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
                               {{"id", laterId}, {"track", 3}, {"kind", "midi"}, {"pos", 6 * bar}, {"length", bar}},
                               "Create Clip"),
           "SC-692: MIDI clips in the third and the seventh bar");
+    // One beat is left over just before the brace. Both scrub menu repairs would move it.
+    const auto quarter = bar / 4;
+    for (const auto &[tick, numerator] : {std::pair{bar, 3}, std::pair{2 * bar, 4}})
+        check(root.submitEdit("project.insertTimeSignature", {{"pos", tick}, {"num", numerator}, {"den", 4}},
+                              "Insert Time Signature"), "SC-692: leave a one-beat fragment before the brace");
     check(root.armTrack(4, false) && root.armTrack(2, true), "SC-692: arm 3 Audio and 1 MIDI");
     root.mark(DirtySet::All);
     frame();
@@ -43308,12 +43313,16 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
     };
     // The take: Record from stopped, 3 Audio and 1 MIDI armed before the selection is made.
     check(root.command(AppCommands::ArrangementRecord) && document->recording(), "SC-692: Record records");
+    for (int b = 0; b < 4096 && !document->mailbox().playing(); ++b)
+        block();
+    check(document->mailbox().playing(), "SC-692: the take is rolling before the first edit");
     for (int b = 0; b < 8; ++b)
         block();
     frame();
     std::vector<std::string> logged;
     root.onStatusMessage = [&](const std::string &message) { logged.push_back(message); };
     const auto refused = [&](const char *what, auto &&press) {
+        const auto position = document->mailbox().position();
         const auto history = document->ops().nextUndo();
         root.say({});
         logged.clear();
@@ -43326,7 +43335,8 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
               (std::string("SC-692: ") + what + " changes nothing while a take runs").c_str());
         check(root.error() == "Loop, Punch and the loop brace can be changed after the current take finishes.",
               (std::string("SC-692: ") + what + " says why in one sentence").c_str());
-        check(document->recording(), (std::string("SC-692: the take goes on after ") + what).c_str());
+        check(document->recording() && document->mailbox().playing() && document->mailbox().position() == position + 4 * io.frames,
+              (std::string("SC-692: the take goes on after ") + what).c_str());
         check(logged == std::vector<std::string>{"Loop, Punch and the loop brace can be changed after the current take finishes."},
               (std::string("SC-699: ") + what + ": the diagnostic log has the sentence once").c_str());
     };
@@ -43343,6 +43353,33 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
     check(std::min(geo.selection.start, geo.selection.end) == 2 * bar, "SC-692: the refused move keeps the selection");
     check(settings.set("editing.linkLoopToSelection", false, {}, refusal), "SC-692: Link Loop to Selection off");
     commands.reload();
+    // Keep a real time copy containing the third bar's clip. A refused cut must not replace it.
+    check(root.command(AppCommands::CopyTime) && std::holds_alternative<clip_edit::TimeCopy>(commands.clipClipboard().held),
+          "SC-692: Copy Time during a take keeps the selected material");
+    const auto copied = commands.clipboardGeneration();
+    check(selectTime(0, bar), "SC-692: select a whole bar before the fragment");
+    refused("Cut Time", [&] { root.command(AppCommands::CutTime); });
+    const auto *time = std::get_if<clip_edit::TimeCopy>(&commands.clipClipboard().held);
+    check(commands.clipboardGeneration() == copied && time && time->ticks == bar &&
+              time->material.selection.begin.value == 2 * bar && time->material.selection.end.value == 3 * bar,
+          "SC-692: refusing Cut Time keeps the original copy");
+    refused("Paste Time", [&] { root.command(AppCommands::PasteTime); });
+    refused("Duplicate Time", [&] { root.command(AppCommands::DuplicateTime); });
+    commands.clipClipboard().held = std::monostate{};
+    const auto repair = [&](const char *name) {
+        const auto menu = root.arrangement.scrub.menu(7 * quarter + quarter / 2);
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text == name && item.isEnabled && item.action) {
+                item.action();
+                return;
+            }
+        }
+        check(false, "SC-692: the scrub menu offers the fragmentary bar repair");
+    };
+    for (const auto *name : {"Delete Fragmentary Bar Time", "Complete Fragmentary Bar (Insert Time)"})
+        refused(name, [&] { repair(name); });
+
     // The bar before the brace: deleting it pulls the brace back, inserting it pushes the brace on.
     check(selectTime(bar, 2 * bar), "SC-692: a time selection in the bar before the brace");
     refused("Delete Time", [&] { root.command(AppCommands::DeleteTime); });
