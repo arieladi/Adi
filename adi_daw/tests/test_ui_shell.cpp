@@ -31942,11 +31942,11 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
                   clip->notes[0].durationTicks == quarter / 8 && clip->notes[0].velocity == 77 &&
                   clip->notes[1].startTicks == 25 * quarter / 16 && clip->notes[1].velocity == 113 &&
                   pool().patterns.empty(), "SC-240: the drop makes editable notes with the original timing and dynamics");
-        if (!clip || clip->notes.size() != 2) return;
+        if (!clip || !clip->posTicks || clip->notes.size() != 2) return;
         // The same file dropped onto the new clip applies a groove without inserting more notes.
         const auto inserted = OpJournal(document->store()).headSeq();
         const auto &geometry = root.arrangement.geometry;
-        const juce::Point<int> inside{static_cast<int>(geometry.x(clip->posTicks + quarter)), laneTop(root, 2) + 10};
+        const juce::Point<int> inside{static_cast<int>(geometry.x(*clip->posTicks + quarter)), laneTop(root, 2) + 10};
         const auto *lane = geometry.trackAt(root.reader(), inside.y);
         const auto *hit = lane ? geometry.hit(*lane, geometry.tick(inside.x)) : nullptr;
         check(hit && hit->id == id, "SC-240: the drop targets the existing MIDI clip");
