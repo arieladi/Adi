@@ -7,6 +7,7 @@
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
+#include "ui_groove_file.hpp"
 #include "ui_shell.hpp"
 #include "ui_time_navigation.hpp"
 #include "adi/media/media_ops.hpp"
@@ -5808,18 +5809,24 @@ void ClipViewPanel::refreshGrooveChooser() {
         grooveChooser_.setSelectedId(selection, juce::dontSendNotification);
     } catch (const std::exception& ex) { root.say(ex.what()); }
 }
-bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
+bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key, const juce::String &file) {
     try {
         const auto pool = groove::read(root.editStore().db());
         if (!pool.available) return false;
         std::vector<OpRequest> edits;
-        if (key < 0) {
+        if (key < 0 || file.isNotEmpty()) {
+            // Import and assignment share one edit, including the checks for warped audio.
+            std::optional<groove::Pattern> imported;
+            if (file.isNotEmpty()) {
+                imported = readGrooveFile(media::pathFromUtf8(file.toStdString()));
+                groove::validate(*imported);
+            }
             const auto& swings = groove::swings();
-            if (!swings.contains(key)) return false;
-            const auto& chosen = swings.at(key);
+            if (!imported && !swings.contains(key)) return false;
+            const auto& chosen = imported ? *imported : swings.at(key);
             const auto existing = std::ranges::find_if(pool.patterns, [&](const auto& pair) {
                 const auto& p = pair.second;
-                // A pool edit can keep the swing's name and note positions while changing its feel.
+                // A pool edit can keep the name and note positions while changing the groove's feel.
                 return p.name == chosen.name && p.length == chosen.length && p.base == chosen.base &&
                        p.quantize == chosen.quantize && p.timing == chosen.timing && p.random == chosen.random &&
                        p.velocity == chosen.velocity &&
@@ -5858,12 +5865,14 @@ bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
     } catch (const std::exception& ex) { root.say(ex.what()); return false; }
 }
 bool ClipViewPanel::isInterestedInDragSource(const SourceDetails &details) {
-    if (BrowserPanel::droppedGroove(details.description)) return !grooveIds_.empty();
+    if (BrowserPanel::droppedGroove(details.description) || BrowserPanel::droppedGrooveFile(details.description).isNotEmpty())
+        return !grooveIds_.empty();
     return isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));
 }
 void ClipViewPanel::itemDropped(const SourceDetails &details) {
-    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
-        if (clip_) pickGroove(clip_, key);
+    const auto file = BrowserPanel::droppedGrooveFile(details.description);
+    if (const auto key = BrowserPanel::droppedGroove(details.description); key || file.isNotEmpty()) {
+        if (clip_) pickGroove(clip_, key, file);
         return;
     }
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
