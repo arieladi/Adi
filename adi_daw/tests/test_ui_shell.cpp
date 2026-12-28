@@ -7697,11 +7697,12 @@ void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem
         const bool devCopied = document->copyDevice(96, devCopy);
         check(devCopied && !savedSwitch(document->store(), 96).has_value(),
               "SC-305/DF-W89: empty rack Device Copy does not write to the song");
+        document->views().rackAutoSelect().set(96, false);
         const bool devPasted = devCopied &&
                                document->pasteDevices(std::span(&devCopy, 1), 40, std::nullopt,
                                                       ProjectDocument::DevicePaste::Duplicate);
         const auto dupEmptyRack = rackOn(document->store(), 40);
-        check(devPasted && dupEmptyRack != 0 && dupEmptyRack != 96 &&
+        check(devPasted && dupEmptyRack != 0 && dupEmptyRack != 96 && savedSwitch(document->store(), 96) == false &&
                   savedSwitch(document->store(), dupEmptyRack) == true &&
                   document->views().rackAutoSelect().enabled(dupEmptyRack, false),
               "SC-305/DF-W89: empty rack Device Duplicate straight after toggling carries the live switch");
@@ -7716,11 +7717,11 @@ void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem
         document->release();
     }
 
-    // 2. Plain 1.24 song (no rack_auto_select table; switches live in window state).
+    // 2. Plain song (no rack_auto_select table; switches live in window state).
     {
         const auto plainPath = dir / "rack-auto-copy-plain.adi";
         auto document = ProjectDocument::open(plainPath, true, {}, error);
-        check(document != nullptr, "SC-305/DF-W89: open plain 1.24 song for copy-before-edit checks");
+        check(document != nullptr, "SC-305/DF-W89: open plain song for copy-before-edit checks");
         if (!document)
             return;
         document->store().db().exec(
@@ -7728,13 +7729,16 @@ void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem
             "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument'),"
             "(83,82,'Empty Rack',1,'audio_effect');"
             "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(79,78,0,'Low');");
-        check(document->ops().submit(OpRequest{"clip.create", {{"id", 84}, {"track", 2}, {"kind", "midi"},
-                                                               {"pos", 0}, {"length", textproj::kWhole}}}).ok &&
+        OpRequest clip;
+        clip.opType = "clip.create";
+        clip.payload = {{"id", 84}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+        check(document->ops().submit(std::move(clip)).ok &&
                   document->synchronise() && !document->store().db().tableExists("rack_auto_select"),
-              "SC-305/DF-W89: set up plain 1.24 song with nested rack, empty rack and clip");
+              "SC-305/DF-W89: set up plain song with nested rack, empty rack and clip");
 
-        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
-                              document->sessionState(), "main");
+        auto window = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                        commands, document->views(), document->sessionState(), "main");
+        auto &root = *window;
         UiPeerRoot peer;
         peer.setSize(1440, 900);
         peer.addAndMakeVisible(root);
@@ -7744,7 +7748,7 @@ void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem
         root.afterEdit = [&] { document->synchronise(); };
         commands.clipClipboard().held = std::monostate{};
 
-        // 2A. Plain 1.24 Track Duplicate carries Auto Select ON and keeps it through reopen.
+        // 2A. Plain Track Duplicate carries Auto Select ON and keeps it through reopen.
         document->views().rackAutoSelect().set(78, true);
         selectHeader(root, 2);
         const bool plainDup = root.command(AppCommands::Duplicate);
@@ -7752,17 +7756,17 @@ void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem
         const auto plainDupRack = rackOn(document->store(), plainDupTrack);
         check(plainDup && plainDupTrack != 2 && plainDupRack != 0 && plainDupRack != 78 &&
                   document->views().rackAutoSelect().enabled(plainDupRack, false),
-              "SC-305/DF-W89: plain 1.24 Track Duplicate carries Auto Select on");
+              "SC-305/DF-W89: plain Track Duplicate carries Auto Select on");
 
-        // 2B. Plain 1.24 Clip-drop track clone carries Auto Select ON.
+        // 2B. Plain Clip-drop track clone carries Auto Select ON.
         const bool plainDrop = root.dropClipOnNewTrack(2, 84, 0, true);
         const auto plainDropTrack = root.arrangement.geometry.selection.track;
         const auto plainDropRack = rackOn(document->store(), plainDropTrack);
         check(plainDrop && plainDropTrack != 2 && plainDropRack != 0 && plainDropRack != 78 &&
                   document->views().rackAutoSelect().enabled(plainDropRack, false),
-              "SC-305/DF-W89: plain 1.24 clip-drop track clone carries Auto Select on");
+              "SC-305/DF-W89: plain clip-drop track clone carries Auto Select on");
 
-        // 2C. Plain 1.24 empty rack Device Duplicate carries Auto Select ON.
+        // 2C. Plain empty rack Device Duplicate carries Auto Select ON.
         document->views().rackAutoSelect().set(83, true);
         DeviceCopy plainCopy;
         const bool plainDevDup = document->copyDevice(83, plainCopy) &&
@@ -7771,17 +7775,18 @@ void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem
         const auto plainDupEmpty = rackOn(document->store(), 3);
         check(plainDevDup && plainDupEmpty != 0 && plainDupEmpty != 83 &&
                   document->views().rackAutoSelect().enabled(plainDupEmpty, false),
-              "SC-305/DF-W89: plain 1.24 empty rack Device Duplicate carries Auto Select on");
+              "SC-305/DF-W89: plain empty rack Device Duplicate carries Auto Select on");
 
         commands.detach(root);
-        document->views().save("main", WindowState{}, error);
+        window.reset();
+        check(document->views().save("main", WindowState{}, error), "SC-305/DF-W89: save plain window switches");
         document->flushDailyHistory();
         document.reset();
         document = ProjectDocument::open(plainPath, false, {}, error);
         check(document && document->views().rackAutoSelect().enabled(plainDupRack, false) &&
                   document->views().rackAutoSelect().enabled(plainDropRack, false) &&
                   document->views().rackAutoSelect().enabled(plainDupEmpty, false),
-              "SC-305/DF-W89: plain 1.24 copied racks keep Auto Select on after reopen");
+              "SC-305/DF-W89: plain copied racks keep Auto Select on after reopen");
     }
 }
 
