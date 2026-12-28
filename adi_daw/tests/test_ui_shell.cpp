@@ -18486,6 +18486,32 @@ void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
             root.refreshMidiControls();
             check(section() && section()->getText().contains("Four"), "SC-241: Undo restores the loaded tuning section");
             if (auto *restored = section()) {
+                const auto deleteActive = [&] {
+                    commands.activate(root);
+                    juce::ApplicationCommandInfo info(AppCommands::DeleteTrack);
+                    commands.getCommandInfo(AppCommands::DeleteTrack, info);
+                    return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+                };
+                const auto at = insert;
+                root.arrangement.selectClip(40, 50);
+                insert = at;
+                root.frame();
+                root.refreshMidiControls();
+                clickThroughPeer(peer, *restored, restored->getLocalBounds().getCentre());
+                check(root.arrangement.geometry.selection.clip == 50 && restored->hasKeyboardFocus(false) && deleteActive() &&
+                          root.command(AppCommands::DeleteTrack) && degrees() == 5 &&
+                          db.execAndGet("SELECT count(*) FROM clips WHERE id=50 AND track_id=40").getInt() == 1 &&
+                          document->ops().nextUndo()->label == "Remove Tuning",
+                      "SC-241: Edit > Delete removes the chosen tuning, as the key does, and keeps the selected clip");
+                root.frame();
+                root.refreshMidiControls();
+                check(!deleteActive(), "SC-241: Edit > Delete is disabled once the tuning is gone");
+                if (degrees() == 5)
+                    root.command(AppCommands::Undo);
+                root.frame();
+                root.refreshMidiControls();
+                check(History(document->store()).head() == tunedHead && degrees() == 9 && section(),
+                      "SC-241: one Undo takes back Edit > Delete on the tuning");
                 clickThroughPeer(peer, *restored, restored->getLocalBounds().getCentre());
                 insert = 0;
                 root.frame();

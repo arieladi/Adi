@@ -166,6 +166,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     const LibraryFile *selectedSample() const noexcept;
     void syncPreviewToggle();
     void syncTuning();
+    // The loaded tuning is chosen, so Delete and Edit > Delete remove it from its key (SC-241).
+    bool tuningSelected() const;
+    bool removeSelectedTuning();
     bool previewKey(const juce::KeyPress &);
     bool previewSelected(double fraction = 0.);
     using PreviewPeaks = std::vector<media::PeakBin>;

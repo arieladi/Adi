@@ -3533,6 +3533,26 @@ void BrowserPanel::choose(int i) {
         }
     }
 }
+bool BrowserPanel::tuningSelected() const {
+    return loadedTuning_ && tuningSection_.hasKeyboardFocus(false);
+}
+bool BrowserPanel::removeSelectedTuning() {
+    if (!tuningSelected())
+        return false;
+    syncTuning();
+    const auto position = std::max<std::int64_t>(0, root_.arrangement.geometry.selection.insert);
+    if (!tuningSelected() || tuningPosition_ != std::pair{root_.projectViewGeneration(), position})
+        return false;
+    // Live 12 chapter 15. Drop only this key's assignment, keeping the ordinary scale.
+    const auto &entry = *loadedTuning_;
+    Payload changes{{"id", entry.key},
+                    {"scale", {{"root", entry.root}, {"scale", entry.scale}, {"mask", entry.mask}}}};
+    grabKeyboardFocus();
+    if (!root_.submitEdit("project.setKeyScale", std::move(changes), "Remove Tuning"))
+        return false;
+    syncTuning();
+    return true;
+}
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
     const auto command = root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
     if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
@@ -3543,20 +3563,7 @@ bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
     }
     // SC-681: the Browser consumes Delete before it reaches the selected track or clip.
     if (command == AppCommands::DeleteTrack) {
-        if (tuningSection_.hasKeyboardFocus(false)) {
-            syncTuning();
-            const auto position = std::max<std::int64_t>(0, root_.arrangement.geometry.selection.insert);
-            if (tuningSection_.hasKeyboardFocus(false) && loadedTuning_ &&
-                tuningPosition_ == std::pair{root_.projectViewGeneration(), position}) {
-                // Live 12 chapter 15. Drop only this key's assignment, keeping the ordinary scale.
-                const auto &entry = *loadedTuning_;
-                Payload changes{{"id", entry.key},
-                                {"scale", {{"root", entry.root}, {"scale", entry.scale}, {"mask", entry.mask}}}};
-                grabKeyboardFocus();
-                if (root_.submitEdit("project.setKeyScale", std::move(changes), "Remove Tuning"))
-                    syncTuning();
-            }
-        }
+        removeSelectedTuning();
         return true;
     }
     if (k == juce::KeyPress::escapeKey && cancelHotSwap())

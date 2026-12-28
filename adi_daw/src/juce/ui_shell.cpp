@@ -1736,12 +1736,12 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         }
     }
     // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
-    // never acts on the song's selection.
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
     if (active_ != nullptr && id == DeleteTrack &&
         ((active_->browser.isShowing() && active_->browser.hasKeyboardFocus(true)) ||
          (active_->undoHistory.isShowing() && active_->undoHistory.hasKeyboardFocus(true)))) {
         info.shortName = "Delete";
-        info.setActive(false);
+        info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
     }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
@@ -8789,10 +8789,10 @@ bool AdiRootComponent::command(int id) {
             return mixViewPanel.stack.deviceCommand(id);
     }
     // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
-    // never acts on the song's selection.
-    if (id == AppCommands::DeleteTrack &&
-        ((browser.isShowing() && browser.hasKeyboardFocus(true)) ||
-         (undoHistory.isShowing() && undoHistory.hasKeyboardFocus(true))))
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
+    if (id == AppCommands::DeleteTrack && browser.isShowing() && browser.hasKeyboardFocus(true))
+        return browser.removeSelectedTuning();
+    if (id == AppCommands::DeleteTrack && undoHistory.isShowing() && undoHistory.hasKeyboardFocus(true))
         return false;
     // The Note Editor, while it has the keyboard, takes the Edit and Options menus' commands for
     // its notes and its own grid (manual 10.5 and on): chosen from a menu, they act where their
