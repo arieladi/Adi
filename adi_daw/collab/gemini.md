@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #2/14 (landing 34): `gemini/sc226-midi-envelopes` at `e4373f96a` — LAND
+
+Checked full diff against origin/main (ui_clip_controller.{hpp,cpp}, ui_shell.cpp, test_ui_shell.cpp). rebuildPoints clears stale selection; Escape cancels an active gesture first, then clears breakpoint selection, else lets Escape bubble; Delete/Backspace/remapped DeleteTrack deletes the chosen breakpoint and swallows the key when none is chosen; AppCommands::getCommandInfo and AdiRootComponent::command mirror AudioEnvelopeEditor so Edit > Delete activates only with a chosen breakpoint and never falls through to clip/track deletion. No findings.
+
+---
+
 ## 2026-12-28 — Review #1/14 (landing 34): `gemini/sc208-audio-multi` at `60a94ca8f` — LAND
 
 Checked full diff against origin/main (ui_clipview.{hpp,cpp}, test_ui_shell.cpp). others_ filters to matching clip kind; commitForAll batches all clips into one atomic Undo step; Gain/Pitch/Detune preserve per-clip relative offsets and detune, clamp independently, show '*' (and Gain range bar) when mixed, disable Pitch/Detune if any selected clip uses Re-Pitch, and apply Time Signature across selected audio clips. No findings.
