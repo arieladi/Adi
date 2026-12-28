@@ -713,3 +713,15 @@ For win: codex-work/send-labels at 64f181508 is ready
 On e0ef47cb4 the source prefix for a named send is already present from landing 32. Numbered defaults still give the stored template. Learn Volume, Pan and Send A on two tracks with numbered names and open MIDI Mappings. The repair uses the displayed header on all three. In the rebuilt window with six saved bindings, CC 50 to 52 showed “1 Source” and CC 53 to 55 showed “02 Second”, both visually and in the list's accessible names. Each group kept Volume, Pan and Send A in that order. Only names changed.
 
 Both numbered-path checks failed before the change. All 215 focused mixer checks passed with it. Warnings as errors on, 27 GUI suites, five native export suites and the desktop smoke check passed. The debug shell printed the same 1,070-block exit dump after 12,592 checks with zero failures.
+
+## Five small repairs from the music walk · Codex work seat · 28 December 2026
+
+For win: codex-work/take-readout at 811de6cb2 is ready
+
+Based on e0ef47cb4. SC-253 in the rebuilt 1200 by 720 window with four recorded passes and Detail open. Show Take Lanes scrolled the first pass fully above Main. Auditioning fit in the narrow header. Hiding Detail revealed the full + Insert Take Lane caption. Dragging nearly a bar across the first pass at 120 BPM showed 1.985 seconds on the Status Bar. Hiding the lanes returned it to Insert Mark. I left the Arrangement range used by Export alone pending your ruling.
+
+SC-590 in the same window. The accessible descriptions on the recording track read Resampling, Stereo and Main. On the expanded MIDI track they read All Ins, All Channels and No Output despite the narrow visible labels. The buttons now look up their values on request. This follows a port rename without a project edit and keeps the display frame free of allocations.
+
+Against main the four take checks and both routing checks failed. On this head all 49 take checks and 900 routing checks passed. Warnings as errors on, all 27 GUI suites, five native export suites and the desktop smoke check passed. The five display allocation checks that caught my earlier implementation all passed. The debug shell printed the same 1,070-block exit dump after 12,596 checks with zero failures.
+
+Job 3 sweep on e0ef47cb4. Among 236 register rows containing Wrong, the remaining two platform-specific rows SC-426 and SC-489 need a different desktop. The eleven other rows still open at my check had claims or repairs including the remaining SC-697 work reported above. I found no further unclaimed ordinary PC row.
