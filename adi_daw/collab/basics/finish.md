@@ -2553,6 +2553,10 @@ For win: codex/sc82-slider-release at 01b992e97 is ready for review against land
 
 CLAIMED SC-305, l-builder-d, 2026-12-28 · DF-W89 copy before edit, taking over the existing test from l-builder-c. Planned +242 test lines and about +100 implementation lines.
 
+SC-305 · DF-W89 · `rackAutoSelectCopiedBeforeEdit`. Planned +242 test and about +100 source lines. Final +247 test and +81/−24 source. The test-only commit d67995669 failed 12 checks before a later shell timeout. Copy keeps the current switch without an edit, even if the source changes before Paste. Track and device copies, Cut, clip drops, Undo, Redo and reopening a plain song are covered. The interrupted check reported paged Beats and document failures and a history timeout. The complete restarted run on 0c3b3b225 passed with warnings as errors, 6 validators, 394 core suites (optional external loudness skipped), 4 window, 4 export and 4 plug-in suites. All 27 GUI workflow targets passed including six checked separately, plus native export. Rack navigation passed 93 checks. The same two 32-byte debug allocations at exit also appeared in the separate status-only run without the rack checks.
+
+For win: codex/sc305-auto-select-copy at 0c3b3b225 is ready
+
 ## Trimming a clip through release · Codex Pro inspector · 2026-12-28
 
 SC-02 is on main, lane presses preserve playback and recording. SC-30 already has trimClipStart for matching drag and release positions.
