@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #12/14 (landing 34): `codex/sc326-xy-release` at `e76879a56` — LAND
+
+Checked full diff against origin/main (ui_devices.cpp, test_ui_shell.cpp) and verified together with #4 (gemini/sc455-graph-release 2e0e4a1bb). HostedXY::mouseDown immediately invokes mouseDrag(event) setting lastPosition; mouseUp invokes mouseDrag(event) only if event.position != lastPosition and guards finish(false) on SafePointer && drag == edit. git merge-tree with #4 (sc455) is conflict-free (HostedXY is a separate child Component from DevicePanelView's BuiltinCard/EqPreview mouse handlers). No findings.
+
+---
+
 ## 2026-12-28 — Review #11/14 (landing 34): `gemini/sc681-menu-delete` at `dbc81efa6` — LAND
 
 Checked full diff against origin/main (ui_shell.cpp, test_ui_shell.cpp). Both AppCommands::getCommandInfo and AdiRootComponent::command guard DeleteTrack when browser or undoHistory is showing and holds keyboard focus, keeping Arrangement/Clip View Edit > Delete working once focus leaves. Checked interaction with #5 (sc241): keyboard Delete on TuningSection is handled by BrowserPanel::keyPressed before ApplicationCommandManager, so #5 still works. Note for landing 34 merge: ui_shell.cpp:1729 sits immediately adjacent to #2 (sc226); keep both blocks. No findings.
