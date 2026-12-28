@@ -29,7 +29,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             }
         } listen{*this};
         juce::TextButton mute{"M"}, solo{"S"};
-        int key = -1;
+        int key = -1, dragKey = -1;
         bool moving = false;
         explicit Pad(DrumPads &view) : grid(view) {
             mute.setTitle("Mute");
@@ -77,19 +77,22 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         }
         void mouseDown(const juce::MouseEvent &) override {
             moving = false;
+            // Scrolling rebinds this cell, but the drag still belongs to the pressed note.
+            dragKey = listen.isVisible() && grid.current() ? key : -1;
             grid.selectNote(key);
         }
         void mouseDrag(const juce::MouseEvent &e) override {
             const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());
-            if (to != key && listen.isVisible()) moving = true;
+            if (dragKey >= 0 && to != dragKey) moving = true;
             if (moving) grid.highlight(to);
         }
         void mouseUp(const juce::MouseEvent &e) override {
+            const int from = std::exchange(dragKey, -1);
             if (!std::exchange(moving, false)) return;
             grid.highlight(-1);
             const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());
-            if (to>=0 && to!=key && grid.current() && grid.root.swapDrumPads)
-                grid.root.swapDrumPads(grid.track, grid.rack, key, to, layering(e.mods));
+            if (to>=0 && to!=from && grid.current() && grid.root.swapDrumPads)
+                grid.root.swapDrumPads(grid.track, grid.rack, from, to, padModifierDown(e.mods));
         }
     };
     struct Entry {
@@ -209,7 +212,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
     bool keyPressed(const juce::KeyPress &key) override {
         const auto code = key.getKeyCode();
         if (code!=juce::KeyPress::upKey && code!=juce::KeyPress::downKey) return false;
-        const int step = key.getModifiers().isAltDown() ? 4 : 16;
+        const int step = padModifierDown(key.getModifiers()) ? 4 : 16;
         show(first + (code==juce::KeyPress::upKey ? step : -step));
         return true;
     }
@@ -218,7 +221,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         origin = first;
     }
     void mouseDrag(const juce::MouseEvent &e) override {
-        const int step = e.mods.isAltDown() ? 4 : 16;
+        const int step = padModifierDown(e.mods) ? 4 : 16;
         const double delta = static_cast<double>(anchor-e.y)*128.0/std::max(1,getHeight());
         show(origin + step*static_cast<int>(std::lround(delta/step)));
     }
@@ -233,7 +236,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             repaint();
         }
     }
-    static bool layering(juce::ModifierKeys mods) {
+    static bool padModifierDown(juce::ModifierKeys mods) {
 #if JUCE_MAC
         return mods.isCommandDown();
 #else
@@ -251,7 +254,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         if (key<0 || !isInterestedInFileDrag(files)) return;
         std::vector<std::filesystem::path> paths;
         for (const auto &file : files) paths.push_back(media::pathFromUtf8(file.toStdString()));
-        root.loadDrumSamples(track,rack,key,paths,paths.size()>1 && layering(juce::ModifierKeys::getCurrentModifiers()));
+        root.loadDrumSamples(track,rack,key,paths,paths.size()>1 && padModifierDown(juce::ModifierKeys::getCurrentModifiers()));
     }
     bool isInterestedInDragSource(const SourceDetails &details) override {
         return (current() && root.loadDrumDevice && root.browser.acceptsDeviceDrop(details)) ||
