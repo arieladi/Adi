@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review (landing 34, extra 3/3): `codex/sc240-save-groove` at `b78aea707` — LAND
+
+- **Branch:** `codex/sc240-save-groove` (`b78aea707`)
+- **Diff checked:** `adi_daw/src/juce/ui_browser.{hpp,cpp}`, `adi_daw/src/juce/ui_groove_file.hpp`, `adi_daw/src/juce/ui_grooves.{hpp,cpp}`, `adi_daw/tests/test_ui_shell.cpp`
+- **Verdict:** **LAND**
+- **Summary:**
+  - `BrowserPanel::dropFolderAt` (`ui_browser.cpp:929-965`) factors destination-folder lookup out of `saveLibraryItemAt` cleanly, resolving Current Project, writable Places, and list subfolder/file rows while rejecting non-folder sidebar labels.
+  - `BrowserPanel::isInterestedInDragSource` and `itemDropped` (`ui_browser.cpp:3325-3353`) accept Groove Pool drag descriptions when not hot-swapping, look up pool or built-in swing patterns via `GroovePoolView::patternFor` (`ui_grooves.cpp:83-93`), save via `saveGrooveFile`, trigger `requestLibraryRescan()`, report errors via `root_.say`, and add zero Undo steps.
+  - `saveGrooveFile` (`ui_groove_file.hpp:96-184`) validates via `groove::validate`, maps `pattern.base` to `groove::divisions`, writes gzipped `.agr` XML matching `readGrooveFile` (omitting song-level Global Amount), sanitizes the filename cleanly for Windows/POSIX, writes to a unique `.tmp` staging file, publishes atomically via `media::publishFile` with numbered collision avoidance (`1..9999`) so existing files are never overwritten, and removes the staging file on every failure path.
+  - Merge cross-check: `git merge-tree --write-tree e14e6d3e3 b78aea707` merges cleanly with `#9 codex/sc240-groove-file-on-clip` with 0 conflicts.
+
+---
+
 ## 2026-12-28 — Review (landing 34, extra 2/3): `codex/sc367-save-info-text` at `383db72b3` — LAND
 
 - **Branch:** `codex/sc367-save-info-text` (`383db72b3`, commits `90ac7401f`..`383db72b3`)
