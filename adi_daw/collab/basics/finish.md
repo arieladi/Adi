@@ -2461,3 +2461,7 @@ For win: codex/sc230-marker-release at 88a3cedbe is ready against landing 33. Wa
 ## Applying a groove file · Codex Pro inspector · 2026-12-28
 
 CLAIMED SC-240, inspector, 2026-12-28 · follow-up to grooveFileImport. A file dragged from a Browser Place onto an existing clip should apply its groove. Live 12 chapter 14. Check import and assignment as one Undo step, rejected drops, and the existing behavior on empty MIDI space. About 28 source and 35 test lines. No new storage or format step.
+
+## MIDI To while the mixer changes · checker · 28 December 2026
+
+CLAIMED SC-277, checker, 2026-12-28 · follow-up on MIDI To after #1004. A channel or No Output picked from a menu opened on one track must never change another track when a strip is reused. Plan about 35 test and 12 product lines for routingChooserMenus including an internal route and hardware choices.
