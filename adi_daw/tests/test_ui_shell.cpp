@@ -42013,6 +42013,39 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
           !root.current()->findTrack(midiId)->midiTrackOutput && root.command(AppCommands::Undo) && sentToTrack() &&
           root.command(AppCommands::Redo) && root.setTrackMidiOutput(midiId, {}, internal) && sentToTrack(),
           "SC-277: switching between hardware and a track in either direction is one exclusive edit");
+    check(root.setTrackMidiOutput(receiver, midiRoute), "SC-277: the second track sends to hardware");
+    root.frame();
+    auto *senderStrip = row(root.mixerView, midiId);
+    check(senderStrip != nullptr, "SC-277: the sending strip is visible");
+    if (senderStrip) {
+        juce::PopupMenu outputs;
+        senderStrip->onRoutingMenu = [&](Chooser, juce::PopupMenu menu) { outputs = std::move(menu); };
+        senderStrip->mouseDown(pressAt(*senderStrip, {12.f, 110.f}, juce::ModifierKeys::leftButtonModifier));
+        senderStrip->onRoutingMenu = {};
+        senderStrip->bind(receiver); // The mixer reuses the strip while MIDI To is open.
+        const auto stalePick = [&](const juce::PopupMenu &menu, const char *label) {
+            for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();) {
+                const auto &item = it.getItem();
+                if (item.text != label || !item.isEnabled || !item.action) continue;
+                const auto before = OpJournal(document->store()).headSeq();
+                item.action();
+                if (OpJournal(document->store()).headSeq() != before) {
+                    root.command(AppCommands::Undo); // Keep the next probe independent.
+                    return false;
+                }
+                return sentToTrack() && root.current()->findTrack(receiver)->midiOutput == midiRoute;
+            }
+            return false;
+        };
+        juce::PopupMenu hardware;
+        for (juce::PopupMenu::MenuItemIterator it(outputs); it.next();)
+            if (const auto &item = it.getItem(); item.text == "Hardware Synth" && item.subMenu)
+                hardware = *item.subMenu;
+        check(stalePick(outputs, "No Output"), "SC-277: a stale No Output cannot clear another track");
+        check(stalePick(hardware, "Channel 8"), "SC-277: a stale channel cannot reroute another track");
+        check(stalePick(hardware, "Channels 14-15"), "SC-277: a stale MPE zone cannot reroute another track");
+        senderStrip->bind(midiId);
+    }
     root.frame();
     const auto undo = root.undoTitle(false);
     choose(row(root.mixerView, mainId), {12.f, 125.f}, Chooser::MainOut, "Speakers", "Headphones", "3/4");
