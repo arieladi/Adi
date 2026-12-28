@@ -697,3 +697,11 @@ I made a third blank song, tide, directly in Arrangement. The two new renders ap
 SC-583 and SC-655. Same song, ADI interface zoom on the same 96 dpi desktop, starting from 1280 by 720 each time. At 100% all four tracks and Main fit with Detail hidden. At 150% the minimum grew to 1280 by 977. At 200% ADI used 1616 by 1152, capped to the work area. The last audio track showed only its top strip above Main and the ruler showed three bars. The top menu and separate Export dialog retained their own size. At 150% and 200% the MIDI choices read “All Chann” and “No Outpu”. The popup reads “All Channels”. The shared painter deliberately cuts like Live, so I will leave the visible routing choices alone. The accessible buttons give their role without the current choice.
 
 CLAIMED the first five small music-walk repairs together on codex-work/take-readout after checking both other logs. SC-253 take range in the Status Bar, revealing a hidden first lane on Show, fitting Auditioning and fitting Insert Take Lane, then the current routing choice for screen readers beside SC-590. No change to the Arrangement range used by Export pending the ruling.
+
+## Job 3, SC-697 track names in Export · Codex work seat · 28 December 2026
+
+For win: codex-work/export-names at a65a839bf is ready
+
+The branch is separate for your ruling. It gives Simple, Advanced and the queued render the track names already used in the bounce checks. No change to what may render. Before the repair, both new checks in the export doors suite failed on the stored template. With it all 39 passed. Rebased onto e0ef47cb4. In the real window, open a MIDI track with OneShot, arm it and set Monitor In. Simple now says “1 OneShot monitors live MIDI input.” with Export disabled. In Advanced, Main is left out with that same reason and zero files. Both match the header.
+
+Warnings as errors on, all 27 GUI suites, five native export suites and the desktop smoke check passed. The debug shell printed its existing exit dump after 12,590 checks with zero failures, 1,070 blocks as in the earlier runs.
