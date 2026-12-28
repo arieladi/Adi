@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review (landing 34, extra 2/3): `codex/sc367-save-info-text` at `383db72b3` — LAND
+
+- **Branch:** `codex/sc367-save-info-text` (`383db72b3`, commits `90ac7401f`..`383db72b3`)
+- **Diff checked:** `adi_daw/src/juce/ui_shell.{hpp,cpp}`, `adi_daw/tests/test_ui_shell.cpp`
+- **Verdict:** **LAND**
+- **Summary:**
+  - `AdiRootComponent::finishObjectInfo(bool commit)` (`ui_shell.cpp:2945-2958`) now returns `bool`, exchanges `editedOwner_` before calling `submitEdits` (preventing a duplicate commit if `onFocusLost` fires afterwards), restores `editedOwner_` and leaves `infoEditor_` visible with the draft intact when `submitEdits` refuses, and hides `infoEditor_` only when discarded, unchanged, or committed.
+  - `editObjectInfo` (`ui_shell.cpp:2926`) refuses to switch to another object's Info Text if committing the currently open draft failed.
+  - `AdiRootComponent::command(int id)` (`ui_shell.cpp:8736-8742`) calls `finishObjectInfo(true)` before `TakeSnapshot`, `SaveAs`, `SaveCopy`, `CollectAllAndSave`, `CollectAndExport`, `SaveTemplate`, and `SaveDefaultSet`, aborting the save if committing the Info Text draft fails.
+  - No regressions in the branch's scope. Note: see the slower second look entry below for two pre-existing adjacent Info Text gaps (`Quit`/`NewProject`/`OpenBackup`/`Open Recent` and menu `Edit > Undo`/`Redo`).
+
+---
+
 ## 2026-12-28 — Review #15/14 (landing 34): `codex/sc82-slider-release` at `01b992e97` — LAND
 
 Checked full diff against origin/main (ui_controls.{hpp,cpp}, ui_mixer.{hpp,cpp}, test_ui_shell.cpp). ValueSlider::mouseUp calls ValueSlider::mouseDrag(event) before clearing pressed_ when dragged or past slop; mouseDrag already guards !pressed_ || !isEnabled() || !touchAccepted_ || event.position == last_ and enforces movedPastSlop(event), with SafePointer<ValueSlider> around drag and boundary reset. MixerStrip::beginLive checks control.isPointerDrag() (pressed_ && moved_) so quick multi-track drags starting on release still move all selected strips while typed values/resets/accessibility stay local. Disjoint from #10 (sc277) in ui_mixer.cpp. No findings.
