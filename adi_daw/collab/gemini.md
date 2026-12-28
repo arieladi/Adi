@@ -4,6 +4,43 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Slower second look: `codex/sc367-save-info-text` (`383db72b3`) and `gemini/sc208-audio-multi` (`60a94ca8f`)
+
+### 1. `codex/sc367-save-info-text` (`383db72b3`)
+
+1. **Trigger a save/snapshot/export/template command while Info Text is open (either when the write is refused, e.g. read-only Set, or when it succeeds and the file chooser then steals focus):**
+   - **Does NOT lose work or create a duplicate/empty Undo step.**
+   - **Code:** `AdiRootComponent::command` (`adi_daw/src/juce/ui_shell.cpp:8736-8742`) calls `finishObjectInfo(true)` before `TakeSnapshot`, `SaveAs`, `SaveCopy`, `CollectAllAndSave`, `CollectAndExport`, `SaveTemplate`, and `SaveDefaultSet`. Inside `finishObjectInfo` (`ui_shell.cpp:2945-2958`), `const auto owner = std::exchange(editedOwner_, {});` clears `editedOwner_` before calling `submitEdits`. If `submitEdits` returns `false`, line `2953` restores `editedOwner_ = owner`, leaves `infoEditor_` visible with the typed draft intact, and returns `false` so `command()` aborts the save at line `8742`. If `submitEdits` succeeds, `editedOwner_` is already empty when `infoEditor_.onFocusLost` later runs, so `if (!owner.second) return true;` (`2947`) exits without emitting a second `"Edit Info Text"` Undo step. If the user made no change (`text == originalInfo_`, `2950`), `submitEdits` is skipped so no empty Undo step is created.
+
+2. **Edit Info Text and then close the Set or app without clicking away (`File > Quit`, window Close button, `File > New`, `File > Open Backup`, or `File > Open Recent`):**
+   - **DOES lose the open Info Text draft (pre-existing gap not closed by `383db72b3`).**
+   - **Code:** `ui_shell.cpp:8741` calls `finishObjectInfo(true)` only for `saving || SaveTemplate || SaveDefaultSet`, not for `AppCommands::Quit`, `NewProject`, `OpenProject`, or `OpenBackup` (delegated at `ui_shell.cpp:8949-8953`), nor for `Open Recent` (`ui_shell.cpp:9824-9829`). In `adi_daw/src/juce/ui_main.cpp`, `systemRequestedQuit()` (`2546-2558`, also wired to `window_->onClose` at `3788`), `finishQuit()` (`2559-2572`), `openProject()` (`2255`), and `AppCommands::NewProject` (`6022-6024`, which opens a new untitled Set immediately without a modal chooser) never call `finishObjectInfo(true)`. When `AdiRootComponent` is destroyed, `~AdiRootComponent()` (`ui_shell.cpp:2411`) sets `infoEditor_.onFocusLost = nullptr;` before child teardown, silently discarding the typed draft.
+
+3. **Edit Info Text and then invoke `Edit > Undo` or `Edit > Redo` from the menu bar while `infoEditor_` still has focus:**
+   - **DOES make a wrong Undo/Redo step and can leave `infoEditor_` stuck open (pre-existing gap not closed by `383db72b3`).**
+   - **Code:** `ui_shell.cpp:8743-8753` cancels `clipView` tool preview, `mixViewPanel.stack` interactions, and `devices` function interactions, and `ui_shell.cpp:9128-9140` calls `settleHeldEdits(&empty)` before `submitter_.undo()` / `submitter_.redo()`, but neither path calls `finishObjectInfo(true)` (or cancels `infoEditor_`). Clicking `Edit > Undo` therefore skips the visible Info Text draft and undoes the *previous* song edit instead; if that previous edit created the annotated track/clip/device, `editedOwner_` now refers to a deleted object, so a later `onFocusLost` fails `info.setText`, restores `editedOwner_` (`2953`), and leaves `infoEditor_` stuck visible. Clicking `Edit > Redo` replays the next song step first, and later `onFocusLost` commits `"Edit Info Text"` on top of the redone state, wiping the remaining Redo stack. (Separately, switching to full-screen Mix View via `ToggleMixView` calls `infoEditor_.setBounds({});` at `ui_shell.cpp:3114` without finishing or hiding the open editor.)
+
+---
+
+### 2. `gemini/sc208-audio-multi` (`60a94ca8f`)
+
+1. **Drag Gain, Pitch, or Detune on 2+ selected audio clips with different starting values where one or all clips hit the `±24 dB` or `±48 st` clamp, then press Undo:**
+   - **Does NOT lose any clip's prior value, split Undo, or add an empty Undo step.**
+   - **Code:** `ClipViewPanel::adjustField` (`adi_daw/src/juce/ui_clipview.cpp:7770-7778`) passes the relative delta to `setGain(amount, true)` (`7022-7032`) and `setPitch(field, steps, true)` (`7041-7060`), both using `commitForAll` (`7213-7228`). Each clip is clamped independently against its own current value (`clip.gainDb` or `clipPitchCents(clip)`), and already-pinned/unchanged clips emit zero ops (`std::abs(target - clip.gainDb) >= 1e-6` at `7029`, `std::abs(pitch - *clip.transposeSemis) >= 1e-6` at `7054`, with `clip.transposeSemis` always populated for audio clips at `adi_daw/src/adi/engine/clip_details.cpp:190-198`). All remaining ops are concatenated into one `TrackEdit::ops` vector and committed through one `root.submitEdits` -> `OpJournal(store_).commit(span)` (`adi_daw/src/adi/ui/op_submitter.hpp:376`), so one Undo step restores every clip's exact prior gain/pitch. If every selected clip is already pinned at the limit (or drag ends with `amount == 0`, `ui_clipview.cpp:7757`), `edit.ops.empty()` (`6974`) returns `true` without calling `submitEdits` — no empty Undo step.
+
+2. **Try to edit Pitch/Detune (or Gain/Signature) when the selection mixes a normal audio clip with a Re-Pitch audio clip, mixes an audio clip with a MIDI clip, or includes an audio clip on a frozen track:**
+   - **Does NOT partially edit half the selection or leave a half-applied Undo step.**
+   - **Code:**
+     - *Re-Pitch clip in selection:* `clip_details.cpp:201` sets `clip.pitchEnabled = !warpEnabled || warpMode != "re-pitch"`, and `fieldEnabled(Field::Pitch / Detune)` (`ui_clipview.cpp:6943-6946`) requires `details_->pitchEnabled && std::all_of(others_, pitchEnabled)`. Both `setPitch` (`7042`) and `resetField` (`7793`) guard on `fieldEnabled`, refusing the edit for the entire selection whenever any clip is in Re-Pitch mode.
+     - *Audio + MIDI mixed selection:* `ClipViewPanel::read` (`ui_clipview.cpp:5680`) skips any clip whose `kind != details_->kind`, so MIDI clips never enter an audio selection's `others_`.
+     - *One clip on a frozen track:* `commitForAll` sends all selected clips' ops in one `OpJournal(store_).commit(span)` transaction (`op_submitter.hpp:376`), so a store refusal on the frozen clip rolls back the entire batch atomically — zero partial edits and zero Undo steps.
+
+3. **Type, step, or reset (`Delete`) Time Signature across multiple audio clips where some have local signatures and others inherit the song signature (or type/reset Pitch without disturbing Detune, and vice versa):**
+   - **Does NOT clobber the other pitch component, emit no-op edits for already-inherited clips, or create extra Undo steps.**
+   - **Code:** `resetField(Field::Signature)` (`ui_clipview.cpp:7838-7845`) emits `clip.setTimeSignature` only for clips with `clip.signature.local`, skipping already-inherited clips and emitting no Undo step when none are local. Typing (`7156`) or stepping (`7784-7785`) Time Signature calls `setClipSignature` (`adi_daw/src/adi/ui/clip_edits.hpp:136-146`) through `commitForAll`, skipping clips that already have that exact local signature (`142`) and writing the rest in one Undo step that restores each clip's prior local-or-inherited signature. Similarly, typing or resetting `Pitch` or `Detune` (`setPitch(field, value, false)` at `7041-7060`) decomposes each clip's own `semis` and `cents` (`7048-7049`) and replaces only the edited component (`fieldValue * 100 + cents` vs `semis * 100 + fieldValue`), keeping every clip's other component intact in one Undo step.
+
+---
+
 ## 2026-12-28 — Review (landing 34, extra 3/3): `codex/sc240-save-groove` at `b78aea707` — LAND
 
 - **Branch:** `codex/sc240-save-groove` (`b78aea707`)
