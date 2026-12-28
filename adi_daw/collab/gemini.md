@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #7/14 (landing 34): `codex/sc243-division-reset` at `9f9e0b39a` — LAND
+
+Checked full diff against origin/main (ui_midi_tools.{hpp,cpp}, test_ui_shell.cpp). Shared resetKey() handles plain Delete/Backspace; low/high become focusable Parameter controls with resetValue 1 and 127 (respecting low<=high invariant); MidiToolPanel::keyPressed resets focused division chooser to ID 17 (1/16, since ID 1 is Grid) synchronously and consumes the key so it never reaches clip deletion. No findings.
+
+---
+
 ## 2026-12-28 — Review #6/14 (landing 34): `gemini/sc691-offline-tracks-arm` at `0c48da799` — LAND
 
 Checked full diff against origin/main (render/queue.cpp, test_ui_document.cpp) and verified all callers of offlineTracks(). Adding optional ShownArm callback preserves model-only fallback to track.recordArmed while updating every session-aware caller (forEachUnavailable, offlineAdmissionError, unplayableForExport) to follow session.buttonArmed(track) for Auto-monitored PluginOutput taps. No findings.
