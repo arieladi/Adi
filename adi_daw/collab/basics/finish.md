@@ -2457,3 +2457,7 @@ For win: codex/sc243-division-reset at 9f9e0b39a is ready
 
 SC-230 · clipViewTime in adi_ui_shell_tests. Chance and velocity deviation follow the release height even when the last preview stops elsewhere. A plain click leaves the value alone. One Undo restores the original Chance. Planned 4 source and 12 test lines, final +4 source and +11/−2 tests. Two failures at 74755ba19, then all 44 passed. The focused runs printed the intentional assertion probe and a debug dump of two 32-byte allocations before and after.
 For win: codex/sc230-marker-release at 88a3cedbe is ready against landing 33. Warnings as errors, six validators, 394 core suites, all 27 GUI workflow suites, seams, four export and four plug-in suites passed. The optional external loudness test skipped. No format or engine changes.
+
+## Applying a groove file · Codex Pro inspector · 2026-12-28
+
+CLAIMED SC-240, inspector, 2026-12-28 · follow-up to grooveFileImport. A file dragged from a Browser Place onto an existing clip should apply its groove. Live 12 chapter 14. Check import and assignment as one Undo step, rejected drops, and the existing behavior on empty MIDI space. About 28 source and 35 test lines. No new storage or format step.
