@@ -17,6 +17,7 @@
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/track_audio_output.hpp"
+#include "adi/track_image.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -962,8 +963,8 @@ void testAudioRoutingRefusesLoops() {
         const auto before = inputs();
         const auto count = j.count();
         const auto result = commit(type, std::move(payload));
-        check(!result.ok && result.error.find("loop") != std::string::npos && inputs() == before &&
-                  j.count() == count,
+        check(!result.ok && result.error.ends_with("This Audio From source would create a feedback loop.") &&
+                  inputs() == before && j.count() == count,
               what + ": " + result.error);
     };
 
@@ -1007,7 +1008,7 @@ void testAudioRoutingRefusesLoops() {
             .getString();
     };
     const auto back = commit("routing.setTrackAudioOutputMode", {{"id", 24}, {"mode", "normal"}});
-    check(!back.ok && back.error.find("loop") != std::string::npos && mode() == "sends_only",
+    check(!back.ok && back.error.ends_with("This output would create a routing loop.") && mode() == "sends_only",
           "and cannot go back to its group while it hears it: " + back.error);
     check(commit("routing.setTrackAudioOutputMode", {{"id", 24}, {"mode", "ext_out"}, {"ref", "ext:stereo:1"}}).ok &&
               mode() == "ext_out",
@@ -1060,11 +1061,17 @@ void testAudioLoopsThroughOtherOps() {
         }
         return text;
     };
-    const auto refuses = [&](const std::vector<OpRequest>& batch, const std::string& what) {
+    // Each refusal is the op's own sentence, so the commit's backstop cannot
+    // stand in for a guard that went missing.
+    const std::string parentLoop = "track.setParent: This would create a feedback loop.";
+    const std::string connectLoop = "routing.connect: This route would create a feedback loop.";
+    const std::string sourceLoop = "routing.setTrackAudioInput: This Audio From source would create a feedback loop.";
+    const std::string midiLoop = "routing.setMidiTrackOutput: This MIDI destination would create a feedback loop.";
+    const auto refuses = [&](const std::vector<OpRequest>& batch, const std::string& sentence, const std::string& what) {
         const auto before = song();
         const auto count = j.count();
         const auto result = j.commit(batch);
-        check(!result.ok && result.error.find("loop") != std::string::npos && song() == before && j.count() == count,
+        check(!result.ok && result.error.ends_with(sentence) && song() == before && j.count() == count,
               what + ": " + result.error);
     };
     const auto passes = [&](const char* type, Payload payload, const std::string& what) {
@@ -1073,23 +1080,23 @@ void testAudioLoopsThroughOtherOps() {
     };
 
     passes("routing.setTrackAudioInput", {{"id", 26}, {"source", 23}, {"tap", "post_mixer"}}, "26 Audio hears 23 Group");
-    refuses({request("track.setParent", {{"id", 26}, {"parent", 23}})},
+    refuses({request("track.setParent", {{"id", 26}, {"parent", 23}})}, parentLoop,
             "26 Audio cannot then move into the group it hears");
     passes("routing.setTrackAudioInput", {{"id", 22}, {"source", 25}, {"tap", "post_fx"}}, "22 Audio hears 25 Return");
     refuses({request("routing.connect", {{"id", 80}, {"srcKind", "track"}, {"src", 22}, {"dstKind", "track"},
                                          {"dst", 25}, {"kind", "send"}})},
-            "22 Audio cannot send to the return it hears");
+            connectLoop, "22 Audio cannot send to the return it hears");
     passes("routing.setTrackAudioInput", {{"id", 22}, {"source", 21}, {"tap", "post_fx"}}, "22 Audio hears 21 Audio");
     refuses({request("routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", 22}, {"dstKind", "track"},
                                          {"dst", 21}, {"kind", "main"}})},
-            "22 Audio cannot play its Audio To into 21 Audio, which it hears");
+            connectLoop, "22 Audio cannot play its Audio To into 21 Audio, which it hears");
     passes("routing.setTrackAudioInput", {{"id", 22}, {"source", 23}, {"tap", "post_mixer"}}, "22 Audio hears 23 Group");
     refuses({request("routing.connect", {{"id", 82}, {"srcKind", "track"}, {"src", 22}, {"dstKind", "track"},
                                          {"dst", 23}, {"kind", "main"}})},
-            "22 Audio cannot play its Audio To into the group it hears");
+            connectLoop, "22 Audio cannot play its Audio To into the group it hears");
     refuses({request("routing.setTrackAudioInput", {{"id", 27}, {"source", 23}, {"tap", "post_mixer"}}),
              request("track.setParent", {{"id", 27}, {"parent", 23}})},
-            "one batch cannot hear a group and then move into it");
+            parentLoop, "one batch cannot hear a group and then move into it");
 
     // MIDI To counts the Audio From routes as well: 31 MIDI plays its audio
     // into 33 Audio, 33 hears 32 MIDI, so 31 cannot send MIDI to 32.
@@ -1097,7 +1104,7 @@ void testAudioLoopsThroughOtherOps() {
                                {"kind", "main"}},
            "33 Audio plays into 31 MIDI");
     passes("routing.setTrackAudioInput", {{"id", 33}, {"source", 32}, {"tap", "post_fx"}}, "33 Audio hears 32 MIDI");
-    refuses({request("routing.setMidiTrackOutput", {{"id", 31}, {"destination", 32}, {"channel", 1}})},
+    refuses({request("routing.setMidiTrackOutput", {{"id", 31}, {"destination", 32}, {"channel", 1}})}, midiLoop,
             "31 MIDI cannot send MIDI to 32 MIDI");
 
     // Legal edits beside those routes still pass.
@@ -1132,7 +1139,7 @@ void testAudioLoopsThroughOtherOps() {
            "an unrelated send passes");
     passes("routing.setTrackAudioInput", {{"id", 24}}, "clearing the loop's own Audio From repairs it");
     check(!engine::planGraph(rows::readModel(*st)).cycleWithInputs, "the loop is gone");
-    refuses({request("routing.setTrackAudioInput", {{"id", 24}, {"source", 23}, {"tap", "post_mixer"}})},
+    refuses({request("routing.setTrackAudioInput", {{"id", 24}, {"source", 23}, {"tap", "post_mixer"}})}, sourceLoop,
             "and it cannot be set again");
 }
 
@@ -1160,7 +1167,8 @@ void testAudioLoopsThroughMoreOps() {
     for (auto [id, kind] : {std::tuple<std::int64_t, const char*>{1, "master"}, {40, "group"}, {41, "audio"},
                             {42, "audio"}, {43, "audio"}, {44, "audio"}, {45, "audio"}, {46, "audio"},
                             {47, "audio"}, {48, "audio"}, {49, "audio"}, {50, "audio"}, {51, "group"},
-                            {54, "audio"}, {55, "audio"}, {56, "audio"}, {57, "audio"}, {58, "audio"}})
+                            {54, "audio"}, {55, "audio"}, {56, "audio"}, {57, "audio"}, {58, "audio"},
+                            {59, "audio"}})
         commit("track.create", {{"id", id}, {"kind", kind}, {"name", kind}});
     st->db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','loop-test','Keyed')");
     st->db().exec("INSERT INTO device_chains(id,track_id) VALUES(62,44),(65,46),(67,47)");
@@ -1209,6 +1217,42 @@ void testAudioLoopsThroughMoreOps() {
     refuses("routing.setEnabled", {{"id", 90}, {"enabled", false}}, routeLoop,
             "switching its route off would bring back its edge into the group");
     refuses("routing.disconnect", {{"id", 90}}, routeLoop, "and so would removing it");
+    const auto batchRefuses = [&](const std::vector<OpRequest>& batch, const std::string& sentence,
+                                  const std::string& what) {
+        const auto before = song();
+        const auto count = j.count();
+        const auto result = j.commit(batch);
+        check(!result.ok && result.error.ends_with(sentence) && song() == before && j.count() == count,
+              what + ": " + result.error);
+    };
+    batchRefuses({request("routing.setGain", {{"id", 90}, {"db", -3.0}}), request("routing.disconnect", {{"id", 90}})},
+                 "routing.disconnect: " + routeLoop, "a batch that only removes it is judged as a whole and refused");
+    // The window's Audio To removes the old route, then connects the new one.
+    // Between the two, 41 Audio is back in its group; the commit as a whole is
+    // judged, so it moves from the Main to 59 Audio in one edit.
+    const auto mainOf41 = [&] {
+        return st->db().execAndGet("SELECT group_concat(dst_id) FROM routing WHERE src_id=41 AND kind='main' AND "
+                                   "enabled=1").getString();
+    };
+    auto moved = j.commit(std::vector<OpRequest>{request("routing.disconnect", {{"id", 90}}),
+                                                 request("routing.connect", mainRoute(98, 41, 59))});
+    check(moved.ok && mainOf41() == "59",
+          "41 Audio moves from the Main to 59 Audio in one commit" + (moved.ok ? "" : ": " + moved.error));
+    History history(*st);
+    check(history.undo().ok && mainOf41() == "1" && history.redo().ok && mainOf41() == "59",
+          "Undo puts it back on the Main, and Redo moves it again");
+    moved = j.commit(std::vector<OpRequest>{request("routing.setEnabled", {{"id", 98}, {"enabled", false}}),
+                                            request("routing.connect", mainRoute(99, 41, 1))});
+    check(moved.ok && mainOf41() == "1",
+          "switching the route off and connecting the Main is one legal commit too" + (moved.ok ? "" : ": " + moved.error));
+    check(history.undo().ok && mainOf41() == "59" && history.redo().ok && mainOf41() == "1",
+          "and Undo and Redo pass");
+    batchRefuses({request("routing.disconnect", {{"id", 99}}), request("routing.connect", mainRoute(100, 41, 40))},
+                 "routing.disconnect: " + routeLoop, "a batch that routes it into its group is still refused");
+    batchRefuses({request("routing.setEnabled", {{"id", 99}, {"enabled", false}}),
+                  request("routing.setEnabled", {{"id", 98}, {"enabled", true}}),
+                  request("routing.setEnabled", {{"id", 98}, {"enabled", false}})},
+                 "routing.setEnabled: " + routeLoop, "and so is one that ends with it back in its group");
     // P3: a switched-off route into a track that hears the sender.
     passes("routing.connect", mainRoute(91, 42, 43), "42 Audio plays into 43 Audio");
     passes("routing.setEnabled", {{"id", 91}, {"enabled", false}}, "and is switched off");
@@ -1216,12 +1260,13 @@ void testAudioLoopsThroughMoreOps() {
     refuses("routing.setEnabled", {{"id", 91}, {"enabled", true}}, routeLoop, "the route cannot come back on");
 
     // Keys: 45 Audio keys a device on 44 Audio.
+    // The keyed device may be 44's instrument, which a pre_fx tap follows, so
+    // no tap is free of the key.
     passes("routing.connect", keyRoute(92, 45, 63), "45 Audio keys a device on 44 Audio");
-    passes("routing.setTrackAudioInput", {{"id", 45}, {"source", 44}, {"tap", "pre_fx"}},
-           "45 Audio may hear 44 Audio before its effects");
-    passes("routing.setTrackAudioInput", {{"id", 45}}, "and clears it");
+    refuses("routing.setTrackAudioInput", {{"id", 45}, {"source", 44}, {"tap", "pre_fx"}}, sourceLoop,
+            "45 Audio cannot hear 44 Audio before its effects");
     refuses("routing.setTrackAudioInput", {{"id", 45}, {"source", 44}, {"tap", "post_fx"}}, sourceLoop,
-            "but cannot hear 44 Audio after the keyed device");
+            "nor after them");
     passes("routing.setEnabled", {{"id", 92}, {"enabled", false}}, "with the key switched off");
     passes("routing.setTrackAudioInput", {{"id", 45}, {"source", 44}, {"tap", "post_fx"}}, "it may");
     refuses("routing.setEnabled", {{"id", 92}, {"enabled", true}}, routeLoop, "and the key cannot come back on");
@@ -1252,6 +1297,91 @@ void testAudioLoopsThroughMoreOps() {
             "a second loop is refused beside the first");
     passes("routing.disconnect", {{"id", 96}}, "removing the stored loop's route repairs it");
     check(engine::planGraph(rows::readModel(*st)).loopTracks.empty(), "no loop is left");
+}
+
+// A song with no Audio From yet: the journal asks only when a commit stores
+// the first one. A device brought back with its rows can carry a listener on
+// its plug-in output, and a batch can store an Audio From beside an op that
+// moves an edge without asking. Each is refused when it closes a loop.
+void testFirstAudioFromThroughCommit() {
+    section("1.31 -- a commit that stores the first Audio From cannot close a loop");
+    Scratch s("routing_loops_first_input");
+    auto st = freshProject(s / "p.adi");
+    if (!st) return;
+    OpJournal j(*st);
+    const auto request = [](const char* type, Payload payload) {
+        OpRequest r;
+        r.opType = type;
+        r.payload = std::move(payload);
+        r.actor = Actor::Agent;
+        r.actorDetail = "adi-agent/test";
+        return r;
+    };
+    const auto commit = [&](const char* type, Payload payload) { return j.commit(request(type, std::move(payload))); };
+    for (auto [id, kind] : {std::tuple<std::int64_t, const char*>{1, "master"}, {80, "instrument"}, {81, "audio"},
+                            {82, "group"}, {83, "audio"}, {84, "audio"}})
+        commit("track.create", {{"id", id}, {"kind", kind}, {"name", kind}});
+    st->db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(85,'vst3','loop-test','Synth','instrument')");
+    st->db().exec("INSERT INTO device_chains(id,track_id) VALUES(86,80)");
+    st->db().exec("INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(87,86,85,'Synth')");
+    const auto song = [&] {
+        std::string text;
+        for (const char* sql : {"SELECT id,coalesce(parent_id,0) FROM tracks ORDER BY id",
+                                "SELECT id,src_id,dst_id,kind,enabled FROM routing ORDER BY id",
+                                "SELECT track_id,source_track_id,tap FROM track_inputs ORDER BY track_id",
+                                "SELECT id,chain_id FROM devices ORDER BY id"}) {
+            SQLite::Statement q(st->db(), sql);
+            while (q.executeStep())
+                for (int c = 0; c < q.getColumnCount(); ++c) text += q.getColumn(c).getString() + (c + 1 < q.getColumnCount() ? "," : ";");
+            text += "|";
+        }
+        return text;
+    };
+    const auto inputs = [&] { return st->db().execAndGet("SELECT count(*) FROM track_inputs").getInt(); };
+    const std::string editLoop = "This edit would create a feedback loop.";
+    const auto refuses = [&](const std::vector<OpRequest>& batch, const std::string& what) {
+        const auto before = song();
+        const auto count = j.count();
+        const auto result = j.commit(batch);
+        check(!result.ok && result.error == editLoop && song() == before && j.count() == count,
+              what + ": " + result.error);
+    };
+    const auto passes = [&](const char* type, Payload payload, const std::string& what) {
+        const auto result = commit(type, std::move(payload));
+        check(result.ok, what + (result.ok ? "" : ": " + result.error));
+    };
+
+    // 81 Audio hears the plug-in output of the instrument on 80. Removing the
+    // device removes the listener too; its image keeps it.
+    passes("routing.setTrackAudioInput",
+           {{"id", 81}, {"source", 80}, {"tap", "plugin_output"}, {"device", 87}, {"output", 1}},
+           "81 Audio hears a plug-in output on 80 Instrument");
+    const auto image = detail::captureDevice(st->db(), 87);
+    passes("device.remove", {{"id", 87}}, "the instrument goes");
+    check(inputs() == 0, "and the song holds no Audio From");
+    passes("routing.connect", {{"id", 88}, {"srcKind", "track"}, {"src", 81}, {"dstKind", "track"}, {"dst", 80},
+                               {"kind", "main"}},
+           "81 Audio plays into 80 Instrument");
+    refuses({request("device.insert", {{"id", 87}, {"chain", 86}, {"ord", 0}, {"contents", image}})},
+            "the instrument cannot come back with a listener that closes the loop");
+    passes("routing.disconnect", {{"id", 88}}, "81 Audio plays to the Main again");
+    passes("device.insert", {{"id", 87}, {"chain", 86}, {"ord", 0}, {"contents", image}},
+           "the instrument comes back with its listener");
+    check(inputs() == 1, "and 81 Audio hears it again");
+    passes("routing.setTrackAudioInput", {{"id", 81}}, "81 Audio clears its Audio From");
+
+    // 83 Audio is in 82 Group and plays into 84 Audio. One batch hears the
+    // group and deletes 84, which sends 83 back into the group.
+    passes("track.setParent", {{"id", 83}, {"parent", 82}}, "83 Audio moves into 82 Group");
+    passes("routing.connect", {{"id", 89}, {"srcKind", "track"}, {"src", 83}, {"dstKind", "track"}, {"dst", 84},
+                               {"kind", "main"}},
+           "83 Audio plays into 84 Audio");
+    check(inputs() == 0, "the song holds no Audio From");
+    refuses({request("routing.setTrackAudioInput", {{"id", 83}, {"source", 82}, {"tap", "post_mixer"}}),
+             request("track.delete", {{"id", 84}})},
+            "a batch cannot hear the group and then delete the track that kept 83 out of it");
+    passes("routing.setTrackAudioInput", {{"id", 83}, {"source", 82}, {"tap", "post_mixer"}},
+           "83 Audio may hear its group while it plays into 84");
 }
 }  // namespace
 
@@ -1285,6 +1415,7 @@ int runAll() {
     testAudioRoutingRefusesLoops();
     testAudioLoopsThroughOtherOps();
     testAudioLoopsThroughMoreOps();
+    testFirstAudioFromThroughCommit();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);
     return g_failures ? 1 : 0;

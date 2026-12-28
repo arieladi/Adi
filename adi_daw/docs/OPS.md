@@ -2089,35 +2089,56 @@ with a sentence and change nothing:
   into a group commits the same op.
 - `routing.connect`: a main route or send between two tracks, and a device
   key (`kind` `sidechain`) from a track.
-- `routing.disconnect`: removing a track's main route brings back its edge
-  into its group or the Main, and removing any route can let a send the plan
-  had dropped play again.
-- `routing.setEnabled`, either way: switching a main route off brings back
-  that edge, and switching a main route or a key on adds its own.
+- `routing.setEnabled` switching a main route or a key on: it adds its edge.
 - `routing.setMidiTrackOutput`.
 
-The journal then asks once more for the whole commit, whenever it holds an op
-that can move an edge: a `routing.*` op, `track.create`, `track.delete`,
-`track.setParent`, `device.insert`, `device.remove`, `device.move`,
-`chain.create`, `chain.delete`, `chain.setDrum` or `chain.setDrumSend`. So a
-deleted track whose sender would play into a group it hears, a keyed device
-moved onto a track that hears the key's source, and a batch whose steps each
-pass alone are refused with "This edit would create a feedback loop." Each op
-of a batch is still checked in turn, so the order of a batch can matter.
+Each of these is checked on the song it leaves, so the order of a batch can
+matter for them.
+
+Removing a route, or switching one off, can also close a loop: a track's main
+route gone brings back its edge into its group or the Main, and any route gone
+can let a send the plan had dropped play again. `routing.disconnect` and
+`routing.setEnabled` switching off are judged on the whole commit instead,
+since a later op of it may route the track elsewhere. The window's Audio To
+removes the old route and then connects the new one, so a grouped track that
+hears its group can still move from the Main to another track in one edit.
+Such a commit is refused with the sentence of its first removal, "This route
+would create a feedback loop."
+
+The journal asks for the whole commit whenever it holds an op that can move
+an edge: a `routing.*` op, `track.create`, `track.delete`, `track.setParent`,
+`device.insert`, `device.remove`, `device.move`, `chain.create`,
+`chain.delete`, `chain.setDrum` or `chain.setDrumSend`. So a deleted track
+whose sender would play into a group it hears, a keyed device moved onto a
+track that hears the key's source, a track or a device brought back with an
+Audio From in its rows, and a batch whose steps each pass alone are refused
+with "This edit would create a feedback loop." In a song with no Audio From
+yet, the journal asks only when the commit stored one.
+
+No other op an agent can commit adds or brings back an edge the count takes.
+`track.setKind` turns only an empty audio track into a MIDI track or back,
+both one kind of node, after its routes are cleared. `track.reorder`,
+`track.setFreeze`, `group.setFreezeScope` and `device.setEnabled` leave the
+count as it is: it takes every track in id order, frozen or not, and every key
+whatever its device does. The send tap ops change a tap, and every tap counts
+the same. `track.setInput` names an external input or Resampling, which records
+the Main's output, and the plan joins no edge for either. A paste, a duplicate and a library track are
+`track.create` with contents. Undo and Redo are not checked: each returns to a
+state the song has held.
 
 The count takes device keys and drum return sends, which the realiser joins
-before any Audio From. A key or a drum send enters the middle of a chain, so a
-track that keys a device on another track may still hear it at `pre_fx`. A
-plug-in output tap counts as the end of its track, which may refuse a route
-from a plug-in placed before the keyed device. Keys alone that go round, with
-no Audio From, are left to the realiser as before, and a song without an
-Audio From is checked as before.
+before any Audio From. A key counts as entering its whole track: the keyed
+device may be the instrument that a `pre_fx` tap follows, and the song does
+not say which devices play notes. So a track that keys a device on another
+track may not hear that track at any tap. A plug-in output tap counts as the
+end of its track. Keys alone that go round, with no Audio From, are left to
+the realiser as before, and a song without an Audio From is checked as
+before. The window offers in Audio From and Audio To only what the ops take.
 
 An edit adds a loop when it puts a track on one that was not on one before. A
 song that already holds a loop, from an older or edited file, still takes
 every edit that adds none, and the edit that clears it; a second loop
-elsewhere is refused. Undo and Redo are not checked: each returns to a state
-the song has held.
+elsewhere is refused.
 
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is

@@ -522,25 +522,32 @@ GraphPlan planGraph(const rows::Model& m) {
         //
         // The realiser joins device keys and drum return sends before any Audio
         // From route, and drops the route that would close a loop. Ops refuse
-        // to store one, so they count every edge the realiser joins first. A
-        // key or a drum send enters the middle of its track's chain, not its
-        // input, so each track is two points here: its input (i) and its
-        // output (n + i). An Audio From at pre_fx takes the source's input;
-        // every other tap is taken as its output. Without keys and drum sends
-        // this finds exactly the loops a one-point graph finds.
+        // to store one, so they count every edge the realiser joins first. Each
+        // track is one point. A key enters the keyed device, which may be the
+        // track's instrument, and an Audio From at pre_fx leaves after the last
+        // instrument (`Session::tapFor`). Whether a device plays notes is known
+        // only once it is loaded, so a key counts as entering the whole track,
+        // and every tap as leaving it. A send or a key also leaves its track
+        // whatever its tap. This may refuse a route the realiser would keep (a
+        // track that keys an effect after another track's instrument and hears
+        // that track at pre_fx), never the other way round.
         std::vector<std::pair<std::size_t, std::size_t>> inputs;
         for (const auto& [receiver, input] : plan.trackInputs) {
             const auto from = byId.find(input.sourceTrack);
             const auto to = byId.find(receiver);
-            if (from != byId.end() && to != byId.end())
-                inputs.emplace_back(input.tap == Tap::PreFx ? from->second : n + from->second, to->second);
+            if (from != byId.end() && to != byId.end()) inputs.emplace_back(from->second, to->second);
         }
-        std::vector<std::vector<std::size_t>> next(2 * n);
-        for (std::size_t i = 0; i < n; ++i) next[i].push_back(n + i);
-        for (const auto& e : plan.edges)
-            if (!e.feedback && e.from < n && e.to < n) next[n + e.from].push_back(e.keyDevice == 0 ? e.to : n + e.to);
-        for (const auto& [from, to] : midiTargets) next[n + from].push_back(to);
+
+        // A track is on a counted loop when it shares a strongly connected
+        // part with both ends of an Audio From route, or, for `cycle`, lies on
+        // a loop of the edges `cycle` counts. Keys alone that go round, with no
+        // Audio From in the loop, are left to the realiser as before.
+        std::vector<bool> looped(n, false);
         if (!inputs.empty()) {
+            std::vector<std::vector<std::size_t>> next(n);
+            for (const auto& e : plan.edges)
+                if (!e.feedback && e.from < n && e.to < n) next[e.from].push_back(e.to);
+            for (const auto& [from, to] : midiTargets) next[from].push_back(to);
             if (!deviceLayout) deviceLayout.emplace(m);
             for (const auto& chain : m.deviceChains) {
                 if (!chain.drum || !chain.drum->isReturn || !chain.parentDeviceId) continue;
@@ -550,23 +557,16 @@ GraphPlan planGraph(const rows::Model& m) {
                 for (const auto& send : chain.drumSends) {
                     const auto to = send.returnTrack ? byId.find(*send.returnTrack) : byId.end();
                     if (to != byId.end() && plan.nodes[to->second].kind == PlannedKind::Return)
-                        next[n + from->second].push_back(to->second);
+                        next[from->second].push_back(to->second);
                 }
             }
             for (const auto& [from, to] : inputs) next[from].push_back(to);
-        }
-
-        // A track is on a counted loop when its input or output shares a
-        // strongly connected part with an Audio From route, or, for `cycle`,
-        // lies on a loop of the edges `cycle` counts.
-        std::vector<bool> looped(n, false);
-        if (!inputs.empty()) {
             const auto part = stronglyConnected(next);
-            std::vector<bool> counted(2 * n, false);
+            std::vector<bool> counted(n, false);
             for (const auto& [from, to] : inputs)
                 if (part[from] == part[to]) counted[part[to]] = true;
-            for (std::size_t i = 0; i < 2 * n; ++i)
-                if (counted[part[i]]) looped[i % n] = true;
+            for (std::size_t i = 0; i < n; ++i)
+                if (counted[part[i]]) looped[i] = true;
         }
         if (plan.cycle) {
             std::vector<std::vector<std::size_t>> plain(n);

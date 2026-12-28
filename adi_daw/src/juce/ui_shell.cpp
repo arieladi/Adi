@@ -137,50 +137,6 @@ bool audioDestination(const rows::Track &track, const rows::Track &target) {
            target.kind == "group" || target.kind == "return";
 }
 
-using AudioTrackLinks = std::vector<std::vector<std::size_t>>;
-enum class AudioRouteDirection { Upstream, Downstream };
-
-AudioTrackLinks audioTrackLinks(const engine::GraphPlan &plan, const rows::Model &model, AudioRouteDirection direction) {
-    AudioTrackLinks links(plan.nodes.size());
-    const auto add = [&](std::size_t from, std::size_t to) {
-        if (direction == AudioRouteDirection::Upstream)
-            links[to].push_back(from);
-        else
-            links[from].push_back(to);
-    };
-    // Device keys end inside a chain and return self-sends close outside the graph order.
-    for (const auto &edge : plan.edges)
-        if (!edge.feedback && edge.keyDevice == 0)
-            add(edge.from, edge.to);
-    // MIDI To orders the chains too, even though it passes no audio.
-    for (const auto &track : model.tracks) {
-        if (!track.midiTrackOutput) continue;
-        const auto from = plan.indexOf(track.id), to = plan.indexOf(track.midiTrackOutput->destination);
-        if (from && to)
-            add(*from, *to);
-    }
-    // Audio From monitoring creates dependencies in the realised graph.
-    for (const auto &[receiver, input] : plan.trackInputs) {
-        const auto from = plan.indexOf(input.sourceTrack), to = plan.indexOf(receiver);
-        if (from && to)
-            add(*from, *to);
-    }
-    return links;
-}
-
-std::vector<bool> reachableAudioTracks(const AudioTrackLinks &links, std::size_t start) {
-    std::vector<bool> visited(links.size(), false);
-    std::vector<std::size_t> visit{start};
-    visited[start] = true;
-    for (std::size_t at = 0; at < visit.size(); ++at)
-        for (const auto next : links[visit[at]])
-            if (!visited[next]) {
-                visited[next] = true;
-                visit.push_back(next);
-            }
-    return visited;
-}
-
 std::int64_t defaultAudioDestination(const rows::Model &model, const rows::Track &track) {
     if (track.parentId)
         return *track.parentId;
@@ -6407,34 +6363,57 @@ std::vector<const rows::Track *> AdiRootComponent::audioOutputSources(const rows
 }
 
 std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) const {
-    const auto model = rows::readModel(submitter_.store());
+    auto model = rows::readModel(submitter_.store());
     const auto sources = audioOutputSources(model, id);
     if (sources.empty())
         return {};
     const auto plan = engine::planGraph(model);
     if (!plan.indexOf(id))
         return {};
-    // A destination feeding an eligible source would close a loop.
-    const auto upstream = audioTrackLinks(plan, model, AudioRouteDirection::Upstream);
-    std::vector<const rows::Track *> plannedTracks(plan.nodes.size());
-    for (const auto &track : model.tracks)
-        if (const auto node = plan.indexOf(track.id))
-            plannedTracks[*node] = &track;
-    std::vector<bool> wouldCycle(plan.nodes.size(), false);
-    for (const auto *source : sources) {
-        const auto start = plan.indexOf(source->id);
-        if (!start)
-            continue;
-        const auto visited = reachableAudioTracks(upstream, *start);
-        for (std::size_t node = 0; node < visited.size(); ++node)
-            if (const auto *target = plannedTracks[node]; visited[node] && target && audioDestination(*source, *target))
-                wouldCycle[node] = true;
-    }
+    // A destination is offered when moving the sources there passes what the
+    // commit asks: no cycle, and no track put on a feedback loop through an
+    // Audio From, counting device keys as the ops do.
+    std::int64_t nextRoute = 1;
+    for (const auto &route : model.routing)
+        nextRoute = std::max(nextRoute, route.id + 1);
+    const auto routing = model.routing;
+    std::vector<std::pair<rows::Track *, rows::TrackAudioOutputMode>> moved;
+    for (const auto *source : sources)
+        if (const auto track = std::ranges::find(model.tracks, source->id, &rows::Track::id); track != model.tracks.end())
+            moved.emplace_back(&*track, track->audioOutputMode);
+    std::vector<std::int64_t> targets;
+    for (const auto &target : model.tracks)
+        if (plan.indexOf(target.id) && audioDestination(*sources.front(), target))
+            targets.push_back(target.id);
     std::vector<std::int64_t> choices;
-    for (const auto &target : model.tracks) {
-        const auto index = plan.indexOf(target.id);
-        if (index && !wouldCycle[*index] && audioDestination(*sources.front(), target))
-            choices.push_back(target.id);
+    for (const auto destination : targets) {
+        const auto &target = *std::ranges::find(model.tracks, destination, &rows::Track::id);
+        auto candidate = routing;
+        for (auto &[track, mode] : moved) {
+            track->audioOutputMode = mode;
+            if (!audioDestination(*track, target))
+                continue;
+            track->audioOutputMode = rows::TrackAudioOutputMode::Normal;
+            for (auto &route : candidate)
+                if (route.enabled && route.kind == "main" && route.srcKind == "track" && route.srcId == track->id &&
+                    route.dstKind == "track")
+                    route.enabled = false;
+            if (destination != defaultAudioDestination(model, *track)) {
+                rows::Routing route;
+                route.id = nextRoute;
+                route.srcKind = "track";
+                route.srcId = track->id;
+                route.dstKind = "track";
+                route.dstId = destination;
+                route.kind = "main";
+                candidate.push_back(std::move(route));
+            }
+        }
+        std::swap(model.routing, candidate);
+        const auto after = engine::planGraph(model);
+        std::swap(model.routing, candidate);
+        if (!after.cycle && !engine::addsLoopTrack(plan.loopTracks, after))
+            choices.push_back(destination);
     }
     std::ranges::sort(choices);
     return choices;
@@ -6443,21 +6422,23 @@ std::vector<std::int64_t> AdiRootComponent::audioOutputChoices(std::int64_t id) 
 std::vector<std::int64_t> AdiRootComponent::trackAudioInputChoices(std::int64_t id) const {
     if (!hasTrackAudioInputStorage(submitter_.store()))
         return {};
-    const auto model = rows::readModel(submitter_.store());
+    auto model = rows::readModel(submitter_.store());
     const auto track = std::ranges::find(model.tracks, id, &rows::Track::id);
     if (track == model.tracks.end() || track->kind != "audio")
         return {};
     const auto plan = engine::planGraph(model);
-    const auto receiver = plan.indexOf(id);
-    if (!receiver)
+    if (!plan.indexOf(id))
         return {};
-    // A source fed by the receiver would close a loop when it monitors that source.
-    const auto downstream = reachableAudioTracks(audioTrackLinks(plan, model, AudioRouteDirection::Downstream), *receiver);
-    std::vector<std::int64_t> choices;
+    // A source the op would refuse as a feedback loop is not offered. The op
+    // counts every tap the same, so each tap the menu shows passes or none.
+    std::vector<std::int64_t> sources;
     for (const auto &source : model.tracks)
-        if (const auto index = plan.indexOf(source.id);
-            index && !downstream[*index] && supportsTrackAudioInputSource(source.kind))
-            choices.push_back(source.id);
+        if (source.id != id && plan.indexOf(source.id) && supportsTrackAudioInputSource(source.kind))
+            sources.push_back(source.id);
+    std::vector<std::int64_t> choices;
+    for (const auto source : sources)
+        if (!audioInputAddsLoop(model, plan.loopTracks, id, source))
+            choices.push_back(source);
     std::ranges::sort(choices);
     return choices;
 }

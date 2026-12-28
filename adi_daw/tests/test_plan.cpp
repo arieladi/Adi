@@ -493,10 +493,10 @@ void testCycleIsReportedBeforeAnythingIsBuilt() {
 }
 
 // 1.31: an Audio From route counts toward `cycleWithInputs`, and so do the
-// device keys and drum return sends the realiser joins before it. A key or a
-// drum send enters the middle of a chain, so a route from the keyed track's
-// input (pre_fx) closes no loop. `cycle` and a song with no Audio From are as
-// before, even when keys alone go round.
+// device keys and drum return sends the realiser joins before it. The keyed
+// device may be the instrument a pre_fx tap follows, so a key closes a loop
+// with a route from the keyed track at every tap. `cycle` and a song with no
+// Audio From are as before, even when keys alone go round.
 void testLoopsThroughAudioFrom() {
     section("1.31 -- loops through an Audio From count keys and drum sends");
     rows::Model m;
@@ -526,12 +526,19 @@ void testLoopsThroughAudioFrom() {
     m.routing = {key(10, 2, 40)};
     m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PreFx};
     p = planGraph(m);
-    check(!p.cycle && !p.cycleWithInputs && p.loopTracks.empty(),
-          "A may hear B before its effects while it keys a device on B");
+    check(!p.cycle && p.cycleWithInputs && p.loopTracks == std::vector<std::int64_t>{2, 3},
+          "A may not hear B before its effects while it keys a device on B, which may be its instrument");
     m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PostFx};
     p = planGraph(m);
     check(!p.cycle && p.cycleWithInputs && p.loopTracks == std::vector<std::int64_t>{2, 3},
-          "but not after them: A and B are on the loop");
+          "nor after them: A and B are on the loop");
+    m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PluginOutput, 40, 1};
+    check(planGraph(m).cycleWithInputs, "nor at a plug-in output");
+    m.tracks[1].audioInput.reset();
+    m.tracks[2].audioInput = rows::TrackAudioInput{2, Tap::PreFx};
+    p = planGraph(m);
+    check(!p.cycle && !p.cycleWithInputs && p.loopTracks.empty(), "B may hear A, which keys it");
+    m.tracks[2].audioInput.reset();
     m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PostMixer};
     check(planGraph(m).cycleWithInputs, "nor after the mixer");
     m.routing.clear();

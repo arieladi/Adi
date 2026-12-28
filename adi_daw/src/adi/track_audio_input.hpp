@@ -5,6 +5,7 @@
 #include "adi/store_rows.hpp"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace adi {
@@ -36,5 +37,19 @@ private:
     bool active_;
     std::vector<std::int64_t> before_;
 };
+
+/// For a commit that stored the song's first Audio From route, so that no
+/// `AudioLoopGuard` was made before it: throws `error` when a track is now on
+/// a loop through an Audio From. Such a loop cannot have been there before.
+/// A loop of the plan's own (`cycle`) is left as the ops left it.
+void refuseFirstAudioLoop(const Store&, const char* error);
+
+/// True when giving `receiver` an Audio From `source` would put a track on a
+/// feedback loop that `loopsBefore` (the song's `GraphPlan::loopTracks`) does
+/// not hold: the test `routing.setTrackAudioInput` makes. Every tap counts the
+/// same there, so a menu asks once for each source. `model` is changed for the
+/// test and given back as it was.
+[[nodiscard]] bool audioInputAddsLoop(rows::Model& model, std::span<const std::int64_t> loopsBefore,
+                                      std::int64_t receiver, std::int64_t source);
 
 } // namespace adi

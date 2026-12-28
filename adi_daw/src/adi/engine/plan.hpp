@@ -111,8 +111,10 @@ struct GraphPlan {
     /// those routes out: the realiser drops the input that would close a loop
     /// rather than refuse the plan. Ops refuse to store such a route.
     /// This count also takes device keys and drum return sends, which the
-    /// realiser joins before any Audio From route. A loop of those alone,
-    /// with no Audio From in it, is left to the realiser as before.
+    /// realiser joins before any Audio From route. A key counts as entering
+    /// its whole track, since the keyed device may be the instrument a pre_fx
+    /// tap follows. A loop of those alone, with no Audio From in it, is left
+    /// to the realiser as before.
     bool cycleWithInputs = false;
 
     /// The tracks on a loop that `cycleWithInputs` counts, in id order: those

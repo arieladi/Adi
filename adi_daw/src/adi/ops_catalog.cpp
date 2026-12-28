@@ -289,13 +289,19 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
             if (!c.replay && !(std::abs(p.at("semitones").get<double>()) <= 48.))
                 throw std::runtime_error("clip pitch must be between -48 and 48 semitones");
         }
-        // Switching a main route off brings back the track's default edge,
-        // and switching a main route or a key on adds its edge again (the
-        // plan skips every switched-off row but a send). Either can close a
-        // loop through an Audio From route (1.31), which the realiser drops.
+        // Switching a main route or a key on adds its edge again (the plan
+        // skips every switched-off row but a send), and switching a main route
+        // off brings back the track's default edge. Either can close a loop
+        // through an Audio From route (1.31), which the realiser drops. A
+        // route switched on is judged here. One switched off is judged on the
+        // whole commit, since a later op may route the track elsewhere.
         std::optional<AudioLoopGuard> loops;
-        if constexpr (std::string_view(S.op) == "routing.setEnabled")
-            if (!c.replay && storesTrackAudioInputs(c.store)) loops.emplace(c.store, true);
+        if constexpr (std::string_view(S.op) == "routing.setEnabled") {
+            if (!c.replay && storesTrackAudioInputs(c.store)) {
+                if (p.at("enabled").get<bool>()) loops.emplace(c.store, true);
+                else c.loopRefusal = "This route would create a feedback loop.";
+            }
+        }
         SQLite::Statement st(c.db, std::string("UPDATE ") + S.table + " SET " + S.col +
                                        " = ? WHERE " + S.idCol + " = ?");
         bindValue(st, 1, p.at(S.key), S.type);
@@ -1405,9 +1411,10 @@ bool routingDisconnectApply(OpContext& c, const Payload& p, std::string& err) {
             // its group or the Main, and removing any route can let a later
             // send the plan had dropped play again. Either can close a loop
             // through an Audio From route (1.31), which the realiser drops.
-            const AudioLoopGuard loops(c.store, !c.replay && storesTrackAudioInputs(c.store));
+            // The journal judges the whole commit, since a later op of it may
+            // route the track elsewhere (the window's Audio To does).
+            if (!c.replay && storesTrackAudioInputs(c.store)) c.loopRefusal = "This route would create a feedback loop.";
             detail::deleteRouting(c.db, std::span{&id, 1});
-            loops.refuseAdded("This route would create a feedback loop.");
             return true;
         }
         // Old log packets own only the row. Undo of a plain connect also

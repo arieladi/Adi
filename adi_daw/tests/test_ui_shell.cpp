@@ -41268,11 +41268,78 @@ void mixedRoutingChoices(AppCommands &commands, const std::filesystem::path &dir
               root.setTrackAudioInput(4, rows::TrackAudioInput{group, engine::Tap::PostMixer}),
           "1.31: 4 Audio plays to Main again and hears the new group");
     root.frame();
-    check(!root.moveTracks(4, {group, 0}) && root.error().find("loop") != std::string::npos && parentOf4() == 0,
+    check(!root.moveTracks(4, {group, 0}) && root.error().find("This would create a feedback loop.") != std::string::npos &&
+              parentOf4() == 0,
           "1.31: 4 Audio cannot be dragged into the group it hears, and the Status Bar says why");
     std::printf("1.31: the drag says \"%s\"\n", root.error().c_str());
     check(root.command(AppCommands::Undo) && root.moveTracks(4, {group, 0}) && parentOf4() == group,
           "1.31: with its Audio From undone it goes inside");
+}
+
+// 1.31: Audio From and Audio To offer only what the ops take, device keys
+// counted, and Audio To moves a grouped track that hears its group from the
+// Main to another track in one edit.
+void audioRoutingWindowLoops(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = openProjectWithReturns(dir / "window-loops.adi", error);
+    check(doc != nullptr, "1.31: open a song for the window's loop checks");
+    if (!doc) return;
+    // 2 to 5 are audio tracks; 4 Audio keys a device on 5 Audio.
+    doc->store().db().exec("UPDATE tracks SET kind='audio' WHERE id IN (2,3);"
+                           "INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','loop-test','Keyed');"
+                           "INSERT INTO device_chains(id,track_id) VALUES(62,5);"
+                           "INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(63,62,61,'Keyed');"
+                           "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) "
+                           "VALUES(99,'track',4,'device',63,'sidechain')");
+    doc->view().refresh(doc->store());
+    AdiRootComponent root(doc->view(), doc->ops(), doc->mailbox(), commands, doc->views(), doc->sessionState(),
+                          "window-loops");
+    root.afterEdit = [&] { doc->synchronise(); };
+    root.setSize(1440, 1100);
+    root.frame();
+    const auto offers = [](const std::vector<std::int64_t> &choices, std::int64_t id) {
+        return std::ranges::find(choices, id) != choices.end();
+    };
+    const std::string sourceLoop = "This Audio From source would create a feedback loop.";
+    check(offers(root.trackAudioInputChoices(5), 4), "1.31: Audio From offers 5 Audio the track that keys it");
+    check(!offers(root.trackAudioInputChoices(4), 5) && offers(root.trackAudioInputChoices(4), 3),
+          "1.31: Audio From does not offer 4 Audio the track it keys");
+    for (const auto tap : {engine::Tap::PreFx, engine::Tap::PostFx, engine::Tap::PostMixer})
+        check(!root.setTrackAudioInput(4, rows::TrackAudioInput{5, tap}) &&
+                  root.error().find(sourceLoop) != std::string::npos,
+              (std::string("1.31: and the op refuses it at ") + trackAudioTapLabel(tap) + ": " + root.error()).c_str());
+    // 2 Audio hears 5 Audio: 2 into 4 would go round through the key.
+    check(root.setTrackAudioInput(2, rows::TrackAudioInput{5, engine::Tap::PostFx}), "1.31: 2 Audio hears 5 Audio");
+    root.frame();
+    const auto outputs2 = root.audioOutputChoices(2);
+    check(!offers(outputs2, 4) && !offers(outputs2, 5) && offers(outputs2, 3) && offers(outputs2, 1),
+          "1.31: Audio To does not offer 2 Audio the track that keys what it hears");
+    check(!root.setTrackAudioOutput(2, 4), ("1.31: and the commit refuses it: " + root.error()).c_str());
+
+    // 3 Audio is grouped, plays to the Main and hears its group.
+    root.arrangement.geometry.selection.track = 3;
+    check(root.command(AppCommands::GroupTracks), "1.31: group 3 Audio");
+    root.frame();
+    std::int64_t group = 0;
+    for (const auto &track : root.reader().tracks())
+        if (track && track->kind == "group") group = track->id;
+    const auto mainOf3 = [&] {
+        return doc->store().db().execAndGet("SELECT coalesce(group_concat(dst_id),'') FROM routing WHERE src_id=3 AND "
+                                            "src_kind='track' AND dst_kind='track' AND kind='main' AND enabled=1")
+            .getString();
+    };
+    check(group != 0 && root.setTrackAudioOutput(3, 1) &&
+              root.setTrackAudioInput(3, rows::TrackAudioInput{group, engine::Tap::PostMixer}) && mainOf3() == "1",
+          "1.31: grouped 3 Audio plays to the Main and hears its group");
+    root.frame();
+    const auto outputs3 = root.audioOutputChoices(3);
+    check(offers(outputs3, 7) && !offers(outputs3, group), "1.31: Audio To offers B Delay and not the group it hears");
+    check(root.setTrackAudioOutput(3, 7) && mainOf3() == "7",
+          ("1.31: 3 Audio moves from the Main to B Delay in one edit: " + root.error()).c_str());
+    check(root.command(AppCommands::Undo) && mainOf3() == "1" && root.command(AppCommands::Redo) && mainOf3() == "7",
+          "1.31: Undo puts it back on the Main, and Redo moves it again");
+    check(!root.setTrackAudioOutput(3, group) && mainOf3() == "7",
+          ("1.31: it still cannot go back into the group it hears: " + root.error()).c_str());
 }
 
 void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir) {
@@ -56846,6 +56913,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--routing-choosers-only") {
         deviceOutputGrantPublication();
         mixedRoutingChoices(commands, temp.path());
+        audioRoutingWindowLoops(commands, temp.path());
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
@@ -61396,6 +61464,7 @@ int main(int argc, char **argv) {
     trace("deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
     trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
     trace("mixedRoutingChoices", [&] { mixedRoutingChoices(commands, temp.path()); });
+    trace("audioRoutingWindowLoops", [&] { audioRoutingWindowLoops(commands, temp.path()); });
     trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
     trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
     trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });

@@ -7,6 +7,7 @@
 #include "adi/store_rows.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -161,6 +162,25 @@ AudioLoopGuard::AudioLoopGuard(const Store& store, bool active) : store_(store),
 void AudioLoopGuard::refuseAdded(const char* error) const {
     if (active_ && engine::addsLoopTrack(before_, engine::planGraph(rows::readModel(store_))))
         throw std::runtime_error(error);
+}
+
+void refuseFirstAudioLoop(const Store& store, const char* error) {
+    auto model = rows::readModel(store);
+    const auto after = engine::planGraph(model);
+    if (after.loopTracks.empty()) return;
+    for (auto& track : model.tracks) track.audioInput.reset();
+    if (engine::addsLoopTrack(engine::planGraph(model).loopTracks, after)) throw std::runtime_error(error);
+}
+
+bool audioInputAddsLoop(rows::Model& model, std::span<const std::int64_t> loopsBefore, std::int64_t receiver,
+                        std::int64_t source) {
+    const auto track = std::ranges::find(model.tracks, receiver, &rows::Track::id);
+    if (track == model.tracks.end()) return false;
+    const auto kept = track->audioInput;
+    track->audioInput = rows::TrackAudioInput{source, engine::Tap::PostFx};
+    const bool adds = engine::addsLoopTrack(loopsBefore, engine::planGraph(model));
+    track->audioInput = kept;
+    return adds;
 }
 
 bool supportsTrackAudioInputSource(std::string_view kind) noexcept {

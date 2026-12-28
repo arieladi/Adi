@@ -569,11 +569,6 @@ bool movesAudioEdges(std::string_view op) {
            op == "device.insert" || op == "device.remove" || op == "device.move" || op == "chain.create" ||
            op == "chain.delete" || op == "chain.setDrum" || op == "chain.setDrumSend";
 }
-/// The requests that can store the first Audio From route of a song: the op
-/// itself, and a track restored with its rows (a paste or a library track).
-bool addsAudioInputs(const OpRequest& q) {
-    return q.opType == "routing.setTrackAudioInput" || (q.opType == "track.create" && q.payload.contains("contents"));
-}
 } // namespace
 
 CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const CommitOptions& options,
@@ -667,14 +662,16 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         // 1.31: the realiser drops an Audio From route that would close a
         // loop. The routing ops refuse one each, with their own sentence; this
         // asks once more for the whole commit, so an op that moves an edge
-        // without asking (a track deleted, a device moved, a drum send) and a
-        // batch whose steps pass alone cannot store one either.
+        // without asking (a track deleted, a device moved, a drum send, a route
+        // removed or switched off) and a batch whose steps pass alone cannot
+        // store one either. A song with no Audio From yet is asked at the end,
+        // only if the commit stored one (a track or a device restored with its
+        // rows, or the op itself).
         std::optional<AudioLoopGuard> loops;
         const auto movesEdges = [](const OpDescriptor* d) { return !d->ephemeral && movesAudioEdges(d->name); };
-        if (std::ranges::any_of(descs, movesEdges) && hasTrackAudioInputStorage(store_) &&
-            (storesTrackAudioInputs(store_) ||
-             std::ranges::any_of(reqs, [](const OpRequest& q) { return addsAudioInputs(q); })))
-            loops.emplace(store_, true);
+        const bool asksForLoops = std::ranges::any_of(descs, movesEdges) && hasTrackAudioInputStorage(store_);
+        if (asksForLoops && storesTrackAudioInputs(store_)) loops.emplace(store_, true);
+        std::string loopRefusal;
 
         const auto lastTxn = db.execAndGet("SELECT IFNULL(MAX(txn_id), 0) FROM ops").getInt64();
         if (rootSeed) {
@@ -806,6 +803,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
                 r.error = q.opType + ": " + err;
                 return r;
             }
+            if (ctx.loopRefusal && loopRefusal.empty()) loopRefusal = q.opType + ": " + ctx.loopRefusal;
 
             std::vector<std::byte> payloadBytes;
             if (i == 0 && rootSeed) {
@@ -865,7 +863,11 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
             if (!d->ephemeral) head = seq;   // the chain advances; ephemeral does not
         }
 
-        if (loops && storesTrackAudioInputs(store_)) loops->refuseAdded("This edit would create a feedback loop.");
+        if (asksForLoops && storesTrackAudioInputs(store_)) {
+            if (loopRefusal.empty()) loopRefusal = "This edit would create a feedback loop.";
+            if (loops) loops->refuseAdded(loopRefusal.c_str());
+            else refuseFirstAudioLoop(store_, loopRefusal.c_str());
+        }
 
         // The head move is in the SAME transaction as the mutations it
         // describes. Otherwise a crash between them leaves the project changed
