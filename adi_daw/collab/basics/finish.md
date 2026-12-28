@@ -2489,3 +2489,12 @@ CLAIMED SC-691, l-builder-b, 2026-12-28 · follow-up to `shownArmRenders` for th
 SC-277 · `routingChooserMenus` · planned about 35 test and 12 product lines, final tests +33 and product +9/−9. No Output, a hardware channel and an MPE zone from a reused strip all failed at e2d8e2ac7. Each now leaves both tracks and Undo untouched. Warnings as errors, 6 validators, 394 core suites, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. The optional external loudness test skipped.
 
 For win: codex/sc277-midi-route-menu at cac1cd8d0 is ready
+
+## Instrument and rack checks · checker · 28 December 2026
+
+SC-287: already on main, test `browserDevices` for a known instrument.
+NEEDS A LIVE READING: SC-287: double-click a saved instrument preset with no track selected, then with an audio track selected. Does each create a MIDI track? Compare dragging the same preset to empty space and onto the audio lane.
+SC-295: already on main, test `drumEditor` for occupied pads and the note ruler. Ordinary use awaits the staged format.
+SC-303: already on main, test `rackMixer` for chain strips, folds and controls. Ordinary chain levels await the staged format.
+
+CLAIMED SC-309, checker, 2026-12-28 · follow-up on changing the overview during a pad drag. Keep the original source note when moving a bank or a row. Check the platform modifier in Live 12 chapter 24. Plan about 30 test lines in `drumEditor` and 12 product lines. No change to the mapping rules or format.
