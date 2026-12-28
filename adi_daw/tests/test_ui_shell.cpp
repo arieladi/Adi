@@ -21702,6 +21702,41 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         check(divisionsAre({"1/16", "1/8", "Grid"}), "SC-243: Shaper divisions");
         if (!tools) return;
         ed.select({1});
+        {
+            const auto plot = tools->graph();
+            const auto left = plot.getTopLeft().toFloat();
+            const auto bottom = plot.getBottomLeft().toFloat();
+            const auto mid = plot.getCentre().toFloat();
+            const auto &shape = commands.velocityShaper;
+            const auto original = shape;
+            tools->mouseDown(pressAt(*tools, left));
+            tools->mouseUp(dragAt(*tools, left, bottom));
+            check(shape.points.front().time == 0. && shape.points.front().value == 0. &&
+                      tools->image() && note(1).velocity == shape.low && note(2).velocity == 100 &&
+                      head() == before,
+                  "SC-243: a quick endpoint release previews the low velocity on the selected note only");
+            tools->mouseDown(pressAt(*tools, bottom));
+            tools->mouseDrag(dragAt(*tools, bottom, left));
+            tools->mouseUp(dragAt(*tools, bottom, bottom));
+            check(shape.points.front().value == 0. && note(1).velocity == shape.low && head() == before,
+                  "SC-243: returning to the pressed endpoint discards the intermediate velocity");
+            const auto release = juce::Point<int>{plot.getX() + 3 * plot.getWidth() / 4, plot.getY()};
+            tools->mouseDown(pressAt(*tools, mid));
+            tools->mouseDrag(dragAt(*tools, mid, mid.translated(8.f, 6.f)));
+            tools->mouseUp(dragAt(*tools, mid, release.toFloat()));
+            const auto &knot = shape.points.at(3);
+            check(shape.points.size() == original.points.size() &&
+                      knot.time == static_cast<double>(release.x - plot.getX()) / plot.getWidth() &&
+                      knot.value == 1. && shape.points.back() == original.points.back(),
+                  "SC-243: the interior Shaper point follows both coordinates through release");
+            const auto released = shape;
+            tools->mouseUp(pressAt(*tools, bottom));
+            check(shape == released, "SC-243: a second release cannot move a finished Shaper point");
+            tools->cancel();
+            tools->reset.onClick();
+            check(shape == original && !tools->image() && note(1).velocity == 100 && head() == before,
+                  "SC-243: cancelling the preview and resetting leaves the original notes and history");
+        }
         check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
         root.frame();
         const auto renamed = head();
