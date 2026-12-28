@@ -31442,6 +31442,28 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
         check(root.command(AppCommands::Undo), "undo the curve");
         root.frame();
     }
+    if (const auto diamond = canvas.fadeHandlePoint(curve)) {
+        // SC-203: releasing an Arrangement fade curve drag beyond the last move commits the release tension.
+        const auto mid = diamond->translated(0.f, -14.f);
+        const auto further = diamond->translated(0.f, -48.f);
+        canvas.mouseDown(pressAt(canvas, *diamond));
+        canvas.mouseDrag(dragAt(canvas, *diamond, mid));
+        canvas.mouseUp(dragAt(canvas, *diamond, mid));
+        root.frame();
+        const auto midTension = clips()[0]->fadeInTension;
+        check(midTension.has_value() && root.command(AppCommands::Undo), "undo stationary fade curve drag");
+        root.frame();
+        canvas.mouseDown(pressAt(canvas, *diamond));
+        canvas.mouseDrag(dragAt(canvas, *diamond, mid));
+        canvas.mouseUp(dragAt(canvas, *diamond, further));
+        root.frame();
+        check(clips()[0]->fadeInTension.has_value() && midTension.has_value() &&
+                  std::abs(*clips()[0]->fadeInTension - *midTension) > .2 &&
+                  document->ops().nextUndo() && document->ops().nextUndo()->label == "Change Fade Curve",
+              "SC-203: releasing an Arrangement fade curve drag beyond the last move commits the release tension");
+        check(root.command(AppCommands::Undo), "undo fade curve release drag");
+        root.frame();
+    }
     // The chosen fade-in square and Delete: the fade goes.
     canvas.mouseDown(pressAt(canvas, *canvas.fadeHandlePoint(Handle{first, 4, true, false})));
     canvas.mouseUp(pressAt(canvas, *canvas.fadeHandlePoint(Handle{first, 4, true, false})));
@@ -34152,6 +34174,36 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         editor->mouseUp(dragAt(*editor, bendFrom, {bendFrom.x, bendFrom.y - 40.f}));
         check(editor->shape().size() == 4 && editor->shape()[1].tension != 0. && editor->lineY(bendFrom.x) < bendFrom.y - 2.f,
               "Alt and a drag up bends the stretch between two points up");
+        {
+            // SC-203: releasing a Fade Editor point drag or Alt-bend beyond the last move applies the release position,
+            // while releasing a dragged point back at the press point restores it.
+            const auto beforePt = editor->shape();
+            const auto grip = editor->pointOnScreen(beforePt[1]);
+            const juce::Point<float> mid{grip.x - 20.f, grip.y + 18.f};
+            const juce::Point<float> further{grip.x - 50.f, grip.y + 42.f};
+            editor->mouseDown(pressAt(*editor, grip, left));
+            editor->mouseDrag(dragAt(*editor, grip, mid, left));
+            const auto atMid = editor->shape()[1];
+            editor->mouseUp(dragAt(*editor, grip, further));
+            check(editor->shape()[1].position < atMid.position - .015 && editor->shape()[1].gain < atMid.gain - .04,
+                  "SC-203: releasing a Fade Editor point drag beyond the last move updates the curve");
+            const auto beforeReturn = editor->shape();
+            const auto gripBack = editor->pointOnScreen(beforeReturn[1]);
+            editor->mouseDown(pressAt(*editor, gripBack, left));
+            editor->mouseDrag(dragAt(*editor, gripBack, {gripBack.x + 35.f, gripBack.y - 28.f}, left));
+            editor->mouseUp(dragAt(*editor, gripBack, gripBack));
+            check(editor->shape() == beforeReturn,
+                  "SC-203: releasing a dragged Fade Editor point back at the press point restores it");
+            const auto segFrom = at(.62f);
+            const juce::Point<float> bendMid{segFrom.x, segFrom.y + 16.f};
+            const juce::Point<float> bendFar{segFrom.x, segFrom.y + 52.f};
+            editor->mouseDown(pressAt(*editor, segFrom, alt));
+            editor->mouseDrag(dragAt(*editor, segFrom, bendMid, alt));
+            const double midTension = editor->shape()[1].tension;
+            editor->mouseUp(dragAt(*editor, segFrom, bendFar));
+            check(std::abs(editor->shape()[1].tension - midTension) > .2,
+                  "SC-203: releasing an Alt-drag bend beyond the last move updates the curve tension");
+        }
         editor->mouseDown(pressAt(*editor, editor->tileArea(2).getCentre(), left));
         check(editor->shape() == FadeEditorPanel::preset(2), "a shape tile starts the curve again from it");
         check(head() == start, "nothing is written while the editor is open");
@@ -34490,6 +34542,18 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                                       return again && (*again)[1] == FadeEditorPanel::preset(4);
                                   }),
                   "a new fade out takes the curve new fades start from, one step of Undo");
+            // SC-203: releasing a clip fade handle (peak or curve) beyond the last drag commits the release position.
+            const auto atSixty = fadeHandles(*current(), false).peakTicks;
+            check(root.command(AppCommands::Undo), "undo fade out before release-beyond-drag check");
+            root.frame();
+            const juce::Point<float> inwardFar{outHandle->x - 110.f, outHandle->y};
+            canvas.mouseDown(pressAt(canvas, *outHandle, left));
+            canvas.mouseDrag(dragAt(canvas, *outHandle, inward, left));
+            canvas.mouseUp(dragAt(canvas, *outHandle, inwardFar));
+            root.frame();
+            check(fadeHandles(*current(), false).peakTicks > atSixty + textproj::kPPQ / 16 &&
+                      root.undoTitle(false) == "Undo Change Fade",
+                  "SC-203: releasing an Arrangement fade peak drag beyond the last move commits the release length");
         }
         // Every other way of making a fade where there was none takes it too: the clip menu's Fade In (5 ms)
         // and the fade editor's own Done.
@@ -35692,6 +35756,23 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
                   editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && editor->crossfadeCut() == 3 * q / 2,
               "a drag across the picture slides the cut; Escape puts it back");
         editor->mouseUp(dragAt(*editor, grab, slid));
+        {
+            // SC-196: releasing a crossfade cut slide beyond the last drag updates the cut,
+            // and releasing back at the press point puts it back.
+            const juce::Point<float> slidFar{grab.x + area.getWidth() * .22f, grab.y};
+            editor->mouseDown(pressAt(*editor, grab, left));
+            editor->mouseDrag(dragAt(*editor, grab, slid, left));
+            const auto cutMid = editor->crossfadeCut();
+            editor->mouseUp(dragAt(*editor, grab, slidFar));
+            check(editor->crossfadeCut() > cutMid + q / 20,
+                  "SC-196: releasing a crossfade cut slide beyond the last move updates the cut");
+            const auto cutAfterFar = editor->crossfadeCut();
+            editor->mouseDown(pressAt(*editor, grab, left));
+            editor->mouseDrag(dragAt(*editor, grab, slid, left));
+            editor->mouseUp(dragAt(*editor, grab, grab));
+            check(editor->crossfadeCut() == cutAfterFar,
+                  "SC-196: releasing a slide back at its press point restores its pre-drag cut");
+        }
         const juce::Point<float> farther{grab.x + area.getWidth() * .9f, grab.y};
         editor->mouseDown(pressAt(*editor, grab, left));
         editor->mouseDrag(dragAt(*editor, grab, farther, left));
@@ -56565,6 +56646,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--take-time-edits-only") {
         takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
         std::printf("%d checks, %d failures (time edits during a take)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--fade-release-only") {
+        clipFades(commands, settings, temp.path());
+        clipVolumeCurveVisibility(commands, temp.path());
+        fadeEditorCrossfades(commands, temp.path());
+        std::printf("%d checks, %d failures (fade release)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-crop-only") {
