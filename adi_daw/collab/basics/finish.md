@@ -2522,3 +2522,10 @@ CLAIMED SC-82, inspector, 2026-12-28 · follow-up on Shift at its fixed finer st
 SC-309 · `drumEditor` · planned about 30 test and 12 product lines, final tests +44/−15 and product +11/−8. Two failures at 2beafe65a. The pressed note now moves to the visible target after scrolling, one Undo restores it, and a press on an empty pad cannot pick up another drum. Arrow and overview scrolling use Alt on Windows and Command on Mac for single rows. Tested on Windows only. No change to format or layering rules. Warnings as errors, 6 validators, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. Of 395 core suites, 392 passed first time and the optional external loudness test skipped. `adi_library_tests` timed out and `adi_library_analysis_worker_tests` missed callback starts. Both passed together on retry at the same commit.
 
 For win: codex/sc309-drum-pad-scroll at b0af3fbc0 is ready
+
+## Save while editing Info Text · checker · 28 December 2026
+
+SC-323: already on main, test `pluginWindows` for editor focus and shortcut handling. The remaining two real window checks are outside off-screen work.
+SC-361: already on main, test `timeRulerMenu`. The six choices await the staged format.
+
+CLAIMED SC-367, checker, 2026-12-28 · follow-up on saving a Set before Info Text loses focus. Check the visible draft reaches the file command, a failed write blocks that command without losing the draft and retry adds one Undo step. Plan about 30 test lines in `objectInfoText` and 16 product lines. Existing staged format only.
