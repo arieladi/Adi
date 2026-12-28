@@ -2581,3 +2581,11 @@ CLAIMED SC-240, repairs, 2026-12-28 · Separate follow-up to groovePoolControls.
 SC-367 · `objectInfoText` · planned about 30 test and 16 product lines, final tests +32 and product +15/−8. Three failures at 90ac7401f. Save and snapshot now see the visible draft. A rejected edit keeps the draft open and blocks saving. After retry one Undo restores the old text. No format change. Warnings as errors, 6 validators, 394 core suites, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. `adi_library_tests` timed out at 123.61 s in the full run and passed alone at the same commit. The optional external loudness test skipped.
 
 For win: codex/sc367-save-info-text at 383db72b3 is ready
+
+## Arrangement automation bend release · checker · 28 December 2026
+
+SC-543: already on main, tests `performanceEnvelopes` and `tempoEnvelope` for captured clip automation. The Session window is separate work.
+SC-547: already on main, test `songTempoEnvelope` for the tempo map. DF-W83 has a separate ready branch.
+SC-629: already on main, test `routingChooserMenus` for Main and Cue pairs and mono outputs in the staged format.
+
+CLAIMED SC-347, checker, 2026-12-28 · follow-up to `automationCurveGestures`. An Alt or Option drag should commit the bend at release even when the last preview was elsewhere, and returning to the starting height should leave the curve and Undo alone. Plan about 20 test lines and 9 product lines. No new controls or storage.
