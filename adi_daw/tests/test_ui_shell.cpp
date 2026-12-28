@@ -818,6 +818,25 @@ void sharedValueSlider(const std::filesystem::path &dir) {
     check(slider.keyPressed(juce::KeyPress(juce::KeyPress::downKey, shift, 0)) && at(71.9) && messages == "bve",
           "Shift+Down steps by a tenth inside one edit");
 
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary | shift));
+    slider.mouseUp(dragAt(slider, press, press.translated(20.f, 0.f), primary | shift));
+    check(at(51.) && messages == "bve", "SC-82: a quick Shift drag applies the release distance once");
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary));
+    drag(20.f);
+    slider.mouseUp(dragAt(slider, press, press.translated(40.f, 0.f), primary | shift));
+    check(at(61.) && messages == "bvve", "SC-82: Shift on release scales only the final movement");
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary));
+    drag(20.f);
+    slider.mouseUp(dragAt(slider, press, press, primary));
+    check(at(50.) && messages == "bvve", "SC-82: dragging back to the press on release restores the value");
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary));
+    slider.mouseUp(dragAt(slider, press, press.translated(1.f, 0.f), primary, 500));
+    check(at(50.) && messages.empty(), "SC-82: a one-pixel slip on release stays a click");
+
     const auto resetThenCheck = [&](const auto &reset, const char *label) {
         set(70.);
         reset();
@@ -45360,15 +45379,15 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         }
         sel.track = sel.toTrack = 0;
         root.frame();
-        const auto dragFader = [&](int modifiers) {
+        const auto dragFader = [&](int modifiers, float preview = -25.f) {
             auto &box = three->volume;
             const auto centre = box.getLocalBounds().getCentre().toFloat();
             const juce::ModifierKeys buttons(juce::ModifierKeys::leftButtonModifier | modifiers);
             juce::ModifierKeys::currentModifiers = buttons;
             box.mouseDown(pressAt(box, centre, buttons));
-            box.mouseDrag(dragAt(box, centre, centre.translated(0, -25), buttons));
+            box.mouseDrag(dragAt(box, centre, centre.translated(0, preview), buttons));
             letGo();
-            box.mouseUp(pressAt(box, centre));
+            box.mouseUp(dragAt(box, centre, centre.translated(0, -25), buttons));
             root.frame();
             return volumeOf(4);
         };
@@ -45379,6 +45398,11 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         const double fine = dragFader(juce::ModifierKeys::shiftModifier) - start;
         check(plain > 0 && fine > 0 && fine < plain, "SC-82: Shift makes an equal fader drag finer");
+        check(root.command(AppCommands::Undo) && volumeOf(4) == start, "SC-82: Undo restores the fader after a fine drag");
+        root.frame();
+        const double quick = dragFader(juce::ModifierKeys::shiftModifier, -10.f) - start;
+        check(std::abs(quick - fine) < 1e-9 && document->ops().nextUndo() && document->ops().nextUndo()->opCount == 1,
+              "SC-82: a fine fader drag writes the same level once when the last movement arrives on release");
     }
     // Without the live gesture, the release commits as before.
     root.beginMixerDrag = nullptr;
