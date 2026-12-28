@@ -812,6 +812,7 @@ struct DevicePanelView::EqPreview {
         std::uint64_t instance;
         NodeAxis axis;
         juce::Point<float> start;
+        juce::Point<float> lastPoint;
         juce::Rectangle<float> graph;
         juce::Point<float> origin, current; // Hz and dB, respectively
         std::optional<engine::ParameterPair> pair;
@@ -1195,7 +1196,7 @@ bool DevicePanelView::pressEqGraph(juce::Point<float> point) {
         const auto mapped = device::mixEqNodeValue(band, axis, axis == NodeAxis::Frequency ? origin.x : origin.y);
         if (!mapped || !editFunctionParameter(mapped->id, engine::ParamEventKind::Begin, mapped->value.normalized) ||
             !safe || !editingBegan_) return false;
-        eqPreview_->edit.emplace(EqPreview::Edit{band, presentedInstance(), axis, point, graph, origin, origin, {}});
+        eqPreview_->edit.emplace(EqPreview::Edit{band, presentedInstance(), axis, point, point, graph, origin, origin, {}});
         repaint(graph.toNearestInt());
         return true;
     };
@@ -1228,7 +1229,7 @@ bool DevicePanelView::pressEqGraph(juce::Point<float> point) {
     engine::ParameterPair pair{{{frequency->id, frequency->value.normalized}, {gain->id, gain->value.normalized}}};
     const auto instance = presentedInstance();
     if (!parameterPairGesture(pair, engine::ParameterPairEvent::Begin) || !safe) return false;
-    eqPreview_->edit.emplace(EqPreview::Edit{bandIndex, instance, NodeAxis::Frequency, point, graph, origin, origin, std::move(pair)});
+    eqPreview_->edit.emplace(EqPreview::Edit{bandIndex, instance, NodeAxis::Frequency, point, point, graph, origin, origin, std::move(pair)});
     return true;
 }
 bool DevicePanelView::dragEqHandle(juce::Point<float> point) {
@@ -1263,6 +1264,7 @@ bool DevicePanelView::dragEqHandle(juce::Point<float> point) {
         finishEqEdit(true);
         return false;
     }
+    eqPreview_->edit->lastPoint = point;
     eqPreview_->edit->current = {frequency, gain};
     eqPreview_->edit->pair = std::move(pair);
     repaint(e.graph.toNearestInt());
@@ -2943,10 +2945,15 @@ void DevicePanelView::mouseExit(const juce::MouseEvent &) {
 void DevicePanelView::mouseUp(const juce::MouseEvent &event) {
     if (event.eventComponent == &enabled) return;
     const SafePointer<DevicePanelView> safe(this);
-    endBuiltinGraph();
+    releaseBuiltinGraph(event.position);
     if (!safe) return;
     if (std::exchange(selectOnRelease_, false) && !startedDeviceDrag_ && !pressMoved_ && !movedPastSlop(event))
         strip.selectTitle(*this, false);
+    if (!safe) return;
+    if (eqPreview_ && eqPreview_->edit && event.position != eqPreview_->edit->lastPoint) {
+        dragEqHandle(event.position);
+        if (!safe) return;
+    }
     releaseEqHandle();
 }
 void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
