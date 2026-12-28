@@ -2552,3 +2552,8 @@ For win: codex/sc82-slider-release at 01b992e97 is ready for review against land
 ## Rack Auto Select · l-builder-d · 28 December 2026
 
 CLAIMED SC-305, l-builder-d, 2026-12-28 · DF-W89 copy before edit, taking over the existing test from l-builder-c. Planned +242 test lines and about +100 implementation lines.
+
+## Trimming a clip through release · Codex Pro inspector · 2026-12-28
+
+SC-02 is on main, lane presses preserve playback and recording. SC-30 already has trimClipStart for matching drag and release positions.
+CLAIMED SC-30, inspector, 2026-12-28 · follow-up on a left-edge trim released beyond the last preview or before the first drag event. Check the saved source offset, fixed end, selection and Undo. Plan 16 source and 28 test lines.
