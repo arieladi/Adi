@@ -4,6 +4,12 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-28 — Review #8/14 (landing 34): `codex/sc309-drum-pad-scroll` at `b0af3fbc0` — LAND
+
+Checked full diff against origin/main (ui_drum_pads.hpp, test_ui_shell.cpp). Pad::dragKey captures the pressed occupied note (or -1 for empty pads) so bank scrolling during a drag cannot lose the source pad or turn an empty-pad drag into a move; mouseUp clears dragKey/moving via std::exchange and swaps/layers from->to cleanly; keyPressed and overview mouseDrag share padModifierDown. No findings.
+
+---
+
 ## 2026-12-28 — Review #7/14 (landing 34): `codex/sc243-division-reset` at `9f9e0b39a` — LAND
 
 Checked full diff against origin/main (ui_midi_tools.{hpp,cpp}, test_ui_shell.cpp). Shared resetKey() handles plain Delete/Backspace; low/high become focusable Parameter controls with resetValue 1 and 127 (respecting low<=high invariant); MidiToolPanel::keyPressed resets focused division chooser to ID 17 (1/16, since ID 1 is Grid) synchronously and consumes the key so it never reaches clip deletion. No findings.
