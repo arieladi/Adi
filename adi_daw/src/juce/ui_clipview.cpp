@@ -5661,8 +5661,6 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
         for (const auto &c : track->clips)
             if (c->id == clip_)
                 node_ = c.get();
-    if (audio())
-        gainText_ = clipGainText(details_->gainDb);
     if (!details_->notesProblem.empty())
         problem_ = "This clip's notes cannot be shown: " + details_->notesProblem;
     else if (!details_->propertiesProblem.empty())
@@ -5699,6 +5697,12 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
                         break;
                     }
         others_.push_back(std::move(layer));
+    }
+    if (audio()) {
+        const bool sameGain = std::all_of(others_.begin(), others_.end(), [this](const ClipLayer &layer) {
+            return std::abs(layer.details.gainDb - details_->gainDb) < 1e-6;
+        });
+        gainText_ = sameGain ? clipGainText(details_->gainDb) : juce::String("*");
     }
     refreshGrooveChooser();
 }
@@ -6075,7 +6079,14 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     }
     out.position = positionText(d.loopStartTicks, clipMeters_, beatOrigin());
     out.length = lengthText(loopLengthOf(d), meter_);
-    out.signature = juce::String(meter_.numerator) + " / " + juce::String(meter_.denominator);
+    const bool sameSignature = std::all_of(others_.begin(), others_.end(), [this](const ClipLayer &layer) {
+        if (layer.details.signature.local)
+            return layer.details.signature.numerator == static_cast<std::int64_t>(meter_.numerator) &&
+                   layer.details.signature.denominator == static_cast<std::int64_t>(meter_.denominator);
+        const auto &song = meterAt(layer.details.posTicks.value_or(0), root.reader().meters());
+        return song.numerator == meter_.numerator && song.denominator == meter_.denominator;
+    });
+    out.signature = sameSignature ? juce::String(meter_.numerator) + " / " + juce::String(meter_.denominator) : juce::String("*");
     out.scaleRoot = sameRoot ? juce::String(scaleRootName(static_cast<int>(shownScale.root))) : juce::String("*");
     const auto *known = findScale(shownScale.id);
     const auto scaleName = juce::String(shownScale.id);
@@ -6937,7 +6948,9 @@ bool ClipViewPanel::fieldEnabled(Field field) const noexcept {
     if (field == Field::WarpValue || field == Field::WarpFlux)
         return warpControl(field).has_value();
     if (field == Field::Pitch || field == Field::Detune)
-        return details_ && details_->pitchEnabled;
+        return details_ && details_->pitchEnabled &&
+               std::all_of(others_.begin(), others_.end(),
+                           [](const ClipLayer &layer) { return layer.details.pitchEnabled; });
     return (field != Field::Position && field != Field::Length) || loopAvailable();
 }
 bool ClipViewPanel::unwarpedTimeField(Field field) const noexcept {
@@ -7002,43 +7015,54 @@ bool ClipViewPanel::setField(Field field, std::int64_t ticks) {
         return false;
     }
 }
-bool ClipViewPanel::setGain(double db) {
+namespace {
+int clipPitchCents(const engine::ClipDetails &clip) noexcept {
+    const auto pitch = clip.transposeSemis.value_or(0.);
+    return std::isfinite(pitch) ? static_cast<int>(std::lround(100. * std::clamp(pitch, -48., 48.))) : 0;
+}
+int clipPitchPart(const engine::ClipDetails &clip, ClipViewPanel::Field field, int deltaCents = 0) noexcept {
+    const int cents = std::clamp(clipPitchCents(clip) + deltaCents, -kPitchLimitCents, kPitchLimitCents);
+    const int semis = (cents + (cents < 0 ? -50 : 50)) / 100;
+    return field == ClipViewPanel::Field::Pitch ? semis : cents - semis * 100;
+}
+} // namespace
+bool ClipViewPanel::setGain(double db, bool relative) {
     if (!audio())
         return false;
     repaint(fieldBox(Field::Gain));
-    db = std::clamp(db, -kClipGainLimitDb, kClipGainLimitDb);
-    if (std::abs(db - details_->gainDb) < 1e-6)
-        return true;
-    if (!root.submitEdit("clip.setGain", {{"id", clip_}, {"gain", db}}, "Set Clip Gain"))
-        return false;
-    reread();
-    return true;
+    return commitForAll([db, relative](const engine::ClipDetails &clip) {
+        const double target = std::clamp(relative ? clip.gainDb + db : db, -kClipGainLimitDb, kClipGainLimitDb);
+        TrackEdit edit;
+        if (std::abs(target - clip.gainDb) >= 1e-6)
+            edit.ops.push_back(track_edits_detail::op("clip.setGain", {{"id", clip.id}, {"gain", target}}, "Set Clip Gain"));
+        return edit;
+    });
 }
 int ClipViewPanel::pitchPart(Field field, bool preview) const noexcept {
-    const auto pitch = details_->transposeSemis.value_or(0.);
-    int cents = std::isfinite(pitch) ? static_cast<int>(std::lround(100. * std::clamp(pitch, -48., 48.))) : 0;
-    if (preview && dragged_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune))
-        cents = std::clamp(cents + std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
-                                      (pressed_ == Field::Pitch ? 100 : 1), -kPitchLimitCents, kPitchLimitCents);
-    const int semis = (cents + (cents < 0 ? -50 : 50)) / 100;
-    return field == Field::Pitch ? semis : cents - semis * 100;
+    const int delta = preview && dragged_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune)
+                          ? std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
+                                (pressed_ == Field::Pitch ? 100 : 1)
+                          : 0;
+    return clipPitchPart(*details_, field, delta);
 }
 bool ClipViewPanel::setPitch(Field field, int value, bool relative) {
     if (!fieldEnabled(field))
         return false;
-    const int semis = pitchPart(Field::Pitch), cents = pitchPart(Field::Detune);
-    const int current = semis * 100 + cents;
     const int fieldValue = std::clamp(value, -kPitchLimitCents, kPitchLimitCents);
-    const auto next = relative ? current + fieldValue * (field == Field::Pitch ? 100 : 1)
-                    : field == Field::Pitch ? fieldValue * 100 + cents : semis * 100 + fieldValue;
-    const double pitch = std::clamp(next, -kPitchLimitCents, kPitchLimitCents) / 100.;
     repaint();
-    if (pitch == details_->transposeSemis)
-        return true;
-    if (!root.submitEdit("audioClip.setTranspose", {{"id", clip_}, {"semitones", pitch}}, "Set Clip Pitch"))
-        return false;
-    reread();
-    return true;
+    return commitForAll([field, fieldValue, relative](const engine::ClipDetails &clip) {
+        const int current = clipPitchCents(clip);
+        const int semis = (current + (current < 0 ? -50 : 50)) / 100;
+        const int cents = current - semis * 100;
+        const int next = relative ? current + fieldValue * (field == Field::Pitch ? 100 : 1)
+                                  : field == Field::Pitch ? fieldValue * 100 + cents : semis * 100 + fieldValue;
+        const double pitch = std::clamp(next, -kPitchLimitCents, kPitchLimitCents) / 100.;
+        TrackEdit edit;
+        if (!clip.transposeSemis || std::abs(pitch - *clip.transposeSemis) >= 1e-6)
+            edit.ops.push_back(
+                track_edits_detail::op("audioClip.setTranspose", {{"id", clip.id}, {"semitones", pitch}}, "Set Clip Pitch"));
+        return edit;
+    });
 }
 double ClipViewPanel::draggedGain() const noexcept {
     return std::clamp(details_->gainDb + dragAmount_, -kClipGainLimitDb, kClipGainLimitDb);
@@ -7136,8 +7160,6 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
             root.say("Type a time signature as 3/4.");
             return false;
         }
-        if (audio())
-            return commit(setClipSignature(*details_, signature->first, signature->second));
         return commitForAll([&](const engine::ClipDetails &clip) { return setClipSignature(clip, signature->first, signature->second); });
     }
     if (field == Field::Length) {
@@ -7753,7 +7775,7 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
         repaint();
         numberChanged(field, false);
     } else if (field == Field::Gain) {
-        setGain(details_->gainDb + amount);
+        setGain(amount, true);
     } else if (field == Field::SourceTempo) {
         const auto bpm = sample.sourceBpm();
         const auto *tempo = root.reader().tempo();
@@ -7767,10 +7789,7 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
         stretch(std::clamp(100 + 5 * steps, 10, 1000));
     } else if (field == Field::Signature) {
         const auto signature = adjustedSignature(part, steps);
-        if (audio())
-            commit(setClipSignature(*details_, signature.first, signature.second));
-        else
-            commitForAll([&](const engine::ClipDetails &clip) { return setClipSignature(clip, signature.first, signature.second); });
+        commitForAll([&](const engine::ClipDetails &clip) { return setClipSignature(clip, signature.first, signature.second); });
     } else {
         setField(field, adjustedTicks(field, part, steps));
     }
@@ -7830,7 +7849,7 @@ bool ClipViewPanel::resetField(Field field) {
                 edit.ops.push_back(track_edits_detail::op("clip.setTimeSignature", {{"id", clip.id}}, "Change Clip Time Signature"));
             return edit;
         };
-        return audio() ? commit(inherit(*details_)) : commitForAll(inherit);
+        return commitForAll(inherit);
     }
     case Field::SourceTempo: {
         const auto *tempo = root.reader().tempo();
@@ -7973,20 +7992,39 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     field(Field::Signature, "Signature", r.signature);
     if (const auto gain = fieldBox(Field::Gain); !gain.isEmpty()) {
         const bool dragging = pressed_ == Field::Gain && dragged_;
-        field(Field::Gain, kGainLabel, dragging ? draggedGainText_ : gainText_);
+        const double delta = dragging ? dragAmount_ : 0.;
+        double lowDb = std::clamp(d.gainDb + delta, -kClipGainLimitDb, kClipGainLimitDb);
+        double highDb = lowDb;
+        for (const auto &layer : others_) {
+            const double moved = std::clamp(layer.details.gainDb + delta, -kClipGainLimitDb, kClipGainLimitDb);
+            lowDb = std::min(lowDb, moved);
+            highDb = std::max(highDb, moved);
+        }
+        const bool mixed = highDb - lowDb >= 1e-6;
+        field(Field::Gain, kGainLabel, mixed ? juce::String("*") : dragging ? draggedGainText_ : gainText_);
         const auto scale = gain.toFloat().reduced(3.f, 1.f);
         const auto centre = scale.getCentreX();
-        const double db = dragging ? draggedGain() : d.gainDb;
-        const auto amount = static_cast<float>(std::clamp(db / kClipGainLimitDb, -1., 1.));
-        const auto handle = centre + scale.getWidth() * .5f * amount;
+        const auto xOf = [&](double db) {
+            return centre + scale.getWidth() * .5f * static_cast<float>(std::clamp(db / kClipGainLimitDb, -1., 1.));
+        };
+        const float barLeft = mixed ? xOf(lowDb) : std::min(centre, xOf(lowDb));
+        const float barRight = mixed ? xOf(highDb) : std::max(centre, xOf(lowDb));
         g.setColour(look::accent);
-        g.fillRect(std::min(centre, handle), scale.getBottom() - 2.f, std::abs(handle - centre), 2.f);
+        g.fillRect(barLeft, scale.getBottom() - 2.f, mixed ? std::max(1.f, barRight - barLeft) : barRight - barLeft, 2.f);
         g.setColour(look::textDim);
         g.fillRect(centre - .5f, scale.getBottom() - 2.f, 1.f, 2.f);
     }
     if (audio()) {
         const auto readPitch = [&](Field which, const char *unit) {
-            return juce::String(pitchPart(which, true)) + unit;
+            const int delta = dragged_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune)
+                                  ? std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
+                                        (pressed_ == Field::Pitch ? 100 : 1)
+                                  : 0;
+            const int primary = clipPitchPart(d, which, delta);
+            const bool same = std::all_of(others_.begin(), others_.end(), [&](const ClipLayer &layer) {
+                return clipPitchPart(layer.details, which, delta) == primary;
+            });
+            return same ? juce::String(primary) + unit : juce::String("*");
         };
         if (getHeight() < 180) {
             for (const auto which : {Field::Pitch, Field::Detune}) {

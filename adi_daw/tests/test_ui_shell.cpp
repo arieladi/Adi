@@ -26017,6 +26017,114 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(!panel.toggleLoop() && audioCount("SELECT COUNT(*) FROM clips WHERE id IN (13,14) AND loop_enabled=0"),
           "Loop is unavailable when a selected audio clip has Warp off");
 
+    // SC-208: Gain, Pitch, Detune and Time Signature act on every selected audio clip in one Undo step.
+    {
+        using Field = ClipViewPanel::Field;
+        const auto gainOf = [&](int id) {
+            return db.execAndGet("SELECT gain_db FROM clips WHERE id=" + std::to_string(id)).getDouble();
+        };
+        const auto pitchOf = [&](int id) {
+            return db.execAndGet("SELECT transpose_semis FROM audio_clips WHERE clip_id=" + std::to_string(id)).getDouble();
+        };
+        const auto sigOf = [&](int id) {
+            const auto res = engine::readClipDetails(*store, id, false);
+            if (!res.clip || !res.clip->signature.local)
+                return std::string("song");
+            return std::to_string(res.clip->signature.numerator) + "/" + std::to_string(res.clip->signature.denominator);
+        };
+        const auto dragUp = [&](juce::Point<float> at) {
+            const auto to = at.translated(0.f, -8.f);
+            const ClipFieldGesture gesture(panel, at);
+            gesture.down();
+            gesture.drag(to);
+            gesture.up(to);
+            root.frame();
+        };
+        const auto deleteField = [&](Field field) {
+            const ClipFieldGesture gesture(panel, panel.fieldBox(field).getCentre().toFloat());
+            check(gesture.slider() != nullptr && gesture.slider()->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                  "SC-208: Delete reaches the focused Clip View field");
+            root.frame();
+        };
+        const auto closeTo = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+
+        check(panel.typeField(Field::Gain, "-6 dB") && closeTo(gainOf(13), -6.) && closeTo(gainOf(14), -6.) &&
+                  submitter.nextUndo()->opCount == 2 && root.undoTitle(false) == "Undo Set Clip Gain",
+              "SC-208: typed Clip Gain updates both selected audio clips in one Undo step");
+        check(root.command(AppCommands::Undo), "SC-208: undo multi-clip Gain");
+        root.frame();
+        check(closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 0.), "SC-208: one Undo restores Gain on both clips");
+
+        check(submitter.submit(op("clip.setGain", {{"id", 14}, {"gain", 2.}}, "Set Clip Gain")).ok,
+              "SC-208: set different Gain on the secondary audio clip");
+        root.frame();
+        dragUp(panel.fieldBox(Field::Gain).getCentre().toFloat());
+        check(closeTo(gainOf(13), 2.) && closeTo(gainOf(14), 4.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: dragging Clip Gain shifts each selected audio clip relatively in one Undo step");
+        deleteField(Field::Gain);
+        check(closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 0.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Clip Gain on both selected audio clips in one Undo step");
+        const auto afterGainReset = submitter.nextUndo()->txnId;
+        deleteField(Field::Gain);
+        check(submitter.nextUndo()->txnId == afterGainReset,
+              "SC-208: resetting Gain when all clips are at 0 dB adds no Undo step");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "SC-208: undo Gain edits back to baseline");
+        root.frame();
+
+        check(panel.typeField(Field::Pitch, "3 st") && closeTo(pitchOf(13), 3.) && closeTo(pitchOf(14), 3.) &&
+                  submitter.nextUndo()->opCount == 2 && root.undoTitle(false) == "Undo Set Clip Pitch",
+              "SC-208: typed Pitch transposes both selected audio clips in one Undo step");
+        check(submitter.submit(op("audioClip.setTranspose", {{"id", 14}, {"semitones", 3.25}}, "Set Clip Pitch")).ok,
+              "SC-208: give the secondary clip its own detune");
+        root.frame();
+        check(panel.typeField(Field::Pitch, "5") && closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.25) &&
+                  submitter.nextUndo()->opCount == 2,
+              "SC-208: typed Pitch keeps each selected clip's own detune");
+        dragUp(panel.fieldBox(Field::Detune).getCentre().toFloat());
+        check(closeTo(pitchOf(13), 5.02) && closeTo(pitchOf(14), 5.27) && submitter.nextUndo()->opCount == 2,
+              "SC-208: dragging Detune shifts each selected clip's cents in one Undo step");
+        deleteField(Field::Detune);
+        check(closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Detune on both clips while keeping semitones");
+        deleteField(Field::Pitch);
+        check(closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 0.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Pitch on both selected clips in one Undo step");
+        check(root.command(AppCommands::Undo) && closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.),
+              "SC-208: one Undo restores Pitch on both clips");
+        check(root.command(AppCommands::Redo) && closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 0.),
+              "SC-208: Redo reapplies Pitch reset on both clips");
+
+        db.exec("UPDATE audio_clips SET warp_enabled=1, warp_mode='re-pitch' WHERE clip_id=14");
+        view.refresh(*store);
+        root.frame();
+        check(!panel.typeField(Field::Pitch, "2") && !panel.typeField(Field::Detune, "10") &&
+                  closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 0.),
+              "SC-208: Pitch and Detune are disabled when any selected clip uses Re-Pitch");
+        db.exec("UPDATE audio_clips SET warp_enabled=0, warp_mode='beats' WHERE clip_id=14");
+        view.refresh(*store);
+        root.frame();
+
+        check(submitter.submit(op("clip.setTimeSignature", {{"id", 14}, {"num", 3}, {"den", 4}}, "Change Clip Time Signature")).ok,
+              "SC-208: set different Time Signature on the secondary audio clip");
+        root.frame();
+        check(panel.readings().signature == "*", "SC-208: mixed audio clip Time Signatures display an asterisk");
+        check(panel.typeField(Field::Signature, "3/4") && sigOf(13) == "3/4" && sigOf(14) == "3/4" &&
+                  submitter.nextUndo()->opCount == 1,
+              "SC-208: typed Time Signature updates only the differing selected audio clip in one Undo step");
+        const auto sigBox = panel.fieldBox(Field::Signature);
+        dragUp({static_cast<float>(sigBox.getX() + 4), static_cast<float>(sigBox.getCentreY())});
+        check(sigOf(13) == "5/4" && sigOf(14) == "5/4" && submitter.nextUndo()->opCount == 2,
+              "SC-208: dragging Time Signature updates both selected audio clips in one Undo step");
+        deleteField(Field::Signature);
+        check(sigOf(13) == "song" && sigOf(14) == "song" && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Time Signature on both selected audio clips in one Undo step");
+        check(root.command(AppCommands::Undo) && sigOf(13) == "5/4" && sigOf(14) == "5/4",
+              "SC-208: one Undo restores Time Signature on both audio clips");
+        check(root.command(AppCommands::Redo) && sigOf(13) == "song" && sigOf(14) == "song",
+              "SC-208: Redo restores inherited Time Signature on both audio clips");
+    }
+
     geo.selection.pickedClips.clear();
     root.frame();
     check(panel.readings().title == "Break" && panel.readings().sampleName == "Kick.wav" &&
@@ -57237,6 +57345,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--plugin-windows-only") {
         pluginWindows(commands, settings, temp.path());
         std::printf("%d checks, %d failures (plug-in windows)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--clip-multi-only") {
+        clipViewMulti(commands, temp.path());
+        std::printf("%d checks, %d failures (multi-clip Clip View)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
