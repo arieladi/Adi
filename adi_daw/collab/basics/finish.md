@@ -2483,3 +2483,9 @@ For win: gemini/sc681-menu-delete at dbc81efa6 is ready against #1016 (`e0ef47cb
 ## Plugin-output track arm in render admission · l-builder-b · 28 December 2026
 
 CLAIMED SC-691, l-builder-b, 2026-12-28 · follow-up to `shownArmRenders` for the still-open `offlineTracks` note in `src/adi/render/queue.cpp:107`. When a track takes its audio input from another track's plugin output on Monitor Auto, `offlineTracks` reads the stored `track.recordArmed` column instead of the visible button arm (`ShownArm` / `Session::buttonArmed`), causing `offlineAdmissionError`, `unavailableForExport` and `unplayableForExport` to include or omit the source track opposite to what the renderer hears. Plan about 20 source lines in `src/adi/render/queue.cpp` and 65 test lines in `tests/test_ui_document.cpp` (`shownArmRenders`). No format change.
+
+## MIDI To while the mixer changes · checker · 28 December 2026
+
+SC-277 · `routingChooserMenus` · planned about 35 test and 12 product lines, final tests +33 and product +9/−9. No Output, a hardware channel and an MPE zone from a reused strip all failed at e2d8e2ac7. Each now leaves both tracks and Undo untouched. Warnings as errors, 6 validators, 394 core suites, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. The optional external loudness test skipped.
+
+For win: codex/sc277-midi-route-menu at cac1cd8d0 is ready
