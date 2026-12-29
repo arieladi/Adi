@@ -33772,6 +33772,14 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 root.frame();
                 check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
                       "SC-217: returning to the starting dot cancels the preview without an edit");
+                const auto holdOffset = [&] {
+                    editor.mouseDown(pressAt(editor, start, juce::ModifierKeys::leftButtonModifier));
+                    editor.mouseDrag(dragAt(editor, start, plot.getCentre(), juce::ModifierKeys::leftButtonModifier));
+                };
+                holdOffset();
+                editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                editor.mouseUp(dragAt(editor, start, finish));
+                check(unchanged() && seq() == head, "SC-217: releasing after Escape cannot move the breakpoint");
                 for (const bool still : {true, false}) {
                     const auto bounds = editor.getBounds();
                     const juce::ModifierKeys held(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
@@ -33800,8 +33808,12 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                       "SC-217: dragging the same point to beat four shifts it back four sixteenths");
                 check(root.command(AppCommands::Undo) && unchanged(), "SC-217: undo the offset drag in one step");
                 root.frame();
+                holdOffset();
                 check(root.command(AppCommands::Undo) && offsets().empty() && knot().points.size() == 1,
                       "SC-217: undo offset drawing without removing the Gain envelope");
+                const auto undone = seq();
+                editor.mouseUp(dragAt(editor, start, finish));
+                check(offsets().empty() && seq() == undone, "SC-217: release cannot bring an undone breakpoint back");
                 root.frame();
                 check(editor.choose(clip_mod::Gain), "SC-217: return to Gain");
             };
