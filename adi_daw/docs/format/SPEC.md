@@ -912,7 +912,10 @@ never takes its own audio. The receiver owns the row and deleting it
 deletes the row. A source is a reference: deleting a source track removes
 its listeners' rows in the same captured edit, and Undo puts them back, so
 a copy of the source follows no ownership edge into other tracks. Deleting
-the source device removes its routes the same way. An output that is not
+the source device removes its routes the same way. The device sits on a
+top-level chain of the source track; a reader reports a row whose device
+does not. Moving the device off that track or into a rack chain clears the
+route in the same edit. An output that is not
 available stays stored and silent. The index `track_inputs_source` finds a
 source's listeners.
 

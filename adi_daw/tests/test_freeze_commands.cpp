@@ -405,6 +405,37 @@ void flattenFrozenTrack(int tailFrames) {
     check(history.redo().ok && digestProject(*p.store).text == after,
           "SC-86: one Redo reapplies the flatten without rendering");
 }
+// Flatten bakes the post-FX audio. A track that hears its Pre FX through
+// Audio From would hear something else afterwards, so Flatten refuses.
+void flattenRefusesPreFxAudioFrom() {
+    Project p;
+    auto &db = p.store->db();
+    Counts counts;
+    auto spec = p.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    auto prepared = freeze::prepareFreeze(*p.store, render::captureFreezeAudio(*p.store, spec, p.loader(counts)), 0, 100);
+    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
+    if (!frozen.ok)
+        throw std::runtime_error(frozen.error);
+    const auto render = freeze::state(db, 1).at("render");
+    check(render.at("pre_media_id") != render.at("post_media_id"),
+          "the frozen instrument has its own Pre FX audio");
+    const auto route = [&](const char *tap) {
+        return OpJournal(*p.store).commit(op("routing.setTrackAudioInput", {{"id", 2}, {"source", 1}, {"tap", tap}})).ok;
+    };
+    check(route("pre_fx"), "SC-277: a track hears the frozen track's Pre FX");
+    const auto head = OpJournal(*p.store).headSeq();
+    const auto refused = freeze::flatten(*p.store, 1, 40);
+    check(!refused.ok && refused.error.find("Audio From") != std::string::npos &&
+              OpJournal(*p.store).headSeq() == head,
+          "SC-277: Flatten refuses while an Audio From hears the Pre FX");
+    check(route("post_fx"), "SC-277: the listener changes its tap to Post FX");
+    const auto flattened = freeze::flatten(*p.store, 1, 40);
+    check(flattened.ok && db.execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=2 AND source_track_id=1 "
+                                        "AND tap='post_fx'").getInt() == 1,
+          flattened.error.empty() ? "SC-277: Flatten keeps a Post FX Audio From" : flattened.error.c_str());
+}
 void recovery() {
     Project p;
     Counts counts;
@@ -727,6 +758,7 @@ int main() {
         lifecycle();
         flattenFrozenTrack(0);
         flattenFrozenTrack(750);
+        flattenRefusesPreFxAudioFrom();
         recovery();
         refusals();
         mutedMidiDoesNotForward();

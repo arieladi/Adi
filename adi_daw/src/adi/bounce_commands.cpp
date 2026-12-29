@@ -185,8 +185,21 @@ TrackBounce prepareBounceToNewTrack(Store &store, const TrackBounceOptions &opti
                 if (route.executeStep())
                     throw std::runtime_error("bounce source has multiple explicit Main destinations");
             }
-            if (options.copyMixerSettings)
+            if (options.copyMixerSettings) {
                 copySends(store.db(), prefix, options);
+                // The bounce plays where the source played: Sends Only or Ext.
+                // Out bypass the Main destination copied above (SC-628).
+                if (store.db().tableExists("track_outputs")) {
+                    SQLite::Statement output(store.db(), "SELECT mode,output_ref FROM track_outputs WHERE track_id=?");
+                    output.bind(1, options.sourceTrack);
+                    if (output.executeStep()) {
+                        Payload mode{{"id", options.newTrack}, {"mode", output.getColumn(0).getString()}};
+                        if (!output.getColumn(1).isNull())
+                            mode["ref"] = output.getColumn(1).getString();
+                        add(prefix, "routing.setTrackAudioOutputMode", std::move(mode));
+                    }
+                }
+            }
             if (options.muteOriginal) {
                 // Frozen and group output is not the sum of clips on the root track.
                 if (!options.copyMixerSettings || source.getColumn(0).getString() == "group" || source.getColumn(6).getInt() != 0) {
@@ -498,7 +511,16 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
             SQLite::Statement incoming(store.db(), "SELECT 1 FROM routing WHERE dst_kind='track' AND "
                                                    "dst_id=? AND kind IN ('main','send') LIMIT 1");
             incoming.bind(1, options.sourceTrack);
-            if (incoming.executeStep())
+            // A plug-in output heard on Monitor In reaches the render. Kept
+            // live beside the baked clip, it would play twice.
+            bool monitoredInput = false;
+            if (store.db().tableExists("track_inputs")) {
+                SQLite::Statement input(store.db(), "SELECT 1 FROM track_inputs i JOIN tracks t ON t.id=i.track_id "
+                                                    "WHERE i.track_id=? AND i.tap='plugin_output' AND t.monitor_mode=1");
+                input.bind(1, options.sourceTrack);
+                monitoredInput = input.executeStep();
+            }
+            if (incoming.executeStep() || monitoredInput)
                 throw std::runtime_error("Bounce in Place cannot retain live incoming audio while replacing "
                                          "its baked mix; use Bounce to New Track");
             edit::TimeMap time(store.db());

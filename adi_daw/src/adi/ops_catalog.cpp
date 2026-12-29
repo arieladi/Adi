@@ -3342,6 +3342,17 @@ bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(2, p.at("ord").get<std::int64_t>());
         st.bind(3, id);
         if (st.exec() == 0) { err = "no such device"; return false; }
+        // ADR-0292: an Audio From names a device on the top level of its
+        // source track. The window clears it in the same edit; an agent's
+        // bare move must do the same first.
+        if (!c.replay && c.db.tableExists("track_inputs")) {
+            SQLite::Statement stale(c.db,
+                "SELECT 1 FROM track_inputs i WHERE i.source_device_id=? AND NOT EXISTS (SELECT 1 FROM devices d "
+                "JOIN device_chains ch ON ch.id=d.chain_id WHERE d.id=i.source_device_id AND ch.track_id=i.source_track_id)");
+            stale.bind(1, id);
+            if (stale.executeStep())
+                throw std::runtime_error("An Audio From hears this device. Clear it before moving the device off its track.");
+        }
         source.follow(c.db);
         if (source.track != destination.track) destination.follow(c.db);
         return true;
