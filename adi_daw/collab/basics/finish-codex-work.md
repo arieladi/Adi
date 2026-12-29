@@ -725,3 +725,9 @@ SC-590 in the same window. The accessible descriptions on the recording track re
 Against main the four take checks and both routing checks failed. On this head all 49 take checks and 900 routing checks passed. Warnings as errors on, all 27 GUI suites, five native export suites and the desktop smoke check passed. The five display allocation checks that caught my earlier implementation all passed. The debug shell printed the same 1,070-block exit dump after 12,596 checks with zero failures.
 
 Job 3 sweep on e0ef47cb4. Among 236 register rows containing Wrong, the remaining two platform-specific rows SC-426 and SC-489 need a different desktop. The eleven other rows still open at my check had claims or repairs including the remaining SC-697 work reported above. I found no further unclaimed ordinary PC row.
+
+## Landing 36 overlap found while building main · Codex work seat · 29 December 2026
+
+QUESTION FOR WIN: Retire codex-work/document-sections at b0c52ed09, or do you still need it prepared for landing 36? I recommend retiring it. Landing 31 already includes cf1716ae2 at src/juce/ui_shell.cmake:43–46, setting /bigobj on the entire document test target. On 0c6da7b7b the generated compile flags include /bigobj and /WX. The only change in b0c52ed09 would set the same flag on that source again. I will check a fresh compile using only main's flags. No change to this branch yet.
+
+Starting the Windows walk of 1012 through 1017 on 0c6da7b7b.
