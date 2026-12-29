@@ -80,6 +80,17 @@ bool GroovePoolView::write(Id id, const groove::Pattern& p) {
     try { return root_.submitEdit("groove.set",groove::edit(id,p),"Edit Groove"); }
     catch (const std::exception& ex) { root_.say(ex.what()); return false; }
 }
+std::optional<groove::Pattern> GroovePoolView::patternFor(Id key) const {
+    if (key < 0) {
+        const auto& swings = groove::swings();
+        if (const auto found = swings.find(key); found != swings.end())
+            return found->second;
+        return std::nullopt;
+    }
+    if (const auto found = pool_.patterns.find(key); found != pool_.patterns.end())
+        return found->second;
+    return std::nullopt;
+}
 void GroovePoolView::remove(Id id) {
     if (id) root_.submitEdit("groove.set",{{"id",id},{"pattern",Payload::object()}},"Remove Groove");
 }
