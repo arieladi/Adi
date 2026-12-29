@@ -19,6 +19,7 @@
 #include "adi/rack_presets.hpp"
 #include "juce/builtin_samples.hpp"
 #include "adi/edit_time.hpp"
+#include "adi/row_ids.hpp"
 #include "adi/blob.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -1192,4 +1193,84 @@ void slotsStayInTheirSong() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+// ---- TEMPORARY AUDIT PROBE (1.31), reverted after the run ----
+std::string probeRows(SQLite::Database& db, const char* sql) {
+    std::string out; SQLite::Statement q(db, sql);
+    while (q.executeStep()) { out += "["; for (int i = 0; i < q.getColumnCount(); ++i) { if (i) out += ","; out += q.getColumn(i).isNull() ? std::string("NULL") : q.getColumn(i).getString(); } out += "]"; }
+    return out.empty() ? "(none)" : out;
+}
+void auditProbe() {
+    using engine::Tap; using rows::TrackAudioInput;
+    test::TempDirectory directory{"track_delete", "audit-131"};
+    StoreError error{};
+    // P1: an instrument with a routed output moves to another track, or into a rack.
+    {
+        auto store = Store::createEmpty(directory.path() / "move.adi", error);
+        auto& db = store->db();
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'instrument','Multi'),(12,'audio','Out 3'),(13,'instrument','Other'),(90,'master','Main');"
+                "INSERT INTO mixer_strip(track_id) VALUES(11),(12),(13);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(51,'clap','multi','Multi','instrument');"
+                "INSERT INTO device_chains(id,track_id) VALUES(51,11);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(52,51,0,51,'Multi')");
+        std::printf("P1 storage=%d\n", hasTrackAudioInputStorage(*store));
+        const auto set = OpJournal(*store).commit(op("routing.setTrackAudioInput",{{"id",12},{"source",11},{"tap","plugin_output"},{"device",52},{"output",37}}));
+        std::printf("P1 route ok=%d %s\n", set.ok, set.error.c_str());
+        const auto moved = commitDeviceMove(*store, prepareDeviceMove(*store, DeviceMoveSource{52, 11, 51}, 13, {}));
+        std::printf("P1 move ok=%d %s\n", moved.ok, moved.error.c_str());
+        std::printf("P1 track_inputs after move: %s\n", probeRows(db, "SELECT track_id,source_track_id,tap,source_device_id,output_index FROM track_inputs").c_str());
+        std::printf("P1 device 52 now on track: %s\n", probeRows(db, "SELECT c.track_id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE d.id=52").c_str());
+        const auto model = rows::readModel(*store);
+        std::printf("P1 model problems: %zu\n", model.problems.size());
+        for (const auto& p : model.problems) std::printf("   %s\n", p.c_str());
+        const auto plan = engine::planGraph(model);
+        std::printf("P1 plan problems: %zu\n", plan.problems.size());
+        const auto again = OpJournal(*store).commit(op("routing.setTrackAudioInput",{{"id",12},{"source",11},{"tap","plugin_output"},{"device",52},{"output",37}}));
+        std::printf("P1 the op now refuses the stored route: ok=%d '%s'\n", again.ok, again.error.c_str());
+        std::printf("P1 undo=%d\n", History(*store).undo().ok);
+        std::printf("P1 after undo: %s\n", probeRows(db, "SELECT track_id,source_track_id,tap,source_device_id,output_index FROM track_inputs").c_str());
+        // P1b: into a rack on its own track.
+        const auto racked = OpJournal(*store).commit(std::vector<OpRequest>{
+            op("device.insert",{{"id",60},{"chain",51},{"ord",1},{"name","Instrument Rack"},{"rack",true},{"rackKind","instrument"}}),
+            op("chain.create",{{"id",61},{"device",60},{"name","Multi"}}),
+            op("device.move",{{"id",52},{"chain",61},{"ord",0}})});
+        std::printf("P1b group into rack ok=%d %s\n", racked.ok, racked.error.c_str());
+        std::printf("P1b track_inputs: %s\n", probeRows(db, "SELECT track_id,source_track_id,tap,source_device_id,output_index FROM track_inputs").c_str());
+        std::printf("P1b device 52 chain owner: %s\n", probeRows(db, "SELECT c.id,c.track_id,c.parent_device_id FROM devices d JOIN device_chains c ON c.id=d.chain_id WHERE d.id=52").c_str());
+    }
+    // P2: Browser import of a whole song: two top-level tracks and a group, each with Audio From inside.
+    {
+        auto from = Store::createEmpty(directory.path() / "from.adi", error);
+        auto& db = from->db();
+        db.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(1,'audio','Drums',NULL,0),(2,'audio','Resample',NULL,1),"
+                "(3,'group','Bus',NULL,2),(4,'audio','Inner Src',3,0),(5,'audio','Inner Rcv',3,1),(6,'audio','Hardware',NULL,3),(90,'master','Main',NULL,0);"
+                "INSERT INTO mixer_strip(track_id) VALUES(1),(2),(3),(4),(5),(6)");
+        auto ok = OpJournal(*from).commit(setTrackAudioInput(2, TrackAudioInput{1, Tap::PostFx})).ok;
+        ok = ok && OpJournal(*from).commit(setTrackAudioInput(5, TrackAudioInput{4, Tap::PreFx})).ok;
+        ok = ok && OpJournal(*from).commit(op("routing.setTrackAudioOutputMode",{{"id",6},{"mode","ext_out"},{"ref","ext:stereo:3"}})).ok;
+        std::printf("P2 source routes ok=%d: %s / %s\n", ok, probeRows(db, "SELECT track_id,source_track_id,tap FROM track_inputs").c_str(), probeRows(db,"SELECT * FROM track_outputs").c_str());
+        auto into = Store::createEmpty(directory.path() / "into.adi", error);
+        into->db().exec("INSERT INTO tracks(id,kind,name) VALUES(90,'master','Main')");
+        const auto transfer = library::prepare(*into, library::capture(*from, 0, std::nullopt));
+        const auto result = library::commit(*into, transfer, Actor::User);
+        std::printf("P2 import ok=%d %s\n", result.ok, result.error.c_str());
+        std::printf("P2 imported tracks: %s\n", probeRows(into->db(), "SELECT id,name,parent_id FROM tracks ORDER BY id").c_str());
+        std::printf("P2 imported track_inputs (receiver name <- source name): %s\n", probeRows(into->db(), "SELECT r.name,s.name,i.tap FROM track_inputs i JOIN tracks r ON r.id=i.track_id JOIN tracks s ON s.id=i.source_track_id").c_str());
+        std::printf("P2 imported track_outputs: %s\n", probeRows(into->db(), "SELECT t.name,o.mode,o.output_ref FROM track_outputs o JOIN tracks t ON t.id=o.track_id").c_str());
+        // P3: Duplicate of two selected sibling tracks, as trackClipboard builds it.
+        RowIds ids(db);
+        std::vector<std::int64_t> made;
+        std::vector<OpRequest> requests;
+        for (const auto& [source, index] : {std::pair<std::int64_t,std::int64_t>{1, 4}, {2, 5}}) {
+            const auto capture = detail::captureTrackForCopy(db, source);
+            auto contents = detail::copyTrackContents(db, capture, 0, index, 0, &ids);
+            const auto id = detail::signedInteger(contents.at("root"));
+            made.push_back(id);
+            requests.push_back(op("track.create", {{"id", id}, {"kind", "audio"}, {"name", "copy"}, {"contents", std::move(contents)}}));
+        }
+        const auto dup = OpJournal(*from).commit(requests);
+        std::printf("P3 duplicate both ok=%d %s; copies %lld %lld\n", dup.ok, dup.error.c_str(), (long long)made[0], (long long)made[1]);
+        std::printf("P3 track_inputs: %s\n", probeRows(db, "SELECT track_id,source_track_id,tap FROM track_inputs ORDER BY track_id").c_str());
+    }
+}
+// ---- END TEMPORARY AUDIT PROBE ----
+int main(){try{auditProbe();return 0;fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
