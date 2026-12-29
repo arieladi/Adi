@@ -2617,3 +2617,7 @@ CLAIMED SC-108, inspector, 2026-12-28 · follow-up to browserEdgeResize. A quick
 ## Info Text before leaving a song and using history · checker · 28 December 2026
 
 CLAIMED SC-367, checker, 2026-12-28 · follow-up requested by win on 383db72b3. Confirmed that teardown disconnects the focus handler, Open Recent and Close bypass file commands, and the history path settles MIDI and knobs only. Check window close, Quit, New, Open, Open Recent, Open Backup and menu Undo and Redo, including rejected writes. Plan about 65 test lines in `objectInfoText` and 25 product lines. Separate branch from codex/sc367-save-info-text. SC-347 is held and SC-547 has tests pushed.
+
+## Arrangement ruler release · l-builder-d · 29 December 2026
+
+CLAIMED SC-491, l-builder-d, 2026-12-29 · Follow-up to `arrangementRulerNavigation` on the deferred view save branch. The beat-time ruler ignores movement between the last drag event and release. Exercise quick zoom, return to the start, the drag threshold, and the setting for horizontal panning only. Plan +25 test lines and about 4 source lines.
