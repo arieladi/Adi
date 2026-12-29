@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "test_groups.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -14083,6 +14084,8 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
 }
 
+static bool documentLifetime(test::TempDirectory &temp);
+
 int main(int argc, char **argv) {
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
@@ -14337,36 +14340,39 @@ int main(int argc, char **argv) {
         longTakeStopResponse(speedDir.path());
         return failures != 0;
     }
-    {
-        test::TempDirectory waveDir("ui_document", "wave-detail");
-        waveformDetail(waveDir.path());
+    test::Groups groups(argc, argv, checks);
+    if (groups.begin("files", "waveforms-and-backup")) {
+        {
+            test::TempDirectory waveDir("ui_document", "wave-detail");
+            waveformDetail(waveDir.path());
+        }
+        projectBackupSchedule();
+        {
+            test::TempDirectory revisionDir("ui_document", "backup-revision");
+            projectBackupRevision(revisionDir.path());
+        }
+        {
+            test::TempDirectory syncDir("ui_document", "shared-storage");
+            sharedStorageWarning(syncDir.path());
+        }
+        peakSpans();
+        punchedWaveformBounds();
+        recordedWaveformHandoff();
+        reversedWaveform();
+        {
+            test::TempDirectory offsetDir("ui_document", "wave-offsets");
+            waveformSourceOffsets(offsetDir.path());
+        }
+        {
+            test::TempDirectory loopDir("ui_document", "loop-waveforms");
+            waveformLoopRepeats(loopDir.path());
+        }
+        {
+            test::TempDirectory bitDepthDir("ui_document", "record-bit-depth");
+            recordingBitDepth(bitDepthDir.path());
+        }
     }
-    projectBackupSchedule();
-    {
-        test::TempDirectory revisionDir("ui_document", "backup-revision");
-        projectBackupRevision(revisionDir.path());
-    }
-    {
-        test::TempDirectory syncDir("ui_document", "shared-storage");
-        sharedStorageWarning(syncDir.path());
-    }
-    peakSpans();
-    punchedWaveformBounds();
-    recordedWaveformHandoff();
-    reversedWaveform();
-    {
-        test::TempDirectory offsetDir("ui_document", "wave-offsets");
-        waveformSourceOffsets(offsetDir.path());
-    }
-    {
-        test::TempDirectory loopDir("ui_document", "loop-waveforms");
-        waveformLoopRepeats(loopDir.path());
-    }
-    {
-        test::TempDirectory bitDepthDir("ui_document", "record-bit-depth");
-        recordingBitDepth(bitDepthDir.path());
-    }
-    {
+    if (groups.begin("record", "automation")) {
         test::TempDirectory automationDir("ui_document", "automation-record");
         arrangementAutomation(automationDir.path());
         recordedAutomationLinear(automationDir.path());
@@ -14375,6 +14381,8 @@ int main(int argc, char **argv) {
         mixerDragAfterSessionLaunchKeepsOverride(dragLaunchDir.path());
         test::TempDirectory captureAutomationDir("ui_document", "capture-automation");
         captureDuringAutomation(captureAutomationDir.path());
+    }
+    if (groups.begin("record", "record-midi-audio")) {
         test::TempDirectory recordDir("ui_document", "record");
         test::TempDirectory externalInputDir("ui_document", "external-input");
         externalInputRecording(externalInputDir.path());
@@ -14397,16 +14405,22 @@ int main(int argc, char **argv) {
         arrangementMidiRecord(quantizedRecordingDir.path() / "quantized-mixed.adi", true, true);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto.adi", false);
         arrangementMidiAutoTiming(recordDir.path() / "midi-auto-overdub.adi", true);
+    }
+    if (groups.begin("record", "midi-loop")) {
         test::TempDirectory midiLoopDir("ui_document", "midi-loop");
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
         test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
         arrangementMidiRecordTriplets(tripletDir.path(), false);
         arrangementMidiRecordTriplets(tripletDir.path(), true);
+    }
+    if (groups.begin("takes", "punch")) {
         test::TempDirectory punchRecoveryDir("ui_document", "mixed-punch-recovery");
         mixedPunchKeepsMidi(punchRecoveryDir.path());
         test::TempDirectory partialPunchDir("ui_document", "mixed-punch-partial");
         mixedPunchKeepsMidi(partialPunchDir.path(), true);
+    }
+    if (groups.begin("takes", "lost-takes")) {
         test::TempDirectory lostLinearDir("ui_document", "lost-take-audio-linear");
         lostTakeAudioWarns(lostLinearDir.path(), false, false, true);
         test::TempDirectory keptLinearDir("ui_document", "kept-take-audio-linear");
@@ -14417,6 +14431,8 @@ int main(int argc, char **argv) {
         lostTakeAudioWarns(lostLoopMidiDir.path(), true, true, true);
         test::TempDirectory keptLoopDir("ui_document", "kept-take-audio-loop");
         lostTakeAudioWarns(keptLoopDir.path(), true, false, false);
+    }
+    if (groups.begin("takes", "latency")) {
         test::TempDirectory latencyDir("ui_document", "latency");
         test::TempDirectory calibrated("ui_document", "calibrated-loop");
         calibratedOverdub(calibrated.path());
@@ -14443,6 +14459,8 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsMidi(refusedMidiDir.path(), false);
         test::TempDirectory refusedSilentMidiDir{"ui_document", "recording_publication_refused_silent_midi"};
         refusedRecordingKeepsMidi(refusedSilentMidiDir.path(), false, false);
+    }
+    if (groups.begin("record", "loop")) {
         test::TempDirectory loopClockDir("ui_document", "loop-clock-admission");
         loopClockAdmission(loopClockDir.path());
         test::TempDirectory xrunDir("ui_document", "recording-gap-xrun");
@@ -14465,6 +14483,8 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsMidi(refusedLoopSilentMidiDir.path(), true, false);
         test::TempDirectory countInDir("ui_document", "count-in");
         countInPositionFeedback(countInDir.path());
+    }
+    if (groups.begin("files", "save")) {
         test::TempDirectory guardDir("ui_document", "guard");
         saveAsKeepsTheTake(guardDir.path());
         test::TempDirectory afterDir("ui_document", "after-save-as");
@@ -14491,6 +14511,8 @@ int main(int argc, char **argv) {
         cancelledRepeatOfAFirstSave(cancelledRepeatDir.path());
         test::TempDirectory changedSampleDir("ui_document", "changed-sample");
         changedSampleStillSaves(changedSampleDir.path());
+    }
+    if (groups.begin("files", "read-only")) {
         test::TempDirectory newerDir("ui_document", "newer-project");
         newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
@@ -14499,6 +14521,8 @@ int main(int argc, char **argv) {
         projectWithoutSafetyCopy(noSafetyCopyDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");
         discardRefusalSaid(refusedDir.path());
+    }
+    if (groups.begin("files", "playback")) {
         test::TempDirectory dragDir("ui_document", "drag");
         mixerDragHeard(dragDir.path());
         test::TempDirectory commitDir("ui_document", "commit");
@@ -14507,8 +14531,12 @@ int main(int argc, char **argv) {
         metronomeAndLoopPlayback(metronomeLoopDir.path());
         test::TempDirectory stoppedDir("ui_document", "stopped-commit");
         playRightAfterAStoppedCommit(stoppedDir.path());
+    }
+    if (groups.begin("large", "large-song")) {
         test::TempDirectory speedDir("ui_document", "large-song");
         largeSongResponse(speedDir.path());
+    }
+    if (groups.begin("devices", "render")) {
         test::TempDirectory renderDir("ui_document", "track-render");
         trackRenderLifecycle(renderDir.path());
         test::TempDirectory armDir("ui_document", "manual-arm-history");
@@ -14525,13 +14553,102 @@ int main(int argc, char **argv) {
         selectionArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
+    if (groups.begin("lifetime", "document-lifetime") && !documentLifetime(temp))
+        return 1;
+    groups.run("devices", "deviceGraphWorkers", [&] { deviceGraphWorkers(temp.path()); });
+    groups.run("devices", "unusableFormatSaid", [&] { unusableFormatSaid(temp.path()); });
+    groups.run("devices", "newerSongKeepsMpeOutput", [&] { newerSongKeepsMpeOutput(temp.path()); });
+    groups.run("devices", "refusedBeginOwnership", [&] { refusedBeginOwnership(temp.path()); });
+    groups.run("devices", "playbackProblemProjection", [&] { playbackProblemProjection(); });
+    groups.run("devices", "interruptedStartup", [&] { interruptedStartup(temp.path()); });
+    groups.run("devices", "heldOffAfterACrash", [&] { heldOffAfterACrash(temp.path()); });
+    groups.run("devices", "rememberedRouteStartsANewInstance", [&] { rememberedRouteStartsANewInstance(temp.path()); });
+    groups.run("devices", "importWithChoices", [&] { importWithChoices(temp.path()); });
+    groups.run("devices", "pluginTouchPublication", [&] {
+        pluginTouchPublication(temp.path() / "plugin-touch.adi");
+    });
+    groups.run("devices", "moveOrdinaryDevice", [&] {
+        moveOrdinaryDevice(temp.path() / "move-device.adi");
+    });
+    groups.run("devices", "deviceRangeEdits", [&] {
+        deviceRangeEdits(temp.path() / "device-range.adi");
+    });
+    groups.run("devices", "extractRackChain", [&] { extractRackChain(temp.path()); });
+    groups.run("devices", "extractDrumChain", [&] { extractDrumChain(temp.path()); });
+    groups.run("devices", "dropDeviceOnNewTrack", [&] { dropDeviceOnNewTrack(temp.path()); });
+    groups.run("devices", "playDrumKit", [&] { playDrumKit(temp.path()); });
+    groups.run("devices", "drumReturnMixerGating", [&] { drumReturnMixerGating(temp.path()); });
+    groups.run("devices", "dropSampleInstrument", [&] { dropSampleInstrument(temp.path()); });
+    groups.run("devices", "colorDeviceUndo", [&] { colorDeviceUndo(temp.path()); });
+    groups.run("devices", "devicePresetRoundTrip", [&] { devicePresetRoundTrip(temp.path()); });
+    groups.run("devices", "devicePresetExportGate", [&] { devicePresetExportGate(temp.path()); });
+    groups.run("devices", "hotSwapLiveState", [&] {
+        test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
+        hotSwapLiveState(hotSwapStateDir.path());
+    });
+    groups.run("devices", "hangingNotes", [&] {
+        test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
+        hangingNotes(hangingNotesDir.path());
+    });
+    groups.run("devices", "pluginWindowStateUndo", [&] {
+        test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
+        pluginWindowStateUndo(pluginWindowStateDir.path());
+    });
+    groups.run("presets", "compareDeviceSettings", [&] { compareDeviceSettings(temp.path()); });
+    groups.run("presets", "builtinDeviceControls", [&] { builtinDeviceControls(temp.path()); });
+    groups.run("presets", "builtinEqPairedGesture", [&] { builtinEqPairedGesture(temp.path()); });
+    groups.run("presets", "builtinEqNameOnReopen", [&] { builtinEqNameOnReopen(temp.path()); });
+    groups.run("presets", "trackDefaults", [&] { trackDefaults(temp.path()); });
+    groups.run("presets", "trackRackDefaults", [&] { trackRackDefaults(temp.path()); });
+    groups.run("presets", "rackChainPresets", [&] { rackChainPresets(temp.path()); });
+    groups.run("presets", "lowHighPreset", [&] { lowHighPreset(temp.path()); });
+    groups.run("presets", "chainFilterTypes", [&] { chainFilterTypes(temp.path()); });
+    groups.run("presets", "compareFilterTypes", [&] { compareFilterTypes(temp.path()); });
+    groups.run("presets", "chainUtilityChannels", [&] { chainUtilityChannels(temp.path()); });
+    groups.run("presets", "deviceDefaultPresets", [&] { deviceDefaultPresets(temp.path()); });
+    groups.run("presets", "songFolderDevicePresets", [&] { songFolderDevicePresets(temp.path()); });
+    groups.run("large", "mixSurfacePublication", [&] {
+        mixSurfacePublication(temp.path() / "mix-surface.adi");
+    });
+    groups.run("large", "capturedPluginState", [&] { capturedPluginState(temp.path()); });
+    groups.run("large", "unannouncedPatchReachesExportAndFreeze", [&] {
+        unannouncedPatchReachesExportAndFreeze(temp.path());
+    });
+    groups.run("files", "keptRedoReload", [&] {
+        keptRedoReload(temp.path() / "kept-redo-reload.adi");
+    });
+    groups.run("files", "historyCompactsBetweenEdits", [&] {
+        historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
+    });
+    groups.run("files", "historyFileCompactionRespectsTransportAndClose", [&] {
+        historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
+    });
+    groups.run("files", "phaseNudgeDuringPlayback", [&] {
+        phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
+    });
+    groups.run("files", "reportedDeviceLatency", [&] { reportedDeviceLatency(temp.path()); });
+    groups.run("large", "selectedOrArmedInstrumentStaysAwake", [&] {
+        selectedOrArmedInstrumentStaysAwake(temp.path());
+    });
+    groups.run("large", "slowProjectOpen", [&] { slowProjectOpen(temp.path()); });
+    groups.run("large", "backgroundWorkersOpenReadOnly", [&] { backgroundWorkersOpenReadOnly(temp.path()); });
+    groups.run("large", "manyDeviceTickSpeed", [&] { manyDeviceTickSpeed(temp.path()); });
+    groups.run("takes", "midiCrashRecovery", [&] {
+        midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
+    });
+    if (!groups.complete()) return 2;
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
+
+static bool documentLifetime(test::TempDirectory &temp) {
     std::string error;
     Tone tone;
     auto doc = ui::ProjectDocument::open(temp.path() / "project.adi", true, {}, error);
     check(doc != nullptr, "New creates a playable project");
     if (!doc) {
         std::printf("%s\n", error.c_str());
-        return 1;
+        return false;
     }
     // New is the store's project root: four source tracks and Main.
     const auto *made = doc->view().current().get();
@@ -15567,65 +15684,5 @@ int main(int argc, char **argv) {
             check(false, e.what());
         }
     }
-    deviceGraphWorkers(temp.path());
-    unusableFormatSaid(temp.path());
-    newerSongKeepsMpeOutput(temp.path());
-    refusedBeginOwnership(temp.path());
-    playbackProblemProjection();
-    interruptedStartup(temp.path());
-    heldOffAfterACrash(temp.path());
-    rememberedRouteStartsANewInstance(temp.path());
-    importWithChoices(temp.path());
-    pluginTouchPublication(temp.path() / "plugin-touch.adi");
-    moveOrdinaryDevice(temp.path() / "move-device.adi");
-    deviceRangeEdits(temp.path() / "device-range.adi");
-    extractRackChain(temp.path());
-    extractDrumChain(temp.path());
-    dropDeviceOnNewTrack(temp.path());
-    playDrumKit(temp.path());
-    drumReturnMixerGating(temp.path());
-    dropSampleInstrument(temp.path());
-    colorDeviceUndo(temp.path());
-    devicePresetRoundTrip(temp.path());
-    devicePresetExportGate(temp.path());
-    {
-        test::TempDirectory hotSwapStateDir("ui_document", "hot-swap-state");
-        hotSwapLiveState(hotSwapStateDir.path());
-    }
-    {
-        test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
-        hangingNotes(hangingNotesDir.path());
-    }
-    {
-        test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
-        pluginWindowStateUndo(pluginWindowStateDir.path());
-    }
-    compareDeviceSettings(temp.path());
-    builtinDeviceControls(temp.path());
-    builtinEqPairedGesture(temp.path());
-    builtinEqNameOnReopen(temp.path());
-    trackDefaults(temp.path());
-    trackRackDefaults(temp.path());
-    rackChainPresets(temp.path());
-    lowHighPreset(temp.path());
-    chainFilterTypes(temp.path());
-    compareFilterTypes(temp.path());
-    chainUtilityChannels(temp.path());
-    deviceDefaultPresets(temp.path());
-    songFolderDevicePresets(temp.path());
-    mixSurfacePublication(temp.path() / "mix-surface.adi");
-    capturedPluginState(temp.path());
-    unannouncedPatchReachesExportAndFreeze(temp.path());
-    keptRedoReload(temp.path() / "kept-redo-reload.adi");
-    historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
-    historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
-    phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
-    reportedDeviceLatency(temp.path());
-    selectedOrArmedInstrumentStaysAwake(temp.path());
-    slowProjectOpen(temp.path());
-    backgroundWorkersOpenReadOnly(temp.path());
-    manyDeviceTickSpeed(temp.path());
-    midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
-    std::printf("%d checks, %d failures\n", checks, failures);
-    return failures ? 1 : 0;
+    return true;
 }

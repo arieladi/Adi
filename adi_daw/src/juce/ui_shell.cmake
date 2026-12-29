@@ -48,7 +48,12 @@ target_link_libraries(adi_ui_document_tests PRIVATE adi_settings adi_warnings)
 target_compile_definitions(adi_ui_document_tests PRIVATE ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql"
     ADI_TRACK_ROUTING_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-routing-1.31.sql"
     ADI_RECORD_QUANTIZE_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-record-quantize-1.32.sql")
-add_test(NAME adi_ui_document_tests COMMAND adi_ui_document_tests)
+set(_adi_ui_document_parts files record takes large devices presets lifetime)
+foreach(_part IN LISTS _adi_ui_document_parts)
+    add_test(NAME adi_ui_document_tests_${_part}
+        COMMAND adi_ui_document_tests --part ${_part} ${_adi_ui_document_parts})
+    set_tests_properties(adi_ui_document_tests_${_part} PROPERTIES COST 100)
+endforeach()
 add_executable(adi_ui_window_state_tests tests/test_ui_window_state.cpp)
 target_link_libraries(adi_ui_window_state_tests PRIVATE adi_core adi_settings adi_warnings)
 add_test(NAME adi_ui_window_state_tests COMMAND adi_ui_window_state_tests)
