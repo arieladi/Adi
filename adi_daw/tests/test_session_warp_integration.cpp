@@ -2928,7 +2928,7 @@ int main(int argc, char** argv) {
             mixedTempoScene(MixedScene::ColdWarp);
             mixedTempoScene(MixedScene::ChangeNativeGain);
         }
-        if (groups.begin("tempo", "one-shots")) {
+        if (groups.begin("follow", "one-shots")) {
             absoluteWarpFallback();
             physicalOneShotsFollowExternalTempo();
             retainPagedOneShotOnSlotRefresh();
@@ -2975,14 +2975,14 @@ int main(int argc, char** argv) {
                 nativeWarpToPhysicalLegatoScene(mode,true);
             }
         }
-        if (groups.begin("legato", "paged-repeat")) {
+        if (groups.begin("tempo", "paged-repeat")) {
             physicalLegatoRebasesItsCueOnLaterBank();
             physicalLegatoLoopFollowsExternalTempo();
             pinnedRepeatUsesItsLaunchClock();
             longPagedRepeatKeepsStart();
             physicalLegatoRepeat();
         }
-        if (groups.begin("legato", "paged-legato")) {
+        if (groups.begin("follow", "paged-legato")) {
             for (const auto stop : {false,true}) {
                 scheduledPhysicalPagedLegato(false,stop);
                 scheduledPhysicalPagedLegato(true,stop);
