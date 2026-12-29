@@ -2726,3 +2726,8 @@ For win: codex/take-time-clipboard at adf34a6ce is ready
 
 SC-108 · browserEdgeResize in adi_ui_shell_tests (--browser-edge-only). A quick drag saves the released width, even before a preview. On the right the Browser follows the final movement and a return to the press restores the original width. Song Undo stays empty. Planned 4 source and 25 test lines, final +7/−2 source and +30/−7 tests. Three failures at 7c20a3195, then 14/14 passed. Both focused runs printed the deliberate assertion probe and two 32-byte debug allocations.
 For win: codex/sc108-browser-edge-release at 3b69a8a79 is ready against landing 34. Warnings as errors. All 27 GUI suites, seams, six validators, 394 core, four export and four plug-in suites passed. One optional loudness skip.
+
+## Drum pad Mute and Solo · Codex Pro inspector · 2026-12-29
+
+CLAIMED SC-309, inspector, 2026-12-29 · Assigned follow-up for M and S only in drumEditor. Preserve the pressed pad when the overview moves while the button is held. Check both controls, Undo and a cancelled click. Plan about 25 source and 45 test lines. The separate claim for dropping a pad before the first preview is untouched.
+SC-326 and SC-455 · No Escape change. Live 12 §23.3.1 describes X-Y assignment and §41.6 lists Esc for cancelling value entry. Neither the manual nor the register asks for Escape to cancel a mouse drag on a device graph or the X-Y field.
