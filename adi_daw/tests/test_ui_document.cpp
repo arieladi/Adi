@@ -8973,6 +8973,87 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
               "CC retains its audible or raw time, and pitch follows monitoring when the clip ends under a held note");
     }
 }
+// SC-50. Both tracks receive the same key. The release was played before the wrap but
+// reaches the instrument just after it. Monitor Off records the played time, In the heard time.
+void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true,
+        [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (request.ref->uid == "record.test.keys")
+                return std::make_unique<SurfaceKnobs>(0, engine::EventFlow::Consume);
+            return nullptr;
+        }, error);
+    check(doc != nullptr, "SC-50: a project for a delayed release at a wrap");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    // Exact ticks at 48 kHz and 120 BPM with all event offsets multiples of 25 frames.
+    constexpr auto beat = textproj::kPPQ;
+    const auto ticks = [](std::int64_t frames) { return frames * textproj::kPPQ / 24000; };
+    doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES"
+                          "(31,'clap','record.test.keys','Keys','instrument')");
+    check(set("chain.create", {{"id", 20}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+              set("device.insert", {{"id", 21}, {"chain", 20}, {"ord", 0}, {"ref", 31}, {"name", "Keys"}, {"latency", 0}}) &&
+              set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setArm", {{"id", 3}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setRecordQuantize", {{"id", 3}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 1}}) &&
+              set("track.setMonitorMode", {{"id", 3}, {"mode", 0}}) &&
+              set("transport.setLoop", {{"on", true}, {"start", beat}, {"end", 2 * beat}}) && doc->synchronise(),
+          "SC-50: two armed tracks with different monitoring and a loop at beat two");
+    doc->prepare(48000, 64);
+    if (!doc->startRecording(2 * beat - ticks(300), 0, false)) {
+        check(false, "SC-50: Record starts 300 frames before the wrap");
+        return;
+    }
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 64, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    auto &session = doc->session();
+    using engine::EventType;
+    check(session.enqueueMidiInput(100, {0, EventType::NoteOn, 1, 64, 9, 0, 1.}, 100) &&
+              session.enqueueMidiInput(350, {0, EventType::NoteOff, 1, 64, 9, 0, .5}, 275),
+          "SC-50: a release arrives 75 frames late across the wrap");
+    while (io.streamTimeSamples < 640)
+        block();
+    const auto preview = doc->liveMidiTakes();
+    check(preview.size() == 2 && std::ranges::all_of(preview, [&](const auto &take) {
+              return take.notes.size() == 1 && take.notes.front().end == 2 * beat - ticks(take.track == 2 ? 0 : 25);
+          }),
+          "SC-50: only the note heard past the wrap reaches the brace in the preview");
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-50: loop recording settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2, "SC-50: both tracks land a MIDI clip");
+    if (!landed || !landed->ok)
+        return;
+    for (const auto id : landed->clips) {
+        const auto clip = engine::readClipDetails(doc->store(), id, true, true).clip;
+        check(clip && clip->notes.size() == 1 && clip->posTicks == beat && clip->lengthTicks == beat,
+              "SC-50: one key in the loop on each track");
+        if (!clip || clip->notes.size() != 1)
+            continue;
+        const bool monitored = clip->trackId == 2;
+        const auto &note = clip->notes.front();
+        check(note.startTicks == beat - ticks(200) && note.durationTicks == ticks(monitored ? 250 : 175) &&
+                  note.releaseVelocity == 64,
+              monitored ? "SC-50: Monitor In keeps the release heard after the wrap"
+                        : "SC-50: Monitor Off keeps the release played before the wrap");
+    }
+}
 void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true,
@@ -14132,6 +14213,7 @@ int main(int argc, char **argv) {
         test::TempDirectory directory("ui_document", "midi-loop");
         arrangementMidiLoopRecord(directory.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(directory.path() / "mixed.adi", true);
+        arrangementMidiReleaseTiming(directory.path() / "late-release.adi");
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -14289,6 +14371,7 @@ int main(int argc, char **argv) {
         test::TempDirectory midiLoopDir("ui_document", "midi-loop");
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
+        arrangementMidiReleaseTiming(midiLoopDir.path() / "late-release.adi");
         test::TempDirectory tripletDir("ui_document", "record-quantize-triplets");
         arrangementMidiRecordTriplets(tripletDir.path(), false);
         arrangementMidiRecordTriplets(tripletDir.path(), true);
