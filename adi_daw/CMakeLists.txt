@@ -90,7 +90,7 @@ function(adi_isolate_tests)
     # four at a time, MSVC Debug (run 51879255994, 26 December); before, it
     # was a local serial run of 11 November, which did not name the three
     # longest. adi_history_retention_fuzz_tests has its own COST below.
-    foreach(_adi_cost IN ITEMS builtin_realtime:209 migrate:200 midi_clock_continuity:173
+    foreach(_adi_cost IN ITEMS builtin_realtime:209 midi_clock_continuity:173
             slow_device:135 background_render_budget:124
             clip_edit:122 loudness:116 edit_plan:111 project_files:108
             warp_playback:108 mixer:105 undo_walk_budget:104
@@ -1102,7 +1102,12 @@ add_executable(adi_migrate_tests tests/test_migrate.cpp)
 target_link_libraries(adi_migrate_tests PRIVATE adi_core adi_warnings)
 target_compile_definitions(adi_migrate_tests PRIVATE
     ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
-add_test(NAME adi_migrate_tests COMMAND adi_migrate_tests)
+set(_adi_migrate_parts versions files session warp)
+foreach(_part IN LISTS _adi_migrate_parts)
+    add_test(NAME adi_migrate_tests_${_part}
+        COMMAND adi_migrate_tests --part ${_part} ${_adi_migrate_parts})
+    set_tests_properties(adi_migrate_tests_${_part} PROPERTIES COST 50)
+endforeach()
 
 # Schema 1.24: the clip volume curve, Auto Fades and authored fade shapes in a
 # real project file, new and upgraded from 1.23, through close, reopen, Undo

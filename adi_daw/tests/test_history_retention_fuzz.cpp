@@ -4,7 +4,6 @@
 #include "adi/check.hpp"
 #include "adi/history.hpp"
 #include "adi/store.hpp"
-#include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <bit>
@@ -117,13 +116,14 @@ Tables material(const Store& store) {
     return result;
 }
 struct Project {
-    test::TempDirectory directory{"history_retention_fuzz", "project"};
     std::unique_ptr<Store> store;
     Tables original;
     State initial;
     Project() {
         StoreError error{};
-        store = Store::create(directory.path() / "song.adi", error);
+        // This oracle reads the live SQL tables after every commit. It never
+        // closes or reopens the song and checks no file-system behaviour.
+        store = Store::create(":memory:", error);
         require(bool(store), "create history fuzz project");
         store->db().exec("ALTER TABLE project ADD COLUMN future_payload BLOB;UPDATE project SET "
                          "future_payload=X'00FF800001';"
