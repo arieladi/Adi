@@ -8,6 +8,7 @@
 #include "adi/render/heavy_job.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/freeze_state.hpp"
+#include "adi/row_capture.hpp"
 #include "adi/history.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/arrangement_geometry.hpp"
@@ -436,6 +437,68 @@ void flattenRefusesPreFxAudioFrom() {
                                         "AND tap='post_fx'").getInt() == 1,
           flattened.error.empty() ? "SC-277: Flatten keeps a Post FX Audio From" : flattened.error.c_str());
 }
+// SC-628, SC-277: where a frozen track's sound goes after its mixer is not in its render, and a
+// frozen track hears no Audio From but a plug-in output. Live 12 leaves this routing editable.
+void frozenRoutingStaysLive() {
+    Project p;
+    auto &db = p.store->db();
+    Counts counts;
+    auto prepared = freeze::prepareFreeze(*p.store, capture(p, counts), 0, 100);
+    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
+    if (!frozen.ok)
+        throw std::runtime_error(frozen.error);
+    const auto current = [&] {
+        for (const std::int64_t track : {1, 2}) {
+            freeze::FingerprintSpec spec;
+            spec.root = track;
+            const auto row = detail::captureRow(db, "frozen_renders", "track_id", track);
+            if (!row || freeze::state(db, track).at("frozen") != 1 ||
+                freeze::cacheMatch(*row, freeze::fingerprint(*p.store, spec)) != freeze::CacheMatch::Current)
+                return false;
+        }
+        return freeze::staleVolumeTracks(*p.store).empty();
+    };
+    const auto mode = [&] {
+        return db.execAndGet("SELECT coalesce((SELECT mode||coalesce(':'||output_ref,'') FROM track_outputs "
+                             "WHERE track_id=1),'normal')").getString();
+    };
+    const auto input = [&] {
+        return db.execAndGet("SELECT coalesce((SELECT source_track_id||':'||tap FROM track_inputs "
+                             "WHERE track_id=2),'none')").getString();
+    };
+    check(current(), "both tracks start frozen and current");
+    History history(*p.store);
+    const auto edit = [&](const char *type, Payload payload, const std::string &after, bool output,
+                          const char *message) {
+        const auto before = output ? mode() : input();
+        const auto result = OpJournal(*p.store).commit(op(type, std::move(payload)));
+        const auto now = [&] { return output ? mode() : input(); };
+        check(result.ok && now() == after && current(), (std::string(message) + ": " + result.error).c_str());
+        check(history.undo().ok && now() == before && current(),
+              (std::string(message) + ", and Undo keeps the track frozen").c_str());
+        check(history.redo().ok && now() == after && current(),
+              (std::string(message) + ", and Redo keeps the track frozen").c_str());
+    };
+    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "sends_only"}}, "sends_only", true,
+         "Audio To Sends Only on a frozen track");
+    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "ext_out"}, {"ref", "ext:stereo:3"}},
+         "ext_out:ext:stereo:3", true, "Audio To Ext. Out on a frozen track");
+    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "ext_out"}, {"ref", "ext:stereo:2"}},
+         "ext_out:ext:stereo:2", true, "a frozen track's Ext. Out channel");
+    edit("routing.setTrackAudioOutputMode", {{"id", 1}, {"mode", "normal"}}, "normal", true,
+         "a frozen track's Audio To back to Normal");
+    edit("routing.setTrackAudioInput", {{"id", 2}, {"source", 1}, {"tap", "post_fx"}}, "1:post_fx", false,
+         "Audio From on a frozen audio track");
+    // A plug-in output feed is rendered into the freeze (ADR-0292), so it still changes the cache.
+    freeze::FingerprintSpec heard;
+    heard.root = 2;
+    const auto before = freeze::fingerprint(*p.store, heard).hash;
+    db.exec("SAVEPOINT plugin_feed;DELETE FROM track_inputs WHERE track_id=2;"
+            "INSERT INTO track_inputs VALUES(2,1,'plugin_output',2,1)");
+    check(freeze::fingerprint(*p.store, heard).hash != before,
+          "an Audio From plug-in output still changes what the freeze holds");
+    db.exec("ROLLBACK TO plugin_feed;RELEASE plugin_feed");
+}
 void recovery() {
     Project p;
     Counts counts;
@@ -759,6 +822,7 @@ int main() {
         flattenFrozenTrack(0);
         flattenFrozenTrack(750);
         flattenRefusesPreFxAudioFrom();
+        frozenRoutingStaysLive();
         recovery();
         refusals();
         mutedMidiDoesNotForward();

@@ -927,6 +927,11 @@ in the grammar above. An offline render of Main leaves an Ext. Out track
 out but keeps what its sends put into the returns. The earlier preview's
 `no_output` mode is not in the format (ADR-0283 d11).
 
+A frozen track's own Audio To is not in its frozen render, and neither is
+an Audio From other than a plug-in output, because a frozen track monitors
+no input. Both stay editable and keep the freeze. A plug-in output feed and
+the Audio To of a child inside a frozen group are in the render.
+
 The essential project marker `org.adidaw.track-routing/audio_io`, minimum
 reader 1031, says that a reader which ignores these tables would play a
 different sound. Every 1.31 song carries it for the life of the schema, with

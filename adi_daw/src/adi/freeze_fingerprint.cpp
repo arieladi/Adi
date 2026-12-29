@@ -352,6 +352,15 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
         if (row.table == "clip_slots" || row.table == "clip_launch" || row.table == "scenes" ||
             row.table == "auto_fade_settings" || row.table == "clip_beat_origins")
             continue;
+        // Where the root's sound goes after its mixer is live, as its outgoing main route is
+        // (ADR-0059 d4, SC-628). A child's Audio To in a frozen group still changes the group's sum.
+        if (row.table == "track_outputs" && id(value, "track_id") == spec.root)
+            continue;
+        // A frozen track and the children of a frozen group monitor no input. Only a plug-in
+        // output feed is rendered into the cache (ADR-0292), so only that one counts.
+        if (row.table == "track_inputs" && roots.contains(id(value, "track_id")) &&
+            value.value("tap", std::string()) != "plugin_output")
+            continue;
         if (row.table == "tracks" && !selected.contains(id(value, "id")))
             continue;
         if (row.table == "clips" && !clips.contains(id(value, "id")))
