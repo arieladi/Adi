@@ -2008,6 +2008,7 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
     std::swap(synchronizedLocation_,replacement->synchronizedLocation_);
     upgradedFrom_.swap(replacement->upgradedFrom_);lastError_.clear();
     upgradeRefusal_.swap(replacement->upgradeRefusal_);
+    upgradeRefusalCause_.swap(replacement->upgradeRefusalCause_);
     if (cleanup) {
         untitledCleanupReady_ = false;
         untitledCleanup_ = std::move(cleanup);

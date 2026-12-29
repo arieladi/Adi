@@ -349,6 +349,8 @@ public:
     /// Why an older song opened read-only without its upgrade, in words for
     /// the person; empty in every other case.
     [[nodiscard]] const std::string& upgradeRefusal() const { return upgradeRefusal_; }
+    /// The technical cause behind upgradeRefusal(), for a log or a test.
+    [[nodiscard]] const std::string& upgradeRefusalCause() const { return upgradeRefusalCause_; }
 
     [[nodiscard]] SQLite::Database& db() { return *db_; }
     [[nodiscard]] const SQLite::Database& db() const { return *db_; }
@@ -487,7 +489,7 @@ private:
     std::string clientId_;
     std::string clientLabel_;
     std::filesystem::path upgradeBackup_;
-    std::string upgradeRefusal_;
+    std::string upgradeRefusal_, upgradeRefusalCause_;
     std::optional<OpeningHistoryPoint> openingHistory_;
     std::atomic<bool> transportActive_{false};
     std::function<bool()> transportActiveCheck_;

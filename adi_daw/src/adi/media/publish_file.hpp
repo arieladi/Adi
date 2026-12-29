@@ -93,6 +93,8 @@ void injectSyncFaultsForTest(SyncFaults) noexcept;
 // an authoritative replacement alone takes an exclusive lease. POSIX uses a
 // private per-user lease inode keyed by database identity, never an extra DB
 // descriptor whose close could drop SQLite's process record locks. No session row.
+// On Linux the lease also pins the file's inode (O_PATH, which drops no locks), so
+// a file made after this one was deleted never meets this lease on its number.
 class ProjectFileLease final {
 public:
     ~ProjectFileLease();

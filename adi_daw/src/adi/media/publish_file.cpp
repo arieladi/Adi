@@ -308,6 +308,17 @@ std::error_code lockNative(NativeFile file,bool exclusive) noexcept {
 #endif
     return {};
 }
+#if defined(__linux__)
+// Keeps an inode, and so its number, for as long as a lease on that number lasts: ext4 gives a deleted file's
+// number to the next new file at once. Unlike any other descriptor, one opened with O_PATH can be closed without
+// releasing SQLite's process record locks on the database. macOS has no such descriptor, and APFS never gives an
+// inode number out twice.
+NativeFile pinInode(const fs::path& path,std::error_code& error) noexcept {
+    const auto file=::open(path.c_str(),O_PATH|O_CLOEXEC);
+    if(file<0)error=nativeError();
+    return file;
+}
+#endif
 void unlockNative(NativeFile file) noexcept {
 #if defined(_WIN32)
     OVERLAPPED range{};range.OffsetHigh=0x10000000u;(void)UnlockFileEx(file,0,1,0,&range);
@@ -798,11 +809,19 @@ HashResult blake3FileNoBlock(const fs::path& path, std::stop_token stop) noexcep
 }
 struct ProjectFileLease::Impl {
     NativeFile file=invalidFile;
+#if defined(__linux__)
+    NativeFile pin=invalidFile;
+#endif
     fs::path path;
     FileIdentity id;
     bool created=false;
     bool exclusive=false;
-    ~Impl(){closeNative(file);}
+    ~Impl(){
+        closeNative(file);
+#if defined(__linux__)
+        closeNative(pin); // after the lease, so nobody meets the lease on a file that was given this number since
+#endif
+    }
 };
 ProjectFileLease::ProjectFileLease(std::unique_ptr<Impl> value):impl_(std::move(value)){}
 ProjectFileLease::~ProjectFileLease()=default;
@@ -825,11 +844,21 @@ std::shared_ptr<ProjectFileLease> ProjectFileLease::open(const fs::path& path,bo
             identity=identityOf(createdProject.value,error);
         }else identity=identityAt(value->path,error);
         if(!identity)return {};
+#if defined(__linux__)
+        // Before the lease, so that no lease is ever held on a number that is free.
+        value->pin=pinInode(value->path,error);
+        if(value->pin!=invalidFile){
+            const auto pinned=identityOf(value->pin,error);
+            if(!pinned || *pinned!=*identity){if(!error)error=std::make_error_code(std::errc::state_not_recoverable);return {};}
+            value->file=openLeaseInode(*identity,error);
+        }
+#else
         value->file=openLeaseInode(*identity,error);
+#endif
         if(value->file==invalidFile){
-            // The lease folder is unusable (wrong owner or mode, /tmp full or
-            // read-only, out of descriptors). Nobody has adopted the empty
-            // file we just created -- no lease was ever possible -- so take it
+            // No lease can be made: the lease folder is unusable (wrong owner or
+            // mode, /tmp full or read-only), or there are no descriptors left.
+            // Nobody has adopted the empty file we just created -- no lease was ever possible -- so take it
             // back while the name still names it; otherwise a retry at this
             // path would fail as AlreadyExists. A lock refused later is
             // handled below (DF-E12).
