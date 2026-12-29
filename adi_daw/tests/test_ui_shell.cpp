@@ -23148,6 +23148,19 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
             }
         };
         markerSlip(marker, juce::ModifierKeys(command), "SC-230: a one-pixel slip leaves Velocity Deviation and Undo alone");
+        const auto threshold = marker.translated(0.f, kDragSlop);
+        const auto editorBounds = ed.getBounds();
+        ed.mouseDown(pressAt(ed, marker, juce::ModifierKeys(command)));
+        ed.mouseDrag(dragAt(ed, marker, threshold, juce::ModifierKeys(command)));
+        const auto shownDeviation = ed.shown(note(2)).variation.deviation;
+        ed.setSize(ed.getWidth(), ed.getHeight() + 10);
+        const bool shifted = ed.velocityArea().withTrimmedTop(1).getY() != lane.getY();
+        ed.mouseUp(dragAt(ed, marker, threshold));
+        ed.setBounds(editorBounds);
+        check(shifted && shownDeviation < 0 && note(2).variation.deviation == shownDeviation &&
+                  note(2).velocity == 100 && root.command(AppCommands::Undo),
+              "SC-230: a still release keeps the preview after Ctrl/Cmd is lifted and the lane moves");
+        root.frame();
         const auto lower = marker.translated(0.f,12.f);
         const auto before = submitter.nextUndo()->txnId;
         ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
