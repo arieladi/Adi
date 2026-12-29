@@ -35,8 +35,7 @@ class MidiToolPanel final : public juce::Component {
         int resetValue = 0;
         bool keyPressed(const juce::KeyPress&) override;
     };
-    juce::Slider low, high;
-    Parameter amount, offset;
+    Parameter low, high, amount, offset;
     std::array<DiagramButton, 4> enabled;
     std::array<Parameter, 4> pitch, velocity, rotation;
     juce::Rectangle<int> graph() const;
