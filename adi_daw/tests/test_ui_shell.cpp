@@ -34002,6 +34002,30 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
           "a waveform click supplies the sample-local edit point");
     const auto scale = edit.time.scale;
     const juce::Point<float> down{100.f, 6.f}, up{100.f, 26.f};
+    // SC-197: a release can report movement that no drag event delivered.
+    const auto rulerLeft = edit.time.left;
+    const auto rulerUndo = root.undoTitle(false);
+    root.arrangement.followPaused = false;
+    edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseUp(dragAt(edit, down, down.translated(-1.f, 1.f)));
+    check(edit.time.left == rulerLeft && edit.time.scale == scale && !root.arrangement.followPaused,
+          "SC-197: a small slip on the waveform ruler keeps the view and Follow");
+    const auto diagonalRelease = up.translated(-24.f, 0.f);
+    const auto heldBeat = rulerLeft + down.x / scale;
+    edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseUp(dragAt(edit, down, diagonalRelease));
+    check(edit.time.scale > scale && std::abs(edit.time.left + diagonalRelease.x / edit.time.scale - heldBeat) < 1e-6 &&
+              root.arrangement.followPaused && root.undoTitle(false) == rulerUndo,
+          "SC-197: a quick release pans and zooms under the pointer, pauses Follow and leaves Undo alone");
+    edit.time.left = rulerLeft;
+    edit.time.scale = scale;
+    edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseDrag(dragAt(edit, down, up, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseUp(dragAt(edit, down, down));
+    check(std::abs(edit.time.scale - scale) < 1e-6 && std::abs(edit.time.left - rulerLeft) < 1e-6,
+          "SC-197: a release back at the press restores the original waveform view");
+    edit.time.left = rulerLeft;
+    edit.time.scale = scale;
     edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
     edit.mouseDrag(dragAt(edit, down, up, juce::ModifierKeys::leftButtonModifier));
     edit.mouseUp(dragAt(edit, down, up));

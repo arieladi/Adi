@@ -4369,8 +4369,8 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     repaint();
 }
 void SampleEditor::mouseUp(const juce::MouseEvent &e) {
-    // Warp Selection needs the release point even when the last drag stopped short.
-    if (drag_ == Drag::SourceRange)
+    // The release can carry the final movement, even before the first preview.
+    if (drag_ == Drag::SourceRange || (drag_ == Drag::Ruler && e.getPosition() != last_))
         mouseDrag(e);
     const auto drag = std::exchange(drag_, Drag::None);
     const auto *clip = panel.details();
