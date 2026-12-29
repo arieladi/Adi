@@ -23127,6 +23127,27 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.select({2});
         const auto lane = ed.velocityArea().withTrimmedTop(1);
         const juce::Point<float> marker(xAt(5 * beat),static_cast<float>(velocityY(100,lane.getY()+5,lane.getHeight()-10)));
+        const auto markerSlip = [&](juce::Point<float> at, juce::ModifierKeys mods, const char *message) {
+            const auto original = note(2);
+            const auto same = [&](const engine::ClipNote &n) {
+                return n.probability == original.probability && n.variation.deviation == original.variation.deviation;
+            };
+            for (const bool preview : {false, true}) {
+                const auto head = submitter.nextUndo()->txnId;
+                ed.mouseDown(pressAt(ed, at, mods));
+                const auto slip = dragAt(ed, at, at.translated(0.f, 1.f), mods, 800);
+                if (preview) ed.mouseDrag(slip);
+                check(same(ed.shown(note(2))), message);
+                ed.mouseUp(slip);
+                const bool changed = submitter.nextUndo()->txnId != head;
+                check(!changed && same(note(2)), message);
+                if (changed) {
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                }
+            }
+        };
+        markerSlip(marker, juce::ModifierKeys(command), "SC-230: a one-pixel slip leaves Velocity Deviation and Undo alone");
         const auto lower = marker.translated(0.f,12.f);
         const auto before = submitter.nextUndo()->txnId;
         ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
@@ -23172,6 +23193,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseUp(pressAt(ed,chance));
         check(note(2).probability == 5100, "SC-230: pressing and releasing the marker leaves Chance alone");
+        markerSlip(chance, {}, "SC-230: a one-pixel slip leaves Chance and Undo alone");
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseDrag(dragAt(ed,chance,bottom));
         check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
