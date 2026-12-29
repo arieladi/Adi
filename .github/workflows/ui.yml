@@ -151,17 +151,17 @@ jobs:
       - name: Peerless software renders and synthesised keyboard events
         run: |
           set -euo pipefail
-          re='^adi_(ui_(shell|window_state|stack_model|shared_analysis|shared_spectrum|mix_functions|eq_pages|param_capture|analysis_comparison|spectrum_slope|spectrum_average|triggered_scope|microphone_usage|local_network_usage|audio_input_entitlement)|mix_(document|pipeline_document|limiter|limiter_owner|clip|limit_chain|functions|render_intent|pdc_pin|eq|eq_host|eq_pipeline|parameter_feed)|analyser_taps)_tests$|^adi_ui_document_tests_[a-z]+$'
+          re='^adi_(ui_(window_state|stack_model|shared_analysis|shared_spectrum|mix_functions|eq_pages|param_capture|analysis_comparison|spectrum_slope|spectrum_average|triggered_scope|microphone_usage|local_network_usage|audio_input_entitlement)|mix_(document|pipeline_document|limiter|limiter_owner|clip|limit_chain|functions|render_intent|pdc_pin|eq|eq_host|eq_pipeline|parameter_feed)|analyser_taps)_tests$|^adi_ui_(shell|document)_tests_[a-z]+$'
           case "$RUNNER_OS" in
-            macOS) want=36 ;;
-            *)     want=33 ;;
+            macOS) want=44 ;;
+            *)     want=41 ;;
           esac
           n=$(ctest --test-dir "$ADI_UI_BUILD" -C Debug -N -R "$re" | grep -c 'Test *#' || true)
           if [ "$n" -ne "$want" ]; then
             echo "::error::expected $want window tests to match, found $n"
             exit 1
           fi
-          # Seven independent document processes replace the one serial test.
+          # Nine shell and seven document parts replace two serial tests.
           # Keep the number of simultaneous window fixtures bounded.
           # An unset DISPLAY deliberately proves the Linux offscreen path.
           env -u DISPLAY ctest --parallel 2 --test-dir "$ADI_UI_BUILD" -C Debug -R "$re" --no-tests=error --output-on-failure
