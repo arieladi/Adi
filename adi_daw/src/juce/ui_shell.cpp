@@ -87,9 +87,19 @@ bool newerProjectEdit(AdiRootComponent &root, int id) {
            id == C::CueSwitches || id == C::SoloSwitches || id == C::SoloInPlace ||
            id == C::HotSwap || id == C::DrawMode;
 }
-bool deviceOrTrackEditCommand(int id) noexcept {
+bool clipboardCommand(int id) noexcept {
     return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
-           id == AppCommands::Duplicate || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+           id == AppCommands::Duplicate;
+}
+bool deviceOrTrackEditCommand(int id) noexcept {
+    return clipboardCommand(id) || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+}
+// SC-681: these panels handle their own edits. A shortcut they pass on must leave the song alone.
+bool blocksSongClipboard(const AdiRootComponent &root, int id) noexcept {
+    return clipboardCommand(id) &&
+           ((root.browser.isShowing() && root.browser.hasKeyboardFocus(true)) ||
+            (root.undoHistory.isShowing() && root.undoHistory.hasKeyboardFocus(true)) ||
+            (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)));
 }
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
 constexpr bool kHoldHistoryUntilArrangementTakeLands = true;
@@ -1750,7 +1760,7 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.setActive(false);
         info.description = kNewerProjectReason;
     }
-    if (active_ && !active_->isEnabled())
+    if (active_ && (!active_->isEnabled() || blocksSongClipboard(*active_, id)))
         info.setActive(false);
 }
 bool AppCommands::key(const juce::KeyPress &pressed, AdiRootComponent &root, bool allowComputerMidi) {
@@ -8789,7 +8799,7 @@ void AdiRootComponent::showUndoHistory() {
     focusIfShowing(undoHistory.list);
 }
 bool AdiRootComponent::command(int id) {
-    if (!isEnabled())
+    if (!isEnabled() || blocksSongClipboard(*this, id))
         return false;
     if (newerProjectEdit(*this, id))
         return fail(kNewerProjectReason);

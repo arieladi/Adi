@@ -12129,6 +12129,51 @@ void clickThroughPeer(UiPeerRoot &peer, juce::Component &on, juce::Point<int> sp
     }
     juce::ModifierKeys::currentModifiers = {};
 }
+// SC-681: a panel with the keyboard must not edit the song or replace its clipboard.
+void checkPanelClipboard(AppCommands &commands, AdiRootComponent &root, UiPeerRoot &peer, const std::string &where) {
+    commands.activate(root);
+    auto *mappings = commands.manager.getKeyMappings();
+    const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                  juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+    const auto head = OpJournal(root.editStore()).headSeq();
+    const auto generation = commands.clipboardGeneration();
+    const auto &sel = root.arrangement.geometry.selection;
+    const auto track = sel.track;
+    const auto clip = sel.clip;
+    const auto unchanged = [&] {
+        return OpJournal(root.editStore()).headSeq() == head && commands.clipboardGeneration() == generation &&
+               sel.track == track && sel.clip == clip;
+    };
+    for (const auto id : {AppCommands::Cut, AppCommands::Copy, AppCommands::Paste, AppCommands::Duplicate}) {
+        juce::ApplicationCommandInfo info(id);
+        commands.getCommandInfo(id, info);
+        const auto label = "SC-681: " + info.shortName.toStdString() + " in " + where;
+        const bool disabled = (info.flags & juce::ApplicationCommandInfo::isDisabled) != 0;
+        check(disabled, (label + " is disabled in Edit").c_str());
+        if (!disabled) // A live Cut would remove the fixture for the other commands.
+            continue;
+        check(!root.command(id) && unchanged(), (label + " is refused even when invoked directly").c_str());
+        // The search field handles native text shortcuts itself. Leave the system clipboard alone.
+        if (!root.browser.search.hasKeyboardFocus(true)) {
+            const auto keys = mappings->getKeyPressesAssignedToCommand(id);
+            check(!keys.isEmpty(), (label + " has a default shortcut").c_str());
+            if (!keys.isEmpty()) {
+                peer.getPeer()->handleKeyPress(keys[0]);
+                root.frame();
+                check(unchanged(), (label + " by key leaves the song and its clipboard alone").c_str());
+            }
+        }
+        const bool freeKey = mappings->findCommandForKeyPress(remapped) == 0;
+        check(freeKey, (label + " has a free key for remapping").c_str());
+        if (freeKey) {
+            mappings->addKeyPress(id, remapped);
+            peer.getPeer()->handleKeyPress(remapped);
+            mappings->removeKeyPress(remapped);
+            root.frame();
+            check(unchanged(), (label + " by remapped key leaves the song and its clipboard alone").c_str());
+        }
+    }
+}
 // SC-681. Delete or Backspace with the Browser, or one of ADI's own windows, in focus changes
 // nothing in the song: neither the selected track nor the selected clip is deleted.
 void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &dir) {
@@ -12160,9 +12205,9 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
         return track != nullptr && track->clips.size() == 1 && track->clips.front()->id == 50;
     };
     // A wrong deletion is undone, so the next check starts from the same song.
-    const auto press = [&](int code) {
+    const auto press = [&](int code, juce::ModifierKeys mods = {}) {
         const auto head = OpJournal(document->store()).headSeq();
-        peer.getPeer()->handleKeyPress(juce::KeyPress(code));
+        peer.getPeer()->handleKeyPress(juce::KeyPress(code, mods, 0));
         root.frame();
         const bool kept = songKept() && OpJournal(document->store()).headSeq() == head;
         if (!kept) {
@@ -12215,14 +12260,24 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     clickMenuBar();
     check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected track");
+    checkPanelClipboard(commands, root, peer, "the Browser with a track selected");
     arrangement.selectClip(2, 50);
+    arrangement.canvas.grabKeyboardFocus();
     root.frame();
+    check(root.command(AppCommands::Copy) && !commands.clipClipboard().empty(),
+          "SC-681: the Arrangement supplies a real clip for Paste");
     check(sel.clip == 50 && clickPlace(), "SC-681: the clip is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected clip");
     clickMenuBar();
     check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected clip");
+    checkPanelClipboard(commands, root, peer, "the Browser with a clip selected");
+    if (!press('x', juce::ModifierKeys::commandModifier)) {
+        check(false, "SC-681: Cut in the Browser leaves the selected clip");
+        arrangement.selectClip(2, 50);
+        root.frame();
+    }
     // The results list with no row chosen passes its keys to the Browser. A click below its rows
     // gives it the keyboard.
     browser.list.deselectAllRows();
@@ -12234,11 +12289,13 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     clickMenuBar();
     check(browser.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's results list is disabled and leaves the selected clip");
+    checkPanelClipboard(commands, root, peer, "the Browser results");
     clickThroughPeer(peer, browser.search, browser.search.getLocalBounds().getCentre());
     root.frame();
     clickMenuBar();
     check(browser.search.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's search box is disabled and leaves the selected clip");
+    checkPanelClipboard(commands, root, peer, "the Browser search field");
     // The Undo History, opened as the window opens it, with one of its tabs clicked: Delete and
     // Backspace delete neither the selected track nor the selected clip behind it.
     root.showUndoHistory();
@@ -12267,6 +12324,7 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             check(tab->hasKeyboardFocus(false) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
                   ("SC-681: Edit > Delete from the menu with " + what + " is disabled and leaves the selected " +
                    (clip ? "clip" : "track")).c_str());
+            checkPanelClipboard(commands, root, peer, what + (clip ? " with a clip selected" : " with a track selected"));
         }
     }
     // The Undo History's list focused: Edit > Delete from the menu stays disabled while Undo stays active.
@@ -12276,6 +12334,7 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(history.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete() &&
               menuActive(AppCommands::Undo),
           "SC-681: Edit > Delete from the menu in the Undo History list is disabled while Undo stays active");
+    checkPanelClipboard(commands, root, peer, "the Undo History list");
     clickThroughPeer(peer, history.stepsTab, history.stepsTab.getLocalBounds().getCentre());
     root.frame();
     // The panel keeps the Undo and Redo keys for the song.
@@ -12302,6 +12361,9 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     root.frame();
     check(menuActive(AppCommands::DeleteTrack),
           "SC-681: Edit > Delete from the menu is active again once the Arrangement has focus");
+    check(menuActive(AppCommands::Cut) && menuActive(AppCommands::Copy) && menuActive(AppCommands::Paste) &&
+              menuActive(AppCommands::Duplicate),
+          "SC-681: Cut, Copy, Paste and Duplicate are active again in the Arrangement");
     root.command(AppCommands::DeleteTrack);
     root.frame();
     check(trackOf(2) && trackOf(2)->clips.empty(),
@@ -22047,6 +22109,9 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
         commands.activate(root);
         check(editor.chooseLane(mod.id), "SC-226: switch back to the mod wheel lane with a peer");
         root.frame();
+        root.arrangement.canvas.grabKeyboardFocus();
+        check(root.command(AppCommands::Copy) && !commands.clipClipboard().empty(),
+              "SC-681: a copied clip is available before the MIDI envelope editor gets focus");
 
         const auto clipKept = [&] {
             return document->store().db().execAndGet("SELECT COUNT(*) FROM clips WHERE id=" + std::to_string(clip)).getInt() == 1;
@@ -22067,8 +22132,10 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
         editor.grabKeyboardFocus();
         check(editor.hasKeyboardFocus(true) && deleteMenuActive(),
               "SC-226: Edit > Delete is active while a controller breakpoint is selected");
+        checkPanelClipboard(commands, root, peer, "the MIDI envelope editor with a breakpoint selected");
         check(editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !deleteMenuActive(),
               "SC-226: Escape clears the selected controller breakpoint and disables Edit > Delete");
+        checkPanelClipboard(commands, root, peer, "the MIDI envelope editor without a breakpoint selected");
         const auto headAfterEsc = OpJournal(document->store()).headSeq();
         root.command(AppCommands::DeleteTrack);
         root.frame();
