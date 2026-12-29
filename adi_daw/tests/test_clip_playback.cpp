@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "test_groups.hpp"
 #include "temp_directory.hpp"
 #include "clip_ram_fixture.hpp"
 #include "adi/engine/session.hpp"
@@ -2788,44 +2789,45 @@ void smoothCompEdges() {
 int main(int argc,char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     const std::string only=argc>1?argv[1]:"all";
+    test::Groups groups(argc, argv, checks, only);
     test::TempDirectory home{"clip_playback","home"};setHome(home.path());
     try {
-        if(only=="all" || only=="placement")placement();
-        if(only=="all" || only=="loop-edit-warp")loopEditKeepsWarpReader();
-        if(only=="all" || only=="unwarped-tempo")unwarpedTempoChanges();
-        if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
-        if(only=="all" || only=="monitor-input")liveInputMonitoring();
-        if(only=="all" || only=="take-lanes"){takeLanePlayback();takeAuditionWhilePlaying();}
-        if(only=="all" || only=="join") existingFadeJoin();
-        if(only=="all" || only=="join") threeClipJoin();
-        if(only=="all" || only=="tone") steadyToneJoin();
-        if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
-        if(only=="all" || only=="volume-envelope"){
+        if (groups.begin("audio", "placement")) placement();
+        if (groups.begin("audio", "loop-edit-warp")) loopEditKeepsWarpReader();
+        if (groups.begin("audio", "unwarped-tempo")) unwarpedTempoChanges();
+        if (groups.begin("audio", "reverse")) {reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
+        if (groups.begin("audio", "monitor-input")) liveInputMonitoring();
+        if (groups.begin("audio", "take-lanes")) {takeLanePlayback();takeAuditionWhilePlaying();}
+        if (groups.begin("edits", "join")) {existingFadeJoin();threeClipJoin();}
+        if (groups.begin("edits", "tone")) steadyToneJoin();
+        if (groups.begin("edits", "properties")) {properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
+        if (groups.begin("edits", "volume-envelope")) {
             volumeEnvelopePlayback();croppedVolumeEnvelopePlayback();warpedVolumeEnvelopePlayback();
             offlineVolumeEnvelopePlayback();
         }
-        if(only=="all" || only=="fades"){editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
-        if(only=="all" || only=="auto-fades")automaticFades();
-        if(only=="all" || only=="smooth-comp-edges")smoothCompEdges();
-        if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
-        if(only=="all" || only=="seeks"){seeksAndStalls();arrangementRamMode();}
-        if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}
+        if (groups.begin("edits", "fades")) {editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
+        if (groups.begin("edits", "auto-fades")) automaticFades();
+        if (groups.begin("edits", "smooth-comp-edges")) smoothCompEdges();
+        if (groups.begin("edits", "split")) {splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
+        if (groups.begin("seeks", "seeks")) {seeksAndStalls();arrangementRamMode();}
+        if (groups.begin("conversion", "conversion")) {conversion();stereoConversionMatchesSinc();}
         if(only=="realtime-conversion")realtimeConversion();
-        if(only=="all" || only=="markers"){sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}
-        if(only=="all" || only=="refresh")refreshAndVariableBlocks();
-        if(only=="all" || only=="unsupported")unsupported();
-        if(only=="all" || only=="unplayed-media")missingMediaOnUnplayedClips();
-        if(only=="all" || only=="segments")segmentsAndCrop();
-        if(only=="all" || only=="ahead")readAhead();
-        if(only=="all" || only=="relative")relativeProject();
-        if(only=="all" || only=="endpoint"){fractionalEndpoint();anchoredTrimPlayback();trimAcrossTempoWithSourceEnd();signedPhysicalAudioOffset();pinnedMarkerOrderWitness();}
-        if(only=="all" || only=="highRates")highRates();
-        if(only=="all" || only=="shared-wav")sharedWavReaders();
+        if (groups.begin("audio", "markers")) {sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}
+        if (groups.begin("audio", "refresh")) refreshAndVariableBlocks();
+        if (groups.begin("audio", "unsupported")) unsupported();
+        if (groups.begin("audio", "unplayed-media")) missingMediaOnUnplayedClips();
+        if (groups.begin("audio", "segments")) segmentsAndCrop();
+        if (groups.begin("seeks", "ahead")) readAhead();
+        if (groups.begin("edits", "relative")) relativeProject();
+        if (groups.begin("edits", "endpoint")) {fractionalEndpoint();anchoredTrimPlayback();trimAcrossTempoWithSourceEnd();signedPhysicalAudioOffset();pinnedMarkerOrderWitness();}
+        if (groups.begin("conversion", "highRates")) highRates();
+        if (groups.begin("audio", "shared-wav")) sharedWavReaders();
         if(only=="--large-clip-memory-only")largeClipMemory();
-        if(only=="all" || only=="pins")decodedPins();
-        if(only=="all" || only=="inputs")externalSourceSnapshots();
+        if (groups.begin("audio", "pins")) decodedPins();
+        if (groups.begin("audio", "inputs")) externalSourceSnapshots();
     }
     catch(const std::exception& e){check(false,e.what());}
+    if (!groups.complete()) return 2;
     check(callbackAllocations.load()==0,"callback allocates nothing");
     check(audio::callbackFileIo.load()==0,"no file I/O on the audio thread");
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);
