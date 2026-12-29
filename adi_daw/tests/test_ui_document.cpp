@@ -9023,6 +9023,12 @@ void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
     auto &session = doc->session();
     using engine::EventType;
     check(session.enqueueMidiInput(100, {0, EventType::NoteOn, 1, 64, 9, 0, 1.}, 100) &&
+              session.enqueueMidiInput(325, {0, EventType::NoteExpression, 1,
+                   static_cast<std::uint16_t>(ExpressionDim::Pitch), 9, 0, 3.}, 250) &&
+              session.enqueueMidiInput(325, {0, EventType::NoteExpression, 1,
+                   static_cast<std::uint16_t>(ExpressionDim::Pressure), 9, 0, .5}, 250) &&
+              session.enqueueMidiInput(325, {0, EventType::NoteExpression, 1,
+                   static_cast<std::uint16_t>(ExpressionDim::Timbre), 9, 0, .25}, 250) &&
               session.enqueueMidiInput(350, {0, EventType::NoteOff, 1, 64, 9, 0, .5}, 275),
           "SC-50: a release arrives 75 frames late across the wrap");
     while (io.streamTimeSamples < 640)
@@ -9052,6 +9058,13 @@ void arrangementMidiReleaseTiming(const std::filesystem::path &path) {
                   note.releaseVelocity == 64,
               monitored ? "SC-50: Monitor In keeps the release heard after the wrap"
                         : "SC-50: Monitor Off keeps the release played before the wrap");
+        const auto &curves = clip->noteExpressions.curves;
+        check(curves.size() == 3 && std::ranges::all_of(curves, [&](const auto &curve) {
+                  return curve.noteId == note.id && curve.points.size() == 1 &&
+                         curve.points.front().time_ticks == ticks(monitored ? 225 : 150);
+              }),
+              monitored ? "SC-239: monitored expression keeps its heard offset across the wrap"
+                        : "SC-239: bend, pressure and slide stay where played before the wrap");
     }
 }
 void arrangementMidiLoopRecord(const std::filesystem::path &path, bool mixed) {

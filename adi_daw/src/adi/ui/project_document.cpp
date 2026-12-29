@@ -218,7 +218,7 @@ struct ProjectDocument::MidiRecording {
     std::int64_t unwrap(const Track &track, std::int64_t at, const Track::Held &held,
                         std::optional<std::int64_t> sample = {}) const noexcept {
         auto laps = track.completed.size() - held.pass;
-        // SC-50: a delayed release can belong to an earlier pass. Go back in samples
+        // SC-50, SC-239: a delayed release or expression can belong to an earlier pass. Go back in samples
         // before converting to ticks, as the tempo at the two loop edges can differ.
         if (sample && loop && laps && *sample < loop->beginSample) {
             do {
@@ -396,8 +396,8 @@ struct ProjectDocument::MidiRecording {
                 auto &material = owner(track, held->second);
                 auto &note = material.notes[held->second.index];
                 auto &shown = take.notes[shownIndex(track, held->second)];
+                const auto unwrapped = unwrap(track, at, held->second, sample);
                 if (event.type == engine::EventType::NoteOff) {
-                    const auto unwrapped = unwrap(track, at, held->second, sample);
                     note.duration = std::max<std::int64_t>(1, unwrapped - shown.start);
                     shown.end = std::min(take.end, shown.start + note.duration);
                     note.releaseVelocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
@@ -418,7 +418,7 @@ struct ProjectDocument::MidiRecording {
                                                                          : std::clamp(event.value, 0.0, 1.0);
                     auto &lane = material.expression[{note.id, dimension}];
                     ExpressionPoint point{};
-                    point.time_ticks = std::max(shown.start, unwrap(track, at, held->second)) - shown.start;
+                    point.time_ticks = std::max(shown.start, unwrapped) - shown.start;
                     point.value = static_cast<float>(value);
                     point.curve = static_cast<std::uint8_t>(Curve::Hold);
                     if (!lane.empty() && point.time_ticks <= lane.back().time_ticks) {
