@@ -2674,3 +2674,7 @@ Mouse release audit · landing 34 · 41 definitions under the DAW source tree, i
 ## Track height through release · l-builder-d · 29 December 2026
 
 CLAIMED SC-436, l-builder-d, 2026-12-29 · Follow-up to `groupTracks` and `footRows` on the waveform and drag audit branch. Both the track name and mixer edges should apply the released height, including a pinned return. Plan about 18 test lines and 4 source lines.
+
+## Locator and loop drag release · l-builder-d · 29 December 2026
+
+CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to `arrangementScrubEdgeScroll` in the drag audit. Keep the grab offset through release without an extra edge scroll. Check the time signature move in the same handler and the Note Editor edge drags. Plan about 40 test lines and 10 source lines.
