@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/copy-samples-in` at `d4eb5b318` — LAND
+
+- **Branch:** `codex/copy-samples-in` (`d4eb5b318`, 15 commits `eaaeccfcd`..`d4eb5b318`: PD-17)
+- **Diff checked:** `adi_daw/src/adi/{check.{hpp,cpp},clip_commands.{hpp,cpp},drum_pad.hpp,import_copy.hpp,library_transfer.{hpp,cpp},material_commands.{hpp,cpp},project_files.cpp,sample_slots.{hpp,cpp}}`, `adi_daw/src/adi/media/{collect_export.cpp,owned_sample.hpp,separated_stems.cpp,stem_import.cpp}`, `adi_daw/src/adi/settings/registry.cpp`, `adi_daw/src/adi/ui/{import_choices.hpp,project_document.{hpp,cpp}}`, `adi_daw/src/juce/{ui_browser.cpp,ui_clipview.cpp,ui_main.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`a18e55f91867`) and vs `codex/save-rescue` (`54622cc3ea7e`). (Note: per `core-3`, Windows GUI suites + native stem decoding still run on Windows CI.)
+- **Verdict:** **LAND**
+- **Summary:** Defaults `files.copyImportedMedia` (`registry.cpp:435`) and core import/drop/slot/library-transfer paths to copying samples into `audio/import-<blake3><detected_ext>` (`material_commands.cpp:116-160`), publishes atomically inside `beforeCommit` via shared `commitWithImports` + identity-checked `PublishedRollback` (`material_commands.cpp:1379-1452`), reuses verified owned copies across Undo branches, Collect All and Save, and stem imports (`owned_sample.hpp`, `project_files.cpp:2162-2173`, `separated_stems.cpp`, `stem_import.cpp`), and surfaces remaining in-place external paths in `checkProject`, `Save As`/`Save Copy`, and `Collect and Export` (`noteInPlace` / `mediaUsedInPlace`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Import a sample, press Undo, then import the same audio (even renamed) on a new Undo branch — or hit disk-full / failed commit mid-batch during multi-pad or stem import:** **Does NOT delete bytes needed by another Undo branch or leave corrupt/partial imports.** `planCopy` (`material_commands.cpp:148-154`) keys destinations by full BLAKE3 digest + detected format (independent of `mediaId` and filename); `publishMaterialFile` (`1388-1411`) and `commitStemImport` (`stem_import.cpp:317-335`) record only newly published identities in `PublishedRollback`, so rollback never removes pre-existing owned bytes reused across branches.
+  2. **Have another program modify a sample while ADI is importing/copying it, or point `audio/` through a symlink:** **Does NOT silently store mismatched bytes or write outside the project folder.** `prepareAudio` (`material_commands.cpp:214,227`), `stageImportCopy` (`430-432`), and `publishMaterialFile` (`1381-1387,1399`) verify BLAKE3 digests before and after staging and reject symlink destinations; `ownedSampleLocation` (`owned_sample.hpp:8-20`) requires canonical containment under `audio/`, `Samples/`, or `freeze-<hash>.wav`.
+  3. **Use "Never" (in-place mode) or open an older song whose `rel_path` went missing and fell back to `abs_path_hint`, then move/share the song:** **Does NOT silently omit external dependencies without notice.** `noteInPlace` (`project_files.cpp:480-509`) runs playback's `resolveMedia` fallback order to detect outside hits even when a stale `rel_path` is present, reporting them in `checkProject` (`check.cpp:668-669`), `Save As`/`Save Copy` warnings (`project_files.cpp:1875-1881`), and `Collect and Export` (`collect_export.cpp:156,193-200`).
+
+---
+
 ## 2026-12-29 — Review: `codex/save-rescue` at `5d561a7c6` — LAND
 
 - **Branch:** `codex/save-rescue` (`5d561a7c6`, 5 commits `0a51dcd6e`..`5d561a7c6`: J10-6, J10-4, J10-8, J10-3, J10-5)
