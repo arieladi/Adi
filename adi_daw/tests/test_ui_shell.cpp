@@ -24123,6 +24123,37 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
                   part(xAt(8 * beat), foot) == Part::None && ed.rulerSelection() == Part::None,
               "the brace's ends and its bar are in the ruler's upper half, the two markers in its lower");
         const auto marker = ed.insertMarker();
+        // SC-225: cancelling a ruler preview ends the press, including subsequent auto-repeat events.
+        for (const bool undoRuler : {false, true}) {
+            const auto head = History(*store).head();
+            const auto priorLoop = ed.loopBrace();
+            const auto priorEnd = ed.markerX(true);
+            const juce::Point<float> handle{xAt(12 * beat) - (undoRuler ? 1.f : 0.f), undoRuler ? foot : top};
+            const auto heldAt = handle.withX(xAt(9 * beat));
+            drag(handle, heldAt, false);
+            check(undoRuler ? ed.markerX(true) != priorEnd : ed.loopBrace() != priorLoop,
+                  "SC-225: the Note Editor ruler shows the pending edit before cancellation");
+            const bool handled = undoRuler ? root.command(AppCommands::Undo)
+                                           : ed.keyPressed(key(juce::KeyPress::escapeKey));
+            const bool keptStep = History(*store).head() == head;
+            if (!keptStep && undoRuler) {
+                root.command(AppCommands::Redo);
+                root.frame();
+            }
+            ed.mouseDrag(dragAt(ed, handle, heldAt.withX(xAt(8 * beat))));
+            check(ed.markerX(true) == priorEnd && ed.loopBrace() == priorLoop && ed.rulerSelection() == Part::None,
+                  "SC-225: motion after cancellation cannot restore the ruler preview or selection");
+            ed.mouseUp(dragAt(ed, handle, heldAt.withX(xAt(7 * beat))));
+            root.frame();
+            const bool wrote = History(*store).head() != head;
+            check(handled && keptStep && !wrote && endMarkerOf(details()) == 8 * beat && loopLengthOf(details()) == 8 * beat,
+                  undoRuler ? "SC-225: Undo cancels the End marker drag and keeps the previous edit"
+                            : "SC-225: Escape cancels the loop edge through release");
+            if (wrote) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        }
         // The brace's end, dragged.
         drag({xAt(12 * beat), top}, {xAt(8 * beat) + 2.f, top}, false);
         check(ed.loopBrace() && std::abs(ed.loopBrace()->getEnd() - static_cast<int>(xAt(8 * beat))) <= 1 && loopLengthOf(details()) == 8 * beat,

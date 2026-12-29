@@ -1424,6 +1424,16 @@ void NoteEditor::rulerDrag(const juce::ModifierKeys &mods) {
         break;
     }
 }
+bool NoteEditor::cancelRulerDrag() {
+    if (!hasRulerDrag())
+        return false;
+    drag_ = Drag::None;
+    rulerDrag_ = picked_ = RulerPart::None;
+    loopPreview_.reset();
+    markerPreview_.reset();
+    repaint();
+    return true;
+}
 bool NoteEditor::rulerKey(const juce::KeyPress &k) {
     const auto *clip = panel.details();
     if (clip == nullptr || picked_ == RulerPart::None)
@@ -1431,6 +1441,8 @@ bool NoteEditor::rulerKey(const juce::KeyPress &k) {
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
     if (code == juce::KeyPress::escapeKey) {
+        if (cancelRulerDrag())
+            return true;
         picked_ = RulerPart::None;
         repaint();
         return true;
@@ -5599,7 +5611,7 @@ void ClipViewPanel::numberChanged(Field field, bool typed) {
 }
 void ClipViewPanel::visibilityChanged() {
     if (!isVisible()) {
-        sample.cancelMarkerDrag();
+        cancelMarkerDrag();
         envelopes.cancelGesture();
         closeEditor();
         cancelFieldDrag();
@@ -5609,9 +5621,10 @@ void ClipViewPanel::showEnvelopes(bool show) {
     if ((show && !midi() && !audioLanes()) || envelopesShown_ == show)
         return;
     envelopesShown_ = show;
-    if (show)
+    if (show) {
+        cancelMarkerDrag();
         notes.releasePianoPreview();
-    else
+    } else
         envelopes.cancelGesture();
     resized();
     repaint();
@@ -5956,6 +5969,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         if (other) {
             closeEditor();
             cancelFieldDrag();
+            notes.cancelRulerDrag();
             notes.select({});
             if (midi())
                 notes.showClip();

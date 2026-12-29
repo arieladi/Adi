@@ -3036,7 +3036,7 @@ void AdiRootComponent::refreshHistoryControls() {
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
                                     !recordingHeld && (editHeld() || infoTextChanged()),
                                     !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld(),
-                                    clipView.sample.hasMarkerDrag()};
+                                    clipView.hasMarkerDrag()};
     if (historyControlState_ == state)
         return;
     historyControlState_ = state;
@@ -5557,7 +5557,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (infoTextChanged())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb + " Edit Info Text", true};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (clipView.sample.hasMarkerDrag() || clipView.hasToolPreview() || editHeld())
+    if (clipView.hasMarkerDrag() || clipView.hasToolPreview() || editHeld())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -8815,9 +8815,9 @@ bool AdiRootComponent::command(int id) {
         if (!takingBackOwnStep_ && !commitInfoText())
             return false;
         // Undo the uncommitted preview without touching the preceding step or the redo chain.
-        if (!takingBackOwnStep_ && clipView.sample.hasMarkerDrag()) {
+        if (!takingBackOwnStep_ && clipView.hasMarkerDrag()) {
             if (id == AppCommands::Redo) return false;
-            return clipView.sample.cancelMarkerDrag();
+            return clipView.cancelMarkerDrag();
         }
         if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;

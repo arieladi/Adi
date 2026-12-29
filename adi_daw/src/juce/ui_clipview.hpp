@@ -259,6 +259,8 @@ class NoteEditor final : public juce::Component {
     enum class RulerPart { None, LoopStart, LoopEnd, Loop, StartMarker, EndMarker };
     RulerPart rulerPartAt(juce::Point<int>) const noexcept;
     RulerPart rulerSelection() const noexcept { return picked_; }
+    bool hasRulerDrag() const noexcept { return drag_ == Drag::Ruler; }
+    bool cancelRulerDrag();
     // Where a marker stands in the ruler, as shown: the Start marker, or the End marker.
     int markerX(bool end) const noexcept;
     // The time selection (manual 10.5.2): from the insert marker to where a drag across empty space,
@@ -637,6 +639,8 @@ class ClipViewPanel final : public juce::Component,
     juce::Rectangle<int> midiToolBox() const noexcept;
     MidiToolPanel* midiTools() const noexcept { return midiTools_.get(); }
     bool hasToolPreview() const noexcept;
+    bool hasMarkerDrag() const noexcept { return notes.hasRulerDrag() || sample.hasMarkerDrag(); }
+    bool cancelMarkerDrag() { return notes.cancelRulerDrag() || sample.cancelMarkerDrag(); }
     void cancelTool();
     bool finishTool();
     // Add Interval: the size, in semitones, or in the scale's degrees while the clip's Scale Mode is on.

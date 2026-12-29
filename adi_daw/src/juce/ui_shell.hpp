@@ -704,7 +704,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = clipView.sample.hasMarkerDrag() || clipView.hasToolPreview() || editHeld() || infoTextChanged();
+        const bool held = clipView.hasMarkerDrag() || clipView.hasToolPreview() || editHeld() || infoTextChanged();
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
