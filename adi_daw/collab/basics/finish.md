@@ -3027,3 +3027,7 @@ SC-682 · `clipViewDeleteKeepsClip` and `envelopeBreakpointStaysChosen` · plann
 
 Full run passed on b39cc3ee7 with warnings as errors. Six validators, 394 core suites, four UI suites, four export and four plug-in suites passed. One optional loudness self-skip. All 27 GUI targets passed, six of them separately. No timeouts from the pause, no timing conclusions. Includes #1019 and the SC-681 branch in landing 37.
 For win: codex/sc682-audio-clipboard-focus at b39cc3ee7 is ready.
+
+## Clipboard shortcuts in the two analysis windows · repairs · 2026-12-29
+
+CLAIMED SC-681, repairs, 2026-12-29 · Separate follow-up to the landed Delete checks in `browserDeleteKeepsSong`. The Analysis and Analysers window frames forward Cut, Copy, Paste and Duplicate keys to the song. Check default and reassigned shortcuts on their title bars and the page chooser with a selected clip. Leave Mix View, plug-in windows and transport keys alone. Plan 8 source and 45 test lines. Independent of the pending Browser, History and Clip View changes.
