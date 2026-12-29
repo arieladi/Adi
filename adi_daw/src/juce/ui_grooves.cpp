@@ -191,12 +191,14 @@ void GroovePoolView::Table::mouseDown(const juce::MouseEvent& e) {
         menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this));
     } else if (e.x>=nameWidth) {
         field = (e.x-nameWidth)/cellWidth;
+        pointer = e.position;
         if (field>0 && field<columns) original = *values(preview)[static_cast<std::size_t>(field-1)];
     }
 }
 void GroovePoolView::Table::mouseDrag(const juce::MouseEvent& e) {
     if (field>0 && field<columns) {
         auto& v = *values(preview)[static_cast<std::size_t>(field-1)];
+        pointer = e.position;
         v = std::clamp(original-e.getDistanceFromDragStartY()*(e.mods.isShiftDown()?.1:1.),field==4?-100.:0.,100.);
         repaint();
     } else if (selected && e.getMouseDownX()<nameWidth && e.mouseWasDraggedSinceMouseDown()) {
@@ -205,8 +207,9 @@ void GroovePoolView::Table::mouseDrag(const juce::MouseEvent& e) {
     }
 }
 void GroovePoolView::Table::mouseUp(const juce::MouseEvent& e) {
-    // The final motion may arrive only on release. Never start a name drag here.
-    if (field>0 && field<columns) mouseDrag(e);
+    // The final motion may arrive only on release. Never start a name drag here. A still release keeps
+    // the preview, also when Shift was let go first.
+    if (field>0 && field<columns && e.position!=pointer) mouseDrag(e);
     const int column = std::exchange(field,-1);
     if (column>0 && column<columns && *values(preview)[static_cast<std::size_t>(column-1)]!=original)
         panel.write(selected,preview);

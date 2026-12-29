@@ -33166,7 +33166,8 @@ void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId) {
     const auto original = percentages();
     const auto head = [&] { return OpJournal(root.editStore()).headSeq(); };
     const auto before = head();
-    const auto gesture = [&](int column, int previewY, int releaseY, bool fine, double value, const char *why) {
+    const auto gesture = [&](int column, int previewY, int releaseY, bool fine, double value, const char *why,
+                             bool changeShift = false) {
         // The first pattern starts below the heading. Base precedes the four percentages.
         const juce::Point<float> down{132.f + (static_cast<float>(column) + 1.5f) * 62.f, 31.f};
         constexpr int shift = juce::ModifierKeys::shiftModifier;
@@ -33175,7 +33176,8 @@ void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId) {
         if (previewY != 0)
             table->mouseDrag(dragAt(*table, down, down.translated(0.f, static_cast<float>(previewY)), mods));
         check(head() == before, "SC-240: a pool percentage preview writes no edit");
-        table->mouseUp(dragAt(*table, down, down.translated(0.f, static_cast<float>(releaseY)), mods));
+        const auto last = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | (fine != changeShift ? shift : 0));
+        table->mouseUp(dragAt(*table, down, down.translated(0.f, static_cast<float>(releaseY)), last));
         root.frame();
         auto expected = original;
         expected[static_cast<std::size_t>(column)] = value;
@@ -33191,6 +33193,8 @@ void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId) {
     gesture(0, -3, -12, false, 47., "SC-240: Quantize follows the last movement on release");
     gesture(1, 0, 14, false, 68., "SC-240: a quick Timing move works without an intermediate drag");
     gesture(2, -5, -25, true, 15.5, "SC-240: Shift gives tenths through Random release");
+    gesture(2, -50, -50, true, 18., "SC-240: letting go of Shift before a still release keeps the shown value", true);
+    gesture(2, -50, -50, false, 63., "SC-240: pressing Shift before a still release keeps the shown value", true);
     gesture(3, 10, 75, false, -100., "SC-240: Velocity reaches its signed lower bound on release");
     gesture(1, 12, 0, false, 82., "SC-240: returning to the press point cancels the preview");
 }
