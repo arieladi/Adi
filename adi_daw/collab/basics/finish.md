@@ -2623,3 +2623,8 @@ CLAIMED SC-367, checker, 2026-12-28 · follow-up requested by win on 383db72b3. 
 CLAIMED SC-491, l-builder-d, 2026-12-29 · Follow-up to `arrangementRulerNavigation` on the deferred view save branch. The beat-time ruler ignores movement between the last drag event and release. Exercise quick zoom, return to the start, the drag threshold, and the setting for horizontal panning only. Plan +25 test lines and about 4 source lines.
 
 CLAIMED SC-366, l-builder-d, 2026-12-29 · Follow-up to `arrangementRulerNavigation` for the time ruler below the lanes. Account for the last horizontal movement when saving on release, including fast pans, a return to the start and Follow. Plan about +20 test lines and 3 source lines.
+
+## MIDI output timing behind a slow device · Codex Pro recorder · 29 December 2026
+SC-702 · midiPortBehindSlowDevice in adi_slow_device_tests · planned +85, final +98 / -18. A held note releases once at the Track Activator step and the note on that boundary stays silent, direct to a port and through the staged MIDI To track route. The existing document and output feed gave samples 96000 and 104880 without and with 8880 samples of delay for both 512 and 129 frame blocks. Reinstating the old mute clock locally released the direct note 8880 samples early at both sizes. No physical MIDI port or format change.
+Full run passed on 10bb64d59 with warnings as errors, all six validators, all 27 GUI targets, native export and 16 focused T6 checks passed. The optional FFmpeg comparison was skipped.
+For win: codex/slow-midi-output at 10bb64d59 is ready
