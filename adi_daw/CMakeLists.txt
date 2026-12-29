@@ -91,9 +91,9 @@ function(adi_isolate_tests)
     # was a local serial run of 11 November, which did not name the three
     # longest. adi_history_retention_fuzz_tests has its own COST below.
     foreach(_adi_cost IN ITEMS background_render_budget:124
-            clip_edit:122 loudness:116 edit_plan:111 project_files:108
-            warp_playback:108 mixer:105 undo_walk_budget:104
-            streaming_warp_playback:102 recording_commands:88 render_queue:86
+            clip_edit:122 edit_plan:111 project_files:108
+            mixer:105 undo_walk_budget:104
+            recording_commands:88 render_queue:86
             param_live_replay:86 builtin_devices:82 mix_focus:81)
         string(REPLACE ":" ";" _adi_cost "${_adi_cost}")
         list(GET _adi_cost 0 _adi_name)
@@ -2563,13 +2563,27 @@ add_test(NAME adi_warp_actions_tests COMMAND adi_warp_actions_tests)
 
 add_executable(adi_warp_playback_tests tests/test_warp_playback.cpp)
 target_link_libraries(adi_warp_playback_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_warp_playback_tests COMMAND adi_warp_playback_tests)
+set(_adi_warp_playback_parts clips modes long edits)
+foreach(_part IN LISTS _adi_warp_playback_parts)
+    add_test(NAME adi_warp_playback_tests_${_part}
+        COMMAND adi_warp_playback_tests --part ${_part} ${_adi_warp_playback_parts})
+    set_tests_properties(adi_warp_playback_tests_${_part} PROPERTIES COST 30)
+endforeach()
 
 add_executable(adi_pitch_rates_tests tests/test_pitch_rates.cpp)
 target_link_libraries(adi_pitch_rates_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_pitch_rates_tests COMMAND adi_pitch_rates_tests)
 
-foreach(suite streaming_warp_playback streaming_warp_rates realtime_warp_r3 realtime_warp_alignment warp_launch)
+add_executable(adi_streaming_warp_playback_tests tests/test_streaming_warp_playback.cpp)
+target_link_libraries(adi_streaming_warp_playback_tests PRIVATE adi_core adi_warnings)
+set(_adi_streaming_warp_playback_parts ramp steady reverse export)
+foreach(_part IN LISTS _adi_streaming_warp_playback_parts)
+    add_test(NAME adi_streaming_warp_playback_tests_${_part}
+        COMMAND adi_streaming_warp_playback_tests --part ${_part} ${_adi_streaming_warp_playback_parts})
+    set_tests_properties(adi_streaming_warp_playback_tests_${_part} PROPERTIES COST 30)
+endforeach()
+
+foreach(suite streaming_warp_rates realtime_warp_r3 realtime_warp_alignment warp_launch)
     add_executable(adi_${suite}_tests tests/test_${suite}.cpp)
     target_link_libraries(adi_${suite}_tests PRIVATE adi_core adi_warnings)
     add_test(NAME adi_${suite}_tests COMMAND adi_${suite}_tests)

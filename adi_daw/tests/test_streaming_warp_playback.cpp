@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #define ADI_TEST_COUNT_REPLACED_DELETE
+#include "test_groups.hpp"
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
 
@@ -102,9 +103,10 @@ constexpr std::uint32_t arrangementBeats = 2 * sourceBeats;
 constexpr std::uint32_t sourceFrames = framesPerBeat * sourceBeats;
 constexpr std::int32_t maxFrames = 512;
 
-int failures = 0;
+int checks = 0, failures = 0;
 
 void check(bool ok, const char* label) {
+    ++checks;
     if (!ok) {
         ++failures;
         std::printf("FAIL: %s\n", label);
@@ -981,7 +983,7 @@ void playbackExportAndReopen(std::string_view mode, bool bezier) {
 }
 }
 
-int main() {
+int main(int argc, char **argv) {
     try {
         test::TempDirectory cache{"streaming_warp", "cache"};
 #if defined(_WIN32)
@@ -989,29 +991,31 @@ int main() {
 #else
         if (setenv("ADI_HOME", cache.path().c_str(), 1) != 0) throw std::runtime_error("set Warp test cache");
 #endif
-        tempoRamp("beats", Precision::Float32, sourceRate, 4);
-        tempoRamp("re-pitch", Precision::Float64, 44100, 4);
+        test::Groups groups(argc, argv, checks);
+        if (groups.begin("ramp", "ramp-beats")) tempoRamp("beats", Precision::Float32, sourceRate, 4);
+        if (groups.begin("ramp", "ramp-repitch")) tempoRamp("re-pitch", Precision::Float64, 44100, 4);
         // Texture moves individual grains on purpose. Its default 65 ms grain
         // and 25% fluctuation allow around 16 ms of displacement before stretch.
-        tempoRamp("texture", Precision::Float32, sourceRate, 1024);
-        typedTempo("beats", 4 * framesPerBeat, 4);
-        typedTempo("complex", 12 * 8192 + 64, 160);
-        r3UsesLocalTempoDomain();
-        steadyTempo("beats", 120.0);
-        steadyTempo("re-pitch", 100.0);
-        reverseRePitch(false);
-        reverseRePitch(true);
-        reverseBeatsAttacks();
-        reverseTexture();
-        reverseTextureTypedTempo();
-        reverseTextureRenderCursor();
-        steadyTempo("texture", 120.0);
+        if (groups.begin("ramp", "ramp-texture")) tempoRamp("texture", Precision::Float32, sourceRate, 1024);
+        if (groups.begin("ramp", "typed-beats")) typedTempo("beats", 4 * framesPerBeat, 4);
+        if (groups.begin("ramp", "typed-complex")) typedTempo("complex", 12 * 8192 + 64, 160);
+        if (groups.begin("ramp", "local-tempo")) r3UsesLocalTempoDomain();
+        if (groups.begin("steady", "steady-beats")) steadyTempo("beats", 120.0);
+        if (groups.begin("steady", "steady-repitch")) steadyTempo("re-pitch", 100.0);
+        if (groups.begin("reverse", "reverse-constant")) reverseRePitch(false);
+        if (groups.begin("reverse", "reverse-ramp")) reverseRePitch(true);
+        if (groups.begin("reverse", "reverse-attacks")) reverseBeatsAttacks();
+        if (groups.begin("reverse", "reverse-texture")) reverseTexture();
+        if (groups.begin("reverse", "reverse-typed")) reverseTextureTypedTempo();
+        if (groups.begin("reverse", "reverse-cursor")) reverseTextureRenderCursor();
+        if (groups.begin("steady", "steady-texture")) steadyTempo("texture", 120.0);
         // Real-time and offline R3 use different spectral histories around
         // transients. Compare at -22 dBFS peak and -48 dBFS RMS error.
-        steadyTempo("complex", 120.0, 0.08f, 0.004);
-        preparedFallbackNotice();
-        playbackExportAndReopen("complex", false);
-        playbackExportAndReopen("beats", true);
+        if (groups.begin("steady", "steady-complex")) steadyTempo("complex", 120.0, 0.08f, 0.004);
+        if (groups.begin("steady", "fallback")) preparedFallbackNotice();
+        if (groups.begin("export", "export-complex")) playbackExportAndReopen("complex", false);
+        if (groups.begin("export", "export-beats")) playbackExportAndReopen("beats", true);
+        if (!groups.complete()) return 2;
     } catch (const std::exception& error) {
         check(false, error.what());
     }
