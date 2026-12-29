@@ -27013,6 +27013,34 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
     check(before && afterCancel && before->txnId == afterCancel->txnId && root.reader().findTrack(1)->clips.size() == 2,
           "SC-372: releasing a cancelled drag creates no track or edit");
 
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    root.frame();
+    check(root.current()->tracks.size() == 5 && geo.selection.track > 4 && geo.selection.clip == 11 &&
+              scalar("SELECT pos_ticks FROM clips WHERE id=?", 11) == 2 * bar,
+          "SC-189: a quick release below the lanes drops the clip without a preview");
+    if (root.current()->tracks.size() == 5) {
+        check(root.command(AppCommands::Undo), "SC-189: undo the quick drop");
+        root.frame();
+    }
+
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseDrag(dragAt(canvas, from, to));
+    const auto leftBeforeDrop = geo.left;
+    geo.resizeTrack(2, 96);
+    geo.left += 4.;
+    canvas.mouseUp(dragAt(canvas, from, to));
+    geo.left = leftBeforeDrop;
+    geo.resizeTrack(2, 48);
+    root.frame();
+    check(root.current()->tracks.size() == 5 && geo.selection.track > 4 && geo.selection.clip == 11 &&
+              scalar("SELECT pos_ticks FROM clips WHERE id=?", 11) == 2 * bar,
+          "SC-189: a stationary release keeps the new-track preview when lanes and time move underneath it");
+    if (before && submitter.nextUndo() && submitter.nextUndo()->txnId != before->txnId) {
+        check(root.command(AppCommands::Undo), "SC-189: undo the stationary drop after the view changed");
+        root.frame();
+    }
+
     for (const bool copy : {false, true}) {
 #if JUCE_MAC
         const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::altModifier : 0);
@@ -27030,6 +27058,7 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
         // The clip itself is drawn in the empty area where it will land, and no outline box.
         check(!canvas.dropPreviewShown() && renderedPixel(canvas, probe) != emptyThere,
               "SC-189: the dragged clip is drawn below the last track, with no drop outline");
+        canvas.mouseDrag(dragAt(canvas, from, {x(3 * bar), to.y}, modifier));
         canvas.mouseUp(dragAt(canvas, from, to, modifier));
         root.frame();
         const auto destination = geo.selection.track;

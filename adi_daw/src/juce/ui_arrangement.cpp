@@ -11014,7 +11014,7 @@ void ArrangementCanvas::updateLaneDrag(const juce::MouseEvent &e, bool scroll) {
         clipMoveStarted_ = clipMoveStarted_ || movedPastSlop(e);
         if (!clipMoveStarted_)
             return;
-        const bool scrolled = view.edgeScroll(e.x, e.y, true);
+        const bool scrolled = scroll && view.edgeScroll(e.x, e.y, true);
         selectOnUp_ = false;
         toggleOnUp_ = 0;
         // Ctrl held (Option on the Mac) makes the drag a copy, the originals staying, as Live's and
@@ -11136,8 +11136,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     // The release can arrive beyond the last preview. Use the current view without scrolling again.
-    if (std::exchange(lanePress_, false) && moving_ == 0 &&
-        !contextMenuPress_ && !e.mods.isPopupMenu() && e.position != last)
+    if (std::exchange(lanePress_, false) && !contextMenuPress_ && !e.mods.isPopupMenu() && e.position != last)
         updateLaneDrag(e, false);
     if (curveBoxDrag_)
         finishCurveBox(e);
@@ -11387,7 +11386,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         moving_ = 0;
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
-        if (returnMove || (newTrack && inEmptyTrackArea(e.getPosition()))) {
+        if (returnMove || newTrack) {
             if (!view.root.dropClipOnNewTrack(movingSource_, clip, to, copy)) {
                 repaint();
                 return;
