@@ -1033,10 +1033,12 @@ class AdiApplication final : public juce::JUCEApplication,
                 return notices;
             if (c.batch.advanced) {
                 // Each source alone: one that cannot be rendered is left out, by name, with its files.
+                const auto shown = shownTrackNames(root_->reader());
                 const auto files = exportPartsOn(c.batch).size() * exportFormatsOn(c.batch).size();
                 for (const auto id : c.batch.sources) {
                     const render::Source source{id, engine::OfflineTap::PostFader};
-                    const auto why = render::offlineAdmissionError(document_->session(), std::span(&source, 1));
+                    const auto why = render::offlineAdmissionError(document_->session(), std::span(&source, 1),
+                                                                   render::OfflineAdmission::Foreground, shown);
                     if (why.empty())
                         continue;
                     // The line left out by its own name, then why: a group or Main is left out for the track
@@ -1296,7 +1298,8 @@ class AdiApplication final : public juce::JUCEApplication,
         return sources;
     }
     std::string exportAdmissionError(const ExportChoices &c) {
-        auto error = render::offlineAdmissionError(document_->session(), exportSources(c));
+        auto error = render::offlineAdmissionError(document_->session(), exportSources(c),
+                                                   render::OfflineAdmission::Foreground, shownTrackNames(root_->reader()));
         if (error.empty() && !c.batch.advanced && c.tracks != ExportTracks::One && c.stemTracks.empty())
             return kExportNoAudioTracks;
         return error;
@@ -1511,6 +1514,7 @@ class AdiApplication final : public juce::JUCEApplication,
         control.stop = lease->stopToken();
         control.heavyJob = lease;
         control.pinnedProject = pinned;
+        control.shownNames = shownTrackNames(root_->reader());
         control.onHost = [host](std::function<void()> action) {
             host->invoke(std::move(action), [host] {
                 juce::MessageManager::callAsync([host] { (void)host->service(); });
@@ -5293,6 +5297,13 @@ class AdiApplication final : public juce::JUCEApplication,
                           std::ranges::any_of(exportPage_->refusals(), monitoring) &&
                           monitoring(exportAdmissionError(exportPage_->choices())),
                       "SC-691: an audio track armed only with the button greys Export, monitoring live input");
+                const auto header = shownTrackName(root_->reader(), audio);
+                const auto namedInput = [&](const std::string &line) {
+                    return line.find(header + " monitors live audio input.") != std::string::npos;
+                };
+                check(!header.empty() && header != "# Audio" && exportPage_ &&
+                          std::ranges::any_of(exportPage_->refusals(), namedInput),
+                      "SC-697: Simple Export names the monitored track as its header shows it");
                 if (exportPage_) {
                     // The advanced side leaves the track out by its name, for the same reason.
                     exportPage_->setAdvanced(true);
@@ -5308,6 +5319,8 @@ class AdiApplication final : public juce::JUCEApplication,
                     });
                     check(advanced.batch.advanced && advanced.batch.leftOut == std::vector<std::int64_t>{audio} && leftOut,
                           "SC-691: the advanced side leaves out the track armed only with the button");
+                    check(std::ranges::any_of(exportPage_->notes(), namedInput),
+                          "SC-697: Advanced Export names the monitored track in the reason for leaving it out");
                     exportPage_->setAdvanced(false);
                 }
                 const bool buttonOff = root_->armTrack(audio, false) && document_->synchronise();
