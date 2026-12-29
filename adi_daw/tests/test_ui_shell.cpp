@@ -34,6 +34,7 @@
 #include "adi/blob.hpp"
 #include "adi/cue_settings.hpp"
 #include "adi/material_commands.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/clip_volume.hpp"
@@ -11387,6 +11388,7 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
     check(document != nullptr, "a project for Color Cab's tile");
     if (!document)
         return;
+    document->copyImportedMedia = [] { return false; }; // exercise missing media in an in-place slot
     document->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(40,'internal',"
                                 "'org.adidaw.builtin.color-cab','Color Cab')");
     std::vector<OpRequest> make(2);
@@ -11794,8 +11796,12 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     check(fits && tile.fileName() == "oneshot-sample.wav" && tile.getTooltip() == tile.fileName() &&
               tile.reveal.isVisible() && tile.reveal.isEnabled(),
           "SC-291: the loaded tile fits the full filename tooltip, waveform and folder action beside Hot-Swap and Clear");
+    const auto sameAudioCopy = [&](const std::filesystem::path &revealed, const std::filesystem::path &source) {
+        const auto a = media::blake3File(revealed), b = media::blake3File(source);
+        return std::filesystem::equivalent(revealed.parent_path(), dir / "audio") && a && b && a.hex == b.hex;
+    };
     tile.reveal.onClick();
-    check(revealedSamples.size() == 1 && std::filesystem::equivalent(revealedSamples.front(), wav),
+    check(revealedSamples.size() == 1 && sameAudioCopy(revealedSamples.front(), wav),
           "SC-291: the folder action resolves the assigned sample file");
     auto &waveforms = document->waveforms();
     for (int i = 0; i < 5000 && waveforms.delivered() == 0; ++i)
@@ -11889,7 +11895,7 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
     refresh();
     tile.reveal.onClick();
     check(tile.fileName() == "oneshot-replacement.wav" && revealedSamples.size() == 2 &&
-              std::filesystem::equivalent(revealedSamples.back(), replacement),
+              sameAudioCopy(revealedSamples.back(), replacement),
           "SC-291: assigning a replacement refreshes the displayed filename and folder action");
     // The Sampler's slots are declared too: its panel draws the first, by its declared name.
     root.arrangement.geometry.selection.track = 3;
