@@ -14532,7 +14532,7 @@ int main(int argc, char **argv) {
         test::TempDirectory refusedDir("ui_document", "refused");
         discardRefusalSaid(refusedDir.path());
     }
-    if (groups.begin("files", "playback")) {
+    if (groups.begin("record", "playback")) {
         test::TempDirectory dragDir("ui_document", "drag");
         mixerDragHeard(dragDir.path());
         test::TempDirectory commitDir("ui_document", "commit");
@@ -14546,7 +14546,7 @@ int main(int argc, char **argv) {
         test::TempDirectory speedDir("ui_document", "large-song");
         largeSongResponse(speedDir.path());
     }
-    if (groups.begin("devices", "render")) {
+    if (groups.begin("render", "render")) {
         test::TempDirectory renderDir("ui_document", "track-render");
         trackRenderLifecycle(renderDir.path());
         test::TempDirectory armDir("ui_document", "manual-arm-history");
@@ -14563,7 +14563,7 @@ int main(int argc, char **argv) {
         selectionArmRenders(exportBlocksDir.path());
     }
     test::TempDirectory temp("ui_document", "lifetime");
-    if (groups.begin("lifetime", "document-lifetime") && !documentLifetime(temp))
+    if (groups.begin("takes", "document-lifetime") && !documentLifetime(temp))
         return 1;
     groups.run("devices", "deviceGraphWorkers", [&] { deviceGraphWorkers(temp.path()); });
     groups.run("devices", "unusableFormatSaid", [&] { unusableFormatSaid(temp.path()); });
@@ -14600,7 +14600,7 @@ int main(int argc, char **argv) {
         test::TempDirectory hangingNotesDir("ui_document", "hanging-notes");
         hangingNotes(hangingNotesDir.path());
     });
-    groups.run("devices", "pluginWindowStateUndo", [&] {
+    groups.run("presets", "pluginWindowStateUndo", [&] {
         test::TempDirectory pluginWindowStateDir("ui_document", "plugin-window-state");
         pluginWindowStateUndo(pluginWindowStateDir.path());
     });
@@ -14624,19 +14624,19 @@ int main(int argc, char **argv) {
     groups.run("large", "unannouncedPatchReachesExportAndFreeze", [&] {
         unannouncedPatchReachesExportAndFreeze(temp.path());
     });
-    groups.run("files", "keptRedoReload", [&] {
+    groups.run("large", "keptRedoReload", [&] {
         keptRedoReload(temp.path() / "kept-redo-reload.adi");
     });
-    groups.run("files", "historyCompactsBetweenEdits", [&] {
+    groups.run("large", "historyCompactsBetweenEdits", [&] {
         historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
     });
-    groups.run("files", "historyFileCompactionRespectsTransportAndClose", [&] {
+    groups.run("large", "historyFileCompactionRespectsTransportAndClose", [&] {
         historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
     });
-    groups.run("files", "phaseNudgeDuringPlayback", [&] {
+    groups.run("record", "phaseNudgeDuringPlayback", [&] {
         phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
     });
-    groups.run("files", "reportedDeviceLatency", [&] { reportedDeviceLatency(temp.path()); });
+    groups.run("takes", "reportedDeviceLatency", [&] { reportedDeviceLatency(temp.path()); });
     groups.run("large", "selectedOrArmedInstrumentStaysAwake", [&] {
         selectedOrArmedInstrumentStaysAwake(temp.path());
     });
