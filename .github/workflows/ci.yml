@@ -534,7 +534,16 @@ jobs:
         id: build
         run: |
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
-          cmake --build adi_daw/build --config Debug --parallel "$jobs"
+          if [ "$RUNNER_OS" = macOS ]; then
+            # The universal tool links our production dependencies for both
+            # ABIs. The native strict job builds and runs every suite once.
+            cmake --build adi_daw/build --config Debug --parallel "$jobs" --target adi_tool adi_tests
+            for exe in adi_tool adi_tests; do
+              lipo -verify_arch arm64 x86_64 "adi_daw/build/$exe"
+            done
+          else
+            cmake --build adi_daw/build --config Debug --parallel "$jobs"
+          fi
           df -h . 2>/dev/null || true
 
       # A HUNG TEST MUST NAME ITSELF, and before this step it could not. Turning
@@ -642,9 +651,14 @@ jobs:
         run: |
           set -euo pipefail
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
-          # Five workers on the eight-core Mac. CTest isolates the three
-          # fixtures from the eight-way timing failures and the render budget.
-          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ "$(uname -s)" = "Darwin" ]; then jobs=5; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Exercise the format probe natively. The x86_64 slice proves
+            # compile-time layout assertions and linkage without emulation.
+            n=$(ctest --test-dir adi_daw/build -C Debug -N -R '^adi_tests$' | grep -c 'Test *#' || true)
+            if [ "$n" -ne 1 ]; then echo "::error::expected one ABI probe, found $n"; exit 1; fi
+            ctest --test-dir adi_daw/build -C Debug -R '^adi_tests$' --output-on-failure --no-tests=error --timeout 600
+            exit 0
+          fi
           echo "running the suites $jobs at a time"
           if [ -z "${PART:-}" ]; then
             ctest --test-dir adi_daw/build --build-config Debug --output-on-failure \
@@ -898,6 +912,11 @@ jobs:
           if [ "${RUNNER_OS:-}" = "Linux" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
             small=('-DCMAKE_C_FLAGS_DEBUG=-g1' '-DCMAKE_CXX_FLAGS_DEBUG=-g1')
           fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            # The regular Mac leg now checks just the universal ABI.
+            # Include both acceptance suites in the hardened native run.
+            small+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DADI_ACCEPTANCE=ON)
+          fi
           df -h . 2>/dev/null || true
           cmake -S adi_daw -B build-strict \
                 -DCMAKE_BUILD_TYPE=Debug \
@@ -916,8 +935,17 @@ jobs:
         run: |
           set -euo pipefail
           jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
-          # The same per-test isolation as the regular build.
+          # Three timeout cases and the background budget run in isolation.
+          # The other suites share five workers on the eight-core Mac.
           if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ "$(uname -s)" = "Darwin" ]; then jobs=5; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            ctest --test-dir build-strict -N > "$RUNNER_TEMP/native-tests.txt"
+            for name in adi_acceptance_wts01 adi_builtin_realtime_tests_64 adi_builtin_realtime_tests_128; do
+              grep -Eq "Test +#[0-9]+: $name$" "$RUNNER_TEMP/native-tests.txt" || {
+                echo "::error::missing native acceptance test $name"; exit 1;
+              }
+            done
+          fi
           ctest --test-dir build-strict --output-on-failure --no-tests=error \
                 --timeout 600 --parallel "$jobs"
 
@@ -925,7 +953,7 @@ jobs:
           # A target count that quietly drops is the failure mode this job has
           # already had once.
           n=$(ctest --test-dir build-strict -N | grep -c 'Test *#' || true)
-          echo "ok    every target built warning-free at -Werror; $n test binaries run"
+          echo "ok    every target built warning-free at -Werror; $n tests registered"
 
       # Fuzz harnesses are NOT in that build: ADI_BUILD_FUZZERS is off by
       # default and clang-gated, so they are compiled by exactly one job, on
