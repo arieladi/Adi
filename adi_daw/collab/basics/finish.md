@@ -2716,3 +2716,8 @@ CLAIMED SC-263, l-builder-d, 2026-12-29 · Follow-up to `sendKnobs` and `groupTr
 CLAIMED SC-309, l-builder-d, 2026-12-29 · Follow-up approved by win after the earlier pad changes landed. Check a drop before the first preview in `drumEditor`, with Undo and an empty source. Plan about 18 test lines and 3 source lines.
 
 CLAIMED SC-464, l-builder-d, 2026-12-29 · Follow-up approved by win after the sweep test landed. The Classic Scope crosshair should follow the released pointer. Check both axes in the rendered scope and keep secondary clicks distinct. Plan about 30 test lines and 10 source lines.
+
+## Time edits while audio and MIDI record · Codex Pro recorder · 29 December 2026
+SC-692 · takeKeepsBraceThroughTimeEdits in adi_ui_shell_tests · planned +50, final +38 / -1. Added Cut Time, Paste Time, Duplicate Time and both fragmentary bar repairs where the edit would move the loop brace. The take advances, the brace, clips and Undo stay put, and a refused Cut Time keeps the earlier copy. These paths already work on main. A local control that replaced the clipboard before refusing the edit failed the new check. Tests only.
+Full run passed on adf34a6ce after merging 0c6da7b7b, warnings as errors on. All six validators, 56 focused checks, 27 GUI targets and native export passed. The optional FFmpeg comparison was skipped.
+For win: codex/take-time-clipboard at adf34a6ce is ready
