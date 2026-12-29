@@ -2269,8 +2269,13 @@ void BrowserResizer::mouseDrag(const juce::MouseEvent &event) {
     if (drag_)
         root_.resizeBrowser(drag_->visibleWidth + drag_->direction * event.getDistanceFromDragStartX());
 }
-void BrowserResizer::mouseUp(const juce::MouseEvent &) {
-    if (drag_ && root_.state().panels.find(Panel::Browser)->width != drag_->storedWidth)
+void BrowserResizer::mouseUp(const juce::MouseEvent &event) {
+    if (!drag_) return;
+    const auto changed = [this] { return root_.state().panels.find(Panel::Browser)->width != drag_->storedWidth; };
+    // A release may carry the last movement. A click alone keeps the preferred width in a narrow window.
+    if (event.getDistanceFromDragStartX() != 0 || changed())
+        mouseDrag(event);
+    if (changed())
         (void)root_.persist();
     drag_.reset();
 }

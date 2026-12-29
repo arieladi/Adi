@@ -8687,30 +8687,48 @@ void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) 
         edge.mouseDown(pressAt(edge, start, down));
         edge.mouseDrag(dragAt(edge, start, start.translated(static_cast<float>(offset), 0), down));
     };
-    const auto release = [&] { edge.mouseUp(pressAt(edge, edge.getLocalBounds().getCentre().toFloat())); };
+    const auto release = [&](int offset) {
+        const auto start = edge.getLocalBounds().getCentre().toFloat();
+        edge.mouseUp(dragAt(edge, start, start.translated(static_cast<float>(offset), 0.f)));
+    };
     const auto startWidth = width();
     const auto mixerWidth = root.state().panels.find(Panel::Mixer)->width;
     check(edge.isVisible() && edge.getBounds().getCentreX() == root.browserArea().getRight() &&
               root.getComponentAt(edge.getBounds().getCentre()) == &edge,
           "the Browser's arrangement-facing edge receives the drag on the left");
+    const auto centre = edge.getLocalBounds().getCentre().toFloat();
+    const auto press = pressAt(edge, centre, juce::ModifierKeys::leftButtonModifier);
+    edge.mouseDown(press);
+    edge.mouseUp(press.withNewPosition(centre.translated(24.f, 0.f)));
+    check(width() == startWidth + 24 && savedWidth() == width(),
+          "SC-108: the left Browser saves a quick resize with no intermediate drag");
+    edge.mouseDown(press);
+    edge.mouseUp(press.withNewPosition(centre.translated(-24.f, 0.f)));
+    check(width() == startWidth && savedWidth() == startWidth, "SC-108: the opposite movement restores the width");
     drag(64);
     check(width() == startWidth + 64 && root.browserArea().getWidth() == width() - look::gap &&
               savedWidth() == startWidth,
           "dragging the Browser's edge updates the layout while saving waits for release");
-    release();
+    release(64);
     check(savedWidth() == startWidth + 64 && root.command(AppCommands::SwapPanels) &&
               width() == startWidth + 64 && edge.getBounds().getCentreX() == root.browserArea().getX(),
           "the saved Browser width follows it to the right, along with its inner edge");
-    drag(-32);
-    release();
-    check(width() == startWidth + 96 && savedWidth() == width(), "on the right an inward drag widens the Browser");
+    drag(-16);
+    release(-32);
+    check(width() == startWidth + 96 && savedWidth() == width(),
+          "SC-108: on the right the released width wins over the last preview");
+    const auto beforeReturn = width();
+    drag(24);
+    check(width() == beforeReturn - 24 && savedWidth() == beforeReturn, "SC-108: preview leaves saved width alone");
+    release(0);
+    check(width() == beforeReturn && savedWidth() == beforeReturn, "SC-108: releasing back at the press cancels the resize");
     drag(-2000);
-    release();
+    release(-2000);
     check(root.arrangement.getWidth() >= root.state().panels.arrangementMinWidth() &&
               root.state().panels.find(Panel::Mixer)->width == mixerWidth,
           "widening the Browser preserves the other side panel and room for the Arrangement");
     drag(2000);
-    release();
+    release(2000);
     check(width() == root.state().panels.find(Panel::Browser)->minWidth && savedWidth() == width(),
           "the Browser stops at its minimum width");
     check(root.command(AppCommands::ToggleBrowser) && !edge.isVisible() &&
@@ -57895,6 +57913,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--browser-devices-only") {
         browserDevices(commands, temp.path());
         std::printf("%d checks, %d failures (Browser devices)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--browser-edge-only") {
+        browserEdgeResize(commands, temp.path());
+        std::printf("%d checks, %d failures (Browser edge)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--browser-clip-only") {
