@@ -2772,3 +2772,9 @@ For win: codex/sc243-shaper-release at 8fadba651 is ready against #1017 (0c6da7b
 SC-547 · `songTempoEnvelope` · planned 25 test and 5 product lines, final tests +31 and product +15/−3. Reproduced a missed move when the first movement came on release, a value readout left on screen and a click deletion after Escape with a one-pixel slip. The release now uses the existing drag and Undo path and clears the readout. Escape cancels the pending press before keyboard selection can consume it. Focused and full runs passed on 7188a6173 with warnings as errors, six validators, 394 core suites, all 27 GUI workflow suites including the 24 run separately, seams, four export and four plug-in suites. Optional external loudness skipped.
 
 For win: codex/sc547-tempo-point-release at 7188a6173 is ready
+
+## MIDI tool focus and small marker movements · checker · 29 December 2026
+
+CLAIMED SC-243, checker, 2026-12-29 · requested follow-up on landing 34, `clipViewTools`. Keep Delete and Backspace from reaching notes or a clip when a MIDI tool button or menu has focus, preserving existing field resets. Plan 30 test and 6 source lines. Separate from the Shaper point release.
+
+CLAIMED SC-230, checker, 2026-12-29 · requested follow-up to the landed marker release, `clipViewTime`. A one-pixel slip on Chance or Velocity Deviation should stay below the shared drag threshold, both during preview and at release. Plan 20 test and 5 source lines. No saved format changes.
