@@ -2654,3 +2654,7 @@ CLAIMED SC-192, l-builder-d, 2026-12-29 · Start, End, loop edges and loop brace
 
 ## MIDI release heard after the first wrap · Codex Pro recorder · 29 December 2026
 CLAIMED SC-563, recorder, 2026-12-29 · follow-up with SC-565, test arrangementMidiLateReleaseAcrossWrap. A key released before Record is heard after the first wrap. Drop that key from its original pass and keep the next pass and its expression intact. Planned +100 / -10.
+
+## Warp Marker release · l-builder-d · 29 December 2026
+
+CLAIMED SC-202, l-builder-d, 2026-12-29 · Follow-up to `clipWarpSwitch` on the waveform branch. Keep the source frame and both anchors when a marker moves past its last preview, returns to its press, or moves only at release. Plan about +22 test lines and 2 source lines.
