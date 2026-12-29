@@ -2955,3 +2955,7 @@ SC-660 and SC-661: awaiting the author's descriptions of the intended edits.
 ## Warp Marker cancellation · l-builder-d · 29 December 2026
 
 CLAIMED SC-202, l-builder-d, 2026-12-29 · Separate follow-up to `clipWarpSwitch` on codex/waveform-cancel. Verify that Escape and Undo during a held Warp Marker drag preserve the marker, both anchors and prior history after further motion and release. Plan about 24 test lines and 2 source lines using the SC-192 gesture guard.
+
+## Editing day · core-1 · 29 December 2026
+
+CLAIMED K01, core-1, 29 December 2026. adi_editing_day planned ~950 lines plus focused regressions.
