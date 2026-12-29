@@ -4,6 +4,19 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex-work/document-sections` at `b0c52ed09` — RETIRE (already covered on `origin/main`)
+
+- **Branch:** `codex-work/document-sections` (`b0c52ed09`)
+- **Diff checked:** `adi_daw/src/juce/ui_shell.cmake` (+2/-2)
+- **Verdict:** **RETIRE (do not land — already covered on `origin/main`)**
+- **Summary:** Adds `tests/test_ui_document.cpp` to `set_property(SOURCE ... /bigobj)` at `ui_shell.cmake:6`. Current `origin/main` (`0c6da7b7b`, via `cf1716ae2` from landing 31) already sets `target_compile_options(adi_ui_document_tests PRIVATE /bigobj)` at `ui_shell.cmake:45`, covering the entire target (confirming `codex-work`'s own note in `finish-codex-work.md`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Build `adi_ui_document_tests` in MSVC Debug without landing this branch:** **Does NOT hit C1128.** `origin/main:adi_daw/src/juce/ui_shell.cmake:45` already passes `/bigobj` to `adi_ui_document_tests`.
+  2. **Edit, save, or Undo/Redo any song:** **No runtime impact** (build-flag-only change for a test target).
+  3. **Retire the branch without merging:** **Does NOT lose any fix or test** — `b0c52ed09` touches only that one redundant `/bigobj` line.
+
+---
+
 ## 2026-12-29 — Review: `codex-work/take-readout` at `811de6cb2` — LAND
 
 - **Branch:** `codex-work/take-readout` (`811de6cb2`, 6 commits `c2e6c6914`..`811de6cb2`)
