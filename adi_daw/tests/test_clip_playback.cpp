@@ -2792,12 +2792,12 @@ int main(int argc,char** argv) {
     test::Groups groups(argc, argv, checks, only);
     test::TempDirectory home{"clip_playback","home"};setHome(home.path());
     try {
-        if (groups.begin("audio", "placement")) placement();
-        if (groups.begin("audio", "loop-edit-warp")) loopEditKeepsWarpReader();
-        if (groups.begin("audio", "unwarped-tempo")) unwarpedTempoChanges();
-        if (groups.begin("audio", "reverse")) {reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
-        if (groups.begin("audio", "monitor-input")) liveInputMonitoring();
-        if (groups.begin("audio", "take-lanes")) {takeLanePlayback();takeAuditionWhilePlaying();}
+        if (groups.begin("edits", "placement")) placement();
+        if (groups.begin("media", "loop-edit-warp")) loopEditKeepsWarpReader();
+        if (groups.begin("edits", "unwarped-tempo")) unwarpedTempoChanges();
+        if (groups.begin("edits", "reverse")) {reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
+        if (groups.begin("edits", "monitor-input")) liveInputMonitoring();
+        if (groups.begin("edits", "take-lanes")) {takeLanePlayback();takeAuditionWhilePlaying();}
         if (groups.begin("edits", "join")) {existingFadeJoin();threeClipJoin();}
         if (groups.begin("edits", "tone")) steadyToneJoin();
         if (groups.begin("edits", "properties")) {properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
@@ -2808,23 +2808,23 @@ int main(int argc,char** argv) {
         if (groups.begin("edits", "fades")) {editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
         if (groups.begin("edits", "auto-fades")) automaticFades();
         if (groups.begin("edits", "smooth-comp-edges")) smoothCompEdges();
-        if (groups.begin("edits", "split")) {splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
-        if (groups.begin("seeks", "seeks")) {seeksAndStalls();arrangementRamMode();}
-        if (groups.begin("conversion", "conversion")) {conversion();stereoConversionMatchesSinc();}
+        if (groups.begin("split", "split")) {splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
+        if (groups.begin("media", "seeks")) {seeksAndStalls();arrangementRamMode();}
+        if (groups.begin("edits", "conversion")) {conversion();stereoConversionMatchesSinc();}
         if(only=="realtime-conversion")realtimeConversion();
-        if (groups.begin("audio", "markers")) {sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}
-        if (groups.begin("audio", "refresh")) refreshAndVariableBlocks();
-        if (groups.begin("audio", "unsupported")) unsupported();
-        if (groups.begin("audio", "unplayed-media")) missingMediaOnUnplayedClips();
-        if (groups.begin("audio", "segments")) segmentsAndCrop();
-        if (groups.begin("seeks", "ahead")) readAhead();
+        if (groups.begin("media", "markers")) {sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}
+        if (groups.begin("media", "refresh")) refreshAndVariableBlocks();
+        if (groups.begin("media", "unsupported")) unsupported();
+        if (groups.begin("media", "unplayed-media")) missingMediaOnUnplayedClips();
+        if (groups.begin("media", "segments")) segmentsAndCrop();
+        if (groups.begin("media", "ahead")) readAhead();
         if (groups.begin("edits", "relative")) relativeProject();
         if (groups.begin("edits", "endpoint")) {fractionalEndpoint();anchoredTrimPlayback();trimAcrossTempoWithSourceEnd();signedPhysicalAudioOffset();pinnedMarkerOrderWitness();}
-        if (groups.begin("conversion", "highRates")) highRates();
-        if (groups.begin("audio", "shared-wav")) sharedWavReaders();
+        if (groups.begin("rates", "highRates")) highRates();
+        if (groups.begin("media", "shared-wav")) sharedWavReaders();
         if(only=="--large-clip-memory-only")largeClipMemory();
-        if (groups.begin("audio", "pins")) decodedPins();
-        if (groups.begin("audio", "inputs")) externalSourceSnapshots();
+        if (groups.begin("media", "pins")) decodedPins();
+        if (groups.begin("media", "inputs")) externalSourceSnapshots();
     }
     catch(const std::exception& e){check(false,e.what());}
     if (!groups.complete()) return 2;

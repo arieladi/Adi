@@ -2618,7 +2618,7 @@ add_test(NAME adi_material_commands_tests COMMAND adi_material_commands_tests)
 
 add_executable(adi_clip_playback_tests tests/test_clip_playback.cpp)
 target_link_libraries(adi_clip_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
-set(_adi_clip_playback_parts audio edits seeks conversion)
+set(_adi_clip_playback_parts rates split media edits)
 foreach(_part IN LISTS _adi_clip_playback_parts)
     add_test(NAME adi_clip_playback_tests_${_part}
         COMMAND adi_clip_playback_tests --part ${_part} ${_adi_clip_playback_parts})
