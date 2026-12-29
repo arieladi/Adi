@@ -1,8 +1,8 @@
 # Editing day
 
 Build the headless `adi_editing_day` target. From the build directory, run
-`ctest -R '^adi_editing_day$' --output-on-failure` for the two fixed 20-step
-days. The same gate runs with no arguments or with `--short`.
+`ctest -R '^adi_editing_day$' --output-on-failure` for the two fixed 12-step
+days (1459 and 44). The same gate runs with no arguments or with `--short`.
 
 ```sh
 ./adi_editing_day 4051 128
@@ -13,7 +13,10 @@ Arguments are a nonzero decimal or hexadecimal seed, edits per song (default
 128, range 3 to 1900), and seconds (default 0 for one song). A timed run
 finishes its current song, including the final history walk. It prints each
 seed before starting work. To replay a reported failure, give that seed and
-the original number of edits, with no duration. Each day starts in a new
+the original number of edits, with no duration. To play just the steps in
+a reduction, append `--replay` and their increasing one-based numbers, for
+example `./adi_editing_day 6490922866052438784 128 --replay 96 116`.
+Each day starts in a new
 temporary directory. A second project receives clipboard tests.
 
 ## What constitutes a day
@@ -71,7 +74,9 @@ The sequence depends on the available choices. Replay on the same revision.
   take lanes, with no same-lane overlaps intended. The format can also
   represent intentional overlaps in other workflows.
 * Compare source and pasted clip and child rows directly, allowing fresh
-  identities, destination and position. Check that placement separately.
+  identities, destination and position. Copy pins implicit warped fades to
+  source ticks. Derive the expected start and end of each new fade domain
+  from the source offset, length and fade durations. Check placement separately.
   Compare linked audio by bytes. Undo and redo the receiving transaction.
   Both projects use the current schema. Cross-version fallback, missing
   target devices, Session launches and hardware are outside this fixture.

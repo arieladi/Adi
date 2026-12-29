@@ -252,7 +252,7 @@ Chain generate(std::uint64_t seed, Id count, Stats& stats) {
     return chain;
 }
 
-Tables clipRows(Store& song, Id id) {
+Tables clipRows(Store& song, Id id, bool source = false) {
     const auto key = std::to_string(id);
     Tables result;
     result["clips"] = readRows(song, "SELECT * FROM clips WHERE id=" + key, {"id","track_id","pos_ticks"});
@@ -268,6 +268,28 @@ Tables clipRows(Store& song, Id id) {
     if (!result.at("audio_clips").empty()) {
         const auto mediaId = song.db().execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=" + key).getInt64();
         result["sample"] = {{{"bytes",sample(song, mediaId)}}};
+        // A clipboard image makes implicit Warp fades explicit so their
+        // original source ticks survive a move across a tempo change.
+        // Derive only absent pairs from the source, never from the paste.
+        if (source && result.at("audio_clips").at(0).at("warp_enabled") == "I1") {
+            const auto& clip = result.at("clips").at(0);
+            const auto ticks = [&](const char* field) { return std::stoll(clip.at(field).substr(1)); };
+            const Id begin = ticks("content_offset_ticks");
+            const Id end = begin + ticks("length_ticks");
+            const Id in = ticks("fade_in_ticks"), out = ticks("fade_out_ticks");
+            auto& domains = result.at("clip_warp_fade_domains");
+            if (domains.empty() && (in || out))
+                domains.push_back({{"in_begin_ticks","N"},{"in_end_ticks","N"},
+                                   {"out_begin_ticks","N"},{"out_end_ticks","N"}});
+            if (in && domains.front().at("in_begin_ticks") == "N") {
+                domains.front()["in_begin_ticks"] = "I" + std::to_string(begin);
+                domains.front()["in_end_ticks"] = "I" + std::to_string(begin + in);
+            }
+            if (out && domains.front().at("out_begin_ticks") == "N") {
+                domains.front()["out_begin_ticks"] = "I" + std::to_string(end - out);
+                domains.front()["out_end_ticks"] = "I" + std::to_string(end);
+            }
+        }
     }
     return result;
 }
@@ -281,7 +303,7 @@ void account(Store& song, const CommitResult& result, Stats& stats) {
     }
 }
 CommitResult paste(Store& song, Id source, Id id, Id at, bool duplicate, Stats& stats) {
-    const auto expected = clipRows(song, source);
+    const auto expected = clipRows(song, source, true);
     const Id track = source;
     const auto copy = clip_edit::copyClip(song, source, 48000);
     need(copy.ok, "copy clip", copy.error);
@@ -426,6 +448,13 @@ std::optional<Problem> attempt(std::uint64_t seed, const Chain& chain, Stats& st
 
 Chain shortest(std::uint64_t seed, const Chain& original, const std::string& key) {
     const auto fails = [&](const Chain& candidate) {
+        // A paste row mismatch can only occur at its corresponding gesture.
+        // Avoid replaying thousands of unrelated single-step candidates.
+        const bool pasteRows = key.starts_with("foreign paste/") || key.starts_with("local paste/");
+        if ((pasteRows || key.starts_with("duplicate/")) &&
+            std::none_of(candidate.begin(), candidate.end(), [&](const auto& action) {
+                return action.op.label == (pasteRows ? "Paste in both songs" : "Duplicate clip");
+            })) return false;
         Stats scratch;
         const auto result = attempt(seed, candidate, scratch);
         return result && result->key == key;
@@ -462,8 +491,17 @@ Chain shortest(std::uint64_t seed, const Chain& original, const std::string& key
     return best;
 }
 
-bool play(std::uint64_t seed, Id steps, Stats& stats) {
+bool play(std::uint64_t seed, Id steps, Stats& stats, const std::vector<Id>& replay = {}) {
     auto chain = generate(seed, steps, stats);
+    if (!replay.empty()) {
+        Chain selected;
+        for (const Id number : replay) {
+            if (number < 1 || number > steps || (!selected.empty() && number <= selected.back().number))
+                throw std::invalid_argument("use increasing step numbers in range");
+            selected.push_back(chain.at(static_cast<std::size_t>(number - 1)));
+        }
+        chain = std::move(selected);
+    }
     std::cout << "seed=" << seed << " steps=" << steps << std::endl;
     const auto problem = attempt(seed, chain, stats);
     if (!problem) return true;
@@ -476,6 +514,7 @@ bool play(std::uint64_t seed, Id steps, Stats& stats) {
         std::cerr << "Not reproduced on second run\n";
         return false;
     }
+    std::cerr << "Confirmed, reducing " << chain.size() << " edits\n";
     const auto reduced = shortest(seed, chain, problem->key);
     const auto confirmed = attempt(seed, reduced, scratch);
     std::cerr << "Reproduced twice. Seed " << seed << ", " << reduced.size() << " edits\n";
@@ -491,23 +530,31 @@ int execute(int argc, char** argv) {
     Stats stats;
     bool ok = true;
     if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--short")) {
-        for (const auto seed : {0x4849324300112026ULL, 0x4849324300222026ULL}) {
-            if (!play(seed, 20, stats)) {
+        // 1459 pastes after an implicit Fade and drives the group.
+        // 44 moves notes and edits both clip volume and a Warp marker.
+        for (const auto seed : {1459ULL, 44ULL}) {
+            if (!play(seed, 12, stats)) {
                 ok = false;
                 break;
             }
         }
-        if (ok) need(stats.transfers >= 4 && stats.saves >= 2 && stats.steps == 40 &&
+        if (ok) need(stats.transfers >= 5 && stats.saves >= 2 && stats.steps == 24 &&
+                     stats.committed.contains("clip.setVolumeEnvelope") && stats.committed.contains("clip.setFades") &&
                      stats.refused["clip.delete"] >= 2 && stats.committed.size() >= 10, "short coverage");
     } else {
-        if (argc > 4) throw std::invalid_argument("expected seed [steps [seconds]] or --short");
+        std::vector<Id> replay;
+        if (argc > 4) {
+            if (std::string_view(argv[3]) != "--replay")
+                throw std::invalid_argument("expected seed steps --replay step [step ...]");
+            for (int i = 4; i < argc; ++i) replay.push_back(std::stoll(argv[i]));
+        }
         auto seed = static_cast<std::uint64_t>(std::stoull(argv[1], nullptr, 0));
         const Id steps = argc > 2 ? std::stoll(argv[2]) : 128;
-        const auto seconds = argc > 3 ? std::stoi(argv[3]) : 0;
+        const auto seconds = argc == 4 ? std::stoi(argv[3]) : 0;
         if (!seed || steps < 3 || steps > 1900 || seconds < 0)
             throw std::invalid_argument("nonzero seed, 3..1900 steps and nonnegative seconds required");
         do {
-            ok = play(seed, steps, stats);
+            ok = play(seed, steps, stats, replay);
             if (!ok || seconds == 0) break;
             seed = Random{seed}.next();
         } while (Clock::now() - begin < std::chrono::seconds(seconds));
