@@ -204,7 +204,9 @@ void GroovePoolView::Table::mouseDrag(const juce::MouseEvent& e) {
             if (!container->isDragAndDropActive()) container->startDragging(BrowserPanel::grooveDescription(selected),this);
     }
 }
-void GroovePoolView::Table::mouseUp(const juce::MouseEvent&) {
+void GroovePoolView::Table::mouseUp(const juce::MouseEvent& e) {
+    // The final motion may arrive only on release. Never start a name drag here.
+    if (field>0 && field<columns) mouseDrag(e);
     const int column = std::exchange(field,-1);
     if (column>0 && column<columns && *values(preview)[static_cast<std::size_t>(column-1)]!=original)
         panel.write(selected,preview);
