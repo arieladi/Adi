@@ -2634,3 +2634,7 @@ For win: codex/slow-midi-output at 10bb64d59 is ready
 SC-347 · `automationCurveGestures` · planned about 20 test and 9 product lines, final tests +21 and product +13/−6. Two assertions failed before the focused run timed out at 9cc164551. A bend now follows the release even across the line. One Undo restores the segment. Returning to the original height writes nothing. The interrupted full check had one `adi_scan_cache_tests` diagnostic mismatch and `adi_history_retention_fuzz_tests` timed out at 1500 s. The complete restart at 08f951c9e passed, and each suite also passed three consecutive isolated runs on that commit. Warnings as errors, 6 validators, 394 core suites, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. Optional external loudness skipped.
 
 For win: codex/sc347-automation-bend-release at 08f951c9e is ready
+
+## Arrangement Overview release · l-builder-d · 29 December 2026
+
+CLAIMED SC-501, l-builder-d, 2026-12-29 · Follow-up to `arrangementScrollZoomPersistBudget`. The Overview saves the last drag preview and loses any remaining pan or zoom at release. Cover quick movement, the final delta and saved position with no extra drag writes. Plan about 20 test lines and 3 source lines.
