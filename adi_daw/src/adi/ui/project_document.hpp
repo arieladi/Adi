@@ -429,6 +429,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::function<std::optional<rows::PluginRef>(const preset::Identity &, bool midi)> resolvePresetPlugin;
     // The current User Library, read when a new device is loaded. An empty path has no defaults.
     std::function<std::filesystem::path()> devicePresetLibrary;
+    // Read the preference on the owner thread, including for a hot-swap.
+    std::function<bool()> copyImportedMedia = [] { return true; };
     // The audio device's dropout count (its driver's own under- and overruns only), read on this thread
     // when a take starts and when it lands; negative when the device cannot count them. A dropout while a
     // take records is input that never reached ADI, so the landed take says so (SC-447, ADR-0271
@@ -493,6 +495,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         double rate = 48000.0;
         std::optional<std::int64_t> head;
         std::optional<dsp::ColorCabOptions> colorCabOptions;
+        bool copyIn = true;
     };
     [[nodiscard]] SampleEditJob sampleEditJob(std::int64_t device, std::int32_t slot,
                                              const std::filesystem::path &file, std::int64_t nowUtc) const;
