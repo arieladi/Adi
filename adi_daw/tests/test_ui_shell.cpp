@@ -44686,7 +44686,8 @@ void exportTimeParts() {
     ExportSurroundings around;
     around.song = ExportRange{0, choices.lengthTicks};
     ExportPage page(choices, {{0, "Main"}}, {{0, 4, 4}, {whole, 3, 8}}, around);
-    const auto gesture = [](juce::TextEditor &field, int character, int rise, const juce::String &typed) {
+    const auto gesture = [](juce::TextEditor &field, int character, int rise, const juce::String &typed,
+                            std::optional<int> preview = std::nullopt) {
         const auto down = field.getTextBounds({character, character + 1}).getBounds().getCentre().toFloat();
         const auto end = down.translated(0.f, static_cast<float>(-rise));
         const auto now = juce::Time::getCurrentTime();
@@ -44696,9 +44697,10 @@ void exportTimeParts() {
                                     0.f, 0.f, 0.f, 0.f, &field, &field, now, down, now, 1, moved);
         };
         field.mouseDown(event(down, false));
-        if (rise != 0)
-            field.mouseDrag(event(end, true));
-        field.mouseUp(event(end, rise != 0));
+        const int intermediate = preview.value_or(rise);
+        if (intermediate != 0)
+            field.mouseDrag(event(down.translated(0.f, static_cast<float>(-intermediate)), true));
+        field.mouseUp(event(end, rise != 0 || intermediate != 0));
         if (typed.isNotEmpty()) {
             const auto digit = typed[0];
             field.keyPressed(juce::KeyPress(static_cast<int>(digit), {}, digit));
@@ -44719,6 +44721,15 @@ void exportTimeParts() {
     gesture(page.length, 4, 4, {});
     check(page.length.getText() == "2.2.1" && page.choices().lengthTicks == whole + whole / 16,
           "SC-536: dragging the length sixteenth advances one sixteenth under the new meter");
+    gesture(page.start, 0, 0, {}, 4);
+    check(page.start.getText() == "2.3.1" && page.choices().startTicks == whole + whole / 4,
+          "SC-536: releasing Render Start back at the press restores the original bar");
+    gesture(page.length, 4, 4, {}, 0);
+    check(page.choices().lengthTicks == whole + whole / 8,
+          "SC-536: Render Length follows a quick release without a preview");
+    gesture(page.length, 4, -4, {}, 4);
+    check(page.choices().lengthTicks == whole + whole / 16,
+          "SC-536: Render Length uses the released step even across a change of direction");
     gesture(page.start, 2, 0, "4");
     check(!page.exportButton.isEnabled() && std::ranges::any_of(page.refusals(), [](const std::string &reason) {
               return reason.find("not a position") != std::string::npos;
