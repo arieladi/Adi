@@ -2761,3 +2761,8 @@ For win: codex/sc240-groove-release at a1cb516e6 is ready against #1017 (0c6da7b
 ## Clipboard commands and keyboard focus · repairs · 2026-12-29
 
 CLAIMED SC-681, repairs, 2026-12-29 · Follow-up assigned by win after the Delete fixes in SC-681 and SC-226. Check Cut, Copy, Paste and Duplicate from the menu and both original and reassigned keys while the Browser, Undo History or MIDI envelope editor has focus. Preserve local editing, and prevent the commands from acting on the song selection behind the focused panel. Plan about 24 source and 110 test lines in browserDeleteKeepsSong and clipControllerEnvelope. No storage change.
+
+## Velocity Shaper release · repairs · 2026-12-29
+
+SC-243 · `clipViewTools` · planned 6 source and 45 test lines, final source +4/−1, tests +35/−0. Three failures on b0084f6fd reproduced a lost release position. Quick endpoint and interior moves, returning to the start, Auto Apply preview and cancelling without a history entry passed on 8fadba651 (330/330 focused checks). Both focused runs printed the assertion probe and two 32-byte debug allocation notices. Warnings as errors enabled. All 27 GUI targets, seams, six validators, 394 core, four export and four plug-in suites passed. Optional loudness suite skipped itself.
+For win: codex/sc243-shaper-release at 8fadba651 is ready against #1017 (0c6da7b7b).
