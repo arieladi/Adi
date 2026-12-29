@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "editing_day_song.hpp"
 #include "adi/take_lane_ops.hpp"
+#include "adi/fade_commands.hpp"
+#include "adi/note_transforms.hpp"
 #include <chrono>
 #include <iostream>
 #include <numeric>
@@ -34,11 +36,13 @@ struct Action {
 using Chain = std::vector<Action>;
 using Counts = std::map<std::string, std::uint64_t>;
 struct Stats {
-    Counts committed, refused;
+    Counts committed, refused, plans;
     std::map<std::string, std::set<std::string>> reasons;
     std::set<std::string> generated;
     std::uint64_t steps = 0, seeds = 0, saves = 0, transfers = 0;
     void print() {
+        for (const auto& [name, n] : plans)
+            std::cout << "gesture " << name << " attempts=" << n << " refused=" << refused[name] << '\n';
         std::size_t used = 0;
         for (const auto& op : OpRegistry::instance().all()) {
             const std::string name(op.name);
@@ -46,12 +50,32 @@ struct Stats {
             used += count ? 1U : 0U;
             std::cout << name << " used=" << count << " refused=" << refused[name];
             if (!count) {
-                if (refused[name]) std::cout << " only refusals (" << reasons[name].size() << " distinct reasons)";
+                if (refused[name]) std::cout << " refused because " << *reasons.at(name).begin();
                 else if (generated.contains(name)) std::cout << " not drawn in this run";
                 else if (op.ephemeral || op.scope == Scope::Transport) std::cout << " performance control";
-                else if (op.scope == Scope::Session) std::cout << " arrangement only";
+                else if (op.scope == Scope::Session || name.starts_with("scene.") || name.starts_with("session."))
+                    std::cout << " arrangement only";
                 else if (name.find("restore") != std::string::npos || name.starts_with("history."))
                     std::cout << " internal replay";
+                else if (name.starts_with("device.") || name.starts_with("pluginRef."))
+                    std::cout << " rack only, no hosted plug-in";
+                else if (name.starts_with("groove.") || name.starts_with("chain.setDrum") ||
+                         name.starts_with("clip.setPitch") || name.starts_with("clip.mergePitch") ||
+                         name.starts_with("clip.splitPitch") || name == "clip.setProgram" ||
+                         name == "clip.setGroove" || name == "audioClip.setRam" ||
+                         name == "audioClip.setEnvelope" || name == "note.setVariation" ||
+                         name == "chain.setColor" || name == "chain.setPan" || name == "chain.setVolume")
+                    std::cout << " staged feature outside the native fixture";
+                else if (name.starts_with("tuning.") || name.find("KeyEvent") != std::string::npos ||
+                         name == "project.setKeyScale")
+                    std::cout << " default project tuning throughout";
+                else if (name.starts_with("controller.") || name.starts_with("capture.") ||
+                         name.starts_with("cc.") || name == "track.setInput")
+                    std::cout << " no external input or controller stream";
+                else if (name.starts_with("media.") || name == "audioClip.setSource")
+                    std::cout << " fixed generated sources";
+                else if (name == "group.setSumming")
+                    std::cout << " avoid stochastic console processing";
                 else std::cout << " no generator for " << op.summary;
             }
             std::cout << '\n';
@@ -95,6 +119,26 @@ Chain generate(std::uint64_t seed, Id count, Stats& stats) {
             op.label = name;
             op.payload = std::move(payload);
         };
+        add("group.setSummingFlavor", {{"id",3},{"flavor",on ? "console.md" : "console9"}});
+        add("mixer.setPanMode", {{"id",track},{"mode",on ? "split" : "stereo"}});
+        add("mixer.setPanLeft", {{"id",track},{"pan",pan}});
+        add("mixer.setPanRight", {{"id",track},{"pan",pan}});
+        add("track.setKeepMonitoringLatency", {{"id",lane},{"on",on}});
+        add("track.setPlayQuantize", {{"id",2},{"on",on},{"grid","1/16"}});
+        add("track.setRecordQuantize", {{"id",2},{"on",on},{"grid","1/16"}});
+        add("clip.setScale", {{"id",2},{"root",v % 12},{"scale","major"},{"mask",2741}});
+        add("arranger.setLoopRange", {{"start",time},{"end",time + beat * 4}});
+        add("routing.connect", {{"id",30},{"srcKind","track"},{"src",5},
+                                {"dstKind","track"},{"dst",4},{"kind","send"}});
+        add("routing.disconnect", {{"id",30}});
+        add("remark.add", {{"id",slot},{"kind","track"},{"target",track},{"author","user"},
+                           {"text",label},{"created",i}});
+        add("remark.edit", {{"id",slot},{"text",label}});
+        add("remark.resolve", {{"id",slot},{"resolved",on}});
+        add("remark.remove", {{"id",slot}});
+        add("automation.setLaneEnabled", {{"id",1},{"value",on}});
+        add("automation.setLaneVisible", {{"id",1},{"value",on}});
+        add("automation.setDefaultValue", {{"id",1},{"value",db}});
         add("project.setName", {{"name",label}});
         add("project.insertTempoEvent", {{"pos",pos},{"bpm",90.0 + static_cast<double>(v)}});
         add("project.removeTempoEvent", {{"pos",pos}});
@@ -169,13 +213,21 @@ Chain generate(std::uint64_t seed, Id count, Stats& stats) {
         choices.push_back(automation::movePoints(1,1,nullptr,point(1)));
         choices.push_back(automation::deletePoints(1,1,nullptr,Payload::array({slot})));
         choices.push_back(automation::setCurve(1,1,nullptr,Payload::array({1}),1,pan));
+        const std::array<std::uint64_t,2> ids{1,UINT64_MAX - 4};
+        choices.push_back(notes::transposeRequest(2, ids, on ? 1 : -1));
+        notes::QuantizeSettings quantize;
+        quantize.gridTicks = beat / 2;
+        quantize.strength = on ? 5000 : 10000;
+        choices.push_back(notes::quantizeRequest(2, ids, quantize));
+        const clip_volume::Envelope envelope{{0,db,0},{frames / 2,db / 2,pan},{frames,0,0}};
+        choices.push_back(clip_volume::set(1, envelope));
         for (auto& op : choices) {
-            if (!op.label.empty()) continue;
             const auto* descriptor = OpRegistry::instance().find(op.opType);
-            need(descriptor != nullptr, "automation generator");
+            need(descriptor != nullptr, "command generator");
             op.label = descriptor->summary;
             stats.generated.insert(op.opType);
         }
+        plan("Apply default fade", {{"in",on}});
         plan("Move warp marker", {{"tick",beat / 8 + time / 8}});
         plan("Set beat origin", {{"tick",time / 8}});
         plan("Reverse audio", {{"clip",1}});
@@ -268,12 +320,15 @@ CommitResult paste(Store& song, Id source, Id id, Id at, bool duplicate, Stats& 
 
 CommitResult perform(Store& song, const OpRequest& op, Stats& stats) {
     if (!op.opType.empty()) return OpJournal(song).commit(op);
+    ++stats.plans[op.label];
     using namespace clip_edit;
     const auto value = [&](const char* key) { return op.payload.at(key).get<Id>(); };
     if (op.label == "Add take lane")
         return OpJournal(song).commit(createTakeLane(song, value("lane"), 1));
     PreparedEdit edit;
-    if (op.label == "Move warp marker")
+    if (op.label == "Apply default fade")
+        edit = prepareDefaultFade(song, 1, op.payload.at("in").get<bool>());
+    else if (op.label == "Move warp marker")
         edit = prepareWarpMarkerEdit(song, 1, WarpMarkerChange::Move, {frames/2,value("tick")}, 48000);
     else if (op.label == "Set beat origin")
         edit = prepareBeatOrigin(song, 1, value("tick"), 48000);
@@ -319,8 +374,8 @@ void run(std::uint64_t seed, const Chain& chain, Stats& stats, std::size_t& atte
         } else if (!result.ok) {
             const auto name = action.op.opType.empty() ? action.op.label : action.op.opType;
             ++stats.refused[name];
-            stats.reasons[name].insert(result.error);
             need(!result.error.empty() || !result.issues.empty(), "unexplained refusal", name);
+            stats.reasons[name].insert(result.error.empty() ? result.issues.front().problem : result.error);
             need(History(*song).head() == head && OpJournal(*song).count() == logged, "refusal history", name);
             same(states.back(), material(*song), "refusal");
             if (action.listen) need(render(*song) == before, "refusal render");

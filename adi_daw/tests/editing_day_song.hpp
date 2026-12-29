@@ -7,6 +7,8 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/automation_edits.hpp"
 #include "adi/check.hpp"
+#include "adi/clip_volume.hpp"
+#include "adi/edit_time.hpp"
 #include "adi/engine/clip_playback.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
@@ -282,6 +284,15 @@ inline void integrity(Store& song, bool files = false) {
             last = p.time;
         }
     }
+    for (const auto& [clip, envelope] : clip_volume::readProject(song)) {
+        double previous = -1;
+        for (const auto& point : envelope) {
+            need(point.sourceFrame >= 0 && point.sourceFrame > previous && point.sourceFrame <= frames &&
+                 point.db >= clip_volume::kMinDb && point.db <= clip_volume::kMaxDb &&
+                 std::isfinite(point.tension), "volume point bounds", std::to_string(clip));
+            previous = point.sourceFrame;
+        }
+    }
     SQLite::Statement maps(db, "SELECT warp_markers,src_len_frames FROM audio_clips WHERE warp_enabled");
     while (maps.executeStep()) {
         const auto cell = maps.getColumn(0);
@@ -295,6 +306,19 @@ inline void integrity(Store& song, bool files = false) {
 using Audio = std::vector<std::uint32_t>;
 inline Audio render(Store& song) {
     Audio audio;
+    // Paste destinations can be many minutes apart. Visit every occupied
+    // audio span in transport order without walking the intervening silence.
+    edit::TimeMap clock(song.db(), edit::TimeMap::Prelude::Playback);
+    SQLite::Statement clips(song.db(), "SELECT pos_ticks,max(length_ticks) FROM clips WHERE "
+                                      "kind='audio' AND lane_id IS NULL GROUP BY pos_ticks ORDER BY pos_ticks");
+    std::vector<std::pair<Id,int>> spans;
+    while (clips.executeStep()) {
+        const Id tick = clips.getColumn(0).getInt64();
+        const Id length = clips.getColumn(1).getInt64();
+        const auto count = std::ceil(48000.0 * clock.durationSeconds(tick, length));
+        need(count > 0 && count <= 48000, "unexpected audio extent");
+        spans.emplace_back(std::llround(clock.seconds(tick) * 48000.0), static_cast<int>(count));
+    }
     for (const int block : {64, 512}) {
         engine::Session session;
         engine::SessionSpec spec{2, 48000, block};
@@ -302,22 +326,25 @@ inline Audio render(Store& song) {
         spec.performanceState = false;
         session.graph().setFadeFrames(0);
         need(session.load(song, {}, spec), "load renderer", session.error());
-        session.transport().play();
-        need(session.clips() && session.clips()->prime(), "prime samples");
         std::array<float,512> left{}, right{};
         float* out[]{left.data(), right.data()};
         engine::AudioIo io{};
         io.out = out;
         io.numOut = 2;
-        for (int offset = 0; offset < frames; offset += block) {
-            io.frames = (std::min)(block, frames - offset);
-            io.streamTimeSamples = offset;
-            session.process(io);
-            for (int i = 0; i < io.frames; ++i)
-                for (auto* channel : out) {
-                    need(std::isfinite(channel[i]), "nonfinite audio");
-                    audio.push_back(std::bit_cast<std::uint32_t>(channel[i]));
-                }
+        for (const auto& [start, count] : spans) {
+            session.transport().locate(start);
+            session.transport().play();
+            need(session.clips() && session.clips()->prime(), "prime samples");
+            for (int offset = 0; offset < count; offset += block) {
+                io.frames = (std::min)(block, count - offset);
+                session.process(io);
+                io.streamTimeSamples += io.frames;
+                for (int i = 0; i < io.frames; ++i)
+                    for (auto* channel : out) {
+                        if (!std::isfinite(channel[i])) throw Failure("nonfinite audio", std::to_string(start));
+                        audio.push_back(std::bit_cast<std::uint32_t>(channel[i]));
+                    }
+            }
         }
     }
     return audio;

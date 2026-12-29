@@ -34,6 +34,7 @@ Counts come from committed journal rows, including the receiving project.
 A single gesture may submit several operations. Replay and setup are excluded.
 The inventory distinguishes missing generators, commands never drawn, and
 attempts that were only refused. The step count includes refused gestures.
+The sequence depends on the available choices. Replay on the same revision.
 
 ## Checks
 
@@ -57,15 +58,16 @@ attempts that were only refused. The step count includes refused gestures.
   their bytes. Return to the original file to exercise its full journal.
 * Compare both channels of fresh offline Session renders, sample bit by
   sample bit, at each of 64 and 512 frames per block. Check the opening
-  12,000 frames at 48 kHz, covering the two generated sounds. Compare each
-  size with itself before and after selected edits' history walks, saves
-  and the complete rewind and replay. Require a non-silent seed song and
-  finite samples. The arrangement uses no random device. This does not
-  measure real-time scheduling, live input, external instruments, or the
-  entire tail of later placements.
+  audio and later placements at 48 kHz. Seek in time order to every main
+  audio clip start and process through its end, taking the longer span when
+  two clips start together. Compare each size with itself before and after
+  selected edits' history walks, saves and the complete rewind and replay.
+  Require a non-silent seed song and finite samples. The arrangement uses
+  no random device. This does not measure real-time scheduling, live input,
+  external instruments, gaps between clips or effect tails after clips.
 * Run checkProject, including file verification at save boundaries. Check
   foreign keys, clip and source windows, loop lengths, notes, automation
-  bounds and warp maps. The generator uses musical placements and separate
+  and clip volume bounds and warp maps. The generator uses musical placements and separate
   take lanes, with no same-lane overlaps intended. The format can also
   represent intentional overlaps in other workflows.
 * Compare source and pasted clip and child rows directly, allowing fresh
