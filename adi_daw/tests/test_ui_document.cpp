@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_groups.hpp"
 #include "wait_for_event.hpp"
+#include "clip_ram_fixture.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -5728,11 +5729,27 @@ void importWithChoices(const std::filesystem::path &dir) {
     gain.payload = {{"id", original}, {"gain", -7.0}};
     check(doc->ops().submit(std::move(gain)).ok, "set the sample's own gain before saving defaults");
     doc->synchronise();
+    test::applyClipRamSchema(doc->store());
     const auto defaultsPath = dir / "import-sample-defaults.sqlite";
     const auto beforeSave = doc->ops().nextUndo();
     check(doc->saveSampleDefaults(original, defaultsPath) && beforeSave && doc->ops().nextUndo() &&
               beforeSave->txnId == doc->ops().nextUndo()->txnId,
           "saving authored defaults writes to the Library without adding project history");
+    // Change a saved value too. Both drops below must still get the earlier -7 dB.
+    OpRequest changeGain;
+    changeGain.opType = "clip.setGain";
+    changeGain.payload = {{"id", original}, {"gain", -12.0}};
+    check(doc->ops().submit(std::move(changeGain)).ok, "SC-219: change gain after saving the default");
+    OpRequest ram;
+    ram.opType = "audioClip.setRam";
+    ram.payload = {{"id", original}, {"ram", true}};
+    check(doc->ops().submit(std::move(ram)).ok, "SC-219: turn on RAM for the original clip");
+    doc->synchronise();
+    check(!doc->saveSampleDefaults(original, defaultsPath) && doc->error().find("RAM") != std::string::npos,
+          "SC-219: Save Default Clip explains that it cannot keep RAM mode");
+    check(doc->ops().undo().ok && doc->store().db().execAndGet("SELECT count(*) FROM clip_ram").getInt() == 0,
+          "SC-219: refusing Save Default Clip leaves RAM as the next Undo");
+    doc->synchronise();
     job = doc->materialJob(wav.string(), audioTrack, 8 * halfBeat, warp, 1'700'000'000'000'006);
     job.defaultsIndex = defaultsPath;
     prepared = ui::ProjectDocument::prepareMaterial(job);
