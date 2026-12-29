@@ -2836,3 +2836,13 @@ SC-263 · `groupTracks`, `sendKnobs` · planned +29 test and +10 source, final t
 For win: codex/clip-ruler-release at 7fa3bffb1 is ready
 
 The focused shell suite passed, including all eight stationary failures. Full run against landing 34 on this exact head with warnings as errors passed six validators, 394 core suites with one optional external loudness skip, all four window suites, four export and four plug-in suites. All 27 GUI workflow targets passed, 18 in core, three in the window set and six supplemental. Native export also passed. The remaining canvas, pad and scope cases are on a separate branch.
+
+## MIDI tool focus and marker movement · checker · 29 December 2026
+
+SC-243 · `clipViewTools` · planned 30 test and 6 source lines, final tests +26/−1 and source +4/−2. Reproduced Delete changing the song with Reset focused. Delete and Backspace now stay inside the focused MIDI tool panel. Checked all tool buttons through the offscreen peer, including the voice controls, alongside existing field and Division resets.
+
+SC-230 · `clipViewTime` · planned 20 test and 5 source lines, final tests +35 and source +4/−5. Reproduced both one-pixel marker changes. A held slip now leaves Chance, Velocity Deviation and history alone with or without an intermediate drag event. At the shared threshold a real drag starts. A still release after lifting Ctrl/Cmd and moving the lane keeps the displayed deviation.
+
+Both reproduced on d78e4b7ac. Focused and full runs passed on b1aafe5cb with warnings as errors, six validators, 394 core suites, all 27 GUI workflow suites including 24 run separately, seams, four export and four plug-in suites. Optional external loudness skipped.
+
+For win: codex/midi-tool-focus-and-marker-slips at b1aafe5cb is ready
