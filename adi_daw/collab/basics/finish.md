@@ -2670,3 +2670,7 @@ Mouse release audit · landing 34 · 41 definitions under the DAW source tree, i
 - Separate claims (3) — BrowserResizer SC-108, GroovePoolView table SC-240, MidiToolPanel SC-243. In the canvas, also respect the existing trim, tempo and automation bend claims.
 - Arrangement branch (3) — TimelineRuler, ArrangementView elapsed-time ruler and ArrangementOverview.
 - Checking the remaining gestures (15) — SampleEditor, ScrubArea, TrackHeaderList, ArrangementCanvas, NoteEditor, ClipViewPanel, ClipViewResizer, DockResizer, MixerStrip, MixerViewResizer, SampleTile, drum Pad, export TimeField, StatusBar selector and the scope cursor.
+
+## Track height through release · l-builder-d · 29 December 2026
+
+CLAIMED SC-436, l-builder-d, 2026-12-29 · Follow-up to `groupTracks` and `footRows` on the waveform and drag audit branch. Both the track name and mixer edges should apply the released height, including a pinned return. Plan about 18 test lines and 4 source lines.
