@@ -55,12 +55,18 @@ Checks, in order:
   9d. Schema 1.28 (SC-406, ADR-0309 d6) adds the MPE zone of a hardware MIDI
      output as optional keys of the existing routing.channel_map BLOB. It adds
      no object over the frozen 1.25, and its staged note in pending/ is gone.
+  9i. Schema 1.30 (TM-WT-02) adds only clip_beat_origins (SC-210) and
+     clip_warp_settings (SC-211) over the frozen 1.28, both STRICT, owned by
+     their audio clip and empty in a new song, with the essential project
+     marker org.adidaw.clip-warp/settings at minimum reader 1030, under id 0,
+     which no allocator hands out and which leaves max(id) as it was. Its
+     staged files in pending/ are gone.
   9e. Reserved track routing 1.31 adds two owned tables, a source index and
      an essential 1.31 reader marker while leaving the released minor intact.
   9h. Check 9 itself fails when a used lower minor has no frozen file or an
      empty number has one, and passes over only the six empty numbers. It
      removes the highest used frozen minor, here and again one used number
-     on (1.30, above the empty 1.29). The empty numbers are those the table
+     on. At 1.30 the highest used minor below is 1.28, above the empty 1.29. The empty numbers are those the table
      of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)", and
      kEmptySchemaMinors in src/adi/store.hpp, which the migration passes over.
 """
@@ -75,7 +81,7 @@ import sys
 import tempfile
 
 SPEC_APPLICATION_ID = 1094994225  # 0x41444931 == 'ADI1'
-SPEC_USER_VERSION = 1028   # schema 1.28 (the MPE zone of a hardware MIDI output, SC-406, ADR-0309 d6); SPEC §3.1 and the DDL say the same
+SPEC_USER_VERSION = 1030   # schema 1.30 (a clip's beat origin and Warp settings, SC-210, SC-211, TM-WT-02); SPEC §3.1 and the DDL say the same
 ADI_PPQ = 5765760  # SPEC 4.2
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -885,9 +891,9 @@ def main() -> int:
     accepted = missing_frozen_file_caught(history, spec_minor, cur_objects, cur_rows)
     if accepted:
         fail(f"check 9 accepted a history without {accepted}")
-    # The same proof one used number on: at 1.30 the highest used minor below
-    # is 1.28, because 1.29 stays empty. A history frozen up to 1.28 is built
-    # from this one and the current schema.
+    # The same proof one used number on, built from this history and the
+    # current schema. At 1.30 itself the first proof already passes over the
+    # empty 1.29: the highest used minor below is 1.28.
     next_minor = next(m for m in range(spec_minor + 1, 1000) if m not in EMPTY_MINORS)
     with tempfile.TemporaryDirectory() as scratch:
         ahead = pathlib.Path(scratch) / "ahead"
@@ -1134,6 +1140,106 @@ def main() -> int:
             fail(f"MIDI output MPE schema could not be validated: {exc}")
     if fail.count == before_mpe:  # type: ignore[attr-defined]
         ok("1.28 keeps the MPE zone in the MIDI hardware route's channel_map, with no DDL or rewrite of older rows")
+
+    print("[9i] clip beat origin and Warp settings 1.30")
+    before_warp = fail.count  # type: ignore[attr-defined]
+    warp_minor = 30
+    if spec_minor >= warp_minor:
+        for staged in ("clip-beat-origin-1.30.sql", "clip-warp-settings-1.30.sql"):
+            if (SCHEMA.parent / "pending" / staged).exists():
+                fail(f"docs/format/pending/{staged} is back: since 1.30 schema.sql is its only home")
+        if frozen_minors(warp_minor)[-1] != 28:
+            fail("1.30 must follow 1.28 and pass over the empty 1.29")
+        try:
+            with sqlite3.connect(":memory:") as before_warp_db:
+                before_warp_db.executescript((history / "schema-1.28.sql").read_text(encoding="utf-8"))
+                before_objects = objects(before_warp_db)
+                before_markers = before_warp_db.execute("SELECT ns, key FROM extensions").fetchall()
+            released = SCHEMA if spec_minor == warp_minor else history / f"schema-1.{warp_minor}.sql"
+            with sqlite3.connect(":memory:") as warp:
+                warp.executescript(released.read_text(encoding="utf-8"))
+                warp.execute("PRAGMA foreign_keys = ON")
+                after_objects = objects(warp)
+                wanted = {"clip_beat_origins", "clip_warp_settings"}
+                added = {name for _type, name, _table, _sql in after_objects - before_objects
+                         if not name.startswith("sqlite_")}
+                if not before_objects <= after_objects or added != wanted:
+                    fail(f"schema 1.30 must only add {sorted(wanted)} over 1.28, not {sorted(added)}")
+                if ({obj for obj in after_objects if obj[1] in wanted}
+                        != {obj for obj in cur_objects if obj[1] in wanted}):
+                    fail("a later minor changed the tables that 1.30 released")
+                if warp.execute("PRAGMA user_version").fetchone()[0] != 1000 + warp_minor:
+                    fail("the schema that releases the clip Warp settings is not 1.30")
+                for table in sorted(wanted):
+                    info = warp.execute(f"PRAGMA table_list({table})").fetchone()
+                    if info is None or info[5] != 1:
+                        fail(f"{table} is not STRICT")
+                    if warp.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
+                        fail(f"the schema authors rows in {table}")
+                marker = warp.execute(
+                    "SELECT id, criticality, min_reader, scope_kind, scope_id, data FROM extensions "
+                    "WHERE ns='org.adidaw.clip-warp' AND key='settings'").fetchall()
+                # Id 0: no allocator hands it out, and it leaves max(id) as it
+                # was, so a row inserted with no id gets 1 in an otherwise empty
+                # table, as in 1.28, and Undo and Redo across the upgrade work.
+                if before_markers or marker != [(0, "essential", 1030, "project", None, None)]:
+                    fail("a new 1.30 song must carry the essential marker clip-warp/settings at 1030 "
+                         f"under id 0: {marker}")
+                warp.execute("INSERT INTO extensions(ns, key) VALUES ('org.test', 'next')")
+                if warp.execute("SELECT id FROM extensions WHERE ns='org.test'").fetchone() != (1,):
+                    fail("in a new 1.30 song the first row inserted with no id must get id 1, as in 1.28")
+                warp.execute("DELETE FROM extensions WHERE ns='org.test'")
+                warp.executescript("""
+                    INSERT INTO tracks(id, kind) VALUES (11, 'audio'), (12, 'midi');
+                    INSERT INTO media_files(id, hash_blake3) VALUES (70, 'warp-settings');
+                    INSERT INTO clips(id, track_id, kind, pos_ticks, length_ticks)
+                        VALUES (21, 11, 'audio', 0, 5765760), (22, 11, 'audio', 0, 5765760),
+                               (23, 12, 'midi', 0, 5765760);
+                    INSERT INTO audio_clips(clip_id, media_id, src_start_frames, src_len_frames)
+                        VALUES (21, 70, 0, 48000), (22, 70, 0, 48000);
+                    INSERT INTO clip_beat_origins(clip_id, origin_ticks) VALUES (21, 1441440);
+                    INSERT INTO clip_warp_settings(clip_id, preserve, loop_mode, transient_envelope)
+                        VALUES (21, 8, 1, 40);
+                    INSERT INTO clip_warp_settings(clip_id, formants, envelope) VALUES (22, 75, 200);
+                """)
+
+                def reject_warp_edit(sql: str, explanation: str) -> None:
+                    try:
+                        with warp:
+                            warp.execute(sql)
+                    except sqlite3.IntegrityError:
+                        return
+                    fail(explanation)
+
+                for sql, why in (
+                    ("INSERT INTO clip_beat_origins VALUES (23, 0)", "a MIDI clip took a beat origin"),
+                    ("INSERT INTO clip_beat_origins VALUES (22, -1)", "a beat origin before the source"),
+                    ("INSERT INTO clip_beat_origins VALUES (22, 1125899906842625)", "a beat origin past 2^50"),
+                    ("INSERT INTO clip_beat_origins VALUES (22, 'x')", "a beat origin that is text"),
+                    ("INSERT INTO clip_warp_settings(clip_id) VALUES (23)", "a MIDI clip took Warp settings"),
+                    ("UPDATE clip_warp_settings SET preserve=3 WHERE clip_id=21", "Preserve 3"),
+                    ("UPDATE clip_warp_settings SET loop_mode=3 WHERE clip_id=21", "Loop mode 3"),
+                    ("UPDATE clip_warp_settings SET transient_envelope=101 WHERE clip_id=21", "Envelope 101"),
+                    ("UPDATE clip_warp_settings SET tones_grain=0.5 WHERE clip_id=21", "a Tones grain under 1 ms"),
+                    ("UPDATE clip_warp_settings SET texture_grain=1001 WHERE clip_id=21", "a Texture grain over 1 s"),
+                    ("UPDATE clip_warp_settings SET fluctuation=-1 WHERE clip_id=21", "Flux under 0"),
+                    ("UPDATE clip_warp_settings SET formants=100.5 WHERE clip_id=21", "Formants over 100"),
+                    ("UPDATE clip_warp_settings SET envelope=7 WHERE clip_id=21", "a Complex Pro Envelope of 7"),
+                    ("UPDATE clip_warp_settings SET seed=-1 WHERE clip_id=21", "a negative grain seed"),
+                    ("UPDATE clip_warp_settings SET formants='x' WHERE clip_id=22", "Formants as text"),
+                ):
+                    reject_warp_edit(sql, f"1.30 accepted {why}")
+                with warp:
+                    warp.execute("DELETE FROM clips WHERE id=21")
+                if (warp.execute("SELECT clip_id FROM clip_beat_origins").fetchall()
+                        or warp.execute("SELECT clip_id FROM clip_warp_settings").fetchall() != [(22,)]
+                        or warp.execute("PRAGMA foreign_key_check").fetchall()):
+                    fail("deleting a clip must take its beat origin and Warp settings with it, and only its own")
+        except (OSError, sqlite3.Error) as exc:
+            fail(f"clip Warp settings schema could not be validated: {exc}")
+    if fail.count == before_warp:  # type: ignore[attr-defined]
+        ok("1.30 only adds a clip's beat origin and Warp settings over 1.28, owned by the clip, "
+           "with the essential marker at 1030")
 
     print("[9e] reserved track routing 1.31")
     if spec_minor < 31:

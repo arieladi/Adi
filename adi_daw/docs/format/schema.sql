@@ -1,6 +1,6 @@
 -- ============================================================================
 --  ADI DAW  —  .adi project format
---  Normative schema, version 1.28 (prior minors frozen under history/)
+--  Normative schema, version 1.30 (prior minors frozen under history/)
 --
 --  This file is executable and is verified by tools/validate_schema.py on
 --  every commit. If you change it, run that script.
@@ -24,7 +24,7 @@
 -- ============================================================================
 
 PRAGMA application_id = 1094994225;   -- 0x41444931 = 'ADI1'
-PRAGMA user_version   = 1028;         -- schema_major*1000 + schema_minor
+PRAGMA user_version   = 1030;         -- schema_major*1000 + schema_minor
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
 
@@ -41,7 +41,7 @@ CREATE TABLE adi_meta (
 -- user_version remains authoritative.
 INSERT INTO adi_meta(key, value) VALUES
     ('schema_major',        '1'),
-    ('schema_minor',        '28'),
+    ('schema_minor',        '30'),
     ('project_uuid',        ''),      -- stable identity across Save As
     ('created_utc',         ''),
     ('created_by',          ''),      -- "ADI DAW 0.1.0 (win32-x64)"
@@ -1382,3 +1382,40 @@ END;
 -- adds no object. A track-to-hw_out main row's routing.channel_map may hold
 -- the optional pair mpeZone ('lower' or 'upper') and mpeMembers (1 to 15)
 -- beside midiPort and midiChannel (SPEC 6.7). No existing row is rewritten.
+
+-- 1.29 stays empty (ADR-0318 d12).
+-- 1.30: a clip's beat origin and its own Warp settings (TM-WT-02; SC-210,
+-- SC-211; ADR-0273 d14). Two empty tables. The Warp marker stream (AWRP) is
+-- not rewritten, so pickups and their markers keep their coordinates.
+
+-- SC-210. Source tick that reads 1.1.1. An absent row means zero. The source anchors,
+-- loop and clip placement keep their original coordinates, including pickups.
+CREATE TABLE clip_beat_origins (
+    clip_id INTEGER PRIMARY KEY REFERENCES audio_clips(clip_id) ON DELETE CASCADE,
+    origin_ticks INTEGER NOT NULL CHECK (origin_ticks BETWEEN 0 AND 1125899906842624)
+) STRICT;
+
+-- SC-211. NULL keeps each mode's measured default.
+CREATE TABLE clip_warp_settings (
+    clip_id INTEGER PRIMARY KEY REFERENCES audio_clips(clip_id) ON DELETE CASCADE,
+    preserve INTEGER CHECK (preserve IN (0,1,2,4,8,16,32)),
+    loop_mode INTEGER CHECK (loop_mode IN (0,1,2)),
+    transient_envelope INTEGER CHECK (transient_envelope BETWEEN 0 AND 100),
+    tones_grain REAL CHECK (tones_grain BETWEEN 1 AND 1000),
+    texture_grain REAL CHECK (texture_grain BETWEEN 1 AND 1000),
+    fluctuation REAL CHECK (fluctuation BETWEEN 0 AND 100),
+    formants REAL CHECK (formants BETWEEN 0 AND 100),
+    envelope INTEGER CHECK (envelope BETWEEN 8 AND 256),
+    seed INTEGER CHECK (seed >= 0)
+) STRICT;
+
+-- A reader which ignores these parameters would play a different sound. Every
+-- 1.30 song carries this marker; the 1.30 step writes it into an older song.
+-- Its id is 0. No allocator hands out 0, and SQLite gives a row with no id
+-- max(id)+1, which the marker leaves as the song had it. So the marker never
+-- takes the id of a row that Undo or Redo puts back, and it changes no id an
+-- edit gets.
+INSERT INTO extensions(id,ns,key,criticality,min_reader)
+VALUES(0,'org.adidaw.clip-warp','settings','essential',1030)
+ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET
+    criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader);

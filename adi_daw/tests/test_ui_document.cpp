@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "midi_destinations_fixture.hpp"
+#include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/automation_lanes.hpp"
@@ -13651,11 +13652,11 @@ void projectWithoutSafetyCopy(const std::filesystem::path &dir) {
             return;
     }
     {
-        // The same song in format 1.24, which had no Session View tables.
+        // The same song in format 1.24: without the Session View tables, the
+        // 1.30 Warp tables and the 1.30 marker, named by the migration table.
         SQLite::Database db(media::pathUtf8(path), SQLite::OPEN_READWRITE);
-        db.exec("DROP TRIGGER clips_validate_session_insert; DROP TRIGGER clips_validate_session_update;"
-                "DROP TABLE clip_launch; DROP TABLE clip_slots; DROP TABLE scenes;"
-                "UPDATE adi_meta SET value='24' WHERE key='schema_minor'; PRAGMA user_version=1024;");
+        test::dropObjectsAddedAfter(db, 24);
+        db.exec("UPDATE adi_meta SET value='24' WHERE key='schema_minor'; PRAGMA user_version=1024;");
     }
     struct Volume {
         Volume() {
