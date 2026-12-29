@@ -97,6 +97,9 @@ void replaceWarpedSource() {
     if(!captured.ok || !captured.audio)return;
     if(!apply(fixture,clip_edit::prepareSetSource(store,7,captured.mediaId,captured.audio->frames,captured.audio->sampleRate,
                                                   std::move(imported)),"commit import and unequal-duration replacement as one edit"))return;
+    check(db.execAndGet("SELECT count(*) FROM media_files WHERE id=19 AND rel_path LIKE 'audio/%' "
+                        "AND abs_path_hint IS NULL").getInt() == 1 && std::filesystem::exists(file),
+          "PD-17: replacing a clip sample commits a verified copy and keeps the source");
     SQLite::Statement current(db,"SELECT warp_markers FROM audio_clips WHERE clip_id=7");
     current.executeStep();
     const auto bytes=current.getColumn(0);

@@ -5803,7 +5803,9 @@ void ClipViewPanel::filesDropped(const juce::StringArray &files, int, int) {
         return;
     }
     if (root.commitEdit(clip_edit::prepareSetSource(root.editStore(), clip, source.mediaId, source.frames,
-                                                    source.sampleRate, std::move(source.media))))
+                                                    source.sampleRate, std::move(source.media),
+                                                    importChoicesFrom(root.commands().settings()).copyIn,
+                                                    media::pathFromUtf8(files[0].toStdString()))))
         reread();
 }
 void ClipViewPanel::refreshGrooveChooser() {
