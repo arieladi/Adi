@@ -5020,6 +5020,7 @@ void DockResizer::mouseDown(const juce::MouseEvent &e) {
     held = root.state().docked && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
     moved = closing = false;
     start = root.state().deviceHeight;
+    lastDelta = 0;
 }
 void DockResizer::mouseDrag(const juce::MouseEvent &e) {
     // A drag begins past the shared slop, so a click or a double-click resizes nothing.
@@ -5027,10 +5028,11 @@ void DockResizer::mouseDrag(const juce::MouseEvent &e) {
     if (!moved)
         return;
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - ClipViewResizer::kCloseReach;
-    root.resizeDevices(start - e.getDistanceFromDragStartY());
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeDevices(start - lastDelta);
 }
 void DockResizer::mouseUp(const juce::MouseEvent &e) {
-    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);

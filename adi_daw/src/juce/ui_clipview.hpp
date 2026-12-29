@@ -967,7 +967,7 @@ class ClipViewPanel final : public juce::Component,
     Panels arrangement_ = Panels::Vertical;
     bool edgeDrag_ = false, wasVertical_ = false;
     int edgeFrom_ = 0;
-    int scroll_ = 0, thumbFrom_ = 0, thumbScroll_ = 0;
+    int scroll_ = 0, thumbFrom_ = 0, thumbScroll_ = 0, thumbLastY_ = 0;
     bool thumbDrag_ = false;
     // An edit of the Main panel's that belongs to every shown clip (manual 10.8: loop, signature and
     // scale apply to all the selected clips): `build` makes it for one clip; one batch, one undo
@@ -1041,7 +1041,7 @@ class ClipViewResizer final : public juce::Component {
 
   private:
     AdiRootComponent &root;
-    int start = 0, stored = 0;
+    int start = 0, stored = 0, lastDelta = 0;
     // held: a left press on the open view's edge; moved: past the shared slop (movedPastSlop).
     bool closing = false, held = false, moved = false;
 };

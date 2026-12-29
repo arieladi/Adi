@@ -19301,6 +19301,13 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     resizer.mouseUp(dragAt(resizer, gripAt, gripAt));
     check(root.clipArea().getHeight() == before && ViewStateStore(*store).load("clip-view").clipViewHeight == before,
           "SC-643: a Clip View edge returned to its start saves the original height");
+    const auto stationaryGrip = gripAt.translated(0.f, -28.f);
+    resizer.mouseDown(pressAt(resizer, gripAt, juce::ModifierKeys::leftButtonModifier));
+    resizer.mouseDrag(dragAt(resizer, gripAt, stationaryGrip));
+    root.resizeClipView(before + 10);
+    resizer.mouseUp(dragAt(resizer, gripAt, stationaryGrip));
+    check(root.clipArea().getHeight() == before + 10 && ViewStateStore(*store).load("clip-view").clipViewHeight == before + 10,
+          "SC-643: a stationary Clip View release saves the height shown after the layout changed");
     root.resizeClipView(before);
     resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -57.f}));
@@ -19340,6 +19347,12 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
         check(root.state().deviceHeight == devices + 18 &&
                   ViewStateStore(*store).load("clip-view").deviceHeight == devices + 18,
               "SC-643: a quick Device View drag saves the released height");
+        deviceGrip.mouseDown(pressAt(deviceGrip, gripAt, juce::ModifierKeys::leftButtonModifier));
+        deviceGrip.mouseDrag(dragAt(deviceGrip, gripAt, stationaryGrip));
+        root.resizeDevices(devices + 10);
+        deviceGrip.mouseUp(dragAt(deviceGrip, gripAt, stationaryGrip));
+        check(root.state().deviceHeight == devices + 10 && ViewStateStore(*store).load("clip-view").deviceHeight == devices + 10,
+              "SC-643: a stationary Device View release saves the current height");
         root.resizeDevices(devices);
     }
     // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
@@ -25680,6 +25693,13 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
             panel.mouseDown(pressAt(panel, thumbAt));
             panel.mouseUp(dragAt(panel, thumbAt, thumbAt.translated(0.f, 500.f)));
             check(panel.columnScroll() == limit, "a quick thumb drag scrolls the panels to the released position");
+            panel.scrollColumn(0);
+            const auto thumbFoot = thumbAt.translated(0.f, 500.f);
+            panel.mouseDown(pressAt(panel, thumbAt));
+            panel.mouseDrag(dragAt(panel, thumbAt, thumbFoot));
+            wheel(10.f);
+            panel.mouseUp(dragAt(panel, thumbAt, thumbFoot));
+            check(panel.columnScroll() == 0, "SC-643: a still thumb release preserves the column scrolled under it");
             panel.scrollColumn(0);
             const juce::Point<float> below{thumbAt.x, static_cast<float>(panel.getHeight() - 3)};
             panel.mouseDown(pressAt(panel, below));
@@ -61687,6 +61707,13 @@ int main(int argc, char **argv) {
         grip.mouseUp(dragAt(grip, press, press.translated(0.f, -37.f)));
         check(integrated.state().mixerViewHeight == 359,
               "SC-643: the last movement crosses a second mixer height step before release");
+        grip.mouseDown(pressAt(grip, press));
+        const auto previewGrip = press.translated(0.f, -18.f);
+        grip.mouseDrag(dragAt(grip, press, previewGrip));
+        integrated.resizeMixerView(350);
+        grip.mouseUp(dragAt(grip, press, previewGrip));
+        check(integrated.state().mixerViewHeight == 350,
+              "SC-643: a stationary release preserves the mixer height already on screen");
         integrated.resizeMixerView(341);
         integrated.frame();
         check(!columns.empty() && columns[0]->volume.getTextBoxPosition() == juce::Slider::NoTextBox,

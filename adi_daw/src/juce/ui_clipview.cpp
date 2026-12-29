@@ -7467,7 +7467,7 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
             scrollColumn(columnScroll() + (at.y < thumb.getY() ? -1 : 1) * columnArea().getHeight());
         } else {
             thumbDrag_ = true;
-            thumbFrom_ = at.y;
+            thumbFrom_ = thumbLastY_ = at.y;
             thumbScroll_ = columnScroll();
         }
         return;
@@ -7748,6 +7748,7 @@ void ClipViewPanel::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (thumbDrag_) {
+        thumbLastY_ = e.y;
         if (const int room = columnArea().getHeight() - scrollThumb().getHeight(); room > 0)
             scrollColumn(thumbScroll_ + (e.y - thumbFrom_) * columnScrollLimit() / room);
         return;
@@ -7883,7 +7884,7 @@ bool ClipViewPanel::resetField(Field field) {
     }
 }
 void ClipViewPanel::mouseUp(const juce::MouseEvent &e) {
-    if (edgeDrag_ || thumbDrag_)
+    if (edgeDrag_ || (thumbDrag_ && thumbLastY_ != e.y))
         mouseDrag(e);
     edgeDrag_ = false;
     thumbDrag_ = false;
@@ -8444,6 +8445,7 @@ void ClipViewResizer::mouseDown(const juce::MouseEvent &e) {
     held = root.state().clipView && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
     moved = closing = false;
     start = root.clipArea().getHeight();
+    lastDelta = 0;
     stored = root.state().clipViewHeight;
 }
 void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
@@ -8455,10 +8457,11 @@ void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
     // Dragged to the very bottom of the window, past the Device View when it is open below, the view
     // closes when the mouse is let go; until then it stops at its floor.
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - kCloseReach;
-    root.resizeClipView(start - e.getDistanceFromDragStartY());
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeClipView(start - lastDelta);
 }
 void ClipViewResizer::mouseUp(const juce::MouseEvent &e) {
-    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);

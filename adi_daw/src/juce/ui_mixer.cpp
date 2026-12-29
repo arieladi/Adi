@@ -4074,13 +4074,15 @@ MixerViewResizer::MixerViewResizer(AdiRootComponent &r) : root(r) {
 }
 void MixerViewResizer::mouseDown(const juce::MouseEvent &) {
     start = root.state().mixerViewHeight;
+    lastDelta = 0;
 }
 void MixerViewResizer::mouseDrag(const juce::MouseEvent &e) {
     constexpr int step = 18;
-    root.resizeMixerView(start - juce::roundToInt(static_cast<double>(e.getDistanceFromDragStartY()) / step) * step);
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeMixerView(start - juce::roundToInt(static_cast<double>(lastDelta) / step) * step);
 }
 void MixerViewResizer::mouseUp(const juce::MouseEvent &e) {
-    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     root.persist();
 }

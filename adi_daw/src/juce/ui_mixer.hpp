@@ -585,6 +585,6 @@ class MixerViewResizer final : public juce::Component {
 
   private:
     AdiRootComponent &root;
-    int start = 0;
+    int start = 0, lastDelta = 0;
 };
 } // namespace adi::ui
