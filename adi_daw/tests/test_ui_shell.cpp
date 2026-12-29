@@ -30889,8 +30889,14 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     const int savesBefore = saves;
     check(root.editObjectInfo("clip", 9), "SC-367: open the new clip's note");
     editor->setText("Fill");
-    check(root.command(AppCommands::Undo) && db.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt() == 0,
-          "SC-367: Undo removes the clip while its note is open");
+    const auto clipCount = [&] { return db.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt(); };
+    check(root.command(AppCommands::Undo) && clipCount() == 1 && !editor->isVisible() &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=9").getInt() == 0,
+          "SC-367: menu Undo takes back the first note without removing its clip");
+    check(root.editObjectInfo("clip", 9), "SC-367: reopen before a change outside the editor");
+    editor->setText("Fill");
+    check(document->ops().undo().ok && document->synchronise() && clipCount() == 0 && editor->isVisible(),
+          "SC-367: document history removes the clip while its draft stays open");
     check(root.command(AppCommands::CollectAllAndSave) && saves == savesBefore + 1 && !editor->isVisible() &&
               root.error().find("no longer exists") != std::string::npos &&
               db.execAndGet("SELECT count(*) FROM object_info WHERE text='Fill'").getInt() == 0,
@@ -30899,6 +30905,79 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-367: another object's Info Text opens afterwards");
     editor->onEscapeKey();
     root.applicationCommand = {};
+
+    // Use a private recent list and a window without a native peer.
+    settings::AppSettings prefs(appdata::App::Daw, dir / "info-recent.json");
+    AppCommands local(prefs);
+    const juce::File recent(juce::String(media::pathUtf8(document->store().path())));
+    local.rememberProject(recent);
+    AdiWindow window(std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+        local, document->views(), document->sessionState(), "info-leave"), local, false);
+    window.setSize(1440, 900);
+    auto &song = window.root();
+    song.afterEdit = [&] { document->synchronise(); };
+    song.frame();
+    auto *draft = dynamic_cast<juce::TextEditor *>(song.findChildWithID("objectInfo"));
+    auto *bar = window.menu();
+    check(draft && bar, "SC-367: a window with an Info Text editor and File menu");
+    if (!draft || !bar) return;
+    const auto fileIndex = bar->getMenuBarNames().indexOf("File");
+    const auto files = bar->getMenuForIndex(fileIndex, "File");
+    int recentId = 0;
+    for (juce::PopupMenu::MenuItemIterator it(files, true); it.next();)
+        if (it.getItem().text == recent.getFileNameWithoutExtension() && it.getItem().isEnabled)
+            recentId = it.getItem().itemID;
+    check(recentId != 0, "SC-367: Open Recent offers the fixture");
+    if (!recentId) return;
+
+    int calls = 0;
+    std::string seen;
+    const auto observe = [&] { ++calls; seen = clipText(); };
+    window.onClose = observe;
+    song.openProjectFile = [&](const juce::File &file) { if (file == recent) observe(); };
+    song.applicationCommand = [&](int) { observe(); return true; };
+    const auto type = [&](const std::string &text) {
+        check(song.editObjectInfo("clip", 8), "SC-367: edit the clip note");
+        draft->setText(juce::String(text));
+    };
+    type("New ending");
+    const auto head = OpJournal(document->store()).headSeq();
+    db.exec("CREATE TEMP TRIGGER refuse_leave BEFORE UPDATE ON object_info "
+            "BEGIN SELECT RAISE(ABORT,'refuse draft'); END;");
+    for (const int cmd : {AppCommands::NewProject, AppCommands::OpenProject, AppCommands::OpenBackup,
+                          AppCommands::Quit, AppCommands::Undo, AppCommands::Redo})
+        check(!song.command(cmd), "SC-367: a failed write blocks project and history commands");
+    bar->menuItemSelected(recentId, fileIndex);
+    window.closeButtonPressed();
+    check(calls == 0 && draft->isVisible() && draft->getText() == "New ending" &&
+              clipText() == "Bridge" && OpJournal(document->store()).headSeq() == head,
+          "SC-367: failed writes also block Open Recent and close without losing the draft");
+    db.exec("DROP TRIGGER refuse_leave");
+    window.closeButtonPressed();
+    check(calls == 1 && seen == "New ending" && !draft->isVisible(), "SC-367: close sees the note on retry");
+    type("Recent");
+    bar->menuItemSelected(recentId, fileIndex);
+    check(calls == 2 && seen == "Recent" && !draft->isVisible(), "SC-367: Open Recent sees the current note");
+    for (const int cmd : {AppCommands::NewProject, AppCommands::OpenProject, AppCommands::OpenBackup, AppCommands::Quit}) {
+        const auto text = "Note " + std::to_string(cmd);
+        type(text);
+        check(song.command(cmd) && seen == text && !draft->isVisible(), "SC-367: finish the note before leaving the Set");
+    }
+    const auto prior = clipText();
+    type("Coda");
+    check(song.command(AppCommands::Undo) && !draft->isVisible() && clipText() == prior,
+          "SC-367: menu Undo takes back the draft alone");
+    type(prior);
+    check(song.command(AppCommands::Redo) && !draft->isVisible() && clipText() == "Coda",
+          "SC-367: Redo finishes an unchanged editor and restores the note");
+    check(song.command(AppCommands::Undo), "SC-367: leave a redo step");
+    type("Final take");
+    check(song.undoTitle(false) == "Undo Edit Info Text" && !song.canUndo(true),
+          "SC-367: history offers the draft instead of the superseded step");
+    song.command(AppCommands::Redo);
+    check(!draft->isVisible() && clipText() == "Final take" && !song.canUndo(true) &&
+              song.command(AppCommands::Undo) && clipText() == prior,
+          "SC-367: a new draft supersedes the old Redo and stays undoable");
 }
 
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected

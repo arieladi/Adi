@@ -3023,7 +3023,7 @@ void AdiRootComponent::refreshMidiControls() {
 void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
-                                    !recordingHeld && editHeld(),
+                                    !recordingHeld && (editHeld() || infoTextChanged()),
                                     !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld()};
     if (historyControlState_ == state)
         return;
@@ -5526,6 +5526,8 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     const std::string verb = redo ? "Redo" : "Undo";
     if (recordingHoldsHistory())
         return {verb, false};
+    if (infoTextChanged())
+        return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb + " Edit Info Text", true};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
     if (clipView.hasToolPreview() || editHeld())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
@@ -8777,12 +8779,16 @@ bool AdiRootComponent::command(int id) {
                         id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
     if ((starting || saving) && !clipView.finishTool())
         return false;
-    // A file command can read the Set before the Info Text editor loses focus.
-    if ((saving || id == AppCommands::SaveTemplate || id == AppCommands::SaveDefaultSet) && !finishObjectInfo(true))
+    // File commands can read or replace the Set before the Info Text editor loses focus.
+    const bool leaving = id == AppCommands::NewProject || id == AppCommands::OpenProject ||
+                         id == AppCommands::OpenBackup || id == AppCommands::Quit;
+    if ((saving || leaving || id == AppCommands::SaveTemplate || id == AppCommands::SaveDefaultSet) && !commitInfoText())
         return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
+        if (!commitInfoText())
+            return false;
         if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();
@@ -9875,7 +9881,8 @@ class ShellMenu final : public juce::MenuBarModel {
             // Opening a project replaces the root and its menu. Keep a local copy of the action and path.
             auto open = root.openProjectFile;
             const auto file = recentItems_[index];
-            open(file);
+            if (root.commitInfoText())
+                open(file);
         }
     }
 
