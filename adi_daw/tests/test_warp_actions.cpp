@@ -482,6 +482,32 @@ void warpWholeSampleAsLoop() {
           history.redo().ok && clip_edit::captureImage(context,7)==after,
           "Undo and Redo restore both captured map and loop state");
 }
+// 1.1.1 stays on its sound when an edit rescales the source map.
+void beatOriginFollowsTheMap() {
+    Fixture f;auto& db=f.store->db();History history(*f.store);
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,f.options(),48000),"warp a clip for its beat origin"))return;
+    if(!apply(f,clip_edit::prepareBeatOrigin(*f.store,7,q,48000),"set 1.1.1 on the second beat"))return;
+    const auto origin=[&]{return db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64();};
+    const auto follows=[&](const clip_edit::PreparedEdit& edit,std::int64_t expected,const char* label) {
+        const auto before=origin();
+        if(!apply(f,edit,label))return;
+        const auto after=origin();
+        check(after==expected,label);
+        check(history.undo().ok && origin()==before && history.redo().ok && origin()==after,
+              "Undo and Redo carry the beat origin with the map");
+    };
+    const auto tempo=[&](double bpm){auto o=f.options();o.analysis.sourceBpm=bpm;return clip_edit::prepareSetWarp(*f.store,7,o,48000);};
+    follows(tempo(480),2*q,"doubling the source tempo keeps 1.1.1 on its sound");
+    follows(tempo(240),q,"halving it again brings 1.1.1 back");
+    const auto position=db.execAndGet("SELECT pos_ticks FROM clips WHERE id=7").getInt64();
+    const auto length=db.execAndGet("SELECT length_ticks FROM clips WHERE id=7").getInt64();
+    follows(clip_edit::prepareStretchWarpedClip(*f.store,7,position,2*length,48000),2*q,
+            "stretching the clip by its edge keeps 1.1.1 on its sound");
+    follows(clip_edit::prepareWarpAsLoop(*f.store,7,clip_edit::WarpLoopSelection{0,4*q},2*q,48000),q,
+            "Warp Selection as Loop scales a 1.1.1 inside it");
+    follows(clip_edit::prepareWarpAsLoop(*f.store,7,clip_edit::WarpLoopSelection{0,q/2},q,48000),q+q/2,
+            "Warp Selection as Loop shifts a 1.1.1 behind it");
+}
 void modesAndGuards() {
     Fixture f;auto& db=f.store->db();
     for(const auto mode:{audio::WarpMode::Beats,audio::WarpMode::Tones,audio::WarpMode::Texture,audio::WarpMode::RePitch,audio::WarpMode::Complex,audio::WarpMode::ComplexPro}) {
@@ -515,6 +541,7 @@ int main() {
     try {
         actionAndHistory();
         stretchHistory();
+        beatOriginFollowsTheMap();
         replaceClipSource();
         replaceWarpedSource();
         replaceUnwarpedSourcePastStart();

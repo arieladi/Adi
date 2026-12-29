@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "replace_operator_new.hpp"
-#include "warp_settings_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
@@ -198,7 +197,6 @@ void beatsPreserveBarPaged() {
         auto store = sceneProject(temporary.path());
         addClip(*store,temporary.path(),101,10,4,false,3000);
         auto& db = store->db();
-        test::applyWarpSettings(db);
         db.exec("UPDATE clip_launch SET ram_mode=0; UPDATE audio_clips SET warp_mode='beats';"
                 "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(101,1,0,10);"
                 "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");

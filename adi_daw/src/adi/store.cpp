@@ -468,7 +468,8 @@ bool hasInvalidTimingMaps(SQLite::Database& db) {
     return false;
 }
 
-constexpr int clipWarpSettingsVersion = 1030; // SC-211, staged
+// SC-211: the first format whose clips keep their own Warp settings (1.30).
+constexpr int clipWarpSettingsVersion = kClipBeatOriginSchemaUserVersion;
 std::string inspectEssentialExtensions(SQLite::Database& db, int readerVersion) {
     try {
         SQLite::Statement exists(db, "SELECT 1 FROM main.sqlite_master "
@@ -631,12 +632,13 @@ const std::vector<MigrationStep>& migrationSteps() {
         // 1.28 (SC-406, ADR-0309 d6): a hardware MIDI output's channel_map may
         // hold an MPE zone. Optional keys only: no object, no row rewritten.
         {kMidiMpeSchemaUserVersion % 1000, {}},
+        // 1.29 stays empty (ADR-0318 d12).
+        // 1.30 (TM-WT-02): a clip's beat origin for Set 1.1.1 Here (SC-210)
+        // and its own Warp settings (SC-211), one step. Two empty tables; the
+        // step also writes the essential marker org.adidaw.clip-warp/settings
+        // with minimum reader 1030, as staged (below, in migrateSchema()).
+        {kClipBeatOriginSchemaUserVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}},
         };
-        // 1.30 is one staged step: the clip beat origin (SC-210) and the clip
-        // warp settings (SC-211) arrive together.
-        static_assert(kClipBeatOriginSchemaUserVersion == clipWarpSettingsVersion);
-        if constexpr (kUserVersion >= clipWarpSettingsVersion)
-            released.push_back({clipWarpSettingsVersion % 1000, {"clip_beat_origins", "clip_warp_settings"}});
         if constexpr (kUserVersion >= kTrackRoutingSchemaUserVersion)
             released.push_back({kTrackRoutingSchemaUserVersion % 1000,
                 {"track_inputs", "track_inputs_source", "track_outputs"}});
@@ -680,6 +682,22 @@ const std::vector<MigrationStep>& migrationSteps() {
         return released;
     }();
     return steps;
+}
+
+void writeSchemaMarkers(SQLite::Database& db, int minor) {
+    // The marker is written outside the op log. Under max(id)+1 it could take
+    // an id a saved inverse or a replayed edit puts a row back under. Below 0
+    // it would become max(id) in a table with no other row, and SQLite would
+    // then give the next row with no id -1029 where 1.28 gave 1, so the Redo
+    // of an edit recorded before would fail. Under 0 neither can happen.
+    static_assert(kClipWarpMarkerId == 0, "schema.sql writes the marker under id 0");
+    if (minor >= clipWarpSettingsVersion % 1000)
+        db.exec("INSERT INTO extensions(id,ns,key,criticality,min_reader) "
+                "VALUES((SELECT CASE WHEN EXISTS(SELECT 1 FROM extensions WHERE id=0) "
+                "THEN (SELECT min(id) FROM extensions)-1 ELSE 0 END),"
+                "'org.adidaw.clip-warp','settings','essential',1030) "
+                "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
+                "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
 }
 
 std::vector<std::string> tablesAddedAfter(int fromMinor) {
@@ -769,12 +787,8 @@ bool migrateSchema(SQLite::Database& db, int fromMinor, std::string& error,
                         db.exec(obj.sql);
                 }
             }
-            if (step.toMinor == clipWarpSettingsVersion % 1000) {
-                db.exec("INSERT INTO extensions(ns,key,criticality,min_reader) "
-                        "VALUES('org.adidaw.clip-warp','settings','essential',1030) "
-                        "ON CONFLICT(ns,key,scope_kind,IFNULL(scope_id,-1)) DO UPDATE SET "
-                        "criticality=excluded.criticality,min_reader=max(extensions.min_reader,excluded.min_reader)");
-            }
+            if (step.toMinor == clipWarpSettingsVersion % 1000)
+                writeSchemaMarkers(db, step.toMinor);
             if (step.toMinor == 34)
                 db.exec("INSERT INTO clip_ram(clip_id) SELECT l.clip_id FROM clip_launch l "
                         "JOIN audio_clips a ON a.clip_id=l.clip_id WHERE l.ram_mode=1");
