@@ -2091,6 +2091,7 @@ StoreFileResult Store::collectAllAndSave() {
             std::string original;
         };
         std::vector<Source> sources;
+        std::map<std::string,std::string> locations;
         // Resolve before publishing any new basename that a later source
         // might otherwise pick up through resolveMedia's audio/ fallback.
         for (const auto& [hash, rows] : candidates) {
@@ -2099,14 +2100,23 @@ StoreFileResult Store::collectAllAndSave() {
             std::string original;
             for (const auto& row : rows) {
                 if (original.empty()) original = row.at("orig_name").get<std::string>();
-                source = media::resolveMedia(folder, row, error);
-                if (!source.empty()) break;
+                const auto candidate = media::resolveMedia(folder, row, error);
+                if (candidate.empty()) continue;
+                if (source.empty()) source = candidate;
+                // A relink's inverse can point outside even though a later
+                // capture already owns this digest. Prefer the owned file.
+                const auto relative = candidate.lexically_relative(folder);
+                if (localPath(relative) && (*relative.begin() == "audio" || *relative.begin() == "Samples") &&
+                    fs::canonical(candidate) == fs::canonical(folder) / relative) {
+                    locations[hash] = media::pathUtf8(relative);
+                    break;
+                }
             }
+            if (locations.contains(hash)) continue;
             if (source.empty()) throw std::runtime_error(error);
             if (original.empty()) original = media::pathUtf8(source.filename());
             sources.push_back({hash, std::move(source), std::move(original)});
         }
-        std::map<std::string,std::string> locations;
         if(!sources.empty()) {
             if(fs::is_symlink(fs::symlink_status(audio)))throw std::runtime_error("audio/ must not be a symlink");
             fs::create_directories(audio);

@@ -450,6 +450,8 @@ void importOwnership() {
     auto second = clip_edit::prepareImportAudio(store, options, 48000);
     check(clip_edit::commitMaterial(store, second).ok && local() == original && copies() == 1,
           "PD-17: another name and extension spelling share the original copy");
+    check(store.collectAllAndSave().ok && local() == original && copies() == 1,
+          "PD-17: Collect reuses the verified import instead of writing a second copy");
     check(History(store).undo().ok && History(store).undo().ok && fs::exists(original),
           "PD-17: Undo keeps the redo file");
     options.clipId = 14;
