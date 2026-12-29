@@ -830,6 +830,7 @@ class ArrangementCanvas final : public juce::Component,
         std::uint64_t right = 0, generation = 0;
         float originY = 0, initialTension = 0, tension = 0, direction = 1;
         bool cancelled = false;
+        float tensionAt(float y) const noexcept;
     };
     std::optional<AutomationCurveDrag> automationCurveDrag_;
     void commitAutomationCurve(const AutomationPick &left, std::uint64_t right, std::uint8_t shape, float tension);

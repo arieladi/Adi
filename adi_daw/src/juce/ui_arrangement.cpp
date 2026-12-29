@@ -8254,6 +8254,11 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
     return true;
 }
 
+float ArrangementCanvas::AutomationCurveDrag::tensionAt(float y) const noexcept {
+    const auto delta = (y - originY) / kCurveTensionDragPixels;
+    return std::clamp(initialTension + delta * direction, -1.f, 1.f);
+}
+
 std::optional<ArrangementCanvas::AutomationCurvePreview>
 ArrangementCanvas::automationCurvePreview(const LaneBody &body, const TrackEnvelope &envelope) const {
     if (!automationCurveDrag_ || view.root.drawMode() || !envelope.lane || !envelope.data)
@@ -10911,8 +10916,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     if (automationCurveDrag_) {
         auto &drag = *automationCurveDrag_;
         if (!drag.cancelled && pressMoved(e)) {
-            const auto delta = (e.position.y - drag.originY) / kCurveTensionDragPixels;
-            drag.tension = std::clamp(drag.initialTension + delta * drag.direction, -1.f, 1.f);
+            drag.tension = drag.tensionAt(e.position.y);
             repaint();
         }
         return;
@@ -11158,10 +11162,12 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (automationCurveDrag_) {
         auto drag = std::move(*automationCurveDrag_);
         automationCurveDrag_.reset();
-        if (!drag.cancelled && pressMoved(e) &&
-            drag.generation == view.root.committedGeneration() && drag.tension != drag.initialTension) {
-            const auto shape = drag.tension == 0 ? engine::CurveShape::Linear : engine::CurveShape::Bezier;
-            commitAutomationCurve(drag.left, drag.right, static_cast<std::uint8_t>(shape), drag.tension);
+        if (!drag.cancelled && pressMoved(e) && drag.generation == view.root.committedGeneration()) {
+            const auto tension = drag.tensionAt(e.position.y);
+            if (tension != drag.initialTension) {
+                const auto shape = tension == 0 ? engine::CurveShape::Linear : engine::CurveShape::Bezier;
+                commitAutomationCurve(drag.left, drag.right, static_cast<std::uint8_t>(shape), tension);
+            }
         }
         repaint();
         return;
