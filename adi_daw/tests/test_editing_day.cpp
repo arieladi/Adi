@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "editing_day_song.hpp"
+#include "adi/take_lane_ops.hpp"
+#include <chrono>
+#include <iostream>
+#include <numeric>
+#include <string_view>
+#include <optional>
+#include <sstream>
+
+namespace day {
+struct Random {
+    std::uint64_t state;
+    std::uint64_t next() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    }
+};
+
+struct Action {
+    Id number;
+    OpRequest op;
+    bool listen, save;
+    std::string describe() const {
+        std::ostringstream out;
+        out << number << ". " << op.label;
+        for (const auto& [name, value] : op.payload.items())
+            out << " " << name << "=" << value.dump();
+        return out.str();
+    }
+};
+using Chain = std::vector<Action>;
+using Counts = std::map<std::string, std::uint64_t>;
+struct Stats {
+    Counts committed, refused;
+    std::map<std::string, std::set<std::string>> reasons;
+    std::set<std::string> generated;
+    std::uint64_t steps = 0, seeds = 0, saves = 0, transfers = 0;
+    void print() {
+        std::size_t used = 0;
+        for (const auto& op : OpRegistry::instance().all()) {
+            const std::string name(op.name);
+            const auto count = committed[name];
+            used += count ? 1U : 0U;
+            std::cout << name << " used=" << count << " refused=" << refused[name];
+            if (!count) {
+                if (refused[name]) std::cout << " only refusals (" << reasons[name].size() << " distinct reasons)";
+                else if (generated.contains(name)) std::cout << " not drawn in this run";
+                else if (op.ephemeral || op.scope == Scope::Transport) std::cout << " performance control";
+                else if (op.scope == Scope::Session) std::cout << " arrangement only";
+                else if (name.find("restore") != std::string::npos || name.starts_with("history."))
+                    std::cout << " internal replay";
+                else std::cout << " no generator for " << op.summary;
+            }
+            std::cout << '\n';
+        }
+        std::cout << "seeds=" << seeds << " steps=" << steps << " save checks=" << saves
+                  << " paired pastes=" << transfers << " commands=" << used << "/"
+                  << OpRegistry::instance().all().size() << std::endl;
+    }
+};
+
+// Use the live registry for names and labels, plus domain-specific argument
+// builders. Freeze operands before replay so removing a step never rerolls it.
+Chain generate(std::uint64_t seed, Id count, Stats& stats) {
+    Random random{seed};
+    Chain chain;
+    for (Id i = 1; i <= count; ++i) {
+        const Id v = static_cast<Id>(random.next() % 96);
+        const bool on = v % 2 != 0;
+        const Id track = 1 + static_cast<Id>(random.next() % 5);
+        const Id clip = 1 + static_cast<Id>(random.next() % 5);
+        const Id lane = 1 + static_cast<Id>(random.next() % 2);
+        const auto label = "Variation " + std::to_string(v);
+        const auto db = static_cast<double>(v) * .25 - 24;
+        const auto pan = static_cast<double>(v - 48) / 48;
+        const Id pos = (12 + v % 4) * beat;
+        const Id slot = 10 + v % 3;
+        const Id time = beat * (v % 8) / 4;
+        const Id destination = beat * (64 + 8 * i);
+        std::vector<OpRequest> choices;
+        const auto add = [&](const std::string& name, Payload payload) {
+            const auto* descriptor = OpRegistry::instance().find(name);
+            need(descriptor != nullptr, "unknown generator", name);
+            auto& op = choices.emplace_back();
+            op.opType = descriptor->name;
+            op.label = descriptor->summary;
+            op.payload = std::move(payload);
+            stats.generated.insert(name);
+        };
+        const auto plan = [&](const char* name, Payload payload) {
+            auto& op = choices.emplace_back();
+            op.label = name;
+            op.payload = std::move(payload);
+        };
+        add("project.setName", {{"name",label}});
+        add("project.insertTempoEvent", {{"pos",pos},{"bpm",90.0 + static_cast<double>(v)}});
+        add("project.removeTempoEvent", {{"pos",pos}});
+        add("project.insertTimeSignature", {{"pos",pos},{"num",2 + v % 6},{"den",4}});
+        add("project.removeTimeSignature", {{"pos",pos}});
+        add("track.create", {{"id",slot},{"kind",on ? "audio" : "midi"},{"name",label},{"index",slot}});
+        add("track.delete", {{"id",slot}});
+        add("track.setParent", {{"id",slot},{"parent",3}});
+        add("track.rename", {{"id",track},{"name",label}});
+        add("track.setMute", {{"id",track},{"muted",on}});
+        add("track.setSolo", {{"id",track},{"soloed",on}});
+        add("track.setSoloDefeat", {{"id",track},{"defeat",on}});
+        add("track.setArm", {{"id",lane},{"armed",on}});
+        add("track.setMonitorMode", {{"id",lane},{"mode",v % 3}});
+        add("track.setColor", {{"id",track},{"color",v % 60}});
+        add("track.setAutomationMode", {{"id",track},{"mode",v % 3}});
+        add("track.setLocked", {{"id",slot},{"locked",on}});
+        add("track.setKind", {{"id",slot},{"kind",on ? "midi" : "audio"}});
+        add("track.setTimeBase", {{"id",slot},{"base",v % 2}});
+        add("group.setSummingDrive", {{"id",3},{"db",pan * 6.0}});
+        add("mixer.setVolume", {{"id",track},{"db",db}});
+        add("mixer.setInputGain", {{"id",track},{"db",db}});
+        add("mixer.setPan", {{"id",track},{"pan",pan}});
+        add("mixer.setWidth", {{"id",track},{"width",1.0 + pan}});
+        add("mixer.setPhaseInvert", {{"id",track},{"inverted",on}});
+        add("mixer.setDelay", {{"id",track},{"samples",v - 48}});
+        add("routing.setPreFader", {{"id",6},{"pre",on}});
+        add("routing.setEnabled", {{"id",6},{"enabled",on}});
+        add("routing.setGain", {{"id",6},{"db",db}});
+        add("routing.setPan", {{"id",6},{"pan",pan}});
+        add("chain.setMute", {{"id",lane + 1},{"muted",on}});
+        add("chain.setSolo", {{"id",lane + 1},{"soloed",on}});
+        add("chain.create", {{"id",slot},{"device",1},{"name",label},{"ord",slot}});
+        add("chain.delete", {{"id",slot}});
+        add("device.setEnabled", {{"id",1},{"enabled",on}});
+        add("device.rename", {{"id",1},{"name",label}});
+        add("device.setPreset", {{"dev",1},{"preset",label}});
+        add("lane.rename", {{"id",lane},{"name",label}});
+        add("lane.reorder", {{"track",1},{"lanes",Payload::array({lane,3 - lane})}});
+        add("lane.setMute", {{"id",lane},{"on",on}});
+        add("clip.create", {{"id",slot},{"track",2},{"kind","midi"},{"pos",slot * beat},{"length",beat}});
+        add("clip.delete", {{"id",slot}});
+        add("clip.move", {{"id",2},{"track",2},{"to",time}});
+        add("clip.resize", {{"id",2},{"pos",0},{"length",beat * (4 + v % 3)}});
+        add("clip.setColor", {{"id",clip},{"color",v % 60}});
+        add("clip.setName", {{"id",clip},{"name",label}});
+        add("clip.setMute", {{"id",clip},{"muted",on}});
+        add("audioClip.setTranspose", {{"id",3},{"semitones",static_cast<double>(v % 25 - 12)}});
+        add("clip.setGain", {{"id",1},{"gain",db}});
+        add("clip.setTimeSignature", {{"id",lane},{"num",2 + v % 7},{"den",4}});
+        add("clip.setLoop", {{"id",2},{"on",on},{"start",0},{"length",beat * 2}});
+        add("clip.setStartMarker", {{"id",2},{"ticks",time / 2}});
+        add("clip.setEndMarker", {{"id",2},{"ticks",beat * 3 + time / 2}});
+        add("note.insert", {{"clip",2},{"note",slot},{"start",time},{"dur",beat / 4},
+                            {"key",24 + v},{"vel",v + 1}});
+        add("note.delete", {{"clip",2},{"note",slot}});
+        add("note.move", {{"clip",2},{"note",1},{"key",24 + v},{"start",time}});
+        add("note.resize", {{"clip",2},{"note",1},{"dur",beat / (2 + v % 6)}});
+        add("note.setVelocity", {{"clip",2},{"note",1},{"vel",v + 1}});
+        add("note.setMute", {{"clip",2},{"note",1},{"muted",on}});
+        add("marker.create", {{"id",slot},{"pos",pos},{"name",label}});
+        add("marker.rename", {{"id",slot},{"name",label}});
+        add("marker.move", {{"id",slot},{"pos",time}});
+        add("marker.setNote", {{"id",slot},{"text",label}});
+        add("marker.setPrompt", {{"id",slot},{"text",label}});
+        add("marker.setColor", {{"id",slot},{"color",v % 60}});
+        add("marker.delete", {{"id",slot}});
+        const auto point = [&](Id id) {
+            return Payload::array({{{"id",id},{"time",time},{"value",db},{"curve",1},{"tension",0.0}}});
+        };
+        choices.push_back(automation::writePoints(1,1,nullptr,point(slot)));
+        choices.push_back(automation::movePoints(1,1,nullptr,point(1)));
+        choices.push_back(automation::deletePoints(1,1,nullptr,Payload::array({slot})));
+        choices.push_back(automation::setCurve(1,1,nullptr,Payload::array({1}),1,pan));
+        for (auto& op : choices) {
+            if (!op.label.empty()) continue;
+            const auto* descriptor = OpRegistry::instance().find(op.opType);
+            need(descriptor != nullptr, "automation generator");
+            op.label = descriptor->summary;
+            stats.generated.insert(op.opType);
+        }
+        plan("Move warp marker", {{"tick",beat / 8 + time / 8}});
+        plan("Set beat origin", {{"tick",time / 8}});
+        plan("Reverse audio", {{"clip",1}});
+        plan("Choose take", {{"clip",2 + lane}});
+        plan("Add take lane", {{"lane",slot}});
+        add("lane.delete", {{"id",slot}});
+        plan("Duplicate clip", {{"clip",lane},{"id",10000 * i},{"at",destination}});
+        plan("Paste in both songs", {{"clip",lane},{"id",10000 * i},{"at",destination}});
+        // Regular paired paste and a guaranteed invalid edit even in the short gate.
+        std::size_t pick = static_cast<std::size_t>(random.next() % choices.size());
+        if (i == 1 || i == count || i % 29 == 0) {
+            pick = choices.size() - 1;
+            if (i == 1 || i == count) choices[pick].payload["clip"] = i == 1 ? 1 : 2;
+        } else if (i == 2) {
+            pick = choices.size();
+            add("clip.delete", {{"id",999999}});
+        }
+        const bool listen = random.next() % 17 == 0;
+        const bool save = random.next() % 47 == 0;
+        chain.push_back({i, std::move(choices[pick]), listen, save});
+    }
+    return chain;
+}
+
+Tables clipRows(Store& song, Id id) {
+    const auto key = std::to_string(id);
+    Tables result;
+    result["clips"] = readRows(song, "SELECT * FROM clips WHERE id=" + key, {"id","track_id","pos_ticks"});
+    for (const auto* table : {"event_streams","note_expression","audio_clips","automation_data",
+                              "automation_segment_ranges","clip_properties","clip_playback_details",
+                              "clip_warp_fade_domains","clip_volume_envelopes","clip_fade_shapes",
+                              "clip_beat_origins","clip_warp_settings","clip_launch"}) {
+        result[table] = readRows(song, "SELECT * FROM " + std::string(table) + " WHERE clip_id=" + key,
+                                 {"id","clip_id","media_id","data_id"});
+    }
+    result["extensions"] = readRows(song, "SELECT * FROM extensions WHERE scope_kind='clip' AND scope_id=" +
+                                    key, {"id","scope_id"});
+    if (!result.at("audio_clips").empty()) {
+        const auto mediaId = song.db().execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=" + key).getInt64();
+        result["sample"] = {{{"bytes",sample(song, mediaId)}}};
+    }
+    return result;
+}
+void account(Store& song, const CommitResult& result, Stats& stats) {
+    SQLite::Statement query(song.db(), "SELECT op_type FROM ops WHERE seq=?");
+    for (auto seq : result.seqs) {
+        query.bind(1, seq);
+        need(query.executeStep(), "committed command missing");
+        ++stats.committed[query.getColumn(0).getString()];
+        query.reset();
+    }
+}
+CommitResult paste(Store& song, Id source, Id id, Id at, bool duplicate, Stats& stats) {
+    const auto expected = clipRows(song, source);
+    const Id track = source;
+    const auto copy = clip_edit::copyClip(song, source, 48000);
+    need(copy.ok, "copy clip", copy.error);
+    const auto apply = [&](Store& target, Id destination, const std::string& action) {
+        const clip_edit::TimePoint point{0,at};
+        const auto edit = duplicate ? clip_edit::prepareDuplicate(target, source, id, destination, point, 48000)
+                                    : clip_edit::preparePaste(target, copy, id, destination, point, 48000);
+        need(edit.ok, action + " prepare", edit.error);
+        const auto result = clip_edit::commitPrepared(target, edit);
+        need(result.ok, action + " commit", result.error);
+        same(expected, clipRows(target, id), action);
+        SQLite::Statement row(target.db(), "SELECT track_id,pos_ticks FROM clips WHERE id=?");
+        row.bind(1,id);
+        need(row.executeStep() && row.getColumn(0).getInt64() == destination &&
+             row.getColumn(1).getInt64() == at, action + " placement");
+        return result;
+    };
+    if (!duplicate) {
+        test::TempDirectory other("editing_day", "receiver");
+        auto receiver = openSong(other.path() / "other.adi", true);
+        receiver->db().exec("INSERT INTO tracks(id,kind,name) VALUES(7,'audio','A'),(8,'midi','B'),"
+                            "(9,'master','Main')");
+        const auto before = material(*receiver);
+        const auto result = apply(*receiver, track + 6, "foreign paste");
+        account(*receiver, result, stats);
+        const auto after = material(*receiver);
+        integrity(*receiver, true);
+        need(History(*receiver).undo().ok, "undo foreign paste");
+        same(before, material(*receiver), "undo foreign paste");
+        need(History(*receiver).redo().ok, "redo foreign paste");
+        same(after, material(*receiver), "redo foreign paste");
+        ++stats.transfers;
+    }
+    return apply(song, track, duplicate ? "duplicate" : "local paste");
+}
+
+CommitResult perform(Store& song, const OpRequest& op, Stats& stats) {
+    if (!op.opType.empty()) return OpJournal(song).commit(op);
+    using namespace clip_edit;
+    const auto value = [&](const char* key) { return op.payload.at(key).get<Id>(); };
+    if (op.label == "Add take lane")
+        return OpJournal(song).commit(createTakeLane(song, value("lane"), 1));
+    PreparedEdit edit;
+    if (op.label == "Move warp marker")
+        edit = prepareWarpMarkerEdit(song, 1, WarpMarkerChange::Move, {frames/2,value("tick")}, 48000);
+    else if (op.label == "Set beat origin")
+        edit = prepareBeatOrigin(song, 1, value("tick"), 48000);
+    else if (op.label == "Reverse audio")
+        edit = prepareReverse(song, std::array<Id,1>{1}, std::nullopt, 48000);
+    else if (op.label == "Choose take")
+        edit = prepareChooseTake(song, value("clip"), 48000);
+    else return paste(song, value("clip"), value("id"), value("at"), op.label == "Duplicate clip", stats);
+    if (!edit.ok) {
+        CommitResult refused;
+        refused.error = edit.error;
+        return refused;
+    }
+    return commitPrepared(song, edit);
+}
+
+void travel(Store& song, bool forward, const Tables& expected, const std::string& label) {
+    const auto result = forward ? History(song).redo() : History(song).undo();
+    need(result.ok, label, result.error);
+    same(expected, material(song), label);
+}
+
+void run(std::uint64_t seed, const Chain& chain, Stats& stats, std::size_t& attempted) {
+    test::TempDirectory temp("editing_day", "original");
+    auto song = openSong(temp.path() / "song.adi", true);
+    seedSong(*song, seed);
+    integrity(*song, true);
+    const auto first = render(*song);
+    need(std::any_of(first.begin(), first.end(), [](auto bits) { return (bits & 0x7fffffffU) != 0; }),
+         "silent fixture");
+    std::vector<Tables> states{material(*song)};
+    for (const auto& action : chain) {
+        ++attempted;
+        ++stats.steps;
+        const auto head = History(*song).head();
+        const auto logged = OpJournal(*song).count();
+        const auto before = action.listen ? render(*song) : Audio{};
+        const auto result = perform(*song, action.op, stats);
+        if (result.ok && result.seqs.empty()) {
+            need(action.op.opType.empty() && History(*song).head() == head &&
+                 OpJournal(*song).count() == logged, "unexpected empty commit");
+            same(states.back(), material(*song), "empty edit");
+        } else if (!result.ok) {
+            const auto name = action.op.opType.empty() ? action.op.label : action.op.opType;
+            ++stats.refused[name];
+            stats.reasons[name].insert(result.error);
+            need(!result.error.empty() || !result.issues.empty(), "unexplained refusal", name);
+            need(History(*song).head() == head && OpJournal(*song).count() == logged, "refusal history", name);
+            same(states.back(), material(*song), "refusal");
+            if (action.listen) need(render(*song) == before, "refusal render");
+        } else {
+            account(*song, result, stats);
+            integrity(*song);
+            auto after = material(*song);
+            const auto heard = action.listen ? render(*song) : Audio{};
+            travel(*song, false, states.back(), "undo");
+            if (action.listen) need(render(*song) == before, "undo render");
+            travel(*song, true, after, "redo");
+            if (action.listen) need(render(*song) == heard, "redo render");
+            states.push_back(std::move(after));
+        }
+        if (action.save) {
+            saves(song, temp.path() / std::to_string(action.number), render(*song));
+            ++stats.saves;
+        }
+    }
+    const auto final = render(*song);
+    saves(song, temp.path() / "final", final);
+    ++stats.saves;
+    for (auto i = states.size() - 1; i > 0; --i)
+        travel(*song, false, states[i - 1], "rewind");
+    need(!History(*song).canUndo() && render(*song) == first, "rewind root");
+    for (std::size_t i = 1; i < states.size(); ++i)
+        travel(*song, true, states[i], "forward");
+    need(!History(*song).canRedo() && render(*song) == final, "forward tip");
+    integrity(*song, true);
+    ++stats.seeds;
+}
+
+struct Problem {
+    std::string key, detail;
+    std::size_t attempted;
+};
+std::optional<Problem> attempt(std::uint64_t seed, const Chain& chain, Stats& stats) {
+    std::size_t attempted = 0;
+    try {
+        run(seed, chain, stats, attempted);
+    } catch (const Failure& f) {
+        return Problem{f.key, f.what(), attempted};
+    } catch (const std::exception& e) {
+        return Problem{e.what(), e.what(), attempted};
+    }
+    return {};
+}
+
+Chain shortest(std::uint64_t seed, const Chain& original, const std::string& key) {
+    const auto fails = [&](const Chain& candidate) {
+        Stats scratch;
+        const auto result = attempt(seed, candidate, scratch);
+        return result && result->key == key;
+    };
+    if (fails({})) return {};
+    Chain best = original;
+    // Remove contiguous chunks to bound the search. Non-monotone dependencies
+    // (create, edit, erase) mean a deletion fixed point alone is insufficient.
+    for (auto width = best.size() / 2; width > 0; width /= 2) {
+        for (std::size_t i = 0; i + width <= best.size();) {
+            auto trial = best;
+            const auto first = trial.begin() + static_cast<std::ptrdiff_t>(i);
+            trial.erase(first, first + static_cast<std::ptrdiff_t>(width));
+            if (fails(trial)) best = std::move(trial);
+            else i += width;
+        }
+    }
+    // Certify minimal length among all order-preserving subsequences, even
+    // those using actions discarded by the fast pass.
+    for (std::size_t length = 1; length < best.size(); ++length) {
+        std::vector<std::size_t> indices(length);
+        std::iota(indices.begin(), indices.end(), std::size_t{0});
+        for (;;) {
+            Chain trial;
+            for (auto index : indices) trial.push_back(original[index]);
+            if (fails(trial)) return trial;
+            auto j = length;
+            while (j && indices[j - 1] == original.size() - length + j - 1) --j;
+            if (!j) break;
+            ++indices[j - 1];
+            for (; j < length; ++j) indices[j] = indices[j - 1] + 1;
+        }
+    }
+    return best;
+}
+
+bool play(std::uint64_t seed, Id steps, Stats& stats) {
+    auto chain = generate(seed, steps, stats);
+    std::cout << "seed=" << seed << " steps=" << steps << std::endl;
+    const auto problem = attempt(seed, chain, stats);
+    if (!problem) return true;
+    chain.resize(problem->attempted);
+    std::cerr << "FAIL seed=" << seed << " after " << chain.size() << " edits: " << problem->detail << '\n';
+    if (!chain.empty()) std::cerr << chain.back().describe() << '\n';
+    Stats scratch;
+    const auto second = attempt(seed, chain, scratch);
+    if (!second || second->key != problem->key) {
+        std::cerr << "Not reproduced on second run\n";
+        return false;
+    }
+    const auto reduced = shortest(seed, chain, problem->key);
+    const auto confirmed = attempt(seed, reduced, scratch);
+    std::cerr << "Reproduced twice. Seed " << seed << ", " << reduced.size() << " edits\n";
+    for (const auto& step : reduced) std::cerr << step.describe() << '\n';
+    if (!confirmed || confirmed->key != problem->key) std::cerr << "Reduced case is intermittent\n";
+    else std::cerr << confirmed->detail << '\n';
+    return false;
+}
+
+int execute(int argc, char** argv) {
+    using Clock = std::chrono::steady_clock;
+    const auto begin = Clock::now();
+    Stats stats;
+    bool ok = true;
+    if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--short")) {
+        for (const auto seed : {0x4849324300112026ULL, 0x4849324300222026ULL}) {
+            if (!play(seed, 20, stats)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) need(stats.transfers >= 4 && stats.saves >= 2 && stats.steps == 40 &&
+                     stats.refused["clip.delete"] >= 2 && stats.committed.size() >= 10, "short coverage");
+    } else {
+        if (argc > 4) throw std::invalid_argument("expected seed [steps [seconds]] or --short");
+        auto seed = static_cast<std::uint64_t>(std::stoull(argv[1], nullptr, 0));
+        const Id steps = argc > 2 ? std::stoll(argv[2]) : 128;
+        const auto seconds = argc > 3 ? std::stoi(argv[3]) : 0;
+        if (!seed || steps < 3 || steps > 1900 || seconds < 0)
+            throw std::invalid_argument("nonzero seed, 3..1900 steps and nonnegative seconds required");
+        do {
+            ok = play(seed, steps, stats);
+            if (!ok || seconds == 0) break;
+            seed = Random{seed}.next();
+        } while (Clock::now() - begin < std::chrono::seconds(seconds));
+    }
+    stats.print();
+    std::cout << "elapsed=" << std::chrono::duration<double>(Clock::now() - begin).count()
+              << (ok ? " PASS" : " FAIL") << std::endl;
+    return ok ? 0 : 1;
+}
+} // namespace day
+
+int main(int argc, char** argv) {
+    try {
+        return day::execute(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 2;
+    }
+}

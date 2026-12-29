@@ -3003,6 +3003,11 @@ add_executable(adi_history_stored_tests tests/test_history_stored.cpp)
 target_link_libraries(adi_history_stored_tests PRIVATE adi_core adi_warnings adi_miniz Threads::Threads)
 add_test(NAME adi_history_stored_tests COMMAND adi_history_stored_tests)
 
+add_executable(adi_editing_day tests/test_editing_day.cpp)
+target_link_libraries(adi_editing_day PRIVATE adi_core adi_warnings Threads::Threads)
+add_test(NAME adi_editing_day COMMAND adi_editing_day --short)
+set_tests_properties(adi_editing_day PROPERTIES TIMEOUT 60)
+
 add_executable(adi_history_retention_fuzz_tests tests/test_history_retention_fuzz.cpp)
 target_link_libraries(adi_history_retention_fuzz_tests PRIVATE adi_core adi_warnings Threads::Threads)
 add_test(NAME adi_history_retention_fuzz_tests COMMAND adi_history_retention_fuzz_tests)
