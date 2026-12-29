@@ -24,12 +24,12 @@ settings::ChannelConfig channelConfigFor(const settings::AppSettings &, const st
 std::vector<ExternalAudioInput> externalAudioInputsFor(const settings::ChannelConfig &, const juce::BigInteger &active,
                                                        int inputCount);
 std::vector<ExternalAudioInput> readExternalAudioInputs(juce::AudioDeviceManager &, const settings::AppSettings &);
-// Enabled physical stereo output pairs, with any names assigned in Output Config.
+// Enabled physical pairs and single channels, with any names assigned in Output Config.
 std::vector<std::pair<int, std::string>> readExternalAudioOutputs(juce::AudioDeviceManager &,
                                                                  const settings::AppSettings &, const engine::OutputChannelMap &,
                                                                  std::vector<std::pair<int, std::string>> &monos);
-bool disablesTrackOutput(std::string_view ref, std::span<const std::pair<int, std::string>> active,
-                         const settings::ChannelConfig &edited);
+bool disablesTrackOutput(std::string_view ref, std::span<const std::pair<int, std::string>> pairs,
+                         std::span<const std::pair<int, std::string>> singles, const settings::ChannelConfig &edited);
 // Keeps one side of a device's record as a dialog edited it, the other side as it was; saved at
 // once. False, and why, when refused.
 bool keepChannelConfig(settings::AppSettings &, const std::string &device, bool inputs,

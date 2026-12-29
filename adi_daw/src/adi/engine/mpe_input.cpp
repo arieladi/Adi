@@ -9,12 +9,24 @@
 namespace adi::engine {
 
 MpeZone MpeZone::lower(std::uint8_t memberCount) noexcept {
+    if (memberCount == 0) return {};
     MpeZone z;
     z.active = true;
     z.masterChan = 1;
     z.firstMember = 2;
     const int last = 1 + static_cast<int>(memberCount);
     z.lastMember = static_cast<std::uint8_t>(last > 16 ? 16 : last);
+    return z;
+}
+
+MpeZone MpeZone::upper(std::uint8_t memberCount) noexcept {
+    if (memberCount == 0) return {};
+    MpeZone z;
+    z.active = true;
+    z.masterChan = 16;
+    const int count = memberCount > 15 ? 15 : static_cast<int>(memberCount);
+    z.firstMember = static_cast<std::uint8_t>(16 - count);
+    z.lastMember = 15;
     return z;
 }
 
@@ -50,15 +62,83 @@ void MpeParser::reset() noexcept {
     // dropped one.
 }
 
-void MpeParser::setZone(const MpeZone& z) noexcept {
-    if(zone_.active!=z.active || zone_.masterChan!=z.masterChan ||
-       zone_.firstMember!=z.firstMember || zone_.lastMember!=z.lastMember) {
-        for(auto& state:chans_) {
-            state.idle={};
-            state.timbreMsb=-1;
+const MpeZone* MpeParser::memberZone(std::uint8_t chan1) const noexcept {
+    if (lowerZone_.isMember(chan1)) return &lowerZone_;
+    if (upperZone_.isMember(chan1)) return &upperZone_;
+    return nullptr;
+}
+
+const MpeZone* MpeParser::masterZone(std::uint8_t chan1) const noexcept {
+    if (lowerZone_.active && lowerZone_.masterChan == chan1) return &lowerZone_;
+    if (upperZone_.active && upperZone_.masterChan == chan1) return &upperZone_;
+    return nullptr;
+}
+
+void MpeParser::setZones(const MpeZone& lower, const MpeZone& upper) noexcept {
+    const auto topologyChanged = [](const MpeZone& a, const MpeZone& b) noexcept {
+        return a.active != b.active || a.masterChan != b.masterChan ||
+               a.firstMember != b.firstMember || a.lastMember != b.lastMember;
+    };
+    if (topologyChanged(lowerZone_, lower) || topologyChanged(upperZone_, upper)) {
+        for (auto& state : chans_) {
+            state.idle = {};
+            state.timbreMsb = -1;
         }
     }
-    zone_=z;
+    lowerZone_ = lower;
+    upperZone_ = upper;
+    zone_ = lowerZone_.active ? lowerZone_ : upperZone_;
+}
+
+void MpeParser::setZone(const MpeZone& z) noexcept {
+    if (!z.active) {
+        setZones({}, {});
+        return;
+    }
+    if (z.masterChan == 16) {
+        setZones({}, z);
+        return;
+    }
+    setZones(z, {});
+}
+
+void MpeParser::applyMcm(std::uint8_t masterChan, std::uint8_t memberCount) noexcept {
+    MpeZone nextLower = lowerZone_;
+    MpeZone nextUpper = upperZone_;
+    if (masterChan == 1) {
+        nextLower = MpeZone::lower(memberCount);
+        if (nextLower.active && nextUpper.active) {
+            if (nextLower.lastMember >= 16) {
+                nextUpper = {};
+            } else if (nextLower.lastMember >= nextUpper.firstMember) {
+                const int first = static_cast<int>(nextLower.lastMember) + 1;
+                if (first > 15) nextUpper = {};
+                else nextUpper.firstMember = static_cast<std::uint8_t>(first);
+            }
+        }
+    } else if (masterChan == 16) {
+        nextUpper = MpeZone::upper(memberCount);
+        if (nextUpper.active && nextLower.active) {
+            if (nextUpper.firstMember <= 1) {
+                nextLower = {};
+            } else if (nextUpper.firstMember <= nextLower.lastMember) {
+                const int last = static_cast<int>(nextUpper.firstMember) - 1;
+                if (last < 2) nextLower = {};
+                else nextLower.lastMember = static_cast<std::uint8_t>(last);
+            }
+        }
+    }
+    setZones(nextLower, nextUpper);
+}
+
+void MpeParser::applyBendRange(std::uint8_t chan1, std::uint8_t semitones) noexcept {
+    if (semitones == 0) return;
+    const double range = static_cast<double>(semitones);
+    if (lowerZone_.active && chan1 == lowerZone_.masterChan) lowerZone_.masterBendSemitones = range;
+    else if (upperZone_.active && chan1 == upperZone_.masterChan) upperZone_.masterBendSemitones = range;
+    else if (lowerZone_.isMember(chan1)) lowerZone_.memberBendSemitones = range;
+    else if (upperZone_.isMember(chan1)) upperZone_.memberBendSemitones = range;
+    zone_ = lowerZone_.active ? lowerZone_ : upperZone_;
 }
 
 std::size_t MpeParser::activeNoteIndex(const ChannelState& state) noexcept {
@@ -91,8 +171,10 @@ bool MpeParser::emitExpression(std::uint8_t channel,std::uint64_t noteId,Express
 int MpeParser::sendInitial(HeldNote& note,std::uint8_t channel,Sink sink,void* context) noexcept {
     int sent=0;
     if(note.initial.bend!=kNoExpression) {
+        const auto* mz = memberZone(channel);
+        const double range = mz ? mz->memberBendSemitones : zone_.memberBendSemitones;
         if(!emitExpression(channel,note.id,ExpressionDim::Pitch,
-                           bendToSemitones(note.initial.bend,zone_.memberBendSemitones),
+                           bendToSemitones(note.initial.bend,range),
                            sink,context))return 0;
         note.initial.bend=kNoExpression;
         ++sent;
@@ -135,7 +217,8 @@ int MpeParser::feed(const std::uint8_t* bytes, std::int32_t n,
     for(std::int32_t index=1;index<needed;++index)if(bytes[index]>=0x80)return 0;
     const std::uint8_t chan1 = static_cast<std::uint8_t>((status & 0x0F) + 1);
     ChannelState& cs = chan(chan1);
-    const bool member = zone_.isMember(chan1);
+    const MpeZone* activeMemberZone = memberZone(chan1);
+    const bool member = activeMemberZone != nullptr;
 
     int emitted = 0;
     // A refused initial value stays with the accepted note. Retry at this
@@ -222,8 +305,11 @@ int MpeParser::feed(const std::uint8_t* bytes, std::int32_t n,
                 cs.idle.bend=word;
                 return emitted;
             }
-            const auto value=bendToSemitones(word,member?zone_.memberBendSemitones:
-                                                         zone_.masterBendSemitones);
+            const auto* activeMasterZone = masterZone(chan1);
+            const double bendRange = member ? activeMemberZone->memberBendSemitones
+                                            : (activeMasterZone ? activeMasterZone->masterBendSemitones
+                                                                : zone_.masterBendSemitones);
+            const auto value=bendToSemitones(word,bendRange);
             if(emitExpression(chan1,member?cs.held[at].id:0,ExpressionDim::Pitch,value,sink,ctx)) {
                 if(member)cs.held[at].initial.bend=kNoExpression;
                 ++emitted;
@@ -247,6 +333,18 @@ int MpeParser::feed(const std::uint8_t* bytes, std::int32_t n,
             if (n < 3) return 0;
             const std::uint8_t cc  = static_cast<std::uint8_t>(bytes[1] & 0x7F);
             const std::uint8_t val = static_cast<std::uint8_t>(bytes[2] & 0x7F);
+
+            if (acceptMcm_) {
+                if (cc == 101) cs.rpnMsb = val;
+                else if (cc == 100) cs.rpnLsb = val;
+                else if (cc == 98 || cc == 99) { cs.rpnMsb = 0x7F; cs.rpnLsb = 0x7F; }
+                else if (cc == 6) {
+                    if (cs.rpnMsb == 0 && cs.rpnLsb == 6 && (chan1 == 1 || chan1 == 16))
+                        applyMcm(chan1, val);
+                    else if (cs.rpnMsb == 0 && cs.rpnLsb == 0)
+                        applyBendRange(chan1, val);
+                }
+            }
 
             // Only member-channel CC74/106 is MPE timbre. Ordinary controls,
             // including master-channel pedals and plain MIDI timbre, retain

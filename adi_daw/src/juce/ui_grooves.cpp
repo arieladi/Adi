@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_grooves.hpp"
 #include "ui_controls.hpp"
+#include "ui_groove_file.hpp"
 #include "ui_shell.hpp"
 #include "ui_look.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -78,6 +79,17 @@ bool GroovePoolView::setAmount(double value) {
 bool GroovePoolView::write(Id id, const groove::Pattern& p) {
     try { return root_.submitEdit("groove.set",groove::edit(id,p),"Edit Groove"); }
     catch (const std::exception& ex) { root_.say(ex.what()); return false; }
+}
+std::optional<groove::Pattern> GroovePoolView::patternFor(Id key) const {
+    if (key < 0) {
+        const auto& swings = groove::swings();
+        if (const auto found = swings.find(key); found != swings.end())
+            return found->second;
+        return std::nullopt;
+    }
+    if (const auto found = pool_.patterns.find(key); found != pool_.patterns.end())
+        return found->second;
+    return std::nullopt;
 }
 void GroovePoolView::remove(Id id) {
     if (id) root_.submitEdit("groove.set",{{"id",id},{"pattern",Payload::object()}},"Remove Groove");
@@ -211,11 +223,17 @@ void GroovePoolView::itemDropped(const SourceDetails& source) {
 bool GroovePoolView::commit(Id clip) {
     return root_.commitEdit(clip_edit::prepareCommitGroove(root_.editStore(),clip,root_.editRate()));
 }
-bool GroovePoolView::makeClip(Id key, Id track, Id position) {
+bool GroovePoolView::makeClip(Id key, Id track, Id position, const juce::String& file) {
     const auto current = root_.current();
-    if (!current || position < 0) return false;
+    if (!available || !current || position < 0) return false;
     try {
-        const auto& p = entry(pool_,key);
+        // A file dragged to a free lane becomes notes without adding anything to the pool.
+        std::optional<groove::Pattern> imported;
+        if (file.isNotEmpty()) {
+            imported = readGrooveFile(media::pathFromUtf8(file.toStdString()));
+            groove::validate(*imported);
+        }
+        const auto& p = imported ? *imported : entry(pool_,key);
         if (position > std::numeric_limits<Id>::max()-p.length) return false;
         auto edit = insertMidiClips(*current,{track},position,position+p.length);
         if (!edit.refusal.empty()) { root_.say(edit.refusal); return false; }
@@ -224,7 +242,8 @@ bool GroovePoolView::makeClip(Id key, Id track, Id position) {
         edit.ops.push_back(clip_edit::grooveNotes(store,edit.clip,ids.next("event_streams"),p));
         for (auto& request : edit.ops) request.label = "Insert Groove as MIDI";
         if (!root_.submitEdits(std::move(edit.ops))) return false;
-        root_.arrangement.selectClip(track,edit.clip);
+        // The canvas still reads the previous frame. Select from the just-published project.
+        root_.selectClip(edit.clip);
         return true;
     } catch (const std::exception& ex) { root_.say(ex.what()); return false; }
 }

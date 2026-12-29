@@ -31,6 +31,7 @@
 #include "adi/project_backup.hpp"
 #include "adi/ui/project_backup_schedule.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/progress_labels.hpp"
 #include "adi/ui/project_library.hpp"
 #include "adi/ui/recording_edits.hpp"
 #include "adi/ui/save_as_target.hpp"
@@ -2122,7 +2123,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         const auto startup = startupSong(*settings_, commands_->recentProjects().getFile(0));
         if (!startup.create) {
-            openProject(juce::File(juce::String(media::pathUtf8(startup.source))), false);
+            openProject(juce::File(juce::String::fromUTF8(media::pathUtf8(startup.source).c_str())), false);
             return;
         }
         // Open the default Untitled song directly when there is no requested or recovered project.
@@ -2149,7 +2150,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (document_ || startupPrompt_ != nullptr || chooser_)
             return;
         startupChoices_ = message;
-        auto *prompt = new juce::AlertWindow("ADI", juce::String(message), juce::MessageBoxIconType::WarningIcon);
+        auto *prompt = new juce::AlertWindow("ADI", juce::String::fromUTF8(message.c_str()), juce::MessageBoxIconType::WarningIcon);
         startupPrompt_ = prompt;
         prompt->addButton("Open Project...", 1, juce::KeyPress(juce::KeyPress::returnKey));
         prompt->addButton("Choose Folder...", 2);
@@ -2227,7 +2228,8 @@ class AdiApplication final : public juce::JUCEApplication,
         juce::StringArray names;
         for (const auto &take : takes) {
             const auto label = take.projectName.empty() ? media::pathUtf8(pathFromUtf8(take.sourceProject).filename()) : take.projectName;
-            names.add(juce::String(take.trackNames.empty() ? label : label + " · " + take.trackNames));
+            const auto item = take.trackNames.empty() ? label : label + " \xc2\xb7 " + take.trackNames;
+            names.add(juce::String::fromUTF8(item.c_str()));
         }
         auto *prompt = new juce::AlertWindow("Recover Interrupted Recording",
             "ADI found a recording that was not added to its project. Choose a take to recover and open its project.",
@@ -2293,7 +2295,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 open.plugins.guard->step("song", file.getFileName().toStdString());
             if (!testLaunch()) {
                 openProgress_ = std::make_unique<ProjectProgressWindow>("Open ADI Project", file, window_.get());
-                openProgress_->showStage("Reading the project...");
+                openProgress_->showStage(juce::String::fromUTF8(openReadingProjectLabel().c_str()));
             }
             std::string catalogueError;
             (void)loader_.hydrateCatalogue(catalogueError);
@@ -2380,14 +2382,13 @@ class AdiApplication final : public juce::JUCEApplication,
         case Phase::loadingDevices:
             if (openProgress_) {
                 const auto complete = job->completedDevices(), total = job->totalDevices();
-                const auto count = "Loading devices " + juce::String(static_cast<juce::int64>(complete)) +
-                                   " of " + juce::String(static_cast<juce::int64>(total)) + "...";
-                openProgress_->showStage(count, total ? static_cast<double>(complete) / static_cast<double>(total) : -1.0);
+                openProgress_->showStage(juce::String::fromUTF8(openLoadingDevicesLabel(complete, total).c_str()),
+                                         total ? static_cast<double>(complete) / static_cast<double>(total) : -1.0);
             }
             break;
         case Phase::buildingGraph:
             if (openProgress_)
-                openProgress_->showStage("Building the playback graph...");
+                openProgress_->showStage(juce::String::fromUTF8(openBuildingGraphLabel().c_str()));
             break;
         case Phase::failed:
             openFailed(job->error());
@@ -3196,6 +3197,18 @@ class AdiApplication final : public juce::JUCEApplication,
                 root_->say(ok ? std::string{} : document_->error());
             return ok;
         };
+        root->devices.setKeyGain=[this](const DevicePanelData& target,double gainDb){
+            const bool ok=document_->setDeviceKeyGain(target,gainDb);
+            if(root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
+        root->devices.setKeyListen=[this](const DevicePanelData& target,bool listen){
+            const bool ok=document_->setDeviceSidechainListen(target,listen);
+            if(root_)
+                root_->say(ok ? std::string{} : document_->error());
+            return ok;
+        };
         // A device's sample slot (D5): a file assigned, or the slot cleared; one undo step each.
         root->devices.assignSample = [this](std::int64_t device, std::int32_t slot, const std::string &path) {
             const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -3336,6 +3349,9 @@ class AdiApplication final : public juce::JUCEApplication,
                 document_->setChaseMidiNotes(on);
         };
         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+        document_->setChaseMidiControllers(commands_->chaseMidiControllers());
+        document_->setChaseMidiPitchBend(commands_->chaseMidiPitchBend());
+        document_->setChaseMidiProgramChange(commands_->chaseMidiProgramChange());
         root->overrideLane = [this](std::int64_t lane) {
             const bool ok = document_->overrideAutomationLane(lane);
             if (!ok && root_)
@@ -3441,6 +3457,8 @@ class AdiApplication final : public juce::JUCEApplication,
             refreshRecordingPreview();
         };
         root->recording = [this] { return document_->recording(); };
+        root->setPhaseNudge = [this](int direction) { return document_ && document_->setPhaseNudge(direction); };
+        root->phaseNudge = [this] { return document_ ? document_->phaseNudge() : 0; };
         root->landingRecording = [this] { return document_->landingTake(); };
         root->liveMidiTakes = [this] { return document_->liveMidiTakes(); };
         root->capturingAudioTake = [this] { return document_->capturingAudioTake(); };
@@ -4459,9 +4477,7 @@ class AdiApplication final : public juce::JUCEApplication,
             if (!document_ || !root_ || projectOpen_ || projectSave_ || installingDocument_)
                 return;
             startProjectSave(file, pathFromUtf8(file.getFullPathName().toStdString()), SaveKind::projectTemplate,
-                             false, collision, identity);
-            if (projectSave_)
-                projectSave_->makeDefault = templateCommand == AppCommands::SaveDefaultSet;
+                             false, collision, identity, false, templateCommand == AppCommands::SaveDefaultSet);
         };
         const auto destination =
             file == juce::File{} ? std::filesystem::path{} : pathFromUtf8(file.getFullPathName().toStdString());
@@ -4521,7 +4537,8 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void startProjectSave(const juce::File &file, const std::filesystem::path &path, SaveKind kind, bool createdFolder,
                           StoreFileCollision collision = StoreFileCollision::Fail,
-                          const media::FileIdentity *expectedTarget = nullptr, bool keepUndoHistory = false) {
+                          const media::FileIdentity *expectedTarget = nullptr, bool keepUndoHistory = false,
+                          bool makeDefault = false) {
         const auto before = !ProjectDocument::savesCopy(kind) ? document_->deviceCopyIdentity() : std::string{};
         if (!document_->startSave(path, kind, collision, expectedTarget, keepUndoHistory)) {
             if (createdFolder)
@@ -4529,7 +4546,7 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(document_->error());
             return;
         }
-        projectSave_.emplace(PendingProjectSave{file, kind, before, {}, createdFolder, false});
+        projectSave_.emplace(PendingProjectSave{file, kind, before, {}, createdFolder, false, false, makeDefault});
         if (!testLaunch()) {
             saveProgress_ = std::make_unique<ProjectProgressWindow>(
                 kind == SaveKind::projectTemplate ? "Save Live Set As Template" :
@@ -4543,7 +4560,7 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         projectSave_->cancelling = true;
         document_->cancelSave();
-        saveProgress_->showStage("Cancelling…");
+        saveProgress_->showStage(juce::String::fromUTF8(saveCancellingLabel().c_str()));
     }
     static bool saveFinished(SavePhase phase) noexcept {
         return phase == SavePhase::succeeded || phase == SavePhase::cancelled || phase == SavePhase::failed;
@@ -4565,7 +4582,7 @@ class AdiApplication final : public juce::JUCEApplication,
             untitledFolder_.clear();
             root_->needsFirstSave = false;
             if (!testLaunch()) {
-                commands_->rememberProject(juce::File(juce::String(media::pathUtf8(document_->store().path()))));
+                commands_->rememberProject(juce::File(juce::String::fromUTF8(media::pathUtf8(document_->store().path()).c_str())));
                 window_->menu()->menuItemsChanged();
             }
             commands_->manager.commandStatusChanged();
@@ -4582,24 +4599,13 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         if (!saveProgress_ || projectSave_->cancelling)
             return;
-        switch (progress->phase) {
-        case SavePhase::waitingForRecording:
-            saveProgress_->showStage("Finishing the recording…");
-            break;
-        case SavePhase::copying:
-            saveProgress_->showStage("Copying the project…", progress->pagesTotal <= 0 ? -1.0 :
-                std::clamp(static_cast<double>(progress->pagesDone) / static_cast<double>(progress->pagesTotal), 0.0, 1.0));
-            break;
-        case SavePhase::relocating:
-            saveProgress_->showStage("Updating media paths…");
-            break;
-        case SavePhase::finishing:
-            saveProgress_->showStage("Finishing the save…");
-            break;
-        case SavePhase::succeeded:
-        case SavePhase::cancelled:
-        case SavePhase::failed:
-            break;
+        if (const auto label = saveStageLabel(progress->phase); !label.empty()) {
+            const double fraction = progress->phase == SavePhase::copying && progress->pagesTotal > 0
+                                        ? std::clamp(static_cast<double>(progress->pagesDone) /
+                                                         static_cast<double>(progress->pagesTotal),
+                                                     0.0, 1.0)
+                                        : -1.0;
+            saveProgress_->showStage(juce::String::fromUTF8(label.c_str()), fraction);
         }
     }
     void finishProjectSave(SavePhase phase, bool showOutcome) {
@@ -5369,6 +5375,77 @@ class AdiApplication final : public juce::JUCEApplication,
             } else {
                 check(false, "the final Export fixture started its worker");
             }
+            // SC-161: Save Live Set As Default Set writes files.startTemplate (including under a non-ASCII
+            // User Library path), persists it to disk, and drives both File > New and the next launch.
+            {
+                const auto sandbox = exportDoorsProbe_.getParentDirectory();
+                const auto userLib = sandbox.getChildFile(juce::String::fromUTF8("Lib Caf\xc3\xa9"));
+                const auto projectsDir = sandbox.getChildFile("DefaultSetProjects");
+                userLib.createDirectory();
+                projectsDir.createDirectory();
+                std::string why;
+                const auto meta = [&](const char *key) -> std::string {
+                    SQLite::Statement q(document_->store().db(), "SELECT value FROM adi_meta WHERE key = ?");
+                    q.bind(1, key);
+                    return q.executeStep() ? q.getColumn(0).getString() : std::string{};
+                };
+                const auto trackName = [&](std::int64_t tid) -> std::string {
+                    const auto cur = document_->view().current();
+                    const auto *t = cur ? cur->findTrack(tid) : nullptr;
+                    return t ? t->name : std::string{};
+                };
+                const auto firstTrack = document_->view().current() && !document_->view().current()->tracks.empty()
+                                            ? document_->view().current()->tracks.front()->id
+                                            : std::int64_t{0};
+                OpRequest rename;
+                rename.opType = "track.rename";
+                rename.payload = {{"id", firstTrack}, {"name", "Default Lead"}};
+                const bool edited = firstTrack != 0 && document_->ops().submit(rename).ok && document_->synchronise();
+                const auto sourceUuid = meta("project_uuid");
+                const bool configured =
+                    settings_->set("library.userLibrary", userLib.getFullPathName().toStdString(), {}, why) &&
+                    settings_->set("files.projectsFolder", projectsDir.getFullPathName().toStdString(), {}, why) &&
+                    settings_->set("files.openOnStart", "template", {}, why);
+                const bool startedDefault = edited && configured && applicationCommand(AppCommands::SaveDefaultSet);
+                const auto saveDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                while (projectSave_ && std::chrono::steady_clock::now() < saveDeadline) {
+                    document_->advanceSave();
+                    updateProjectSave();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                const auto expectedDefault = userLib.getChildFile("Templates").getChildFile("Default Set.adi");
+                const auto expectedPath = expectedDefault.getFullPathName().toStdString();
+                settings::AppSettings reloaded(appdata::App::Daw, settings_->file());
+                const bool reloadedOk = reloaded.status() == settings::LoadStatus::Loaded;
+                StoreError tplErr{};
+                auto tplStore = expectedDefault.existsAsFile()
+                                    ? Store::open(pathFromUtf8(expectedPath), tplErr, true)
+                                    : nullptr;
+                const bool marked =
+                    tplStore && tplStore->db().execAndGet("SELECT value FROM adi_meta WHERE key='project_template'").getString() == "1";
+                tplStore.reset();
+                check(startedDefault && !projectSave_ && expectedDefault.existsAsFile() && marked &&
+                          settings_->get("files.startTemplate") == expectedPath &&
+                          reloadedOk && reloaded.get("files.startTemplate") == expectedPath,
+                      "SC-161: Save as Default writes the marked Default Set and saves files.startTemplate");
+                const bool openedNew = applicationCommand(AppCommands::NewProject);
+                const auto newUuid = meta("project_uuid");
+                check(openedNew && newUuid != sourceUuid && !History(document_->store()).canUndo() &&
+                          trackName(firstTrack) == "Default Lead",
+                      "SC-161: File > New starts a fresh Untitled song from the saved Default Set");
+                // Next launch: construct a fresh AppSettings from disk and verify startupSong + openStartupProject({}).
+                const auto nextStartup = startupSong(reloaded, {});
+                openStartupProject({});
+                const auto launchUuid = meta("project_uuid");
+                check(reloadedOk && nextStartup.create && nextStartup.source == pathFromUtf8(expectedPath) &&
+                          launchUuid != sourceUuid && launchUuid != newUuid &&
+                          !History(document_->store()).canUndo() && trackName(firstTrack) == "Default Lead",
+                      "SC-161: the next launch opens a fresh song from the persisted Default Set");
+                expectedDefault.deleteFile();
+                const bool openedFallback = applicationCommand(AppCommands::NewProject);
+                check(openedFallback && trackName(firstTrack) != "Default Lead" && !History(document_->store()).canUndo(),
+                      "SC-161: removing Default Set falls back cleanly to the built-in blank song");
+            }
         }
         setApplicationReturnValue(failed == 0 ? 0 : 1);
         stopTimer();
@@ -5732,7 +5809,7 @@ class AdiApplication final : public juce::JUCEApplication,
                     report("Choose a User Library folder first.");
                     return true;
                 }
-                const auto folder = juce::File(juce::String(media::pathUtf8(library / "Templates")));
+                const auto folder = juce::File(juce::String::fromUTF8(media::pathUtf8(library / "Templates").c_str()));
                 if (const auto made = folder.createDirectory(); made.failed()) {
                     report(made.getErrorMessage().toStdString());
                     return true;
@@ -5842,7 +5919,8 @@ class AdiApplication final : public juce::JUCEApplication,
                         page->onOutputConfig = [this](const settings::ChannelConfig &edited) {
                             const auto song = root_ ? root_->current() : nullptr;
                             if (song && std::ranges::any_of(song->tracks, [&](const auto &track) {
-                                    return track && disablesTrackOutput(track->outputRef, audioOutputs_, edited);
+                                    return track && disablesTrackOutput(track->outputRef, audioOutputs_,
+                                                                        monoAudioOutputs_, edited);
                                 }))
                                 report("This change will disable active track routings. To view and modify track "
                                        "routings, choose In/Out from the View menu.");
@@ -5899,8 +5977,12 @@ class AdiApplication final : public juce::JUCEApplication,
                     if (root_ && root_->applyDelayCompensation)
                         root_->applyDelayCompensation(commands_->delayCompensation());
                     // The Tempo & MIDI page's Chase MIDI Notes row is the Options menu's switch (SC-232).
-                    if (document_)
+                    if (document_) {
                         document_->setChaseMidiNotes(commands_->chaseMidiNotes());
+                        document_->setChaseMidiControllers(commands_->chaseMidiControllers());
+                        document_->setChaseMidiPitchBend(commands_->chaseMidiPitchBend());
+                        document_->setChaseMidiProgramChange(commands_->chaseMidiProgramChange());
+                    }
                     if (document_)
                         document_->setAutomationArmed(commands_->automationArmed());
                     if (document_)

@@ -43,6 +43,7 @@ struct ClipLayer {
     juce::Colour colour;
     bool warped = false;
     std::optional<engine::AudioMediaIdentity> media = {};
+    std::optional<bool> ramMode = {};
 };
 
 // Live's MIDI Note Editor (manual 10.1): the time ruler along the top, the note ruler with its
@@ -479,6 +480,8 @@ class SampleEditor final : public juce::Component {
     bool keyPressed(const juce::KeyPress &) override;
     bool command(int id);
     bool canQuantize() const noexcept;
+    bool hasSelectedWarpMarker() const noexcept;
+    bool deleteWarpMarker();
     juce::PopupMenu warpContextMenu();
     bool chooseWarpContextItem(int);
     std::function<void(juce::Point<int>)> onWarpContextMenu;
@@ -520,7 +523,6 @@ class SampleEditor final : public juce::Component {
     bool markerRegionSelected_ = false;
     juce::Rectangle<int> warpMarkerArea() const noexcept;
     const WarpMarker *warpMarkerAt(int x) const noexcept;
-    bool deleteWarpMarker();
     std::shared_ptr<const std::vector<std::uint64_t>> transients();
     double setTempo() const noexcept;
     std::int64_t suggestedLoopBars(bool selection) const noexcept;
@@ -870,6 +872,7 @@ class ClipViewPanel final : public juce::Component,
         juce::String sampleName, sampleProperties;
         bool loop = false;
         bool loopMixed = false;
+        bool ramMixed = false;
         bool activatorMixed = false;
         bool scaleModeMixed = false;
     };
@@ -900,7 +903,7 @@ class ClipViewPanel final : public juce::Component,
     bool envelopesShown() const noexcept { return (midi() || audioLanes()) && envelopesShown_; }
     juce::Button &envelopesTab() noexcept { return envelopesTab_; }
     juce::ComboBox &grooveChooser() noexcept { return grooveChooser_; }
-    bool pickGroove(std::int64_t target, std::int64_t key);
+    bool pickGroove(std::int64_t target, std::int64_t key, const juce::String &file = {});
     void visibilityChanged() override;
 
   private:
@@ -922,11 +925,12 @@ class ClipViewPanel final : public juce::Component,
     struct WarpControl {
         const char *key, *label;
         double value, low, high, initial;
+        bool wholeSteps = false;
     };
     std::optional<WarpControl> warpControl(Field) const noexcept;
     bool commitWarpValue(const char *key, double value);
     void editSample();
-    bool setGain(double db);
+    bool setGain(double db, bool relative = false);
     int pitchPart(Field, bool preview = false) const noexcept;
     bool setPitch(Field, int, bool relative);
     bool setWarp(bool enabled, std::optional<double> sourceBpm = {});

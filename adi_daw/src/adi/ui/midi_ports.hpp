@@ -114,6 +114,10 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
                 return &p;
         return nullptr;
     };
+    const auto displaced = [&](const std::string &id) {
+        const auto *there = listedAt(id);
+        return there == nullptr || !own(ports, *there);
+    };
     std::vector<std::pair<std::string, std::string>> moves; // from, to
     for (const auto &port : listed) {
         if (port.name.empty() || own(ports, port))
@@ -126,8 +130,7 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
             const auto name = nameAt(ports, it.key());
             if (it.key() == port.id || !name || !same(it.key(), *name))
                 continue;
-            const auto *there = listedAt(it.key());
-            if (there == nullptr || !own(ports, *there)) // its port is gone, or lists another device
+            if (displaced(it.key())) // its port is gone, or lists another device
                 held.push_back(it.key());
         }
         const auto unrecorded = std::count_if(listed.begin(), listed.end(), [&](const MidiPortListing &p) {
@@ -156,7 +159,9 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
                 continue;
             const bool previousName = !port.name.empty() && std::any_of(records.begin(), records.end(),
                 [&](const auto &entry) {
-                    return entry.key().starts_with("in:") && nameAt(ports, entry.key()) == port.name;
+                    // A connected keyboard keeps its own record. A second one can share its name.
+                    return entry.key().starts_with("in:") && nameAt(ports, entry.key()) == port.name &&
+                           displaced(entry.key());
                 });
             if (previousName)
                 continue;

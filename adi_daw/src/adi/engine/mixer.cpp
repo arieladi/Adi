@@ -146,7 +146,7 @@ StripNode::MidiAudibleRun StripNode::midiAudibleRun(const NodeIo& io, std::int32
     const bool audible = heldValueAt(*lanes->mute, sample, unmuted ? 0.0 : 1.0) < 0.5;
     if (!playing) return {audible, end};
 
-    std::int64_t remaining = clock->inputContiguousFrames(sample, end - frame);
+    std::int64_t remaining = clock->inputContiguousFrames(frame, io.alignedArrival, end - frame);
     const auto next = automationBoundaryAfter(*lanes->mute, sample);
     if (next > sample)
         remaining = std::min(remaining, next - sample);

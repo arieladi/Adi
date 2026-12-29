@@ -156,8 +156,11 @@ LaunchData readLaunchData(const Store& store, const rows::Model& model) {
 
     std::vector<std::int64_t> tracks;
     tracks.reserve(model.tracks.size());
+    // Only positive track IDs can own Session slots (clip_slots CHECK track_id > 0);
+    // legacy negative track IDs stay in the Arrangement without failing Session load.
     for (const auto& track : model.tracks)
-        tracks.push_back(track.id);
+        if (track.id > 0)
+            tracks.push_back(track.id);
     const auto scenes = readScenes(db);
     const auto slots = readSlots(db);
     const auto settings = readSettings(db);

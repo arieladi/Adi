@@ -429,7 +429,12 @@ class DevicePanelView final : public juce::Component,
     struct BuiltinCard;
     std::shared_ptr<BuiltinCard> builtinCard_;
     void presentCompressorKey(const DevicePanelData &);
-    std::unique_ptr<juce::TextButton> keySource_, keyTap_;
+    void commitExternalKeyGain();
+    std::unique_ptr<juce::TextButton> keySource_, keyTap_, keyListen_;
+    std::unique_ptr<ValueSlider> keyGain_;
+    std::unique_ptr<juce::Label> keyGainName_, keyGainValue_;
+    bool keyGainSyncing_ = false;
+    bool keyGainDragging_ = false;
     static constexpr int keyWidth = 2 * ParameterControl::kWidth;
     void presentBuiltinCard();
     const builtin_card::View *builtinCardView() const noexcept;
@@ -443,6 +448,7 @@ class DevicePanelView final : public juce::Component,
     void frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &);
     bool pressBuiltinGraph(juce::Point<float>);
     bool dragBuiltinGraph(juce::Point<float>);
+    void releaseBuiltinGraph(juce::Point<float>);
     void endBuiltinGraph(bool cancel = false);
     friend class DeviceChainStrip;
 };
@@ -561,6 +567,8 @@ class DeviceChainStrip final : public juce::Component,
     std::function<void(const DevicePanelData &, std::optional<std::int32_t> slot)> hotSwap;
     std::function<std::vector<DeviceKeyChoice>(const DevicePanelData&)> keyChoices;
     std::function<bool(const DevicePanelData&,const DeviceKeyChoice&)> setKey;
+    std::function<bool(const DevicePanelData&,double)> setKeyGain;
+    std::function<bool(const DevicePanelData&,bool)> setKeyListen;
     // A plug-in's expression route chosen from its menu, after the project took it (SC-325): the app
     // remembers it for that plug-in, the default of its next instance.
     std::function<void(const DevicePanelData&, engine::RouteChoice)> rememberRoute;

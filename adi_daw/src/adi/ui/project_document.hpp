@@ -275,6 +275,12 @@ class ProjectDocument final : public engine::BlockProcessor {
     // follows from the next block. Not an op and not an undo step.
     void setChaseMidiNotes(bool on) noexcept { session_.setChaseMidiNotes(on); }
     [[nodiscard]] bool chaseMidiNotes() const noexcept { return session_.chaseMidiNotes(); }
+    void setChaseMidiControllers(bool on) noexcept { session_.setChaseMidiControllers(on); }
+    [[nodiscard]] bool chaseMidiControllers() const noexcept { return session_.chaseMidiControllers(); }
+    void setChaseMidiPitchBend(bool on) noexcept { session_.setChaseMidiPitchBend(on); }
+    [[nodiscard]] bool chaseMidiPitchBend() const noexcept { return session_.chaseMidiPitchBend(); }
+    void setChaseMidiProgramChange(bool on) noexcept { session_.setChaseMidiProgramChange(on); }
+    [[nodiscard]] bool chaseMidiProgramChange() const noexcept { return session_.chaseMidiProgramChange(); }
     // The parameter's context menu in Live (manual 25.4): one overridden lane follows its envelope
     // again; the others stay overridden. Session state as above, no undo step. False with `error()`
     // when the lane was not overridden or the rebuild failed.
@@ -320,6 +326,10 @@ class ProjectDocument final : public engine::BlockProcessor {
     // the file switches. False when the recorder's worker did not finish in ten seconds.
     bool landTakeHere();
     bool recording() const noexcept { return recording_; }
+    // SC-358: momentarily push playback tempo down (-1) or up (+1) while held, or release (0),
+    // without touching the authored tempo_map or Undo history.
+    bool setPhaseNudge(int direction);
+    int phaseNudge() const noexcept { return phaseNudgeDirection_; }
     bool capturingAudioTake() const noexcept { return recording_ && recordingAudio_; }
     bool landingTake() const noexcept { return landing_; }
     std::span<const LiveMidiTake> liveMidiTakes() const noexcept;
@@ -452,6 +462,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::vector<DeviceKeyChoice> deviceKeyChoices(const DevicePanelData&);
     bool setDeviceKeyChoice(const DevicePanelData&,const DeviceKeyChoice&);
     bool setDeviceKey(const DevicePanelData&,std::optional<std::int64_t> source,const std::string& tap);
+    bool setDeviceKeyGain(const DevicePanelData&,double gainDb);
+    bool setDeviceSidechainListen(const DevicePanelData&,bool listen);
     bool moveMixFunction(const DevicePanelData &expected, std::int64_t track,
                          std::optional<std::int64_t> before);
     bool moveDevice(const DevicePanelData &expected, std::int64_t track,
@@ -579,6 +591,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // SC-684: the engine keeps the frozen tracks it plays until Stop.
     bool playbackHoldsFreeze() const noexcept;
     bool freezeStepAllowed(bool redo, std::string &reason) const;
+    bool freezeHistoryJumpAllowed(std::optional<std::int64_t> targetSeq,
+                                  std::optional<std::int64_t> snapshotId, std::string &reason) const;
     std::vector<std::filesystem::path> defaultRoots() const;
     enum class PresetLoad { Insert, InPlace, Default, Chain };
     std::optional<preset::Preset> captureDevicePreset(const DevicePanelData &, bool asDefault = false);
@@ -689,6 +703,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void followRackAutoSelect(bool closing = false);
     void compactHistoryWhenQuiet(std::int64_t milliseconds);
     std::int64_t compactionChanges_ = -1, compactionQuietSince_ = 0;
+    int phaseNudgeDirection_ = 0;
+    bool performedTempoActive_ = false;
     bool followSaveAs(const StoreFileResult &, bool keptTake);
     void scheduleUntitledCleanup(std::function<bool()> cleanup, bool delayFirst);
     void pollUntitledCleanup(bool synced);

@@ -178,7 +178,7 @@ Cubase-style MixConsole view with a toggle between the two.
 
 | Feature | From | P | Fmt | Notes |
 |---|---|---|---|---|
-| Session View, docked in the main window Ableton-style, detachable | Ableton | **P2** (ADR-0203 d10; was P3, last) | ❌ | `scenes`, `clip_slots` return as whole new tables in a schema minor when Session View starts, with an essential row so older readers warn (TM-SV-02, amending ADR-0117 §2's wording), mirroring Live's shape: a scene list, one slot per track per scene, launch settings on the clip (ADR-0101, ADR-0117); the 14 ops return with the UI |
+| Session View, docked in the main window Ableton-style, detachable | Ableton | **P2** (ADR-0203 d10; was P3, last) | ❌ | `scenes`, `clip_slots` return as whole new tables in a schema minor when Session View starts, with an essential row so older readers warn (TM-SV-02, amending ADR-0117 §2's wording), mirroring Live's shape: a scene list, one slot per track per scene, launch settings on the clip (ADR-0101, ADR-0117); the 14 ops return with the UI *[26 December: the tables are schema 1.25, a finished step on `claude-work/schema-1.25-session` (ADR-0318 d12). The window is not built.]* |
 | MixConsole view toggled inside it, with its button | Cubase | **P2**, with the Session window (ADR-0203 d10; ADR-0273 d23; was P3, last) | ✅ | same strips, reparented; one `TrackOrderModel` (ADR-0063) |
 | Live performance | — | ~~ADI Live app~~ dropped | — | **Dropped by ADR-0190:** live performance is ADI's own Session view, docked and detachable (ADR-0101, ADR-0117), as in Ableton. The suite is ADI and ADiJ (ADR-0133, ADR-0188 d1, ADR-0190). ADiJ runs on ADI's engine; Mixxx is a reference, never forked (ADR-0188 d8) |
 
@@ -216,7 +216,7 @@ Session window is the last step, not a way around that.
 | Change block size without reloading | both | **P0** | — | runtime. At 8192 overdubbing is impossible, so moving between sizes mid-session is not optional (ADR-0042). **Built at the engine** (ADR-0122 d6): `Session::prepare` at a new size rebuilds the graph on the same instances, tested at every size from 32 to 4096; a same-format restart is a no-op. |
 | VST3 silence flags + tail-aware suspension | — | **P0** | ✅ | runtime; `devices.always_process` opts out (ADR-0043) |
 | Host-side modulation to any VST3 parameter | Bitwig | P1 | — | routing persists, output never does (ADR-0046) |
-| ~~Plugin sandboxing (crash isolation)~~ | Cubase | **no** | — | **Rejected** (ADR-0047). Not for IPC cost — that amortises over a 171 ms block and is cheapest here — but for latency and complexity. Affordable because a crash loses one gesture, not the session (ADR-0001). One exception today: a MIDI take still recording is lost whole in a crash (SC-680). |
+| ~~Plugin sandboxing (crash isolation)~~ | Cubase | **no** | — | **Rejected** (ADR-0047). Not for IPC cost — that amortises over a 171 ms block and is cheapest here — but for latency and complexity. Affordable because a crash loses one gesture, not the session (ADR-0001; interrupted audio and MIDI takes recover at next launch under SC-250 and SC-680). |
 | ~~Dedicated Inspector panel~~ | Cubase | **no** | — | **Rejected** (ADR-0047). Mixer strip, device chain and detail editor must carry every property between step 7 and step 9, and must be keyboard-reachable. |
 
 ### Live's devices, cloned (ADR-0169)

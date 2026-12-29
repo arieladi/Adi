@@ -2210,7 +2210,7 @@ void Graph::runNode(RenderState& r, Slot& s, std::int32_t frames, std::int32_t n
         DeviceTransport devicePosition;
         if (deviceTiming) {
             const auto sample = transport->deviceClock->inputSample(begin, arrival);
-            end = begin + transport->deviceClock->inputContiguousFrames(sample, boundary - begin);
+            end = begin + transport->deviceClock->inputContiguousFrames(begin, arrival, boundary - begin);
             devicePosition = transport->devicePosition(transport->deviceClockContext, sample);
             if (devicePosition.playing && devicePosition.nextChange > sample &&
                 sample > devicePosition.nextChange - (end - begin)) {

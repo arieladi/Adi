@@ -63,19 +63,27 @@ void LiveGate::update() noexcept {
     const auto choice = std::lround(p_[Lookahead]);
     const double ms = choice == 2 ? 10.0 : choice == 1 ? 1.0 : 0.0;
     lookahead_ = std::min(static_cast<int>(std::lround(ms * rate_ / 1000.0)), kMaxLookahead - 1);
+    keyGain_ = fromDb(p_[KeyGain]);
 }
 
-void LiveGate::process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames) noexcept {
+void LiveGate::process(const float* inL, const float* inR, float* outL, float* outR, std::size_t frames,
+                       const float* keyL, const float* keyR) noexcept {
     const float* in[2] = {inL, inR};
+    const float* key[2] = {keyL, keyR};
     float* out[2] = {outL, outR};
+    const double mix = p_[Sidechain] >= 0.5 ? p_[KeyMix] / 100.0 : 0.0;
+    const bool listen = p_[Listen] >= 0.5;
     for (std::size_t i = 0; i < frames; ++i) {
-        double x[2];
+        double x[2], trig[2];
         for (int c = 0; c < 2; ++c) {
             const double v = in[c] ? static_cast<double>(in[c][i]) : 0.0;
             x[c] = std::isfinite(v) ? v : 0.0;
+            const double kv = key[c] ? static_cast<double>(key[c][i]) : 0.0;
+            const double ext = std::isfinite(kv) ? kv : 0.0;
+            trig[c] = x[c] * (1.0 - mix) + ext * keyGain_ * mix;
         }
-        // The detector reads the input now; the audio leaves lookahead later.
-        const double level = std::max(std::abs(x[0]), std::abs(x[1]));
+        // The detector reads the trigger now; the audio leaves lookahead later.
+        const double level = std::max(std::abs(trig[0]), std::abs(trig[1]));
         if (level >= openLevel_) {
             open_ = true;
             holdLeft_ = holdSamples_;
@@ -99,9 +107,11 @@ void LiveGate::process(const float* inL, const float* inR, float* outL, float* o
         const std::size_t read = (write_ + kMaxLookahead - static_cast<std::size_t>(lookahead_)) % kMaxLookahead;
         for (int c = 0; c < 2; ++c) {
             line_[static_cast<std::size_t>(c)][write_] = x[c];
+            line_[static_cast<std::size_t>(c + 2)][write_] = trig[c];
             const double delayed = line_[static_cast<std::size_t>(c)][read];
+            const double delayedKey = line_[static_cast<std::size_t>(c + 2)][read];
             if (out[c]) {
-                out[c][i] = static_cast<float>(delayed * applied_);
+                out[c][i] = static_cast<float>(listen ? delayedKey : delayed * applied_);
             }
         }
         write_ = (write_ + 1) % kMaxLookahead;

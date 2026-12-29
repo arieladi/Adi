@@ -30,6 +30,8 @@ public:
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
     bool keyPressed(const juce::KeyPress&) override;
+    [[nodiscard]] bool hasSelectedBreakpoint() const noexcept;
+    bool deleteSelectedBreakpoint();
 private:
     // Hears every mouse-down in the application, also one that takes no keyboard focus.
     struct ClickElsewhere final : juce::MouseListener {
@@ -45,7 +47,7 @@ private:
     std::array<juce::Label,4> fields_;
     std::optional<std::size_t> selected_;
     std::int64_t clip_=0, extent_=1;
-    bool dragging_=false;
+    bool dragging_=false, movingExisting_=false;
     ClickElsewhere elsewhere_;
     bool commit();
     void changeRegion(std::size_t);
@@ -66,6 +68,8 @@ public:
     [[nodiscard]] juce::Point<float> pointPosition(const controllers::Point&) const noexcept;
     bool clearEnvelope();
     void cancelGesture();
+    [[nodiscard]] bool hasSelectedBreakpoint() const noexcept;
+    bool deleteSelectedBreakpoint();
 
     void paint(juce::Graphics&) override;
     void resized() override;

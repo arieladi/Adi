@@ -33,6 +33,7 @@ ClipDropTrack copyTrackForClipDrop(SQLite::Database &, std::int64_t source, std:
                                   std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId = 0);
 // SC-143: the source and destination can be different stores. Keep pooled ids
 // for the caller to resolve by hash or plug-in identity before publication.
+// Clips in Session slots stay out, since their scenes belong to the source song.
 Payload captureLibraryRows(SQLite::Database &, std::int64_t track, std::optional<std::int64_t> clip);
 ClipDropTrack cloneLibraryRows(SQLite::Database &, const Payload &, std::optional<std::int64_t> clip,
                                std::int64_t index, std::int64_t retainedDeviceId, RowIds &ids);

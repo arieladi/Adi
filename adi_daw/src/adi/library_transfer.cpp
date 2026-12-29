@@ -244,7 +244,11 @@ Item capture(Store &store, Id track, std::optional<Id> clip) {
                 continue;
             const auto &row = entry.at("before");
             const auto &table = entry.at("table");
-            if (table == "audio_clips") {
+            if (table == "tracks" && !clip && db.tableExists("clip_slots")) {
+                SQLite::Statement slotted(db, "SELECT 1 FROM clip_slots WHERE track_id=? AND clip_id IS NOT NULL LIMIT 1");
+                slotted.bind(1, row.at("id").get<Id>());
+                item.omittedSessionClips = item.omittedSessionClips || slotted.executeStep();
+            } else if (table == "audio_clips") {
                 const auto id = row.at("media_id").get<Id>();
                 if (!item.media.contains(id))
                     item.media.emplace(id, media::mediaRow(db, id));

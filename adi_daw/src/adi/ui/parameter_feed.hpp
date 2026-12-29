@@ -94,14 +94,17 @@ struct DevicePanelData {
     // The sidechain routes into it, each source named as its track's header shows it: the strip reads its
     // Sidechain Input and Tap again when one of them changes.
     struct KeyRoute {
+        std::int64_t id = 0;
         std::string sourceKind;
         std::int64_t source = 0;
         std::string tap;
         bool enabled = true;
+        double gainDb = 0.0;
         std::string name;
         bool operator==(const KeyRoute &) const = default;
     };
     std::vector<KeyRoute> keyRoutes{};
+    bool sidechainListen = false;
     panel::Resolved resolved;
     std::optional<std::array<std::string, 2>> axes; // present on hosted devices in the staged format
     std::vector<panel::Declared> declared;

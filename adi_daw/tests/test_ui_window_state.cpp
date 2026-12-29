@@ -1056,6 +1056,74 @@ int main() {
     driver.join();
     check(!transport.playing() && !mailbox.playing(),
           "concurrent driver preserves ordered final stop");
+    // SC-406: MPE input ports must honour MPE 1.0 Upper Zone & Dual Zone MCM (RPN 00 06) instead of
+    // staying hardcoded to the lower zone.
+    {
+        MidiInputFeed mpeFeed;
+        MidiInputFeed::Ring mpeRing;
+        std::array mpeSources{MidiInputFeed::Source{&mpeRing, 0, true, false, true, 1, 77}};
+        mpeFeed.publish(mpeSources);
+        const auto push3 = [&](double t, std::uint8_t b0, std::uint8_t b1, std::uint8_t b2) {
+            MidiPortEvent ev;
+            ev.timeMs = t;
+            ev.bytes = {b0, b1, b2};
+            ev.size = 3;
+            return mpeRing.push(ev);
+        };
+        // Send MPE Configuration Message on channel 16 (0xBF): RPN MSB=0, LSB=6, Data Entry MSB=15
+        // -> Upper Zone with 15 members (channels 1..15) and master channel 16, disabling Lower Zone.
+        check(push3(10.0, 0xBF, 101, 0) && push3(10.1, 0xBF, 100, 6) && push3(10.2, 0xBF, 6, 15),
+              "SC-406: queue Upper Zone MCM (15 members) on channel 16");
+        // Note On on channel 1 (now an Upper Zone member!) + full-up pitch bend (+48 st per-note)
+        // + CC74 timbre (per-note) + master channel 16 full-up pitch bend (+2 st global, noteId=0).
+        check(push3(11.0, 0x90, 60, 100) && push3(11.1, 0xE0, 127, 127) &&
+                  push3(11.2, 0xB0, 74, 127) && push3(11.3, 0xEF, 127, 127),
+              "SC-406: queue Upper Zone member expression on ch 1 and master bend on ch 16");
+        std::vector<engine::Event> got;
+        mpeFeed.pump(4800, 480, 48000, 20.0, [&](std::int64_t, const engine::Event &ev, std::int64_t) noexcept {
+            got.push_back(ev);
+            return true;
+        });
+        std::uint64_t ch1NoteId = 0;
+        bool sawMemberBend48 = false, sawMemberTimbre = false, sawMasterBend2 = false;
+        for (const auto &ev : got) {
+            if (ev.type == engine::EventType::NoteOn && ev.channel == 0)
+                ch1NoteId = ev.noteId;
+            if (ev.type == engine::EventType::NoteExpression && ev.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch)) {
+                if (ev.channel == 0 && ch1NoteId != 0 && ev.noteId == ch1NoteId && std::abs(ev.value - 48.0) < 0.01)
+                    sawMemberBend48 = true;
+                if (ev.channel == 15 && ev.noteId == 0 && std::abs(ev.value - 2.0) < 0.01)
+                    sawMasterBend2 = true;
+            }
+            if (ev.type == engine::EventType::NoteExpression && ev.dim == static_cast<std::uint16_t>(ExpressionDim::Timbre) &&
+                ev.channel == 0 && ch1NoteId != 0 && ev.noteId == ch1NoteId && std::abs(ev.value - 1.0) < 0.01)
+                sawMemberTimbre = true;
+        }
+        check(ch1NoteId != 0 && sawMemberBend48 && sawMemberTimbre && sawMasterBend2,
+              "SC-406: Upper Zone MCM makes ch 1 a +-48 st / CC74 member and ch 16 the +-2 st master");
+        // Explicit Source::mpeZone configures Upper Zone (7 members: ch 9..15) without waiting for MCM.
+        MidiInputFeed::Source upperSrc{&mpeRing, 0, true, false, true, 2, 77, engine::MpeZone::upper(7)};
+        std::array upperSources{upperSrc};
+        mpeFeed.publish(upperSources);
+        got.clear();
+        check(push3(21.0, 0x99, 64, 100) && push3(21.1, 0xE9, 127, 127) && push3(21.2, 0xEF, 127, 127),
+              "SC-406: queue ch 10 member expression and ch 16 master bend on explicit Upper Zone");
+        mpeFeed.pump(9600, 480, 48000, 30.0, [&](std::int64_t, const engine::Event &ev, std::int64_t) noexcept {
+            got.push_back(ev);
+            return true;
+        });
+        std::uint64_t ch10Id = 0;
+        bool ch10Bend48 = false, ch16Bend2 = false;
+        for (const auto &ev : got) {
+            if (ev.type == engine::EventType::NoteOn && ev.channel == 9) ch10Id = ev.noteId;
+            if (ev.type == engine::EventType::NoteExpression && ev.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch)) {
+                if (ev.channel == 9 && ch10Id != 0 && ev.noteId == ch10Id && std::abs(ev.value - 48.0) < 0.01) ch10Bend48 = true;
+                if (ev.channel == 15 && ev.noteId == 0 && std::abs(ev.value - 2.0) < 0.01) ch16Bend2 = true;
+            }
+        }
+        check(ch10Id != 0 && ch10Bend48 && ch16Bend2,
+              "SC-406: Source::mpeZone configures Upper Zone directly on the input feed");
+    }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

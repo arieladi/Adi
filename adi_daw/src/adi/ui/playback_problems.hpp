@@ -14,6 +14,13 @@
 
 namespace adi::ui {
 
+inline constexpr auto kRescanPlugin = "Check Settings > Plug-Ins and click Rescan.";
+
+inline bool missingFromPluginScan(std::string_view reason) {
+    return reason == "NeedsDiscovery: CLAP identity is not in the validated catalogue" ||
+           reason == "NeedsDiscovery: VST3 identity is not in the validated catalogue";
+}
+
 struct PlaybackProblems {
     std::vector<std::string> reasons;
     std::vector<std::int64_t> clipIds;

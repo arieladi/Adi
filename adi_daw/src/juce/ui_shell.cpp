@@ -264,6 +264,9 @@ void AppCommands::reload() {
     delayCompensation_ = flag(settings_, "audio.delayCompensation", true);
     envelopesLocked_ = !flag(settings_, "editing.automationFollowsClips", true);
     chaseMidiNotes_ = flag(settings_, "midi.chaseNotes", true);
+    chaseMidiControllers_ = flag(settings_, "midi.chaseControllers", true);
+    chaseMidiPitchBend_ = flag(settings_, "midi.chasePitchBend", true);
+    chaseMidiProgramChange_ = flag(settings_, "midi.chaseProgramChange", true);
     automationArmed_ = flag(settings_, settings::kAutomationArmedKey, true);
     wrapTab_ = flag(settings_, "lookfeel.wrapTabNavigation", true);
     arrowKeysMoveClips_ = flag(settings_, "editing.arrowKeysMoveClips", true);
@@ -278,6 +281,25 @@ void AppCommands::reload() {
     if (const auto quantize = settings_.get("record.quantize"); quantize.is_string())
         recordingDefaults_.quantize = quantize.get<std::string>();
     recordingDefaults_.keepMonitoringLatency = flag(settings_, "audio.keepMonitoringLatency", true);
+    if (const auto tempo = settings_.get("music.defaultTempo");
+        tempo.is_number() && std::isfinite(tempo.get<double>()) && tempo.get<double>() >= 20.0 &&
+        tempo.get<double>() <= 999.0) {
+        recordingDefaults_.defaultTempo = tempo.get<double>();
+    } else {
+        recordingDefaults_.defaultTempo = 120.0;
+    }
+    if (const auto sig = settings_.get("music.defaultTimeSignature"); sig.is_string()) {
+        if (const auto parsed = parseMeter(sig.get<std::string>())) {
+            recordingDefaults_.defaultTimeSigNumerator = parsed->numerator;
+            recordingDefaults_.defaultTimeSigDenominator = parsed->denominator;
+        } else {
+            recordingDefaults_.defaultTimeSigNumerator = 4;
+            recordingDefaults_.defaultTimeSigDenominator = 4;
+        }
+    } else {
+        recordingDefaults_.defaultTimeSigNumerator = 4;
+        recordingDefaults_.defaultTimeSigDenominator = 4;
+    }
     linkLoop_ = flag(settings_, "editing.linkLoopToSelection", false);
     splitAll_ = flag(settings_, "editing.splitAllWithNoSelection", false);
     // Appearance is shared by the windows. Existing "os" profiles resolve to Dark.
@@ -309,8 +331,13 @@ void AppCommands::reload() {
                     if (const auto key = parseChord(chord.get<std::string>()))
                         mappings->addKeyPress(command, *key);
         }
-    if (active_ && armModeChanged)
-        active_->refreshSelectionArming();
+    if (active_) {
+        if (armModeChanged)
+            active_->refreshSelectionArming();
+        active_->clipView.repaint();
+        if (!active_->browser.search.isEmpty())
+            active_->browser.refreshResults();
+    }
 }
 settings::Value AppCommands::userKeys() const {
     auto out = settings::Value::object();
@@ -1690,6 +1717,32 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.setTicked(notes.time.grid.fixed);
         }
     }
+    // SC-682 / SC-698 / SC-226: while the Sample Editor or Clip Envelope Editor has the keyboard,
+    // Edit > Delete acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
+    if (active_ != nullptr && active_->state().clipView && !active_->mixViewPanel.stack.hasDeviceContext() &&
+        id == DeleteTrack) {
+        if (active_->clipView.audio()) {
+            if (active_->clipView.sample.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
+            } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+            }
+        } else if (active_->clipView.midi() && active_->clipView.envelopesShown() &&
+                   active_->clipView.envelopes.hasKeyboardFocus(true)) {
+            info.shortName = "Delete";
+            info.setActive(active_->clipView.envelopes.hasSelectedBreakpoint());
+        }
+    }
+    // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
+    if (active_ != nullptr && id == DeleteTrack &&
+        ((active_->browser.isShowing() && active_->browser.hasKeyboardFocus(true)) ||
+         (active_->undoHistory.isShowing() && active_->undoHistory.hasKeyboardFocus(true)))) {
+        info.shortName = "Delete";
+        info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
+    }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         info.setActive(false);
@@ -1854,7 +1907,7 @@ StatusBar::StatusBar(AdiRootComponent &root) : root_(root) {
         if (playbackProblems_.empty())
             return;
         if (onPlaybackProblems)
-            onPlaybackProblems(playbackProblems_);
+            onPlaybackProblems(playbackProblemMessages());
         else
             root_.showPlaybackProblems();
     };
@@ -1882,6 +1935,26 @@ void StatusBar::setAudioDeviceProblem(juce::String problem) {
     audioSettings.setTooltip(audioDeviceProblem_);
     resized();
     repaint();
+}
+std::vector<std::string> StatusBar::playbackProblemMessages() const {
+    // Keep the engine reasons intact for comparisons and item markers.
+    auto messages = playbackProblems_;
+    constexpr std::string_view tag = ": kept as a placeholder (ADR-0011): ";
+    for (auto &message : messages) {
+        const std::string_view text = message;
+        const auto pos = text.rfind(tag);
+        if (!text.starts_with("devices#") || pos == text.npos || !missingFromPluginScan(text.substr(pos + tag.size())))
+            continue;
+        const auto label = text.substr(0, pos);
+        const auto name = label.find(" (");
+        std::string plugin = "Plug-in";
+        if (name != label.npos && label.ends_with(')'))
+            plugin = label.substr(name + 2, label.size() - name - 3);
+        else
+            plugin += " " + std::string(label.substr(std::string_view("devices").size()));
+        message = plugin + " not found. " + kRescanPlugin;
+    }
+    return messages;
 }
 bool StatusBar::setPlaybackProblems(const std::vector<std::string> &problems) {
     if (playbackProblems_ == problems)
@@ -2371,7 +2444,7 @@ void AdiRootComponent::refreshPlaybackProblemList() {
         return;
     auto *list = static_cast<juce::TextEditor *>(playbackProblemsWindow_->getContentComponent());
     juce::StringArray reasons;
-    for (const auto &reason : status.playbackProblems_)
+    for (const auto &reason : status.playbackProblemMessages())
         reasons.add(juce::String(reason));
     list->setText(reasons.isEmpty() ? juce::String("No playback problems.") : reasons.joinIntoString("\n\n"), false);
 }
@@ -2864,8 +2937,8 @@ bool AdiRootComponent::hasObjectInfo() const {
 bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) {
     if (!hasObjectInfo() || !id)
         return false;
-    if (infoEditor_.isVisible())
-        finishObjectInfo(true);
+    if (infoEditor_.isVisible() && !finishObjectInfo(true))
+        return false;
     if (infoArea_.isEmpty() && !command(AppCommands::ToggleInfoView))
         return false;
     if (infoArea_.isEmpty())
@@ -2883,15 +2956,37 @@ bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) 
     return true;
 }
 
-void AdiRootComponent::finishObjectInfo(bool commit) {
+namespace {
+// True when it cannot tell, so that a busy file never drops a note.
+bool infoOwnerExists(Store &store, const engine::Snapshot::InfoOwner &owner) {
+    const std::string table = owner.first == "track" ? "tracks" : owner.first == "clip" ? "clips" :
+                              owner.first == "device" ? "devices" : "device_chains";
+    try {
+        SQLite::Statement row(store.db(), "SELECT 1 FROM " + table + " WHERE id=?");
+        row.bind(1, owner.second);
+        return row.executeStep();
+    } catch (const std::exception &) {
+        return true;
+    }
+}
+} // namespace
+bool AdiRootComponent::finishObjectInfo(bool commit) {
     const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
     if (!owner.second)
-        return;
+        return true;
     const auto text = infoEditor_.getText();
+    if (commit && text != originalInfo_ &&
+        !submitEdits({track_edits_detail::op("info.setText",
+            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
+        if (infoOwnerExists(submitter_.store(), owner)) {
+            editedOwner_ = owner;
+            return false;
+        }
+        // Undo or another edit removed the object while its box was open. Nothing can take this note.
+        say("This object no longer exists. Its Info Text was not saved.");
+    }
     infoEditor_.setVisible(false);
-    if (commit && text != originalInfo_)
-        submitEdits({track_edits_detail::op("info.setText",
-            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")});
+    return true;
 }
 
 void AdiRootComponent::refreshHoveredInfo() {
@@ -8371,6 +8466,11 @@ bool AdiRootComponent::setMeterAtPlay(const std::string &text) {
         return submitStartEdit(std::move(edit.ops), setMeterAt(current->meters, at, text, true).ops);
     return submitEdits(std::move(edit.ops));
 }
+bool AdiRootComponent::nudgePhase(int direction) {
+    const bool ok = setPhaseNudge && setPhaseNudge(direction);
+    transport.refresh();
+    return ok;
+}
 bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     const auto bpm = tap_.tap(nowMs);
     if (!bpm) {
@@ -8669,6 +8769,9 @@ bool AdiRootComponent::command(int id) {
                         id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
     if ((starting || saving) && !clipView.finishTool())
         return false;
+    // A file command can read the Set before the Info Text editor loses focus.
+    if ((saving || id == AppCommands::SaveTemplate || id == AppCommands::SaveDefaultSet) && !finishObjectInfo(true))
+        return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
@@ -8685,6 +8788,12 @@ bool AdiRootComponent::command(int id) {
             id == AppCommands::Duplicate || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack)
             return mixViewPanel.stack.deviceCommand(id);
     }
+    // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
+    if (id == AppCommands::DeleteTrack && browser.isShowing() && browser.hasKeyboardFocus(true))
+        return browser.removeSelectedTuning();
+    if (id == AppCommands::DeleteTrack && undoHistory.isShowing() && undoHistory.hasKeyboardFocus(true))
+        return false;
     // The Note Editor, while it has the keyboard, takes the Edit and Options menus' commands for
     // its notes and its own grid (manual 10.5 and on): chosen from a menu, they act where their
     // keys do. Cut, Copy and Paste Time are not the editor's: there they do nothing.
@@ -8705,11 +8814,19 @@ bool AdiRootComponent::command(int id) {
             clipView.sample.playFromInsert();
             return true;
         }
+        if (id == AppCommands::DeleteTrack)
+            return clipView.sample.deleteWarpMarker();
         if (clipView.sample.command(id))
             return true;
         if (id == AppCommands::Quantize)
             return fail("Warp the audio clip before quantizing it.");
     }
+    if (state_.clipView && clipView.audio() && clipView.envelopesShown() &&
+        clipView.audioEnvelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
+        return clipView.audioEnvelopes.deleteSelectedBreakpoint();
+    if (state_.clipView && clipView.midi() && clipView.envelopesShown() &&
+        clipView.envelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
+        return clipView.envelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
         return quantizeArrangement();
     if (id == AppCommands::QuantizeSettings) {

@@ -71,7 +71,17 @@ AudioEnvelopeEditor::~AudioEnvelopeEditor() {
 void AudioEnvelopeEditor::ClickElsewhere::mouseDown(const juce::MouseEvent& e) {
     // SC-698: a click anywhere but on the editor itself lets go of the chosen breakpoint, also a
     // click that takes no keyboard focus, such as one on the Clip View's title or clip switch.
+    // A click on the menu bar or its open popup menu keeps the choice so Edit > Delete can act on it.
     if(e.eventComponent==&editor || !editor.selected_)return;
+    if(e.eventComponent!=nullptr) {
+        if(dynamic_cast<const juce::MenuBarComponent*>(e.eventComponent)!=nullptr ||
+           e.eventComponent->findParentComponentOfClass<juce::MenuBarComponent>()!=nullptr)
+            return;
+        if(const auto* top=e.eventComponent->getTopLevelComponent();
+           top!=nullptr && top!=editor.getTopLevelComponent() && top->isCurrentlyModal() &&
+           dynamic_cast<const juce::TopLevelWindow*>(top)==nullptr)
+            return;
+    }
     editor.selected_.reset();
     editor.repaint();
 }
@@ -228,15 +238,17 @@ void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
         selected_.reset();
         commit();return;
     }
+    movingExisting_=selected_.has_value();
     if(!selected_) {
         selected_=data_.points.size();
         data_.points.push_back({0,0,0,1,0,0,id});
     }
     dragging_=true;
-    mouseDrag(e);
+    if(movingExisting_)repaint();
+    else mouseDrag(e);
 }
 void AudioEnvelopeEditor::mouseDrag(const juce::MouseEvent& e) {
-    if(!dragging_ || !selected_)return;
+    if(!dragging_ || !selected_ || (movingExisting_ && !movedPastSlop(e)))return;
     const auto plot=plotArea().toFloat();
     if(plot.isEmpty())return;
     auto& p=data_.points[*selected_];
@@ -247,6 +259,12 @@ void AudioEnvelopeEditor::mouseDrag(const juce::MouseEvent& e) {
 }
 void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
     if(!dragging_ || !selected_)return;
+    // SC-217: a press inside the dot can be off centre. Keep the selection and
+    // discard any drag preview if the pointer ends back within the click threshold.
+    if(movingExisting_ && !movedPastSlop(e)) {
+        sync();
+        return;
+    }
     mouseDrag(e);
     const auto id=data_.points[*selected_].point_id;
     std::stable_sort(data_.points.begin(),data_.points.end(),[](const auto& a,const auto& b){return a.time<b.time;});
@@ -255,17 +273,23 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
     dragging_=false;
     commit();
 }
+bool AudioEnvelopeEditor::hasSelectedBreakpoint() const noexcept {
+    return selected_.has_value() && *selected_ < data_.points.size();
+}
+bool AudioEnvelopeEditor::deleteSelectedBreakpoint() {
+    if(!hasSelectedBreakpoint())return false;
+    data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
+    selected_.reset();
+    return commit();
+}
 bool AudioEnvelopeEditor::keyPressed(const juce::KeyPress& key) {
     if(key==juce::KeyPress::escapeKey){selected_.reset();sync();return true;}
     // SC-682: Delete is the editor's while it has the keyboard, as in the Sample Editor. With no
     // breakpoint chosen it does nothing, and never deletes the open clip, whatever key it is on.
     // SC-698: with a breakpoint chosen, Delete removes it, also on a key the user gave to Delete.
     const bool erase=panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key)==AppCommands::DeleteTrack;
-    if(selected_ && (erase || key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey)){
-        data_.points.erase(data_.points.begin()+static_cast<std::ptrdiff_t>(*selected_));
-        selected_.reset();
-        return commit();
-    }
+    if(hasSelectedBreakpoint() && (erase || key==juce::KeyPress::deleteKey || key==juce::KeyPress::backspaceKey))
+        return deleteSelectedBreakpoint();
     return erase;
 }
 
@@ -416,6 +440,9 @@ void ClipControllerEditor::rebuildPoints() {
         std::stable_sort(points_.begin(), points_.end(),
                          [](const auto* a, const auto* b) { return a->timeTicks < b->timeTicks; });
     }
+    if (selected_ != 0u && std::none_of(points_.begin(), points_.end(),
+                                        [this](const controllers::Point* p) { return p->id == selected_; }))
+        selected_ = 0;
 }
 
 std::pair<std::int64_t, std::int64_t> ClipControllerEditor::window() const noexcept {
@@ -682,18 +709,37 @@ bool ClipControllerEditor::clearEnvelope() {
         ids.push_back(point->id);
     return deletePoints(ids);
 }
+bool ClipControllerEditor::hasSelectedBreakpoint() const noexcept {
+    return selected_ != 0 && std::any_of(points_.begin(), points_.end(),
+                                         [this](const controllers::Point* p) { return p->id == selected_; });
+}
+bool ClipControllerEditor::deleteSelectedBreakpoint() {
+    if (!hasSelectedBreakpoint())
+        return false;
+    const std::array ids{selected_};
+    return deletePoints(ids);
+}
 bool ClipControllerEditor::keyPressed(const juce::KeyPress& key) {
-    if (key.getKeyCode() == juce::KeyPress::escapeKey && gesture_) {
-        cancelGesture();
+    if (key.getKeyCode() == juce::KeyPress::escapeKey) {
+        if (gesture_) {
+            cancelGesture();
+            return true;
+        }
+        if (hasSelectedBreakpoint()) {
+            selected_ = 0;
+            repaint();
+            return true;
+        }
+        return false;
+    }
+    const bool erase =
+        panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
+    if (erase || key.getKeyCode() == juce::KeyPress::deleteKey || key.getKeyCode() == juce::KeyPress::backspaceKey) {
+        if (hasSelectedBreakpoint())
+            deleteSelectedBreakpoint();
         return true;
     }
-    if (key.getKeyCode() != juce::KeyPress::deleteKey && key.getKeyCode() != juce::KeyPress::backspaceKey)
-        return false;
-    if (selected_) {
-        const std::array ids{selected_};
-        deletePoints(ids);
-    }
-    return true;
+    return false;
 }
 
 } // namespace adi::ui

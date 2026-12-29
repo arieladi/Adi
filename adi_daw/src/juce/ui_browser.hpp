@@ -166,6 +166,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     const LibraryFile *selectedSample() const noexcept;
     void syncPreviewToggle();
     void syncTuning();
+    // The loaded tuning is chosen, so Delete and Edit > Delete remove it from its key (SC-241).
+    bool tuningSelected() const;
+    bool removeSelectedTuning();
     bool previewKey(const juce::KeyPress &);
     bool previewSelected(double fraction = 0.);
     using PreviewPeaks = std::vector<media::PeakBin>;
@@ -206,6 +209,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::function<void(const std::filesystem::path &)> revealInFileManager;
     std::function<void(juce::PopupMenu, juce::Point<int>)> onContextMenu;
     void searchAll();
+    // Re-applies the active search (e.g. after library.maxResults changes in Settings).
+    void refreshResults() { refill(-1, true); }
     // SC-139: Live's Browser history. A label chosen, or a search taken into the list, is a visit;
     // Back and Forward (Ctrl+[ and Ctrl+]) return to the label and the search of the one before or
     // after. A label that has gone since returns to All. Hot-Swap keeps no history.
@@ -252,6 +257,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void refreshGrooves();
     static juce::var grooveDescription(std::int64_t);
     static std::int64_t droppedGroove(const juce::var&);
+    static juce::String droppedGrooveFile(const juce::var&);
     void setDevicePresets(std::vector<preset::Entry>);
     std::function<bool(const std::filesystem::path &)> loadDevicePreset;
     struct HotSwapFilter {
@@ -317,6 +323,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void selectRevealedSampleLabel();
     void clearRevealedSample();
     int sidebarCursor() const noexcept;
+    std::filesystem::path dropFolderAt(juce::Point<int> point, bool currentProject = true) const;
     void sidebarClick(int row, const juce::MouseEvent &);
     void presentContextMenu(juce::PopupMenu, const juce::MouseEvent &);
     void addRevealItem(juce::PopupMenu &, const std::filesystem::path &, bool builtin = false);
@@ -338,8 +345,8 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     int findLabel(std::string_view) const;
     // The list's rows for the label chosen and the search typed.
     void refill(int selectRow = -1, bool keepListPosition = false);
-    void refillRows();
-    void sortRows();
+    void refillRows(const LibraryQuery &query, std::size_t earlyCap = 0);
+    void sortRows(std::size_t flatCap = 0);
     void noteEmptySearch();
     // The rows are borrowed only while constructing a menu. Actions own the identity.
     void appendContextFavorites(juce::PopupMenu &, const Row &);
@@ -372,7 +379,16 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::shared_ptr<const PreviewPeaks> previewPeaks_;
     std::optional<double> previewPosition_;
     bool previewRowShown_ = false;
-    juce::Label tuningSection_;
+    struct TuningSection final : juce::Label {
+        void focusGained(FocusChangeType) override { repaint(); }
+        void focusLost(FocusChangeType) override { repaint(); }
+        void paintOverChildren(juce::Graphics &) override;
+    } tuningSection_;
+    struct LoadedTuning {
+        std::int64_t key, tuning, root, mask;
+        std::string scale;
+    };
+    std::optional<LoadedTuning> loadedTuning_;
     std::optional<std::pair<std::uint64_t, std::int64_t>> tuningPosition_;
     bool canRepeatPreview_ = false;
     // Empty: the order the rows were made in, which is by name (SC-136, SC-138).
@@ -445,6 +461,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void filterRows();
     int filterHeight(int width, int height);
     bool hasTagFilters() const;
+    bool tagPanelOpen() const;
     static std::string memberKey(const Row &);
     int insertUserLabel(std::string key, juce::String title, std::set<std::string> members);
     void addUserLabel();

@@ -308,6 +308,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // sounding where playback starts, a Locate lands or the loop wraps to is played from there.
     bool chaseMidiNotes() const noexcept { return chaseMidiNotes_; }
     bool setChaseMidiNotes(bool on, std::string &why);
+    bool chaseMidiControllers() const noexcept { return chaseMidiControllers_; }
+    bool chaseMidiPitchBend() const noexcept { return chaseMidiPitchBend_; }
+    bool chaseMidiProgramChange() const noexcept { return chaseMidiProgramChange_; }
     // Live's Automation Arm (SC-548; `record.automationArmed`, on by default): application state,
     // kept across opening other songs and restarts and never saved in a song.
     bool automationArmed() const noexcept { return automationArmed_; }
@@ -425,6 +428,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     bool delayCompensation_ = true;
     bool envelopesLocked_ = false;
     bool chaseMidiNotes_ = true;
+    bool chaseMidiControllers_ = true, chaseMidiPitchBend_ = true, chaseMidiProgramChange_ = true;
     bool automationArmed_ = true;
     bool multiplePluginWindows_ = false, autoHidePluginWindows_ = true, pluginWindowsOnTop_ = true;
     bool autoOpenPluginWindows_ = true;
@@ -539,6 +543,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     std::int64_t zoomReadoutUntil_ = 0;
     juce::String audioDeviceProblem_;
     std::vector<std::string> playbackProblems_;
+    std::vector<std::string> playbackProblemMessages() const;
     friend class AdiRootComponent;
     juce::String playbackIssueLabel_;
     std::optional<int> missingCueOutput_;
@@ -874,6 +879,9 @@ class AdiRootComponent final : public juce::Component,
     std::function<bool(std::int64_t insertTick, bool playing, bool overdub)> startRecording;
     std::function<void()> stopRecording;
     std::function<bool()> recording, capturingAudioTake;
+    std::function<bool(int)> setPhaseNudge;
+    std::function<int()> phaseNudge;
+    bool nudgePhase(int direction);
     std::function<bool()> landingRecording;
     std::function<std::span<const LiveMidiTake>()> liveMidiTakes;
     std::function<void(std::int64_t positionTick, bool playing)> captureRecentMidi;
@@ -1524,7 +1532,7 @@ class AdiRootComponent final : public juce::Component,
     std::uint64_t infoGeneration_ = 0;
     juce::TextEditor infoEditor_;
     juce::String originalInfo_;
-    void finishObjectInfo(bool commit);
+    bool finishObjectInfo(bool commit);
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;

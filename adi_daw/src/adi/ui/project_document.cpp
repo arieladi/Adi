@@ -28,6 +28,7 @@
 #include "adi/rack_presets.hpp"
 #include "adi/device_key_routes.hpp"
 #include "adi/recording_commands.hpp"
+#include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/render/background_budget.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/host_dispatch.hpp"
@@ -135,6 +136,54 @@ struct ProjectDocument::MidiRecording {
     std::int64_t loopBeginTick = 0, loopEndTick = 0;
     std::int64_t capturedStart = 0, capturedEnd = 0;
     std::uint64_t pass = 0;
+    std::filesystem::path recoveryDir;
+    std::string recoveryId, recoveryProjectUuid;
+    std::shared_ptr<media::ProjectFileLease> recoveryOwnership;
+    bool ownsRecoveryDir = false, recoveredTake = false, hasDurableEvents = false;
+    bool recoveredWithoutAudio = false;
+    std::int64_t journaledEnd = -1;
+    std::vector<engine::recording_recovery::MidiJournalRecord> pendingJournal;
+
+    void discardRecovery() noexcept {
+        if (!ownsRecoveryDir)
+            return;
+        ownsRecoveryDir = false;
+        (void)engine::recording_recovery::discardMidiTake(recoveryId, recoveryDir, recoveryOwnership);
+        recoveryId.clear();
+        recoveryDir.clear();
+    }
+    void queueSpanRecord() {
+        if (recoveryDir.empty() || !started)
+            return;
+        engine::recording_recovery::MidiJournalRecord rec;
+        rec.kind = engine::recording_recovery::MidiJournalRecord::Kind::Span;
+        rec.span.capturedStart = capturedStart;
+        rec.span.capturedEnd = capturedEnd;
+        rec.span.starts.reserve(preview.size());
+        rec.span.ends.reserve(preview.size());
+        for (const auto &take : preview) {
+            rec.span.starts.push_back(take.start);
+            rec.span.ends.push_back(take.end);
+        }
+        pendingJournal.push_back(std::move(rec));
+        journaledEnd = capturedEnd;
+    }
+    void flushJournal() {
+        if (recoveryDir.empty() || recoveryId.empty()) {
+            pendingJournal.clear();
+            return;
+        }
+        if (started && hasDurableEvents && capturedEnd != journaledEnd)
+            queueSpanRecord();
+        if (pendingJournal.empty())
+            return;
+        try {
+            engine::recording_recovery::appendMidiRecords(recoveryDir, recoveryId, pendingJournal);
+        } catch (const std::exception &) {
+            // Advisory persistence failure never tears down live capture.
+        }
+        pendingJournal.clear();
+    }
 
     std::int64_t tickAt(std::int64_t sample) const noexcept {
         const double seconds = static_cast<double>(std::max<std::int64_t>(0, sample)) / sampleRate;
@@ -194,6 +243,12 @@ struct ProjectDocument::MidiRecording {
     }
 
     void nextPass() {
+        if (!recoveryDir.empty() && started) {
+            queueSpanRecord();
+            engine::recording_recovery::MidiJournalRecord rec;
+            rec.kind = engine::recording_recovery::MidiJournalRecord::Kind::Wrap;
+            pendingJournal.push_back(std::move(rec));
+        }
         closeHeldNotes();
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             auto &track = tracks[i];
@@ -205,7 +260,16 @@ struct ProjectDocument::MidiRecording {
 
     // Live 12 starts the clip with a key held when recording starts, but not with one released before it.
     // That release can be heard after the key began the take.
-    void dropNote(Track &track, LiveMidiTake &take, std::map<std::uint64_t, Track::Held>::iterator held) {
+    void dropNote(std::size_t trackIndex, Track &track, LiveMidiTake &take,
+                  std::map<std::uint64_t, Track::Held>::iterator held) {
+        if (!recoveryDir.empty()) {
+            engine::recording_recovery::MidiJournalRecord rec;
+            rec.kind = engine::recording_recovery::MidiJournalRecord::Kind::NoteDrop;
+            rec.note.track = trackIndex;
+            rec.note.pass = held->second.pass;
+            rec.note.index = held->second.index;
+            pendingJournal.push_back(std::move(rec));
+        }
         const auto index = held->second.index;
         track.held.erase(held);
         auto &notes = track.capture.notes;
@@ -252,7 +316,10 @@ struct ProjectDocument::MidiRecording {
                     take.start = loop ? std::min(loopBeginTick, start) : start;
                 take.end = loop ? loopEndTick : capturedEnd;
             }
+            const bool firstSpan = !started;
             started = true;
+            if (firstSpan || wrapped)
+                queueSpanRecord();
             return;
         }
         const auto &event = packet.event;
@@ -284,6 +351,13 @@ struct ProjectDocument::MidiRecording {
                     continue;
                 auto &lane = track.capture.controllerPoints[{event.channel, static_cast<int>(address)}];
                 lane.push_back({lane.size() + 1, at - take.start, controlValue});
+                if (!recoveryDir.empty()) {
+                    hasDurableEvents = true;
+                    engine::recording_recovery::MidiJournalRecord rec;
+                    rec.kind = engine::recording_recovery::MidiJournalRecord::Kind::Controller;
+                    rec.cc = {i, track.completed.size(), event.channel, static_cast<int>(address), at - take.start, controlValue};
+                    pendingJournal.push_back(std::move(rec));
+                }
             } else if (event.type == engine::EventType::NoteOn) {
                 const auto pitch = packet.attack[static_cast<std::size_t>(track.layout)];
                 if (held != track.held.end() || pitch.key < 0)
@@ -294,9 +368,17 @@ struct ProjectDocument::MidiRecording {
                 track.capture.notes.push_back({at - take.start, 1, index + 1, pitch.key, std::max(1, velocity), 0, event.channel});
                 track.capture.notes.back().cents = pitch.cents;
                 take.notes.push_back({at, capturedEnd, pitch.key});
+                if (!recoveryDir.empty()) {
+                    hasDurableEvents = true;
+                    engine::recording_recovery::MidiJournalRecord rec;
+                    rec.kind = engine::recording_recovery::MidiJournalRecord::Kind::NoteOn;
+                    rec.note = {i, track.completed.size(), index, at - take.start, 1, pitch.key,
+                                std::max(1, velocity), 0, event.channel, pitch.cents};
+                    pendingJournal.push_back(std::move(rec));
+                }
             } else if (event.type == engine::EventType::NoteOff && held != track.held.end() && !monitored &&
                        packet.inputSample < firstStreamSample) {
-                dropNote(track, take, held);
+                dropNote(i, track, take, held);
             } else if (held != track.held.end()) {
                 auto &material = owner(track, held->second);
                 auto &note = material.notes[held->second.index];
@@ -307,6 +389,16 @@ struct ProjectDocument::MidiRecording {
                     if (held->second.pass == track.completed.size())
                         shown.end = shown.start + note.duration;
                     note.releaseVelocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
+                    if (!recoveryDir.empty()) {
+                        engine::recording_recovery::MidiJournalRecord rec;
+                        rec.kind = engine::recording_recovery::MidiJournalRecord::Kind::NoteOff;
+                        rec.note.track = i;
+                        rec.note.pass = held->second.pass;
+                        rec.note.index = held->second.index;
+                        rec.note.duration = note.duration;
+                        rec.note.releaseVelocity = note.releaseVelocity;
+                        pendingJournal.push_back(std::move(rec));
+                    }
                     track.held.erase(held);
                 } else if (event.type == engine::EventType::NoteExpression && event.dim <= static_cast<std::uint16_t>(ExpressionDim::Timbre)) {
                     const auto dimension = static_cast<ExpressionDim>(event.dim);
@@ -323,6 +415,12 @@ struct ProjectDocument::MidiRecording {
                     } else {
                         lane.push_back(point);
                     }
+                    if (!recoveryDir.empty()) {
+                        engine::recording_recovery::MidiJournalRecord rec;
+                        rec.kind = engine::recording_recovery::MidiJournalRecord::Kind::Expression;
+                        rec.expr = {i, held->second.pass, held->second.index, event.dim, point.time_ticks, point.value};
+                        pendingJournal.push_back(std::move(rec));
+                    }
                 }
             }
         }
@@ -337,6 +435,135 @@ struct ProjectDocument::MidiRecording {
             for (const auto &packet : std::span(packets).first(count))
                 ingest(packet);
         closeHeldNotes();
+        flushJournal();
+    }
+
+    static std::unique_ptr<MidiRecording> fromRecovered(const recording::RecoveredMidi &recovered) {
+        auto midi = std::make_unique<MidiRecording>();
+        midi->sampleRate = static_cast<double>(recovered.sampleRate);
+        midi->overdub = recovered.plan.overdub;
+        if (recovered.plan.loop) {
+            midi->loop = engine::AudioRecordingLoop{0, 1, 1};
+            midi->loopBeginTick = recovered.plan.loopBeginTick;
+            midi->loopEndTick = recovered.plan.loopEndTick;
+        }
+        midi->tracks.resize(recovered.plan.tracks.size());
+        midi->preview.resize(recovered.plan.tracks.size());
+        for (std::size_t i = 0; i < recovered.plan.tracks.size(); ++i) {
+            midi->preview[i].track = recovered.plan.tracks[i].trackId;
+            midi->tracks[i].quantizeGrid = {recovered.plan.tracks[i].quantizeGrid,
+                                            recovered.plan.tracks[i].quantizeAlternate};
+        }
+        midi->recoveryDir = recovered.directory;
+        midi->recoveryId = recovered.recordingId;
+        midi->recoveryProjectUuid = recovered.projectUuid;
+        midi->recoveryOwnership = recovered.ownership;
+        midi->ownsRecoveryDir = recovered.ownership != nullptr;
+        midi->recoveredTake = true;
+        midi->recoveredWithoutAudio = recovered.audioMissing;
+        midi->state = engine::MidiCaptureState::Complete;
+        using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
+        const auto heldKey = [](std::size_t p, std::size_t idx) noexcept -> std::uint64_t {
+            return (static_cast<std::uint64_t>(p) << 32) | static_cast<std::uint64_t>(idx);
+        };
+        for (const auto &rec : recovered.journal.records) {
+            switch (rec.kind) {
+            case Kind::Span:
+                midi->started = true;
+                midi->capturedStart = rec.span.capturedStart;
+                midi->capturedEnd = rec.span.capturedEnd;
+                for (std::size_t i = 0; i < midi->preview.size() && i < rec.span.starts.size(); ++i) {
+                    midi->preview[i].start = rec.span.starts[i];
+                    midi->preview[i].end = rec.span.ends[i];
+                }
+                break;
+            case Kind::Wrap:
+                for (std::size_t i = 0; i < midi->tracks.size(); ++i) {
+                    auto &track = midi->tracks[i];
+                    midi->quantizePass(track, midi->preview[i].start);
+                    track.completed.push_back(std::move(track.capture));
+                    track.capture = {};
+                    track.previewOffset = midi->preview[i].notes.size();
+                }
+                break;
+            case Kind::NoteOn:
+                if (rec.note.track < midi->tracks.size()) {
+                    auto &track = midi->tracks[rec.note.track];
+                    auto &take = midi->preview[rec.note.track];
+                    if (rec.note.pass == track.completed.size() && rec.note.index == track.capture.notes.size()) {
+                        track.held.emplace(heldKey(rec.note.pass, rec.note.index),
+                                           Track::Held{rec.note.index, false, rec.note.pass});
+                        track.capture.notes.push_back({rec.note.startTicks, 1, rec.note.index + 1, rec.note.key,
+                                                       rec.note.velocity, 0, rec.note.channel});
+                        track.capture.notes.back().cents = rec.note.cents;
+                        take.notes.push_back({take.start + rec.note.startTicks, midi->capturedEnd, rec.note.key});
+                    }
+                }
+                break;
+            case Kind::NoteOff:
+                if (rec.note.track < midi->tracks.size()) {
+                    auto &track = midi->tracks[rec.note.track];
+                    auto &take = midi->preview[rec.note.track];
+                    const auto it = track.held.find(heldKey(rec.note.pass, rec.note.index));
+                    if (it != track.held.end()) {
+                        auto &material = owner(track, it->second);
+                        auto &note = material.notes[it->second.index];
+                        auto &shown = take.notes[shownIndex(track, it->second)];
+                        note.duration = std::max<std::int64_t>(1, rec.note.duration);
+                        if (it->second.pass == track.completed.size())
+                            shown.end = shown.start + note.duration;
+                        note.releaseVelocity = rec.note.releaseVelocity;
+                        track.held.erase(it);
+                    }
+                }
+                break;
+            case Kind::NoteDrop:
+                if (rec.note.track < midi->tracks.size()) {
+                    auto &track = midi->tracks[rec.note.track];
+                    auto &take = midi->preview[rec.note.track];
+                    const auto it = track.held.find(heldKey(rec.note.pass, rec.note.index));
+                    if (it != track.held.end())
+                        midi->dropNote(rec.note.track, track, take, it);
+                }
+                break;
+            case Kind::Expression:
+                if (rec.expr.track < midi->tracks.size() &&
+                    rec.expr.dim <= static_cast<std::uint16_t>(ExpressionDim::Timbre)) {
+                    auto &track = midi->tracks[rec.expr.track];
+                    if (rec.expr.pass <= track.completed.size()) {
+                        auto &material = rec.expr.pass == track.completed.size() ? track.capture : track.completed[rec.expr.pass];
+                        if (rec.expr.index < material.notes.size()) {
+                            const auto noteId = material.notes[rec.expr.index].id;
+                            const auto dim = static_cast<ExpressionDim>(rec.expr.dim);
+                            auto &lane = material.expression[{noteId, dim}];
+                            ExpressionPoint point{};
+                            point.time_ticks = rec.expr.timeTicks;
+                            point.value = rec.expr.value;
+                            point.curve = static_cast<std::uint8_t>(Curve::Hold);
+                            if (!lane.empty() && point.time_ticks <= lane.back().time_ticks) {
+                                point.time_ticks = lane.back().time_ticks;
+                                lane.back() = point;
+                            } else {
+                                lane.push_back(point);
+                            }
+                        }
+                    }
+                }
+                break;
+            case Kind::Controller:
+                if (rec.cc.track < midi->tracks.size()) {
+                    auto &track = midi->tracks[rec.cc.track];
+                    if (rec.cc.pass <= track.completed.size()) {
+                        auto &material = rec.cc.pass == track.completed.size() ? track.capture : track.completed[rec.cc.pass];
+                        auto &lane = material.controllerPoints[{rec.cc.channel, rec.cc.controller}];
+                        lane.push_back({lane.size() + 1, rec.cc.timeTicks, rec.cc.value});
+                    }
+                }
+                break;
+            }
+        }
+        midi->closeHeldNotes();
+        return midi;
     }
 
     bool finished() const noexcept {
@@ -795,6 +1022,9 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
           return reader ? media::buildMediaTransients(*reader, mediaId, hash, stop) : std::vector<std::uint64_t>{};
       }) {
     store_->deferHistoryCompaction(true); // SC-171: compacted in tick(), between edits
+    store_->setTransportActiveCheck([this] {
+        return mailbox_.playing() || mailbox_.desiredPlaying() || recording_ || landing_;
+    });
     if (!store_->readOnly()) rackSettingsHead_ = rackFollowHead_ = rackOpenHead_ = History(*store_).head();
     sessionState_.followSelectedTrack([this](std::int64_t track) { session_.setSelectedTrack(track); });
     // Every refresh the submitter makes carries the session's overridden lanes (N26); the set is
@@ -816,6 +1046,10 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         return false;
     });
     ops_.prepareProjectRedo([this](std::string &reason) { return freezeStepAllowed(true, reason); });
+    ops_.prepareProjectHistoryJump(
+        [this](std::optional<std::int64_t> targetSeq, std::optional<std::int64_t> snapshotId, std::string &reason) {
+            return freezeHistoryJumpAllowed(targetSeq, snapshotId, reason);
+        });
     ops_.landHeldEdits([this](std::string &reason) {
         if (landHeldEdits()) return true;
         reason = error_;
@@ -955,6 +1189,7 @@ bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
 } // namespace
 
 ProjectDocument::~ProjectDocument() {
+    if (store_) store_->setTransportActiveCheck({});
     parameterOps_.setNativeAutomation({});
     stopTrackRender();
     endExport();
@@ -1029,6 +1264,10 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     HistoryReload out;
     if (refuseDuringExport()) {
         out.error = error_;
+        return out;
+    }
+    if (playbackHoldsFreeze()) {
+        out.error = kStopPlaybackFirst;
         return out;
     }
     if (!deviceStopped_.load(std::memory_order_acquire)) {
@@ -1143,7 +1382,9 @@ void ProjectDocument::OpenJob::prepare() {
         }
         if (!store) {
             store = defaults_ ? Store::createNewProject(path_, result, defaults_->quantize,
-                                                        defaults_->keepMonitoringLatency)
+                                                        defaults_->keepMonitoringLatency, defaults_->defaultTempo,
+                                                        defaults_->defaultTimeSigNumerator,
+                                                        defaults_->defaultTimeSigDenominator)
                               : Store::createNewProject(path_, result);
         }
     }
@@ -1234,8 +1475,10 @@ void ProjectDocument::OpenJob::advance() {
         if (doc.store_->readOnly() && major == kSchemaMajor) {
             if (!doc.warning_.empty())
                 doc.warning_ += ' ';
-            doc.warning_ += "This project's file is write-protected, so it opened read-only. "
-                            "Use Save As to keep your changes.";
+            doc.warning_ += !doc.store_->upgradeRefusal().empty()
+                                ? doc.store_->upgradeRefusal()
+                                : "This project's file is write-protected, so it opened read-only. "
+                                  "Use Save As to keep your changes.";
         }
         if (!templateProblem_.empty())
             error_ = "Could not use the default template: " + templateProblem_ +
@@ -2052,6 +2295,81 @@ bool ProjectDocument::freezeStepAllowed(bool redo, std::string &reason) const {
     }
     return false;
 }
+bool ProjectDocument::freezeHistoryJumpAllowed(std::optional<std::int64_t> targetSeq,
+                                               std::optional<std::int64_t> snapshotId, std::string &reason) const {
+    if (!playbackHoldsFreeze()) return true;
+    try {
+        auto &db = store_->db();
+        if (snapshotId) {
+            SQLite::Statement look(db, "SELECT op_seq FROM history_snapshots WHERE id = ?");
+            look.bind(1, *snapshotId);
+            if (!look.executeStep()) return true; // let History::revertToSnapshot report "no such snapshot"
+            if (plugin_editor_save::hasSnapshot(db, *snapshotId)) {
+                reason = kStopPlaybackFirst;
+                return false;
+            }
+            targetSeq = look.getColumn(0).isNull() ? std::nullopt : std::optional<std::int64_t>{look.getColumn(0).getInt64()};
+        }
+        if (!targetSeq) {
+            SQLite::Statement origin(db, "SELECT seq FROM ops WHERE op_type='history.root' ORDER BY seq ASC LIMIT 1");
+            if (origin.executeStep())
+                targetSeq = origin.getColumn(0).getInt64();
+        }
+        const auto here = History(*store_).head();
+        if (here == targetSeq) return true;
+        struct Ancestor {
+            std::int64_t seq;
+            std::int64_t txnId;
+            bool storedReload;
+        };
+        const auto collectChain = [&](std::optional<std::int64_t> start) {
+            std::vector<Ancestor> chain;
+            std::set<std::int64_t> seen;
+            SQLite::Statement q(db, "SELECT parent_seq, txn_id, op_type FROM ops WHERE seq=?");
+            auto cur = start;
+            while (cur && seen.insert(*cur).second) {
+                q.reset();
+                q.bind(1, *cur);
+                if (!q.executeStep()) break;
+                const auto parent = q.getColumn(0).isNull() ? std::nullopt : std::optional<std::int64_t>{q.getColumn(0).getInt64()};
+                const auto txnId = q.getColumn(1).getInt64();
+                const auto opType = q.getColumn(2).getString();
+                const bool stored = opType == "history.root" || opType == "history.restoreRedo";
+                chain.push_back({*cur, txnId, stored});
+                cur = parent;
+            }
+            return chain;
+        };
+        const auto hereChain = collectChain(here);
+        const auto targetChain = collectChain(targetSeq);
+        std::set<std::int64_t> hereSeqs, targetSeqs;
+        for (const auto &a : hereChain) hereSeqs.insert(a.seq);
+        for (const auto &a : targetChain) targetSeqs.insert(a.seq);
+        std::set<std::int64_t> crossedTxns;
+        for (const auto &a : hereChain) {
+            if (!targetSeqs.contains(a.seq)) {
+                if (a.storedReload) { reason = kStopPlaybackFirst; return false; }
+                crossedTxns.insert(a.txnId);
+            }
+        }
+        for (const auto &a : targetChain) {
+            if (!hereSeqs.contains(a.seq)) {
+                if (a.storedReload) { reason = kStopPlaybackFirst; return false; }
+                crossedTxns.insert(a.txnId);
+            }
+        }
+        for (const auto txnId : crossedTxns) {
+            if (stepChangesFreeze(db, txnId)) {
+                reason = kStopPlaybackFirst;
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception &error) {
+        reason = error.what();
+        return false;
+    }
+}
 bool ProjectDocument::beginExport() {
     if (refuseDuringExport()) return false;
     if (recording_ || landing_) {
@@ -2359,6 +2677,11 @@ void ProjectDocument::tick(std::int64_t milliseconds) {
     // turns Record off. A healthy capture returns nothing. With the device stopped, nothing moves the
     // callback on, so the take is settled as the driver's is.
     pollRecording(deviceStopped_.load(std::memory_order_acquire));
+    if (performedTempoActive_ && !mailbox_.playing() && !mailbox_.desiredPlaying()) {
+        phaseNudgeDirection_ = 0;
+        performedTempoActive_ = false;
+        (void)session_.setExternalTempo(*store_, std::nullopt);
+    }
     drainParameterEdits(1);
     finishNativeAutomation();
     feed_.publish(session_, realisedGeneration_);
@@ -4010,6 +4333,45 @@ bool ProjectDocument::setDeviceKey(const DevicePanelData& target,std::optional<s
     const auto result=ops_.commitPrepared(std::move(prepared),[](Store& store,PreparedDeviceKey& p,Actor actor){return commitDeviceKey(store,p,actor);});
     error_=result.error;if(!result.ok || !synchronise())return false;
     feed_.publish(session_,realisedGeneration_);return true;
+}
+bool ProjectDocument::setDeviceKeyGain(const DevicePanelData& target,double gainDb) {
+    if(!deviceTargetCurrent(target.id,target.runtime,target.instance)) {
+        error_="That device changed while adjusting its sidechain gain.";return false;
+    }
+    if(!std::isfinite(gainDb)) {error_="Sidechain gain must be finite.";return false;}
+    if(!synchronise())return false;
+    for(const auto& held:parameterOps_.pendingGestures())
+        if(held.deviceId==target.id){error_="Finish the device edit before changing its sidechain.";return false;}
+    const auto& routes=session_.model().routing;
+    const rows::Routing* active=nullptr;
+    for(const auto& route:routes)
+        if(route.enabled && route.kind=="sidechain" && route.dstKind=="device" && route.dstId==target.id) {
+            active=&route;break;
+        }
+    if(!active) {error_="Choose a sidechain input before adjusting its gain.";return false;}
+    const double clamped=std::clamp(gainDb,-24.0,24.0);
+    if(std::abs(active->gainDb-clamped)<1e-6) {error_.clear();return true;}
+    OpRequest req;
+    req.opType="routing.setGain";
+    req.payload={{"id",active->id},{"db",clamped}};
+    req.label="Sidechain Gain";
+    const auto result=ops_.submit(req);
+    error_=result.error;
+    if(!result.ok || !synchronise())return false;
+    feed_.publish(session_,realisedGeneration_);
+    return true;
+}
+bool ProjectDocument::setDeviceSidechainListen(const DevicePanelData& target,bool listen) {
+    if(!deviceTargetCurrent(target.id,target.runtime,target.instance)) {
+        error_="That device changed while toggling sidechain listen.";return false;
+    }
+    if(!synchronise())return false;
+    if(!session_.setDeviceSidechainListen(target.id,listen)) {
+        error_="Choose a sidechain input before monitoring its key.";return false;
+    }
+    error_.clear();
+    feed_.publish(session_,realisedGeneration_);
+    return true;
 }
 
 bool ProjectDocument::addMixFunction(mix::Function kind, std::int64_t track) {
@@ -5819,6 +6181,34 @@ RecordStates ProjectDocument::recordStates() const {
         out[t.id] = {session_.recordArmed(t), t.monitorMode == 1 ? Monitor::In : t.monitorMode == 2 ? Monitor::Auto : Monitor::Off};
     return out;
 }
+bool ProjectDocument::setPhaseNudge(int direction) {
+    const int dir = direction < 0 ? -1 : direction > 0 ? 1 : 0;
+    if (dir == 0) {
+        if (phaseNudgeDirection_ == 0)
+            return true;
+        phaseNudgeDirection_ = 0;
+        if (mailbox_.playing()) {
+            const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+            return session_.setExternalTempoAt(*store_, std::nullopt, tick);
+        }
+        if (performedTempoActive_) {
+            performedTempoActive_ = false;
+            return session_.setExternalTempo(*store_, std::nullopt);
+        }
+        return true;
+    }
+    if (exporting() || recording_ || landing_ || !mailbox_.playing())
+        return false;
+    const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+    const auto shown = view_.current();
+    const double baseBpm = (shown && shown->tempo) ? shown->tempo->bpmAt(tick) : 120.0;
+    const double nudged = std::clamp(baseBpm * (dir < 0 ? 0.96 : 1.04), 20.0, 999.0);
+    if (!session_.setExternalTempoAt(*store_, nudged, tick))
+        return false;
+    phaseNudgeDirection_ = dir;
+    performedTempoActive_ = true;
+    return true;
+}
 bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t inputs, bool playing,
                                      std::int64_t deviceLatencySamples, const std::string &recordFolder,
                                      audio::WavFormat format, bool overdub, bool edgeFades) {
@@ -5826,6 +6216,11 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (recording_ || landing_) {
         error_ = recording_ ? "Recording is already running." : "The last take is still being saved.";
         return false;
+    }
+    if (performedTempoActive_) {
+        phaseNudgeDirection_ = 0;
+        performedTempoActive_ = false;
+        (void)session_.setExternalTempo(*store_, std::nullopt);
     }
     recordEdgeFades_ = edgeFades;
     if (!recordingActivity_.tryAcquire()) {
@@ -5916,7 +6311,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         }
     }
     spec.workFolder = media::projectFolder(*store_);
-    if (!armed.audio.empty() && !recordFolder.empty()) {
+    if ((!armed.audio.empty() || recordingRecoveryEnabled_) && !recordFolder.empty()) {
         if (recordFolder.find('\0') != std::string::npos) {
             error_ = "Choose a valid recording folder in Settings.";
             return false;
@@ -5967,20 +6362,53 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
                                 keep ? std::optional<std::int64_t>{0} : std::nullopt});
     }
     std::string why;
-    if (!spec.targets.empty() && recordingRecoveryEnabled_) {
+    if ((!spec.targets.empty() || midi) && recordingRecoveryEnabled_) {
         const bool viewWasCurrent = view_.storeCurrent(*store_);
         if (!recording::configureRecovery(*store_, spec, why)) {
             error_ = "Recording recovery could not be prepared. " + why;
             return false;
         }
         if (viewWasCurrent) view_.acknowledgeAdvisoryWrite(*store_);
+        if (midi) {
+            engine::MidiRecoveryPlan mp;
+            mp.loop = midi->loop.has_value();
+            mp.overdub = midi->overdub;
+            mp.loopBeginTick = midi->loopBeginTick;
+            mp.loopEndTick = midi->loopEndTick;
+            mp.tracks.reserve(midi->tracks.size());
+            for (std::size_t i = 0; i < midi->tracks.size(); ++i)
+                mp.tracks.push_back({midi->preview[i].track, midi->tracks[i].quantizeGrid.grid,
+                                     midi->tracks[i].quantizeGrid.alternate});
+            spec.midi = std::move(mp);
+        }
     }
     if (!spec.targets.empty() && !session_.startRecording(spec, why)) {
         error_ = "Recording did not start: " + why;
         return false;
     }
     recordingAudio_ = !spec.targets.empty();
+    if (midi && recordingRecoveryEnabled_) {
+        if (recordingAudio_) {
+            midi->recoveryDir = session_.recording().recoveryDirectory();
+            midi->recoveryId = session_.recording().recoveryId();
+            midi->recoveryProjectUuid = spec.recoveryProjectUuid;
+            midi->ownsRecoveryDir = false;
+        } else {
+            try {
+                auto owned = engine::recording_recovery::beginMidiTake(spec, spec.workFolder, spec.recoveryProjectUuid);
+                midi->recoveryDir = std::move(owned.directory);
+                midi->recoveryId = std::move(owned.owned.plan.recordingId);
+                midi->recoveryProjectUuid = std::move(owned.owned.plan.projectUuid);
+                midi->recoveryOwnership = std::move(owned.owned.ownership);
+                midi->ownsRecoveryDir = true;
+            } catch (const std::exception &failure) {
+                error_ = std::string("Recording recovery could not be prepared. ") + failure.what();
+                return false;
+            }
+        }
+    }
     if (midi && !session_.startMidiInputCapture(armed.midi, why, midi->overdub)) {
+        midi->discardRecovery();
         if (recordingAudio_) {
             session_.recording().stop(true);
             cancelTake_ = true;
@@ -5995,8 +6423,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     if (!playing && !mailbox_.post(TransportMailbox::Command::Record, insertTick)) {
         if (recordingAudio_)
             session_.recording().stop(true);
-        if (midiRecording_)
+        if (midiRecording_) {
+            midiRecording_->discardRecovery();
             session_.midiInputCapture().stop();
+        }
         cancelTake_ = true;
         landing_ = true;
         error_ = "Transport command queue is full";
@@ -6064,7 +6494,7 @@ bool ProjectDocument::startTakeRecovery(const engine::recording_recovery::Launch
             StoreError opened{};
             auto snapshot = Store::open(project, opened, true);
             if (!snapshot)
-                return recording::RecoveryTake{recording::RecoveryStatus::Refused, {}, toString(opened)};
+                return recording::RecoveryTake{recording::RecoveryStatus::Refused, {}, toString(opened), {}};
             return recording::prepareInterrupted(*snapshot, take.directory.parent_path(), take.directory,
                                                  take.recordingId, stop);
         });
@@ -6095,7 +6525,10 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
         auto recovered = recoveryWork_->result.get();
         recoveryWork_.reset();
         if (recovered.status == recording::RecoveryStatus::Ready) {
-            audioTake_ = std::move(recovered.capture);
+            if (recovered.capture.hasAttachableAudio())
+                audioTake_ = std::move(recovered.capture);
+            if (recovered.midi)
+                midiRecording_ = MidiRecording::fromRecovered(*recovered.midi);
             landTake();
         } else {
             landing_ = false;
@@ -6285,8 +6718,8 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
         const auto &landing = edit.midiLandings[i];
         outcome.clips.push_back(landing.clip);
         keptInTakeLane = keptInTakeLane || landing.inTakeLane;
-        if (midi.loop)
-            continue; // Loop Rec-Q is part of the pass edit.
+        if (midi.loop || midi.recoveredTake)
+            continue; // Loop and recovered Rec-Q stay inside the single commit step.
         const auto &span = midi.preview[i];
         const auto grids = midi.tracks[i].quantizeGrid;
         if (grids.grid != 0 && !landing.noteIds.empty())
@@ -6320,6 +6753,9 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
     };
     TakeLanded outcome;
     try {
+        if (midi.recoveredTake && !midi.loop)
+            for (std::size_t i = 0; i < midi.tracks.size(); ++i)
+                midi.quantizePass(midi.tracks[i], midi.preview[i].start);
         RowIds rows(store_->db());
         const auto placement = midi.placements(rows, SnapshotReader(view_.current()));
         auto edit = midi.loop ? recording::prepareMidiLoopOverdub(*store_, placement.loopPasses, midi.sampleRate)
@@ -6327,6 +6763,7 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
         if (!edit.ok)
             return fail(edit.error);
         if (edit.requests.empty()) {
+            midi.discardRecovery();
             outcome.message = "No MIDI notes or controllers were recorded.";
             if (!audioProblem.empty())
                 outcome.message += " Audio recording ended: " + audioProblem + "." + audioLocation;
@@ -6334,9 +6771,19 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
                 outcome.message += " MIDI recording ended: " + problem + ".";
             return outcome;
         }
+        if (midi.ownsRecoveryDir && !midi.recoveryId.empty()) {
+            edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, midi.recoveryDir,
+                                    std::move(midi.recoveryOwnership), midi.recoveredTake);
+            midi.ownsRecoveryDir = false;
+        }
         outcome.clips.reserve(edit.midiLandings.size());
-        outcome.message = recordedTakeMessage(edit.midiLandings.size(), audioProblem,
-                                               midiRecordingFailure(midi.state), false, true, audioLocation);
+        outcome.message = midi.recoveredTake
+            ? std::string(midi.loop ? "Recovered the interrupted MIDI loop recording."
+                                    : "Recovered the interrupted MIDI recording.")
+            : recordedTakeMessage(edit.midiLandings.size(), audioProblem,
+                                  midiRecordingFailure(midi.state), false, true, audioLocation);
+        if (midi.recoveredWithoutAudio)
+            outcome.message += " None of its audio could be recovered.";
         const auto committed = ops_.commitPrepared(edit.requests, [&](Store &store, Actor actor) {
             return recording::commit(store, edit, actor);
         });
@@ -6471,6 +6918,8 @@ void ProjectDocument::landTake() {
     if (std::exchange(cancelTake_, false)) {
         dropoutNote_.clear();
         landing_ = false;
+        if (midi)
+            midi->discardRecovery();
         if (audio) {
             const auto kept = discardTake(*audio);
             if (!kept.empty())
@@ -6483,7 +6932,7 @@ void ProjectDocument::landTake() {
     auto midiProblem = midi ? midiRecordingFailure(midi->state) : std::string{};
     const bool hasAudio = audio && audio->hasAttachableAudio();
     const bool hasMidi = midi && midi->started;
-    if (hasMidi && midi->loop)
+    if (hasMidi && (midi->loop || midi->recoveredTake))
         for (std::size_t i = 0; i < midi->tracks.size(); ++i)
             midi->quantizePass(midi->tracks[i], midi->preview[i].start);
     if (hasAudio && audio->loopSpec()) {
@@ -6632,6 +7081,8 @@ void ProjectDocument::landTake() {
         landed_ = commitMidiTake(*midi, audioProblem, audioLocation);
         return;
     }
+    if (midi)
+        midi->discardRecovery();
     const auto reason = !audioProblem.empty() ? audioProblem : !midiProblem.empty() ? midiProblem : "nothing was recorded";
     landed_ = TakeLanded{false, {}, (retainAudio ? "Recording stopped because " : "The take was not kept: ") +
                                   reason + "." + audioLocation, false};

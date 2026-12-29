@@ -513,6 +513,8 @@ std::unique_ptr<NativePdDevice> makeNativePdDevice(std::string_view patchText, i
         if (sameCanvas(patchText, canonical::oneShot)) return createOneShot(patchText);
     } else if (inChannels == 4) {
         if (sameCanvas(patchText, canonical::compressor)) return create<dsp::LiveCompressor>(patchText, 4);
+        if (sameCanvas(patchText, canonical::liveGate)) return create<dsp::LiveGate>(patchText, 4);
+        if (sameCanvas(patchText, canonical::glueCompressor)) return create<dsp::GlueCompressor>(patchText, 4);
         if (sameCanvas(patchText, canonical::autoFilter)) return create<dsp::AutoFilter>(patchText, 4);
         if (sameCanvas(patchText, canonical::multibandDynamics))
             return create<dsp::MultibandDynamics>(patchText, 4);
@@ -523,8 +525,6 @@ std::unique_ptr<NativePdDevice> makeNativePdDevice(std::string_view patchText, i
         if (sameCanvas(patchText, canonical::chorusEnsemble)) return create<dsp::ChorusEnsemble>(patchText, 2);
         if (sameCanvas(patchText, canonical::colorCab)) return create<ColorCabStereo>(patchText, 2);
         if (sameCanvas(patchText, canonical::liveLimiter)) return create<dsp::LiveLimiter>(patchText, 2);
-        if (sameCanvas(patchText, canonical::liveGate)) return create<dsp::LiveGate>(patchText, 2);
-        if (sameCanvas(patchText, canonical::glueCompressor)) return create<dsp::GlueCompressor>(patchText, 2);
         if (sameCanvas(patchText, canonical::hybridReverb)) return create<HybridReverbStereo>(patchText, 2);
         if (sameCanvas(patchText, canonical::delay)) return create<dsp::LiveDelay>(patchText, 2);
         if (sameCanvas(patchText, canonical::eqEight)) return create<dsp::EqEight>(patchText, 2);

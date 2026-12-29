@@ -10,6 +10,7 @@
 #include "ui_value_entry.hpp"
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/midi_tracks.hpp"
+#include "adi/ui/playback_problems.hpp"
 #include "adi/panel_axes.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/row_ids.hpp"
@@ -27,6 +28,9 @@ namespace adi::ui {
 namespace {
 constexpr int kLoadIssueHeight = 48;
 constexpr const char *kPluginUnavailable = "Plug-in unavailable";
+juce::String loadIssueText(const std::string &reason) {
+    return missingFromPluginScan(reason) ? juce::String(kRescanPlugin) : juce::String(reason);
+}
 constexpr const char *kPlaybackProblemDescription =
     "This device has a playback problem. See Playback Problems in the Status Bar.";
 bool isColorCab(const DevicePanelData &data) noexcept {
@@ -808,6 +812,7 @@ struct DevicePanelView::EqPreview {
         std::uint64_t instance;
         NodeAxis axis;
         juce::Point<float> start;
+        juce::Point<float> lastPoint;
         juce::Rectangle<float> graph;
         juce::Point<float> origin, current; // Hz and dB, respectively
         std::optional<engine::ParameterPair> pair;
@@ -1191,7 +1196,7 @@ bool DevicePanelView::pressEqGraph(juce::Point<float> point) {
         const auto mapped = device::mixEqNodeValue(band, axis, axis == NodeAxis::Frequency ? origin.x : origin.y);
         if (!mapped || !editFunctionParameter(mapped->id, engine::ParamEventKind::Begin, mapped->value.normalized) ||
             !safe || !editingBegan_) return false;
-        eqPreview_->edit.emplace(EqPreview::Edit{band, presentedInstance(), axis, point, graph, origin, origin, {}});
+        eqPreview_->edit.emplace(EqPreview::Edit{band, presentedInstance(), axis, point, point, graph, origin, origin, {}});
         repaint(graph.toNearestInt());
         return true;
     };
@@ -1224,7 +1229,7 @@ bool DevicePanelView::pressEqGraph(juce::Point<float> point) {
     engine::ParameterPair pair{{{frequency->id, frequency->value.normalized}, {gain->id, gain->value.normalized}}};
     const auto instance = presentedInstance();
     if (!parameterPairGesture(pair, engine::ParameterPairEvent::Begin) || !safe) return false;
-    eqPreview_->edit.emplace(EqPreview::Edit{bandIndex, instance, NodeAxis::Frequency, point, graph, origin, origin, std::move(pair)});
+    eqPreview_->edit.emplace(EqPreview::Edit{bandIndex, instance, NodeAxis::Frequency, point, point, graph, origin, origin, std::move(pair)});
     return true;
 }
 bool DevicePanelView::dragEqHandle(juce::Point<float> point) {
@@ -1259,6 +1264,7 @@ bool DevicePanelView::dragEqHandle(juce::Point<float> point) {
         finishEqEdit(true);
         return false;
     }
+    eqPreview_->edit->lastPoint = point;
     eqPreview_->edit->current = {frequency, gain};
     eqPreview_->edit->pair = std::move(pair);
     repaint(e.graph.toNearestInt());
@@ -1451,6 +1457,7 @@ struct DevicePanelView::HostedXY final : juce::Component {
         DevicePanelData target;
         std::shared_ptr<const gesture::OwnerToken> owner;
         engine::ParameterPair pair;
+        juce::Point<float> lastPosition{};
     };
     std::shared_ptr<Drag> drag;
 
@@ -1470,8 +1477,8 @@ struct DevicePanelView::HostedXY final : juce::Component {
     }
     void choose(std::size_t);
     void sync(const DevicePanelData&);
-    void layout(int top, bool folded) {
-        auto area = juce::Rectangle<int>{6, top, width - 6, std::max(0, view.getHeight() - top - 5)};
+    void layout(int left, int top, bool folded) {
+        auto area = juce::Rectangle<int>{left, top, width - 6, std::max(0, view.getHeight() - top - 5)};
         const bool show = !folded && area.getHeight() >= 42;
         for (auto i : {1u, 0u}) {
             selectors[i].setVisible(show);
@@ -1520,6 +1527,7 @@ struct DevicePanelView::HostedXY final : juce::Component {
             v = std::clamp(v, 0., 1.);
             return count > 1 ? std::round(v * (count - 1)) / (count - 1) : v;
         };
+        edit->lastPosition = event.position;
         edit->pair[0].second = quantize((event.position.x - bounds.getX()) / bounds.getWidth(), steps[0]);
         edit->pair[1].second = quantize((bounds.getBottom() - event.position.y) / bounds.getHeight(), steps[1]);
         repaint();
@@ -1527,7 +1535,13 @@ struct DevicePanelView::HostedXY final : juce::Component {
         if (!view.strip.editPairExpected(edit->target, edit->pair, Event::Value, edit->owner) && safe)
             finish(true);
     }
-    void mouseUp(const juce::MouseEvent&) override { finish(false); }
+    void mouseUp(const juce::MouseEvent& event) override {
+        const auto edit = drag;
+        if (!edit) return;
+        const auto safe = SafePointer<HostedXY>(this);
+        if (event.position != edit->lastPosition) mouseDrag(event);
+        if (safe && drag == edit) finish(false);
+    }
     void visibilityChanged() override { if (!isShowing()) finish(true); }
     void finish(bool cancel) {
         const auto edit = std::move(drag);
@@ -2291,18 +2305,33 @@ void DevicePanelView::updateTitleTooltip() {
         hint += "\nTo retry, reopen this project using File > Open Project.";
     }
     if (!d.loadIssue.empty())
-        hint += "\n" + juce::String(kPluginUnavailable) + ": " + juce::String(d.loadIssue);
+        hint += "\n" + juce::String(kPluginUnavailable) + ": " + loadIssueText(d.loadIssue);
     if (playbackProblemPresented_)
         hint += "\n" + juce::String(kPlaybackProblemDescription);
     if (title.getTooltip() != hint) title.setTooltip(hint);
 }
+namespace {
+struct KeyParamIds {
+    std::string_view sidechain, gain, mix, listen, autoMakeup;
+};
+std::optional<KeyParamIds> keyParamIdsFor(std::string_view uid) noexcept {
+    if (uid == "org.adidaw.builtin.compressor")
+        return KeyParamIds{"12", "13", "14", "15", "9"};
+    if (uid == "org.adidaw.builtin.glue-compressor" || uid == "org.adidaw.builtin.gate")
+        return KeyParamIds{"9", "10", "11", "12", {}};
+    return std::nullopt;
+}
+} // namespace
 void DevicePanelView::present(const DevicePanelData &d) {
     if (!presentParameterPages(d)) return;
     presentFunctionSelection(d);
     updateEqPreview(d);
     const bool bypassChanged = data != nullptr && data->enabledNow() != d.enabledNow();
     data = &d;
+    const bool hadKey = static_cast<bool>(keySource_);
+    const bool hadExternalKey = static_cast<bool>(keyGain_);
     presentCompressorKey(d);
+    const bool layoutKey = hadKey != static_cast<bool>(keySource_) || hadExternalKey != static_cast<bool>(keyGain_);
     const bool showXY = !mixCard_ && d.available && d.plugin && d.axes.has_value();
     const bool layoutXY = showXY != static_cast<bool>(hostedXY_);
     if (showXY) {
@@ -2312,7 +2341,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
         hostedXY_->finish(true);
         hostedXY_.reset();
     }
-    if (layoutXY) resized();
+    if (layoutXY || layoutKey) resized();
     if (d.rack && !mixCard_) {
         if (!rack_) {
             rack_ = std::make_unique<RackView>(*this);
@@ -2442,8 +2471,10 @@ void DevicePanelView::present(const DevicePanelData &d) {
                 });
                 const bool randomWave = d.format == "internal" && d.uid == "org.adidaw.builtin.delay" &&
                                         r.id == "22" && std::round(builtin_card::value(d, "21") * 6) >= 5;
-                const bool external = keySource_ && builtin_card::value(d, "12") >= .5;
-                const bool inactive = keySource_ && (external ? r.id == "9" : r.id == "13" || r.id == "14");
+                const auto keyParams = keySource_ ? keyParamIdsFor(d.uid) : std::nullopt;
+                const bool external = keyParams && builtin_card::value(d, keyParams->sidechain) >= .5;
+                const bool inactive = keyParams && (external ? (!keyParams->autoMakeup.empty() && r.id == keyParams->autoMakeup)
+                                                             : (r.id == keyParams->gain || r.id == keyParams->mix));
                 c->setEnabled(!r.missing && declared != d.declarations().end() && declared->modifiable &&
                               !randomWave && !inactive);
                 if (nativeFunction() && !r.missing && declared != d.declarations().end() && !declared->modifiable)
@@ -2462,12 +2493,14 @@ void DevicePanelView::present(const DevicePanelData &d) {
 }
 namespace {
 constexpr int keyMenuHeight = 41;
-juce::Rectangle<int> keyControlBounds(const std::string &id, int height) {
+juce::Rectangle<int> keyControlBounds(std::string_view uid, const std::string &id, int height) {
+    const auto p = keyParamIdsFor(uid);
+    if (!p) return {};
     constexpr int h = ParameterControl::kHeight, w = ParameterControl::kWidth;
-    if (height >= h + keyMenuHeight && (id == "12" || id == "15"))
-        return {id == "12" ? 0 : w, 0, w - 4, h};
-    if (height >= 2 * h + keyMenuHeight && (id == "13" || id == "14"))
-        return {id == "13" ? 0 : w, h + keyMenuHeight, w - 4, h};
+    if (height >= h + keyMenuHeight && (id == p->sidechain || id == p->listen))
+        return {id == p->sidechain ? 0 : w, 0, w - 4, h};
+    if (height >= 2 * h + keyMenuHeight && (id == p->gain || id == p->mix))
+        return {id == p->gain ? 0 : w, h + keyMenuHeight, w - 4, h};
     return {};
 }
 } // namespace
@@ -2484,7 +2517,7 @@ int DevicePanelView::widthFor(int height) const noexcept {
                      (!functionBands_.empty() || !functionSections_.empty()) ? kPageHeight : 0);
     const int rows = std::max(1, (height - top - 2) / ParameterControl::kHeight);
     const auto count = static_cast<std::size_t>(std::count_if(controls.begin(), controls.end(), [&](const auto &c) {
-        return (!keySource_ || keyControlBounds(c->parameter, height - top).isEmpty()) && parameterShown(c->parameter);
+        return (!keySource_ || keyControlBounds(data ? data->uid : std::string_view{}, c->parameter, height - top).isEmpty()) && parameterShown(c->parameter);
     }));
     const int columns = static_cast<int>((count + static_cast<std::size_t>(rows) - 1) /
                                          static_cast<std::size_t>(rows));
@@ -2627,13 +2660,36 @@ void DevicePanelView::resized() {
     const int keySpace = keySource_ ? keyWidth : 0;
     const bool switchAbove = keySource_ && getHeight() - top >= ParameterControl::kHeight + keyMenuHeight;
     if (keySource_) {
-        const int y = top + (switchAbove ? ParameterControl::kHeight : 0);
         keySource_->setVisible(!isFolded);
         keyTap_->setVisible(!isFolded);
-        keySource_->setBounds(6, y, keyWidth - 4, 18);
-        keyTap_->setBounds(6, y + 20, keyWidth - 4, 18);
+        if (keyGain_) {
+            keySource_->setBounds(6, top + 2, keyWidth - 4, 18);
+            keyTap_->setBounds(6, top + 22, keyWidth - 4, 18);
+            const int lowerY = top + 44;
+            const int lowerH = std::max(0, getHeight() - lowerY - 2);
+            const int knobW = ParameterControl::kWidth - 4;
+            const bool showLower = !isFolded && lowerH >= 24;
+            keyGain_->setVisible(showLower);
+            keyGainName_->setVisible(showLower && lowerH >= 48);
+            keyGainValue_->setVisible(showLower && lowerH >= 36);
+            keyListen_->setVisible(showLower);
+            if (showLower) {
+                const int boxH = std::min(ParameterControl::kHeight, lowerH);
+                const int nameH = lowerH >= 48 ? 14 : 0;
+                const int valH = lowerH >= 36 ? 14 : 0;
+                keyGainName_->setBounds(6, lowerY, knobW, nameH);
+                keyGain_->setBounds(6, lowerY + nameH, knobW, std::max(16, boxH - nameH - valH));
+                keyGainValue_->setBounds(6, lowerY + boxH - valH, knobW, valH);
+                const int btnY = lowerY + std::max(0, (boxH - 22) / 2);
+                keyListen_->setBounds(6 + ParameterControl::kWidth, btnY, knobW, 22);
+            }
+        } else {
+            const int y = top + (switchAbove ? ParameterControl::kHeight : 0);
+            keySource_->setBounds(6, y, keyWidth - 4, 18);
+            keyTap_->setBounds(6, y + 20, keyWidth - 4, 18);
+        }
     }
-    if (hostedXY_) hostedXY_->layout(top, isFolded);
+    if (hostedXY_) hostedXY_->layout(6 + keySpace, top, isFolded);
     const int rows = std::max(1, (getHeight() - top - 2) / ParameterControl::kHeight);
     int visible = 0;
     for (auto &control : controls) {
@@ -2641,7 +2697,7 @@ void DevicePanelView::resized() {
         control->setVisible(shown);
         if (!shown) continue;
         if (keySource_) {
-            const auto bounds = keyControlBounds(control->parameter, getHeight() - top);
+            const auto bounds = keyControlBounds(data ? data->uid : std::string_view{}, control->parameter, getHeight() - top);
             if (!bounds.isEmpty()) {
                 control->setBounds(bounds.translated(6, top));
                 continue;
@@ -2730,7 +2786,7 @@ void DevicePanelView::paint(juce::Graphics &g) {
                    juce::Justification::centredLeft);
         g.setColour(look::text);
         g.setFont(look::font(11.5f));
-        g.drawFittedText(juce::String(data->loadIssue), 8, statusTop + 18, getWidth() - 16, 24,
+        g.drawFittedText(loadIssueText(data->loadIssue), 8, statusTop + 18, getWidth() - 16, 24,
                          juce::Justification::topLeft, 2);
     } else if (data && !parameterPageUnavailableReason().empty()) {
         g.setColour(look::text);
@@ -2897,10 +2953,15 @@ void DevicePanelView::mouseExit(const juce::MouseEvent &) {
 void DevicePanelView::mouseUp(const juce::MouseEvent &event) {
     if (event.eventComponent == &enabled) return;
     const SafePointer<DevicePanelView> safe(this);
-    endBuiltinGraph();
+    releaseBuiltinGraph(event.position);
     if (!safe) return;
     if (std::exchange(selectOnRelease_, false) && !startedDeviceDrag_ && !pressMoved_ && !movedPastSlop(event))
         strip.selectTitle(*this, false);
+    if (!safe) return;
+    if (eqPreview_ && eqPreview_->edit && event.position != eqPreview_->edit->lastPoint) {
+        dragEqHandle(event.position);
+        if (!safe) return;
+    }
     releaseEqHandle();
 }
 void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
@@ -3147,10 +3208,40 @@ const char *keyTapName(const std::string &tap) {
 }
 } // namespace
 
+namespace {
+juce::String formatKeyGainDb(double db) {
+    char buf[32];
+    const double rounded = std::abs(db) < 0.05 ? 0.0 : db;
+    std::snprintf(buf, sizeof(buf), "%+.1f dB", rounded);
+    return juce::String(buf);
+}
+} // namespace
+
+void DevicePanelView::commitExternalKeyGain() {
+    if (!keyGain_ || !data || !validTarget() || !strip.setKeyGain) return;
+    const auto expected = *data;
+    const double db = std::clamp(keyGain_->getValue(), -24.0, 24.0);
+    if (!strip.setKeyGain(expected, db) && data) {
+        const auto active = std::find_if(data->keyRoutes.begin(), data->keyRoutes.end(), [](const auto &r) {
+            return r.enabled && r.sourceKind == "track";
+        });
+        const double revertDb = active != data->keyRoutes.end() ? active->gainDb : 0.0;
+        const juce::ScopedValueSetter<bool> guard(keyGainSyncing_, true);
+        keyGain_->setValue(revertDb, juce::dontSendNotification);
+        if (keyGainValue_) keyGainValue_->setText(formatKeyGainDb(revertDb), juce::dontSendNotification);
+    }
+}
+
 void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
-    if (mixCard_ || !d.available || d.format != "internal" || d.uid != "org.adidaw.builtin.compressor") {
+    const auto keyParams = d.available && d.format == "internal" ? keyParamIdsFor(d.uid) : std::nullopt;
+    const bool externalKey = !mixCard_ && d.available && d.plugin && d.sidechainChannels > 0;
+    if (mixCard_ || (!keyParams && !externalKey)) {
         keySource_.reset();
         keyTap_.reset();
+        keyGain_.reset();
+        keyGainName_.reset();
+        keyGainValue_.reset();
+        keyListen_.reset();
         return;
     }
     if (!keySource_) {
@@ -3175,17 +3266,94 @@ void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
         keySource_ = make(KeyMenu::Source, "Sidechain Input");
         keyTap_ = make(KeyMenu::Tap, "Sidechain Tap");
     }
+    if (externalKey && !keyGain_) {
+        keyGain_ = std::make_unique<ValueSlider>();
+        keyGain_->setTitle("S/C Gain");
+        keyGain_->setTooltip("Sidechain key input gain (dB)");
+        keyGain_->setSliderStyle(juce::Slider::RotaryVerticalDrag);
+        keyGain_->setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        keyGain_->setRange(-24.0, 24.0, 0.1);
+        keyGain_->enableValueEdits(0.0, 0.1);
+        keyGain_->applyInputSettings(strip.root.commandSettings());
+        keyGain_->onDragStart = [this] { keyGainDragging_ = true; };
+        keyGain_->onValueChange = [this] {
+            if (keyGainValue_)
+                keyGainValue_->setText(formatKeyGainDb(keyGain_->getValue()), juce::dontSendNotification);
+            if (!keyGainSyncing_ && !keyGainDragging_)
+                commitExternalKeyGain();
+        };
+        keyGain_->onDragEnd = [this] {
+            keyGainDragging_ = false;
+            if (!keyGainSyncing_)
+                commitExternalKeyGain();
+        };
+        addChildComponent(*keyGain_);
+
+        keyGainName_ = std::make_unique<juce::Label>();
+        keyGainName_->setText("S/C Gain", juce::dontSendNotification);
+        keyGainName_->setFont(look::font(11.f));
+        keyGainName_->setJustificationType(juce::Justification::centred);
+        keyGainName_->setInterceptsMouseClicks(false, false);
+        addChildComponent(*keyGainName_);
+
+        keyGainValue_ = std::make_unique<juce::Label>();
+        keyGainValue_->setFont(look::font(11.f));
+        keyGainValue_->setJustificationType(juce::Justification::centred);
+        keyGainValue_->setInterceptsMouseClicks(false, false);
+        addChildComponent(*keyGainValue_);
+
+        keyListen_ = std::make_unique<juce::TextButton>("Listen");
+        keyListen_->setTitle("S/C Listen");
+        keyListen_->setTooltip("Monitor the external sidechain key signal");
+        keyListen_->getProperties().set("live.small", true);
+        keyListen_->setColour(juce::TextButton::buttonColourId, look::button);
+        keyListen_->setColour(juce::TextButton::buttonOnColourId, look::accent);
+        keyListen_->onClick = [this] {
+            if (!data || !validTarget() || !strip.setKeyListen) return;
+            const auto expected = *data;
+            const bool want = !keyListen_->getToggleState();
+            if (strip.setKeyListen(expected, want))
+                keyListen_->setToggleState(want, juce::dontSendNotification);
+        };
+        addChildComponent(*keyListen_);
+    } else if (!externalKey && keyGain_) {
+        keyGain_.reset();
+        keyGainName_.reset();
+        keyGainValue_.reset();
+        keyListen_.reset();
+    }
     const auto choices = strip.keyChoices ? strip.keyChoices(d) : std::vector<DeviceKeyChoice>{};
     const auto selected = std::find_if(choices.begin(), choices.end(), [](const auto &c) {
         return c.current && c.source;
     });
-    const bool connected = selected != choices.end();
-    const bool active = builtin_card::value(d, "12") >= .5 && strip.setKey && !choices.empty();
-    keySource_->setButtonText(connected ? juce::String::fromUTF8(selected->name.c_str()) : juce::String("Audio From"));
+    const auto routeIt = std::find_if(d.keyRoutes.begin(), d.keyRoutes.end(), [](const auto &r) {
+        return r.enabled && r.sourceKind == "track";
+    });
+    const bool connected = selected != choices.end() || (externalKey && routeIt != d.keyRoutes.end());
+    const bool active = externalKey
+                            ? (strip.setKey && !choices.empty())
+                            : (builtin_card::value(d, keyParams->sidechain) >= .5 && strip.setKey && !choices.empty());
+    const std::string sourceLabel = selected != choices.end() ? selected->name
+                                  : routeIt != d.keyRoutes.end() ? routeIt->name : std::string{};
+    const std::string tapLabel = selected != choices.end() ? selected->tap
+                               : routeIt != d.keyRoutes.end() ? routeIt->tap : std::string{"post_mixer"};
+    keySource_->setButtonText(connected && !sourceLabel.empty() ? juce::String::fromUTF8(sourceLabel.c_str())
+                                                                : juce::String("Audio From"));
     keySource_->setTooltip(keySource_->getButtonText());
     keySource_->setEnabled(active);
-    keyTap_->setButtonText(connected ? keyTapName(selected->tap) : "Post Mixer");
+    keyTap_->setButtonText(connected ? keyTapName(tapLabel) : "Post Mixer");
     keyTap_->setEnabled(active && connected);
+    if (keyGain_) {
+        const double gainDb = connected && routeIt != d.keyRoutes.end() ? std::clamp(routeIt->gainDb, -24.0, 24.0) : 0.0;
+        if (!keyGainDragging_) {
+            const juce::ScopedValueSetter<bool> guard(keyGainSyncing_, true);
+            keyGain_->setValue(gainDb, juce::dontSendNotification);
+            keyGainValue_->setText(formatKeyGainDb(gainDb), juce::dontSendNotification);
+        }
+        keyGain_->setEnabled(connected && static_cast<bool>(strip.setKeyGain));
+        keyListen_->setToggleState(connected && d.sidechainListen, juce::dontSendNotification);
+        keyListen_->setEnabled(connected && static_cast<bool>(strip.setKeyListen));
+    }
 }
 
 juce::PopupMenu DevicePanelView::sidechainMenu(KeyMenu kind) {
@@ -3328,7 +3496,7 @@ juce::PopupMenu DevicePanelView::commands() {
                     // The preset takes a mapped knob's turn that has not rested yet.
                     if (!safe->strip.root.settleHeldEdits() || !safe) return;
                     if (auto save = safe->strip.saveChainPreset) save(expected, *found);
-                } else if (current.colors && found->color == chain.color) {
+                } else if (current.colors && found->color == chain.color && found->color.value_or(-1) != color) {
                     safe->strip.action("chain.setColor", {{"id", chain.id}, {"color", color < 0 ? Payload(nullptr) : Payload(color)}});
                 }
             };

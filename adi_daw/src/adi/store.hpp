@@ -18,6 +18,8 @@
 #include "adi/blob.hpp"
 #include "adi/media/publish_file.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -53,10 +55,19 @@ namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationP
 inline constexpr std::int32_t kApplicationId = 1094994225;
 inline constexpr char kExportEditRefusal[] = "Wait for the export to finish before changing the project.";
 inline constexpr int kSchemaMajor = 1;
-inline constexpr int kSchemaMinor = 24;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278)
+inline constexpr int kSchemaMinor = 28;   // 1.1: ADR-0136; 1.2: remarks (ADR-0131); 1.3: history snapshots (ADR-0128); 1.4: routes, agent requests (ADR-0146); 1.5: the plug-in panel (ADR-0154); 1.6: op clients and clocks (ADR-0161); 1.7: group summing (ADR-0174); 1.8: tuning systems (ADR-0178); 1.9: 44.1 kHz project default (ADR-0203 d18); 1.10: marker notes/prompts (N25); 1.11: split stereo pan (N12); 1.13: retained musical Warp fade domains; 1.14: track recording options; 1.15: return send taps (ADR-0203 d3); 1.16: local clip properties (N33); 1.18: whole-group freeze scope; 1.19: undo checkpoint (ADR-0203 d13); 1.20: content-addressed checkpoint rows (HI-02); 1.21: stored history baselines (HI-02); 1.22: device key taps (DEV-05/MX-24); 1.23: individual send taps (ADR-0245 d10); 1.24: the fade system's stored part: clip volume, Auto Fades, authored fade shapes (ADR-0272, ADR-0278); 1.25: Session View's data: scenes, clip slots, launch settings (TM-SV-02, ADR-0318 d12); 1.28: the MPE zone sent to a hardware MIDI output, optional keys of its channel_map (SC-406, ADR-0309 d6). 1.26 and 1.27 stay empty (ADR-0318 d12)
 inline constexpr int kUserVersion = kSchemaMajor * 1000 + kSchemaMinor;
-inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02, staged: the next minor after the fades (ADR-0278); switched on when its seat lands it
-inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406, staged on the existing MIDI output row
+inline constexpr int kSessionSchemaUserVersion = 1025; // TM-SV-02: the first format that stores Session View (ADR-0278, ADR-0318 d12)
+inline constexpr int kMidiMpeSchemaUserVersion = 1028; // SC-406: the first format whose MIDI output row may hold an MPE zone (ADR-0309 d6)
+// ADR-0318 d12: numbers no format uses. A step is never written for them and
+// no file carries them. tools/validate_schema.py has the same list as
+// EMPTY_MINORS; adi_migrate_tests and check 9h compare the two.
+inline constexpr std::array<int, 6> kEmptySchemaMinors{26, 27, 29, 32, 40, 49};
+[[nodiscard]] constexpr bool emptySchemaMinor(int minor) noexcept {
+    for (const int empty : kEmptySchemaMinors)
+        if (empty == minor) return true;
+    return false;
+}
 inline constexpr int kClipBeatOriginSchemaUserVersion = 1030; // SC-210, staged
 inline constexpr int kTrackRoutingSchemaUserVersion = 1031; // SC-277, staged
 inline constexpr int kScaleModeSchemaUserVersion = 1039; // SC-362, staged
@@ -76,7 +87,7 @@ inline constexpr int kMidiTrackOutputSchemaUserVersion = 1047; // SC-277, staged
 inline constexpr int kDeviceMpeZoneSchemaUserVersion = 1048; // SC-406, staged
 inline constexpr int kRackAutoSelectSchemaUserVersion = 1050; // SC-305, staged
 inline constexpr int kCustomControllerLayoutSchemaUserVersion = 1051; // SC-242, staged
-// Playback understands staged Session and routing tables when a test installs their DDL.
+// Playback understands staged tables of later minors when a test installs their DDL.
 inline constexpr int kPlaybackSchemaUserVersion =
     kUserVersion < kGrooveSchemaUserVersion ? kGrooveSchemaUserVersion : kUserVersion;
 inline constexpr int kFadeSchemaUserVersion = 1024; // the first format that stores the fade system (ADR-0272, ADR-0278); its marker triggers leave min_reader at 0
@@ -198,7 +209,8 @@ public:
     /// Capture the caller's app recording defaults for the four initial
     /// tracks in the history root. Invalid choices create no file.
     static std::unique_ptr<Store> createNewProject(const std::filesystem::path&, StoreError&,
-        std::string_view recordQuantize, bool keepMonitoringLatency);
+        std::string_view recordQuantize, bool keepMonitoringLatency,
+        double defaultTempo = 120.0, int defaultTimeSigNumerator = 4, int defaultTimeSigDenominator = 4);
 
     /// Schema-only creation for converters and low-level fixtures that supply
     /// their own project rows. Application New commands use create().
@@ -207,6 +219,9 @@ public:
     /// have run, before they commit, so a test can prove a failed create
     /// rolls back and leaves no file behind. One-shot; tests only.
     static void failNextCreateBeforeCommitForTest() noexcept;
+    /// Test seam: how the volume treats the safety copies this thread's opens
+    /// publish. Default hooks use the real volume again. Tests only.
+    static void setSafetyCopyVolumeForTest(const media::PublishHooks&);
 
     /// Open an existing project. Verifies `application_id` before trusting any
     /// table, and downgrades to read-only if the file's major schema is newer
@@ -218,7 +233,9 @@ public:
     /// last (ADR-0144, SPEC §11). If that fails the file is unchanged, `err` is
     /// `MigrationFailed` and nothing is returned. Opened read-only, the file is
     /// never written: each table it lacks is stood in for by an empty TEMP
-    /// table on this connection, so every reader sees "no rows".
+    /// table on this connection, so every reader sees "no rows". The same
+    /// read-only state is returned when the disk has no room for the safety copy
+    /// or the upgrade; `upgradeRefusal()` then says so.
     static std::unique_ptr<Store> open(const std::filesystem::path&, StoreError&,
                                        bool readOnly = false);
     /// The headless changeset writer must be the only holder of this project.
@@ -305,6 +322,19 @@ public:
     [[nodiscard]] bool historyCompactionDeferred() const noexcept { return deferHistoryCompaction_; }
     [[nodiscard]] bool historyCompactionDue() const noexcept { return historyCompactionDue_; }
     void setHistoryCompactionDue(bool due) noexcept { historyCompactionDue_ = due; }
+    /// SC-170: while playback or recording is active, whole-file page reclamation
+    /// (VACUUM) must not run; SQLite reuses freed pages until the song stops/closes.
+    void setTransportActive(bool active) noexcept { transportActive_.store(active, std::memory_order_release); }
+    void setTransportActiveCheck(std::function<bool()> probe) { transportActiveCheck_ = std::move(probe); }
+    [[nodiscard]] bool transportActive() const noexcept {
+        if (transportActive_.load(std::memory_order_acquire))
+            return true;
+        try {
+            return transportActiveCheck_ && transportActiveCheck_();
+        } catch (...) {
+            return true;
+        }
+    }
     /// Stable across Save As and copies using the preserve policy. Empty on
     /// an unassigned read-only legacy project or a schema without an identity.
     [[nodiscard]] std::string projectUuid() const;
@@ -316,6 +346,9 @@ public:
     /// upgrade happened (ADR-0144).
     [[nodiscard]] std::optional<int> upgradedFromMinor() const { return upgradedFrom_; }
     [[nodiscard]] const std::filesystem::path& upgradeBackupPath() const { return upgradeBackup_; }
+    /// Why an older song opened read-only without its upgrade, in words for
+    /// the person; empty in every other case.
+    [[nodiscard]] const std::string& upgradeRefusal() const { return upgradeRefusal_; }
 
     [[nodiscard]] SQLite::Database& db() { return *db_; }
     [[nodiscard]] const SQLite::Database& db() const { return *db_; }
@@ -402,8 +435,15 @@ private:
                                                  bool readOnly, bool exclusive,
                                                  const media::FileIdentity* expectedPublished = nullptr);
     struct CopyState;
-    static std::filesystem::path copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
-                                                      const std::shared_ptr<media::ProjectFileLease>&);
+    struct SafetyCopy {
+        std::filesystem::path path;
+        std::optional<media::FileIdentity> identity;
+        bool sourceChanged = false; // the song at this path is no longer the one that was opened
+        void remove() noexcept;     // only the file this open published
+    };
+    /// Throws when no safety copy is left behind.
+    static void copyBeforeMigration(SQLite::Database&, int fromMinor, std::int64_t now,
+                                    const std::shared_ptr<media::ProjectFileLease>&, SafetyCopy&);
     friend class StoreFileSave;
     friend class ui::ProjectDocument;
     friend StoreFileResult backup::prepare(Store&, std::int64_t, backup::Job&);
@@ -420,7 +460,7 @@ private:
         const std::shared_ptr<media::ProjectFileLease>&, int, StoreFileCollision, StoreSaveKind,
         const std::function<void(SQLite::Database&)>&, std::stop_token = {}, const StoreFileSave::Progress& = {},
         const StoreFileSave* pending = nullptr, StoreCopyPolicy = StoreCopyPolicy::preserve,
-        bool verifyBackup = false, StoreFileSave::ReplacementRename = nullptr);
+        bool verifyBackup = false, StoreFileSave::ReplacementRename = nullptr, bool safetyCopy = false);
     StoreFileResult switchToCopy(const std::filesystem::path&, const CopyState&, gesture::detail::NavigationPermit&,
         std::unique_ptr<Store>& retired, const StoreFileSave* pending = nullptr);
     StoreFileResult saveAsImpl(const std::filesystem::path&,StoreFileCollision,StoreSaveKind,
@@ -447,7 +487,10 @@ private:
     std::string clientId_;
     std::string clientLabel_;
     std::filesystem::path upgradeBackup_;
+    std::string upgradeRefusal_;
     std::optional<OpeningHistoryPoint> openingHistory_;
+    std::atomic<bool> transportActive_{false};
+    std::function<bool()> transportActiveCheck_;
 };
 
 // --- upgrading an older 1.x file (ADR-0144, SPEC §11) -------------------------

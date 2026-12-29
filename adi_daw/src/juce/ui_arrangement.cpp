@@ -3434,11 +3434,14 @@ void FadeEditorPanel::mouseDrag(const juce::MouseEvent &e) {
         shapeChosen_ = chosenAtPress_ || curve != shapeAtPress_;
     syncBend();
 }
-void FadeEditorPanel::mouseUp(const juce::MouseEvent &) {
+void FadeEditorPanel::mouseUp(const juce::MouseEvent &e) {
+    if (!dragCancelled_ && (dragging_ || slidingFrom_) && (pastSlop_ || movedPastSlop(e)))
+        mouseDrag(e);
     dragging_.reset();
     slidingFrom_.reset();
     bending_ = false;
     dragCancelled_ = false;
+    pastSlop_ = false;
 }
 bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
     // Escape puts back what a drag in hand changed; the drag goes on doing nothing until the button is up.
@@ -10836,6 +10839,28 @@ void ArrangementCanvas::mouseMove(const juce::MouseEvent &e) {
     setMouseCursor(c != nullptr && edge != ResizeEdge::None ? juce::MouseCursor::LeftRightResizeCursor
                                                              : juce::MouseCursor::NormalCursor);
 }
+void ArrangementCanvas::updateFadeDrag(const juce::MouseEvent &e) {
+    const auto at = std::max<std::int64_t>(0, view.geometry.tick(e.x));
+    // A peak's square follows the mouse along the clip; a curve's diamond, up and down.
+    if (fadeDrag_->curve) {
+        const double bend = (e.y - fadeFromY_) / 60.0;
+        fadeTension_ = std::clamp(fadeTensionFrom_ + (e.mods.isAltDown() && !fadeBendFromAlt_ ? -bend : bend), -1.0, 1.0);
+    } else {
+        for (const auto &b : clipBodies())
+            if (b.clip->id == fadeDrag_->clip) {
+                const auto ticks = fadeDrag_->in ? at - b.clip->posTicks : b.clip->posTicks + b.clip->lengthTicks - at;
+                const auto before = fadeHandles(*b.clip, fadeDrag_->in);
+                const auto requested = !fadeDrag_->start && before.zeroTicks > 0 ? std::max(ticks, before.zeroTicks + 1) : ticks;
+                const auto next = movedFadeHandle(*b.clip, fadeDrag_->in, fadeDrag_->start, requested);
+                fadeTicks_ = fadeDrag_->start ? next.zeroTicks : next.peakTicks;
+            }
+    }
+    fadeDragPointer_ = e.position;
+    fadeDragAtTick_ = at;
+    fadeDragShift_ = e.mods.isShiftDown();
+    fadeDragMoved_ = true;
+    planHeldFadeDrag();
+}
 void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     if (clipVolumeCurveButtonPressed_)
         return;
@@ -10921,26 +10946,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // A fade changes only once the pointer has really moved: a click on a handle, with a slip of a pixel or
         // held, writes nothing (and the first click of a double-click leaves the fade as it was).
         if (fadeDragCancelled_ || !pressMoved(e)) return;
-        const auto at = std::max<std::int64_t>(0, view.geometry.tick(e.x));
-        // A peak's square follows the mouse along the clip; a curve's diamond, up and down.
-        if (fadeDrag_->curve) {
-            const double bend = (e.y - fadeFromY_) / 60.0;
-            fadeTension_ = std::clamp(fadeTensionFrom_ + (e.mods.isAltDown() && !fadeBendFromAlt_ ? -bend : bend), -1.0, 1.0);
-        } else {
-            for (const auto &b : clipBodies())
-                if (b.clip->id == fadeDrag_->clip) {
-                    const auto ticks = fadeDrag_->in ? at - b.clip->posTicks : b.clip->posTicks + b.clip->lengthTicks - at;
-                    const auto before = fadeHandles(*b.clip, fadeDrag_->in);
-                    const auto requested = !fadeDrag_->start && before.zeroTicks > 0 ? std::max(ticks, before.zeroTicks + 1) : ticks;
-                    const auto next = movedFadeHandle(*b.clip, fadeDrag_->in, fadeDrag_->start, requested);
-                    fadeTicks_ = fadeDrag_->start ? next.zeroTicks : next.peakTicks;
-                }
-        }
-        fadeDragPointer_ = e.position;
-        fadeDragAtTick_ = at;
-        fadeDragShift_ = e.mods.isShiftDown();
-        fadeDragMoved_ = true;
-        planHeldFadeDrag();
+        updateFadeDrag(e);
         return;
     }
     // JUCE also reports a drag for a held press. Require pointer movement before
@@ -11228,6 +11234,8 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (fadeDrag_) {
+        if (!fadeDragCancelled_ && (!fadeDragMoved_ ? pressMoved(e) : e.position != fadeDragPointer_))
+            updateFadeDrag(e);
         // One drag, one undo step: the dragged clip, and every other selected audio clip with it.
         const auto h = *fadeDrag_;
         fadeDrag_.reset();
@@ -12667,6 +12675,7 @@ bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     if (BrowserPanel::projectDrag(details.description))
         return true;
     if (BrowserPanel::droppedGroove(details.description)) return true;
+    if (BrowserPanel::droppedGrooveFile(details.description).isNotEmpty()) return view.root.grooves.available;
     return view.root.devices.isMovingDevice(details) ||
            !BrowserPanel::droppedFiles(details.description).isEmpty() ||
            view.root.browser.acceptsDeviceDrop(details);
@@ -12777,12 +12786,16 @@ void ArrangementCanvas::itemDropped(const SourceDetails &details) {
     clearDropPreview();
     if (view.root.browser.dropProject(details.description))
         return;
-    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
+    const auto grooveFile = BrowserPanel::droppedGrooveFile(details.description);
+    if (const auto key = BrowserPanel::droppedGroove(details.description); key || grooveFile.isNotEmpty()) {
         const auto* target = view.geometry.trackAt(view.reader(), details.localPosition.y);
-        if (const auto* clip = target ? view.geometry.hit(*target, view.geometry.tick(details.localPosition.x)) : nullptr)
-            view.root.clipView.pickGroove(clip->id, key);
-        else if (target)
-            view.root.grooves.makeClip(key,target->id,std::max<std::int64_t>(0,view.geometry.tick(details.localPosition.x)));
+        if (!target) return;
+        const auto tick = view.geometry.tick(details.localPosition.x);
+        if (const auto* clip = view.geometry.hit(*target, tick)) {
+            view.root.clipView.pickGroove(clip->id, key, grooveFile);
+        } else {
+            view.root.grooves.makeClip(key, target->id, std::max<std::int64_t>(0, tick), grooveFile);
+        }
         return;
     }
     if (details.description.toString() == DevicePanelView::kDeviceMoveDrag) {

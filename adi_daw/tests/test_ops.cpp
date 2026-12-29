@@ -8,7 +8,6 @@
 //   * DETERMINISM -- identical payloads encode to identical bytes, or ADR-0007's
 //     text projection and ADR-0021's replay test both become impossible.
 
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 
 #include "adi/history.hpp"
@@ -854,7 +853,6 @@ void testSetKind() {
     Scratch s("set_kind");
     auto st = freshProject(s / "p.adi");
     if (!st) return;
-    test::applySessionSchema(st->db());
     OpJournal j(*st);
     const auto commit = [&](const char* type, Payload payload) {
         OpRequest r;

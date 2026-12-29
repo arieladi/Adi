@@ -285,8 +285,7 @@ void compressorKey() {
     const auto compressor = load("org.adidaw.builtin.compressor");
     check(compressor->sidechainInputChannels() == 2 && compressor->configureSidechain(true),
           "SC-293: Compressor accepts a stereo device key");
-    for (const char* uid : {"org.adidaw.builtin.auto-filter", "org.adidaw.builtin.multiband-dynamics",
-                            "org.adidaw.builtin.vocoder"}) {
+    for (const char* uid : {"org.adidaw.builtin.auto-filter", "org.adidaw.builtin.vocoder"}) {
         const auto other = load(uid);
         check(other->sidechainInputChannels() == 0 && !other->configureSidechain(true),
               "SC-293: other four-input built-ins offer no device key");
@@ -329,11 +328,164 @@ void compressorKey() {
     check(reopened->loadState("state",Payload::to_cbor(prior)) && reopened->getParam("12").normalized==0.,
           "SC-293: presets without Sidechain revert to the original internal detector");
 }
+void multibandDynamicsKey() {
+    const auto mb = load("org.adidaw.builtin.multiband-dynamics");
+    check(mb->sidechainInputChannels() == 2 && mb->configureSidechain(true),
+          "SC-293: Multiband Dynamics accepts a stereo device key");
+    const auto set = [&](const char* id, double normalized) {
+        return mb->setParam(id, ParamValue::fromNormalized(normalized));
+    };
+    // Enable external sidechain at 100% mix and compress strongly above -30 dB on all bands.
+    check(set("17", 0.625) && set("18", 0.625) && set("19", 0.625) &&
+              set("23", 0.0) && set("24", 0.0) && set("25", 0.0) &&
+              set("35", 1.0) && set("37", 1.0),
+          "SC-293: configure Multiband Dynamics for external sidechain compression");
+    mb->prepare(48000, 64);
+    std::array<float, 64> signal{}, left{}, right{}, key{};
+    float* input[]{signal.data(), signal.data()};
+    float* side[]{key.data(), key.data()};
+    float* output[]{left.data(), right.data()};
+    NodeIo io;
+    io.in = input; io.out = output; io.channels = 2; io.sidechain = side; io.frames = 64;
+    auto runTone = [&](float progAmp, float keyAmp) {
+        double phase = 0.0;
+        double sum = 0.0;
+        for (int b = 0; b < 400; ++b) {
+            for (std::size_t i = 0; i < 64; ++i) {
+                const float s = static_cast<float>(std::sin(phase));
+                signal[i] = progAmp * s;
+                key[i] = keyAmp * s;
+                phase += 2.0 * 3.14159265358979323846 * 1000.0 / 48000.0;
+            }
+            mb->process(io);
+            if (b >= 350)
+                for (float v : left) sum += static_cast<double>(v) * v;
+        }
+        return sum;
+    };
+    const double silentKey = runTone(0.05f, 0.0f);
+    const double loudKey = runTone(0.05f, 0.9f);
+    check(silentKey > 0.0 && loudKey < silentKey * 0.25,
+          "SC-293: external key ducks Multiband Dynamics programme audio");
+    check(set("43", 1.0), "SC-293: enable Multiband Dynamics Sidechain Listen");
+    const double listened = runTone(0.0f, 0.5f);
+    check(listened > 1.0, "SC-293: Sidechain Listen plays the external key");
+    check(set("43", 0.0), "SC-293: disable Sidechain Listen");
+    const auto reopened = load("org.adidaw.builtin.multiband-dynamics");
+    check(reopened->loadState("state", mb->saveState("state")) &&
+              reopened->getParam("35").normalized == 1.0,
+          "SC-293: Multiband Dynamics save/load preserves Sidechain On");
+}
+void glueCompressorAndGateKey() {
+    // SC-302: Glue Compressor accepts stereo external sidechain key with Gain, Mix, and Listen.
+    {
+        const auto glue = load("org.adidaw.builtin.glue-compressor");
+        check(glue->sidechainInputChannels() == 2 && glue->configureSidechain(true),
+              "SC-302: Glue Compressor accepts a stereo device key");
+        const auto set = [&](const char* id, double normalized) {
+            return glue->setParam(id, ParamValue::fromNormalized(normalized));
+        };
+        // Threshold -20 dB (0.5), Ratio 10:1 (1.0), Attack 0.01ms (0.0), Range 70 dB (1.0), Sidechain ON ("9"), Mix 100% ("11").
+        check(set("1", 0.5) && set("2", 1.0) && set("3", 0.0) && set("4", 0.0) && set("9", 1.0) && set("11", 1.0),
+              "SC-302: configure Glue Compressor external sidechain");
+        glue->prepare(48000, 64);
+        std::array<float, 64> signal{}, left{}, right{}, zero{}, key{};
+        float* input[]{signal.data(), signal.data()};
+        float* side[]{zero.data(), key.data()};
+        float* output[]{left.data(), right.data()};
+        NodeIo io;
+        io.in = input; io.out = output; io.channels = 2; io.sidechain = side; io.frames = 64;
+        signal.fill(0.04f);
+        key.fill(0.9f);
+        for (int i = 0; i < 64; ++i) glue->process(io);
+        check(left.back() > 0.f && left.back() < 0.015f && right.back() == left.back(),
+              "SC-302: Glue Compressor external key ducks programme audio");
+        // Listen outputs the scaled/mixed trigger directly.
+        check(set("12", 1.0), "SC-302: enable Glue Compressor S/C Listen");
+        glue->process(io);
+        check(std::abs(left.back()) < 1e-6f && std::abs(right.back() - 0.9f) < 1e-5f,
+              "SC-302: Glue Compressor S/C Listen auditions external key");
+        // S/C Mix = 50% blends programme and external key; S/C Gain = -24 dB cuts external key.
+        check(set("11", 0.5), "SC-302: set Glue Compressor S/C Mix to 50%");
+        glue->process(io);
+        check(std::abs(left.back() - 0.02f) < 1e-5f && std::abs(right.back() - 0.47f) < 1e-4f,
+              "SC-302: Glue Compressor S/C Mix blends programme and external key");
+        check(set("12", 0.0) && set("11", 1.0) && set("10", 0.0),
+              "SC-302: disable Glue Compressor Listen and lower S/C Gain to -24 dB");
+        key.fill(0.3f);
+        for (int i = 0; i < 1200; ++i) glue->process(io);
+        check(std::abs(left.back() - 0.04f) < 1e-4f,
+              "SC-302: Glue Compressor -24 dB key gain leaves quiet programme unducked");
+        check(set("10", 0.75), "SC-302: raise Glue Compressor S/C Gain to +12 dB");
+        for (int i = 0; i < 64; ++i) glue->process(io);
+        check(left.back() < 0.015f, "SC-302: Glue Compressor +12 dB key gain drives reduction");
+        // Old preset without Sidechain defaults back to internal detector.
+        const Payload prior{{"version", 1}, {"uid", "org.adidaw.builtin.glue-compressor"}, {"params", Payload::object()}};
+        const auto reopened = load("org.adidaw.builtin.glue-compressor");
+        check(reopened->loadState("state", Payload::to_cbor(prior)) && reopened->getParam("9").normalized == 0.0,
+              "SC-302: Glue Compressor presets without Sidechain revert to internal detection");
+    }
+    // SC-302: Gate accepts stereo external sidechain key with Gain, Mix, and Listen (including lookahead isolation).
+    {
+        const auto gate = load("org.adidaw.builtin.gate");
+        check(gate->sidechainInputChannels() == 2 && gate->configureSidechain(true),
+              "SC-302: Gate accepts a stereo device key");
+        const auto set = [&](const char* id, double normalized) {
+            return gate->setParam(id, ParamValue::fromNormalized(normalized));
+        };
+        // Threshold -20 dB (0.75), Lookahead 10ms (1.0), Sidechain ON ("9"), Mix 100% ("11").
+        check(set("1", 0.75) && set("8", 1.0) && set("9", 1.0) && set("11", 1.0),
+              "SC-302: configure Gate external sidechain with 10 ms lookahead");
+        gate->prepare(48000, 64);
+        std::array<float, 64> signal{}, left{}, right{}, key{};
+        float* input[]{signal.data(), signal.data()};
+        float* side[]{key.data(), key.data()};
+        float* output[]{left.data(), right.data()};
+        NodeIo io;
+        io.in = input; io.out = output; io.channels = 2; io.sidechain = side; io.frames = 64;
+        // Loud programme with silent external key stays gated (closed).
+        signal.fill(0.5f);
+        key.fill(0.0f);
+        for (int i = 0; i < 64; ++i) gate->process(io);
+        check(std::abs(left.back()) < 1e-5f,
+              "SC-302: silent external key keeps Gate closed despite loud programme");
+        // External key above threshold opens Gate to pass programme audio.
+        key.fill(0.5f);
+        for (int i = 0; i < 64; ++i) gate->process(io);
+        check(std::abs(left.back() - 0.5f) < 1e-4f,
+              "SC-302: external key above threshold opens Gate to pass programme");
+        // S/C Listen plays external key without leaking into dry track after Listen stops.
+        signal.fill(0.04f);
+        key.fill(0.8f);
+        check(set("12", 1.0), "SC-302: enable Gate S/C Listen");
+        for (int i = 0; i < 16; ++i) gate->process(io);
+        check(std::abs(left.back() - 0.8f) < 1e-5f, "SC-302: Gate S/C Listen auditions external key");
+        check(set("12", 0.0), "SC-302: disable Gate S/C Listen");
+        gate->process(io);
+        check(std::abs(left.front() - 0.04f) < 1e-5f && std::abs(left.back() - 0.04f) < 1e-5f,
+              "SC-302: stopping Gate S/C Listen leaks no delayed key into the programme");
+        // S/C Gain -24 dB closes Gate on moderate key; +12 dB re-opens it.
+        check(set("10", 0.0), "SC-302: lower Gate S/C Gain to -24 dB");
+        key.fill(0.3f);
+        for (int i = 0; i < 400; ++i) gate->process(io);
+        check(std::abs(left.back()) < 1e-4f, "SC-302: Gate -24 dB key gain closes Gate");
+        check(set("10", 0.75), "SC-302: raise Gate S/C Gain to +12 dB");
+        for (int i = 0; i < 64; ++i) gate->process(io);
+        check(std::abs(left.back() - 0.04f) < 1e-4f, "SC-302: Gate +12 dB key gain re-opens Gate");
+        // Old preset without Sidechain defaults back to internal detector.
+        const Payload prior{{"version", 1}, {"uid", "org.adidaw.builtin.gate"}, {"params", Payload::object()}};
+        const auto reopened = load("org.adidaw.builtin.gate");
+        check(reopened->loadState("state", Payload::to_cbor(prior)) && reopened->getParam("9").normalized == 0.0,
+              "SC-302: Gate presets without Sidechain revert to internal detection");
+    }
+}
 #endif
 void catalogueAndHost() {
 #if ADI_WITH_PD
     compressorKey();
     compressorKeyMix();
+    multibandDynamicsKey();
+    glueCompressorAndGateKey();
 #endif
 #if ADI_WITH_PD
     if (findBrowserDevice("org.adidaw.builtin.limiter")) limiterDevice();

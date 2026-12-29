@@ -17,13 +17,14 @@ public:
     void itemDropped(const SourceDetails&) override;
     bool extract(Id clip, Id replace = 0);
     bool commit(Id clip);
-    bool makeClip(Id key, Id track, Id position);
+    bool makeClip(Id key, Id track, Id position, const juce::String& file);
     bool swap(Id groove, Id clip);
     bool audition(Id key);
     bool swapping() const { return swapId_ || swapClip_; }
     bool forClip(Id clip) const { return pool_.assignments.contains(clip); }
     bool write(Id, const groove::Pattern&);
     bool setAmount(double);
+    std::optional<groove::Pattern> patternFor(Id key) const;
     const groove::Pool& pool() const { return pool_; }
     juce::Slider amount;
 private:

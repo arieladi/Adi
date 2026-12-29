@@ -21,6 +21,7 @@
 #include "adi/media/publish_file.hpp"
 #include "adi/project_backup.hpp"
 #include "adi/recording_commands.hpp"
+#include "adi/scan_process.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/render/queue.hpp"
 #include "adi/settings/store.hpp"
@@ -34,7 +35,6 @@
 #include "adi/ui/automation_mode.hpp"
 #include "knobs_device.hpp"
 #include "plugin_window_undo_fixture.hpp"
-#include "session_schema_fixture.hpp"
 #include "temp_directory.hpp"
 #include "chain_mix_fixture.hpp"
 #include "adi/drum_pad.hpp"
@@ -110,6 +110,58 @@ class WorkerTone final : public engine::Node {
     }
     const char *name() const noexcept override { return "device graph worker tone"; }
 };
+// Step 1.28, test d: an older ADI opens a song one minor newer than itself
+// read-write (SPEC 11), says so in one sentence, and keeps the MPE zone of a
+// hardware MIDI output through an edit and a reopen. This build stands in for
+// a 1.25 build facing a 1.28 song.
+void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
+    const auto file = dir / "newer-mpe.adi";
+    std::int64_t keys = 0;
+    {
+        std::string error;
+        auto made = ui::ProjectDocument::open(file, true, {}, error);
+        check(made != nullptr, "1.28 test d: create a song");
+        if (!made) return;
+        for (const auto &track : made->view().current()->tracks)
+            if (!keys && track->kind == "midi") keys = track->id;
+        OpRequest route;
+        route.opType = "routing.connect";
+        route.payload = {{"id", 81}, {"srcKind", "track"}, {"src", keys}, {"dstKind", "hw_out"}, {"dst", 0},
+                         {"kind", "main"}, {"midiPort", "out:synth"}, {"midiChannel", 1},
+                         {"mpeZone", "lower"}, {"mpeMembers", 5}};
+        check(keys != 0 && made->ops().submit(route).ok && made->synchronise(),
+              "1.28 test d: store a lower zone of five members");
+        // One minor newer than this build. The number may be one ADR-0318 d12 leaves empty;
+        // the SPEC 11 path for a newer minor is the same for every number.
+        made->store().db().exec("PRAGMA user_version = " + std::to_string(kUserVersion + 1));
+        made->release();
+    }
+    const rows::MidiOutput zoned{"out:synth", 1, engine::MpeOutputZone{false, 5}};
+    const auto expected = "This project was made by a newer ADI (format 1." + std::to_string(kSchemaMinor + 1) +
+                          ", this build supports 1." + std::to_string(kSchemaMinor) +
+                          "). This build cannot show everything in the project. Unseen data is kept as it is.";
+    for (int pass = 0; pass < 2; ++pass) {
+        std::string error;
+        auto document = ui::ProjectDocument::open(file, false, {}, error);
+        check(document != nullptr && !document->store().readOnly(),
+              "1.28 test d: the older build opens it for writing");
+        if (!document) return;
+        check(document->warning().find(expected) != std::string::npos,
+              "1.28 test d: it says in one sentence that a newer ADI made the song");
+        const auto *track = document->view().current()->findTrack(keys);
+        check(track && track->midiOutput == zoned, "1.28 test d: it reads and keeps the MPE zone");
+        if (pass == 0) {
+            OpRequest rename;
+            rename.opType = "track.rename";
+            rename.payload = {{"id", keys}, {"name", "Keys 2"}};
+            check(document->ops().submit(rename).ok && document->synchronise() &&
+                      document->view().current()->findTrack(keys)->midiOutput == zoned,
+                  "1.28 test d: an edit in the older build keeps the zone");
+        }
+        document->release();
+    }
+}
+
 // SC-384: a rate or buffer the engine cannot use is said in plain words, once, and cleared when a usable
 // format runs again.
 void unusableFormatSaid(const std::filesystem::path &dir) {
@@ -339,6 +391,213 @@ void historyCompactsBetweenEdits(const std::filesystem::path &path) {
               document->ops().undo().ok,
           "SC-171: the compacted history still takes edits and undoes them");
 }
+
+// SC-170: never VACUUM while the song is playing, recording, or during a quiet tick;
+// reclaim freed pages on song close when >= 25% of the file and >= 4 MiB are free.
+void historyFileCompactionRespectsTransportAndClose(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-170 doc: open a project");
+    if (!doc) return;
+    doc->store().db().exec(
+        "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(91,'vst3','sc170.sampler','Sampler','instrument');"
+        "INSERT INTO device_chains(id,track_id) VALUES(91,1);"
+        "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(91,91,0,91,'Sampler')");
+    const auto addPresets = [&](int startIndex, int count) {
+        UndoRetentionPolicy generous;
+        generous.maxBytes = 25000000;
+        check(History(doc->store()).setUndoRetentionPolicy(generous).ok, "SC-170 doc: generous cap");
+        for (int i = 0; i < count; ++i) {
+            std::vector<std::uint8_t> bytes(512 * 1024);
+            std::uint64_t x = static_cast<std::uint64_t>(startIndex + i + 1) * std::uint64_t{0x9e3779b97f4a7c15ULL};
+            for (std::size_t off = 0; off < bytes.size(); off += 8) {
+                x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+                const std::uint64_t v = x * std::uint64_t{0x2545f4914f6cdd1dULL};
+                std::memcpy(bytes.data() + off, &v, 8);
+            }
+            const auto hash = media::blake3Bytes(std::span<const std::byte>(
+                reinterpret_cast<const std::byte *>(bytes.data()), bytes.size()));
+            check(static_cast<bool>(hash), "SC-170 doc: hash blob");
+            SQLite::Statement ins(doc->store().db(),
+                                  "INSERT INTO state_blobs(hash_blake3,data,size_bytes) VALUES(?,?,?)");
+            ins.bind(1, hash.hex);
+            ins.bind(2, bytes.data(), static_cast<int>(bytes.size()));
+            ins.bind(3, static_cast<std::int64_t>(bytes.size()));
+            ins.exec();
+            OpRequest op;
+            op.opType = "device.loadState";
+            op.payload = {{"dev", 91}, {"role", "chunk"}, {"hash", hash.hex}, {"hint", "preset"}};
+            check(doc->ops().submit(op).ok, "SC-170 doc: commit preset");
+        }
+        (void)doc->store().db().exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    };
+
+    int vacuums = 0;
+    sqlite3_trace_v2(
+        doc->store().db().getHandle(), SQLITE_TRACE_STMT,
+        [](unsigned, void *ctx, void *, void *x) -> int {
+            if (x && std::strcmp(static_cast<const char *>(x), "VACUUM") == 0)
+                ++(*static_cast<int *>(ctx));
+            return 0;
+        },
+        &vacuums);
+
+    doc->prepare(48000.0, 64);
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+
+    // 1. Playing: lowering the undo cap trims rows but never VACUUMs.
+    addPresets(0, 18);
+    const auto sizeBeforePlay = std::filesystem::file_size(path);
+    check(sizeBeforePlay > 8000000, "SC-170 doc: song grew past 8 MB before play");
+    doc->mailbox().post(ui::TransportMailbox::Command::Play);
+    doc->process(io);
+    check(doc->mailbox().playing(), "SC-170 doc: transport is playing");
+    UndoRetentionPolicy tight;
+    tight.maxBytes = 200000;
+    const auto playCap = History(doc->store()).setUndoRetentionPolicy(tight);
+    const auto blobsAfterPlay = doc->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+    check(playCap.ok && blobsAfterPlay <= 5 && vacuums == 0,
+          (std::string("SC-170 doc: setUndoRetentionPolicy while playing prunes rows with 0 VACUUMs (vacuums=") +
+              std::to_string(vacuums) + ")").c_str());
+    doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+    doc->process(io);
+    check(!doc->mailbox().playing(), "SC-170 doc: transport stopped");
+
+    // 2. Recording: lowering the undo cap trims rows but never VACUUMs.
+    addPresets(100, 18);
+    vacuums = 0;
+    doc->setAutomationArmed(true);
+    check(doc->startRecording(0, 0, false) && doc->recording(), "SC-170 doc: recording started");
+    const auto recCap = History(doc->store()).setUndoRetentionPolicy(tight);
+    const auto blobsAfterRec = doc->store().db().execAndGet("SELECT count(*) FROM state_blobs").getInt64();
+    check(recCap.ok && blobsAfterRec <= 5 && vacuums == 0,
+          (std::string("SC-170 doc: setUndoRetentionPolicy while recording prunes rows with 0 VACUUMs (vacuums=") +
+              std::to_string(vacuums) + ")").c_str());
+    doc->stopRecording();
+    for (int i = 0; i < 10 && (doc->recording() || doc->landingTake()); ++i) {
+        doc->process(io);
+        doc->tick(1000 + i * 50);
+    }
+
+    // 3. Quiet tick compaction never VACUUMs.
+    doc->tick(10'000);
+    doc->tick(10'000 + ui::ProjectDocument::kHistoryCompactionQuietMs);
+    check(vacuums == 0,
+          (std::string("SC-170 doc: quiet tick compaction never runs VACUUM (vacuums=") + std::to_string(vacuums) + ")").c_str());
+
+    // 4. Closing the document compacts the >= 25% & >= 4 MiB freed pages cleanly.
+    const auto sizeBeforeClose = std::filesystem::file_size(path);
+    doc.reset();
+    const auto sizeAfterClose = std::filesystem::file_size(path);
+    StoreError openErr{};
+    auto reopened = Store::open(path, openErr);
+    const auto freelist = reopened ? reopened->db().execAndGet("PRAGMA freelist_count").getInt64() : -1;
+    check(reopened != nullptr && sizeAfterClose < sizeBeforeClose / 2 && freelist == 0 &&
+              reopened->db().execAndGet("PRAGMA integrity_check").getString() == "ok",
+          (std::string("SC-170 doc: closing the song compacts freed pages cleanly (before=") +
+              std::to_string(sizeBeforeClose) + ", after=" + std::to_string(sizeAfterClose) +
+              ", freelist=" + std::to_string(freelist) + ")").c_str());
+}
+
+// SC-358: Phase Nudge Down / Up temporarily slows or speeds playback without modifying
+// the song's authored tempo_map or Undo history, and returns cleanly on release or Stop.
+void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-358 doc: open project");
+    if (!doc) return;
+    doc->prepare(48000.0, 64);
+    std::array<float, 64> l{}, r{};
+    float *outputs[]{l.data(), r.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+
+    const auto authoredBpm = [&] {
+        return doc->store().db().execAndGet("SELECT bpm FROM tempo_map WHERE pos_ticks=0").getDouble();
+    };
+    const auto undoBefore = History(doc->store()).head();
+
+    // Stopped: nudge does nothing.
+    check(!doc->setPhaseNudge(-1) && !doc->setPhaseNudge(1) && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: phase nudge does nothing while stopped");
+
+    // Playing at 120 BPM: measure normal tick advance over 40 blocks.
+    doc->mailbox().post(ui::TransportMailbox::Command::Play);
+    doc->process(io);
+    check(doc->mailbox().playing(), "SC-358 doc: playback started");
+    const auto tick0 = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto tickNormalEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto normalDelta = tickNormalEnd - tick0;
+    check(normalDelta > 0, "SC-358 doc: normal playback advances musical ticks");
+
+    // Nudge Down (-4% -> 115.2 BPM): slows tick advance without altering tempo_map or Undo.
+    check(doc->setPhaseNudge(-1) && doc->phaseNudge() == -1, "SC-358 doc: engage Phase Nudge Down");
+    const auto downBpm = doc->session().beginRender().externalTempoBpm();
+    check(downBpm.has_value() && std::abs(*downBpm - 115.2) < 1e-6,
+          "SC-358 doc: Phase Nudge Down runs playback at 115.2 BPM");
+    const auto downStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto downEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto downDelta = downEnd - downStart;
+    check(downDelta > 0 && downDelta < normalDelta,
+          "SC-358 doc: Phase Nudge Down advances fewer musical ticks over 40 blocks than 120 BPM");
+    check(std::abs(authoredBpm() - 120.0) < 1e-6 && History(doc->store()).head() == undoBefore,
+          "SC-358 doc: Phase Nudge Down leaves tempo_map at 120 BPM with zero Undo steps");
+
+    // Release back to authored tempo (120 BPM) while still playing.
+    check(doc->setPhaseNudge(0) && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: releasing Phase Nudge restores authored tempo while playing");
+    const auto resumeStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto resumeEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto resumeDelta = resumeEnd - resumeStart;
+    check(std::abs(resumeDelta - normalDelta) <= 10,
+          "SC-358 doc: after release playback resumes advancing at 120 BPM");
+
+    // Nudge Up (+4% -> 124.8 BPM): speeds tick advance.
+    check(doc->setPhaseNudge(1) && doc->phaseNudge() == 1, "SC-358 doc: engage Phase Nudge Up");
+    const auto upBpm = doc->session().beginRender().externalTempoBpm();
+    check(upBpm.has_value() && std::abs(*upBpm - 124.8) < 1e-6,
+          "SC-358 doc: Phase Nudge Up runs playback at 124.8 BPM");
+    const auto upStart = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    for (int i = 0; i < 40; ++i) doc->process(io);
+    const auto upEnd = doc->session().beginRender().tickAtSample(doc->mailbox().position());
+    const auto upDelta = upEnd - upStart;
+    check(upDelta > normalDelta,
+          "SC-358 doc: Phase Nudge Up advances more musical ticks over 40 blocks than 120 BPM");
+
+    // Stopping clears any active nudge and resets performed tempo on tick().
+    doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+    doc->process(io);
+    doc->tick(1000);
+    check(!doc->mailbox().playing() && doc->phaseNudge() == 0 &&
+              !doc->session().beginRender().externalTempoBpm().has_value(),
+          "SC-358 doc: Stop + tick clears active nudge and restores pure authored timing");
+
+    // Recording: phase nudge is refused while recording.
+    doc->setAutomationArmed(true);
+    check(doc->startRecording(0, 0, false) && doc->recording(), "SC-358 doc: start recording");
+    check(!doc->setPhaseNudge(1) && doc->phaseNudge() == 0,
+          "SC-358 doc: phase nudge is refused while recording");
+    doc->stopRecording();
+    for (int i = 0; i < 10 && (doc->recording() || doc->landingTake()); ++i) {
+        doc->process(io);
+        doc->tick(2000 + i * 50);
+    }
+    check(std::abs(authoredBpm() - 120.0) < 1e-6 && History(doc->store()).head() == undoBefore,
+          "SC-358 doc: authored tempo_map and Undo history remain untouched after all nudges");
+}
+
 void keptRedoReload(const std::filesystem::path &path) {
     std::string error;
     auto document = ui::ProjectDocument::open(path, true, {}, error);
@@ -1799,7 +2058,6 @@ void extractDrumChain(const std::filesystem::path &dir) {
     if (!doc) return;
     auto &store = doc->store();
     auto &db = store.db();
-    test::applySessionSchema(db);
     if (!test::installDrumChains(store)) {
         check(false, "SC-304: install drum chain storage");
         return;
@@ -3065,11 +3323,21 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             return data.getBytes() > 0 ? static_cast<int>(*static_cast<const std::uint8_t *>(data.getBlob())) : -2;
         };
         if (edit == Edit::Duplicate) {
-            check(change(11) && select(copy) && doc->pasteDevices(clipboard, track, {}) &&
+            // Single-device Duplicate (as ui_main.cpp root->devices.duplicate calls it).
+            DeviceCopy singleCopy;
+            check(change(11) && doc->copyDevice(id, singleCopy) &&
+                      doc->pasteDevices(std::span(&singleCopy, 1), track, {}, ui::ProjectDocument::DevicePaste::Duplicate) &&
                       patch(*doc, id) == 11 && hasCopy(11),
-                  "SC-09: Duplicate takes the live chunk even without an editor or change event");
+                  "SC-09: single-device DevicePaste::Duplicate takes the live chunk without an editor or change event");
             check(undo(*doc) && patch(*doc, id) == 11 && !hasCopy(11),
-                  "SC-09: undoing Duplicate leaves the original playing its live patch");
+                  "SC-09: undoing single-device Duplicate leaves the original playing its live patch");
+            // Selection Duplicate (as ui_main.cpp root->devices.duplicateSelection calls it).
+            check(change(12) && select(copy) &&
+                      doc->pasteDevices(clipboard, track, {}, ui::ProjectDocument::DevicePaste::Duplicate) &&
+                      patch(*doc, id) == 12 && hasCopy(12),
+                  "SC-09: selection DevicePaste::Duplicate takes the live chunk without an editor or change event");
+            check(undo(*doc) && patch(*doc, id) == 12 && !hasCopy(12),
+                  "SC-09: undoing selection Duplicate leaves the original playing its live patch");
         } else if (edit == Edit::Paste) {
             check(change(22) && select(copy) && change(33) && doc->pasteDevices(clipboard, track, {}) &&
                       patch(*doc, id) == 33 && hasCopy(22),
@@ -6142,7 +6410,6 @@ void mixerDragAfterSessionLaunchKeepsOverride(const std::filesystem::path &dir) 
         check(store != nullptr, "SC-549 drag: create fixture project");
         if (!store)
             return;
-        test::applySessionSchema(store->db());
         store->db().exec(
             "INSERT INTO scenes(id,ord,name) VALUES(10,0,'Launch');"
             "INSERT INTO media_files(id,hash_blake3,rel_path,format) VALUES(1,'tone','tone.wav','wav');"
@@ -10179,6 +10446,203 @@ bool audibleWav(const std::filesystem::path &file) {
     return read > 0 && std::ranges::any_of(samples, [](float value) { return std::abs(value) > .02f; });
 }
 
+// SC-09: a plug-in whose audio output depends directly on an opaque state byte that changes
+// silently (stateEpoch() stays 0, no host callback). Proves that Export (captureExportState ->
+// render::Queue) and Freeze (freezeTrack -> requirePluginState -> captureFreezeAudio) both render
+// the unannounced patch into their WAV files, while an uncaptured Queue render still hears the old one.
+class PatchGainKnobs final : public SilentStateKnobs {
+  public:
+    void process(const engine::NodeIo &io) noexcept override {
+        const float gain = 0.1f * static_cast<float>(patch);
+        for (std::int32_t c = 0; c < io.channels; ++c) {
+            float *out = io.out[c] + io.blockOffset;
+            const float *in = (io.in && io.in[c]) ? io.in[c] + io.blockOffset : nullptr;
+            for (std::int32_t k = 0; k < io.frames; ++k)
+                out[k] = (in ? in[k] : 0.0f) * gain;
+        }
+    }
+};
+
+void unannouncedPatchReachesExportAndFreeze(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.sc09-patch-gain"
+                   ? std::make_unique<PatchGainKnobs>()
+                   : nullptr;
+    };
+    const auto project = dir / "sc09-export-freeze.adi";
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, true, loader, error);
+    check(doc != nullptr, "SC-09 render: open project with patch-gain plug-in loader");
+    if (!doc)
+        return;
+
+    // Put a 1-second steady 0.5f audio clip on Track 4 (3 Audio).
+    constexpr std::int64_t track = 4;
+    const auto sourceWav = dir / "dc-half.wav";
+    {
+        std::vector<float> dc(48000, 0.5f);
+        audio::WavWriter writer(sourceWav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+        writer.close();
+    }
+    ui::AudioImport import;
+    const bool prepared = doc->prepareImport(sourceWav.string(), 1'700'000'000'000'000, import);
+    auto drop = ui::dropAudio(*doc->view().current(), track, 0, "Steady", import);
+    check(prepared && drop.refusal.empty() && doc->ops().submit(std::move(drop.ops)).ok && doc->synchronise(),
+          "SC-09 render: place a steady audio clip on 3 Audio");
+
+    rows::PluginRef ref;
+    ref.format = "clap";
+    ref.uid = "test.sc09-patch-gain";
+    ref.name = "Silent Gain";
+    ref.subtype = "effect";
+    check(doc->insertPlugin(ref, track) && doc->capturePluginState(),
+          "SC-09 render: insert silent-state plug-in and save baseline patch 1");
+    const auto panel = doc->parameterFeed().current();
+    const auto found = std::find_if(panel->begin(), panel->end(), [&](const auto &d) {
+        return d.track == track && d.name == ref.name;
+    });
+    check(found != panel->end(), "SC-09 render: plug-in appears on Track 4");
+    if (found == panel->end())
+        return;
+    const auto deviceId = found->id;
+    auto *live = dynamic_cast<PatchGainKnobs *>(doc->session().instanceFor(deviceId));
+    check(live != nullptr && live->patch == 1 && live->stateEpoch() == 0,
+          "SC-09 render: live instance starts at patch 1 with zero stateEpoch");
+    if (!live)
+        return;
+
+    doc->prepare(48000.0, 64);
+    const auto measurePlayback = [&]() {
+        std::array<float, 64> l{}, r{};
+        float *outputs[]{l.data(), r.data()};
+        engine::AudioIo io;
+        io.out = outputs;
+        io.numOut = 2;
+        io.frames = 64;
+        doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0);
+        doc->mailbox().post(ui::TransportMailbox::Command::Play);
+        // Play is held at the playhead until the page reader has the first page, and until then there is
+        // nothing to prime. Run blocks as a device would until the song rolls, however busy the machine is.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        doc->process(io);
+        while (!doc->session().transport().playing() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            doc->process(io);
+        }
+        if (auto *clips = doc->session().clips())
+            (void)clips->prime(std::chrono::seconds(10));
+        float steady = 0.0f;
+        for (int b = 0; b < 40; ++b) {
+            doc->process(io);
+            if (b >= 10)
+                steady = std::max(steady, std::abs(l[32]));
+        }
+        doc->mailbox().post(ui::TransportMailbox::Command::Stop);
+        for (int b = 0; b < 4; ++b)
+            doc->process(io);
+        return steady;
+    };
+    const auto measureWav = [](const std::filesystem::path &file) {
+        if (!std::filesystem::exists(file))
+            return -1.0f;
+        audio::WavReader wav(file);
+        const auto ch = static_cast<std::size_t>(std::max<std::uint16_t>(1, wav.channels()));
+        std::vector<float> buf(ch * 8192);
+        const auto read = wav.read(buf.data(), 8192);
+        if (read < 2048)
+            return -1.0f;
+        float steady = 0.0f;
+        for (std::size_t frame = 1024; frame < 2048; ++frame)
+            steady = std::max(steady, std::abs(buf[frame * ch]));
+        return steady;
+    };
+    const auto runExport = [&](const std::string &name, bool capture) {
+        render::Result out;
+        out.state = render::JobState::Failed;
+        if (!doc->beginExport()) {
+            out.error = doc->error();
+            return out;
+        }
+        if (capture && (!doc->exportReady() || !doc->captureExportState())) {
+            out.error = doc->error();
+            doc->endExport();
+            return out;
+        }
+        render::Job job;
+        job.project = doc->store().path();
+        job.directory = dir;
+        job.nameTemplate = name;
+        job.session.channels = 2;
+        job.session.sampleRate = 48000;
+        job.session.maxFrames = 64;
+        job.endSample = 24000;
+        job.encoding.format = audio::WavFormat::Float32;
+        const auto lease = doc->exportLease();
+        render::Control control;
+        control.stop = lease->stopToken();
+        control.heavyJob = lease;
+        control.pinnedProject = render::PinnedProject::capture(doc->store());
+        render::Queue queue;
+        queue.add(job);
+        queue.run(loader, control);
+        const auto entries = queue.snapshot();
+        doc->endExport();
+        return entries.empty() ? out : entries.front().result;
+    };
+
+    // 1. Export: mutate opaque patch 1 -> 6 silently (0.5 * 0.6 = 0.30f) with no callback.
+    live->patch = 6;
+    const float livePatch6 = measurePlayback();
+    check(live->stateEpoch() == 0 && std::abs(livePatch6 - 0.30f) < 1e-3f,
+          ("SC-09 export: silent patch 6 plays live at 0.30 without notifying the host (amp=" +
+           std::to_string(livePatch6) + ")").c_str());
+    const auto exported6 = runExport("sc09-captured-6", true);
+    const float amp6 = measureWav(dir / "sc09-captured-6.wav");
+    check(exported6.state == render::JobState::Completed && std::abs(amp6 - 0.30f) < 1e-3f,
+          ("SC-09 export: captureExportState puts the unannounced patch 6 into the exported WAV (amp=" +
+           std::to_string(amp6) + ")").c_str());
+
+    // Negative control: mutate 6 -> 9 silently (0.45f). Without captureExportState, offline Queue
+    // still hears 0.30f; WITH captureExportState, it hears 0.45f.
+    live->patch = 9;
+    const auto uncaptured9 = runExport("sc09-uncaptured-9", false);
+    const float ampUncaptured = measureWav(dir / "sc09-uncaptured-9.wav");
+    check(uncaptured9.state == render::JobState::Completed && std::abs(ampUncaptured - 0.30f) < 1e-3f,
+          "SC-09 export: without captureExportState, offline export still loads the old saved patch 6");
+    const auto captured9 = runExport("sc09-captured-9", true);
+    const float ampCaptured = measureWav(dir / "sc09-captured-9.wav");
+    check(captured9.state == render::JobState::Completed && std::abs(ampCaptured - 0.45f) < 1e-3f,
+          "SC-09 export: with captureExportState, offline export renders the unannounced patch 9 (0.45)");
+
+    // 2. Freeze: mutate 9 -> 8 silently (0.40f), freeze Track 4, verify frozen playback hears 0.40f
+    //    (from the frozen WAV while live plug-in is parked), then unfreeze and confirm patch 8 returns.
+    live->patch = 8;
+    check(live->stateEpoch() == 0, "SC-09 freeze: silent patch 8 leaves stateEpoch unchanged");
+    const bool freezing = doc->freezeTrack(track);
+    std::int64_t now = 0;
+    bool freezeFinished = false;
+    if (freezing) {
+        const auto outcome = test::waitWhileAdvancing([&] { return doc->trackRenderRunning(); },
+                                                      [&] { doc->tick(++now); }, std::chrono::seconds(30),
+                                                      std::chrono::seconds(300));
+        freezeFinished = outcome.finished;
+    }
+    const auto freezeStatus = freezing ? doc->takeTrackRenderStatus().value_or(doc->error()) : doc->error();
+    const bool frozenFlag = doc->view().current()->findTrack(track) && doc->view().current()->findTrack(track)->frozen;
+    const float frozenAmp = measurePlayback();
+    check(freezing && freezeFinished && frozenFlag && std::abs(frozenAmp - 0.40f) < 1e-3f,
+          ("SC-09 freeze: Freeze renders unannounced patch 8 into frozen WAV playback (amp=" +
+           std::to_string(frozenAmp) + ", status=" + freezeStatus + ")").c_str());
+    check(doc->unfreezeTrack(track), "SC-09 freeze: unfreeze Track 4");
+    auto *restored = dynamic_cast<PatchGainKnobs *>(doc->session().instanceFor(deviceId));
+    check(restored != nullptr && restored->patch == 8,
+          "SC-09 freeze: unfreezing restores the live plug-in at unannounced patch 8");
+    doc->release();
+}
+
+
 // SC-677: OneShot double-clicked in the Browser onto 1 MIDI, as the window loads it (ui_main.cpp
 // loadBuiltin, Exclusive Arm on as Live's default), arms the track; New's MIDI tracks monitor on Auto.
 // Offline no live notes arrive and the clips play, so Export, Bounce to New Track and Freeze go on, also
@@ -10628,6 +11092,100 @@ void shownArmRenders(const std::filesystem::path &dir) {
     check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
           ("SC-691: Freeze goes on with Voice's Arm button off: " + frozen).c_str());
     doc->release();
+
+    // SC-691: offlineTracks follows each PluginOutput receiver's visible Arm button rather than its stored arm.
+    auto poDoc = ui::ProjectDocument::open(dir / "shown-arm-plugin-output.adi", true, {}, error);
+    check(poDoc != nullptr, "SC-691: a song for PluginOutput track arming");
+    if (!poDoc)
+        return;
+    {
+        std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+        check(schema.good(), "SC-691: staged Track Audio From schema is readable");
+        if (!schema) {
+            poDoc->release();
+            return;
+        }
+        poDoc->store().db().exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+    }
+    constexpr std::int64_t srcTrack = 2, storedOut = 4, buttonOut = 5;
+    auto &poDb = poDoc->store().db();
+    const auto poEdit = [&](std::string type, Payload payload) {
+        OpRequest request;
+        request.opType = std::move(type);
+        request.payload = std::move(payload);
+        return poDoc->ops().submit(request).ok && poDoc->synchronise();
+    };
+    bool poReady = poEdit("track.rename", {{"id", srcTrack}, {"name", "Drums"}}) &&
+                   poEdit("track.setMonitorMode", {{"id", srcTrack}, {"mode", 1}}) &&
+                   poDoc->insertBuiltin("org.adidaw.rack.drum", srcTrack, std::nullopt);
+    const auto chainId = poReady ? poDb.execAndGet("SELECT id FROM device_chains WHERE track_id=2 LIMIT 1").getInt64() : 0;
+    if (poReady) {
+        poDb.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(91,'vst3','missing.sc691.synth','Missing Synth','instrument')");
+        poReady = poEdit("device.insert", {{"id", 91}, {"chain", chainId}, {"ord", 1}, {"ref", 91}, {"name", "Missing Synth"}});
+    }
+    for (const auto receiver : {storedOut, buttonOut}) {
+        ui::AudioImport import;
+        poReady = poReady && poDoc->prepareImport(media::pathUtf8(wav), 1, import);
+        if (!poReady)
+            break;
+        auto drop = ui::dropAudio(*poDoc->view().current(), receiver, 0, "Loud", import);
+        auto monitor = ui::setMonitor(poDoc->view().current()->tracks, poDoc->recordStates(), receiver, {receiver},
+                                      ui::Monitor::Auto);
+        poReady = drop.refusal.empty() && poDoc->ops().submit(std::move(drop.ops)).ok && poDoc->synchronise() &&
+                  monitor.refusal.empty() && poDoc->ops().submit(std::move(monitor.ops)).ok && poDoc->synchronise() &&
+                  poDoc->ops().submit(setTrackAudioInput(receiver, rows::TrackAudioInput{srcTrack, engine::Tap::PluginOutput, 91, 1})).ok &&
+                  poDoc->synchronise();
+    }
+    poReady = poReady && poEdit("track.setArm", {{"id", storedOut}, {"armed", true}}) &&
+              poEdit("track.setArm", {{"id", buttonOut}, {"armed", false}});
+    const auto poClick = [&](std::int64_t track) {
+        auto arm = ui::armTracks(poDoc->view().current()->tracks, poDoc->recordStates(), track, {track}, true, false);
+        return arm.refusal.empty() && poDoc->ops().submit(std::move(arm.ops)).ok && poDoc->synchronise();
+    };
+    poReady = poReady && poClick(storedOut) && poClick(buttonOut);
+    check(poReady && !poDoc->recordStates().at(storedOut).armed &&
+              poDb.execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 1 &&
+              poDoc->recordStates().at(buttonOut).armed &&
+              poDb.execAndGet("SELECT record_armed FROM tracks WHERE id=5").getInt() == 0,
+          "SC-691: two PluginOutput receivers on Monitor Auto have opposite stored and button arms");
+    if (poReady) {
+        const std::array storedOnly{render::Source{storedOut, engine::OfflineTap::PostFader}};
+        const std::array buttonOnly{render::Source{buttonOut, engine::OfflineTap::PostFader}};
+        check(render::offlineAdmissionError(poDoc->session(), storedOnly).empty(),
+              "SC-691: PluginOutput receiver with Arm button off does not pull its source into admission");
+        check(render::unplayableForExport(poDoc->session(), storedOnly).empty(),
+              "SC-691: PluginOutput receiver with Arm button off does not report its source's unplayable rack");
+        check(render::unavailableForExport(poDoc->session(), storedOnly).empty(),
+              "SC-691: PluginOutput receiver with Arm button off does not report its source's unavailable plug-in");
+        const auto offExport = exportThroughPage(*poDoc, dir, "plugin-output-off", storedOnly.front());
+        check(offExport.state == render::JobState::Completed && audibleWav(dir / "plugin-output-off.wav"),
+              ("SC-691: PluginOutput receiver with Arm button off exports cleanly: " + offExport.error).c_str());
+
+        const auto onAdmission = render::offlineAdmissionError(poDoc->session(), buttonOnly);
+        check(onAdmission.find("Drums monitors live MIDI input.") != std::string::npos,
+              ("SC-691: PluginOutput receiver armed with the button pulls its source into admission: " + onAdmission).c_str());
+        const auto onRacks = render::unplayableForExport(poDoc->session(), buttonOnly);
+        check(onRacks == std::vector<std::string>{"Drum Rack"},
+              "SC-691: PluginOutput receiver armed with the button reports its source's unplayable rack");
+        const auto onMissing = render::unavailableForExport(poDoc->session(), buttonOnly);
+        check(onMissing.size() == 1 && onMissing.front().find("Missing Synth") != std::string::npos,
+              "SC-691: PluginOutput receiver armed with the button reports its source's unavailable plug-in");
+        const auto onExport = exportThroughPage(*poDoc, dir, "plugin-output-on", buttonOnly.front());
+        check(onExport.state != render::JobState::Completed &&
+                  onExport.error.find("Drums monitors live MIDI input.") != std::string::npos,
+              ("SC-691: PluginOutput receiver armed with the button refuses export when source monitors live MIDI: " +
+               onExport.error).c_str());
+
+        // Selection-only arm (SC-700) does not pull the source track into offline admission or notices.
+        check(poClick(buttonOut) && !poDoc->recordStates().at(buttonOut).armed &&
+                  poDoc->session().setSelectionArmedTrack(buttonOut),
+              "SC-691: clicking the button off and setting selection arm keeps buttonArmed off");
+        check(render::offlineAdmissionError(poDoc->session(), buttonOnly).empty() &&
+                  render::unplayableForExport(poDoc->session(), buttonOnly).empty() &&
+                  render::unavailableForExport(poDoc->session(), buttonOnly).empty(),
+              "SC-691: selection-only arm on a PluginOutput receiver does not pull its source into offline checks");
+    }
+    poDoc->release();
 }
 
 // SC-697: the check before a render names each track as its header shows it, not its stored template.
@@ -11146,6 +11704,86 @@ void trackRenderLifecycle(const std::filesystem::path &dir) {
             check(false, "SC-684: play the unfrozen track");
         }
         check(stopFrozen(), "stop the unfrozen track");
+        // SC-684 (Undo History multi-step jumps while playing): jumping to a step, opening state,
+        // or snapshot that crosses a freeze change is refused with "Stop playback first." before
+        // modifying the project; jumping across non-frozen edits while playing still succeeds.
+        {
+            const auto beforeFreezeSnap = doc->takeSnapshot("Before Freeze", 1000, 0);
+            const auto unfrozenTxn = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+            check(beforeFreezeSnap.ok && unfrozenTxn != 0 && doc->ops().redo().ok && doc->synchronise() && stillFrozen(),
+                  "SC-684 jump: capture pre-freeze snapshot and re-apply freeze while stopped");
+            OpRequest editA;
+            editA.opType = "mixer.setVolume";
+            editA.payload = {{"id", 2}, {"db", -4.0}};
+            editA.label = "Volume A";
+            OpRequest editB;
+            editB.opType = "track.rename";
+            editB.payload = {{"id", 2}, {"name", "Frozen Lead"}};
+            editB.label = "Rename B";
+            check(doc->ops().submit(editA).ok && doc->synchronise(), "SC-684 jump: commit edit A over freeze");
+            const auto afterAHead = OpJournal(doc->store()).headSeq();
+            check(doc->ops().submit(editB).ok && doc->synchronise(), "SC-684 jump: commit edit B over freeze");
+            const auto afterBHead = OpJournal(doc->store()).headSeq();
+            const auto afterFreezeSnap = doc->takeSnapshot("After Freeze", 2000, 0);
+            check(afterFreezeSnap.ok, "SC-684 jump: capture post-freeze snapshot");
+            if (playFrozen()) {
+                // Positive: jumping back across non-frozen edit B -> afterAHead while playing still succeeds.
+                const auto safeBack = doc->ops().restoreHistoryHead(afterAHead, 3000);
+                check(safeBack.ok && doc->synchronise() && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterAHead,
+                      "SC-684 jump: Undo History step jump across non-frozen edits succeeds while playing");
+                // Re-jump forward to afterBHead (also non-frozen).
+                const auto safeFwd = doc->ops().restoreHistoryHead(afterBHead, 3100);
+                check(safeFwd.ok && doc->synchronise() && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead,
+                      "SC-684 jump: Undo History forward jump across non-frozen edits succeeds while playing");
+                // Negative 1: restoreHistoryHead back across the freeze -> refused before writing.
+                const auto backStep = doc->ops().restoreHistoryHead(unfrozenHead, 3200);
+                check(!backStep.ok && backStep.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restoreHistoryHead across freeze while playing is refused before writing");
+                // Negative 2: restore(txnId) back across the freeze -> refused with zero partial undo.
+                const auto backTxn = doc->ops().restore(unfrozenTxn);
+                check(!backTxn.ok && backTxn.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restore(txnId) across freeze while playing is refused without partial undo");
+                // Negative 3: restoreHistoryHead(std::nullopt) (opening/origin) across freeze -> refused.
+                const auto toOrigin = doc->ops().restoreHistoryHead(std::nullopt, 3300);
+                check(!toOrigin.ok && toOrigin.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: restoreHistoryHead(origin) across freeze while playing is refused");
+                // Negative 4: revertSnapshot to pre-freeze snapshot -> refused before writing.
+                const auto toPreSnap = doc->ops().revertSnapshot(beforeFreezeSnap.id, 3400);
+                check(!toPreSnap.ok && toPreSnap.error == "Stop playback first." && stillFrozen() &&
+                          OpJournal(doc->store()).headSeq() == afterBHead && doc->synchronise(),
+                      "SC-684 jump: revertSnapshot across freeze while playing is refused before writing");
+            } else {
+                check(false, "SC-684 jump: play frozen track for multi-step jump checks");
+            }
+            check(stopFrozen(), "SC-684 jump: stop before reverting to pre-freeze state");
+            // Stopped: jumping to pre-freeze snapshot succeeds cleanly.
+            const auto stoppedPre = doc->ops().revertSnapshot(beforeFreezeSnap.id, 3500);
+            check(stoppedPre.ok && doc->synchronise() && !doc->view().current()->findTrack(2)->frozen,
+                  "SC-684 jump: after Stop, revertSnapshot restores pre-freeze state");
+            // Negative 5: playing while unfrozen, forward jump/snapshot across freeze -> refused.
+            if (playFrozen()) {
+                const auto headBefore = OpJournal(doc->store()).headSeq();
+                const auto fwdHead = doc->ops().restoreHistoryHead(afterBHead, 3600);
+                const auto fwdSnap = doc->ops().revertSnapshot(afterFreezeSnap.id, 3700);
+                check(!fwdHead.ok && fwdHead.error == "Stop playback first." &&
+                          !fwdSnap.ok && fwdSnap.error == "Stop playback first." &&
+                          !doc->view().current()->findTrack(2)->frozen &&
+                          OpJournal(doc->store()).headSeq() == headBefore && doc->synchronise(),
+                      "SC-684 jump: forward restoreHistoryHead and revertSnapshot across freeze while playing are refused");
+            } else {
+                check(false, "SC-684 jump: play unfrozen track for forward jump checks");
+            }
+            check(stopFrozen(), "SC-684 jump: stop after forward jump checks");
+            // Leave history back at unfrozenHead so the rest of trackRenderLifecycle runs unchanged.
+            check(doc->ops().restoreHistoryHead(unfrozenHead, 3800).ok && doc->synchronise() &&
+                      !doc->view().current()->findTrack(2)->frozen,
+                  "SC-684 jump: restore unfrozenHead for remaining lifecycle checks");
+        }
         auto arm = OpRequest{};
         arm.opType = "session.setTrackArm";
         arm.payload = {{"id", 2}, {"armed", true}};
@@ -12652,6 +13290,10 @@ void changedSampleStillSaves(const std::filesystem::path &dir) {
     }
     const auto [copySaved, copySaid] = save(dir / "Copy.adi", SaveKind::copy);
     check(copySaved && namesTheFile(copySaid), "SC-678: Save a Copy saves and names the changed sample");
+    const auto [siblingSaved, siblingSaid] = save(named.parent_path() / "Sibling.adi", SaveKind::copy);
+    check(siblingSaved && namesTheFile(siblingSaid), "SC-678: a copy beside the song names the changed sample");
+    const auto [renamed, renameSaid] = save(named.parent_path() / "Renamed.adi", SaveKind::as);
+    check(renamed && namesTheFile(renameSaid), "SC-678: Save As in the same folder names the changed sample");
     const auto other = dir / "Other" / "Other.adi";
     const auto [asSaved, asSaid] = save(other, SaveKind::as);
     check(asSaved && namesTheFile(asSaid), "SC-678: Save As saves and names the changed sample");
@@ -12911,6 +13553,51 @@ void writeProtectedProject(const std::filesystem::path &dir) {
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "write-protected: Save As gives an editable project");
 }
+// An older song whose safety copy cannot be saved opens read-only; the notice says why and what helps.
+void projectWithoutSafetyCopy(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    const auto path = dir / "Older.adi";
+    std::string error;
+    {
+        auto made = ui::ProjectDocument::open(path, true, {}, error);
+        check(made != nullptr, "no safety copy: make the project");
+        if (!made)
+            return;
+    }
+    {
+        // The same song in format 1.24, which had no Session View tables.
+        SQLite::Database db(media::pathUtf8(path), SQLite::OPEN_READWRITE);
+        db.exec("DROP TRIGGER clips_validate_session_insert; DROP TRIGGER clips_validate_session_update;"
+                "DROP TABLE clip_launch; DROP TABLE clip_slots; DROP TABLE scenes;"
+                "UPDATE adi_meta SET value='24' WHERE key='schema_minor'; PRAGMA user_version=1024;");
+    }
+    struct Volume {
+        Volume() {
+            media::PublishHooks hooks;
+            hooks.syncDirectory = [](const fs::path &) { return std::make_error_code(std::errc::io_error); };
+            Store::setSafetyCopyVolumeForTest(hooks);
+        }
+        ~Volume() { Store::setSafetyCopyVolumeForTest({}); }
+    } volume;
+    auto doc = ui::ProjectDocument::open(path, false, {}, error);
+    check(doc != nullptr, "no safety copy: the older project opens");
+    if (!doc) {
+        std::printf("no safety copy open: %s\n", error.c_str());
+        return;
+    }
+    check(doc->store().readOnly() && doc->warning().find("safety copy") != std::string::npos &&
+              doc->warning().find("Save As") != std::string::npos &&
+              doc->warning().find("write-protected") == std::string::npos,
+          "no safety copy: the open notice says why it is read-only, without blaming file permissions");
+    OpRequest rename;
+    rename.opType = "track.rename";
+    rename.payload = {{"id", 4}, {"name", "Kept by Save As"}};
+    check(!doc->ops().submit(rename).ok, "no safety copy: an edit is refused");
+    const auto saved = dir / "Saved" / "Saved.adi";
+    fs::create_directory(saved.parent_path());
+    check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
+          "no safety copy: Save As gives an editable project");
+}
 void outsideProjectEdits(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true, {}, error);
@@ -13049,6 +13736,244 @@ void automaticDailyVersions(const std::filesystem::path &path) {
               persisted.back().opSeq == closedHead && reopened->view().storeCurrent(reopened->store()),
           "SC-156: closing keeps the last edit and reopening without changes takes no new snapshot");
 }
+int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
+                       const std::filesystem::path &workFolder) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    if (!doc) {
+        std::fprintf(stderr, "crashMidiTakeChild open failed: %s\n", error.c_str());
+        return 2;
+    }
+    doc->enableRecordingRecovery();
+    const bool mixed = mode == "mixed-linear";
+    const bool loop = mode == "midi-loop";
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest req;
+        req.opType = type;
+        req.payload = std::move(payload);
+        return doc->ops().submit(req).ok;
+    };
+    bool ready = set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                 set("track.setMonitorMode", {{"id", 2}, {"mode", 1}});
+    if (mixed)
+        ready = ready && set("track.setArm", {{"id", 4}, {"armed", true}});
+    if (loop) {
+        ready = ready && set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", textproj::kPPQ}});
+    }
+    if (!ready || !doc->synchronise()) {
+        std::fprintf(stderr, "crashMidiTakeChild setup failed\n");
+        return 3;
+    }
+    doc->prepare(48000, 64);
+    if (!doc->startRecording(0, mixed ? 1 : 0, false, 0, media::pathUtf8(workFolder))) {
+        std::fprintf(stderr, "crashMidiTakeChild startRecording failed: %s\n", doc->error().c_str());
+        return 4;
+    }
+    std::array<float, 64> input{}, left{}, right{};
+    input.fill(0.25f);
+    const float *channels[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.in = mixed ? channels : nullptr;
+    io.numIn = mixed ? 1 : 0;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    block();
+    // Released note (key 64) + MPE expression + Mod Wheel CC + still-held note (key 67)
+    (void)doc->session().enqueueMidiInput(96, {0, engine::EventType::NoteOn, 0, 64, 9, 0, 0.75}, 96, 0);
+    (void)doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteExpression, 0,
+                                                static_cast<std::uint16_t>(ExpressionDim::Pressure), 9, 0, 0.6}, 112, 0);
+    (void)doc->session().enqueueMidiInput(120, {0, engine::EventType::Controller, 0, 0, 0, 1, 0.5}, 120, 0);
+    block();
+    (void)doc->session().enqueueMidiInput(160, {0, engine::EventType::NoteOff, 0, 64, 9, 0, 0.4}, 160, 0);
+    (void)doc->session().enqueueMidiInput(176, {0, engine::EventType::NoteOn, 0, 67, 10, 0, 0.85}, 176, 0);
+    block();
+    if (loop) {
+        // Run past 1 beat (24000 samples at 48 kHz / 120 BPM) into pass 2, then play a note on pass 2.
+        while (io.streamTimeSamples < 24128)
+            block();
+        (void)doc->session().enqueueMidiInput(io.streamTimeSamples + 16,
+                                              {0, engine::EventType::NoteOn, 0, 72, 11, 0, 0.9},
+                                              io.streamTimeSamples + 16, 0);
+        block();
+        (void)doc->session().enqueueMidiInput(io.streamTimeSamples + 16,
+                                              {0, engine::EventType::NoteOff, 0, 72, 11, 0, 0.25},
+                                              io.streamTimeSamples + 16, 0);
+        block();
+    } else {
+        for (int b = 0; b < 4; ++b)
+            block();
+    }
+    if (mixed) {
+        // The audio writer runs on its own thread. Crash only once recorded frames are in the file: its header
+        // alone is longer than 44 bytes, and Windows may list an open file with an old size, so read the file.
+        const auto audioArrived = [&] {
+            std::error_code ec;
+            for (std::filesystem::recursive_directory_iterator it(workFolder, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->path().filename() != "take-0.wav")
+                    continue;
+                std::ifstream in(it->path(), std::ios::binary);
+                const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const auto data = bytes.find("data", 12);
+                if (data != std::string::npos && bytes.size() >= data + 8 + 64 * 4)
+                    return true;
+            }
+            return false;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!audioArrived()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "crashMidiTakeChild: no recorded audio reached the disk in 20 seconds\n");
+                std::_Exit(38);
+            }
+            doc->tick(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    // Simulate an immediate process crash before Stop: no destructors, no stopRecording().
+    std::_Exit(37);
+}
+
+void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+    namespace fs = std::filesystem;
+    const auto exe = fs::canonical(executable);
+    const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(workFolder))
+            return std::nullopt;
+        const auto root = fs::canonical(workFolder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    const auto runCase = [&](const char *mode, const char *slug, bool mixed, bool loop, bool corruptTail,
+                             bool emptyAudio = false) {
+        std::string error;
+        const auto project = dir / (std::string(slug) + ".adi");
+        const auto workFolder = dir / (std::string(slug) + "-work");
+        {
+            auto init = ui::ProjectDocument::open(project, true, {}, error);
+            check(init != nullptr, "SC-680: create project for crash recovery");
+            if (!init)
+                return;
+        }
+        const auto child = scan::runProcess(exe, {"--crash-midi-take", mode, media::pathUtf8(project), media::pathUtf8(workFolder)});
+        check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+              "SC-680: recording child crashed mid-take before Stop");
+        if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
+            return;
+        if (corruptTail && fs::is_directory(workFolder)) {
+            for (const auto &entry : fs::directory_iterator(workFolder)) {
+                const auto journal = entry.path() / "midi.jsonl";
+                if (fs::is_regular_file(journal)) {
+                    std::ofstream out(journal, std::ios::app | std::ios::binary);
+                    out << "{\"schema\":1,\"trun";
+                }
+            }
+        }
+        if (emptyAudio) {
+            // As if the crash came before the first audio block was written: only the file's header is there.
+            bool emptied = false;
+            for (const auto &entry : fs::recursive_directory_iterator(workFolder)) {
+                if (entry.path().filename() != "take-0.wav")
+                    continue;
+                std::string bytes;
+                {
+                    std::ifstream in(entry.path(), std::ios::binary);
+                    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                const auto data = bytes.find("data", 12);
+                if (data != std::string::npos) {
+                    fs::resize_file(entry.path(), data + 8);
+                    emptied = true;
+                }
+            }
+            check(emptied, "SC-680: the interrupted take's audio file is cut back to its header");
+        }
+        const auto found = findTakeIn(workFolder);
+        const bool hasTrack2 = found && std::ranges::find(found->tracks, std::int64_t{2}) != found->tracks.end();
+        const bool hasTrack4 = !mixed || (found && std::ranges::find(found->tracks, std::int64_t{4}) != found->tracks.end());
+        check(found.has_value() && hasTrack2 && hasTrack4 && !found->projectName.empty() && !found->trackNames.empty(),
+              mixed ? "SC-680: launch discovery finds interrupted mixed audio+MIDI take with both tracks"
+                    : loop ? "SC-680: launch discovery finds interrupted MIDI loop take even with truncated tail"
+                           : "SC-680: launch discovery finds interrupted MIDI-only take");
+        if (!found)
+            return;
+        auto doc = ui::ProjectDocument::open(project, false, {}, error);
+        check(doc != nullptr, "SC-680: reopen project for recovery");
+        if (!doc)
+            return;
+        const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+        const auto undoBefore = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+        check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+              "SC-680: Recover Interrupted Recording runs and settles");
+        const auto landed = doc->takeLanded();
+        const int expectedClips = mixed && !emptyAudio ? 2 : 1;
+        const int clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+        check(landed && landed->ok && clipsAfter == clipsBefore + expectedClips,
+              (std::string(mixed ? "SC-680: mixed recovery places both audio and MIDI clips"
+                                 : "SC-680: MIDI recovery places the interrupted MIDI clip") +
+               " (" + std::to_string(clipsAfter - clipsBefore) + " new, " + (landed ? landed->message : "nothing landed") + ")")
+                  .c_str());
+        check((landed && landed->message.find("None of its audio") != std::string::npos) == emptyAudio,
+              "SC-680: recovery says so when, and only when, the take's audio never reached the disk");
+        // Verify MIDI clip contents: key 64 (released + pressure) + key 67 (held across crash) + CC 1 (+ key 72 for loop).
+        std::int64_t midiClipId = 0;
+        {
+            SQLite::Statement q(doc->store().db(), "SELECT id FROM clips WHERE track_id = 2 AND kind = 'midi' ORDER BY id DESC LIMIT 1");
+            if (q.executeStep())
+                midiClipId = q.getColumn(0).getInt64();
+        }
+        const auto details = midiClipId != 0 ? engine::readClipDetails(doc->store(), midiClipId, true, true) : engine::ClipDetailsRead{};
+        const bool has64 = details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+            return n.key == 64 && n.velocity > 0 && n.durationTicks >= 1;
+        });
+        const bool has67 = details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+            return n.key == 67 && n.velocity > 0 && n.durationTicks >= 1;
+        });
+        const bool has72 = !loop || (details.clip && std::ranges::any_of(details.clip->notes, [](const auto &n) {
+            return n.key == 72 && n.velocity > 0;
+        }));
+        const bool hasExpr = details.clip && !details.clip->noteExpressions.curves.empty();
+        bool hasCc = false;
+        if (midiClipId != 0) {
+            const auto controls = controllers::readLanes(doc->store(), midiClipId);
+            hasCc = std::ranges::any_of(controls.lanes, [](const auto &lane) {
+                return lane.controller == 1 && !lane.points.empty();
+            });
+        }
+        check(has64 && has67 && has72 && hasExpr && hasCc,
+              loop ? "SC-680: recovered MIDI loop clip keeps notes from both passes, held note, expression and CC"
+                   : "SC-680: recovered MIDI clip keeps released note, held note closed at crash, expression and CC");
+        // One Undo step removes the entire recovered take (both audio & MIDI when mixed).
+        const auto undoAfter = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
+        check(undoAfter != undoBefore && doc->ops().undo().ok && doc->synchronise() &&
+                  doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt() == clipsBefore &&
+                  (doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0) == undoBefore,
+              "SC-680: recovered take is one single Undo step");
+        // Never placed twice (even after Undo!).
+        const bool refusedSecond = doc->startTakeRecovery(*found) && doc->settleRecording();
+        const auto secondOutcome = doc->takeLanded();
+        check(!refusedSecond || (secondOutcome && !secondOutcome->ok &&
+                                 secondOutcome->message.find("already") != std::string::npos),
+              "SC-680: recovered MIDI take is never placed twice");
+        check(!findTakeIn(workFolder).has_value(),
+              "SC-680: launch discovery no longer offers an already-recovered MIDI take");
+    };
+    runCase("midi-linear", "sc680-midi-linear", false, false, false);
+    runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
+    runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
+    runCase("midi-loop", "sc680-midi-loop", false, true, true);
+}
+
 int main(int argc, char **argv) {
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
@@ -13058,6 +13983,34 @@ int main(int argc, char **argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::string_view(argv[1]) == "--sc09-render-only") {
+        test::TempDirectory dir("ui_document", "sc09-render");
+        unannouncedPatchReachesExportAndFreeze(dir.path());
+        pluginWindowStateUndo(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 5 && std::string_view(argv[1]) == "--crash-midi-take") {
+        return crashMidiTakeChild(argv[2], media::pathFromUtf8(argv[3]), media::pathFromUtf8(argv[4]));
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--midi-recovery-only") {
+        test::TempDirectory dir("ui_document", "midi-recovery");
+        midiCrashRecovery(dir.path(), media::pathFromUtf8(argv[0]));
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--sc170-compaction-only") {
+        test::TempDirectory dir("ui_document", "sc170-compaction");
+        historyFileCompactionRespectsTransportAndClose(dir.path() / "sc170.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--phase-nudge-only") {
+        test::TempDirectory dir("ui_document", "phase-nudge");
+        phaseNudgeDuringPlayback(dir.path() / "phase-nudge.adi");
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--swap-zone-only") {
         test::TempDirectory dir("ui_document", "swap-zone");
         hotSwapLiveState(dir.path());
@@ -13431,6 +14384,8 @@ int main(int argc, char **argv) {
         newerProjectNotice(newerDir.path());
         test::TempDirectory protectedDir("ui_document", "write-protected");
         writeProtectedProject(protectedDir.path());
+        test::TempDirectory noSafetyCopyDir("ui_document", "no-safety-copy");
+        projectWithoutSafetyCopy(noSafetyCopyDir.path());
         test::TempDirectory refusedDir("ui_document", "refused");
         discardRefusalSaid(refusedDir.path());
         test::TempDirectory dragDir("ui_document", "drag");
@@ -14503,6 +15458,7 @@ int main(int argc, char **argv) {
     }
     deviceGraphWorkers(temp.path());
     unusableFormatSaid(temp.path());
+    newerSongKeepsMpeOutput(temp.path());
     refusedBeginOwnership(temp.path());
     playbackProblemProjection();
     interruptedStartup(temp.path());
@@ -14548,13 +15504,17 @@ int main(int argc, char **argv) {
     songFolderDevicePresets(temp.path());
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
+    unannouncedPatchReachesExportAndFreeze(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
     historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
+    historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
+    phaseNudgeDuringPlayback(temp.path() / "phase-nudge.adi");
     reportedDeviceLatency(temp.path());
     selectedOrArmedInstrumentStaysAwake(temp.path());
     slowProjectOpen(temp.path());
     backgroundWorkersOpenReadOnly(temp.path());
     manyDeviceTickSpeed(temp.path());
+    midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
