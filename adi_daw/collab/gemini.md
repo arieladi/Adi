@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/sc547-tempo-point-release` at `7188a6173` — LAND
+
+- **Branch:** `codex/sc547-tempo-point-release` (`7188a6173`, commits `0157d5b34`..`7188a6173`)
+- **Diff checked:** `adi_daw/src/juce/ui_arrangement.cpp` (+15/-3), `adi_daw/tests/test_ui_shell.cpp` (+31)
+- **Merge check vs `origin/main` (`0c6da7b7b`):** clean, 0 conflicts (`git merge-tree` -> `532979986d52`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - `ArrangementCanvas::mouseUp` (`ui_arrangement.cpp:11183-11190`) promotes a held `pointDrag_` that first crossed the drag threshold on release via `beginSingleAutomationDrag(*pointDrag_, e)` into the existing `automationDrag_` commit path, and calls `clearAutomationValueReadout()` so the live value readout clears after release.
+  - `ArrangementCanvas::keyPressed` (`ui_arrangement.cpp:12206-12213`) handles `Escape` while `pointDrag_` is active before `automationKeyPressed(k)` can consume it, resetting `pointDrag_`/`chosenPoint_`, setting `contextMenuPress_ = true`, and clearing the value readout.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Press an existing Song Tempo (or automation) breakpoint, press `Escape` to cancel, and release with a 1-pixel slip:** **Does NOT delete or move the breakpoint.** `keyPressed` (`ui_arrangement.cpp:12206-12212`) runs before `automationKeyPressed` (`12224`), clears `pointDrag_` and `chosenPoint_`, and sets `contextMenuPress_ = true`, so `mouseUp` (`11150-11151`) consumes the release and returns before `finishAutomationPointClick` or `commitAutomationDrag`.
+  2. **Drag a breakpoint quickly when its first motion past slop arrives only at `mouseUp` (or after the underlying envelope/track changed):** **Does NOT drop the move, split Undo, or edit a stale point.** `beginSingleAutomationDrag` (`ui_arrangement.cpp:7910-7937`) validates `automationPickIsCurrent`, `editableEnvelope`, and matching `(id, time, value)` before creating `automationDrag_`, which then runs `updateAutomationDrag(e)` and one `commitAutomationDrag(drag)` (`11188,11203`) — one Undo step and no stuck readout (`11189`).
+  3. **Click a breakpoint without moving past the drag threshold (stationary click or sub-threshold slip):** **Does NOT accidentally trigger a drag.** `pressMoved(e)` is false at `11183`, so `pointDrag_` falls through unchanged to `11230-11240` (`finishAutomationPointClick`).
+
+---
+
 ## 2026-12-29 — Review: `codex/sc243-shaper-release` at `8fadba651` — LAND
 
 - **Branch:** `codex/sc243-shaper-release` (`8fadba651`, commits `71dbd91f3`..`8fadba651`)
