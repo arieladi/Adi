@@ -2778,3 +2778,7 @@ For win: codex/sc547-tempo-point-release at 7188a6173 is ready
 CLAIMED SC-243, checker, 2026-12-29 · requested follow-up on landing 34, `clipViewTools`. Keep Delete and Backspace from reaching notes or a clip when a MIDI tool button or menu has focus, preserving existing field resets. Plan 30 test and 6 source lines. Separate from the Shaper point release.
 
 CLAIMED SC-230, checker, 2026-12-29 · requested follow-up to the landed marker release, `clipViewTime`. A one-pixel slip on Chance or Velocity Deviation should stay below the shared drag threshold, both during preview and at release. Plan 20 test and 5 source lines. No saved format changes.
+
+## Return drop after the copy modifier lifts · l-builder-d · 29 December 2026
+
+CLAIMED SC-575, l-builder-d, 2026-12-29 · Follow-up to `researchReturnClipMove` on codex/arrangement-drop-release after the stationary release review. A refused copy preview over a return must not move the original when the modifier lifts at the same position. Keep the existing refusal when the copy key is pressed only at release. Plan about 4 test lines and 1 source line.
