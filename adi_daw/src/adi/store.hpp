@@ -40,6 +40,7 @@ namespace media { struct FileIdentity; class ProjectFileLease; }
 namespace plugin_editor_save { struct Image; }
 class RackAutoSelect;
 class Store;
+struct OpRequest;
 namespace ui { class ProjectDocument; }
 namespace control { [[nodiscard]] std::string projectFileConsentBinding(const Store&); }
 namespace freeze {
@@ -47,6 +48,7 @@ bool validated(Store&) noexcept;
 void remember(Store&) noexcept;
 void validate(Store&, bool source);
 std::vector<std::int64_t> staleVolumeTracks(Store&);
+bool liveControlsOutsideSources(Store&, std::span<const OpRequest>);
 }
 namespace detail {struct AppliedDomain; struct AppliedSourceAccess; void hardenProjectDatabase(SQLite::Database&) noexcept;}
 namespace gesture::detail {struct Domain; struct DomainAccess; class NavigationPermit;}
@@ -436,9 +438,12 @@ private:
     friend void freeze::remember(Store&) noexcept;
     friend void freeze::validate(Store&, bool source);
     friend std::vector<std::int64_t> freeze::staleVolumeTracks(Store&);
+    friend bool freeze::liveControlsOutsideSources(Store&, std::span<const OpRequest>);
     std::int64_t frozenValidationChanges_=-1,frozenValidationDataVersion_=-1;
     std::int64_t frozenValidationSchema_=-1,frozenValidationTempSchema_=-1;
     std::vector<std::int64_t> frozenVolumeStaleTracks_;
+    // Tracks a frozen render depends on whose live controls are in its source hash.
+    std::vector<std::int64_t> frozenLiveSources_;
 
     Store(std::unique_ptr<SQLite::Database>, std::filesystem::path, bool readOnly,
           std::shared_ptr<media::ProjectFileLease>);

@@ -2798,8 +2798,11 @@ shape, then installs it. The inverse swaps the two captures. No filesystem or
 device loading occurs in apply. After a native batch, undo or redo, frozen
 source fingerprints and flags must remain valid; edits to baked source material
 require unfreezing first. Root fader, pan, width, phase, delay, mute, solo and
-outgoing sends stay live. Freeze preparation/publication is described in
-ENGINE-FREEZE.md.
+outgoing sends stay live. So do the fader, pan, mute and Audio To of a track
+whose plug-in output a frozen track hears (ADR-0292). A live control on a
+track whose mix the freeze does hear, such as a key source after its mixer,
+takes the full check and is refused, so the song stays editable. Freeze
+preparation/publication is described in ENGINE-FREEZE.md.
 
 Group freeze also uses group.setFreezeScope with id and closed before/after
 objects containing members (null, or captured id/armed pairs). Installation

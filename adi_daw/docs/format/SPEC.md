@@ -932,6 +932,15 @@ an Audio From other than a plug-in output, because a frozen track monitors
 no input. Both stay editable and keep the freeze. A plug-in output feed and
 the Audio To of a child inside a frozen group are in the render.
 
+When a frozen track hears another track's plug-in output, the source's
+clips, devices, device automation and plug-in state are in the render. Its
+fader, pan, split pan, mute, solo, lock, place in the track list and Audio
+To are not, because the output leaves the plug-in before them. They stay
+editable on the source and keep the freeze. Another track's Audio To counts
+only where Normal would send its sound into the render. No render plays a
+monitored Audio From other than a plug-in output, so only that one counts
+on any track.
+
 The essential project marker `org.adidaw.track-routing/audio_io`, minimum
 reader 1031, says that a reader which ignores these tables would play a
 different sound. Every 1.31 song carries it for the life of the schema, with

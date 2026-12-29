@@ -883,7 +883,7 @@ CommitResult OpJournal::commitImpl(std::span<const OpRequest> reqs, const Commit
         freeze::validate(
             store_,
             !(frozenWasValid && !options.beforeCommit && freeze::liveControlBatch(reqs) &&
-              freeze::groupControlsLive(db, reqs) &&
+              freeze::groupControlsLive(db, reqs) && freeze::liveControlsOutsideSources(store_, reqs) &&
               db.execAndGet(
                     "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name COLLATE "
                     "NOCASE IN ('tracks','mixer_strip','project') UNION ALL SELECT 1 FROM sqlite_temp_master "
