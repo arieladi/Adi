@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -2245,6 +2246,13 @@ std::error_code occupyThenRefuse(const fs::path&, const fs::path& target) {
 }
 std::error_code cannotFlush(const fs::path&) { return std::make_error_code(std::errc::operation_not_supported); }
 std::error_code flushFails(const fs::path&) { return std::make_error_code(std::errc::io_error); }
+std::error_code quotaUsedUp(const fs::path&) {
+#ifdef _WIN32
+    return {1295, std::system_category()}; // ERROR_DISK_QUOTA_EXCEEDED
+#else
+    return {EDQUOT, std::generic_category()};
+#endif
+}
 
 /// A full disk under one folder: SQLite may add no page to a file there.
 struct FullDisk {
@@ -2291,7 +2299,8 @@ std::vector<std::string> namesIn(const fs::path& folder) {
 
 /// The 1.24 song opens to look at, says what to do, is not touched, and Save
 /// As to another folder makes an editable, upgraded song of it.
-void checkOpensWithoutUpgrade(const fs::path& song, StoreError writerRefusal, const std::string& when) {
+void checkOpensWithoutUpgrade(const fs::path& song, StoreError writerRefusal, const std::string& when,
+                              bool noRoom = true) {
     const auto bytes = readFile(song);
     const auto names = namesIn(song.parent_path());
     adi::test::TempDirectory elsewhere("migrate", "another-disk");
@@ -2306,9 +2315,10 @@ void checkOpensWithoutUpgrade(const fs::path& song, StoreError writerRefusal, co
         check(opened->db().execAndGet("SELECT count(*) FROM clips").getInt() == 5 &&
                   opened->db().execAndGet("SELECT count(*) FROM scenes").getInt() == 0,
               when + ": its music is there, and the tables it lacks read as empty");
-        check(opened->lastError().find("space") != std::string::npos &&
+        check((opened->lastError().find("space") != std::string::npos) == noRoom &&
+                  opened->lastError().find("pen it again") != std::string::npos &&
                   opened->lastError().find("Save As") != std::string::npos,
-              when + ": the message names both ways out: " + opened->lastError());
+              when + ": the message names both ways out, and space only where the disk is full: " + opened->lastError());
         check(!opened->upgradeRefusalCause().empty(), when + ": the technical cause is kept for a log");
         check(!addRemark(*opened), when + ": an edit is refused");
         if (attempt == 0) {
@@ -2407,7 +2417,18 @@ void testSafetyCopyFlush() {
     media::PublishHooks hooks;
     hooks.syncDirectory = flushFails;
     const SafetyCopyVolume volume(hooks);
-    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a failed flush");
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a failed flush", false);
+    hooks.syncDirectory = quotaUsedUp;
+    Store::setSafetyCopyVolumeForTest(hooks);
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a flush refused by a used-up quota");
+    hooks = {};
+    hooks.syncFile = quotaUsedUp;
+    Store::setSafetyCopyVolumeForTest(hooks);
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a write refused by a used-up quota");
+    hooks = {};
+    hooks.rename = [](const fs::path&, const fs::path&) { return std::make_error_code(std::errc::permission_denied); };
+    Store::setSafetyCopyVolumeForTest(hooks);
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a folder that refuses the copy's name", false);
 }
 
 void testUpgradeOnAFullDisk() {

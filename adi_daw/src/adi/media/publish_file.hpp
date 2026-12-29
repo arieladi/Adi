@@ -81,6 +81,8 @@ struct FileRevisionDigest {
 // EINVAL, ENOTTY, ENOSYS; Windows invalid function / not supported), not a
 // failed write. Publication goes ahead with a warning rather than refusing.
 [[nodiscard]] bool syncUnsupported(const std::error_code&) noexcept;
+// The disk is full, or this person's quota on it is used up.
+[[nodiscard]] bool outOfDiskSpace(const std::error_code&) noexcept;
 // Test support, for the calling thread: make the full file flush (F_FULLFSYNC
 // on macOS) and its plain fallback (fsync) fail with these errors. Empty
 // codes use the real OS; default-constructed faults restore it.
@@ -130,6 +132,7 @@ struct PublishResult {
     bool durabilityConfirmed = false;
     std::string digest{}; // BLAKE3 hex when supplied or captured at publication.
     bool flushUnsupported = false; // Unconfirmed only because this volume cannot flush.
+    bool diskFull = false; // Failed or unconfirmed because the disk or the quota is full (publishFile).
 };
 // CheckedRenameFallback is for a private file returning to a name it left
 // moments ago (an export rollback on exFAT, FAT32 or SMB), or taking a name

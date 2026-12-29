@@ -1409,12 +1409,17 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             db = std::move(reader);
             effectiveReadOnly = true;
             upgradeRefusalCause = std::move(why);
-            upgradeRefusal = copying
-                ? "ADI could not save a safety copy of this project beside it, so the project was not upgraded and "
-                  "opened read-only. Free some space on this disk and open it again, or use Save As to save it on "
-                  "another disk."
-                : "This disk has too little space to upgrade this project, so it opened read-only. Free some space "
-                  "and open it again, or use Save As to save it on another disk.";
+            if (!copying)
+                upgradeRefusal = "This disk has too little space to upgrade this project, so it opened read-only. Free "
+                                 "some space and open it again, or use Save As to save it on another disk.";
+            else if (safetyCopy.diskFull)
+                upgradeRefusal = "ADI could not save a safety copy of this project beside it, so the project was not "
+                                 "upgraded and opened read-only. Free some space on this disk and open it again, or "
+                                 "use Save As to save it on another disk.";
+            else
+                upgradeRefusal = "ADI could not save a safety copy of this project beside it, so the project was not "
+                                 "changed and opened read-only. Open it again, or use Save As to save it in another "
+                                 "place.";
         }
     }
     if (olderSupportedFormat && effectiveReadOnly) {

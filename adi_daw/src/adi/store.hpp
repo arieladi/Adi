@@ -240,8 +240,8 @@ public:
     /// `MigrationFailed` and nothing is returned. Opened read-only, the file is
     /// never written: each table it lacks is stood in for by an empty TEMP
     /// table on this connection, so every reader sees "no rows". The same
-    /// read-only state is returned when the disk has no room for the safety copy
-    /// or the upgrade; `upgradeRefusal()` then says so.
+    /// read-only state is returned when the safety copy cannot be saved or the
+    /// disk has no room for the upgrade; `upgradeRefusal()` then says so.
     static std::unique_ptr<Store> open(const std::filesystem::path&, StoreError&,
                                        bool readOnly = false);
     /// The headless changeset writer must be the only holder of this project.
@@ -447,6 +447,7 @@ private:
         std::filesystem::path path;
         std::optional<media::FileIdentity> identity;
         bool sourceChanged = false; // the song at this path is no longer the one that was opened
+        bool diskFull = false;      // no copy, because the disk or the quota is full
         void remove() noexcept;     // only the file this open published
     };
     /// Throws when no safety copy is left behind.

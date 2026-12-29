@@ -680,6 +680,7 @@ PublishResult publishedResult(const fs::path& target,const FileIdentity& identit
         const auto error=sync?sync(folder):syncFolder(folder);
         result.durabilityConfirmed=!error && !identityUnconfirmed;
         result.flushUnsupported=!identityUnconfirmed && syncUnsupported(error);
+        result.diskFull=outOfDiskSpace(error);
         if(error) {
             auto syncWarning="file published; directory sync could not be confirmed: "+error.message();
             if(!result.warning.empty())result.warning+="\n"+syncWarning;
@@ -1187,6 +1188,15 @@ bool syncUnsupported(const std::error_code& error) noexcept {
     return false;
 #endif
 }
+bool outOfDiskSpace(const std::error_code& error) noexcept {
+    if(error==std::errc::no_space_on_device)return true;
+#if defined(_WIN32)
+    return error.category()==std::system_category() && (error.value()==ERROR_DISK_FULL ||
+        error.value()==ERROR_HANDLE_DISK_FULL || error.value()==ERROR_DISK_QUOTA_EXCEEDED);
+#else
+    return error.value()==EDQUOT && (error.category()==std::system_category() || error.category()==std::generic_category());
+#endif
+}
 void injectSyncFaultsForTest(SyncFaults faults) noexcept {
     injectedSyncFaults=faults;
 }
@@ -1436,6 +1446,11 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             const auto current=identityAt(source,identityError);
             return current && *current==*identity;
         };
+        const auto refused=[](const char* step,const std::error_code& error,bool fallback=false) {
+            PublishResult result{PublishStatus::failed,fallback,step+error.message()};
+            result.diskFull=outOfDiskSpace(error);
+            return result;
+        };
         unsigned retries=0;
         const auto retry=[&](const std::error_code& error) {
             if(!transientRename(error) || retries==7)return false;
@@ -1450,7 +1465,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             synced=hooks.syncFile?hooks.syncFile(source):syncStaged(source);
         }while(synced && !hooks.stop.stop_requested() && retry(synced));
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
-        if(synced && !syncUnsupported(synced))return {PublishStatus::failed,false,"sync staging file: "+synced.message()};
+        if(synced && !syncUnsupported(synced))return refused("sync staging file: ",synced);
         std::string digest=hooks.digest;
         if(digest.empty() && hooks.captureDigest) {
             if(!sameStage())return {PublishStatus::failed,false,"staging file changed before hashing"};
@@ -1488,7 +1503,7 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
         if(hooks.stop.stop_requested())return {PublishStatus::cancelled,false,{}};
         if (error == std::errc::file_exists) return {PublishStatus::exists, false, error.message()};
         if(policy==PublishPolicy::CheckedRenameFallback) {
-            if(!unsupportedRename(error))return {PublishStatus::failed,false,"exclusive rename: "+error.message()};
+            if(!unsupportedRename(error))return refused("exclusive rename: ",error);
             // exFAT, FAT32 and some SMB or FUSE volumes have no exclusive
             // rename. Check the name is still free right before a plain one.
             if(!sameStage())return {PublishStatus::failed,false,"staging file changed before checked rename"};
@@ -1502,12 +1517,12 @@ PublishResult publishFileImpl(const fs::path& source, const fs::path& target, co
             if(hooks.stop.stop_requested())return {PublishStatus::cancelled,true,{}};
             const auto plain=renameChecked(source,target);
             if(plain==std::errc::file_exists)return {PublishStatus::exists,true,plain.message()};
-            if(plain)return {PublishStatus::failed,true,"checked rename: "+plain.message()};
+            if(plain)return refused("checked rename: ",plain,true);
             auto result=unflushed(publishedResult(target,*identity,hooks.syncDirectory,std::move(digest),hooks.retryWait));
             result.usedFallback=true;
             return result;
         }
-        if(policy==PublishPolicy::AtomicOnly)return {PublishStatus::failed,false,"atomic publication: "+error.message()};
+        if(policy==PublishPolicy::AtomicOnly)return refused("atomic publication: ",error);
         if(!sameStage())return {PublishStatus::failed,false,"staging file changed before copy fallback"};
         copying = true;
         const auto expected = blake3FileNoBlock(source, hooks.stop);
