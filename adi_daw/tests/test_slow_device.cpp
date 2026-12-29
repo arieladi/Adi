@@ -14,6 +14,7 @@
 //     is before it on the track, in playback and in an Export of the same song (SC-702).
 // T5: a group switched off by its automation shows its meter as off where its beat leaves Main, when
 //     a slow device is in the group (SC-702).
+// T6: that same step releases MIDI on the right sample, direct to a port and through a track (SC-702).
 #include "adi/audio/wav_file.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/media/media_ops.hpp"
@@ -25,10 +26,12 @@
 #include "adi/ui/audio_drop.hpp"
 #include "adi/ui/automation_mode.hpp"
 #include "adi/ui/export_choices.hpp"
+#include "adi/ui/midi_output_feed.hpp"
 #include "adi/ui/project_document.hpp"
 #include "adi/ui/track_edits.hpp"
 #include "juce/builtin_host.hpp"
 #include "juce/device_core.hpp"
+#include "midi_destinations_fixture.hpp"
 #include "temp_directory.hpp"
 #include "track_render_wait.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -810,6 +813,22 @@ void builtinStepBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
 #endif
 }
 
+// Draw the Track Activator step with three Add Breakpoint edits, as in Automation Mode.
+void muteAtBeatFive(ui::ProjectDocument &doc, std::int64_t track, const std::string &label) {
+    const auto activator = ui::activatorTarget(track);
+    const std::array<std::pair<std::int64_t, double>, 3> points{{{0, 0.0}, {kBarTicks, 0.0}, {kBarTicks, 1.0}}};
+    for (const auto &[tick, value] : points) {
+        const auto snap = doc.view().current();
+        ui::AutomationIds ids;
+        ids.lane = doc.store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_lanes").getInt64();
+        ids.data = doc.store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_data").getInt64();
+        ids.point = 1;
+        auto ops = ui::addAutomationPoint(ui::envelopeOf(*snap, activator), activator, tick, value, 0.0, ids);
+        require(!ops.empty() && doc.ops().submit(std::move(ops)).ok && doc.synchronise(),
+                label + ": add an activator breakpoint");
+    }
+}
+
 // T5. Track 4 plays a steady level through its slow device, inside a group panned hard left. The
 // group's Track Activator is drawn as Automation Mode draws it: on up to beat 5, off from beat 5 on.
 // Track 5 plays an impulse exactly at beat 5, panned hard right. A group switched off shows its meter
@@ -818,7 +837,6 @@ void builtinStepBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
 // block's last sample, so the check is the block (SC-702).
 void groupOffSignBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
     constexpr std::int64_t beat5 = 4 * kBeat;
-    constexpr std::int64_t beat5Ticks = 4 * textproj::kPPQ;
     const auto block = std::to_string(frames);
     const auto steady = folder / "group-steady.wav";
     {
@@ -844,19 +862,7 @@ void groupOffSignBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
         require(edit(*doc, "mixer.setPan", {{"id", group}, {"pan", -1.0}}) &&
                     edit(*doc, "mixer.setPan", {{"id", 5}, {"pan", 1.0}}),
                 label + ": pan the group left and track 5 right");
-        // Three Add Breakpoint batches on the group's Track Activator: on (Mute 0), then off (Mute 1).
-        const auto activator = ui::activatorTarget(group);
-        const std::array<std::pair<std::int64_t, double>, 3> points{{{0, 0.0}, {beat5Ticks, 0.0}, {beat5Ticks, 1.0}}};
-        for (const auto &[tick, value] : points) {
-            const auto snap = doc->view().current();
-            ui::AutomationIds ids;
-            ids.lane = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_lanes").getInt64();
-            ids.data = doc->store().db().execAndGet("SELECT COALESCE(MAX(id),0)+1 FROM automation_data").getInt64();
-            ids.point = 1;
-            auto ops = ui::addAutomationPoint(ui::envelopeOf(*snap, activator), activator, tick, value, 0.0, ids);
-            require(!ops.empty() && doc->ops().submit(std::move(ops)).ok && doc->synchronise(),
-                    label + ": add a breakpoint");
-        }
+        muteAtBeatFive(*doc, group, label);
 
         device::DeviceCore driver;
         require(driver.open(*doc, kRate, frames, frames).opened, label + ": open the software device");
@@ -892,6 +898,76 @@ void groupOffSignBehindSlowDevice(const fs::path &folder, std::int32_t frames) {
     }
 }
 
+// SC-702. Drive ProjectDocument as the window does and read the port worker's queue, without a
+// physical port. The held note crosses beat 5. A second note begins exactly on the muted side.
+void midiPortBehindSlowDevice(const fs::path &folder, std::int32_t frames, bool viaTrack) {
+    for (const bool slow : {false, true}) {
+        const auto route = std::string(viaTrack ? "via-track" : "direct");
+        const auto label = "T6 MIDI port " + route + ", blocks of " + std::to_string(frames) +
+                           (slow ? ", slow device" : ", no slow device");
+        auto doc = openSong(folder / (route + (slow ? "-slow-" : "-plain-") + std::to_string(frames) + ".adi"));
+        constexpr std::int64_t track = 2;
+        const std::int64_t sender = viaTrack ? 3 : track;
+        if (slow) loadSlowDevice(*doc, track);
+        if (viaTrack) {
+            test::installMidiTrackOutputs(doc->store());
+            require(edit(*doc, "routing.setMidiTrackOutput", {{"id", track}, {"destination", sender}, {"channel", 4}}),
+                    label + ": send to the other MIDI track");
+        }
+        require(edit(*doc, "routing.connect", {{"id", 81}, {"srcKind", "track"}, {"src", sender}, {"dstKind", "hw_out"},
+                                                {"dst", 0}, {"kind", "main"}, {"midiPort", "out:test"}, {"midiChannel", 7}}),
+                label + ": choose MIDI To");
+        require(edit(*doc, "clip.create", {{"id", 1}, {"track", track}, {"kind", "midi"}, {"pos", 0},
+                                             {"length", 2 * kBarTicks}}), label + ": make a MIDI clip");
+        for (int i = 0; i < 2; ++i)
+            require(edit(*doc, "note.insert", {{"clip", 1}, {"note", i + 1}, {"start", (3 + i) * textproj::kPPQ},
+                                               {"dur", 2 * textproj::kPPQ}, {"key", 60 + i}, {"vel", 100}}),
+                    label + ": draw a note");
+        muteAtBeatFive(*doc, track, label);
+        doc->prepare(kRate, frames);
+        auto feed = std::make_unique<ui::MidiOutputFeed>();
+        std::vector<float> left(static_cast<std::size_t>(frames)), right(left.size());
+        float *channels[]{left.data(), right.data()};
+        engine::AudioIo io;
+        io.frames = frames;
+        io.out = channels;
+        io.numOut = 2;
+        require(doc->mailbox().post(ui::TransportMailbox::Command::Locate, 0) &&
+                    doc->mailbox().post(ui::TransportMailbox::Command::Play), label + ": play");
+        std::int64_t start = -1, attack = -1, release = -1;
+        int notes = 0, releases = 0;
+        for (std::int64_t first = 0; start < 0 || first - start < kBar + 2 * kSlow; first += frames) {
+            require(first < 4 * kBar, label + ": playback did not start");
+            io.streamTimeSamples = first;
+            {
+                ui::MidiOutputFeed::Block output(*feed, first, static_cast<double>(first) * 1000.0 / kRate, kRate);
+                io.midiHardware = &output.sink;
+                doc->process(io);
+            }
+            if (start < 0 && doc->mailbox().playing()) start = first;
+            for (ui::MidiOutputFeed::Packet packet; feed->pop(packet);) {
+                if (packet.epoch != feed->revision()) continue;
+                require(packet.port == engine::midiPortKey("out:test") && packet.track == sender, label + ": right output");
+                const auto sample = std::llround(packet.dueMs * kRate / 1000.0) - start;
+                if ((packet.word & 0xfff00000u) == 0x20900000u) {
+                    ++notes;
+                    if (packet.word == 0x20963c64u) attack = sample; // channel 7, C, velocity 100
+                } else if (packet.word == (viaTrack ? 0x20863c00u : engine::kMidiHardwareRelease)) {
+                    // A track sends its own note-off. A direct port releases the whole route.
+                    ++releases;
+                    release = sample;
+                }
+            }
+        }
+        doc->release();
+        const auto delay = slow ? kSlow : 0;
+        std::printf("%s: note at %lld, release at %lld\n", label.c_str(), static_cast<long long>(attack),
+                    static_cast<long long>(release));
+        check(notes == 1 && attack == 3 * kBeat + delay, label + ": only the first note goes out, on beat 4");
+        check(releases == 1 && release == kBar + delay, label + ": beat 5 releases the held note exactly once");
+    }
+}
+
 void runAll(const fs::path &folder, std::string_view only) {
     for (const auto frames : kBlocks) {
         if (only.empty() || only == "T1") takeBesideSlowDevice(folder, frames);
@@ -899,23 +975,27 @@ void runAll(const fs::path &folder, std::string_view only) {
         if (only.empty() || only == "T3") freezeSlowTrack(folder, frames);
         if (only.empty() || only == "T4") builtinStepBehindSlowDevice(folder, frames);
         if (only.empty() || only == "T5") groupOffSignBehindSlowDevice(folder, frames);
+        if (only.empty() || only == "T6") {
+            midiPortBehindSlowDevice(folder, frames, false);
+            midiPortBehindSlowDevice(folder, frames, true);
+        }
     }
 }
 } // namespace
 
-// No argument runs every test. --slow-device-only runs them too, alone, and takes T1 to T5 to run one;
+// No argument runs every test. --slow-device-only runs them too, alone, and takes T1 to T6 to run one;
 // any other name is refused, so a typo never passes with no checks.
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string_view only;
     if (argc >= 2 && std::string_view(argv[1]) != "--slow-device-only") {
-        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5]]\n", argv[0]);
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5|T6]]\n", argv[0]);
         return 2;
     }
     if (argc >= 3) only = argv[2];
     if (argc > 3 || (argc == 3 && only != "T1" && only != "T2" && only != "T3" && only != "T4" &&
-                       only != "T5")) {
-        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5]]\n", argv[0]);
+                       only != "T5" && only != "T6")) {
+        std::printf("usage: %s [--slow-device-only [T1|T2|T3|T4|T5|T6]]\n", argv[0]);
         return 2;
     }
     try {

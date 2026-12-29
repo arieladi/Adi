@@ -3296,7 +3296,8 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     return followed;
 }
 namespace {
-bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::string &error, bool inTrack = false) {
+bool readClipboardDevice(Store &store, const RackAutoSelect &switches, std::int64_t id, DeviceCopy &out,
+                         std::string &error, bool inTrack = false) {
     auto copy = readDeviceCopy(store, id);
     if (!copy.ok) {
         error = copy.error.empty() ? "The device could not be copied." : copy.error;
@@ -3308,6 +3309,8 @@ bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::st
         error = "A rack with chains inside it cannot be copied yet (rack paste needs a nested chain image).";
         return false;
     }
+    if (copy.insert.at("rack").get<bool>())
+        copy.rackAutoSelect = switches.enabled(id, copy.insert.at("rackKind") == "drum");
     out = std::move(copy);
     error.clear();
     return true;
@@ -3375,7 +3378,7 @@ bool ProjectDocument::copyDeviceImage(std::int64_t id, DeviceCopy &out, bool inT
         const auto source = appliedSource(*store_);
         const auto sequence = source.sequence();
         DeviceCopy copy;
-        if (!readClipboardDevice(*store_, id, copy, error_, inTrack))
+        if (!readClipboardDevice(*store_, views_.rackAutoSelect(), id, copy, error_, inTrack))
             return false;
         const auto *entry = session_.entryFor(id);
         if (!store_->readOnly() && entry && !entry->placeholder && !entry->parked && !entry->retired &&
@@ -3569,7 +3572,7 @@ bool ProjectDocument::editDeviceRange(std::span<const DevicePanelData> selected,
             for (const auto &device : devices) {
                 if (clipboard) {
                     DeviceCopy copy;
-                    if (!readClipboardDevice(*store_, device.device, copy, error_))
+                    if (!readClipboardDevice(*store_, views_.rackAutoSelect(), device.device, copy, error_))
                         return false;
                     copied.push_back(std::move(copy));
                 }
@@ -4951,6 +4954,7 @@ bool ProjectDocument::pasteDevice(const DeviceCopy &copy, std::int64_t track, st
 bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int64_t track,
                                    std::optional<std::int64_t> before, DevicePaste mode) {
     PreparedDevicePaste prepared;
+    std::vector<std::int64_t> newIds;
     try {
         if (copies.empty())
             throw std::runtime_error("The device clipboard is empty.");
@@ -4995,7 +4999,6 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
                 floor = std::max(floor, copy.insert.at("id").get<std::int64_t>());
         RowIds ids(db);
         ids.reserve("devices", floor);
-        std::vector<std::int64_t> newIds;
         newIds.reserve(copies.size());
         for (std::size_t n = 0; n < copies.size(); ++n)
             newIds.push_back(ids.next("devices"));
@@ -5015,7 +5018,12 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
         return commitDevicePaste(s, p, actor);
     });
     error_ = result.error;
-    if (!result.ok || !synchronise())
+    if (!result.ok)
+        return false;
+    for (std::size_t i = 0; i < copies.size(); ++i)
+        if (copies[i].rackAutoSelect.has_value())
+            views_.rackAutoSelect().set(newIds[i], *copies[i].rackAutoSelect);
+    if (!synchronise())
         return false;
     feed_.publish(session_, realisedGeneration_);
     return true;

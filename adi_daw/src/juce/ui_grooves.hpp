@@ -35,6 +35,7 @@ private:
         int field = -1;
         groove::Pattern preview;
         double original = 0;
+        juce::Point<float> pointer; // where the last preview was read
         void paint(juce::Graphics&) override;
         void mouseDown(const juce::MouseEvent&) override;
         void mouseDrag(const juce::MouseEvent&) override;
