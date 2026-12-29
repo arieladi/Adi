@@ -4342,7 +4342,6 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     if (drag_ == Drag::Ruler) {
         time.pan(static_cast<double>(last_.x - e.x));
         time.zoom(std::pow(1.012, static_cast<double>(e.y - last_.y)), static_cast<double>(e.x));
-        last_ = e.getPosition();
     } else {
         auto low = std::int64_t{0}, high = sourceEnd_;
         const auto first = clip->loopStartTicks, length = loopLengthOf(*clip);
@@ -4366,11 +4365,12 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
         }
         preview_ = std::clamp(original_ + tickAt(e.x, e.mods) - downTick_, low, std::max(low, high));
     }
+    last_ = e.getPosition();
     repaint();
 }
 void SampleEditor::mouseUp(const juce::MouseEvent &e) {
     // The release can carry the final movement, even before the first preview.
-    if (drag_ == Drag::SourceRange || (drag_ == Drag::Ruler && e.getPosition() != last_))
+    if (drag_ == Drag::SourceRange || (drag_ != Drag::WarpMarker && e.getPosition() != last_))
         mouseDrag(e);
     const auto drag = std::exchange(drag_, Drag::None);
     const auto *clip = panel.details();

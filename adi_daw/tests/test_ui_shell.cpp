@@ -33922,6 +33922,31 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         edit.mouseUp(dragAt(edit, down, up));
         root.frame();
     };
+    // SC-192: check the release independently of the last preview. Undo each
+    // change so the next gesture starts with the same clip and marker positions.
+    const auto releaseMarker = [&](std::int64_t from, std::int64_t preview, std::int64_t to, int atY,
+                                   auto matches, const char *message) {
+        const auto head = History(document->store()).head();
+        const juce::Point<float> press{x(from), static_cast<float>(atY)};
+        edit.mouseDown(pressAt(edit, press, juce::ModifierKeys::leftButtonModifier));
+        if (from != preview)
+            edit.mouseDrag(dragAt(edit, press, {x(preview), press.y}, juce::ModifierKeys::leftButtonModifier));
+        edit.mouseUp(dragAt(edit, press, {x(to), press.y}));
+        root.frame();
+        const bool changed = History(document->store()).head() != head;
+        check(panel.details() && matches(*panel.details()) && changed == (to != from), message);
+        if (changed) {
+            check(root.command(AppCommands::Undo) && History(document->store()).head() == head,
+                  "SC-192: one Undo restores the waveform before the drag");
+            root.frame();
+        }
+    };
+    releaseMarker(2 * beat, 4 * beat, 2 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 2 * beat; },
+                  "SC-192: returning Start to the press leaves the clip and Undo alone");
+    releaseMarker(2 * beat, 4 * beat, 3 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 3 * beat; },
+                  "SC-192: Start lands where the pointer is released");
+    releaseMarker(6 * beat, 6 * beat, 5 * beat, y - 4, [&](const auto &c) { return c.endMarkerTicks == 5 * beat; },
+                  "SC-192: a quick End drag uses the release point");
     drag(2 * beat, 3 * beat, y - 4);
     check(panel.details() && panel.details()->startMarkerTicks == 3 * beat &&
               root.undoTitle(false) == "Undo Set Clip Start",
@@ -33989,6 +34014,15 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     check(panel.toggleLoop() && panel.setField(Field::Position, 3 * beat) && panel.setField(Field::Length, beat),
           "set a warped loop from beat four to beat five");
     root.frame();
+    releaseMarker(3 * beat, 2 * beat, beat, y - 14,
+                  [&](const auto &c) { return c.loopStartTicks == beat && c.loopLengthTicks == 3 * beat; },
+                  "SC-192: the loop's left edge lands at release and holds the right edge");
+    releaseMarker(4 * beat, 4 * beat, 5 * beat, y - 14,
+                  [&](const auto &c) { return c.loopStartTicks == 3 * beat && c.loopLengthTicks == 2 * beat; },
+                  "SC-192: a quick loop end drag keeps the start");
+    releaseMarker(3 * beat + beat / 2, 2 * beat + beat / 2, 4 * beat + beat / 2, y - 14,
+                  [&](const auto &c) { return c.loopStartTicks == 4 * beat && c.loopLengthTicks == beat; },
+                  "SC-192: the loop brace follows the release, keeping its length");
     drag(3 * beat + beat / 2, 4 * beat + beat / 2, y - 14);
     check(panel.details() && panel.details()->loopStartTicks == 4 * beat &&
               panel.details()->loopLengthTicks == beat,
