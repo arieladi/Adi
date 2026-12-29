@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/sc243-shaper-release` at `8fadba651` — LAND
+
+- **Branch:** `codex/sc243-shaper-release` (`8fadba651`, commits `71dbd91f3`..`8fadba651`)
+- **Diff checked:** `adi_daw/src/juce/ui_midi_tools.cpp` (+4/-1), `adi_daw/tests/test_ui_shell.cpp` (+35)
+- **Merge check vs `origin/main` (`0c6da7b7b`):** clean, 0 conflicts (`git merge-tree` -> `49c0c63c49cd`).
+- **Verdict:** **LAND**
+- **Summary:** `MidiToolPanel::mouseUp` (`ui_midi_tools.cpp:403-406`) calls `movePoint(event.getPosition())` before `dragging_.reset()`, so a quick Velocity Shaper point drag whose movement arrives only on release updates the curve and live preview cleanly.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Right-click a Velocity Shaper interior point to delete it (or click outside the graph / in Generate mode) and release elsewhere:** **Does NOT move another point or crash.** `mouseDown` (`ui_midi_tools.cpp:386,392,395-398`) returns before setting `dragging_`, so `movePoint` (`408`) exits immediately on `!dragging_`.
+  2. **Drag an endpoint or interior point quickly past a neighbour or outside the graph bounds:** **Does NOT corrupt curve ordering or out-of-range values.** `movePoint` (`ui_midi_tools.cpp:412-415`) keeps endpoints (`i == 0` / `i + 1 == size`) pinned horizontally, clamps interior `time` strictly inside `[points[i-1].time + .0001, points[i+1].time - .0001]`, and clamps `value` to `[0, 1]`.
+  3. **Drag a Shaper point quickly with Auto Apply on, then return to start or Cancel/Escape:** **Does NOT create a phantom Undo step.** `movePoint` (`416`) calls `change()`, which only updates the uncommitted tool preview until Apply/commit; Cancel/Escape discards the preview with zero history entries.
+
+---
+
 ## 2026-12-29 — Review: `codex-work/document-sections` at `b0c52ed09` — RETIRE (already covered on `origin/main`)
 
 - **Branch:** `codex-work/document-sections` (`b0c52ed09`)
