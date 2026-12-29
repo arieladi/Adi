@@ -665,6 +665,8 @@ CheckReport checkProject(const Store& s, bool verifyMediaFiles) {
                 if (media::resolveMedia(media::projectFolder(s), media::mediaRow(c.db, id), error).empty())
                     c.add(Severity::Error, "media.unresolved", "media_files#" + std::to_string(id), error);
             }
+            for (const auto& path : mediaUsedInPlace(s))
+                c.add(Severity::Info, "media.inPlace", "media_files", "Used in place: " + path);
         } catch (const std::exception& e) { c.add(Severity::Error, "media.checkFailed", "media_files", e.what()); }
     }
     checkRemarks(c);

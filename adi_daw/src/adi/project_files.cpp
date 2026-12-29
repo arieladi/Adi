@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/store.hpp"
+#include "adi/check.hpp"
 #include "adi/json_reader.hpp"
 #include "adi/library_transfer.hpp"
 #include "adi/project_backup.hpp"
@@ -406,7 +407,7 @@ using PathTransform=std::function<bool(Payload&,const std::string&,const std::st
 // Callers own the SQL transaction when writing; a read-only pass gathers files.
 // With skipUnreadable, a captured entry that cannot be read is passed over.
 void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,std::stop_token stop = {},
-                bool skipUnreadable = false) {
+                bool skipUnreadable = false, bool includeHistory = true) {
     const auto attempt=[skipUnreadable](const auto& step) {
         try { step(); }
         catch(const std::exception&) { if(!skipUnreadable)throw; }
@@ -427,6 +428,7 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
             update.bind(4,rows.getColumn(0).getInt64());update.exec();
         }
     }
+    if (!includeHistory) return;
     attempt([&]{history_detail::visitCheckpointState(db,[&](Payload& state){
         checkSaveCancellation(stop);
         bool changed=false;
@@ -472,9 +474,27 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
         });
     }
 }
+// Never probe an untrusted external path to list it. For project-relative
+// names, account for a link that leads out of the folder.
+void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Payload& paths) {
+    const auto& relative = paths.at("rel_path");
+    const auto& hint = paths.at("abs_path_hint");
+    if (relative.is_null() && hint.is_null()) return;
+    const auto raw = (relative.is_null() ? hint : relative).get<std::string>();
+    if (raw.empty()) return;
+    const auto path = media::pathFromUtf8(raw);
+    if (media::isAbsolutePathText(raw, path) || media::hasParentComponent(raw) || media::isDevicePath(raw) ||
+        media::isDriveRelativePath(raw) || media::isUncPath(raw)) {
+        files.insert(raw);
+        return;
+    }
+    std::error_code ec;
+    const auto physical = fs::weakly_canonical(folder / path, ec);
+    if (!ec && !localPath(physical.lexically_relative(folder))) files.insert(raw);
+}
 // The changed files it kept, by path.
 std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
-                                    UntitledMedia* untitled, std::stop_token stop) {
+                                    UntitledMedia* untitled, std::stop_token stop, std::set<std::string>& outside) {
     std::set<std::string> changed;
     // One folder can have two spellings (another case, a short name). It is still the song's own.
     std::error_code ignored;
@@ -482,7 +502,12 @@ std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFold
     std::optional<SQLite::Transaction> transaction;
     if (write) transaction.emplace(db);
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
-        if(write)return rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
+        if (write) {
+            const bool rebased = rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
+            noteInPlace(outside, newFolder, paths);
+            return rebased;
+        }
+        noteInPlace(outside, oldFolder, paths);
         // Nothing moves here, so a row that cannot be looked at must not stop the save.
         try { (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed); }
         catch(const std::exception&) {}
@@ -690,6 +715,15 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
     }
     throw std::runtime_error("too many filename collisions for " + original);
 }
+}
+std::vector<std::string> mediaUsedInPlace(const Store& store, bool includeHistory) {
+    const auto folder = media::projectFolder(store);
+    std::set<std::string> names;
+    visitPaths(const_cast<SQLite::Database&>(store.db()), [&](Payload& paths, const std::string&, const std::string&) {
+        noteInPlace(names, folder, paths);
+        return false;
+    }, false, {}, false, includeHistory);
+    return {names.begin(), names.end()};
 }
 struct Store::CopyState : StoreFileResult {
     struct OriginalMedia {
@@ -1674,7 +1708,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                                 previous ? &previous->publishedMedia : nullptr);
         const bool recovering = major == kSchemaMajor && pending && pending->data_->recoveringBackup;
         bool backupImage = false;
-        std::set<std::string> changedMedia;
+        std::set<std::string> changedMedia, outsideMedia;
         {
             auto database = std::make_unique<SQLite::Database>(media::pathUtf8(staged),
                 SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
@@ -1731,7 +1765,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             // relative to fs::absolute()'s spelling climbs the wrong distance.
             if (major == kSchemaMajor) {
                 changedMedia = rebaseHistory(destination, sourceFolder, media::projectFolder(destination).parent_path(),
-                                             mediaToMove ? &*mediaToMove : nullptr, stop);
+                                             mediaToMove ? &*mediaToMove : nullptr, stop, outsideMedia);
                 // Save As, a sharing copy and a session fork yield ordinary projects.
                 if (pending && pending->data_->backup)
                     stampBackupImage(destination, *pending->data_->backup);
@@ -1820,6 +1854,13 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             for(const auto& file:changedMedia) files += (files.empty() ? "" : ", ") + file;
             warning=joinedWarning(std::move(warning),
                 "another program changed an audio file this song or its Undo history uses: "+files);
+        }
+        if (!outsideMedia.empty() && !backupImage &&
+            (firstSave || kind == StoreSaveKind::saveAs || (kind == StoreSaveKind::copy && copyPolicy != StoreCopyPolicy::preserve))) {
+            std::string paths;
+            for (const auto& file : outsideMedia) paths += (paths.empty() ? "" : ", ") + file;
+            warning = joinedWarning(std::move(warning), "Used in place: " + paths +
+                                    ". Use Collect All and Save before moving the song.");
         }
         CopyState copied{true,{},std::move(warning),result.identity};
         copied.digest=std::move(result.digest);
