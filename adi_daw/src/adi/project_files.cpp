@@ -481,20 +481,27 @@ void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Pay
                  const std::string& original, const std::string& hash) {
     const auto& relative = paths.at("rel_path");
     const auto& hint = paths.at("abs_path_hint");
-    if (relative.is_null() && hint.is_null()) return;
-    const auto raw = (relative.is_null() ? hint : relative).get<std::string>();
-    if (raw.empty()) return;
+    const bool hasRelative = relative.is_string() && !relative.get_ref<const std::string&>().empty();
+    const bool hasHint = hint.is_string() && !hint.get_ref<const std::string&>().empty();
+    if (!hasRelative && !hasHint) return;
+    const auto& raw = (hasRelative ? relative : hint).get_ref<const std::string&>();
     const auto path = media::pathFromUtf8(raw);
     if (media::isAbsolutePathText(raw, path) || media::hasParentComponent(raw) || media::isDevicePath(raw) ||
         media::isDriveRelativePath(raw) || media::isUncPath(raw)) {
         files.insert(raw);
         return;
     }
+    std::error_code folderEc;
+    const auto base = fs::weakly_canonical(folder, folderEc);
+    const auto& canonicalFolder = folderEc ? folder : base;
     std::string error;
-    if (!hint.is_null()) {
-        const auto fallback = media::pathFromUtf8(hint.get<std::string>());
+    if (hasRelative && hasHint) {
+        const auto fallback = media::pathFromUtf8(hint.get_ref<const std::string&>());
         const auto resolved = media::resolveMedia(folder, path, fallback, original, hash, error, {});
-        if (resolved.empty() || !localPath(resolved.lexically_relative(folder))) {
+        std::error_code resolvedEc;
+        const auto physicalResolved = resolved.empty() ? fs::path{} : fs::weakly_canonical(resolved, resolvedEc);
+        const auto& checkedResolved = (resolved.empty() || resolvedEc) ? resolved : physicalResolved;
+        if (checkedResolved.empty() || !localPath(checkedResolved.lexically_relative(canonicalFolder))) {
             files.insert(media::pathUtf8(fallback));
             return;
         }
@@ -505,7 +512,7 @@ void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Pay
     }
     std::error_code ec;
     const auto physical = fs::weakly_canonical(folder / path, ec);
-    if (!ec && !localPath(physical.lexically_relative(folder))) files.insert(raw);
+    if (!ec && !localPath(physical.lexically_relative(canonicalFolder))) files.insert(raw);
 }
 // The changed files it kept, by path.
 std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFolder,const fs::path& newFolder,
