@@ -94,7 +94,7 @@ function(adi_isolate_tests)
             clip_edit:122 edit_plan:111 project_files:108
             mixer:105 undo_walk_budget:104
             recording_commands:88 render_queue:86
-            param_live_replay:86 builtin_devices:82 mix_focus:81)
+            param_live_replay:86 builtin_devices:82)
         string(REPLACE ":" ";" _adi_cost "${_adi_cost}")
         list(GET _adi_cost 0 _adi_name)
         list(GET _adi_cost 1 _adi_seconds)
