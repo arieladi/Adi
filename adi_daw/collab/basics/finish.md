@@ -2782,3 +2782,9 @@ CLAIMED SC-230, checker, 2026-12-29 · requested follow-up to the landed marker 
 ## Return drop after the copy modifier lifts · l-builder-d · 29 December 2026
 
 CLAIMED SC-575, l-builder-d, 2026-12-29 · Follow-up to `researchReturnClipMove` on codex/arrangement-drop-release after the stationary release review. A refused copy preview over a return must not move the original when the modifier lifts at the same position. Keep the existing refusal when the copy key is pressed only at release. Plan about 4 test lines and 1 source line.
+
+## Stationary releases after the review · l-builder-d · 29 December 2026
+
+The 41-handler audit continues on two branches per win. On codex/clip-ruler-release the first 33 failing checks in the shell at fdbe0aff1 passed at fabfc3766. The new stationary checks cover a waveform marker while the grid modifier and view change, Alt on the track and mixer split lines, a scrolled column, changed panel heights and shifted target rows and columns. Additional plan for SC-192, SC-436, SC-643 and SC-263 respectively, about 24, 19, 27 and 29 test lines, and 0, 12, 18 and 10 source lines. The full run has not started.
+
+The canvas, pad and scope work continues on codex/arrangement-drop-release. The pad, canvas and range checks failed on the initial combined shell run at 3aa657740 before the selector fixture left Clip View closed and the shell crashed. The separate scope target at the same head failed the two new crosshair checks. Also checking SC-189 after the lanes and time move under a stationary drop, about 17 additional test lines and one source line.
