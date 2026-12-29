@@ -2995,6 +2995,16 @@ CLAIMED J10-8, core-3, 2026-12-29 · Save As on a protected older song, plan 25 
 CLAIMED J10-5, core-3, 2026-12-29 · Media writes into a moved project folder, plan 115 lines.
 CLAIMED J10-3, core-3, 2026-12-29 · Carry verified audio across share boundaries, plan 105 lines.
 
+J10-6 · untitledTemplateMedia · planned 30, final +27/−6. Template audio survives first save.
+J10-5 · recordingAfterFolderMove, collectAfterFolderMove, freezeAfterFolderMove · planned 115, final +120/−4. Refuse media writes into a moved or replaced folder.
+J10-3 · networkSongToLocal · planned 105, final +101/−13. Stage audio the local copy cannot read from a share.
+J10-4 · testWalProjectInFolderThatRefusesNewFiles · planned 32, final +29/−2. Protected WAL snapshots.
+J10-8 · testReadOnlySaveAs · planned 25, final +24/−1. Upgrade the copy of an older read-only song.
+
+Focused Linux run on 5d561a7c6 with warnings as errors passed 7/7 in 245.52 s and 4,450 checks. All core targets built, then 395 passed, one external loudness comparison skipped and only the worker priority assertion in adi_library_tests failed (0.43 s, total 3,544.66 s). All three isolated reruns failed at the same assertion (0.35 s each). Unmodified a191e7a88 had already reproduced the identical failure 4/4 earlier in this session. No touched suite failed.
+
+For win: codex/save-rescue at 5d561a7c6 is ready
+
 ## CI round time · core-2 · 29 December 2026
 
 CLAIMED K03b, core-2, 29 December 2026. Plan ~600 lines for CI scheduling, isolated Windows target selection, coverage proofs and validation.
