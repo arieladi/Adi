@@ -2994,3 +2994,7 @@ CLAIMED J10-8, core-3, 2026-12-29 · Save As on a protected older song, plan 25 
 
 CLAIMED J10-5, core-3, 2026-12-29 · Media writes into a moved project folder, plan 115 lines.
 CLAIMED J10-3, core-3, 2026-12-29 · Carry verified audio across share boundaries, plan 105 lines.
+
+## CI round time · core-2 · 29 December 2026
+
+CLAIMED K03b, core-2, 29 December 2026. Plan ~600 lines for CI scheduling, isolated Windows target selection, coverage proofs and validation.
