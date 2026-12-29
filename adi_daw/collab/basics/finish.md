@@ -2731,3 +2731,17 @@ For win: codex/sc108-browser-edge-release at 3b69a8a79 is ready against landing 
 
 CLAIMED SC-309, inspector, 2026-12-29 · Assigned follow-up for M and S only in drumEditor. Preserve the pressed pad when the overview moves while the button is held. Check both controls, Undo and a cancelled click. Plan about 25 source and 45 test lines. The separate claim for dropping a pad before the first preview is untouched.
 SC-326 and SC-455 · No Escape change. Live 12 §23.3.1 describes X-Y assignment and §41.6 lists Esc for cancelling value entry. Neither the manual nor the register asks for Escape to cancel a mouse drag on a device graph or the X-Y field.
+
+## Arrangement release and deferred saves · l-builder-d · 29 December 2026
+
+SC-699 · `statusSaysThroughViewSave` · planned +20 test and +10 source, final tests +28 and source +15/−4. Two checks failed at cb9698842. A delayed view save preserves a newer status message through the save, then the next view gesture clears it.
+
+SC-491 · `arrangementRulerNavigation` · planned +25 test and +4 source, final tests +24 and source +4/−1. Three checks failed at 759940112. The beat-time ruler includes the release in pan and zoom, including a return to the press and horizontal-only navigation.
+
+SC-366 · `arrangementRulerNavigation` · planned +20 test and +3 source, final tests +16 and source +3/−1. Two checks failed at 5f47a704f. The elapsed-time ruler keeps a quick pan or the final movement back and pauses Follow.
+
+SC-501 · `arrangementScrollZoomPersistBudget`, `arrangementRulerNavigation` · planned +20 test and +3 source, final tests +18/−1 and source +3/−1. Two checks failed at 842abe143. The Overview saves the released pan and zoom without adding writes during the drag.
+
+For win: codex/deferred-view-status at a866ae869 is ready
+
+Includes landing 34. Full run on this head passed with warnings as errors, six validators, 394 core suites passed and one optional external loudness suite skipped, four window suites, four export and four plug-in suites passed. The 27 GUI workflow suites all passed on the same head, 18 in core, three in the window set, six in the supplemental run. Native export also passed.
