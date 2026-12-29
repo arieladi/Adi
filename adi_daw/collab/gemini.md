@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/midi-played-release` at `c95eaa01f` — LAND
+
+- **Branch:** `codex/midi-played-release` (`c95eaa01f`, commits `26c1dc066` & `c95eaa01f`: SC-50 & SC-239)
+- **Diff checked:** `adi_daw/src/adi/ui/project_document.cpp` (+23/-7), `adi_daw/tests/test_ui_document.cpp` (+96)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`fd3de0c5502c`) and vs `codex/midi-held-release` (`35666db70`, `fbc58ab5bbf1`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - `ProjectDocument::MidiRecording::unwrap` (`project_document.cpp:218-231`) accepts the event's `sample` (`playedSample` when unmonitored, `packet.timelineSample - track.monitor->instrumentArrival` when monitored, lines `346,359`) and, when `loop && laps && *sample < loop->beginSample`, steps `*sample` back by `loop->endSample - loop->beginSample` and decrements `laps` before converting `tickAt(*sample)`. Both `NoteOff` and `NoteExpression` (pitch bend, pressure, slide) share this single `unwrapped` tick (`399`), keeping tempo accuracy across loop edges.
+  - Live preview `shown.end = std::min(take.end, shown.start + note.duration)` (`402`) updates the live take to reflect an earlier pre-wrap release while keeping notes held past the wrap clamped to `take.end` (`loopEndTick`, `328`).
+- **Three things a person could do that would lose work or make wrong timing (checked from code):**
+  1. **Play a MIDI note with Monitor Off and release (or bend/press/slide) it just before a loop wrap, with USB/driver latency delivering the event after the wrap (including across a tempo change at the loop boundary):** **Does NOT stretch the note across the wrap or shift expression into the next pass.** `sample` is `playedSample < loop->beginSample` (`346,359`), so `unwrap` (`223-229`) rolls `*sample` back in samples into the prior pass before calling `tickAt(*sample)`, yielding the exact played duration and expression offset, and `409` journals that exact `note.duration` for crash recovery.
+  2. **Hold a key across a loop wrap with Monitor In (so the instrument genuinely sounds across the wrap) and release it in the next pass:** **Does NOT clip the recorded duration or draw past the live preview's loop end.** `sample = packet.timelineSample - instrumentArrival >= loop->beginSample`, so `unwrap` keeps `laps = 1` and adds `loopEndTick - loopBeginTick` for full `note.duration`, while `shown.end = std::min(take.end, ...)` (`402`) clamps the preview cleanly to `loopEndTick` (`328`).
+  3. **Deliver an event delayed by more than `laps` full loop lengths (or before the note's onset):** **Does NOT infinite-loop, produce zero/negative duration, or write negative expression offsets.** The `do ... while (laps && *sample < loop->beginSample)` loop (`224-227`) terminates in at most `laps` iterations; `NoteOff` clamps `note.duration = std::max<std::int64_t>(1, unwrapped - shown.start)` (`401`), and `NoteExpression` clamps `point.time_ticks = std::max(shown.start, unwrapped) - shown.start` (`422`).
+
+---
+
 ## 2026-12-29 — Review: `codex/midi-tool-focus-and-marker-slips` at `b1aafe5cb` — LAND
 
 - **Branch:** `codex/midi-tool-focus-and-marker-slips` (`b1aafe5cb`, commits `f58698db3`..`b1aafe5cb`: SC-243 & SC-230)
