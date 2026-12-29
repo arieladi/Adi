@@ -400,7 +400,10 @@ void MidiToolPanel::mouseDown(const juce::MouseEvent& event) {
     movePoint(event.getPosition());
 }
 void MidiToolPanel::mouseDrag(const juce::MouseEvent& event) { movePoint(event.getPosition()); }
-void MidiToolPanel::mouseUp(const juce::MouseEvent&) { dragging_.reset(); }
+void MidiToolPanel::mouseUp(const juce::MouseEvent& event) {
+    movePoint(event.getPosition());
+    dragging_.reset();
+}
 void MidiToolPanel::movePoint(juce::Point<int> p) {
     if (!dragging_ || *dragging_ >= shaper_.points.size()) return;
     const auto i = *dragging_;
