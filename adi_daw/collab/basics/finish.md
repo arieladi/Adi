@@ -2983,3 +2983,9 @@ CLAIMED SC-217, checker, 2026-12-29 · Save Default Clip follow-up on landing 36
 ## Save Default Clip with RAM mode · checker · 29 December 2026
 
 CLAIMED SC-219, checker, 2026-12-29 · `importWithChoices` follow-up on landing 36. The staged Arrangement RAM switch has no field in the sample defaults. Check that an attempt to save with RAM on says why it cannot save and leaves the earlier default intact. Plan about 17 test and 2 product lines. No format change.
+
+## Project save and rescue · core-3 · 2026-12-29
+
+CLAIMED J10-6, core-3, 2026-12-29 · Template audio after first save, plan 30 lines.
+CLAIMED J10-4, core-3, 2026-12-29 · Save from a protected WAL folder, plan 32 lines.
+CLAIMED J10-8, core-3, 2026-12-29 · Save As on a protected older song, plan 25 lines.
