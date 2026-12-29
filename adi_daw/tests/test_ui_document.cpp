@@ -8890,8 +8890,9 @@ void arrangementMidiLateReleaseAcrossWrap(const std::filesystem::path &path) {
         return doc->ops().submit(request).ok;
     };
     constexpr auto beat = textproj::kPPQ;
-    const auto ticks = [](std::int64_t frames) { return frames * textproj::kPPQ / 24000; };
+    const auto ticks = [](std::int64_t frames) { return (frames * textproj::kPPQ + 12000) / 24000; };
     check(set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
               set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
               set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", beat}}) && doc->synchronise(),
           "SC-563: an armed MIDI track with monitoring off and a one-beat loop");
@@ -13841,6 +13842,8 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     };
     bool ready = set("track.setArm", {{"id", 2}, {"armed", true}}) &&
                  set("track.setMonitorMode", {{"id", 2}, {"mode", lateRelease ? 0 : 1}});
+    if (lateRelease)
+        ready = ready && set("track.setRecordQuantize", {{"id", 2}, {"on", false}});
     if (mixed)
         ready = ready && set("track.setArm", {{"id", 4}, {"armed", true}});
     if (loop) {
