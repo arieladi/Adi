@@ -2643,3 +2643,7 @@ CLAIMED SC-501, l-builder-d, 2026-12-29 · Follow-up to `arrangementScrollZoomPe
 
 SC-30 · trimClipStart in adi_ui_shell_tests (--trim-start-only). The released edge uses the preview grid without an extra scroll. A quick trim or a release beyond the preview now sets the offset and selection, leaves the other edge anchored and takes one Undo. A small slip leaves the clip alone. Planned 16 source and 28 test lines, final +14/−6 source and +31 tests. Four failures at ef8746d9c, then 41/41 passed. Both focused runs printed the deliberate assertion probe and two 32-byte debug allocations.
 For win: codex/sc30-trim-release at 4c3d211b6 is ready against landing 33. Warnings as errors, six validators, core 394 passed and one optional loudness skip, all 27 GUI suites, seams, four export and four plug-in suites passed. An earlier interrupted run timed out on history retention fuzz, clip playback and library, and failed app control (WebSocket reply) and progressive decode (two completion checks). All five passed in the completed run and three more times each in isolation on the same commit.
+
+## Sample Editor ruler release · l-builder-d · 29 December 2026
+
+CLAIMED SC-197, l-builder-d, 2026-12-29 · Follow-up to `sampleEditorMouse`. A release beyond the drag preview should finish the ruler pan and zoom. Cover a quick gesture, a return to the press, Follow and the drag threshold. Plan about 24 test lines and 3 source lines. Only the ruler case in `SampleEditor::mouseUp`, beside the separate source-range fix for SC-210.
