@@ -2846,3 +2846,7 @@ SC-230 · `clipViewTime` · planned 20 test and 5 source lines, final tests +35 
 Both reproduced on d78e4b7ac. Focused and full runs passed on b1aafe5cb with warnings as errors, six validators, 394 core suites, all 27 GUI workflow suites including 24 run separately, seams, four export and four plug-in suites. Optional external loudness skipped.
 
 For win: codex/midi-tool-focus-and-marker-slips at b1aafe5cb is ready
+
+## Edit menu with MIDI Tools focused · checker · 29 December 2026
+
+CLAIMED SC-243, checker, 2026-12-29 · separate follow-up to the physical Delete and Backspace checks on b1aafe5cb. The application Delete command also has a menu entry and remappable shortcuts which bypass the panel key handler. Check command availability and execution with tool focus and after returning to the Arrangement. Plan 25 test and 10 source lines in `clipViewTools` and the shell, on main after landing 35.
