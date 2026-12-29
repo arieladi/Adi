@@ -48484,14 +48484,14 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     geometry.left = 0;
     root.arrangement.changed();
     root.frame();
-    const auto dragTempo = [&](bool preview, bool cancel) {
+    const auto dragTempo = [&](bool preview, bool cancel, bool slip = false) {
         for (const auto &body : canvas.laneBodies()) {
             if (body.track->id != 1 || body.target != tempo)
                 continue;
             const auto level = static_cast<float>(automationLevel(automationRange(tempo), 100.));
             const juce::Point<float> press{static_cast<float>(geometry.x(beat)),
                                            body.scaleBottom - level * (body.scaleBottom - body.top)};
-            const juce::Point<float> release{static_cast<float>(geometry.x(2 * beat)), press.y};
+            const juce::Point<float> release{slip ? press.x + 1.f : static_cast<float>(geometry.x(2 * beat)), press.y};
             const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
             const auto id = pointAt(beat);
             const auto before = OpJournal(document->store()).headSeq();
@@ -48514,6 +48514,7 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     check(dragTempo(true, false), "SC-547: drag a Song Tempo point one beat and undo the move");
     check(dragTempo(false, false), "SC-547: the first motion at release also moves the Song Tempo point");
     check(dragTempo(false, true), "SC-547: Escape before release protects the tempo map and Undo");
+    check(dragTempo(false, true, true), "SC-547: Escape before a one-pixel release prevents a click deletion");
     const auto selectTempo = [&] {
         for (const auto &body : canvas.laneBodies()) {
             if (body.track->id != 1 || body.target != tempo)
