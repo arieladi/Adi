@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/groove-lane` at `8882ea19a` — LAND AFTER FIXES
+
+- **Branch:** `codex/groove-lane` (`8882ea19a`, DF-W83)
+- **Merge check vs `origin/main` (`0c6da7b7b`):** **8 content merge conflicts** (`clip_playback.{cpp,hpp}`, `gesture_preview.cpp`, `midi_clips.{cpp,hpp}`, `session.cpp`, `groove.{cpp,hpp}`). Branched on 21 December before landed SC-240 per-pass Random (`a2872a5ea`), SC-230 note Chance/deviation (`298a6d2c4`), groove-random-floor (`85ecf4e04`), and `sc228-arrangement-swing` (`b08b01ff1`).
+- **Verdict:** **LAND AFTER FIXES**
+- **Findings:**
+  1. **Unconditional UI exposure when Groove Pool tables are absent (`adi_daw/src/adi/ui/automation_mode.hpp:232-235`, `adi_daw/src/juce/ui_arrangement.cpp:4219-4225,5585-5589`, `adi_daw/src/juce/ui_shell.cpp:6943-6944`):** Removes the `"Global Groove Amount (requires Groove Pool)"` guard and always exposes `"Global Groove Amount"` in Main's Mixer automation chooser even when `!grooves.available` (every released 1.28/1.30 song before Groove Pool schema 1.36 ships). Steps: open any 1.28/1.30 song, select Main -> Mixer -> Global Groove Amount, draw breakpoints. Result: writes a real `automation_lanes` row (`param_ref='grooveAmount'`) that silently does nothing and defaults to `100%` from an empty pool (the branch's own `test_ui_shell.cpp:41382` had to call `test::applyGrooves` to make the test pass).
+  2. **Stale base + missing overflow guard & per-pass Random parity (`adi_daw/src/adi/engine/midi_clips.cpp:1166-1171,1210` vs `adi_daw/src/adi/groove.cpp:105`):** Needs rebase/merge onto current `origin/main` (8 conflicts). In `midi_clips.cpp:1166-1171`, `groove->apply(clip.id, voice, note.startTicks, note.velOn, amount)` omits `groove.cpp:105`'s signed overflow guard before `note.startTicks + note.durTicks` (`1210`), and reuses the same `voice` seed on every loop pass instead of `origin/main`'s per-pass Random variation (`a2872a5ea`).
+  3. **Grooved Audio clips ignore Main's `grooveAmount` automation (`adi_daw/src/adi/engine/clip_playback.cpp:170-185`):** `readClipProject` still projects audio grooves statically from `p->grooves.amount` (`clip_edit::projectAudioGrooves`), so automating Global Groove Amount on Main shifts grooved MIDI clips while leaving grooved Audio clips frozen at the static pool value (wrong sound / timing desync).
+- **Three things a person could do that would lose work / make wrong sound (checked from code):**
+  1. **Draw a Global Groove Amount envelope on Main in a standard 1.28/1.30 song (where Groove Pool is not yet enabled):** **DOES happen (wasted edit / silent no-op lane).** `automation_mode.hpp:232-235` exposes `grooveAmountTarget(track)` unconditionally with no `grooves.available` check, creating a persisted lane that has no effect until Groove Pool tables exist.
+  2. **Automate Global Groove Amount on Main in a song with both grooved MIDI clips and grooved Audio clips:** **DOES make wrong sound.** `clip_playback.cpp:170-185` defers only MIDI Arrangement clips (`projectMidiGrooves`) to `MidiClips`; `projectAudioGrooves` (`170`) stays locked to static `grooves.amount`, desyncing audio and MIDI timing.
+  3. **Add/Undo/Redo breakpoints on the Main Global Groove Amount lane (when Groove Pool is enabled):** **Does NOT break Undo/Redo of the lane itself.** `ui_shell.cpp:6457,6610,6943` uses the standard `automation_lanes` / `automation_data` op path (`test_ui_shell.cpp:41421-41424`), and `mixer.cpp:721` skips `grooveAmount` cleanly in `bindStripAutomation` without raising a strip-parameter problem.
+
+---
+
 ## 2026-12-29 — Review: `claude-work/faster-windows` at `043706d4a` — LAND
 
 - **Branch:** `claude-work/faster-windows` (`043706d4a`, commits `178530465`, `f7a7fb2cb`, `043706d4a`)
