@@ -2968,6 +2968,10 @@ CLAIMED K02, core-2, 29 December 2026. Plan ~500 lines for group selection, coun
 
 CLAIMED PD-17, core-3, 2026-12-29
 
+PD-17 · defaultImport, importOwnership, moveCheck, outsideArchive · planned about +700 after audit, final +699 / −156. Linux Werror all 394 passed, 1 skipped, 2 failed. Session Warp Legato passed 3/3 alone. Library worker priority failed 3/3 alone and 4/4 on main a191e7a88. All touched core suites passed. Windows still needs the GUI suites for ui_main, ui_browser, ui_clipview and test_ui_shell, plus native stem decoding.
+
+For win: codex/copy-samples-in at d4eb5b318 is ready
+
 ## Note Editor ruler cancellation · l-builder-d · 29 December 2026
 
 CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to the Note Editor drag release after landing 36 on codex/waveform-cancel. Only the loop and marker handles on the Note Editor ruler in `clipViewTime`. Escape clears the selection but leaves the preview and held drag active. Check Escape and Undo through further movement and release. Plan about 30 test and 24 source lines.
