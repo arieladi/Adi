@@ -569,6 +569,7 @@ void ScrubArea::mouseMove(const juce::MouseEvent &e) {
 void ScrubArea::mouseExit(const juce::MouseEvent &) { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
 void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    lastDragX_ = e.position.x;
     view.canvas.clearAutomationSelection();
     // The loop brace pressed is selected, and the material in the loop with it (manual 6.6: "Clicking
     // on the loop brace is a shortcut for executing the Edit menu's Select Loop command"); it plays
@@ -652,8 +653,12 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     view.root.playFrom(view.geometry.tick(e.position.x));
 }
 void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
+    lastDragX_ = e.position.x;
+    updateDrag(e, true);
+}
+void ScrubArea::updateDrag(const juce::MouseEvent &e, bool scroll) {
     const auto pan = [&] {
-        if (pressMoved(e) && view.edgeScroll(e.x, e.y, true, false))
+        if (scroll && pressMoved(e) && view.edgeScroll(e.x, e.y, true, false))
             view.frame(true);
     };
     if (locatorDragged_ != 0) {
@@ -712,7 +717,9 @@ void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
     movingTo_ = std::max(snapped, view.snaps(e.mods) ? view.geometry.nextGridLine(0, true) : std::int64_t{1});
     repaint();
 }
-void ScrubArea::mouseUp(const juce::MouseEvent &) {
+void ScrubArea::mouseUp(const juce::MouseEvent &e) {
+    if (e.position.x != lastDragX_)
+        updateDrag(e, false);
     if (locatorDragged_ != 0) {
         const auto id = locatorDragged_, to = locatorTo_;
         const bool moved = locatorMoved_;

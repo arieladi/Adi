@@ -2804,6 +2804,9 @@ void NoteEditor::scrollDrag(juce::Rectangle<int> area) {
         panel.repaint();
 }
 void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
+    updateDrag(e, true);
+}
+void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     const auto *clip = panel.details();
     if (clip == nullptr || drag_ == Drag::None)
         return;
@@ -2820,7 +2823,7 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     copying_ = drag_ == Drag::Move && e.mods.isCtrlDown();
 #endif
     const auto area = notesArea();
-    if (pastSlop_) // a press held still at the edge does not scroll
+    if (scroll && pastSlop_) // neither a held click nor a release scrolls
         scrollDrag(area);
     const auto previousTicks = dragTicks_;
     const bool draggingNotes = drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End;
@@ -2980,9 +2983,10 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
 void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     releasePianoPreview();
     // Finish the marker at the release height. A plain click only selects it.
-    if ((drag_ == Drag::Chance || drag_ == Drag::Deviation) && e.y != to_.y &&
-        (!shapePreview_.empty() || e.mouseWasDraggedSinceMouseDown()))
-        mouseDrag(e);
+    const bool variation = drag_ == Drag::Chance || drag_ == Drag::Deviation;
+    if (variation ? e.y != to_.y && (!shapePreview_.empty() || e.mouseWasDraggedSinceMouseDown())
+                  : e.getPosition() != to_ && (pastSlop_ || movedPastSlop(e)))
+        updateDrag(e, false);
     const auto kind = std::exchange(drag_, Drag::None);
     const auto ticks = std::exchange(dragTicks_, 0);
     const int keysBy = std::exchange(dragKeys_, 0);

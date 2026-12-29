@@ -2924,6 +2924,16 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     const juce::Point<float> grab{static_cast<float>(lanes.x(bar3)) + 6.f, 10.f};
     const juce::Point<float> twoLater{grab.x + static_cast<float>(lanes.x(bar3 + 2 * q) - lanes.x(bar3)) + 7.f, 10.f};
     scrub.mouseDown(pressAt(scrub, grab));
+    scrub.mouseDrag(dragAt(scrub, grab, twoLater));
+    scrub.mouseUp(dragAt(scrub, grab, grab));
+    root.frame();
+    check(meterOf(bar3) == "5/4" && submitter.nextUndo()->txnId == stepsBefore,
+          "SC-225: a time signature returned to its starting point adds no Undo step");
+    if (submitter.nextUndo()->txnId != stepsBefore) {
+        check(root.command(AppCommands::Undo), "restore the time signature before testing the move");
+        root.frame();
+    }
+    scrub.mouseDown(pressAt(scrub, grab));
     root.frame();
     render("adi-meter-before-move.png");
     scrub.mouseDrag(dragAt(scrub, grab, twoLater));
@@ -20757,11 +20767,14 @@ void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &di
                   OpJournal(document->store()).headSeq() == pending,
               "each repeated drag scrolls both axes and keeps the held note anchored without writing an edit");
     }
-    editor.mouseUp(dragAt(editor, from, edge));
+    const auto released = edge.translated(-50.f, 0.f);
+    editor.mouseUp(dragAt(editor, from, released));
     root.frame();
-    check(panel.details()->notes.front().startTicks == expectedAt(3) &&
+    check(panel.details()->notes.front().startTicks == expectedAt(3) - beat / 2 &&
+              std::abs(editor.time.left - (before + 3 * horizontal / editor.time.scale)) < 1e-9 &&
+              editor.keys.scrollY == beforeY + 3 * vertical &&
               panel.details()->notes.front().key == editor.keys.keyAt(area.getHeight() - 1),
-          "releasing commits the last edge-scrolled note preview");
+          "SC-225: the held note follows the release after edge scrolling without an extra scroll");
 
     editor.time.left = 0;
     editor.time.grid.snap = true;
@@ -20802,6 +20815,12 @@ void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &di
     check(span && span->first == 0 && span->second >= last && editor.isSelected(earlyId),
           "the band retains its song-time start and notes boxed before they scroll out of view");
     editor.mouseUp(dragAt(editor, bandFrom, bandTo));
+    check(editor.timeSelection() == span, "SC-225: a stationary band release does not scroll again");
+    editor.time.left = 0;
+    editor.mouseDown(pressAt(editor, bandFrom));
+    editor.mouseUp(dragAt(editor, bandFrom, {bandFrom.x + 120.f, bandTo.y}));
+    check(editor.timeSelection() && editor.timeSelection()->second == 2 * beat && editor.isSelected(earlyId),
+          "SC-225: a quick selection box reaches the released note without a preview");
 }
 void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -20851,6 +20870,17 @@ void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::pa
     const juce::Point<float> edge(static_cast<float>(scrub.getWidth() + 12), from.y);
     check(scrub.locatorAt(from.x) == locator.front().id, "the locator is hit off-centre");
     const auto grab = geometry.tick(from.x) - beat;
+    const auto quick = from.translated(80.f, 0.f);
+    const auto beforeMove = History(document->store()).head();
+    scrub.mouseDown(pressAt(scrub, from));
+    scrub.mouseUp(dragAt(scrub, from, quick));
+    root.frame();
+    check(locatorsOf(*root.reader().get()).front().pos == geometry.tick(quick.x) - grab,
+          "SC-225: a quick locator drag keeps its offset from the release point");
+    if (History(document->store()).head() != beforeMove) {
+        check(root.command(AppCommands::Undo), "SC-225: undo the quick locator move");
+        root.frame();
+    }
     scrub.mouseDown(pressAt(scrub, from));
     scrub.mouseDrag(dragAt(scrub, from, edge));
     root.frame();
@@ -20875,7 +20905,13 @@ void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::pa
     const auto preview = scrub.braceMoving();
     check(geometry.left > 0 && preview && preview->start == expectedStart && preview->length() == 2 * beat,
           "the dragged Arrangement loop brace scrolls while keeping its original length and grab offset");
-    scrub.mouseUp(dragAt(scrub, braceFrom, braceEdge));
+    const auto releaseAt = braceEdge.translated(-112.f, 0.f);
+    const auto releasedStart = geometry.tick(releaseAt.x) - beat;
+    scrub.mouseUp(dragAt(scrub, braceFrom, releaseAt));
+    root.frame();
+    const auto released = loopOf(root.reader().transport());
+    check(released.start == releasedStart && released.length() == 2 * beat,
+          "SC-225: a loop dragged back from the scrolling edge lands at release with its length intact");
 }
 void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

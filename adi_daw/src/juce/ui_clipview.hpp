@@ -464,6 +464,7 @@ class NoteEditor final : public juce::Component {
     juce::Point<int> dragAnchorPoint() const noexcept;
     double dragDistanceTicks() const noexcept;
     void scrollDrag(juce::Rectangle<int> area);
+    void updateDrag(const juce::MouseEvent &, bool scroll);
     std::int64_t dragTicks_ = 0;
     int dragKeys_ = 0;
     std::uint64_t anchor_ = 0;

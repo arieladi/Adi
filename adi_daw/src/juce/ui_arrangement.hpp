@@ -127,6 +127,8 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     bool editingInfo_ = false;
     std::int64_t locatorDragged_ = 0, locatorGrab_ = 0, locatorTo_ = -1;
     bool locatorMoved_ = false;
+    void updateDrag(const juce::MouseEvent &, bool scroll);
+    float lastDragX_ = 0.f;
     ArrangementView &view;
     std::int64_t editing_ = -1;
     bool inserting_ = false;
