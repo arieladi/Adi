@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "test_groups.hpp"
+#include "wait_for_event.hpp"
 #include "../src/juce/app_audio_page.hpp"
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
@@ -11007,9 +11008,9 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
         return;
     }
     auto &waveforms = document->waveforms();
-    for (int retry = 0; retry < 500 && !waveforms.peaks(*clip->audio); ++retry)
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    check(waveforms.peaks(*clip->audio) != nullptr, "the audio fixture's peaks are ready");
+    check(test::waitForEvent("decoded peaks for the audio fixture", [&] {
+              return waveforms.peaks(*clip->audio) != nullptr;
+          }), "the audio fixture's peaks are ready");
     auto &canvas = arrangement.canvas;
     const auto paint = [&] {
         juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
@@ -32198,16 +32199,14 @@ void showcase(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.dropAudio((samples / "Pad.wav").string(), 5, 0, "Pad"), "the pad dropped");
     root.frame();
     // The waveforms come from the document's worker: wait for every audio clip's peaks.
-    for (int tries = 0; tries < 200; ++tries) {
-        bool all = true;
-        for (const auto &t : root.reader().tracks())
-            for (const auto &c : t->clips)
-                if (c->audio && document->waveforms().peaks(*c->audio) == nullptr)
-                    all = false;
-        if (all)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    if (!test::waitForEvent("peaks for every audio clip in the showcase", [&] {
+            for (const auto &t : root.reader().tracks())
+                for (const auto &c : t->clips)
+                    if (c->audio && document->waveforms().peaks(*c->audio) == nullptr)
+                        return false;
+            return true;
+        }))
+        check(false, "all showcase waveforms are ready before painting");
     // The Melody track chosen, its two devices in the Device View, the arrangement fitted to the song.
     auto publication = std::make_shared<ParameterPublication>();
     struct Knob {
@@ -44982,16 +44981,17 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     check(document->recording() && states().at(4).armed && states().at(5).armed &&
               armHistory && currentHistory && armHistory->txnId == currentHistory->txnId,
           "SC-258: the take keeps recording and its track arm and history remain intact");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!document->session().recording().preview() && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool livePeaksReady = test::waitForEvent("SC-20 first nonempty live recording peaks", [&] {
+        const auto published = document->session().recording().preview();
+        return published && published->peaks.frames > 0;
+    });
     frame();
     {
         const auto &live = root.arrangement.liveTake();
         check(live && live->tracks == std::vector<std::int64_t>{4, 5} &&
                   live->start == root.arrangement.geometry.selection.insert,
               "Record from stopped: the take begins at the insert marker on both armed audio tracks");
-        check(live && live->preview && live->preview->peaks.frames > 0,
+        check(livePeaksReady && live && live->preview && live->preview->peaks.frames > 0,
               "SC-20: the Arrangement reads live peaks from the writer during recording");
         if (live && live->preview && root.arrangement.geometry.inView(4)) {
             const auto preview = live->preview;
@@ -45082,14 +45082,15 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-20: the waveform stays visible while the writer finishes");
     check(!document->recording() && !record.getToggleState() && document->mailbox().desiredPlaying(),
           "stops the recording; the transport plays on, as Live's [P:recording#21]");
-    for (int i = 0; i < 5000 && document->landingTake(); ++i) {
-        block();
-        document->tick(++now);
-        if (document->landingTake())
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    const bool takeSettled = test::waitForEvent("SC-20 audio and MIDI take publication", [&] {
+        if (document->landingTake()) {
+            block();
+            document->tick(++now);
+        }
+        return !document->landingTake();
+    });
     auto landed = document->takeLanded();
-    check(landed && landed->ok && landed->clips.size() == 3,
+    check(takeSettled && landed && landed->ok && landed->clips.size() == 3,
           "both audio takes and the MIDI take land together [P:recording#19]");
     frame();
     check(!root.arrangement.liveTake(), "SC-20: the recorded clip replaces the live preview after landing");
