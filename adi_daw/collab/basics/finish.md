@@ -2877,3 +2877,8 @@ For win: codex/sc681-clipboard-focus at 5e552edd4 is ready against #1018 (16daa8
 
 SC-223: already on main, test `clipViewNoteCursors`.
 SC-224: already on main, test `clipViewScrubArea`.
+
+## Drum pad Mute and Solo · Codex Pro inspector · 2026-12-29
+
+SC-309 · drumEditor in adi_ui_shell_tests (--drum-kit-only). M and S keep the pressed note through bank changes. A new project snapshot invalidates the press so it cannot undo a newer mute. Dragging away cancels the click as before. Planned 25 source and 45 test lines, final +27/−5 source and +53 tests. Both bank checks failed at 8d0ddce6a, the newer mute also failed at 1427539ad. All 94 passed after the fix and after merging main. The deliberate assertion probe and two 32-byte debug allocations were present before and after.
+For win: codex/sc309-pad-toggle at 6d83f2a53 is ready against landing 35. Warnings as errors. All 27 GUI suites, seams, six validators, 394 core, four export and four plug-in suites passed. One optional loudness skip. Before merging, adi_library_tests timed out in the full run and two of three isolated repeats. It also timed out in one of three repeats on origin/main at 16daa8194. The final full run passed it in 16.92 seconds. No change to test deadlines.
