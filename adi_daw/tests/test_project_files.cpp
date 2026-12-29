@@ -43,9 +43,9 @@ struct Fixture {
     test::TempDirectory temp{"project_files","source"};
     std::unique_ptr<Store> store;
     fs::path source,folder;
-    explicit Fixture(const fs::path& sample = "audio/tone.wav") {
+    explicit Fixture(const fs::path& sample = "audio/tone.wav", bool untitled = false) {
         folder=temp.path()/"original";fs::create_directories((folder/sample).parent_path());
-        source=folder/"Source.adi";StoreError error{};store=Store::createEmpty(source,error);
+        source=folder/(untitled ? "original.adi" : "Source.adi");StoreError error{};store=Store::createEmpty(source,error);
         if(!store)throw std::runtime_error("create fixture");
         store->db().exec("INSERT INTO project(id,name) VALUES(1,'Original');"
             "INSERT INTO tracks(id,kind,name) VALUES(1,'audio','Audio'),(9,'master','Main');");
@@ -90,6 +90,23 @@ void projectTemplates() {
     check(source->createFromTemplate(f.target("New"), song).ok && song && !flagged(*song) &&
           uuid(*song) != uuid(*source) && song->db().execAndGet("SELECT name FROM project").getString() == "Untitled" &&
           !History(*song).canUndo() && resolves(*song), "SC-161: the new song owns its identity and Undo origin");
+}
+void untitledTemplateMedia() {
+    for (const auto* sample : {"Samples/Recorded/Take.wav", "freeze-cache.wav"}) {
+        Fixture f(sample, true);
+        const auto path = f.target("Templates", "Default Set.adi");
+        const auto saved = f.store->saveCopy(path, StoreFileCollision::Fail, StoreCopyPolicy::projectTemplate);
+        check(saved.ok && resolves(*f.store), "saving a template leaves the original audio in place");
+        const auto first = f.store->saveUntitledAs(f.target("Songs", "Song.adi"));
+        f.store->finishUntitledSave();
+        check(first.ok && resolves(*f.store) && !fs::exists(f.folder), "first save retires the temporary project");
+        StoreError error{};
+        auto source = Store::open(path, error, true);
+        check(source && resolves(*source), "the template retains audio after the first save");
+        std::unique_ptr<Store> song;
+        check(source && source->createFromTemplate(f.target("Fresh"), song).ok && song && resolves(*song),
+              "starting a song from that template still plays its audio");
+    }
 }
 void exportFileOperations() {
     Fixture fixture;
@@ -1473,6 +1490,7 @@ int main(int argc, char** argv) {
         exportFileOperations();
         if (argc != 2 || std::string_view(argv[1]) != "--export-file-gate-only") {
             projectTemplates();
+            untitledTemplateMedia();
             projectBackups();
             backupFolderSpelling();
             automaticProjectBackups();

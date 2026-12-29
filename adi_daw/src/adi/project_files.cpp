@@ -1660,17 +1660,20 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         checkSaveCancellation(stop);
         const auto target = saveDestination(output, sourceLease, collision);
         const bool firstSave = pending && pending->data_->kind == StoreSaveKind::firstSave;
+        // First Save can retire the entire temporary folder. A template must
+        // own its local recordings and freeze files before that happens.
+        const bool templateMedia = major == kSchemaMajor && copyPolicy == StoreCopyPolicy::projectTemplate;
         const bool privateFolder = firstSave && sourceFolder.filename() == pending->data_->sourcePath.stem();
         const auto targetFolder=fs::canonical(target.parent_path());
-        const auto canonicalSource=firstSave?fs::weakly_canonical(sourceFolder):fs::path{};
+        const auto canonicalSource=(firstSave || templateMedia)?fs::weakly_canonical(sourceFolder):fs::path{};
         const auto* previous=pending && pending->data_->previousCopy ? &*pending->data_->previousCopy : nullptr;
         if(privateFolder && localPath(targetFolder.lexically_relative(canonicalSource)))
             return {false,"choose a location outside the temporary project folder",{}};
         Stage stage(target.parent_path());const auto staged=stage.path/"project.adi";
         std::optional<UntitledMedia> mediaToMove;
-        if(firstSave && canonicalSource!=targetFolder)
-            mediaToMove.emplace(stage.path/"media",canonicalSource,targetFolder,privateFolder,
-                                collision,
+        if((firstSave || templateMedia) && canonicalSource!=targetFolder)
+            mediaToMove.emplace(stage.path/"media",canonicalSource,targetFolder,privateFolder || templateMedia,
+                                templateMedia ? StoreFileCollision::ShareLibraryMedia : collision,
                                 previous ? &previous->publishedMedia : nullptr);
         const bool recovering = major == kSchemaMajor && pending && pending->data_->recoveringBackup;
         bool backupImage = false;
