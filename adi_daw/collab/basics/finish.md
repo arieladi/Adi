@@ -2766,3 +2766,9 @@ CLAIMED SC-681, repairs, 2026-12-29 · Follow-up assigned by win after the Delet
 
 SC-243 · `clipViewTools` · planned 6 source and 45 test lines, final source +4/−1, tests +35/−0. Three failures on b0084f6fd reproduced a lost release position. Quick endpoint and interior moves, returning to the start, Auto Apply preview and cancelling without a history entry passed on 8fadba651 (330/330 focused checks). Both focused runs printed the assertion probe and two 32-byte debug allocation notices. Warnings as errors enabled. All 27 GUI targets, seams, six validators, 394 core, four export and four plug-in suites passed. Optional loudness suite skipped itself.
 For win: codex/sc243-shaper-release at 8fadba651 is ready against #1017 (0c6da7b7b).
+
+## Releasing a Song Tempo breakpoint · checker · 29 December 2026
+
+SC-547 · `songTempoEnvelope` · planned 25 test and 5 product lines, final tests +31 and product +15/−3. Reproduced a missed move when the first movement came on release, a value readout left on screen and a click deletion after Escape with a one-pixel slip. The release now uses the existing drag and Undo path and clears the readout. Escape cancels the pending press before keyboard selection can consume it. Focused and full runs passed on 7188a6173 with warnings as errors, six validators, 394 core suites, all 27 GUI workflow suites including the 24 run separately, seams, four export and four plug-in suites. Optional external loudness skipped.
+
+For win: codex/sc547-tempo-point-release at 7188a6173 is ready
