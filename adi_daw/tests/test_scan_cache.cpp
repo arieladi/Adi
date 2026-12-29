@@ -5,6 +5,7 @@
 #include "adi/scan_stamp_decimal.hpp"
 #include "adi/media/blake3.hpp"
 #include "temp_directory.hpp"
+#include "test_groups.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <chrono>
@@ -899,9 +900,35 @@ void progressNamesWithCount(const fs::path& self) {
           "SC-651: the count and the next candidate's name are published together");
 }
 
-int entry(const std::vector<std::string>& args) {
+int entry(std::vector<std::string>& args) {
     if(args.size()==4 && args[1]=="--scan")return helper(args);
-    try {const auto self=fs::absolute(native(args[0]));reuseAndChanges(self);refreshMetadata(self);refreshSafety(self);refreshStrikes(self);rescanLiftsBlocks(self);validationAndRaces(self);readOnlyWarmSuccess(self);warmRowRecheck(self);stampsAndTransaction(self);migration(self);helperIdentity(self);uncacheableBundle(self);negativeCache(self);strikesAndAbandonment(self);infrastructureFailures(self);retryAliases(self);failureTransactions(self);waitsForRegistryWriter(self);parallelProbeGate(self);progressNamesWithCount(self);}
+    try {
+        const auto self = fs::absolute(native(args[0]));
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        test::Groups groups(static_cast<int>(argv.size()), argv.data(), checks);
+        if (groups.begin("refresh", "reuseAndChanges")) reuseAndChanges(self);
+        if (groups.begin("refresh", "refreshMetadata")) refreshMetadata(self);
+        if (groups.begin("refresh", "refreshSafety")) refreshSafety(self);
+        if (groups.begin("strikes", "refreshStrikes")) refreshStrikes(self);
+        if (groups.begin("rescan", "rescanLiftsBlocks")) rescanLiftsBlocks(self);
+        if (groups.begin("refresh", "validationAndRaces")) validationAndRaces(self);
+        if (groups.begin("refresh", "readOnlyWarmSuccess")) readOnlyWarmSuccess(self);
+        if (groups.begin("refresh", "warmRowRecheck")) warmRowRecheck(self);
+        if (groups.begin("registry", "stampsAndTransaction")) stampsAndTransaction(self);
+        if (groups.begin("registry", "migration")) migration(self);
+        if (groups.begin("registry", "helperIdentity")) helperIdentity(self);
+        if (groups.begin("registry", "uncacheableBundle")) uncacheableBundle(self);
+        if (groups.begin("registry", "negativeCache")) negativeCache(self);
+        if (groups.begin("abandon", "strikesAndAbandonment")) strikesAndAbandonment(self);
+        if (groups.begin("registry", "infrastructureFailures")) infrastructureFailures(self);
+        if (groups.begin("registry", "retryAliases")) retryAliases(self);
+        if (groups.begin("registry", "failureTransactions")) failureTransactions(self);
+        if (groups.begin("registry", "waitsForRegistryWriter")) waitsForRegistryWriter(self);
+        if (groups.begin("rescan", "parallelProbeGate")) parallelProbeGate(self);
+        if (groups.begin("rescan", "progressNamesWithCount")) progressNamesWithCount(self);
+        if (!groups.complete()) return 2;
+    }
     catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}
     std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;
 }

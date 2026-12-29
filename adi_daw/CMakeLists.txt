@@ -1191,7 +1191,12 @@ add_test(NAME adi_scan_self_test_tests COMMAND adi_scan_self_test_tests)
 
 add_executable(adi_scan_cache_tests tests/test_scan_cache.cpp)
 target_link_libraries(adi_scan_cache_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_scan_cache_tests COMMAND adi_scan_cache_tests)
+set(_adi_scan_cache_parts refresh strikes rescan registry abandon)
+foreach(_part IN LISTS _adi_scan_cache_parts)
+    add_test(NAME adi_scan_cache_tests_${_part}
+        COMMAND adi_scan_cache_tests --part ${_part} ${_adi_scan_cache_parts})
+    set_tests_properties(adi_scan_cache_tests_${_part} PROPERTIES COST 25)
+endforeach()
 add_executable(adi_scan_prune_tests tests/test_scan_prune.cpp)
 target_link_libraries(adi_scan_prune_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_scan_prune_tests COMMAND adi_scan_prune_tests)
