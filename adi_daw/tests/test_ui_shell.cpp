@@ -33781,15 +33781,15 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 editor.mouseUp(dragAt(editor, start, finish));
                 check(unchanged() && seq() == head, "SC-217: releasing after Escape cannot move the breakpoint");
                 for (const bool still : {true, false}) {
-                    const auto bounds = editor.getBounds();
+                    const auto bounds = panel.getBounds();
                     const juce::ModifierKeys held(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
                     editor.mouseDown(pressAt(editor, start, held));
                     editor.mouseDrag(dragAt(editor, start, finish, held));
-                    editor.setSize(bounds.getWidth() + 100, bounds.getHeight() + 40);
+                    panel.setSize(bounds.getWidth() + 100, bounds.getHeight() + 40);
                     const auto resizedPlot = editor.plotArea().toFloat();
                     const auto release = still ? finish : resizedPlot.getRelativePoint(.5f, .5f);
                     editor.mouseUp(dragAt(editor, start, release));
-                    editor.setBounds(bounds);
+                    panel.setBounds(bounds);
                     root.frame();
                     const auto saved = offsets();
                     check(resizedPlot != plot && saved.size() == 1 && saved.front().point_id == original.front().point_id &&
