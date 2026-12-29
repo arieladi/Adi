@@ -179,6 +179,7 @@ class SampleTile final : public juce::Component,
         std::string parameter;
         double initial;
         int origin;
+        int lastX = origin;
         bool began = false;
     };
     std::optional<TrimDrag> trimDrag_;

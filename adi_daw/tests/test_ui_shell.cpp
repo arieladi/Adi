@@ -11367,7 +11367,9 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         tile.setCardPresentation(true, SampleTile::CardPlayback{});
         using Kind = engine::ParamEventKind;
         std::vector<Kind> events;
-        tile.cardTrimGesture = [&](const std::string &, Kind kind, double) {
+        double lastTrim = -1.;
+        tile.cardTrimGesture = [&](const std::string &, Kind kind, double value) {
+            if (kind == Kind::Value) lastTrim = value;
             events.push_back(kind);
             return true;
         };
@@ -11389,6 +11391,19 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         tile.mouseUp(dragAt(tile, handle, slipped));
         check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::Value, Kind::End},
               "a sample trim drag begins at four pixels, tracks the return and ends once");
+        events.clear();
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseUp(dragAt(tile, handle, moved));
+        check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::End} &&
+                  lastTrim == 4. / (bounds.getWidth() - 1),
+              "SC-291: a quick trim drag reaches the released position in one gesture");
+        events.clear();
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseDrag(dragAt(tile, handle, moved, left));
+        tile.mouseUp(dragAt(tile, handle, slipped));
+        check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::Value, Kind::End} &&
+                  lastTrim == 1. / (bounds.getWidth() - 1),
+              "SC-291: the final trim movement back inside the threshold precedes End");
         panels[0]->resized();
     }
     const auto undone = [&] {
