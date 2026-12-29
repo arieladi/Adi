@@ -73,6 +73,7 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     bool resetting() const noexcept { return resetting_; }
     bool isDiscreteEdit() const noexcept { return discrete_; }
     bool isValueDragging() const noexcept { return drag_ != nullptr; }
+    bool isPointerDrag() const noexcept { return pressed_ && moved_; }
     static double fineScale(const juce::ModifierKeys &mods) noexcept { return mods.isShiftDown() ? .1 : 1.; }
 
     std::function<juce::Rectangle<int>()> valueEntryBounds;
