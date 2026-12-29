@@ -6906,6 +6906,18 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
             (void)document->ops().undo();
         check(document->ops().undo().ok && padFlags(72)==0, "SC-309: only the intervening mute needs Undo");
         refresh();
+        // A click on M ends a rename of the track. Its new name lands between the press and the release.
+        button->mouseDown(pressAt(*button, at, juce::ModifierKeys::leftButtonModifier));
+        check(root.submitEdit("track.rename", {{"id",2},{"name","Drums"}}, "Change \"Track Name\""),
+              "SC-309: the track gets a name while M is held");
+        refresh();
+        button->mouseUp(pressAt(*button, at));
+        refresh();
+        check(padFlags(72)==1, "SC-309: the click that stores a track name still mutes the pad");
+        if (padFlags(72)==1)
+            (void)document->ops().undo();
+        check(document->ops().undo().ok && padFlags(72)==0, "SC-309: the mute and the name are two Undo steps");
+        refresh();
     }
     check(document->ops().undo().ok, "SC-309: restore the original Hat mapping");
     refresh();

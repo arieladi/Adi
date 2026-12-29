@@ -10,6 +10,11 @@ namespace adi::ui {
 // No component owns the mapping. Edit the chains and read the next project snapshot.
 struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropTarget, juce::DragAndDropTarget {
     static constexpr int width = 268, overview = 24;
+    struct Entry {
+        std::int64_t id;
+        std::string name;
+        bool muted, soloed;
+    };
     struct Pad final : juce::Component {
         DrumPads &grid;
         struct PreviewButton final : juce::TextButton {
@@ -32,18 +37,23 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             Pad &pad;
             struct Press {
                 int note;
-                std::uint64_t generation;
+                std::vector<Entry> shown;
             };
             std::optional<Press> press;
             PadSwitch(Pad &cell, bool isSolo) : juce::TextButton(isSolo ? "S" : "M"), pad(cell) {
                 onClick = [this, isSolo] {
-                    // Changing banks reuses this button. A newer project snapshot invalidates the press.
-                    if (press && (press->note < 0 || press->generation != pad.grid.generation)) return;
-                    pad.grid.toggle(press ? press->note : pad.key, isSolo);
+                    // Changing banks reuses this button. Another edit of the pressed pad's chains cancels the
+                    // click, but not one elsewhere, as the track name that this very click stored.
+                    const int note = press ? press->note : pad.key;
+                    if (press && !std::ranges::equal(press->shown, pad.grid.notes[static_cast<std::size_t>(note)],
+                            [](const Entry &a, const Entry &b) {
+                                return a.id==b.id && a.muted==b.muted && a.soloed==b.soloed;
+                            })) return;
+                    pad.grid.toggle(note, isSolo);
                 };
             }
             void mouseDown(const juce::MouseEvent &e) override {
-                press = Press{pad.grid.current() ? pad.key : -1, pad.grid.generation};
+                press = Press{pad.key, pad.grid.notes[static_cast<std::size_t>(pad.key)]};
                 juce::TextButton::mouseDown(e);
             }
             void mouseUp(const juce::MouseEvent &e) override {
@@ -116,11 +126,6 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             if (to>=0 && to!=from && grid.current() && grid.root.swapDrumPads)
                 grid.root.swapDrumPads(grid.track, grid.rack, from, to, padModifierDown(e.mods));
         }
-    };
-    struct Entry {
-        std::int64_t id;
-        std::string name;
-        bool muted, soloed;
     };
     DevicePanelView &panel;
     AdiRootComponent &root;
