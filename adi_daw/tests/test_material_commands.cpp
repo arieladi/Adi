@@ -425,6 +425,29 @@ void cropAudioBatch() {
               db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=8").getInt64() == 8,
           "SC-185: one Undo restores both clips in a batch crop");
 }
+void defaultImport() {
+    namespace fs = std::filesystem;
+    Project song, library;
+    auto& store = *song.store;
+    clip_edit::ImportOptions options;
+    options.source = library.options().source;
+    options.track = 21;
+    options.clipId = 7;
+    options.mediaId = 8;
+    auto drop = clip_edit::prepareImportAudio(store, options, 48000);
+    if (!clip_edit::commitMaterial(store, drop).ok) throw std::runtime_error("default drop");
+    check(store.db().execAndGet("SELECT count(*) FROM media_files WHERE rel_path LIKE 'audio/%' "
+                                "AND abs_path_hint IS NULL").getInt() == 1,
+          "PD-17: a core import without a settings provider copies by default");
+    check(History(store).undo().ok, "PD-17: leave the imported sample only in Redo before first save");
+    test::TempDirectory destination{"material_commands", "first-save"};
+    const auto saved = store.saveUntitledAs(destination.path() / "Saved.adi");
+    fs::remove(options.source);
+    std::string why;
+    check(saved.ok && History(store).redo().ok &&
+              !media::resolveMedia(media::projectFolder(store), media::mediaRow(store.db(), 8), why).empty(),
+          "PD-17: first save carries the Redo copy and no longer needs the library");
+}
 void importOwnership() {
     namespace fs = std::filesystem;
     Project p, outside;
@@ -456,6 +479,9 @@ void importOwnership() {
           "PD-17: Undo keeps the redo file");
     options.clipId = 14;
     options.mediaId = 15;
+    const auto renamed = outside.temporary.path() / "renamed.wave";
+    fs::rename(alternate, renamed);
+    options.source = renamed;
     auto fork = clip_edit::prepareImportAudio(store, options, 48000);
     check(clip_edit::commitMaterial(store, fork).ok && local() == original && copies() == 1,
           "PD-17: a new branch with a fresh media id reuses the same bytes");
@@ -1169,4 +1195,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();defaultImport();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

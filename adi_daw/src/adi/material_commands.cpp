@@ -121,9 +121,14 @@ void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& re
         return fs::is_regular_file(fs::symlink_status(path)) &&
                media::blake3FileNoBlock(path, files.stop).hex == files.hash;
     };
-    if (request.opType != "media.import") {
+    std::string format;
+    if (request.opType == "media.import") {
+        const auto& row = request.payload.at("row");
+        if (row.at("format").is_string()) format = row.at("format").get<std::string>();
+    } else {
         // Keep a verified, already owned copy, including older id-based names.
         const auto current = media::mediaRow(store.db(), id);
+        if (current.at("format").is_string()) format = current.at("format").get<std::string>();
         if (current.at("rel_path").is_string()) {
             const auto relative = media::pathFromUtf8(current.at("rel_path").get<std::string>());
             const auto path = media::projectFolder(store) / relative;
@@ -139,7 +144,9 @@ void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& re
         request.payload = {{"id", id}, {"hash", files.hash}, {"paths", Payload::object()}};
     }
     if (files.target.empty()) {
-        auto ext = media::pathUtf8(files.staged.extension());
+        // A WAV can be named .wav, .wave or something unrelated. Its detected
+        // format makes the same destination available even after Undo.
+        auto ext = format.empty() ? media::pathUtf8(files.staged.extension()) : "." + format;
         if (ext.size() > 12 || ext.find_first_not_of(".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
             ext = ".bin";
         for (char& letter : ext)
