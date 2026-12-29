@@ -108,7 +108,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
     std::array<std::unique_ptr<Pad>, 16> cells;
     std::uint64_t generation = 0;
     int first = 36, selected = -1, playing = -1, target = -1;
-    int anchor = 0, origin = 0;
+    int anchor = 0, origin = 0, lastY = 0;
 
     DrumPads(DevicePanelView &owner, juce::ListBox &chains)
         : panel(owner), root(owner.strip.root), list(chains), track(owner.data->track), rack(owner.id) {
@@ -217,13 +217,17 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         return true;
     }
     void mouseDown(const juce::MouseEvent &e) override {
-        anchor = e.y;
+        anchor = lastY = e.y;
         origin = first;
     }
     void mouseDrag(const juce::MouseEvent &e) override {
+        lastY = e.y;
         const int step = padModifierDown(e.mods) ? 4 : 16;
         const double delta = static_cast<double>(anchor-e.y)*128.0/std::max(1,getHeight());
         show(origin + step*static_cast<int>(std::lround(delta/step)));
+    }
+    void mouseUp(const juce::MouseEvent &e) override {
+        if (e.y != lastY) mouseDrag(e);
     }
     int keyAt(juce::Point<int> point) const {
         for (const auto &cell : cells)
