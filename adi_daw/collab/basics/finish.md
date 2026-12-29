@@ -2694,3 +2694,7 @@ CLAIMED SC-536, l-builder-d, 2026-12-29 · Drag audit follow-up to `exportTimePa
 ## Clip View Selector release · l-builder-d · 29 December 2026
 
 CLAIMED SC-214, l-builder-d, 2026-12-29 · Drag audit follow-up to `clipViewClipTime`. Keep the selector pan and zoom through the final movement, without toggling Clip View during a drag. Plan about 12 test lines and 6 source lines.
+
+## Arrangement time selection release · l-builder-d · 29 December 2026
+
+CLAIMED SC-175, l-builder-d, 2026-12-29 · Drag audit follow-up to `splitAndRangeEdits`. Keep the final endpoint for clip bodies and empty time, and include the hand pan in the same handler. Avoid another edge scroll. Plan about 20 test lines and 12 source lines.
