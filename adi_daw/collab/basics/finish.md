@@ -2798,3 +2798,41 @@ For win: codex/midi-held-release at 35666db70 is ready
 ## MIDI timing when a release arrives after the wrap · Codex Pro recorder · 29 December 2026
 CLAIMED SC-50, recorder, 2026-12-29 · follow-up for a held key released during the take just before a loop wrap, delivered in the next pass. Check unmonitored played time against a prompt delivery, and monitored timing. Planned +90 / -4.
 CLAIMED SC-239, recorder, 2026-12-29 · follow-up for the same held key's bend, slide and pressure. Keep the played offsets when the events arrive across the wrap. Planned +25 / -1.
+
+## Waveform and drag releases · l-builder-d · 29 December 2026
+
+SC-197 · `sampleEditorMouse` · planned +24 test and +3 source, final tests +24 and source +2/−2. A quick ruler release pans and zooms about the pointer. A return restores the view and a slip leaves Follow on.
+
+SC-192 · `sampleEditorMouse` · planned +40 test and +4 source, final tests +34 and source +2/−2. Start, End, both loop edges and the brace use the released position. One Undo restores a move, and a return to the press leaves history alone.
+
+SC-202 · `clipWarpSwitch` · planned +22 test and +2 source, final tests +23 and source +1/−1. The Warp Marker follows the release with both anchors and its source frame intact.
+
+SC-436 · `groupTracks`, `footRows` · planned +18 test and +4 source, final tests +17/−1 and source +4. Track, mixer and pinned Return edges use the released height.
+
+SC-225 · `arrangementScrubEdgeScroll`, `noteEditorEdgeScroll`, `groupTracks` · planned +40 test and +10 source, final tests +40/−4 and source +20/−6. Meter, locator, loop, note and selection drags keep the last movement without scrolling once more at release.
+
+SC-643 · `clipView`, `clipViewClipTime` and the Mixer View height check · planned +25 test and +10 source, final tests +27 and source +14/−4. Mixer, Clip and Device View heights, the panel layout and scrollbar all include the last movement.
+
+SC-291 · `oneShotTile` · planned +16 test and +6 source, final tests +16/−1 and source +8/−1. The sample trim sends the last change before End and avoids repeating a stationary value.
+
+SC-536 · `exportTimeParts` · planned +14 test and +1 source, final tests +15/−4 and source +2. Render Start and Length use the released step, including a reversal.
+
+SC-214 · `clipViewClipTime` · planned +12 test and +6 source, final tests +14 and source +7. The selector applies the final pan and zoom before the button handles the click.
+
+SC-263 · `groupTracks`, `sendKnobs` · planned +20 test and +2 source, final tests +20 and source +2/−2. A quick track or mixer title drop reorders the selection in one edit.
+
+All 33 new failing shell checks at fdbe0aff1 passed in the focused shell run at fabfc3766. The earlier combined draft hit protected button access at 2b5852964. The selector failure at 3aa657740 left Clip View closed and the shell later crashed. The corrected fixture restores the view and the rerun completed.
+
+Stationary releases · additional tests after the review. At 3964b2ab5 the waveform marker kept the preview, and eight assertions failed across the other three rows.
+
+SC-192 · `sampleEditorMouse` · planned and final +24 test lines, no source change. The unsnapped marker stays where previewed when the view shifts and the grid modifier lifts.
+
+SC-436 · `groupTracks` · planned +19 test and +12 source, final tests +19 and source +14/−7. Changing Alt after the last movement does not change the scope of the resize.
+
+SC-643 · `clipView`, `clipViewClipTime`, mixer height · planned +27 test and +18 source, final tests +27 and source +19/−12. Stationary releases keep the current panel height and column scroll.
+
+SC-263 · `groupTracks`, `sendKnobs` · planned +29 test and +10 source, final tests +29 and source +12/−4. Stationary title drops keep the previewed destination through a change in scroll or visible columns.
+
+For win: codex/clip-ruler-release at 7fa3bffb1 is ready
+
+The focused shell suite passed, including all eight stationary failures. Full run against landing 34 on this exact head with warnings as errors passed six validators, 394 core suites with one optional external loudness skip, all four window suites, four export and four plug-in suites. All 27 GUI workflow targets passed, 18 in core, three in the window set and six supplemental. Native export also passed. The remaining canvas, pad and scope cases are on a separate branch.
