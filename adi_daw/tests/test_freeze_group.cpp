@@ -184,6 +184,18 @@ void lifecycle() {
 void routesAndRefusals() {
     GroupProject p;
     BusCounts counts;
+    {
+        // ADR-0288 d7: Ext. Out leaves the group as a send to an outside return does.
+        History history(*p.store);
+        const auto extOut = OpJournal(*p.store).commit(
+            command("routing.setTrackAudioOutputMode", {{"id", 2}, {"mode", "ext_out"}, {"ref", "ext:stereo:3"}}));
+        check(extOut.ok, extOut.error.c_str());
+        auto unacknowledged = render::captureFreezeAudio(*p.store, p.groupSpec(), p.loader(counts));
+        check(!unacknowledged.ready() && unacknowledged.error().find("acknowledge") != std::string::npos &&
+                  p.stages().empty(),
+              "a child on Ext. Out asks for the acknowledgement before group capture");
+        check(history.undo().ok, "Undo of the child's Ext. Out");
+    }
     p.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(30,'return','Outside "
                        "return',4);INSERT INTO mixer_strip(track_id) VALUES(30);INSERT INTO "
                        "routing(id,src_kind,src_id,dst_kind,dst_id,kind,origin) "
