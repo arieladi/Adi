@@ -2887,3 +2887,8 @@ For win: codex/sc309-pad-toggle at 6d83f2a53 is ready against landing 35. Warnin
 
 SC-682: the Delete cases are already on main in `clipViewDeleteKeepsClip`.
 CLAIMED SC-682, repairs, 2026-12-29 · Follow-up for Cut, Copy, Paste and Duplicate with the Sample Editor or Audio Envelope Editor focused. Check the open clip, clipboard and history with and without a chosen marker or breakpoint, including reassigned keys. Plan 5 source and 14 test lines in addition to the shared guards and checks from the ready SC-681 branch at 5e552edd4. No format change.
+
+## Note Editor playback shortcut · Codex Pro inspector · 2026-12-29
+
+SC-58 expression capture is on main, test expressionHistory. SC-54 already has clipViewPlayFromMarker for plain Space.
+CLAIMED SC-54, inspector, 2026-12-29 · When Play/Stop moves to another key, check it still plays from the focused Note Editor marker. Check the old key is free, Stop and the Arrangement marker. Live 12 §§6.6 and 41, ADR-0180 d6. Plan 5 source and 35 test lines.
