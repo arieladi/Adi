@@ -2698,3 +2698,7 @@ CLAIMED SC-214, l-builder-d, 2026-12-29 · Drag audit follow-up to `clipViewClip
 ## Arrangement time selection release · l-builder-d · 29 December 2026
 
 CLAIMED SC-175, l-builder-d, 2026-12-29 · Drag audit follow-up to `splitAndRangeEdits`. Keep the final endpoint for clip bodies and empty time, and include the hand pan in the same handler. Avoid another edge scroll. Plan about 20 test lines and 12 source lines.
+
+## Time range drop release · l-builder-d · 29 December 2026
+
+CLAIMED SC-181, l-builder-d, 2026-12-29 · Follow-up to `dragTimeSelection`. Check the destination beyond the preview and a return to the press without an extra edit. Plan about 12 test lines and 4 source lines.
