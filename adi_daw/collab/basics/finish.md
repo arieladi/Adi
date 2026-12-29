@@ -2647,3 +2647,7 @@ For win: codex/sc30-trim-release at 4c3d211b6 is ready against landing 33. Warni
 ## Sample Editor ruler release · l-builder-d · 29 December 2026
 
 CLAIMED SC-197, l-builder-d, 2026-12-29 · Follow-up to `sampleEditorMouse`. A release beyond the drag preview should finish the ruler pan and zoom. Cover a quick gesture, a return to the press, Follow and the drag threshold. Plan about 24 test lines and 3 source lines. Only the ruler case in `SampleEditor::mouseUp`, beside the separate source-range fix for SC-210.
+
+## Waveform and drag release audit · l-builder-d · 29 December 2026
+
+CLAIMED SC-192, l-builder-d, 2026-12-29 · Start, End, loop edges and loop brace in `sampleEditorMouse` on codex/clip-ruler-release. Plan about 40 test lines and 4 source lines. Also checking the DAW mouseUp handlers for lost final movement, keeping other seats’ claims separate.
