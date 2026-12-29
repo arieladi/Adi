@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/sc309-pad-toggle` at `6d83f2a53` — LAND
+
+- **Branch:** `codex/sc309-pad-toggle` (`6d83f2a53`, commits `8d0ddce6a`..`6d83f2a53`: SC-309)
+- **Diff checked:** `adi_daw/src/juce/ui_drum_pads.hpp` (+27/-5), `adi_daw/tests/test_ui_shell.cpp` (+53)
+- **Merge check vs `origin/main` (`16daa8194`):** clean, 0 conflicts (`git merge-tree` -> `e103befd8090`).
+- **Verdict:** **LAND**
+- **Summary:** Replaces plain `juce::TextButton` mute/solo buttons with `PadSwitch` (`ui_drum_pads.hpp:31-54`), capturing `{pad.grid.current() ? pad.key : -1, pad.grid.generation}` on `mouseDown`, checking `press->note >= 0 && press->generation == pad.grid.generation` in `onClick` so bank scrolling still toggles the originally pressed note while a newer project snapshot invalidates the press, and clearing `press` on `mouseUp` under a `SafePointer<PadSwitch>`.
+- **Three things a person could do that would lose work or toggle the wrong pad (checked from code):**
+  1. **Press `M` or `S` on a drum pad, scroll the drum bank while holding the button (rebinding `pad.key` to another note), then release:** **Does NOT mute/solo the newly scrolled pad.** `mouseDown` (`ui_drum_pads.hpp:46`) pins `press->note` to the originally pressed `pad.key`, bank scrolling does not change `pad.grid.generation`, and `onClick` (`42`) passes `press->note` to `pad.grid.toggle`.
+  2. **Hold `M` or `S` while another edit (e.g. Undo, MIDI map, or remote change) updates the project snapshot, then release:** **Does NOT silently undo the newer mute/solo state.** `DrumPads::read` advances `generation = root.projectViewGeneration()` (`148`), so `press->generation != pad.grid.generation` (`41`) aborts `onClick` cleanly.
+  3. **Drag off the `M`/`S` button to cancel the click, or activate the button via keyboard (`Space`/`Enter`) afterwards, or trigger a toggle that rebuilds the panel:** **Does NOT leave stale press state or crash.** `mouseUp` (`50-52`) guards `this` with `SafePointer<PadSwitch>` and always runs `press.reset()` even when `juce::TextButton::mouseUp` did not fire `onClick`, and keyboard activation sees `!press` so it toggles the live `pad.key` (`42`).
+
+---
+
 ## 2026-12-29 — Review: `codex/sc681-clipboard-focus` at `5e552edd4` — LAND
 
 - **Branch:** `codex/sc681-clipboard-focus` (`5e552edd4`, commits `24337fe46`, `77d7ed8f9`, `5e552edd4`: SC-681)
