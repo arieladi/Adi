@@ -4251,8 +4251,6 @@ juce::PopupMenu ArrangementView::headerMenu(std::int64_t contextTrack) {
                                       if (safe) safe->root.showAutomation(track, t);
                                   });
         }
-        if (mainTrack && !root.grooves.available)
-            byDevice["Mixer"].addItem("Global Groove Amount (requires Groove Pool)", false, false, [] {});
         for (const auto &key : order)
             show.addSubMenu(juce::String::fromUTF8(key.substr(0, key.rfind('#') == std::string::npos ? key.size() : key.rfind('#')).c_str()),
                             byDevice[key]);

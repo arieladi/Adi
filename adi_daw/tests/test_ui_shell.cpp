@@ -49577,11 +49577,8 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     check(document != nullptr, "a project for Song Tempo on Main");
     if (!document)
         return;
-    const auto offersAmount = [](const juce::PopupMenu &menu) {
-        for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();)
-            if (it.getItem().text == "Global Groove Amount" && it.getItem().isEnabled)
-                return true;
-        return false;
+    const auto hasAmount = [](const auto &choices) {
+        return std::ranges::any_of(choices, [](const auto &target) { return target.paramRef == "grooveAmount"; });
     };
     if (!document->store().db().tableExists("groove_pool")) {
         AdiRootComponent legacy(document->view(), document->ops(), document->mailbox(), commands, document->views(),
@@ -49589,9 +49586,17 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
         legacy.setSize(1440, 900);
         legacy.setAutomationMode(true);
         legacy.frame();
-        check(!offersAmount(legacy.arrangement.headerMenu(1)) &&
-                  !offersAmount(legacy.arrangement.headers.automationChooserMenu(1, false)),
-              "DF-W83: neither Main menu offers a writable lane without Groove Pool tables");
+        const auto choices = legacy.arrangement.headers.automationChooserMenu(1, false);
+        bool waiting = false, writable = false;
+        for (juce::PopupMenu::MenuItemIterator it(choices); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text.contains("Global Groove Amount")) {
+                waiting = !item.isEnabled && item.text.contains("Groove Pool");
+                writable = writable || item.isEnabled;
+            }
+        }
+        check(waiting && !writable && !hasAmount(legacy.automationChoices(1)),
+              "DF-W83: Main explains why the lane is disabled without Groove Pool tables");
     }
     test::applyGrooves(document->store().db());
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
@@ -49615,10 +49620,8 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     check(chooseTempo && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
               return target.paramName == "Song Tempo";
           }), "SC-547: only Main offers Song Tempo in Mixer");
-    check(chooseGroove && offersAmount(root.arrangement.headerMenu(1)) &&
-              std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
-              return target.paramName == "Global Groove Amount";
-          }), "DF-W83: only Main offers Global Groove Amount in Mixer");
+    check(chooseGroove && hasAmount(root.automationChoices(1)) && !hasAmount(ordinary),
+          "DF-W83: only Main offers Global Groove Amount in Mixer");
     if (chooseGroove) {
         check(root.grooves.setAmount(65.), "DF-W83: set the static amount before adding an envelope");
         root.frame();
