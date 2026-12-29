@@ -67,13 +67,33 @@ std::int64_t frameAfterTempoScene(int beats) {
     return tempoSceneFrame + std::llround(beats * (60.0 * rate / 140));
 }
 
+// The cases change clips, launch modes and tempo independently. Copy only
+// the closed, common two-scene song, never a live connection or its WAL.
+struct SceneSong {
+    test::TempDirectory scratch{"session_warp_integration", "seed"};
+    std::filesystem::path path = scratch.path() / "song.adi";
+
+    SceneSong() {
+        StoreError error{};
+        auto store = Store::createEmpty(path, error);
+        if (!store) throw std::runtime_error("create the Session Warp seed");
+        auto& db = store->db();
+        SQLite::Transaction seed(db);
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Session Warp',48000);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Slots',0),(9,'master','Main',1);"
+                "INSERT INTO scenes(id,ord) VALUES(10,0),(20,1);");
+        seed.commit();
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+};
+
 std::unique_ptr<Store> sceneProject(const std::filesystem::path& folder) {
+    static const SceneSong seed;
+    const auto path = folder / "song.adi";
+    std::filesystem::copy_file(seed.path, path);
     StoreError error{};
-    auto store = Store::createEmpty(folder/"song.adi", error);
-    require(static_cast<bool>(store), "create project");
-    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Session Warp',48000);"
-        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Slots',0),(9,'master','Main',1);"
-        "INSERT INTO scenes(id,ord) VALUES(10,0),(20,1);");
+    auto store = Store::open(path, error);
+    require(static_cast<bool>(store), "open private copy of Session Warp project");
     return store;
 }
 
