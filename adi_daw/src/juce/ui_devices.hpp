@@ -179,6 +179,7 @@ class SampleTile final : public juce::Component,
         std::string parameter;
         double initial;
         int origin;
+        int lastX = origin;
         bool began = false;
     };
     std::optional<TrimDrag> trimDrag_;
@@ -673,7 +674,7 @@ class DockResizer final : public juce::Component {
 
   private:
     AdiRootComponent &root;
-    int start = 0;
+    int start = 0, lastDelta = 0;
     // held: a left press on the docked view's edge; moved: past the shared slop (movedPastSlop).
     bool closing = false, held = false, moved = false;
 };

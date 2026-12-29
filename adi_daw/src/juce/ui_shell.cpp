@@ -2051,6 +2051,12 @@ void StatusBar::resized() {
         playbackIssues.setButtonText(playbackIssues.getWidth() >= 110 ? playbackIssueLabel_ : juce::String("Issues"));
     }
 }
+void StatusBar::DetailButton::mouseUp(const juce::MouseEvent &e) {
+    // A quick drag must be recognised before the button decides whether to click.
+    if (clip_ && e.getPosition() != bar_.selectorLast_)
+        bar_.mouseDrag(e);
+    juce::TextButton::mouseUp(e);
+}
 void StatusBar::DetailButton::clicked(const juce::ModifierKeys &mods) {
     // Letting go after a drag in the Clip View selector only finishes the drag.
     if (clip_ && std::exchange(bar_.selectorDragged_, false))

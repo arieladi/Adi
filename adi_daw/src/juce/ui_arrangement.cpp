@@ -571,6 +571,7 @@ void ScrubArea::mouseMove(const juce::MouseEvent &e) {
 void ScrubArea::mouseExit(const juce::MouseEvent &) { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
 void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    lastDragX_ = e.position.x;
     view.canvas.clearAutomationSelection();
     // The loop brace pressed is selected, and the material in the loop with it (manual 6.6: "Clicking
     // on the loop brace is a shortcut for executing the Edit menu's Select Loop command"); it plays
@@ -654,8 +655,12 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     view.root.playFrom(view.geometry.tick(e.position.x));
 }
 void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
+    lastDragX_ = e.position.x;
+    updateDrag(e, true);
+}
+void ScrubArea::updateDrag(const juce::MouseEvent &e, bool scroll) {
     const auto pan = [&] {
-        if (pressMoved(e) && view.edgeScroll(e.x, e.y, true, false))
+        if (scroll && pressMoved(e) && view.edgeScroll(e.x, e.y, true, false))
             view.frame(true);
     };
     if (locatorDragged_ != 0) {
@@ -714,7 +719,9 @@ void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
     movingTo_ = std::max(snapped, view.snaps(e.mods) ? view.geometry.nextGridLine(0, true) : std::int64_t{1});
     repaint();
 }
-void ScrubArea::mouseUp(const juce::MouseEvent &) {
+void ScrubArea::mouseUp(const juce::MouseEvent &e) {
+    if (e.position.x != lastDragX_)
+        updateDrag(e, false);
     if (locatorDragged_ != 0) {
         const auto id = locatorDragged_, to = locatorTo_;
         const bool moved = locatorMoved_;
@@ -5672,6 +5679,7 @@ bool TrackHeaderList::focusSelected() {
 bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    resizeDelta_ = 0;
     if (keyboardFocus_) {
         keyboardFocus_ = false;
         repaint();
@@ -6071,12 +6079,13 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
     // A resize or a move starts only once the pointer has moved past the shared drag threshold.
     pressMoved_ = pressMoved_ || movedPastSlop(e);
+    resizeDelta_ = e.getDistanceFromDragStartY();
     if (resizeLane_) {
         if (pressMoved_)
-            view.dragZoomedLane(initialHeight + e.getDistanceFromDragStartY());
+            view.dragZoomedLane(initialHeight + resizeDelta_);
     } else if (resizeId && pressMoved_) {
-        const int dy = e.getDistanceFromDragStartY();
-        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -resizeDelta_ : resizeDelta_),
+                                              e.mods.isAltDown());
     } else if (!resizeId && moveId_ != 0 && (moving_ || pressMoved_)) {
         // Live: "Tracks can be reordered by selecting and dragging them above or below other
         // tracks"; the line shows where they would land.
@@ -6085,6 +6094,7 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
         // At the lanes' top or foot they scroll, and the line follows; the returns stand still.
         if (!movingReturn_ && view.edgeScroll(0, e.y, false))
             view.frame(true);
+        dropY_ = e.y;
         drop_ = movingReturn_ ? returnDropAt(e.y) : dropAt(e.y);
         repaint();
     }
@@ -6092,8 +6102,12 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(foldPressed_, false))
         return;
+    if ((resizeId || resizeLane_) && e.getDistanceFromDragStartY() != resizeDelta_ &&
+        (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
     const auto dragged = moveId_;
-    const bool moved = moving_;
+    const bool keepPreview = moving_ && e.y == dropY_;
+    const bool moved = moving_ || (dragged != 0 && movedPastSlop(e));
     resizeId = moveId_ = 0;
     resizeLane_ = false;
     moving_ = false;
@@ -6109,7 +6123,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
         auto &browser = view.root.browser;
         if (browser.saveLibraryItemAt(browser.getLocalPoint(this, e.getPosition()), dragged))
             return;
-        view.root.moveTracks(dragged, (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
+        view.root.moveTracks(dragged, keepPreview ? drop_.to : (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
     }
 }
 void TrackHeaderList::focusLost(FocusChangeType) {
