@@ -2370,7 +2370,7 @@ void testRoutingSongSavesAndReopens() {
 /// org.adidaw.track-routing/audio_io at minimum reader 1031, routes or none:
 /// the marker is project-wide and every new song and every upgrade writes it.
 /// The gate Store::open and playback run refuses it at reader 1030. Main's
-/// builds (1.28, and 1.30 on its branch) are not such readers: their playback
+/// builds (1.30 since landing 36) are not such readers: their playback
 /// gate is at 1036, they already read both tables, so under SPEC 11 they open
 /// a 1.31 song for writing and play it. This build stands in for them by
 /// opening a song one minor newer than itself. A reader that does not know

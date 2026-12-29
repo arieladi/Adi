@@ -18,6 +18,7 @@ byte for byte, taken from git history:
 | `schema-1.24.sql` | `30e87b1ba` | the fade system's stored part (ADR-0272, ADR-0278); frozen when 1.25 took Session View's tables |
 | `schema-1.25.sql` | `06fa088ae` | Session View's data (TM-SV-02, ADR-0318 d12); frozen when 1.28 took the MPE zone of a MIDI output |
 | `schema-1.28.sql` | `78626b20f` | the MPE zone of a hardware MIDI output (SC-406, ADR-0309 d6); frozen when 1.30 took a clip's beat origin and Warp settings |
+| `schema-1.30.sql` | `5840674ba` | a clip's beat origin and its own Warp settings (SC-210, SC-211, TM-WT-02); frozen when 1.31 took a track's Audio From and Audio To mode |
 
 They are test inputs, never edited. `tests/test_migrate.cpp` builds real 1.N
 files from them and upgrades each one. `tools/validate_schema.py` check 9 proves
