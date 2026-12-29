@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/sc72-marker-keys` at `dbd4a11ab` — LAND
+
+- **Branch:** `codex/sc72-marker-keys` (`dbd4a11ab`, SC-72: reveal insert marker after Arrangement keyboard jumps)
+- **Diff checked:** `adi_daw/src/juce/ui_arrangement.cpp` (+5), `adi_daw/tests/test_ui_shell.cpp` (+53)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`a191e7a88`).
+- **Verdict:** **LAND**
+- **Summary:** Calls `follow(at, true)` on all five Arrangement keyboard jump paths (`InsertMarkerToPlayhead` at `ui_arrangement.cpp:2141`, automation-selection step/collapse at `12550`, clip-edge/locator jump at `12583`, non-moving selection collapse at `12596`, and grid-step arrow at `12674`) so offscreen insert-marker jumps page the viewport into view just like `Home` (`showInsertMarkerAt`), leaving already-visible targets, zoom, Follow, and transport untouched.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Jump the insert marker to an offscreen playhead (`Ctrl/Cmd+Shift+Space`), locator, or clip edge, or step past the viewport edge with Left/Right, then paste/split/record blind offscreen:** **Does NOT leave the marker offscreen or disturb playback/Undo.** All five paths (`ui_arrangement.cpp:2141,12550,12583,12596,12674`) call `follow(at, true)` and persist/repaint via `changed()` (directly or via `selectAutomationSpan`), bringing the marker to `0 <= x < width` without toggling `state.follow`, altering zoom (`geometry.scale`), seeking/starting playback, or writing any Undo step.
+  2. **Step or jump between markers/edges that are already visible on screen while framed on an edit:** **Does NOT jump or shift the viewport.** `ArrangementView::follow(tick, true)` only updates `geometry.left` when `x < 0 || x >= width`, leaving `geometry.left` untouched for visible jumps (`test_ui_shell.cpp:30901`).
+  3. **Press a marker-jump shortcut while the Arrangement canvas is collapsed (`width <= 0`) or nudge selected clips with Move Clips with Arrow Keys on:** **Does NOT corrupt viewport state or interfere with clip nudges.** `follow` returns `false` immediately when `width <= 0`, and the clip-nudge / move-time-selection branches (`ui_arrangement.cpp:12604-12671`) are unchanged.
+
+---
+
 ## 2026-12-29 — Review: `codex/sc682-audio-clipboard-focus` at `b39cc3ee7` — LAND
 
 - **Branch:** `codex/sc682-audio-clipboard-focus` (`b39cc3ee7`, SC-682 — stacked on `codex/sc681-clipboard-focus` `5e552edd4`)
