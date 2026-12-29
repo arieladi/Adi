@@ -6707,6 +6707,45 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     kick->mouseUp(pressAt(*kick, centre(*kick)));
     auto *list = dynamic_cast<juce::ListBox *>(child(*root.devices.panels.front(), "Rack Chains"));
     check(list && list->isRowSelected(0) && list->getNumSelectedRows()==1, "SC-295: a pad selects its chain");
+    // Scroll the very same button from C1 to a populated E2 between press and release.
+    check(document->swapDrumPads(2,71,42,52), "SC-309: put Hat one bank above Kick");
+    refresh();
+    const auto padFlags = [&](int id) {
+        SQLite::Statement flags(db, "SELECT muted + 2*soloed FROM device_chains WHERE id=?");
+        flags.bind(1, id);
+        return flags.executeStep() ? flags.getColumn(0).getInt() : -1;
+    };
+    for (const bool isSolo : {false, true}) {
+        auto *button = child(*kick, isSolo ? "Solo" : "Mute");
+        check(button && button->isVisible(), "SC-309: the pressed pad has a mixer button");
+        if (!button) continue;
+        const auto at = centre(*button);
+        const auto down = pressAt(*button, at, juce::ModifierKeys::leftButtonModifier);
+        button->mouseDown(down);
+        check(pads->keyPressed(juce::KeyPress(juce::KeyPress::upKey)) && kick->getName()=="Hat" &&
+                  padFlags(72)==0 && padFlags(73)==0,
+              "SC-309: changing banks while holding the button writes nothing");
+        button->mouseUp(pressAt(*button, at));
+        refresh();
+        check(padFlags(72)==(isSolo ? 2 : 1) && padFlags(73)==0,
+              isSolo ? "SC-309: Solo stays with the pressed Kick" : "SC-309: Mute stays with the pressed Kick");
+        if (padFlags(72) || padFlags(73))
+            check(document->ops().undo().ok, "SC-309: Undo the pad button click");
+        refresh();
+        check(pads->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) && kick->getName()=="Kick" &&
+                  padFlags(72)==0 && padFlags(73)==0, "SC-309: one Undo restores both banks");
+
+        button->mouseDown(down);
+        const auto outside = at.translated(0.f, -100.f);
+        button->mouseDrag(dragAt(*button, at, outside, down.mods));
+        button->mouseUp(dragAt(*button, at, outside));
+        refresh();
+        check(padFlags(72)==0 && padFlags(73)==0, "SC-309: dragging off the button cancels the click");
+    }
+    check(document->ops().undo().ok, "SC-309: restore the original Hat mapping");
+    refresh();
+    check(hat->getName()=="Hat", "SC-309: the buttons left no extra Undo step");
+
     auto *mute = dynamic_cast<juce::Button *>(child(*kick, "Mute"));
     auto *solo = dynamic_cast<juce::Button *>(child(*hat, "Solo"));
     if (mute && mute->onClick) mute->onClick();
