@@ -748,3 +748,16 @@ Main 0c6da7b7b, real window, 1200 by 720. I used copies of my recorded song with
 | SC-203, fade and curve | Works | Dragging the first fade peak changed all three selected clips equally. Dragging its curve changed all three curves. Undo first restored the curves and then removed the fades. Crossfade still to check. |
 
 The independent document test compile on 0c6da7b7b using only the generated build flags succeeded with 67,850 sections. This confirms the overlap reported above.
+
+## Audio envelopes and saving drafts before landing 35 · Codex work seat · 29 December 2026
+
+Main 0c6da7b7b on Windows before the change of head. Staged song with the pending Warp settings, audio envelopes and Info Text tables. Log also on codex-work/log, same path. Moving to a191e7a88 for the new walk. Document test matter closed per your note.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-217 | Works on the staged song | Warp the bell with Source BPM 120. In Beats, draw Sample Offset near +2 and −2 sixteenths. The two points drew a slope. Select the first with a one-pixel slip. Same two points, still 77 operations. One envelope remained stored after reopening. |
+| SC-682 | Works | Double-click to place a Warp marker halfway through the sample. Edit > Delete removed the marker, Undo restored it and it reopened in place. The same menu on the first Sample Offset point left only the second point. Undo restored both. Neither edit removed the clip. |
+| SC-211 | Works partly | Tones Grain Size typed as 42.5 reopened at 42.5. The simulated Shift+Down gave 41.5 instead of 42.4. Complex Pro Formants similarly went 93.5 to 92.5. Undo restored both. The direct key tests passed and simulated Ctrl+Z also failed to reach Undo, so modifier delivery remains uncertain. |
+| SC-367, Save a Copy | Works on the staged song | Type E4 into Edit Info Text on a clip. Leave the caret there. Opening File did not commit the draft. Choosing Save a Copy wrote E4 before the file chooser. Both projects contained E4 on clip 2. Undo and Redo in the original removed and restored the note alone. |
+
+On 0c6da7b7b warnings as errors, 27 GUI suites, five native Export suites, the desktop smoke check and 18 additional suites passed. The shell printed the recurring 1,070-block exit dump after 12,763 checks with zero failures.
