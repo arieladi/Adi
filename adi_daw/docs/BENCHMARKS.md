@@ -64,9 +64,62 @@ cmake --build adi_daw/build-bench-clang --parallel 3
 bash adi_daw/tools/test_all.sh "$PWD/adi_daw/build-bench-clang"
 ```
 
-## Matrix and projects
+## Playback matrix
 
-All projects run stereo at **48 kHz**, at **32, 64, 128, 256, 512, 1024, 2048
+Use a Release build with the same options as above. The options below follow
+`--playback`. Omit any filter to include all its values. The full run produces
+270 rows, one for each workload, source track count (10, 50, 200), sample rate
+(44,100, 48,000, 96,000 Hz) and callback size (32, 128, 512 frames).
+
+```bash
+adi_daw/build-bench-gcc/adi_block_benchmark --playback --iterations 256 > playback.csv
+adi_daw/build-bench-gcc/adi_block_benchmark --playback --case midi --tracks 50 --rate 48000 --frames 128
+```
+
+Each ten source tracks feed a group. The song also has two return tracks,
+a send on every source and a master. The plain bed alternates mono and stereo
+sources and loops one second of Arrangement at 120 BPM. Track count excludes
+the buses. Each track reads its own clip from a shared pair of generated WAVs.
+
+| Case | Change to the bed |
+|---|---|
+| `plain` | Unwarped clips throughout |
+| `beats`, `tones`, `texture`, `re-pitch`, `complex`, `complexPro` | Stretch the first track of each group from 750 ms to one second using the selected mode |
+| `short` | Replace that track's clip with 32 consecutive clips, 820 clips in the largest song |
+| `midi` | Route a 16-note clip to a OneShot instrument on that track |
+| `automation` | Write 513 volume points and 513 pan points on every source track |
+
+The driver primes pages before each block, leaving normal playback lookahead
+enabled. It times only the session callback, including the audio thread scope.
+Storage waits, preparation and sample checks are outside the timer. After
+32 warmups the CSV gives the nearest-rank median and 99th percentile, maximum
+in microseconds, count above the actual block budget and absolute sample peak.
+Use at least 100 measured callbacks to separate the 99th percentile from the
+maximum. A silent row, nonfinite output, a callback allocation or release
+through C++ new/delete, a lost graph event, or a failed page read invalidates
+the run. Check process exit before using any rows.
+
+### Comparing sound
+
+Run these commands with the two builds on the same system. Choose fresh file
+names and keep the generator and compiler settings identical on both sides.
+
+```bash
+old/adi_block_benchmark --render-songs old.raw
+new/adi_block_benchmark --render-songs new.raw
+cmp old.raw new.raw
+```
+
+Each command generates the same 200 seeded projects with 3–20 source tracks,
+varying media, clips, routing gains, MIDI, warp modes, automation, sample rates
+and block sizes. The render alternates 32- and 64-bit processing. It writes
+at least one second per project, including the first callback and rounding up
+to a full block. The file contains native stereo samples in left then right
+blocks with no metadata. Only compare complete, successful runs byte for byte.
+
+## Original graph matrix and projects
+
+The original graph projects run stereo at **48 kHz**, at **32, 64, 128, 256, 512, 1024, 2048
 and 4096 frames**. The everyday range is 256–2048 (Adi's note in
 [PR #62](https://github.com/arieladi/Adi/pull/62)); 32–128 covers tracking and
 4096 remains the supported cap. The benchmark does not require a sound card
