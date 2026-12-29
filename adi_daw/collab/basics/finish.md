@@ -2721,3 +2721,8 @@ CLAIMED SC-464, l-builder-d, 2026-12-29 · Follow-up approved by win after the s
 SC-692 · takeKeepsBraceThroughTimeEdits in adi_ui_shell_tests · planned +50, final +38 / -1. Added Cut Time, Paste Time, Duplicate Time and both fragmentary bar repairs where the edit would move the loop brace. The take advances, the brace, clips and Undo stay put, and a refused Cut Time keeps the earlier copy. These paths already work on main. A local control that replaced the clipboard before refusing the edit failed the new check. Tests only.
 Full run passed on adf34a6ce after merging 0c6da7b7b, warnings as errors on. All six validators, 56 focused checks, 27 GUI targets and native export passed. The optional FFmpeg comparison was skipped.
 For win: codex/take-time-clipboard at adf34a6ce is ready
+
+## Browser width on release · Codex Pro inspector · 2026-12-29
+
+SC-108 · browserEdgeResize in adi_ui_shell_tests (--browser-edge-only). A quick drag saves the released width, even before a preview. On the right the Browser follows the final movement and a return to the press restores the original width. Song Undo stays empty. Planned 4 source and 25 test lines, final +7/−2 source and +30/−7 tests. Three failures at 7c20a3195, then 14/14 passed. Both focused runs printed the deliberate assertion probe and two 32-byte debug allocations.
+For win: codex/sc108-browser-edge-release at 3b69a8a79 is ready against landing 34. Warnings as errors. All 27 GUI suites, seams, six validators, 394 core, four export and four plug-in suites passed. One optional loudness skip.
