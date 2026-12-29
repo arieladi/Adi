@@ -91,6 +91,7 @@ struct Zoomed final : juce::Component {
 // A floating window's name in `window.zoom` (N4): "floating:" and its key.
 std::string zoomKey(const std::string &key) { return "floating:" + key; }
 constexpr auto kPluginWindowPrefix = "plugin:";
+constexpr auto kAnalysisKey = "Analysis";
 constexpr auto kAnalysersKey = "Analysers";
 } // namespace
 struct FloatingHost::Entry final : juce::AsyncUpdater {
@@ -169,6 +170,11 @@ struct FloatingHost::Entry final : juce::AsyncUpdater {
             // SC-681: ADI's own windows delete nothing of the song either. The Analysers window is a
             // normal one, like the Mix View, but only the Mix View deletes its selected tracks.
             if ((e.ownedKind || e.key == kAnalysersKey) && id == AppCommands::DeleteTrack)
+                return true;
+            // Neither analysis window edits the song's selection or its clipboard.
+            if ((e.key == kAnalysisKey || e.key == kAnalysersKey) &&
+                (id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
+                 id == AppCommands::Duplicate))
                 return true;
             if (e.ownedKind && !e.scaled) {
                 // SC-323: a preset field may receive a key before its text is committed.
@@ -764,7 +770,7 @@ bool FloatingHost::openAnalysers() {
 }
 
 bool showAnalyzerWindow(FloatingHost &host, AdiRootComponent &root, std::int64_t track) {
-    constexpr const char *key = "Analysis";
+    constexpr auto key = kAnalysisKey;
     if (track <= 0) track = root.analysisTrack();
     if (track != 0 && !root.reader().findTrack(track)) return false;
     if (track != 0 && track != root.analysisTrack() &&
