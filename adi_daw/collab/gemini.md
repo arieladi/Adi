@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/sc682-audio-clipboard-focus` at `b39cc3ee7` — LAND
+
+- **Branch:** `codex/sc682-audio-clipboard-focus` (`b39cc3ee7`, SC-682 — stacked on `codex/sc681-clipboard-focus` `5e552edd4`)
+- **Diff checked:** `adi_daw/src/juce/ui_shell.cpp` (+15/-3 vs `origin/main`, +3/-1 beyond `5e552edd4`), `adi_daw/tests/test_ui_shell.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`a191e7a88`). Note for landing: adjacent keep-both hunk in `adi_daw/src/juce/ui_shell.cpp` (`87-105`, `1765`, `8804`) alongside `codex/sc243-midi-tool-menu-delete` (`263705060`).
+- **Verdict:** **LAND**
+- **Summary:** Extends `blocksSongClipboard` (`ui_shell.cpp:98-105`) to include `root.clipView.sample` and `root.clipView.audioEnvelopes` when showing and holding keyboard focus, disabling `Cut`/`Copy`/`Paste`/`Duplicate` in `AppCommands::getCommandInfo` (`1765`) and refusing them in `AdiRootComponent::command` (`8804`) so audio Clip View shortcuts cannot silently cut, duplicate, or paste over the selected Arrangement clip or overwrite the song clipboard.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Focus the Sample Editor waveform (with or without a Warp marker chosen) and press Cut, Copy, Paste, or Duplicate (default or reassigned shortcut, or `Edit` menu) while an Arrangement clip is selected:** **Does NOT cut/paste/duplicate the song clip or overwrite the song clipboard.** `blocksSongClipboard` (`ui_shell.cpp:102`) matches `clipboardCommand(id)` when `root.clipView.sample.isShowing() && root.clipView.sample.hasKeyboardFocus(true)`, disabling and refusing all four commands (`1765`, `8804`). `SampleEditor::command` (`ui_clipview.cpp`) only handles Zoom, Quantize, and InsertSilence, and `DeleteTrack`/`PlayStop`/`Undo`/`Redo` are untouched.
+  2. **Focus the Audio Envelope Editor (with or without a breakpoint selected) and trigger Cut, Copy, Paste, or Duplicate:** **Does NOT remove/duplicate the audio clip or replace the song clipboard.** `blocksSongClipboard` (`ui_shell.cpp:103`) guards `root.clipView.audioEnvelopes.isShowing() && root.clipView.audioEnvelopes.hasKeyboardFocus(true)`, while `AudioEnvelopeEditor::keyPressed` (`ui_clip_controller.cpp`) and `DeleteTrack` continue to handle Escape and single-breakpoint deletion.
+  3. **Return focus to the Arrangement (or hide Clip View / switch to MIDI Note Editor) and Cut, Copy, Paste, or Duplicate clips or notes:** **Does NOT stay stuck disabled.** `blocksSongClipboard` requires both `isShowing()` and `hasKeyboardFocus(true)` on the five specific sub-panels (explicitly excluding `arrangement` and `clipView.notes`), so clipboard commands resume immediately once focus leaves the audio editor (`test_ui_shell.cpp:12894-12897`).
+
+---
+
 ## 2026-12-29 — Review: `codex/faster-round` at `de58c6f19` — LAND
 
 - **Branch:** `codex/faster-round` (`de58c6f19`, K03b — stacked on `codex/faster-tests` `be68ec82c`: measured two-half Windows target/test split, macOS universal ABI probe + native arm64 hardened acceptance run, closed-PR cancellation across all 5 workflows, hosted `lld`/`mold` probe, and CI cache proposal doc)
