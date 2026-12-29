@@ -3036,3 +3036,8 @@ CLAIMED SC-681, repairs, 2026-12-29 · Separate follow-up to the landed Delete c
 
 SC-72 · insertMarkerRevealsPosition in adi_ui_shell_tests (--marker-keys-only). Keyboard jumps to a locator, a clip edge or the playhead, and grid steps now reveal the insert marker as Home does. Visible jumps keep the view in place. Zoom and Follow stay unchanged. Planned 7 source and 45 test lines, final +5 source and +47 tests. Six failures at 1c3ba5d67. All 25 passed after the fix. The deliberate assertion probe and two 32-byte debug allocations appeared before and after.
 For win: codex/sc72-marker-keys at dbd4a11ab is ready against landing 36. Warnings as errors. All 27 GUI suites, seams, six validators, four export and four plug-in suites passed. Full core run had 393 passes, one optional loudness skip and one failure. adi_app_control_tests missed its WebSocket reply at 13.78 s. It passed all three isolated repeats at the same commit in 2.20, 2.52 and 2.67 s.
+
+## Editing adjacent tempo changes · Codex Pro inspector · 2026-12-30
+
+SC-74 is on main for a single change at bar 2, test groupTracks.
+CLAIMED SC-74, inspector, 2026-12-30 · Two ruler marks can share the three-pixel hit area. Check the edit opens at the closer mark, changes only its tempo and undoes in one step, including at the left edge. Live 12 §§9.1.1 and 25.5.8. Plan 15 source and 45 test lines.
