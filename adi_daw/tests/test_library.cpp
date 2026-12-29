@@ -39,16 +39,24 @@ void identityAndScan() {
     Fixture f;std::string error;library::MarkerVolumeProvider provider;library::Volume again;
     check(provider.identify(f.root,again,error)&&again.id==f.volume.id,"volume marker persists across probes");
     check(f.volume.id.size()==32,"identity is random marker, not root path");
+    // Measure the write itself. The scanner can be descheduled for an arbitrary
+    // interval before it publishes the timestamp, especially on a busy runner.
+    const auto unixNs = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    const auto beforeWrite = unixNs();
     fs::create_directory(f.root/"samples");write(f.root/"samples/a", "alpha");write(f.root/"samples/b","beta");
+    const auto afterWrite = unixNs();
     auto scan=f.scan();check(scan.ok&&scan.files==2&&scan.queued==2,"new files enumerated without hashing marker");
     check(f.index->entries().size() == 2 && f.index->entries().front().hash.empty() &&
               f.index->stats().hashed == 0,
           "new files browsable before worker starts");
-    const auto epochNow=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto initialEntries = f.index->entries();
     const auto stored =
         initialEntries.empty() ? std::int64_t{0} : initialEntries.front().modifiedNs;
-    check(stored>=epochNow-10000000000LL&&stored<=epochNow+10000000000LL,"timestamps share the Unix epoch across platforms");
+    check(stored >= beforeWrite - 5000000000LL && stored <= afterWrite + 5000000000LL,
+          "timestamps share the Unix epoch across platforms");
     f.finish();
     check(f.index->stats().hashed == 2 && !f.index->entries().empty() &&
               f.index->entries().front().hash.size() == 64,
