@@ -3016,3 +3016,7 @@ For win: codex/faster-round at de58c6f19 is ready
 CLAIMED J10-7, core-3, 2026-12-29 · Restore backups and startup choices after history reload, plan 45 lines.
 CLAIMED J10-2, core-3, 2026-12-29 · Report incomplete close checkpoints, plan 100 lines.
 CLAIMED J10-1, core-3, 2026-12-29 · Preserve outside device edits at save and quit, plan 130 lines.
+
+## Playback costs · core-2 · 29 December 2026
+
+CLAIMED K04, core-2, 29 December 2026. Plan ~900 lines for adi_block_benchmark, deterministic render checks and measured engine changes.
