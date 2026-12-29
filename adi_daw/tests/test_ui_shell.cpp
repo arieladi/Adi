@@ -22138,9 +22138,34 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             surface.addAndMakeVisible(root);
             surface.setVisible(true);
             surface.addToDesktop(0);
+            auto *peer = surface.getPeer();
+            const auto protectedButton = [&](juce::Button &button) {
+                button.grabKeyboardFocus();
+                const bool ready = peer && button.hasKeyboardFocus(false);
+                for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
+                    const bool handled = ready && peer->handleKeyPress(juce::KeyPress(code));
+                    const auto saved = engine::readClipDetails(*store, 11);
+                    const auto name = button.getButtonText().isEmpty() ? button.getTitle() : button.getButtonText();
+                    const auto message = "SC-243: focused " + name + " keeps Delete and Backspace in MIDI Tools";
+                    check(handled && head() == before && saved.clip && saved.clip->notes.size() == 3,
+                          message.toRawUTF8());
+                    if (head() != before) return false;
+                }
+                return true;
+            };
+            if (!protectedButton(tools->reset)) return;
+            ed.select({1});
+            for (auto *button : {&tools->accept, &tools->automatic, &tools->pattern, &tools->voices})
+                if (!protectedButton(*button)) return;
+            if (!protectedButton(tools->randomize)) return;
+            for (auto &button : tools->enabled)
+                if (!protectedButton(button)) return;
+            tools->voices.onClick();
+            if (!protectedButton(tools->up) || !protectedButton(tools->down)) return;
+            tools->pattern.onClick();
+            ed.select({});
             tools->amount.setValue(6, juce::sendNotificationSync);
             tools->amount.grabKeyboardFocus();
-            auto *peer = surface.getPeer();
             const bool focused = tools->amount.hasKeyboardFocus(false);
             const bool handled = peer && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::backspaceKey));
             check(focused && handled && tools->amount.getValue() == 16. && head() == before &&
