@@ -20861,6 +20861,43 @@ void clipViewPlayFromMarker(AppCommands &commands, const std::filesystem::path &
     check(!transport.playing() && transport.position() == 96000, "Space stops at the current playhead without seeking");
     check(editor.keyPressed(space) && editor.keyPressed(space) && !mailbox.desiredPlaying(),
           "two Space presses before the next driver block cancel the pending start");
+    mailbox.drain(transport);
+
+    UiPeerRoot peer;
+    peer.setSize(root.getWidth(), root.getHeight());
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    commands.activate(root);
+    const auto later = click.withX(static_cast<float>(area.getX() + editor.time.x(5 * beat) + 2));
+    editor.mouseDown(pressAt(editor, later));
+    editor.mouseUp(pressAt(editor, later));
+    editor.grabKeyboardFocus();
+    auto *keys = commands.manager.getKeyMappings();
+    const juce::KeyPress bound(juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+    check(editor.hasKeyboardFocus(true) && editor.insertMarker() == 5 * beat &&
+              keys->findCommandForKeyPress(space) == AppCommands::PlayStop && !keys->findCommandForKeyPress(bound),
+          "SC-54: a focused marker and a free replacement for Space");
+    keys->removeKeyPress(space);
+    keys->addKeyPress(AppCommands::PlayStop, bound);
+    peer.getPeer()->handleKeyPress(space);
+    mailbox.drain(transport);
+    check(!transport.playing(), "SC-54: the old key is free after remapping Play/Stop");
+    if (transport.playing()) {
+        root.command(AppCommands::Stop);
+        mailbox.drain(transport);
+    }
+    peer.getPeer()->handleKeyPress(bound);
+    mailbox.drain(transport);
+    transport.advance(64);
+    check(transport.playing() && transport.position() == 120000 + 64 && root.arrangement.geometry.selection.insert == beat,
+          "SC-54: remapped Play/Stop rolls from the clicked Note Editor beat and preserves the Arrangement marker");
+    peer.getPeer()->handleKeyPress(bound);
+    mailbox.drain(transport);
+    check(!transport.playing() && transport.position() == 120000 + 64, "SC-54: the remapped key stops without seeking");
+    keys->removeKeyPress(bound);
+    keys->addKeyPress(AppCommands::PlayStop, space);
+    commands.detach(root);
 }
 void clipViewScrubArea(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -58792,6 +58829,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--info-text-only") {
         objectInfoText(commands, temp.path());
         std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--editor-play-only") {
+        clipViewPlayFromMarker(commands, temp.path());
+        std::printf("%d checks, %d failures (Note Editor playback)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--browser-edge-only") {
