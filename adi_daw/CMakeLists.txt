@@ -90,8 +90,7 @@ function(adi_isolate_tests)
     # four at a time, MSVC Debug (run 51879255994, 26 December); before, it
     # was a local serial run of 11 November, which did not name the three
     # longest. adi_history_retention_fuzz_tests has its own COST below.
-    foreach(_adi_cost IN ITEMS builtin_realtime:209 midi_clock_continuity:173
-            slow_device:135 background_render_budget:124
+    foreach(_adi_cost IN ITEMS builtin_realtime:209 background_render_budget:124
             clip_edit:122 loudness:116 edit_plan:111 project_files:108
             warp_playback:108 mixer:105 undo_walk_budget:104
             streaming_warp_playback:102 recording_commands:88 render_queue:86
@@ -1495,7 +1494,12 @@ add_test(NAME adi_auto_fade_renders_tests COMMAND adi_auto_fade_renders_tests)
 # Songs with a slow device (a long delay of its own), through the window's document path.
 add_executable(adi_slow_device_tests tests/test_slow_device.cpp)
 target_link_libraries(adi_slow_device_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_slow_device_tests COMMAND adi_slow_device_tests)
+set(_adi_slow_device_parts 512 129)
+foreach(_part IN LISTS _adi_slow_device_parts)
+    add_test(NAME adi_slow_device_tests_${_part}
+        COMMAND adi_slow_device_tests --part ${_part} ${_adi_slow_device_parts})
+    set_tests_properties(adi_slow_device_tests_${_part} PROPERTIES COST 70)
+endforeach()
 
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
@@ -2772,7 +2776,16 @@ endif()
 add_test(NAME adi_link_session_tests COMMAND adi_link_session_tests)
 
 target_sources(adi_core PRIVATE src/adi/engine/link_playback.cpp)
-foreach(suite render_slices midi_clock_continuity clip_candidate_ready link_playback strip_lane_bindings)
+add_executable(adi_midi_clock_continuity_tests tests/test_midi_clock_continuity.cpp)
+target_link_libraries(adi_midi_clock_continuity_tests PRIVATE adi_core adi_warnings Threads::Threads)
+set(_adi_midi_clock_continuity_parts f32 f64)
+foreach(_part IN LISTS _adi_midi_clock_continuity_parts)
+    add_test(NAME adi_midi_clock_continuity_tests_${_part}
+        COMMAND adi_midi_clock_continuity_tests --part ${_part} ${_adi_midi_clock_continuity_parts})
+    set_tests_properties(adi_midi_clock_continuity_tests_${_part} PROPERTIES COST 88)
+endforeach()
+
+foreach(suite render_slices clip_candidate_ready link_playback strip_lane_bindings)
     add_executable(adi_${suite}_tests tests/test_${suite}.cpp)
     target_link_libraries(adi_${suite}_tests PRIVATE adi_core adi_warnings Threads::Threads)
     add_test(NAME adi_${suite}_tests COMMAND adi_${suite}_tests)
