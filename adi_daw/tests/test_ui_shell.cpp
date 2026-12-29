@@ -34095,6 +34095,30 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
                   "SC-192: Start lands where the pointer is released");
     releaseMarker(6 * beat, 6 * beat, 5 * beat, y - 4, [&](const auto &c) { return c.endMarkerTicks == 5 * beat; },
                   "SC-192: a quick End drag uses the release point");
+    {
+        const auto oldLeft = edit.time.left;
+        const bool oldSnap = edit.time.grid.snap;
+        edit.time.grid.snap = true;
+        const juce::Point<float> markerPress{x(2 * beat), static_cast<float>(y - 4)};
+        const juce::Point<float> between{x(3 * beat) + 7.f, markerPress.y};
+        const auto shownStart = edit.time.tick(between.x);
+#if JUCE_MAC
+        const auto bypassGrid = juce::ModifierKeys::commandModifier;
+#else
+        const auto bypassGrid = juce::ModifierKeys::altModifier;
+#endif
+        edit.mouseDown(pressAt(edit, markerPress, juce::ModifierKeys::leftButtonModifier));
+        edit.mouseDrag(dragAt(edit, markerPress, between, juce::ModifierKeys::leftButtonModifier | bypassGrid));
+        edit.time.left += 1.;
+        edit.mouseUp(dragAt(edit, markerPress, between));
+        root.frame();
+        check(panel.details() && panel.details()->startMarkerTicks == shownStart,
+              "SC-192: a stationary release keeps the unsnapped Start preview after the view shifts and the modifier lifts");
+        check(root.command(AppCommands::Undo), "SC-192: undo the unsnapped Start move");
+        root.frame();
+        edit.time.left = oldLeft;
+        edit.time.grid.snap = oldSnap;
+    }
     drag(2 * beat, 3 * beat, y - 4);
     check(panel.details() && panel.details()->startMarkerTicks == 3 * beat &&
               root.undoTitle(false) == "Undo Set Clip Start",
