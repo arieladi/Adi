@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/sc54-editor-play-key` at `f79cc6627` — LAND
+
+- **Branch:** `codex/sc54-editor-play-key` (`f79cc6627`, commits `f006e0d45`..`f79cc6627`: SC-54)
+- **Diff checked:** `adi_daw/src/juce/ui_clipview.cpp` (+4/-4), `adi_daw/tests/test_ui_shell.cpp` (+42)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b26eb9cb6d4e`), `codex/clip-ruler-release` (`13441560c6d2`), and `codex/midi-tool-focus-and-marker-slips` (`27caae2d2860`).
+- **Verdict:** **LAND**
+- **Summary:** `NoteEditor::keyPressed` (`ui_clipview.cpp:3163-3167,3235-3238`) looks up `mappedCommand = panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k)` once and triggers `panel.root.playOrStopFrom(range ? range->first : *insert_)` whenever `insert_ && mappedCommand == AppCommands::PlayStop`, reusing `mappedCommand` for `Quantize`/`QuantizeSettings`.
+- **Three things a person could do that would lose work or act unexpectedly (checked from code):**
+  1. **Remap Play/Stop from Space to another key and press the old Space key while the Note Editor has focus:** **Does NOT start/stop playback unexpectedly.** `ui_clipview.cpp:3163-3164` no longer hardcodes `spaceKey`; it triggers only when `findCommandForKeyPress(k) == AppCommands::PlayStop`, leaving the old key free.
+  2. **Press the remapped Play/Stop key in the focused Note Editor with an insert marker or time selection set:** **Does NOT move the Arrangement insert marker or play from the wrong tick.** Calls `panel.root.playOrStopFrom(range ? range->first : *insert_)` (`3166`) and returns `true`, leaving Arrangement selection untouched.
+  3. **Press Play/Stop in the Note Editor when no insert marker is placed (`!insert_`):** **Does NOT crash or swallow playback.** `if (insert_ && mappedCommand == AppCommands::PlayStop)` (`3164`) falls through cleanly to standard `AppCommands` Play/Stop at the Arrangement marker.
+
+---
+
 ## 2026-12-29 — Review: `codex/sc309-pad-toggle` at `6d83f2a53` — LAND
 
 - **Branch:** `codex/sc309-pad-toggle` (`6d83f2a53`, commits `8d0ddce6a`..`6d83f2a53`: SC-309)
