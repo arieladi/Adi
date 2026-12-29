@@ -94,6 +94,10 @@ void fields() {
     p.mutation(spec, "UPDATE clips SET gain_db=3 WHERE id=1", true, "clip gain is causal source state");
     p.mutation(spec, "UPDATE audio_clips SET src_start_frames=1 WHERE clip_id=1", true,
                "audio source-window edits invalidate cached material");
+    p.mutation(spec, "INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(1,960)", false,
+               "SC-210: a beat origin only places the Clip View's grid and keeps the cache");
+    p.mutation(spec, "INSERT INTO clip_warp_settings(clip_id,formants) VALUES(1,50)", true,
+               "SC-211: a clip's own Warp settings are heard and invalidate the cache");
     p.mutation(spec, "UPDATE plugin_params SET normalized_value=0.75 WHERE device_id=3", true,
                "stored device parameter changes invalidate the frozen chain");
     p.mutation(spec, "UPDATE plugin_state SET state_hash='new-state' WHERE device_id=2", true,

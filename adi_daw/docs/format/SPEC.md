@@ -1871,7 +1871,9 @@ empty, and writes one row: the essential project marker
 that an older edit's Undo puts a row back under, nor change the id that
 SQLite gives a row inserted with no id (max(id)+1). No
 other row is written, and the Warp maps of existing clips are kept byte for
-byte.
+byte. An older ADI without the Warp code names the marker and refuses to
+play or render a 1.30 song. ADI has not been released, so no build of that
+kind is in anybody's hands.
 1.29 stays empty (ADR-0318 d12).
 
 Schema 1.31 adds only `track_inputs`, its index `track_inputs_source` and
@@ -1881,7 +1883,9 @@ id -1031 (§6.7). The 1.30 marker at id 0 already keeps max(id) at 0 or
 above, so the new row takes no id an older edit's Undo puts back and
 changes no id SQLite gives a row inserted with no id. No route is written:
 every track of an older song keeps its destination, its input and its
-sends.
+sends. An older ADI without the track-routing code names the marker and
+refuses to play or render a 1.31 song. ADI has not been released, so no
+build of that kind is in anybody's hands.
 
 Schema 1.14 adds only track_recording_options, keyed by track_id. It stores
 record_enabled/record_grid, play_enabled/play_grid/play_forgiveness_ms and
