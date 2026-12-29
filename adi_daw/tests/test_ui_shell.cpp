@@ -11172,6 +11172,35 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
         }
         checkSpan(start, "SC-30: one Undo restores the original offset and both edges");
     }
+    // A still release keeps the edge that was shown, whatever changed around the pointer.
+#if JUCE_MAC
+    constexpr auto bypassGrid = juce::ModifierKeys::commandModifier;
+#else
+    constexpr auto bypassGrid = juce::ModifierKeys::altModifier;
+#endif
+    for (const bool alt : {true, false}) {
+        const juce::Point<float> target{x(start + beat) + (alt ? 7.f : 0.f), y};
+        const auto held = alt ? downEvent.mods.withFlags(bypassGrid) : downEvent.mods;
+        const auto left = geo.left;
+        canvas.mouseDown(downEvent);
+        canvas.mouseDrag(dragAt(canvas, edgePress, target, held));
+        const auto shown = end - canvas.resizedLength();
+        check(alt ? shown > start + beat && shown < start + beat + step : shown == start + beat,
+              "SC-30: Alt previews the edge between grid lines");
+        if (!alt)
+            geo.left += 1.; // as Follow does under a held edge
+        canvas.mouseUp(dragAt(canvas, edgePress, target, downEvent.mods));
+        geo.left = left;
+        root.frame();
+        const auto *clip = audioClip();
+        check(clip && clip->posTicks == shown && clip->posTicks + clip->lengthTicks == end,
+              alt ? "SC-30: letting go of Alt before a still release keeps the shown edge"
+                  : "SC-30: a view that moved under a still pointer keeps the shown edge");
+        if (clip && clip->posTicks != start)
+            check(root.command(AppCommands::Undo), "SC-30: Undo the still release");
+        root.frame();
+        checkSpan(start, "SC-30: the clip is whole again");
+    }
 
     // Keep the stretch destinations inside the canvas, away from drag autoscroll.
     geo.scale = 60.;

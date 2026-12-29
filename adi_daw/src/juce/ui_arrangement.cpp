@@ -11263,8 +11263,9 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (resizing_ != 0 && !keyResize_) {
-        // The last movement can arrive on release. Use the current view without scrolling it again.
-        if (pressMoved(e))
+        // The last movement can arrive on release. Use the current view without scrolling it again. A still
+        // release keeps the preview, also when Alt was let go first or Follow has moved the view.
+        if (pressMoved(e) && resizePointer_ != e.position)
             resizeAtPointer(e);
         auto &sel = view.geometry.selection;
         if (const auto tick = commitResize()) {
@@ -11438,6 +11439,7 @@ void ArrangementCanvas::beginResize(const engine::ClipNode &clip, std::int64_t t
     resizeStart_ = clip.posTicks;
     resizeFrom_ = resizeLength_ = clip.lengthTicks;
     resizeEdge_ = edge;
+    resizePointer_.reset();
     resizeLimit_.reset();
     if (edge == ResizeEdge::Right && !stretching_ && clip.audio && !clip.loopEnabled) {
         try {
@@ -11456,6 +11458,7 @@ std::int64_t ArrangementCanvas::resizedLength() const noexcept {
 }
 
 void ArrangementCanvas::resizeAtPointer(const juce::MouseEvent &e) {
+    resizePointer_ = e.position;
     const auto step = static_cast<std::int64_t>(view.geometry.gridQuarters() * textproj::kPPQ);
     const auto raw = view.geometry.tick(e.x);
     const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
