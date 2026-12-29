@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/clip-ruler-release` at `7fa3bffb1` — LAND
+
+- **Branch:** `codex/clip-ruler-release` (`7fa3bffb1`, 14 commits `20c41f67c`..`7fa3bffb1`: SC-197, SC-192, SC-202, SC-436, SC-225, SC-643, SC-291, SC-536, SC-214, SC-263 + stationary-release guards)
+- **Diff checked:** `ui_arrangement.{hpp,cpp}`, `ui_clipview.{hpp,cpp}`, `ui_devices.{hpp,cpp}`, `ui_export.cpp`, `ui_mixer.{hpp,cpp}`, `ui_shell.{hpp,cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`a45c181b4b79`), `codex/sc547-tempo-point-release` (`5c57d30c8d1d`), and `codex-work/take-readout` (`9fed951b06a5`).
+- **Verdict:** **LAND**
+- **Summary:** Every touched handler (`ScrubArea`, `TrackHeaderList`, `NoteEditor`, `SampleEditor`, `ClipViewPanel`, `ClipViewResizer`, `SampleTile`, `DockResizer`, `ExportPage::TimeField`, `MixerStrip`, `MixerViewResizer`, `StatusBar::DetailButton`) delivers release-only movement cleanly while preserving drag slop, stationary-release previews, edge-scroll suppression on release (`updateDrag(e, false)`), `SafePointer` guards (`SampleTile`), generation checks (`MixerStrip`), and single-step Undo.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Drag a waveform Start/End/loop/Warp marker or note past slop, then release stationary after scrolling or releasing the grid modifier — or drag back to the starting tick:** **Does NOT jump the marker or create a phantom Undo step.** `SampleEditor::mouseDrag` records `last_ = e.getPosition()` (`ui_clipview.cpp:4372`) so a stationary release skips `mouseDrag(e)` (`4377`) keeping the previewed unsnapped position; a return to start satisfies `preview_ == original_` (`4381`) emitting zero ops; `ScrubArea` (`ui_arrangement.cpp:721-722`) and `NoteEditor` (`ui_clipview.cpp:2986-2989`) pass `scroll = false` to `updateDrag` so releasing near an edge never overshoots.
+  2. **Drag a track or mixer title to reorder tracks and release stationary after rows/columns shift — or release after a song edit invalidated the drag — or drag a track onto the Browser:** **Does NOT move tracks to the wrong slot or corrupt track order.** `TrackHeaderList::mouseUp` (`ui_arrangement.cpp:6092-6109`) still runs `browser.saveLibraryItemAt(...)` before `moveTracks` and commits the previewed `drop_.to` when `moving_ && e.y == dropY_`; `MixerStrip::mouseUp` (`ui_mixer.cpp:2266-2279`) aborts if `drag->generation != panel_.root.committedGeneration()` and commits `preview->target` when stationary (`drag->moving && drag->last == at`) or nothing if dragged outside the panel.
+  3. **Click a One-Shot sample trim handle, Export Start/Length field, Clip View selector, or panel resizer without moving past slop (or release a track resize while toggling `Alt` without moving):** **Does NOT write an unwanted edit, double-emit a gesture value, or toggle Clip View after a quick drag.** `SampleTile::mouseUp` (`ui_devices.cpp:610-620`) guards `SafePointer`, skips `mouseDrag` when `began && lastX == event.x`, and sends `End` only if `drag.began`; `ExportPage::TimeField::mouseDrag` (`ui_export.cpp:260-264`) invokes `adjust` only when `steps != steps_`; `StatusBar::DetailButton::mouseUp` (`ui_shell.cpp:2054-2064`) updates `bar_.mouseDrag(e)` before `TextButton::mouseUp`, setting `selectorDragged_ = true` so `clicked()` does not close Clip View; track/panel resizers (`ui_arrangement.cpp:6088`, `ui_mixer.cpp:2288,4090`, `ui_clipview.cpp:8464`, `ui_devices.cpp:5035`) skip `mouseDrag(e)` when `getDistanceFromDragStartY() == lastDelta`.
+
+---
+
 ## 2026-12-29 — Review: `codex/midi-held-release` at `35666db70` — LAND
 
 - **Branch:** `codex/midi-held-release` (`35666db70`, commits `21d8ac105`, `705e7b007`, `35666db70`)
