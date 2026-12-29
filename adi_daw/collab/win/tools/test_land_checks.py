@@ -40,7 +40,8 @@ LEGS = [
     "dependency provenance", "fuzz StreamReader (clang · ASan + UBSan)",
     "JUCE on · macos arm64 · apple clang", "JUCE on · windows x86_64 · msvc",
     "ubuntu x86_64 · gcc · libstdc++", "ubuntu x86_64 · clang · libstdc++",
-    "ubuntu arm64 · gcc · libstdc++", "windows x86_64 · msvc · ms stl",
+    "ubuntu arm64 · gcc · libstdc++", "windows x86_64 · msvc · ms stl · suites 1 of 2",
+    "windows x86_64 · msvc · ms stl · suites 2 of 2",
     "zero warnings + hardened libstdc++ (gcc)", "zero warnings + hardened libstdc++ (clang)",
 ]
 GUI = ["GUI shell / windows-latest", "GUI shell / macos-latest", "GUI shell / ubuntu-latest"]
@@ -118,9 +119,10 @@ def draft_run(run=400, ui_run=450):
             check("GUI shell / ${{ matrix.os }}", "SKIPPED", UI, ui_run)]
 
 
-def legacy_run(n_ok=23, run=300, heavy=True):
+def legacy_run(n_ok=None, run=300, heavy=True):
     """A run of the workflow before the gate existed: no gate check at all.
-    The heavy legs come first, so a shorter run still has them."""
+    The heavy legs come first, so a shorter run still has them. n_ok None:
+    every check passed."""
     out = [check(n, "SUCCESS", ADI, run) for n in (HEAVY if heavy else []) + LEGS]
     out += [check(n, "SUCCESS", UI, run + 1) for n in GUI]
     return out[:n_ok]
@@ -228,7 +230,7 @@ def heavy_cases():
     # no run looks like this, and nothing says the code was not built.
     yield "a green gate with no matrix leg and no skipped matrix either", \
         without(markdown_only_run(), "matrix.name"), "HEAVY"
-    yield "an old run without a gate and without the heavy legs", legacy_run(21, heavy=False), "HEAVY"
+    yield "an old run without a gate and without the heavy legs", legacy_run(heavy=False), "HEAVY"
     # The newest run alone counts: an older labelled run's heavy legs are not this run's.
     yield "an older run had the heavy legs, the newest has not", \
         full_run(run=500) + full_run(run=700, ui_run=701, heavy=False), "HEAVY"
@@ -284,7 +286,9 @@ def cases():
     yield "all green", full_run(), "LAND"
     yield "Markdown only: validators and the gate", markdown_only_run(), "LAND", {"files": DOCS}
     yield "gate still running", full_run(gate=None), "WAIT"
-    yield "a leg still running", full_run(**{"windows x86_64 · msvc · ms stl": None}), "WAIT"
+    yield "a leg still running", full_run(**{"windows x86_64 · msvc · ms stl · suites 1 of 2": None}), "WAIT"
+    r = full_run(gate="FAILURE", **{"windows x86_64 · msvc · ms stl · suites 2 of 2": "FAILURE"})
+    yield "one half of the Windows suites failed: that half is named", r, "FAILED"
     yield "a GUI shell still running", full_run(**{GUI[1]: None}), "WAIT"
 
     r = full_run(gate="FAILURE", **{"ubuntu x86_64 · gcc · libstdc++": "FAILURE"})
@@ -366,9 +370,9 @@ def cases():
     r = full_run() + [check("matrix.name", "CANCELLED", ADI, 500, "2026-11-19T09:00:00Z")]
     yield "an unexpanded name is not a cancellation", r, "LAND"
 
-    yield "an old run without a gate, 23 passed", legacy_run(23), "LEGACY"
+    yield "an old run without a gate, every check passed", legacy_run(), "LEGACY"
     yield "an old run without a gate, 18 passed", legacy_run(18), "WAIT"
-    r = legacy_run(23)
+    r = legacy_run()
     r[5]["conclusion"] = "FAILURE"
     yield "an old run without a gate, one failed", r, "FAILED"
     # Review of 19 November: the old count is no answer about the GUI shell.
@@ -376,7 +380,7 @@ def cases():
     # yet: LEGACY landed it with the shell unbuilt.
     r = [check(n, "SUCCESS", ADI, 300) for n in HEAVY + LEGS + ["extra leg 1", "extra leg 2", "extra leg 3"]]
     r.append(check(UI_PLAN, "SUCCESS", UI, 301))
-    yield "an old run without a gate, 23 passed, Step 7 UI planned, no GUI shell yet", r, "WAIT"
+    yield "an old run without a gate, 24 passed, Step 7 UI planned, no GUI shell yet", r, "WAIT"
     yield "no checks at all", [], "WAIT"
 
 
@@ -1171,11 +1175,11 @@ def main() -> int:
                                "files": [{"path": ".github/workflows/ci.yml"}], "changedFiles": 143})
     run_green = json.dumps(dispatched([ui_job(UI_PLAN)] + [ui_job(n) for n in GUI]), indent=1)
     for label, stdin, want, legs, missing in [
-            ("into main", pr_into_main, "LAND", 26, 0),
-            ("stack top, Step 7 UI never ran", pr_stack_top, "UI", 22, 0),
-            ("stack top, then its dispatched run", pr_stack_top + "\n" + run_green + "\n", "LAND", 26, 0),
-            ("no full-ci label", pr_no_label, "HEAVY", 23, 2),
-            ("no Step 7 UI run and a file list cut short", pr_cut_short, "UI", 22, 0)]:
+            ("into main", pr_into_main, "LAND", 27, 0),
+            ("stack top, Step 7 UI never ran", pr_stack_top, "UI", 23, 0),
+            ("stack top, then its dispatched run", pr_stack_top + "\n" + run_green + "\n", "LAND", 27, 0),
+            ("no full-ci label", pr_no_label, "HEAVY", 24, 2),
+            ("no Step 7 UI run and a file list cut short", pr_cut_short, "UI", 23, 0)]:
         out = subprocess.run([sys.executable, "-I", str(HERE / "land_checks.py")],
                              input=stdin.encode("utf-8"), capture_output=True)
         lines = out.stdout.decode("utf-8").replace("\r", "").rstrip("\n").split("\n")

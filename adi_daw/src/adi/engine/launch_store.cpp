@@ -154,10 +154,11 @@ LaunchData readLaunchData(const Store& store, const rows::Model& model) {
     if (tables != 3)
         throw std::runtime_error("incomplete Session schema");
 
+    // A slot names a track above zero (schema CHECK). An older song may still
+    // hold a track with a legacy id at or below zero; it keeps playing in the
+    // Arrangement and has no Session cells.
     std::vector<std::int64_t> tracks;
     tracks.reserve(model.tracks.size());
-    // Only positive track IDs can own Session slots (clip_slots CHECK track_id > 0);
-    // legacy negative track IDs stay in the Arrangement without failing Session load.
     for (const auto& track : model.tracks)
         if (track.id > 0)
             tracks.push_back(track.id);

@@ -15,7 +15,8 @@ class MidiToolPanel final : public juce::Component {
     void sync();
     const engine::ClipDetails* image() const noexcept;
     bool finish();
-    void cancel();
+    void cancel(); // drops the preview and ends a held point
+    void clearPreview();
     bool apply();
     bool keyPressed(const juce::KeyPress&) override;
     void paint(juce::Graphics&) override;
@@ -49,6 +50,7 @@ class MidiToolPanel final : public juce::Component {
     bool generate_ = false, voices_ = false;
     std::array<bool, 2> autoApply_{true, true};
     std::optional<std::size_t> dragging_;
+    juce::Point<int> dragLast_;
     juce::Random random_;
     void change();
     void transpose(int);

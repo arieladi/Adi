@@ -205,5 +205,18 @@ void atomicRecall() {
     {SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READONLY);SQLite::Statement get(native,"SELECT payload FROM annotations WHERE hash=?");get.bind(1,captured.hash);check(get.executeStep() && get.getColumn(0).getString()==text,"failed future-data recall preserves the original opaque annotation bytes");}
     auto legacy=clip_edit::prepareImportAudio(*other.store,other.options(source.source()),48000);check(legacy.edit.ok && clip_edit::commitMaterial(*other.store,legacy).ok && other.store->db().execAndGet("SELECT src_start_frames=0 AND src_len_frames=96000 FROM audio_clips").getInt()==1,"explicit import without a library retains the established original-source workflow");
 }
+void warpOnlyValues() {
+    // 1.30: a saved default would drop these without a word, so it says no and keeps the old one.
+    Project source;original(source,true);auto& db=source.store->db();
+    const auto refused=[&](const char* insert,const char* table,const char* words) {
+        db.exec(insert);
+        const auto captured=clip_edit::captureSampleDefaults(*source.store,7,48000);
+        check(!captured.ok && captured.error.find(words)!=std::string::npos,"sample defaults name the Warp value they cannot keep");
+        db.exec(std::string("DELETE FROM ")+table);
+        check(clip_edit::captureSampleDefaults(*source.store,7,48000).ok,"without that value the same clip saves its defaults");
+    };
+    refused("INSERT INTO clip_warp_settings(clip_id,texture_grain) VALUES(7,200)","clip_warp_settings","Grain Size");
+    refused("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,40000)","clip_beat_origins","1.1.1");
 }
-int main(){try{ordinary();warped();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+}
+int main(){try{ordinary();warped();warpOnlyValues();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

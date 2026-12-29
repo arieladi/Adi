@@ -604,10 +604,16 @@ void SampleTile::mouseDrag(const juce::MouseEvent &event) {
     }
     const double width = static_cast<double>(std::max(1, waveformBounds().getWidth() - 1));
     const double normalized = std::clamp(drag.initial + static_cast<double>(event.x - drag.origin) / width, 0., 1.);
+    trimDrag_->lastX = event.x;
     if (!edit(drag.parameter, engine::ParamEventKind::Value, normalized) && alive) trimDrag_.reset();
 }
-void SampleTile::mouseUp(const juce::MouseEvent &) {
+void SampleTile::mouseUp(const juce::MouseEvent &event) {
     if (!trimDrag_) return;
+    if (!trimDrag_->began || trimDrag_->lastX != event.x) {
+        const auto alive = SafePointer<SampleTile>(this);
+        mouseDrag(event);
+        if (!alive || !trimDrag_) return;
+    }
     const auto drag = std::move(*trimDrag_);
     trimDrag_.reset();
     const auto edit = cardTrimGesture;
@@ -5014,6 +5020,7 @@ void DockResizer::mouseDown(const juce::MouseEvent &e) {
     held = root.state().docked && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
     moved = closing = false;
     start = root.state().deviceHeight;
+    lastDelta = 0;
 }
 void DockResizer::mouseDrag(const juce::MouseEvent &e) {
     // A drag begins past the shared slop, so a click or a double-click resizes nothing.
@@ -5021,9 +5028,12 @@ void DockResizer::mouseDrag(const juce::MouseEvent &e) {
     if (!moved)
         return;
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - ClipViewResizer::kCloseReach;
-    root.resizeDevices(start - e.getDistanceFromDragStartY());
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeDevices(start - lastDelta);
 }
-void DockResizer::mouseUp(const juce::MouseEvent &) {
+void DockResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);
     if (!std::exchange(moved, false))
