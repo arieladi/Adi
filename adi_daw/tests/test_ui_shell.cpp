@@ -2568,6 +2568,17 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         headers.mouseUp(dragAt(headers, edgeAt, edgeAt.translated(0, 12)));
         check(lanes.heightFor(12) == 72 && topOf(13) == nextY + 32 && order() == tree,
               "SC-436: a quick drag on the track name resizes the lane through release");
+        const auto savedHeights = lanes.heights;
+        const int savedDefault = lanes.height;
+        const auto allEdge = at(12, 70);
+        const auto allTo = allEdge.translated(0.f, -12.f);
+        headers.mouseDown(pressAt(headers, allEdge));
+        headers.mouseDrag(dragAt(headers, allEdge, allTo, juce::ModifierKeys::altModifier));
+        headers.mouseUp(dragAt(headers, allEdge, allTo));
+        check(lanes.height == 60 && lanes.heights.empty(),
+              "SC-436: releasing Alt at a stationary split keeps the all-track height without an individual override");
+        lanes.height = savedDefault;
+        lanes.heights = savedHeights;
         lanes.resizeTrack(12, 40);
         root.frame();
         // The header is one piece, as Live's: the split line runs on under the track controls (the
@@ -2595,6 +2606,14 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
             controls->mouseUp(dragAt(*controls, split, split));
             check(lanes.heightFor(12) == 64 && controls->getHeight() == 64,
                   "SC-436: releasing the mixer split at the start restores the lane and strip");
+            controls->mouseDown(pressAt(*controls, split));
+            const auto mixerTo = split.translated(0.f, 14.f);
+            controls->mouseDrag(dragAt(*controls, split, mixerTo));
+            controls->mouseUp(dragAt(*controls, split, mixerTo, juce::ModifierKeys::altModifier));
+            check(lanes.heightFor(12) == 78 && lanes.height == savedDefault,
+                  "SC-436: pressing Alt after the last mixer movement leaves the other lanes alone");
+            lanes.height = savedDefault;
+            lanes.heights = savedHeights;
         }
         lanes.resizeTrack(12, 40);
         root.frame();

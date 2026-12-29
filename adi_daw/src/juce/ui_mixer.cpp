@@ -2258,8 +2258,9 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
     if (resizeFrom_ < 0 || !resizeMoved_)
         return;
     auto &view = panel_.root.arrangement;
-    const int dy = e.getDistanceFromDragStartY();
-    resizeFrom_ += view.dragTrackHeight(track_, resizeFrom_ + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+    resizeDelta_ = e.getDistanceFromDragStartY();
+    resizeFrom_ += view.dragTrackHeight(track_, resizeFrom_ + (resizeFromTop_ ? -resizeDelta_ : resizeDelta_),
+                                        e.mods.isAltDown());
 }
 void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     if (const auto drag = std::exchange(titleDrag_, std::nullopt)) {
@@ -2279,7 +2280,7 @@ void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     }
     if (resizeFrom_ < 0)
         return;
-    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+    if (e.getDistanceFromDragStartY() != resizeDelta_ && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     resizeFrom_ = -1;
     dragging_ = false;
@@ -2332,6 +2333,7 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     resizeMoved_ = false;
+    resizeDelta_ = 0;
     if (std::exchange(titleDrag_, std::nullopt))
         panel_.previewTrackDrop(std::nullopt);
     if (const auto edge = splitLine(e); edge && !e.mods.isPopupMenu()) {

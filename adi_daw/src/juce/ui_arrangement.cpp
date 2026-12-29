@@ -5662,6 +5662,7 @@ bool TrackHeaderList::focusSelected() {
 bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    resizeDelta_ = 0;
     if (keyboardFocus_) {
         keyboardFocus_ = false;
         repaint();
@@ -6061,12 +6062,13 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
     // A resize or a move starts only once the pointer has moved past the shared drag threshold.
     pressMoved_ = pressMoved_ || movedPastSlop(e);
+    resizeDelta_ = e.getDistanceFromDragStartY();
     if (resizeLane_) {
         if (pressMoved_)
-            view.dragZoomedLane(initialHeight + e.getDistanceFromDragStartY());
+            view.dragZoomedLane(initialHeight + resizeDelta_);
     } else if (resizeId && pressMoved_) {
-        const int dy = e.getDistanceFromDragStartY();
-        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -resizeDelta_ : resizeDelta_),
+                                              e.mods.isAltDown());
     } else if (!resizeId && moveId_ != 0 && (moving_ || pressMoved_)) {
         // Live: "Tracks can be reordered by selecting and dragging them above or below other
         // tracks"; the line shows where they would land.
@@ -6082,7 +6084,8 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(foldPressed_, false))
         return;
-    if ((resizeId || resizeLane_) && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+    if ((resizeId || resizeLane_) && e.getDistanceFromDragStartY() != resizeDelta_ &&
+        (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     const auto dragged = moveId_;
     const bool moved = moving_ || (dragged != 0 && movedPastSlop(e));

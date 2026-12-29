@@ -264,6 +264,7 @@ class TrackHeaderList final : public juce::Component,
     ArrangementView &view;
     std::int64_t resizeId = 0, renaming_ = 0;
     int initialHeight = 0;
+    int resizeDelta_ = 0;
     bool resizeFromTop_ = false;
     // The press was on the zoomed automation lane's edge: a drag sets the zoom size from initialHeight.
     bool resizeLane_ = false;
