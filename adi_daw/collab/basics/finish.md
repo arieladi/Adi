@@ -2908,3 +2908,29 @@ For win: codex/sc243-midi-tool-menu-delete at 263705060 is ready
 
 SC-72 is on main for Home, Next Locator and typed positions, test insertMarkerRevealsPosition.
 CLAIMED SC-72, inspector, 2026-12-29 · Check the same marker after keyboard jumps to a locator, clip edge, adjacent grid line or playhead outside the visible lanes with Follow off. Live 12 §§6.9, 40 and 41.16. Plan 7 source and 45 test lines.
+
+## Arrangement, pad and scope releases · l-builder-d · 29 December 2026
+
+SC-175 · `splitAndRangeEdits` · planned +20 test and +12 source, final tests +22 and source +22/−3. A time selection reaches the released position even after a reversal. The hand pan includes the last movement back to the start.
+
+SC-181 · `dragTimeSelection` · planned +12 test and +4 source, final tests +12 and source +2/−2. Selected material and its linked loop land together. Returning to the press preserves the range and adds no edit.
+
+SC-189 · `clipToNewTrack` · planned +18 test and +5 source plus +17 test and +1 source after the review, final tests +29 and source +3/−4. A quick drop works before the first preview, a changed position updates the destination, and the new-track preview survives a shift in both time and lane height.
+
+SC-309 · `drumEditor` · planned +18 test and +3 source, final tests +15 and source +1/−1. A quick drop swaps two pads and undoes in one step. An empty pad cannot move another drum.
+
+SC-464 · `classicScopeSurface` · planned +30 test and +10 source, final tests +23 and source +9/−4. The crosshair keeps both released coordinates and a secondary press clears it.
+
+SC-575 · `researchReturnClipMove` · planned +4 test and +1 source, final tests +3 and source +1/−1. Lifting the copy key at a stationary return drop no longer turns a refused copy into a move. Pressing the key only at release still refuses the drop.
+
+At 3aa657740 the initial combined shell fixture reported the selection, pan, range, drop and pad failures before a later selector fixture left Clip View closed and the shell crashed. The separate shared spectrum suite failed exactly the two new crosshair checks. At 494c56681 the split branch passed the earlier shell checks and failed only the two new stationary drop assertions, SC-189 and SC-575. The shell and the separate shared spectrum suite passed at 7b21396d2.
+
+The full run at 7b21396d2 started before landing 35. Six validators, export and plug-in passed. Of 395 core suites, 393 passed, the optional external loudness check skipped and adi_acceptance_wts01 missed a transport start. It passed three isolated reruns. The shell missed the fixture peaks in `arrangementClipSelectionPaint`, then passed twice in isolation. The third isolated run had a different failure, SC-20 live recording peaks in `armAndRecord`. The comparison shell run on origin/main 16daa8194 passed. Neither failure reproduced there.
+
+SC-309 overview · `drumEditor` · planned +20 test and +5 source, final tests +22 and source +6/−2. After the merge of landing 35 the shell failed just three new checks at c2e0fc60b. The overview uses the final movement for bank, row and return gestures. A still release after the modifier lifts preserves the preview. M and S are separate work.
+
+For win: codex/arrangement-drop-release at 6a953ec59 is ready
+
+The focused shell and the full run both passed on this exact head with landing 35. Six validators, 394 core passes with one optional external loudness skip, all four window suites, four export and four plug-in suites passed with warnings as errors. All 27 GUI workflow targets passed, 18 in core, three in the window set and six supplemental, including the scope checks. Native export passed separately. No failure from the prior head recurred.
+
+Release audit closed for these claims. All 41 mouseUp definitions are listed above. A second pass over mouseDrag found the pad overview had no release handler. The rack mixer strip hands the drag to the framework. The separate browser, groove, MIDI tool, trim, automation and tempo fixes remain with their owners.
