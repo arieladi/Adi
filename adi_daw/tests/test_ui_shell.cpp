@@ -30468,6 +30468,22 @@ void insertMarkerRevealsPosition(AppCommands &commands, const std::filesystem::p
     check(!root.playing() && driver.position() == playingPosition && selection.insert == 16 * bar &&
               lanes.left == 64,
           "the first Stop preserves the stopped playhead, insert marker and viewport");
+    const auto visible = [&] {
+        const auto x = lanes.x(selection.insert);
+        return x >= 0 && x < arrangement.canvas.getWidth() && root.state().timelineLeft == lanes.left &&
+               lanes.scale == 30 && !root.state().follow;
+    };
+    lanes.left = 0;
+    arrangement.changed();
+    const auto stoppedAt = root.timelineTick();
+    check(lanes.x(stoppedAt) >= arrangement.canvas.getWidth() &&
+              root.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey,
+                                            juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0)),
+          "SC-72: move the insert marker to an offscreen playhead");
+    mailbox.drain(driver);
+    root.frame();
+    check(selection.insert == stoppedAt && driver.position() == playingPosition && !driver.playing() && visible(),
+          "SC-72: reveal the playhead marker without seeking or starting playback");
     check(root.transport.stop.getBounds() == juce::Rectangle<int>(566, 9, 18, 17),
           "the Stop button keeps its place in the 1440-point Compact Control Bar");
     root.transport.stop.onClick();
@@ -30477,6 +30493,32 @@ void insertMarkerRevealsPosition(AppCommands &commands, const std::filesystem::p
               driver.position() == 0 && selection.insert == 0 && selection.start == selection.end &&
               selection.track == 2 && lanes.x(selection.insert) == 0 && root.state().timelineLeft == 0,
           "SC-75: pressing Stop while stopped returns both the transport and the visible marker to 1.1.1");
+
+    check(root.insertMidiClips({2}, 32 * bar, 34 * bar), "SC-72: place a clip beyond the locator");
+    root.frame();
+    arrangement.selectedLocator = 0;
+    auto press = [&](int key, int mods = 0) {
+        const bool handled = arrangement.canvas.keyPressed(juce::KeyPress(key, mods, 0));
+        root.frame();
+        return handled;
+    };
+#if JUCE_MAC
+    constexpr int edge = juce::ModifierKeys::altModifier;
+#else
+    constexpr int edge = juce::ModifierKeys::ctrlModifier;
+#endif
+    check(press(juce::KeyPress::homeKey) && selection.insert == 0 && visible(), "SC-72: start at Home");
+    check(press(juce::KeyPress::rightKey, edge) && selection.insert == 16 * bar && visible(),
+          "SC-72: the keyboard jump reveals the next locator");
+    check(press(juce::KeyPress::rightKey, edge) && selection.insert == 32 * bar && visible(),
+          "SC-72: the next jump reveals the clip start");
+    check(press(juce::KeyPress::rightKey, edge) && selection.insert == 34 * bar && visible() && lanes.left == 128,
+          "SC-72: the already visible clip end leaves the view in place");
+    check(press(juce::KeyPress::leftKey, edge) && selection.insert == 32 * bar && visible(),
+          "SC-72: jump back to the start of the clip");
+    const auto previous = lanes.nextGridLine(selection.insert, false);
+    check(press(juce::KeyPress::leftKey) && selection.insert == previous && selection.track == 2 && visible(),
+          "SC-72: a single grid step past the left edge keeps the insert marker in view");
 }
 // The director's Mac test of 4 December: the top of a clip, about 18% of its height, picks it as a
 // clip and drags it; below, a click places the insert marker. The cursor agrees with the hit.
@@ -58089,6 +58131,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--info-text-only") {
         objectInfoText(commands, temp.path());
         std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--marker-keys-only") {
+        insertMarkerRevealsPosition(commands, temp.path());
+        std::printf("%d checks, %d failures (Arrangement marker keys)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--browser-edge-only") {
