@@ -2552,6 +2552,14 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-436: the following header, mixer row and lane move together before mouse-up");
         headers.mouseUp(dragAt(headers, from, from.translated(0, 20)));
         check(lanes.heightFor(12) == 60 && order() == tree, "a drag from the split line makes the track taller, and moves none");
+        const auto edgeAt = at(12, 58);
+        headers.mouseDown(pressAt(headers, edgeAt));
+        headers.mouseUp(dragAt(headers, edgeAt, edgeAt.translated(0, 1)));
+        check(lanes.heightFor(12) == 60, "SC-436: a slip on the split line leaves the track height alone");
+        headers.mouseDown(pressAt(headers, edgeAt));
+        headers.mouseUp(dragAt(headers, edgeAt, edgeAt.translated(0, 12)));
+        check(lanes.heightFor(12) == 72 && topOf(13) == nextY + 32 && order() == tree,
+              "SC-436: a quick drag on the track name resizes the lane through release");
         lanes.resizeTrack(12, 40);
         root.frame();
         // The header is one piece, as Live's: the split line runs on under the track controls (the
@@ -2573,6 +2581,12 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
             controls->mouseUp(dragAt(*controls, foot, foot.translated(0, 24)));
             check(lanes.heightFor(12) == 64 && order() == tree,
                   "a drag from it makes the track taller, lanes and names with it");
+            const juce::Point<float> split{20.f, 62.f};
+            controls->mouseDown(pressAt(*controls, split));
+            controls->mouseDrag(dragAt(*controls, split, split.translated(0, 14)));
+            controls->mouseUp(dragAt(*controls, split, split));
+            check(lanes.heightFor(12) == 64 && controls->getHeight() == 64,
+                  "SC-436: releasing the mixer split at the start restores the lane and strip");
         }
         lanes.resizeTrack(12, 40);
         root.frame();
@@ -28705,7 +28719,9 @@ void footRows(AppCommands &commands, const std::filesystem::path &dir) {
             check(active.isVisible() && active.track() == 2 && active.getHeight() == 48 + dy &&
                       active.getY() == root.arrangement.topHeight() + footY - dy && laneTop(root, 1) == footY + 96,
                   "SC-436: resizing a pinned Return keeps its mixer control attached through visible row changes");
-            active.mouseUp(dragAt(active, start, up));
+            active.mouseUp(dragAt(active, start, up.translated(0.f, 8.f)));
+            check(lanes.heightFor(2) == 48 + dy - 8 && active.getHeight() == 48 + dy - 8 && active.track() == 2,
+                  "SC-436: the pinned return follows the last upward resize through release");
             lanes.resizeTrack(2, 48);
             root.arrangement.changed();
             root.frame();

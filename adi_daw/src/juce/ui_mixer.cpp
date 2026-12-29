@@ -2279,6 +2279,8 @@ void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     }
     if (resizeFrom_ < 0)
         return;
+    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+        mouseDrag(e);
     resizeFrom_ = -1;
     dragging_ = false;
     panel_.root.arrangement.changed();
