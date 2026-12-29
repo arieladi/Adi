@@ -2975,3 +2975,7 @@ CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to the Note Editor drag rel
 ## Save Default Clip with audio envelopes · checker · 29 December 2026
 
 CLAIMED SC-217, checker, 2026-12-29 · Save Default Clip follow-up on landing 36, `envelopeDefaults`. The staged audio envelopes go into the clip image but the Library default has nowhere to keep them. Test a clear refusal and preservation of the last saved settings on a later drop. Plan about 32 test and 3 product lines. No format change.
+
+## Save Default Clip with RAM mode · checker · 29 December 2026
+
+CLAIMED SC-219, checker, 2026-12-29 · `importWithChoices` follow-up on landing 36. The staged Arrangement RAM switch has no field in the sample defaults. Check that an attempt to save with RAM on says why it cannot save and leaves the earlier default intact. Plan about 17 test and 2 product lines. No format change.
