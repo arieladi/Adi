@@ -2702,3 +2702,7 @@ CLAIMED SC-175, l-builder-d, 2026-12-29 · Drag audit follow-up to `splitAndRang
 ## Time range drop release · l-builder-d · 29 December 2026
 
 CLAIMED SC-181, l-builder-d, 2026-12-29 · Follow-up to `dragTimeSelection`. Check the destination beyond the preview and a return to the press without an extra edit. Plan about 12 test lines and 4 source lines.
+
+## Clip drop release · l-builder-d · 29 December 2026
+
+CLAIMED SC-189, l-builder-d, 2026-12-29 · Follow-up to `clipToNewTrack` on the same drag audit branch. Keep the last pointer movement over a track or the new track gap, including a quick drop. Plan about 18 test lines and 5 source lines.
