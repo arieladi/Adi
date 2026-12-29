@@ -6216,9 +6216,11 @@ void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
 void TrackHeaderList::fileDragExit(const juce::StringArray &) { view.canvas.clearDropPreview(); }
 void TrackHeaderList::filesDropped(const juce::StringArray &files, int, int y) {
     view.canvas.clearDropPreview();
-    if (const auto *target = view.geometry.trackAt(view.reader(), y))
+    if (const auto *target = view.geometry.trackAt(view.reader(), y)) {
+        focusIfShowing(view.canvas); // as a drop on the lanes
         if (!view.root.browser.dropLibraryFile(files, target->id, view.geometry.selection.insert))
             view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
+    }
 }
 void ArrangementCanvas::paint(juce::Graphics &g) {
     // Live's lanes: grey, every other group of bars a shade lighter, the selected
@@ -12912,6 +12914,8 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
     const auto [track, bounds] = dropLane(y);
     if (bounds.isEmpty())
         return;
+    // SC-681: the drag left the keyboard with the Browser. The new clip is selected here, so its keys come here.
+    focusIfShowing(*this);
     if (view.root.browser.dropLibraryFile(files, track ? track->id : 0, audioDropTick(x)))
         return;
     // Several files go one after another on that track, or each on a track of its own with Ctrl/Cmd

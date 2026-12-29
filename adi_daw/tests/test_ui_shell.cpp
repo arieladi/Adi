@@ -12289,6 +12289,7 @@ void checkPanelClipboard(AppCommands &commands, AdiRootComponent &root, UiPeerRo
         }
     }
 }
+void writeDropMidi(const std::filesystem::path &path);
 // SC-681. Delete or Backspace with the Browser, or one of ADI's own windows, in focus changes
 // nothing in the song: neither the selected track nor the selected clip is deleted.
 void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &dir) {
@@ -12486,6 +12487,42 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     root.command(AppCommands::Undo);
     root.frame();
     check(songKept(), "SC-681: Undo restores the clip after Arrangement Edit > Delete");
+    // A file dragged out of the Browser leaves the keyboard there until it lands. The new clip then has the keys.
+    {
+        const auto midi = dir / "browser-drop.mid", wav = dir / "browser-drop.wav";
+        writeDropMidi(midi);
+        {
+            const std::vector<float> samples(48000, .25f);
+            audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        }
+        root.importAudio = [&](const std::string &name, AudioImport &out, std::string &) {
+            return document->prepareImport(name, 1, out);
+        };
+        const auto dropped = [&](std::int64_t track, const std::string &what, const std::function<void()> &drop) {
+            const auto clips = [&] { return trackOf(track) ? trackOf(track)->clips.size() : 99u; };
+            browser.list.grabKeyboardFocus();
+            check(browser.hasKeyboardFocus(true) && clips() == 0, ("SC-681: the Browser has the keyboard before " + what).c_str());
+            drop();
+            root.frame();
+            check(clips() == 1 && menuActive(AppCommands::Duplicate), ("SC-681: Duplicate is on after " + what).c_str());
+            const auto keys = commands.manager.getKeyMappings()->getKeyPressesAssignedToCommand(AppCommands::Duplicate);
+            if (!keys.isEmpty())
+                peer.getPeer()->handleKeyPress(keys[0]);
+            root.frame();
+            check(clips() == 2, ("SC-681: the Duplicate key repeats the clip from " + what).c_str());
+            while (clips() > 0 && clips() < 3 && root.command(AppCommands::Undo))
+                root.frame();
+        };
+        const auto names = [](const std::filesystem::path &file) { return juce::StringArray{juce::String(media::pathUtf8(file))}; };
+        dropped(3, "a MIDI file dropped on a lane", [&] {
+            arrangement.canvas.filesDropped(names(midi), static_cast<int>(arrangement.geometry.x(0)) + 2, laneTop(root, 3) + 10);
+        });
+        dropped(4, "a sample dropped on a track header", [&] {
+            arrangement.headers.filesDropped(names(wav), 42, laneTop(root, 4) + 9);
+        });
+        check(songKept(), "SC-681: Undo takes the dropped clips back");
+    }
     // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
     // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
