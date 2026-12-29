@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/engine/clip_playback.hpp"
 #include "adi/groove_edit.hpp"
+#include "adi/engine/automation.hpp"
 #include "adi/engine/late_blocks.hpp"
 #include "adi/engine/clip_details.hpp"
 #include "adi/engine/timeline_clips.hpp"
@@ -64,6 +65,7 @@ struct DecodeProblem {
 struct ClipProject {
     rows::Model rows;
     groove::Pool grooves;
+    std::shared_ptr<const AutomationLaneProgram> grooveAmount;
     AutoFadeConfiguration autoFades;
     fs::path folder;
     bool folderIsNetwork = false;
@@ -147,7 +149,7 @@ decltype(ClipProject::launchFiles) readLaunchFiles(const ClipProject& project) {
 }
 } // namespace
 
-std::shared_ptr<const ClipProject> readClipProject(const Store& store, const rows::Model& rows, bool readSession) {
+std::shared_ptr<const ClipProject> readClipProject(const Store& store, const rows::Model& rows, bool readSession, double rate) {
     auto p = std::make_shared<ClipProject>(); p->rows = rows;
     // SQLite resolves its filename when opening. Store::path() can remain
     // relative, and a subsequent working-directory change must not rebase media.
@@ -167,8 +169,25 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     p->volumeEnvelopes = clip_volume::readProject(store);
     p->modulations=clip_mod::read(store.db());
     p->grooves=groove::read(store.db());
-    clip_edit::projectAudioGrooves(p->rows,p->grooves);
+    // DF-W83: only an enabled Main envelope with points overrides the pool.
+    // Share its compiled clock between audio markers and MIDI occurrences.
+    if (p->grooves.available && !p->grooves.assignments.empty()) {
+        for (const auto& lane : rows.automationLanes) {
+            if (!lane.enabled || lane.ownerKind != "track" || lane.paramRef != "grooveAmount" ||
+                lane.valueDomain != "real" || !std::ranges::any_of(rows.tracks, [&](const auto& track) {
+                    return track.id == lane.ownerId && track.kind == "master";
+                })) continue;
+            const auto program = compileAutomation(rows, rate);
+            if (const auto* amount = program->lane(lane.id); amount && !amount->points.empty())
+                p->grooveAmount = {program,amount};
+            break;
+        }
+    }
+    clip_edit::projectAudioGrooves(p->rows,p->grooves,p->grooveAmount.get(),rate);
     return p;
+}
+const AutomationLaneProgram* clipGrooveAmount(const ClipProject& project) noexcept {
+    return project.grooveAmount.get();
 }
 const groove::Pool& clipGrooves(const ClipProject& project) noexcept {
     return project.grooves;

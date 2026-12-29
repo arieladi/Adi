@@ -2703,7 +2703,7 @@ bool Session::rebuild() {
         const auto eventPath = eventPathFor(model_, *timing);
         auto nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
                                               eventPath, clipNoteExpressions(*clipProject_),
-                                              spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_));
+                                              spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_), clipGrooveAmount(*clipProject_));
         if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
         midi_ = std::move(nextMidi);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
@@ -3005,7 +3005,7 @@ bool Session::readPlayback(const Store &store) {
             });
         });
         playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
-        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
+        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0, spec_.sampleRate);
         if (read) read->commit();
         return true;
     } catch (const std::exception &e) {
@@ -3568,7 +3568,7 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
         }
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
             eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected,
-            &clipGrooves(*clipProject_));
+            &clipGrooves(*clipProject_), clipGrooveAmount(*clipProject_));
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.

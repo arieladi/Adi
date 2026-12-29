@@ -96,7 +96,7 @@ struct GenerationLayout {
 };
 std::shared_ptr<Image> readImage(const Store& store,const Base& base,const std::set<std::int64_t>& overridden,
                                const TempoFor& tempoFor,const Snapshot* previous,
-                               const std::map<std::int64_t,std::int64_t>& auditions) {
+                               const std::map<std::int64_t,std::int64_t>& auditions, double rate) {
     std::optional<SQLite::Transaction> read;
     if(sqlite3_get_autocommit(store.db().getHandle())!=0)
         read.emplace(const_cast<SQLite::Database&>(store.db()),SQLite::TransactionBehavior::DEFERRED);
@@ -117,7 +117,7 @@ std::shared_ptr<Image> readImage(const Store& store,const Base& base,const std::
                              SnapshotBuilder::fromStore(store,overridden,false);
     auto playback=out->model;
     playback.tempo=tempoFor(playback);
-    out->clips=readClipProject(store,playback);
+    out->clips=readClipProject(store,playback,false,rate);
     if(read) {
         read->commit();
         if(stamp && gesture::detail::storeWriteStamp(store)==stamp)out->storeStamp=stamp;
@@ -634,7 +634,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 ClipPlayback::WarpPlayback::Streaming, true);
             out->midi=std::make_shared<MidiClips>(playback,owner->transport_,owner->spec_.sampleRate,owner->midiState_,
                                                  owner->eventPathFor(image->model, *timing),clipNoteExpressions(*image->clips),
-                                                 owner->spec_.performanceState && !owner->spec_.exporting, &clipGrooves(*image->clips));
+                                                 owner->spec_.performanceState && !owner->spec_.exporting, &clipGrooves(*image->clips),
+                                                 clipGrooveAmount(*image->clips));
         }
         const auto program=compileAutomation(playback,owner->spec_.sampleRate);
         auto excluded=committedOverrides?*committedOverrides:owner->overridden_;excluded.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
@@ -775,7 +776,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                     PresentationStatus{PresentationState::Pending,"earlier device delivery or capture is pending",{}};
             }
             const auto previous=project()->committed();
-            auto next=readImage(store,base,owner->overridden_,tempoRule(owner),previous.get(),owner->auditionedTakeLanes_);
+            auto next=readImage(store,base,owner->overridden_,tempoRule(owner),previous.get(),owner->auditionedTakeLanes_,owner->spec_.sampleRate);
             // The document and the coordinator can see the same key transaction
             // on different ticks. Publish it once, keeping the running readers.
             if (active.empty()) {
@@ -918,7 +919,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 if(change.operation=="group.setSummingDrive" && !owner->summing_.bussOf(change.id))
                     return {failed(Error::UnsupportedPreview,"drive preview requires an existing native summing buss"),{}, {}};
             }
-            auto image=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_);
+            auto image=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_,owner->spec_.sampleRate);
             if(encodeTables(topology(image->tables, trackDelayTargets))!=
                encodeTables(topology(committed->tables, trackDelayTargets)))
                 return {failed(Error::UnsupportedPreview,"preview changes native topology, device material, width or latency"),{}, {}};
@@ -1030,7 +1031,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         auto* owner=engine();if(!owner || !project())return {PresentationState::Detached,"preview endpoint ended after durable commit",{}};
         try {
             const bool cleared=owner->applyLaunchedClipAutomationOverrides(false);
-            auto actual=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_);
+            auto actual=readImage(store,base,owner->overridden_,tempoRule(owner),committed->snapshot.get(),owner->auditionedTakeLanes_,owner->spec_.sampleRate);
             const auto entry=*at;
             const bool matching=entry->image->faderOnly ? sameFaderImage(*entry->image,*committed,*actual)
                                                          : entry->image->bytes==actual->bytes;

@@ -697,7 +697,7 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
         });
         if (active.empty()) throw std::runtime_error("no audio clips in selection");
         engine::Transport transport;
-        engine::ClipPlayback playback(engine::readClipProject(store,model),transport,rate,2,512,nullptr,true);
+        engine::ClipPlayback playback(engine::readClipProject(store,model,false,rate),transport,rate,2,512,nullptr,true);
         const auto fatal = playback.fatalProblems();
         if (!fatal.empty()) throw std::runtime_error(fatal.front());
         for (const auto& clip : model.clips)

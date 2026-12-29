@@ -2,6 +2,8 @@
 #include "adi/warp_commands.hpp"
 #include "adi/groove_edit.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/automation.hpp"
+#include "adi/engine/snapshot.hpp"
 #include "adi/note_diff.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/audio/decode.hpp"
@@ -450,8 +452,9 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
 namespace {
 // One map builder for audition and Commit. Retain each authored source frame.
 // A sparse two-anchor loop also needs interior divisions on which to hear swing.
+template<class AmountAt>
 void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern,
-                 std::int64_t clip, double amount) {
+                 std::int64_t clip, AmountAt amountAt) {
     if (points.size()<2) return;
     const auto grid = pattern.base;
     if (points.back().tick / grid > 1000000) throw std::runtime_error("Groove grid exceeds the Warp marker limit");
@@ -475,7 +478,7 @@ void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern
         auto& marker = expanded[i];
         auto tick = marker.tick;
         std::int64_t unused = 100;
-        pattern.apply(clip,static_cast<std::uint64_t>(marker.sourceFrame),tick,unused,amount);
+        pattern.apply(clip,static_cast<std::uint64_t>(marker.sourceFrame),tick,unused,amountAt(marker.tick));
         const auto newTick = std::clamp(tick,expanded[i-1].tick+1,expanded[i+1].tick-1);
         moved = moved || newTick != marker.tick;
         marker.tick = newTick;
@@ -483,15 +486,32 @@ void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern
     if (moved) points = std::move(expanded);
 }
 }
-void projectAudioGrooves(rows::Model& model, const groove::Pool& pool) {
+void projectAudioGrooves(rows::Model& model, const groove::Pool& pool, const engine::AutomationLaneProgram* amount,
+                         double rate) {
     if (pool.assignments.empty()) return;
+    std::optional<engine::TempoMap> tempo;
+    if (amount) tempo.emplace(engine::TempoMap::fromRows(model.tempo));
     for (auto& row : model.audioClips) {
         const auto* pattern = pool.forClip(row.clipId);
         if (!pattern || !row.warpEnabled || !row.warpMarkers || row.srcLenFrames<=0) continue;
         const auto frames = static_cast<std::uint64_t>(row.srcLenFrames);
         auto map = audio::readWarpMap(*row.warpMarkers,frames);
         if (!map || map.futureLayout) continue;
-        applyGroove(map.markers,*pattern,row.clipId,pool.amount);
+        const auto clip = amount ? std::ranges::find(model.clips,row.clipId,&rows::Clip::id) : model.clips.end();
+        // The lane lives on the Arrangement clock. A Session slot and Commit still use the pool.
+        const auto amountAt = [&](std::int64_t tick) {
+            if (clip == model.clips.end()) return pool.amount;
+            constexpr auto limit = std::int64_t{1} << 50;
+            const auto origin = clip->timeBase == 0 ? clip->posTicks.value_or(0) :
+                tempo->storedNanosecondsToTicks(clip->posNs.value_or(0));
+            if (origin < 0 || origin > limit || tick < 0 || tick > limit ||
+                clip->contentOffsetTicks < 0 || clip->contentOffsetTicks > limit) return pool.amount;
+            const auto song = std::clamp<std::int64_t>(origin + tick - clip->contentOffsetTicks,0,limit);
+            const auto frame = tempo->ticksToSeconds(song) * rate;
+            if (!std::isfinite(frame) || frame >= static_cast<double>(INT64_MAX)) return pool.amount;
+            return std::clamp(engine::valueAt(*amount,std::llround(frame)),0.,130.);
+        };
+        applyGroove(map.markers,*pattern,row.clipId,amountAt);
         auto bytes = audio::writeWarpMap(map.markers,frames);
         if (!bytes) throw std::runtime_error("Invalid groove Warp map");
         row.warpMarkers = std::move(bytes.bytes);
@@ -571,7 +591,7 @@ PreparedEdit prepareCommitGroove(Store& store,std::int64_t clip,double reference
         if (row->at("kind")=="audio") {
             result = prepareWarpMapEdit(store,clip,referenceRate,"Commit Groove",
                 [&](auto& markers,const Payload&,Payload&,edit::RowEdits&) {
-                    applyGroove(markers,*pattern,clip,pool.amount);
+                    applyGroove(markers,*pattern,clip,[&](std::int64_t) { return pool.amount; });
                 });
             if (!result.ok) return result;
         } else {

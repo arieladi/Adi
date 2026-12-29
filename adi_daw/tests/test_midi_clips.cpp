@@ -321,12 +321,19 @@ void grooveRandomShortNotes() {
     check(heard(),"SC-240: every short note still plays after Commit Groove");
 }
 void grooveRandomLoop() {
-    const auto render = [] {
+    const auto render = [](bool automated = false) {
         Fixture f;
         constexpr auto beat = textproj::kPPQ;
         f.clip(1,beat/4,beat/5,4*beat);
         f.store->db().exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760");
         assignRandomGroove(f);
+        if (automated) {
+            f.store->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                               "VALUES(1,'track',9,'grooveAmount','real','%',0,130); INSERT OR REPLACE INTO groove_global VALUES(1,0)");
+            const std::array<AutomationPoint,1> points{{{0,100.,0,1,0,0,1}}};
+            const auto data = writeStream<AutomationPoint>(FourCC::Automation,points,1,StreamFlags::SortedByTime);
+            if (!f.store->putAutomationData(1,std::nullopt,data)) throw std::runtime_error("random amount lane");
+        }
         f.load();
         while (f.clock<96000) f.render(512,{},nullptr,true);
         std::vector<std::int64_t> edges;
@@ -342,6 +349,10 @@ void grooveRandomLoop() {
           std::equal(pass.begin()+2,pass.begin()+6,pass.begin()+4),
           "SC-240: first pass differs, all later passes repeat both edges");
     check(pass!=render(),"SC-240: another isolated render draws a new performance");
+    const auto automated = render(true);
+    check(automated.size()==8 && (automated[0]!=automated[2] || automated[1]!=automated[3]) &&
+          std::equal(automated.begin()+2,automated.begin()+6,automated.begin()+4),
+          "DF-W83: automated Random keeps distinct first and repeat draws and the later laps agree");
 }
 void grooveHistory() {
     const auto& swings = groove::swings();
@@ -443,6 +454,36 @@ void groovePlayback() {
     db.exec("UPDATE groove_global SET amount=0");
     f.refresh();
     hear(6000, 93, "SC-228: global zero leaves only straight quantize");
+    // The original attack is at frame 6200, not at the clip-local 6100, the
+    // quantized 6100, or the delayed 8050. The next loop falls outside the peak.
+    db.exec("UPDATE clips SET pos_ticks=48048,content_offset_ticks=24024 WHERE id=1;"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+            "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+    std::array<AutomationPoint, 3> amounts{};
+    for (std::size_t i = 0; i < amounts.size(); ++i) {
+        amounts[i].time = grid + static_cast<std::int64_t>(i + 1) * 24024;
+        amounts[i].value = i == 1 ? 130. : 0.;
+        amounts[i].point_id = i + 1;
+    }
+    const auto lane = writeStream<AutomationPoint>(FourCC::Automation, amounts, 1, StreamFlags::SortedByTime);
+    if (!f.store->putAutomationData(1, std::nullopt, lane)) throw std::runtime_error("groove automation fixture");
+    f.refresh();
+    hear(8050, 33, "DF-W83: Main samples 130 percent at the original song tick, including clip position and offset");
+    db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=2882880 WHERE id=1");
+    f.refresh();
+    f.session.transport().locate(0);
+    f.instrument->count = 0;
+    const auto begin = f.clock;
+    while (f.clock < begin + 21300) f.render();
+    const auto& events = f.instrument->heard;
+    check(f.instrument->count == 6 && events[0].clock == begin + 8050 && events[0].e.value == 33. / 127 &&
+          events[3].clock == begin + 18100 && events[3].e.value == 93. / 127,
+          "DF-W83: a repeated note reads Main again at its own unshifted song tick");
+    db.exec("UPDATE clips SET loop_enabled=0,loop_len_ticks=NULL WHERE id=1;"
+            "UPDATE automation_lanes SET enabled=0 WHERE id=1;UPDATE groove_global SET amount=50");
+    f.refresh();
+    hear(6850, 70, "DF-W83: disabling the lane returns to the current Groove Pool amount");
+    db.exec("UPDATE clips SET pos_ticks=0,content_offset_ticks=0 WHERE id=1");
     db.exec("DELETE FROM clip_grooves");
     f.refresh();
     hear(6100, 93, "SC-228: None restores the original performance");

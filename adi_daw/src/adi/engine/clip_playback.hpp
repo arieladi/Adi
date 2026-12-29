@@ -17,6 +17,7 @@ namespace adi::groove { struct Pool; }
 namespace adi::audio { class ProgressiveDecoder; enum class PitchCompareSide; }
 namespace adi::engine {
 struct ClipProject;
+struct AutomationLaneProgram;
 struct NoteExpressionsRead;
 struct TempoMap;
 class LaunchAudioRuntime;
@@ -27,7 +28,7 @@ struct ClipMediaSource {
     std::string storedBlake3;
 };
 // Read the media hints and immutable rows off the callback. No Store survives.
-std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Model&, bool readSession = false);
+std::shared_ptr<const ClipProject> readClipProject(const Store&, const rows::Model&, bool readSession = false, double rate = 48000.);
 /// Render editable fades into a private, native-rate copy of an unwarped one-shot source.
 /// The original source layout, gain, channels, trim and direction remain editable.
 void writeClipFadesIntoSource(const rows::Clip&, const rows::AudioClip&, const TempoMap&,
@@ -40,6 +41,7 @@ void renderClipFadesIntoAudio(const Store&, const rows::Model&, const rows::Clip
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 const groove::Pool& clipGrooves(const ClipProject&) noexcept;
+const AutomationLaneProgram* clipGrooveAmount(const ClipProject&) noexcept;
 const NoteExpressionsRead& clipNoteExpressions(const ClipProject&) noexcept;
 bool sameStoredLaunchSources(const ClipProject&, const ClipProject&);
 bool sameStoredWarpSource(const ClipProject&, const ClipProject&, std::int64_t clip);

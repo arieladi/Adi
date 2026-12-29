@@ -84,6 +84,16 @@ inline AutomationTarget panTarget(std::int64_t track) {
     t.footIsSilence = false;
     return t;
 }
+inline AutomationTarget grooveAmountTarget(std::int64_t track) {
+    auto t = panTarget(track);
+    t.paramRef = "grooveAmount";
+    t.paramName = "Global Groove Amount";
+    t.unit = "%";
+    t.minimum = 0;
+    t.maximum = 130;
+    t.defaultValue = 100;
+    return t;
+}
 inline AutomationTarget songTempoTarget(std::int64_t track) {
     auto t = panTarget(track);
     t.paramRef = "songTempo";
@@ -228,7 +238,8 @@ inline void appendDeviceTargets(const DevicePanelData &d, std::vector<Automation
 // and each send that has its row (a send without one has no lane to own yet); then each device on the
 // track, in its chain's order, with its automatable parameters. `devices` is the feed's publication.
 inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &snapshot, std::int64_t track,
-                                                       const ParameterPublication *devices, std::int64_t newSendLane = 0) {
+                                                       const ParameterPublication *devices, std::int64_t newSendLane = 0,
+                                                       bool groovePool = false) {
     std::vector<AutomationTarget> out;
     const auto *t = snapshot.findTrack(track);
     if (t == nullptr)
@@ -238,8 +249,11 @@ inline std::vector<AutomationTarget> automationChoices(const engine::Snapshot &s
         out.push_back(activatorTarget(track));
     out.push_back(panTarget(track));
     out.push_back(volumeTarget(track));
-    if (t->kind == "master")
+    if (t->kind == "master") {
         out.push_back(songTempoTarget(track));
+        if (groovePool)
+            out.push_back(grooveAmountTarget(track));
+    }
     // Each send by its return's letter and name, "A-Reverb", in the returns' order.
     std::vector<std::int64_t> returns;
     returnsFor(snapshot.tracks, track, returns);

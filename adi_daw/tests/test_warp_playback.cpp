@@ -773,7 +773,7 @@ void audioClipEnvelopeHistory() {
           "SC-217: clearing and undoing an envelope restores its row");
 }
 void grooveAudio() {
-    const auto render = [](bool assign, bool written, bool warp, bool sparse = false) {
+    const auto render = [](bool assign, bool written, bool warp, bool sparse = false, bool varying = false) {
         Fixture f;
         auto& db = f.store->db();
         test::applyGrooves(db);
@@ -782,7 +782,7 @@ void grooveAudio() {
         const auto& swing = groove::swings().at(-5);
         const auto odd = written ? swing.notes.back().start_ticks : q/4;
         const auto map = audio::writeWarpMap(sparse ? std::vector<WarpMarker>{{0,0},{12000,q}} :
-            std::vector<WarpMarker>{{0,0},{3000,odd},{6000,q/2},{9000,q/2+odd},{12000,q}},12000);
+            std::vector<WarpMarker>{{0,0},{3000,odd},{6000,q/2},{9000,varying ? 3*q/4 : q/2+odd},{12000,q}},12000);
         SQLite::Statement update(db,"UPDATE audio_clips SET warp_markers=?");
         update.bind(1,map.bytes.data(),static_cast<int>(map.bytes.size()));
         update.exec();
@@ -792,6 +792,13 @@ void grooveAudio() {
             add.payload = groove::edit(1,swing);
             if (!OpJournal(*f.store).commit(add).ok) throw std::runtime_error("add audio groove");
             db.exec("INSERT INTO clip_grooves VALUES(7,1)");
+            if (varying) {
+                db.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                        "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+                const std::array<AutomationPoint,2> amounts{{{q/4,100.,0,1,0,0,1},{3*q/4,0.,0,1,0,0,2}}};
+                const auto lane = writeStream<AutomationPoint>(FourCC::Automation,amounts,1,StreamFlags::SortedByTime);
+                if (!f.store->putAutomationData(1,std::nullopt,lane)) throw std::runtime_error("audio amount lane");
+            }
         }
         const auto before = db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString();
         f.load(Precision::Float64);
@@ -817,6 +824,10 @@ void grooveAudio() {
     check(straight != expected && expected == heard,
           "SC-240: a live groove sounds like moving the two offbeat Warp markers");
     check(render(true,false,true,true)==expected, "SC-240: a two-anchor source gains offbeat Warp markers");
+    const auto firstOnly = render(false,true,true,false,true);
+    check(firstOnly != straight && firstOnly != expected && render(true,false,true,false,true) == firstOnly &&
+          render(true,false,true,true,true) == firstOnly,
+          "DF-W83: Main moves the first offbeat only, with authored or generated Warp markers");
     check(render(true,false,false) == render(false,false,false),
           "SC-240: Warp off bypasses the assignment");
 }
