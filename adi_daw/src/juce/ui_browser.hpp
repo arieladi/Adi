@@ -166,6 +166,9 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     const LibraryFile *selectedSample() const noexcept;
     void syncPreviewToggle();
     void syncTuning();
+    // The loaded tuning is chosen, so Delete and Edit > Delete remove it from its key (SC-241).
+    bool tuningSelected() const;
+    bool removeSelectedTuning();
     bool previewKey(const juce::KeyPress &);
     bool previewSelected(double fraction = 0.);
     using PreviewPeaks = std::vector<media::PeakBin>;
@@ -320,6 +323,7 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     void selectRevealedSampleLabel();
     void clearRevealedSample();
     int sidebarCursor() const noexcept;
+    std::filesystem::path dropFolderAt(juce::Point<int> point, bool currentProject = true) const;
     void sidebarClick(int row, const juce::MouseEvent &);
     void presentContextMenu(juce::PopupMenu, const juce::MouseEvent &);
     void addRevealItem(juce::PopupMenu &, const std::filesystem::path &, bool builtin = false);
@@ -375,7 +379,16 @@ class BrowserPanel final : public juce::Component, public juce::SettableTooltipC
     std::shared_ptr<const PreviewPeaks> previewPeaks_;
     std::optional<double> previewPosition_;
     bool previewRowShown_ = false;
-    juce::Label tuningSection_;
+    struct TuningSection final : juce::Label {
+        void focusGained(FocusChangeType) override { repaint(); }
+        void focusLost(FocusChangeType) override { repaint(); }
+        void paintOverChildren(juce::Graphics &) override;
+    } tuningSection_;
+    struct LoadedTuning {
+        std::int64_t key, tuning, root, mask;
+        std::string scale;
+    };
+    std::optional<LoadedTuning> loadedTuning_;
     std::optional<std::pair<std::uint64_t, std::int64_t>> tuningPosition_;
     bool canRepeatPreview_ = false;
     // Empty: the order the rows were made in, which is by name (SC-136, SC-138).
