@@ -403,6 +403,16 @@ void collectRelink() {
     check(history.undo().ok && resolves(*f.store,8),"collected relink inverse resolves without its original source");
     check(history.redo().ok && resolves(*f.store,8),"collected relink forward path stays portable");
 }
+void collectKeptAudio() {
+    Fixture f;
+    const std::string bytes = "owned freeze";
+    const auto hash = media::blake3Bytes(std::as_bytes(std::span(bytes))).hex;
+    f.add("freeze-" + hash + ".wav", bytes, 1);
+    f.add("Samples/Recorded/Take.wav", "owned recording", 2);
+    check(f.store->collectAllAndSave().ok && !fs::exists(f.temp.path() / "audio") &&
+              resolves(*f.store, 1) && resolves(*f.store, 2),
+          "PD-17: Collect keeps a freeze and a recorded take at their current locations");
+}
 void outsideArchive() {
     Fixture f;
     adi::test::TempDirectory library{"collect_export", "outside"};
@@ -889,7 +899,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
-        collectionRefusals(); collectRelink(); outsideArchive(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
+        collectionRefusals(); collectRelink(); collectKeptAudio(); outsideArchive(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
         resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
 #if !defined(_WIN32)
         inodeReuseDuringCollectRollback();

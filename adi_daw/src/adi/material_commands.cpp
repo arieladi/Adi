@@ -32,6 +32,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
+#include "adi/media/owned_sample.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -84,7 +85,7 @@ bool matchesFadeInput(const fs::path& resolved, const fs::path& input, const med
 struct MaterialFiles {
     fs::path directory,staged,target,recipePart,recipeRef;
     std::string hash;
-    bool committed=false;
+    bool committed=false, reuseOnly=false;
     std::stop_token stop;
     ~MaterialFiles() {
         std::error_code ec;
@@ -129,15 +130,13 @@ void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& re
         // Keep a verified, already owned copy, including older id-based names.
         const auto current = media::mediaRow(store.db(), id);
         if (current.at("format").is_string()) format = current.at("format").get<std::string>();
-        if (current.at("rel_path").is_string()) {
-            const auto relative = media::pathFromUtf8(current.at("rel_path").get<std::string>());
-            const auto path = media::projectFolder(store) / relative;
-            if (path.parent_path() == folder && matches(path)) {
-                files.target = path;
-                if (current.at("missing") == 0 && current.at("abs_path_hint").is_null()) {
-                    request = {};
-                    return;
-                }
+        files.target = media::ownedSample(media::projectFolder(store), current, files.stop);
+        if (!files.target.empty()) {
+            files.reuseOnly = true;
+            if (current.at("missing") == 0 && current.at("abs_path_hint").is_null() &&
+                current.at("rel_path") == media::pathUtf8(files.target.lexically_relative(folder.parent_path()))) {
+                request = {};
+                return;
             }
         }
         request.opType = "media.relink";
@@ -1389,6 +1388,7 @@ bool publishMaterialFile(MaterialFiles& files, media::detail::PublishedRollback&
     if (fs::is_regular_file(fs::symlink_status(files.target)) &&
         media::blake3FileNoBlock(files.target, files.stop).hex == files.hash)
         return true;
+    if (files.reuseOnly) { error = "owned sample changed during import"; return false; }
     // publishFile moves its source. Retain the capture to allow a retry after
     // a publication failure or a deferred constraint rejecting SQL COMMIT.
     const auto publication = files.directory / (files.staged.filename() == "publication.tmp" ? "publish.tmp" : "publication.tmp");

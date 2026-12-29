@@ -16,6 +16,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/media/published_rollback.hpp"
+#include "adi/media/owned_sample.hpp"
 #include "adi/media/collect_export.hpp"
 #include "adi/media/blake3.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -2147,10 +2148,8 @@ StoreFileResult Store::collectAllAndSave() {
                 if (source.empty()) source = candidate;
                 // A relink's inverse can point outside even though a later
                 // capture already owns this digest. Prefer the owned file.
-                const auto relative = candidate.lexically_relative(folder);
-                if (localPath(relative) && (*relative.begin() == "audio" || *relative.begin() == "Samples") &&
-                    fs::canonical(candidate) == fs::canonical(folder) / relative) {
-                    locations[hash] = media::pathUtf8(relative);
+                if (media::ownedSampleLocation(folder, candidate, hash)) {
+                    locations[hash] = media::pathUtf8(candidate.lexically_relative(folder));
                     break;
                 }
             }
