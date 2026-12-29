@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/midi-held-release` at `35666db70` — LAND
+
+- **Branch:** `codex/midi-held-release` (`35666db70`, commits `21d8ac105`, `705e7b007`, `35666db70`)
+- **Diff checked:** `adi_daw/src/adi/ui/project_document.cpp` (+23/-13), `adi_daw/tests/test_ui_document.cpp` (+115/-3)
+- **Merge check vs `origin/main` (`0c6da7b7b`):** clean, 0 conflicts (`git merge-tree` -> `6743e3210ea1`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - `ProjectDocument::MidiRecording::dropNote` (`project_document.cpp:271-289`) now removes a pre-take key from its actual owning pass via `owner(track, dropped)` (`208-210`) and `shownIndex(track, dropped)` (`211-216`) instead of assuming `track.capture`, renumbers only that pass's `notes`, `held` entries (`entry.second.pass == dropped.pass && entry.second.index > index`), and `material.expression`, and retires the stale `previewOffset` field.
+  - `MidiRecording::fromRecovered` (`project_document.cpp:525-535`) re-keys `track.held` entries for `rec.note.pass` above `rec.note.index` after `dropNote` via `upper_bound` + `extract`/`insert` in ascending key order so later recovered `NoteOff` records still find their renumbered note.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Start loop MIDI recording while a pre-take key's release arrives only after the first loop wrap, while another key from pass 1 is held and pass 2 already has notes:** **Does NOT delete a pass-2 note, corrupt pass-2 expression, or misalign the live preview.** `dropNote` (`project_document.cpp:272-288`) operates on `owner(track, dropped)` (`track.completed[0]`), erases `take.notes[shownIndex(track, dropped)]` before shrinking `completed[0].notes` (so every later pass's `shownIndex` shifts down consistently), and restricts `track.held` index decrements to `entry.second.pass == dropped.pass`.
+  2. **Crash during a take after a pre-take key was dropped while a later note in the same pass was still held (or released later across a wrap), then recover the take:** **Does NOT lose the later note's duration or release velocity.** `dropNote` journals `rec.note.pass = held->second.pass` and `index` (`267-268`), and `fromRecovered` (`529-534`) re-keys every subsequent held note of `rec.note.pass` from `heldKey(pass, oldIndex)` to `heldKey(pass, oldIndex - 1)` in ascending order (never colliding or re-visiting), so subsequent `Kind::NoteOff` (`507`) hits the exact note and preview entry.
+  3. **Record a chord where note 0 is dropped after note 1 has already finished (`NoteOff`) while note 2 is still held, then release note 2 and Undo/recover:** **Does NOT mis-target note 1 or collide keys.** Note 1 is already erased from `track.held`, `dropNote` decrements note 2's index from `2` to `1`, and `fromRecovered` re-keys `(pass, 2)` to `(pass, 1)` cleanly without touching earlier completed notes or other passes.
+
+---
+
 ## 2026-12-29 — Review: `codex/sc547-tempo-point-release` at `7188a6173` — LAND
 
 - **Branch:** `codex/sc547-tempo-point-release` (`7188a6173`, commits `0157d5b34`..`7188a6173`)
