@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex-work/export-names` at `a65a839bf` — LAND
+
+- **Branch:** `codex-work/export-names` (`a65a839bf`, commits `868a29ee4`..`a65a839bf`)
+- **Diff checked:** `adi_daw/src/juce/ui_main.cpp` (+15/-2)
+- **Merge check vs `origin/main` (`0c6da7b7b`):** clean, 0 conflicts (`git merge-tree` -> `e77c3a568e3b`).
+- **Verdict:** **LAND**
+- **Summary:** Passes `shownTrackNames(root_->reader())` into `render::offlineAdmissionError` for both Advanced per-source checks (`ui_main.cpp:1036-1041`) and Simple `exportAdmissionError` (`ui_main.cpp:1301-1302`), and populates `control.shownNames` (`ui_main.cpp:1517`) so Export refusals and render-queue errors name monitored tracks with their visible numbered header rather than raw `# Audio`.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Rename or delete a track while a background Export job is running:** **Does NOT crash or reference freed UI memory.** `render::Control::shownNames` (`adi_daw/src/adi/render/queue.hpp:265`) stores an owned value copy of the map captured at export start (`ui_main.cpp:1517`), and any unmapped track ID falls back cleanly to `track.name` (`bounce_commands.cpp:330-331`).
+  2. **Try to Export in Simple or Advanced mode while an audio track monitors live input (including button-only Arm):** **Does NOT export silent/broken audio or lose the refusal guard.** `ui_main.cpp:1040` and `1301` still call `render::offlineAdmissionError(..., render::OfflineAdmission::Foreground, shown)` identically, changing only the display name in the refusal string.
+  3. **Open Export and cancel without exporting:** **Does NOT mutate the project or Undo history.** `shownTrackNames(root_->reader())` is read-only against the presented snapshot.
+
+---
+
 ## 2026-12-29 — Review: `codex/note-editor-inventory` at `60634032c` — LAND
 
 - **Branch:** `codex/note-editor-inventory` (`60634032c`, commits `c627edc88`..`60634032c`)
