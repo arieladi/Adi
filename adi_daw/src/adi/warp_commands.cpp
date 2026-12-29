@@ -63,6 +63,15 @@ long double correctWarpMap(std::vector<WarpMarker>& markers,double rate,double r
     for(auto& marker:markers)marker.tick=scaleWarpTicks(marker.tick,ratio);
     return ratio;
 }
+// 1.1.1 names a source tick. When an edit rescales the map, it stays on the same sound.
+template<class Position>
+void moveBeatOrigin(SQLite::Database& db,edit::RowEdits& plan,std::int64_t clipId,Position position) {
+    if(!tablePresent(db,"clip_beat_origins"))return;
+    auto row=plan.current("clip_beat_origins",clipId);
+    if(!row)return;
+    (*row)["origin_ticks"]=position(integer(*row,"origin_ticks"));
+    plan.set("clip_beat_origins",clipId,std::move(row));
+}
 Payload capturedWarpMap(std::span<const WarpMarker> markers,std::uint64_t frames) {
     const auto blob=audio::writeWarpMap(markers,frames);
     if(!blob)throw std::runtime_error("cannot capture the Warp markers");
@@ -258,7 +267,7 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
             } else {
                 markers=storedMap().markers;
                 if(requested) {
-                    correctWarpMap(markers,reader->sampleRate(),*requested);
+                    ratio=correctWarpMap(markers,reader->sampleRate(),*requested);
                     source["warp_markers"]=capturedWarpMap(markers,frames);
                 }
             }
@@ -337,6 +346,7 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
                 else if(!domain.at(column).is_null())domain[column]=scaleWarpTicks(integer(domain,column),ratio);
             plan.set("clip_warp_fade_domains",clipId,domain);
         }
+        moveBeatOrigin(store.db(),plan,clipId,[&](std::int64_t tick){return scaleWarpTicks(tick,ratio);});
         capture(plan,stretch?"Stretch Clip":retiming?"Change Source Tempo":options.enabled?"Enable Warp":"Disable Warp");
         if(!stretch)
             result.options.beforeCommit=[file,expected=std::move(expectedHash),stop=options.stop](SQLite::Database&,std::int64_t,std::string& error) {
@@ -753,12 +763,13 @@ PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<Wa
             const auto newEnd=edit::addTime(range.from,lengthTicks);
             const auto oldLength=range.to-range.from;
             const auto ratio=static_cast<long double>(lengthTicks)/static_cast<long double>(oldLength);
-            for(auto& marker:markers) {
-                if(marker.tick>=range.to)
-                    marker.tick=edit::addTime(marker.tick,lengthTicks-oldLength);
-                else if(marker.tick>range.from)
-                    marker.tick=edit::addTime(range.from,scaleWarpTicks(marker.tick-range.from,ratio));
-            }
+            const auto moved=[&](std::int64_t tick) {
+                if(tick>=range.to)return edit::addTime(tick,lengthTicks-oldLength);
+                if(tick>range.from)return edit::addTime(range.from,scaleWarpTicks(tick-range.from,ratio));
+                return tick;
+            };
+            for(auto& marker:markers)marker.tick=moved(marker.tick);
+            moveBeatOrigin(store.db(),plan,clipId,moved);
 
             auto& root=image.at("row");
             const auto oldOffset=integer(root,"content_offset_ticks");

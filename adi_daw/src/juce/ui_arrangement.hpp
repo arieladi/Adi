@@ -127,6 +127,8 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     bool editingInfo_ = false;
     std::int64_t locatorDragged_ = 0, locatorGrab_ = 0, locatorTo_ = -1;
     bool locatorMoved_ = false;
+    void updateDrag(const juce::MouseEvent &, bool scroll);
+    float lastDragX_ = 0.f;
     ArrangementView &view;
     std::int64_t editing_ = -1;
     bool inserting_ = false;
@@ -262,6 +264,7 @@ class TrackHeaderList final : public juce::Component,
     ArrangementView &view;
     std::int64_t resizeId = 0, renaming_ = 0;
     int initialHeight = 0;
+    int resizeDelta_ = 0;
     bool resizeFromTop_ = false;
     // The press was on the zoomed automation lane's edge: a drag sets the zoom size from initialHeight.
     bool resizeLane_ = false;
@@ -279,6 +282,7 @@ class TrackHeaderList final : public juce::Component,
     // The automation choosers' Show Automated Parameters Only: they list only what has automation.
     bool showAutomatedOnly_ = false;
     Drop drop_;
+    int dropY_ = 0;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
 // canvas paints every clip itself; JUCE gathers accessibility children only from
@@ -1322,6 +1326,8 @@ class ArrangementView final : public juce::Component {
         std::int64_t track, lane, start, end;
     };
     std::optional<TakeSelection> takeSelection;
+    // The Arrangement's own selection takes over: the keys, the canvas and the Status Bar go with it.
+    void releaseTakeSelection();
     bool copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip = std::nullopt);
     struct TakeHeaderTarget {
         std::int64_t track, lane; // lane 0 remembers a focused header whose lane disappeared

@@ -571,6 +571,7 @@ void ScrubArea::mouseMove(const juce::MouseEvent &e) {
 void ScrubArea::mouseExit(const juce::MouseEvent &) { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
 void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    lastDragX_ = e.position.x;
     view.canvas.clearAutomationSelection();
     // The loop brace pressed is selected, and the material in the loop with it (manual 6.6: "Clicking
     // on the loop brace is a shortcut for executing the Edit menu's Select Loop command"); it plays
@@ -654,8 +655,12 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     view.root.playFrom(view.geometry.tick(e.position.x));
 }
 void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
+    lastDragX_ = e.position.x;
+    updateDrag(e, true);
+}
+void ScrubArea::updateDrag(const juce::MouseEvent &e, bool scroll) {
     const auto pan = [&] {
-        if (pressMoved(e) && view.edgeScroll(e.x, e.y, true, false))
+        if (scroll && pressMoved(e) && view.edgeScroll(e.x, e.y, true, false))
             view.frame(true);
     };
     if (locatorDragged_ != 0) {
@@ -714,7 +719,9 @@ void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
     movingTo_ = std::max(snapped, view.snaps(e.mods) ? view.geometry.nextGridLine(0, true) : std::int64_t{1});
     repaint();
 }
-void ScrubArea::mouseUp(const juce::MouseEvent &) {
+void ScrubArea::mouseUp(const juce::MouseEvent &e) {
+    if (e.position.x != lastDragX_)
+        updateDrag(e, false);
     if (locatorDragged_ != 0) {
         const auto id = locatorDragged_, to = locatorTo_;
         const bool moved = locatorMoved_;
@@ -2129,6 +2136,7 @@ bool ArrangementView::command(int id) {
         // Ctrl/Cmd+Shift+Space (§42.16): the insert marker, a point, where the playhead is;
         // Space then plays from there.
         const auto at = root.timelineTick();
+        releaseTakeSelection();
         geometry.selection.insert = geometry.selection.start = geometry.selection.end = at;
         geometry.selection.clip = 0;
         geometry.selection.pickedClips.clear();
@@ -2195,7 +2203,15 @@ void ArrangementView::placeInsertMarker(std::int64_t tick, bool fromInsertMarker
     root.locate(tick, fromInsertMarker);
     showInsertMarkerAt(tick);
 }
+void ArrangementView::releaseTakeSelection() {
+    if (!takeSelection)
+        return;
+    takeSelection.reset();
+    root.mark(DirtySet::Status);
+    canvas.repaint();
+}
 void ArrangementView::showInsertMarkerAt(std::int64_t tick) {
+    releaseTakeSelection();
     auto &selection = geometry.selection;
     selection.insert = tick;
     selection.clearMaterial();
@@ -2281,6 +2297,7 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
         return;
     for (const auto &c : t->clips)
         if (c->id == clip) {
+            releaseTakeSelection();
             geometry.selection.track = track;
             geometry.selection.toTrack = 0;
             geometry.selection.picked.clear();
@@ -2295,6 +2312,7 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
 }
 bool ArrangementView::selectAll() {
     canvas.clearAutomationSelection();
+    releaseTakeSelection();
     const auto tracks = geometry.rows(reader());
     auto &sel = geometry.selection;
     std::int64_t from = sel.insert, to = sel.insert;
@@ -2355,6 +2373,7 @@ bool ArrangementView::selectLoop() {
 }
 bool ArrangementView::selectTimeRange(LoopRange loop) {
     canvas.clearAutomationSelection();
+    releaseTakeSelection();
     std::int64_t first = 0, last = 0;
     for (const auto row : geometry.rows(reader())) {
         if (!geometry.shown(row.track->id))
@@ -2390,6 +2409,12 @@ bool ArrangementView::toggleTakeLanes(std::int64_t track) {
         }
         geometry.shownTakeLanes.insert(track);
         geometry.foldedTracks.erase(track);
+        // The switch can be visible while the first pass lies entirely behind the pinned tracks.
+        if (geometry.lanesHeight > 0) {
+            const int bottom = geometry.rowTop(reader(), track) + geometry.stackHeightFor(track) +
+                               ArrangementGeometry::takeLaneHeight;
+            geometry.scrollY += std::max(0, bottom - geometry.footTop(reader()));
+        }
     } else {
         geometry.shownTakeLanes.erase(track);
         if (takeSelection && takeSelection->track == track)
@@ -5369,7 +5394,8 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             const auto name = juce::String::fromUTF8(take.name.c_str());
             const juce::String action = audition ? "Auditioning" : take.muted ? "Muted" : "Audition";
             auto box = juce::Rectangle<int>{x + 7, y, std::max(0, getWidth() - x - 12), laneHeight - 2};
-            g.drawText(action, box.removeFromRight(std::min(68, box.getWidth() / 2)), juce::Justification::centredRight);
+            g.drawFittedText(action, box.removeFromRight(std::min(68, box.getWidth() / 2)),
+                             juce::Justification::centredRight, 1);
             g.drawFittedText(name, box, juce::Justification::centredLeft, 1);
             if (keyboardFocus_ && view.takeHeaderTarget && view.takeHeaderTarget->track == t->id &&
                 view.takeHeaderTarget->lane == take.id) {
@@ -5387,9 +5413,12 @@ void TrackHeaderList::paint(juce::Graphics &g) {
             const auto button = takeLaneInsertBox(row.place.depth, y);
             // Its key stands beside it, in the track controls' column (MixerPanel::paint), as the sheet
             // draws it.
-            if (!button.isEmpty())
-                controls::button(g, button.toFloat(), controls::ButtonState::Rest, "+ Insert Take Lane",
-                                 look::fontSmall);
+            if (!button.isEmpty()) {
+                controls::button(g, button.toFloat(), controls::ButtonState::Rest);
+                g.setColour(controls::labelColour(controls::ButtonState::Rest));
+                g.setFont(look::font(look::fontSmall, true));
+                g.drawFittedText("+ Insert Take Lane", button.reduced(2, 0), juce::Justification::centred, 1);
+            }
             y += height;
         }
     }
@@ -5663,6 +5692,7 @@ bool TrackHeaderList::focusSelected() {
 bool TrackHeaderList::keyStateChanged(bool down) { return view.menuKeyChanged(down, true); }
 void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    resizeDelta_ = 0;
     if (keyboardFocus_) {
         keyboardFocus_ = false;
         repaint();
@@ -5709,7 +5739,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     view.takeHeaderTarget.reset();
-    view.takeSelection.reset();
+    view.releaseTakeSelection();
     view.canvas.clearAutomationSelection();
     if (view.loopSelected || view.selectedLocator != 0) {
         view.loopSelected = false;
@@ -6062,12 +6092,13 @@ void TrackHeaderList::mouseDoubleClick(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
     // A resize or a move starts only once the pointer has moved past the shared drag threshold.
     pressMoved_ = pressMoved_ || movedPastSlop(e);
+    resizeDelta_ = e.getDistanceFromDragStartY();
     if (resizeLane_) {
         if (pressMoved_)
-            view.dragZoomedLane(initialHeight + e.getDistanceFromDragStartY());
+            view.dragZoomedLane(initialHeight + resizeDelta_);
     } else if (resizeId && pressMoved_) {
-        const int dy = e.getDistanceFromDragStartY();
-        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+        initialHeight += view.dragTrackHeight(resizeId, initialHeight + (resizeFromTop_ ? -resizeDelta_ : resizeDelta_),
+                                              e.mods.isAltDown());
     } else if (!resizeId && moveId_ != 0 && (moving_ || pressMoved_)) {
         // Live: "Tracks can be reordered by selecting and dragging them above or below other
         // tracks"; the line shows where they would land.
@@ -6076,6 +6107,7 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
         // At the lanes' top or foot they scroll, and the line follows; the returns stand still.
         if (!movingReturn_ && view.edgeScroll(0, e.y, false))
             view.frame(true);
+        dropY_ = e.y;
         drop_ = movingReturn_ ? returnDropAt(e.y) : dropAt(e.y);
         repaint();
     }
@@ -6083,8 +6115,12 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
 void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     if (std::exchange(foldPressed_, false))
         return;
+    if ((resizeId || resizeLane_) && e.getDistanceFromDragStartY() != resizeDelta_ &&
+        (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
     const auto dragged = moveId_;
-    const bool moved = moving_;
+    const bool keepPreview = moving_ && e.y == dropY_;
+    const bool moved = moving_ || (dragged != 0 && movedPastSlop(e));
     resizeId = moveId_ = 0;
     resizeLane_ = false;
     moving_ = false;
@@ -6100,7 +6136,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
         auto &browser = view.root.browser;
         if (browser.saveLibraryItemAt(browser.getLocalPoint(this, e.getPosition()), dragged))
             return;
-        view.root.moveTracks(dragged, (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
+        view.root.moveTracks(dragged, keepPreview ? drop_.to : (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
     }
 }
 void TrackHeaderList::focusLost(FocusChangeType) {
@@ -10494,10 +10530,11 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
                 });
             view.presentContextMenu(localPointToGlobal(e.getPosition()), false, nullptr, std::move(menu));
         }
+        view.root.mark(DirtySet::Status);
         repaint();
         return;
     }
-    view.takeSelection.reset();
+    view.releaseTakeSelection();
     // F exposes clip fade handles above the automation controls.
     const auto fade = !panning && !contextMenuPress_ ? fadeHandleAt(e.x, e.y) : std::nullopt;
     // The handles around points picked on a shown volume curve, or around a stretch of time across it (sheet
@@ -10911,6 +10948,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
             takeGesture_->dragged = true;
             view.takeSelection->start = takeGesture_->anchor;
             view.takeSelection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
+            view.root.mark(DirtySet::Status);
             repaint();
         }
         return;
@@ -11148,6 +11186,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             selection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
             if (gesture->swipe && view.root.drawMode())
                 view.copyTakeSelectionToMain();
+            view.root.mark(DirtySet::Status);
             repaint();
         } else if (gesture->wholeAudioClip && !view.root.drawMode()) {
             view.copyTakeSelectionToMain(gesture->wholeAudioClip);
@@ -11188,10 +11227,15 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         repaint();
         return;
     }
+    // A fast move may cross the drag threshold only on mouse-up.
+    if (pointDrag_ && pressMoved(e) && beginSingleAutomationDrag(*pointDrag_, e))
+        pointDrag_.reset();
     if (automationDrag_) {
         const bool dragged = pressMoved(e);
-        if (dragged)
+        if (dragged) {
             updateAutomationDrag(e);
+            clearAutomationValueReadout();
+        }
         auto drag = std::move(*automationDrag_);
         automationDrag_.reset();
         if (drag.movesSelection) {
@@ -12192,8 +12236,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         if (takeKey == juce::KeyPress::returnKey)
             return view.copyTakeSelectionToMain();
         if (takeKey == juce::KeyPress::escapeKey) {
-            view.takeSelection.reset();
-            repaint();
+            view.releaseTakeSelection();
             return true;
         }
     }
@@ -12219,6 +12262,14 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (automationCurveDrag_ && code == juce::KeyPress::escapeKey) {
         automationCurveDrag_->cancelled = true;
+        repaint();
+        return true;
+    }
+    if (pointDrag_ && code == juce::KeyPress::escapeKey) {
+        pointDrag_.reset();
+        chosenPoint_.reset();
+        contextMenuPress_ = true; // consume the cancelled press through mouse-up
+        clearAutomationValueReadout();
         repaint();
         return true;
     }
@@ -12319,9 +12370,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (k == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(false);
-    if (k == juce::KeyPress::escapeKey && (moving_ != 0 || resizing_ != 0 || pointDrag_ || panning)) {
+    if (k == juce::KeyPress::escapeKey && (moving_ != 0 || resizing_ != 0 || panning)) {
         moving_ = resizing_ = 0;
-        pointDrag_.reset();
         panning = false;
         movingToNewTrack_ = false;
         contextMenuPress_ = true; // consume the cancelled drag through mouse-up
@@ -12379,6 +12429,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     const auto tracks = view.geometry.rows(view.reader());
     if (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) {
         clearAutomationSelection();
+        view.releaseTakeSelection();
         // Between the tracks shown, in the lanes' order: those the project view leaves out or a
         // folded group holds are passed over. At either end the selection stays; with none, it
         // goes to the first track shown. With Shift, the selection's far track moves instead, so the
@@ -12482,6 +12533,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
 #endif
     if (other)
         return false;
+    view.releaseTakeSelection();
     auto &geo = view.geometry;
     auto &sel = geo.selection;
     const auto current = view.root.current();

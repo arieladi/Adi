@@ -14,8 +14,12 @@ namespace adi::test {
 /// later minor added, named by the migration table. Triggers go first, since
 /// 1.25's Session triggers sit on the older clips table and would outlive
 /// their own tables; then tables, newest first, so a table goes before the
-/// one it references. Indexes go with their tables.
+/// one it references. Indexes go with their tables. The one row a step
+/// writes goes too: 1.30's essential marker org.adidaw.clip-warp/settings.
 inline void dropObjectsAddedAfter(SQLite::Database& db, int minor) {
+    if (minor < kClipBeatOriginSchemaUserVersion % 1000)
+        db.exec("DELETE FROM extensions WHERE ns='org.adidaw.clip-warp' AND key='settings' "
+                "AND scope_kind='project' AND scope_id IS NULL");
     std::vector<std::string> triggers;
     for (const auto& step : migrationSteps()) {
         if (step.toMinor <= minor)
