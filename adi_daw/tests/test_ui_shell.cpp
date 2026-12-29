@@ -12309,6 +12309,10 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     root.command(AppCommands::Undo);
     root.frame();
     check(songKept(), "SC-681: Undo restores the clip after Arrangement Edit > Delete");
+    arrangement.selectClip(2, 50);
+    root.frame();
+    check(root.command(AppCommands::Copy) && !commands.clipClipboard().empty(),
+          "SC-681: a clip is available for Paste before opening the analysis windows");
     // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
     // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
@@ -12350,6 +12354,42 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             if (!kept) {
                 root.command(AppCommands::Undo);
                 root.frame();
+            }
+        }
+        // Check Copy through the clipboard generation too. It leaves the journal alone.
+        const auto tryShortcut = [&](const juce::KeyPress &shortcut, const std::string &label) {
+            arrangement.selectClip(2, 50);
+            root.frame();
+            const auto generation = commands.clipboardGeneration();
+            const auto head = OpJournal(document->store()).headSeq();
+            const bool hasFocus = focused->hasKeyboardFocus(false);
+            windowPeer.getPeer()->handleKeyPress(shortcut);
+            root.frame();
+            const bool edited = OpJournal(document->store()).headSeq() != head;
+            check(hasFocus && !edited && songKept() && sel.clip == 50 && commands.clipboardGeneration() == generation,
+                  ("SC-681: " + label + " with " + what + " leaves the clip and clipboard alone").c_str());
+            if (edited) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        };
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                      juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+        for (const auto id : {AppCommands::Copy, AppCommands::Paste, AppCommands::Duplicate, AppCommands::Cut}) {
+            juce::ApplicationCommandInfo info(id);
+            commands.getCommandInfo(id, info);
+            const auto label = info.shortName.toStdString();
+            const auto keys = mappings->getKeyPressesAssignedToCommand(id);
+            check(!keys.isEmpty(), ("SC-681: a default key for " + label).c_str());
+            if (!keys.isEmpty())
+                tryShortcut(keys[0], label);
+            const bool freeKey = mappings->findCommandForKeyPress(remapped) == 0;
+            check(freeKey, ("SC-681: a free key to reassign to " + label).c_str());
+            if (freeKey) {
+                mappings->addKeyPress(id, remapped);
+                tryShortcut(remapped, "remapped " + label);
+                mappings->removeKeyPress(remapped);
             }
         }
         windowPeer.removeChildComponent(window);
