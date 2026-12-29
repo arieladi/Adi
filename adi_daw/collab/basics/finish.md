@@ -2903,3 +2903,8 @@ For win: codex/sc54-editor-play-key at f79cc6627 is ready against landing 35. Wa
 SC-243 · `clipViewTools` · planned 25 test and 10 source lines, final tests +31 and source +11. Two failures on 70ce45cd7. Edit > Delete was enabled on Apply and a remapped Delete changed the clip. The menu and command now respect focus in MIDI Tools, including Division with a note selected. Delete becomes available again in the Arrangement. Separate from the plain key handling in landing 36. Focused test passed on 263705060. Full run with warnings as errors had two core failures. Clip playback reported the recording writer did not finish, then passed alone three times (166.65, 150.89, 154.58 s). History retention fuzz timed out at 1500 s, then passed alone three times (1075.52, 1176.64, 1318.20 s). All reruns on 263705060. Six validators, the other 392 core suites, all 27 GUI workflow suites including 24 checked separately, seams, four export and four plug-in suites passed. Optional external loudness skipped.
 
 For win: codex/sc243-midi-tool-menu-delete at 263705060 is ready
+
+## Arrangement marker visibility · Codex Pro inspector · 2026-12-29
+
+SC-72 is on main for Home, Next Locator and typed positions, test insertMarkerRevealsPosition.
+CLAIMED SC-72, inspector, 2026-12-29 · Check the same marker after keyboard jumps to a locator, clip edge, adjacent grid line or playhead outside the visible lanes with Follow off. Live 12 §§6.9, 40 and 41.16. Plan 7 source and 45 test lines.
