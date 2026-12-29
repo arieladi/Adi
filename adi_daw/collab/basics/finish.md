@@ -2897,3 +2897,9 @@ CLAIMED SC-54, inspector, 2026-12-29 · When Play/Stop moves to another key, che
 
 SC-54 · clipViewPlayFromMarker in adi_ui_shell_tests (--editor-play-only). The editor uses the current Play/Stop shortcut to play from its marker and leaves the Arrangement marker alone. The old key is free. Planned 5 source and 35 test lines, final +4/−4 source and +42 tests. Three failures at f006e0d45. All 15 checks passed after the fix, including the stop position after advancing the transport. The deliberate assertion probe and two 32-byte debug allocations appeared before and after.
 For win: codex/sc54-editor-play-key at f79cc6627 is ready against landing 35. Warnings as errors. All 27 GUI suites, seams, six validators, 394 core, four export and four plug-in suites passed. One optional loudness skip.
+
+## MIDI Tools and the application Delete command · checker · 29 December 2026
+
+SC-243 · `clipViewTools` · planned 25 test and 10 source lines, final tests +31 and source +11. Two failures on 70ce45cd7. Edit > Delete was enabled on Apply and a remapped Delete changed the clip. The menu and command now respect focus in MIDI Tools, including Division with a note selected. Delete becomes available again in the Arrangement. Separate from the plain key handling in landing 36. Focused test passed on 263705060. Full run with warnings as errors had two core failures. Clip playback reported the recording writer did not finish, then passed alone three times (166.65, 150.89, 154.58 s). History retention fuzz timed out at 1500 s, then passed alone three times (1075.52, 1176.64, 1318.20 s). All reruns on 263705060. Six validators, the other 392 core suites, all 27 GUI workflow suites including 24 checked separately, seams, four export and four plug-in suites passed. Optional external loudness skipped.
+
+For win: codex/sc243-midi-tool-menu-delete at 263705060 is ready
