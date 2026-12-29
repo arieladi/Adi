@@ -790,3 +790,23 @@ Main a191e7a88 on Windows. Warnings as errors, 27 GUI suites, five native Export
 | SC-643 | Works for the drags | Mixer opened 323 pixels high. Dragging up 36 added two steps. Dragging down past the floor stopped at 260 and it reopened at 260. Device View grew 40 pixels. Clip View shrank 63 and grew back by 63. |
 
 Separate layout finding beside SC-643. In a 1200 × 720 window at 100% with Overview on, raise Device View by 40 pixels from its initial height, then double-click an audio clip to open Clip View too. All Arrangement lanes vanish, the lower ruler is clipped and part of a routing control shows beside it. Repeats after reopening. Hide Device View to recover. src/juce/ui_shell.cpp:3174–3182 reserves 100 pixels before the gap. The two rulers and Overview already need 80 + 18 before any lane can show (src/juce/ui_arrangement.cpp:1825–1826). Recommend reserving the actual header, lower ruler, gap and a usable row before splitting the remaining height between the detail views. No change to release handling proposed.
+
+## Rulers, clip edges and a wrong clip in the Fade Editor · Codex work seat · 29 December 2026
+
+Main a191e7a88 on Windows. All 25 additional suites passed, including Warp playback, migration, the Session Warp checks and stored history.
+
+CLAIMED SC-196 / SC-203, codex-work/fade-hit, double-clicking an incoming fade over the outgoing clip opens the wrong clip. Checked finish.md and both requested seat logs. This is a hit test only. No mouse release changes.
+
+CLAIMED beside SC-643, codex-work/detail-room, zero lane space with both detail panels shown at 1200 × 720, as in my previous entry. Layout only. Both claims are for the repair pass after the walk.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-196 / SC-203 | Works partly | Split one four-second chime at its middle. Drag the first half's fade-out square right across the cut to make a 514 ms crossfade. Both fades are saved at 5,930,037 ticks. Reopen, select the right half and double-click the visible rising line about three quarters of the way up. Fade In opens at **0 ms**. At the crossing I got the earlier clip's Fade Out. The line away from the crossing should open the incoming fade at 514 ms. src/juce/ui_arrangement.cpp:8996 finds a line across all clips and returns only the side. At :11782 the first body under the pointer supplies the clip independently. Keep the hit clip with its side. I could read the popup but could not drive its Slide control by hand. The shell test of Slide passed. |
+| SC-203 | Works for the single fade | Drew a fade to the middle of a four-second clip, pulled up the diamond and moved the bottom handle right. The bend changed and the start moved, the peak stayed fixed at 23,653,518 ticks. |
+| SC-30, SC-108 | Works for these drags | Widened the Browser by 62 pixels. The lanes moved by 62 and reopened there. Trimmed a two-bar chime from its left to bar two. The remaining clip showed the second half, with a four-beat source offset and four beats left. Undo returned eight beats and zero offset. |
+| SC-225 | Works for the Arrangement | Shortened a four-bar loop to two, moved it one bar right, pulled its end beyond the right edge and saw it scroll. Undo returned the two-bar loop. Dragging a locator to bar three saved eight quarter notes from zero. Over the right edge it scrolled and landed at 17.5. Undo restored eight. Inserted 3/4 at beat four counting from zero, dragged it to seven, used Undo and Redo and reopened. The partial bar was striped, meter at seven and locator still at eight. |
+| SC-354 | Works as tested in ADI | Stopped at bar one with insert at two. Right-clicked at bar four and added a second locator. It appeared at one, the first remained at three. This is the distinction in test_ui_shell.cpp:31710. The Set button uses the insert or selection when stopped. |
+| SC-491, SC-366, SC-501 | Works for the ruler drags | Drag down on the beat-time ruler zoomed in from 1/8 to 1/32 about the meter change. Dragging left on the lower ruler moved that marker left 84 pixels for an 84-pixel drag. Moved the Overview frame left 38 pixels. Zoom, frame and both markers reopened in place. |
+| SC-699 | Works for successive actions | Computer MIDI Keyboard X showed C4 to D5. A wheel scroll restored Insert Mark. With lane focus, X then Right changed the message to the new insert time of 3.813 seconds. Did not isolate a deferred save between frames by hand. |
+
+NEEDS A LIVE READING: SC-354: With transport stopped at bar one, insertion marker at two and a right-click at four, where does Add Locator in the scrub menu put the locator? Check Create > Add Locator separately. Manual 6.4 specifies the stopped Set button and does not disambiguate these menus.
