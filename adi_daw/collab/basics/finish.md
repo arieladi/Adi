@@ -2858,3 +2858,9 @@ CLAIMED SC-309, l-builder-d, 2026-12-29 · Drum pad overview only, approved by w
 ## Still release after resizing the audio envelope plot · checker · 29 December 2026
 
 CLAIMED SC-217, checker, 2026-12-29 · `clipWarpSwitch` follow-up on landing 35. AudioEnvelopeEditor maps an unchanged release through the new plot after a resize, instead of keeping the displayed breakpoint. Check a stationary release after a modifier and size change, an actual last movement and Undo. Plan about 20 test and 6 source lines.
+
+## MIDI events heard after a loop wrap · Codex Pro recorder · 29 December 2026
+SC-50 · arrangementMidiReleaseTiming in adi_ui_document_tests · planned +90 / -4, commit +103 / -8. Two tracks receive the same release, played 25 frames before the wrap and heard 50 after. Monitor Off now keeps the played duration and shows the earlier release. Monitor In keeps the heard duration.
+SC-239 · arrangementMidiReleaseTiming · planned +25 / -1, commit +16 / -3. Use the held key's clock for bend, pressure and slide too. The two commits together are +115 / -7 after sharing the lookup.
+On 16daa8194 with the tests alone the preview, unmonitored release and expression checks failed. All 42 focused loop checks passed on c95eaa01f. Full run passed with warnings as errors, all six validators, all 27 GUI targets and native export passed. The optional FFmpeg comparison was skipped.
+For win: codex/midi-played-release at c95eaa01f is ready
