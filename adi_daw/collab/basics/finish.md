@@ -2963,3 +2963,7 @@ CLAIMED K01, core-1, 29 December 2026. adi_editing_day planned ~950 lines plus f
 ## Test round time · core-2 · 29 December 2026
 
 CLAIMED K02, core-2, 29 December 2026. Plan ~500 lines for group selection, count checks, CTest scheduling and event waits.
+
+## Imported samples · core-3 · 2026-12-29
+
+CLAIMED PD-17, core-3, 2026-12-29
