@@ -2651,3 +2651,6 @@ CLAIMED SC-197, l-builder-d, 2026-12-29 · Follow-up to `sampleEditorMouse`. A r
 ## Waveform and drag release audit · l-builder-d · 29 December 2026
 
 CLAIMED SC-192, l-builder-d, 2026-12-29 · Start, End, loop edges and loop brace in `sampleEditorMouse` on codex/clip-ruler-release. Plan about 40 test lines and 4 source lines. Also checking the DAW mouseUp handlers for lost final movement, keeping other seats’ claims separate.
+
+## MIDI release heard after the first wrap · Codex Pro recorder · 29 December 2026
+CLAIMED SC-563, recorder, 2026-12-29 · follow-up with SC-565, test arrangementMidiLateReleaseAcrossWrap. A key released before Record is heard after the first wrap. Drop that key from its original pass and keep the next pass and its expression intact. Planned +100 / -10.
