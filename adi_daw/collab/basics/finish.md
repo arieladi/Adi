@@ -2951,3 +2951,7 @@ SC-460: already on main for the mixer automation menu and reset, tests `mixerAut
 SC-484: already on main, tests `colorCabTile`, `chordCombInfo` and `colorDeviceUndo`.
 SC-609: already on main under ADR-0283 d14, tests `oneShotLoadDefaults` and `dropSampleInstrument`. The earlier ruling keeps Classic looping for long samples.
 SC-660 and SC-661: awaiting the author's descriptions of the intended edits.
+
+## Warp Marker cancellation · l-builder-d · 29 December 2026
+
+CLAIMED SC-202, l-builder-d, 2026-12-29 · Separate follow-up to `clipWarpSwitch` on codex/waveform-cancel. Verify that Escape and Undo during a held Warp Marker drag preserve the marker, both anchors and prior history after further motion and release. Plan about 24 test lines and 2 source lines using the SC-192 gesture guard.
