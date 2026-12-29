@@ -5084,7 +5084,10 @@ void TimelineRuler::mouseDrag(const juce::MouseEvent &e) {
     last = e.position;
     view.changed(ArrangementView::Persist::OnRelease);
 }
-void TimelineRuler::mouseUp(const juce::MouseEvent &) {
+void TimelineRuler::mouseUp(const juce::MouseEvent &e) {
+    // SC-491: the pointer can move again after the last drag event.
+    if (e.position != last)
+        mouseDrag(e);
     if (std::exchange(pressMoved_, false))
         view.root.flushPersist();
 }

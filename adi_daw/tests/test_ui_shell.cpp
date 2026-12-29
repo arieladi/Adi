@@ -1279,6 +1279,27 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     ruler.mouseDrag(dragAt(ruler, at, at, primary));
     check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.x(anchor) - at.x) < 1e-6,
           "dragging back up zooms out around the same point");
+    ruler.mouseUp(dragAt(ruler, at, at));
+
+    // SC-491: the last movement can arrive only in the release event.
+    const auto rulerSaved = [&] { return document->views().load("arrangement-ruler-navigation"); };
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseUp(dragAt(ruler, at, at.translated(0.f, 1.f)));
+    check(std::abs(geometry.scale - 64.) < 1e-6, "SC-491: a slight slip on release still counts as a click");
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseUp(dragAt(ruler, at, below));
+    check(geometry.scale > 64. && std::abs(geometry.x(anchor) - at.x) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - geometry.scale) < 1e-6,
+          "SC-491: a quick downward release zooms at the pointer and saves the new scale");
+    geometry.left = 4.;
+    geometry.scale = 64.;
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseDrag(dragAt(ruler, at, below, primary));
+    ruler.mouseUp(dragAt(ruler, at, at));
+    check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.left - 4.) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - 64.) < 1e-6,
+          "SC-491: releasing back at the start restores and saves the original view");
+    geometry.scale = 64.;
 
     auto &canvas = arrangement.canvas;
     const juce::Point<float> lane{192.f, 25.f};
@@ -1319,6 +1340,9 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     ruler.mouseDrag(dragAt(ruler, at, diagonal, primary));
     check(geometry.scale == 64. && geometry.left == 5.,
           "with ruler zoom off, diagonal drag still pans by its horizontal movement");
+    ruler.mouseUp(dragAt(ruler, at, diagonal.translated(-64.f, 14.f)));
+    check(geometry.scale == 64. && geometry.left == 6. && rulerSaved().timelineLeft == 6.,
+          "SC-491: with zoom off, the last diagonal movement pans through release without zooming");
     check(settings.reset(rulerZoomKey, {}, error), "restore the default ruler zoom setting");
     commands.reload();
     ruler.mouseDown(pressAt(ruler, at, primary));
