@@ -2686,3 +2686,7 @@ CLAIMED SC-643, l-builder-d, 2026-12-29 · Mixer View steps, plus the matching d
 ## Sample tile trim release · l-builder-d · 29 December 2026
 
 CLAIMED SC-291, l-builder-d, 2026-12-29 · Drag audit follow-up to `oneShotTile`. Keep the trim handle’s released position through the last parameter event, with one gesture and no duplicate value at a stationary release. Plan about 16 test lines and 6 source lines.
+
+## Export time field release · l-builder-d · 29 December 2026
+
+CLAIMED SC-536, l-builder-d, 2026-12-29 · Drag audit follow-up to `exportTimeParts`. Keep Render Start and Render Length through the final movement, including a return and a release without a preview. Plan about 14 test lines and 1 source line.
