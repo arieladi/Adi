@@ -2136,6 +2136,7 @@ bool ArrangementView::command(int id) {
         // Ctrl/Cmd+Shift+Space (§42.16): the insert marker, a point, where the playhead is;
         // Space then plays from there.
         const auto at = root.timelineTick();
+        releaseTakeSelection();
         geometry.selection.insert = geometry.selection.start = geometry.selection.end = at;
         geometry.selection.clip = 0;
         geometry.selection.pickedClips.clear();
@@ -2202,7 +2203,15 @@ void ArrangementView::placeInsertMarker(std::int64_t tick, bool fromInsertMarker
     root.locate(tick, fromInsertMarker);
     showInsertMarkerAt(tick);
 }
+void ArrangementView::releaseTakeSelection() {
+    if (!takeSelection)
+        return;
+    takeSelection.reset();
+    root.mark(DirtySet::Status);
+    canvas.repaint();
+}
 void ArrangementView::showInsertMarkerAt(std::int64_t tick) {
+    releaseTakeSelection();
     auto &selection = geometry.selection;
     selection.insert = tick;
     selection.clearMaterial();
@@ -2288,6 +2297,7 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
         return;
     for (const auto &c : t->clips)
         if (c->id == clip) {
+            releaseTakeSelection();
             geometry.selection.track = track;
             geometry.selection.toTrack = 0;
             geometry.selection.picked.clear();
@@ -2302,6 +2312,7 @@ void ArrangementView::selectClip(std::int64_t track, std::int64_t clip) {
 }
 bool ArrangementView::selectAll() {
     canvas.clearAutomationSelection();
+    releaseTakeSelection();
     const auto tracks = geometry.rows(reader());
     auto &sel = geometry.selection;
     std::int64_t from = sel.insert, to = sel.insert;
@@ -2362,6 +2373,7 @@ bool ArrangementView::selectLoop() {
 }
 bool ArrangementView::selectTimeRange(LoopRange loop) {
     canvas.clearAutomationSelection();
+    releaseTakeSelection();
     std::int64_t first = 0, last = 0;
     for (const auto row : geometry.rows(reader())) {
         if (!geometry.shown(row.track->id))
@@ -5726,7 +5738,7 @@ void TrackHeaderList::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     view.takeHeaderTarget.reset();
-    view.takeSelection.reset();
+    view.releaseTakeSelection();
     view.canvas.clearAutomationSelection();
     if (view.loopSelected || view.selectedLocator != 0) {
         view.loopSelected = false;
@@ -10517,10 +10529,11 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
                 });
             view.presentContextMenu(localPointToGlobal(e.getPosition()), false, nullptr, std::move(menu));
         }
+        view.root.mark(DirtySet::Status);
         repaint();
         return;
     }
-    view.takeSelection.reset();
+    view.releaseTakeSelection();
     // F exposes clip fade handles above the automation controls.
     const auto fade = !panning && !contextMenuPress_ ? fadeHandleAt(e.x, e.y) : std::nullopt;
     // The handles around points picked on a shown volume curve, or around a stretch of time across it (sheet
@@ -10934,6 +10947,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
             takeGesture_->dragged = true;
             view.takeSelection->start = takeGesture_->anchor;
             view.takeSelection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
+            view.root.mark(DirtySet::Status);
             repaint();
         }
         return;
@@ -11171,6 +11185,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
             selection->end = std::max<std::int64_t>(0, view.geometry.tick(e.x));
             if (gesture->swipe && view.root.drawMode())
                 view.copyTakeSelectionToMain();
+            view.root.mark(DirtySet::Status);
             repaint();
         } else if (gesture->wholeAudioClip && !view.root.drawMode()) {
             view.copyTakeSelectionToMain(gesture->wholeAudioClip);
@@ -12220,8 +12235,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         if (takeKey == juce::KeyPress::returnKey)
             return view.copyTakeSelectionToMain();
         if (takeKey == juce::KeyPress::escapeKey) {
-            view.takeSelection.reset();
-            repaint();
+            view.releaseTakeSelection();
             return true;
         }
     }
@@ -12414,6 +12428,7 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     const auto tracks = view.geometry.rows(view.reader());
     if (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) {
         clearAutomationSelection();
+        view.releaseTakeSelection();
         // Between the tracks shown, in the lanes' order: those the project view leaves out or a
         // folded group holds are passed over. At either end the selection stays; with none, it
         // goes to the first track shown. With Shift, the selection's far track moves instead, so the
@@ -12517,6 +12532,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
 #endif
     if (other)
         return false;
+    view.releaseTakeSelection();
     auto &geo = view.geometry;
     auto &sel = geo.selection;
     const auto current = view.root.current();

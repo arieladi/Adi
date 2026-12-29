@@ -1326,6 +1326,8 @@ class ArrangementView final : public juce::Component {
         std::int64_t track, lane, start, end;
     };
     std::optional<TakeSelection> takeSelection;
+    // The Arrangement's own selection takes over: the keys, the canvas and the Status Bar go with it.
+    void releaseTakeSelection();
     bool copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip = std::nullopt);
     struct TakeHeaderTarget {
         std::int64_t track, lane; // lane 0 remembers a focused header whose lane disappeared

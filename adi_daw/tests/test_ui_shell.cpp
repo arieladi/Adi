@@ -29178,6 +29178,47 @@ void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::
           "CT-04: Enter copies the ordinary drag range in one edit");
     check(root->command(AppCommands::Undo) && head() == original && initial(),
           "CT-04: one Undo restores the comp after Enter");
+    {
+        const auto pick = [&] {
+            canvas.mouseDown(pressAt(canvas, from, left));
+            canvas.mouseDrag(dragAt(canvas, from, to, left));
+            canvas.mouseUp(dragAt(canvas, from, to));
+        };
+        const auto redrawn = [&] {
+            root->frame();
+            return (root->lastDrain() & DirtySet::Status) != 0;
+        };
+        const auto press = [&](int code) { return canvas.keyPressed(juce::KeyPress(code)); };
+        canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        geometry.selection.clearMaterial();
+        root->frame();
+        canvas.mouseDown(pressAt(canvas, from, left));
+        check(redrawn(), "SC-253: pressing a take redraws the Status Bar");
+        canvas.mouseDrag(dragAt(canvas, from, to, left));
+        check(redrawn() && root->selectionText().startsWith("Time Selection"),
+              "SC-253: dragging in a take lane redraws the Status Bar with the range");
+        canvas.mouseUp(dragAt(canvas, from, to));
+        redrawn();
+        check(press(juce::KeyPress::escapeKey) && redrawn() && root->selectionText().startsWith("Insert Mark"),
+              "SC-253: Escape lets the take go and redraws the Status Bar");
+        for (const int code : {juce::KeyPress::rightKey, juce::KeyPress::downKey}) {
+            pick();
+            check(arrangement.takeSelection && press(code) && !arrangement.takeSelection &&
+                      root->selectionText().startsWith("Insert Mark"),
+                  "SC-253: an arrow key moves the Status Bar from the take to the insert mark");
+        }
+        pick();
+        check(arrangement.takeSelection && arrangement.selectAll() && !arrangement.takeSelection,
+              "SC-253: Select All takes over from a selected take");
+        pick();
+        check(arrangement.takeSelection && arrangement.selectTimeRange({0, bar}) && !arrangement.takeSelection &&
+                  root->selectionText().contains("End: 2.1.1"),
+              "SC-253: Select Loop takes over from a selected take");
+        check(head() == original, "SC-253: choosing what is selected changes nothing in the song");
+        geometry.selection.clearMaterial();
+        arrangement.changed();
+        root->frame();
+    }
 
     check(root->command(AppCommands::DrawMode) && root->drawMode(), "CT-04: enter Draw Mode from the existing command");
     canvas.mouseDown(pressAt(canvas, to, left));
