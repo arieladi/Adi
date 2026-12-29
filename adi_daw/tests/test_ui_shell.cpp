@@ -47566,11 +47566,27 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
         root.toggleMidiMap();
         return !root.midiMapMode();
     };
+    const auto mappingPaths = [&] {
+        root.toggleMidiMap();
+        root.frame();
+        root.refreshMidiControls();
+        juce::String paths;
+        for (auto *panel : root.getChildren())
+            if (panel->getTitle() == "MIDI Map Mode")
+                for (auto *child : panel->getChildren())
+                    if (auto *list = dynamic_cast<juce::ListBox *>(child); list && list->getTitle() == "MIDI Mappings")
+                        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i)
+                            paths << list->getListBoxModel()->getNameForRow(i) << "\n";
+        root.toggleMidiMap();
+        return paths;
+    };
     // SC-460 / SC-59 (DF-W85): Edit MIDI Map on an untouched Send prepares the silent route and binds it.
     check(learnFromMenu(*row, sendKnob, 23), "SC-460: Edit MIDI Map on an untouched Send arms and learns a CC");
     if (const auto *created = findSend(root.current()->sends, 4, destination)) {
         check(created->gainDb == kSendSilenceDb && boundTarget(sendTarget(created->id, {}), 23),
               "SC-460: untouched Send Edit MIDI Map creates the silent route and stores its controller binding");
+        check(mappingPaths().contains("3 Audio / Mixer / Send A"),
+              "SC-460: MIDI Mappings identifies the send by its numbered source track and return");
         while (History(document->store()).head() != beforeSend)
             check(root.command(AppCommands::Undo), "SC-460: undo untouched Send MIDI Map and silent route");
     }
@@ -47606,6 +47622,9 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
           "SC-460: Edit MIDI Map on Volume arms MIDI Map Mode and binds Track Volume");
     check(learnFromMenu(*row, row->pan, 22) && boundTarget(pan, 22),
           "SC-460: Edit MIDI Map on Pan arms MIDI Map Mode and binds Track Pan");
+    const auto paths = mappingPaths();
+    check(paths.contains("3 Audio / Mixer / Volume") && paths.contains("3 Audio / Mixer / Pan"),
+          "SC-460: mapped Volume and Pan show the same numbered track as its send");
     const auto activator = activatorTarget(4);
     const auto openButtonMenu = [&](juce::Component &button) {
         const int before = requests;
