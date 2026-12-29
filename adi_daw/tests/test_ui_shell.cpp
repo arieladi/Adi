@@ -34941,6 +34941,37 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     };
     releaseMarker(2 * beat, 4 * beat, 2 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 2 * beat; },
                   "SC-192: returning Start to the press leaves the clip and Undo alone");
+    const auto cancelMarker = [&](std::int64_t from, std::int64_t to, int atY, bool undo, const char *message) {
+        const auto head = History(document->store()).head();
+        const auto priorTitle = root.undoTitle(false);
+        const bool couldRedo = root.canUndo(true);
+        const juce::Point<float> press{x(from), static_cast<float>(atY)}, end{x(to), press.y};
+        const auto held = juce::ModifierKeys::leftButtonModifier;
+        edit.mouseDown(pressAt(edit, press, held));
+        edit.mouseDrag(dragAt(edit, press, end, held));
+        if (undo)
+            check(root.undoTitle(false) == "Undo" && !root.canUndo(true),
+                  "SC-192: while dragging, Undo targets the preview and Redo waits");
+        const bool handled = undo ? root.command(AppCommands::Undo)
+                                  : edit.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        const bool keptStep = History(document->store()).head() == head;
+        if (!keptStep && undo)
+            root.command(AppCommands::Redo); // restore the fixture if Undo took the preceding edit
+        edit.mouseDrag(dragAt(edit, press, {(press.x + end.x) / 2.f, press.y}, held));
+        edit.mouseUp(dragAt(edit, press, end));
+        root.frame();
+        const bool wrote = History(document->store()).head() != head;
+        check(handled && keptStep && !wrote && root.undoTitle(false) == priorTitle &&
+                  root.canUndo(true) == couldRedo, message);
+        if (wrote) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+    };
+    cancelMarker(2 * beat, 4 * beat, y - 4, false,
+                 "SC-192: Escape ends a Start drag through another movement and release");
+    cancelMarker(6 * beat, 4 * beat, y - 4, true,
+                 "SC-192: Undo cancels the End preview without undoing the previous edit or losing Redo");
     releaseMarker(2 * beat, 4 * beat, 3 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 3 * beat; },
                   "SC-192: Start lands where the pointer is released");
     releaseMarker(6 * beat, 6 * beat, 5 * beat, y - 4, [&](const auto &c) { return c.endMarkerTicks == 5 * beat; },
@@ -35039,6 +35070,9 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     releaseMarker(3 * beat, 2 * beat, beat, y - 14,
                   [&](const auto &c) { return c.loopStartTicks == beat && c.loopLengthTicks == 3 * beat; },
                   "SC-192: the loop's left edge lands at release and holds the right edge");
+    cancelMarker(4 * beat, 6 * beat, y - 14, false, "SC-192: Escape ends the loop end drag through release");
+    cancelMarker(3 * beat + beat / 2, 5 * beat + beat / 2, y - 14, true,
+                 "SC-192: Undo ends the loop brace drag and leaves the previous change alone");
     releaseMarker(4 * beat, 4 * beat, 5 * beat, y - 14,
                   [&](const auto &c) { return c.loopStartTicks == 3 * beat && c.loopLengthTicks == 2 * beat; },
                   "SC-192: a quick loop end drag keeps the start");

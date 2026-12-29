@@ -704,7 +704,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = clipView.hasToolPreview() || editHeld() || infoTextChanged();
+        const bool held = clipView.sample.hasMarkerDrag() || clipView.hasToolPreview() || editHeld() || infoTextChanged();
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -1542,7 +1542,7 @@ class AdiRootComponent final : public juce::Component,
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;
-        bool recording, held, pluginEditorHeld;
+        bool recording, held, pluginEditorHeld, markerDrag;
         bool operator==(const HistoryControlState &) const = default;
     };
     std::optional<HistoryControlState> historyControlState_;

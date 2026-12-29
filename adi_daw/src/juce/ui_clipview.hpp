@@ -482,6 +482,8 @@ class SampleEditor final : public juce::Component {
     bool command(int id);
     bool canQuantize() const noexcept;
     bool hasSelectedWarpMarker() const noexcept;
+    bool hasMarkerDrag() const noexcept;
+    bool cancelMarkerDrag();
     bool deleteWarpMarker();
     juce::PopupMenu warpContextMenu();
     bool chooseWarpContextItem(int);
