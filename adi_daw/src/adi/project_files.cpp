@@ -891,8 +891,7 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
 
         // Use a private, serialized handle. Only this new handle crosses to
         // the worker; the Store's writer and owner statements stay here.
-        state->reader = std::make_unique<SQLite::Database>(media::pathUtf8(state->sourcePath),
-            SQLite::OPEN_READONLY | SQLITE_OPEN_FULLMUTEX);
+        state->reader = openSaveReader(state->sourcePath);
         detail::hardenProjectDatabase(*state->reader);
         state->reader->exec("BEGIN DEFERRED");
         {

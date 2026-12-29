@@ -477,6 +477,7 @@ private:
     bool untitledCleanupReady_=false;
     bool applySessionPragmas();
     // Source invalidation has already completed; fold WAL and release SQLite.
+    std::unique_ptr<SQLite::Database> openSaveReader(const std::filesystem::path&) const;
     bool closeFinalized();
 
     // SQLite closes before its native shared file lease is released.
