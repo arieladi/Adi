@@ -4,6 +4,25 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/save-rescue` at `5d561a7c6` — LAND
+
+- **Branch:** `codex/save-rescue` (`5d561a7c6`, 5 commits `0a51dcd6e`..`5d561a7c6`: J10-6, J10-4, J10-8, J10-3, J10-5)
+- **Diff checked:** `adi_daw/src/adi/{freeze_commands.cpp,project_files.cpp,recording_commands.cpp,store.cpp,store.hpp}`, `adi_daw/src/adi/media/media_ops.cpp`, `adi_daw/src/adi/render/freeze_capture.cpp`, `adi_daw/src/adi/ui/project_document.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`5cdf7b1ee460`) and vs `codex/copy-samples-in` (`54622cc3ea7e`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - **J10-6 (`project_files.cpp:1691-1707,1865`):** `Save Template` stages local recordings/freezes into the template folder (`templateMedia`) without deleting the untitled source (`originalMedia` remains gated on `privateFolder`), so template audio survives when first save retires the untitled folder.
+  - **J10-4 (`store.cpp:1471-1480`, `project_files.cpp:919`):** `Store::openSaveReader` preserves `immutable=1` URI mode for a WAL song in a read-only folder while refusing (`!walProjectWithoutFrames`) if new WAL frames appeared on disk after open.
+  - **J10-8 (`project_files.cpp:870-871`):** `Save As` on any older read-only same-major song (`minor_ < kSchemaMinor && essentialExtensionProblem(kUserVersion).empty()`) upgrades the private staged copy directly while leaving the original file untouched.
+  - **J10-3 (`project_files.cpp:139-205,382-401,1290-1300,1694-1707,1865-1869`):** Saving a song from a network share to a local folder stages verified audio (`matchesHash`, canonical `pathAllowedFromProject`, post-stage hash check `move.hash == expectedHash`) keyed by digest (`SourceKey` variant) so network sources are never deleted by first-save cleanup.
+  - **J10-5 (`project_files.cpp:2097-2182`, `recording_commands.cpp:966,1170,1180,2352`, `freeze_commands.cpp:257`, `freeze_capture.cpp:290`, `project_document.cpp:6330,7083,7184`):** `Store::projectFileMoved()` checks `SQLITE_FCNTL_HAS_MOVED` and leased file identity before recording, staging/committing takes, freezing, and `collectAllAndSave`, and replaces `create_directories` with non-recursive `create_directory` so a moved project folder is never silently recreated as a ghost folder.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Move or rename the open project folder in the OS, then hit Record, Freeze, or Collect All and Save:** **Does NOT write orphan audio into a ghost folder at the old path or corrupt the project.** `Store::projectFileMoved()` (`project_files.cpp:2097-2110`) detects `SQLITE_FCNTL_HAS_MOVED` / changed lease identity at start and right before DB commit (`project_document.cpp:6330,7083,7184`, `recording_commands.cpp:1170,2352`, `freeze_capture.cpp:290`, `freeze_commands.cpp:257`, `project_files.cpp:2117,2162,2182`), and non-recursive `fs::create_directory` refuses to recreate a missing project parent folder.
+  2. **Save a song from a network share to a local folder (or save a Template from an untitled song and then Save As the untitled song):** **Does NOT drop audio, follow symlinks off the share, or delete source files on the share.** `rebasePaths` (`project_files.cpp:385-400`) canonicalizes, verifies `pathAllowedFromProject(oldFolder, physicalSource)` and `move.hash == expectedHash`, and keys share transfers by digest (`std::string` variant of `SourceKey`) so `std::get_if<fs::path>` (`1867`) never schedules them for deletion; `templateMedia` (`1691`) copies untitled audio into the template before first save retires the temp folder.
+  3. **Open a write-protected WAL song or older read-only 1.28 song and run `Save As` (even if WAL frames appear externally):** **Does NOT fail on protected WAL, silently copy stale bytes, or alter the read-only original.** `openSaveReader` (`store.cpp:1471-1480`) keeps `immutable=1` only while `walProjectWithoutFrames(source)` holds (refusing if new frames appeared), and `upgradeCopy` (`project_files.cpp:870-871,1706-1711`) upgrades only the private staged copy when `essentialExtensionProblem(kUserVersion).empty()`.
+
+---
+
 ## 2026-12-29 — Review: `codex/arrangement-drop-release` at `6a953ec59` — LAND
 
 - **Branch:** `codex/arrangement-drop-release` (`6a953ec59`, commits `2943a608a`..`6a953ec59`: SC-175, SC-181, SC-189, SC-309 pad & overview, SC-464, SC-575)
