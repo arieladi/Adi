@@ -3008,3 +3008,5 @@ For win: codex/save-rescue at 5d561a7c6 is ready
 ## CI round time · core-2 · 29 December 2026
 
 CLAIMED K03b, core-2, 29 December 2026. Plan ~600 lines for CI scheduling, isolated Windows target selection, coverage proofs and validation.
+K03b, plan ~600 lines, final +804/-99 over K02 including 389 timing rows. Linux Debug warnings as errors and acceptance, full build, two lists verified exactly once (216 + 231), 446 passed, one optional external loudness skip, zero failures. validate_ci 16 scenarios, test_windows_test_parts 5, test_land_checks 286, prior-proof tests 114. Mac memory, hosted linkers, closure and round time need live verification. Windows GUI check stays with win.
+For win: codex/faster-round at de58c6f19 is ready
