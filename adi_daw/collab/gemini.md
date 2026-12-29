@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex-work/send-labels` at `64f181508` — LAND
+
+- **Branch:** `codex-work/send-labels` (`64f181508`, commits `8dd00601f`..`64f181508`)
+- **Diff checked:** `adi_daw/src/juce/ui_midi_map.cpp` (+6/-6), `adi_daw/tests/test_ui_shell.cpp` (+19)
+- **Merge check vs `origin/main` (`0c6da7b7b`):** clean, 0 conflicts (`git merge-tree` -> `2fe9ff289f26`).
+- **Verdict:** **LAND**
+- **Summary:** In `MidiMapPanel::paintListBoxItem` (`ui_midi_map.cpp:626-636`), resolves `trackId` for both `ownerKind == "track"` and `ownerKind == "routing"` (sends) and formats the prefix via `shownName(root.arrangement.geometry, root.reader(), trackId)` so MIDI Mappings display the numbered track header matching the Arrangement.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Delete or undo a track/send that still has a MIDI mapping row visible:** **Does NOT crash or corrupt mappings.** `ui_midi_map.cpp:627-636` guards `snapshot`, checks `trackId != 0`, and checks `!name.empty()`, falling back cleanly to `target->device + " / " + target->paramName` if the track is absent.
+  2. **Save, reload, or Undo/Redo learned MIDI mappings for mixer controls and sends:** **Does NOT alter stored bindings or Undo.** The change is strictly inside `paintListBoxItem` display formatting and touches zero binding keys or ops.
+  3. **Reorder or rename tracks after learning a send or mixer mapping:** **Does NOT mis-target the wrong track.** Binding lookup still resolves by stored track/routing ID (`resolve(item.binding)`), and `shownName` reads the live numbered header from `root.arrangement.geometry` and `root.reader()`.
+
+---
+
 ## 2026-12-29 — Review: `codex-work/export-names` at `a65a839bf` — LAND
 
 - **Branch:** `codex-work/export-names` (`a65a839bf`, commits `868a29ee4`..`a65a839bf`)
