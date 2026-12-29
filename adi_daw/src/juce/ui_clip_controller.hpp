@@ -20,6 +20,8 @@ public:
     explicit AudioEnvelopeEditor(ClipViewPanel&);
     ~AudioEnvelopeEditor() override;
     void sync();
+    bool dragCurrent() const noexcept;
+    void visibilityChanged() override { if(!isVisible())dragging_=false; }
     bool choose(clip_mod::Lane);
     bool toggleLink();
     bool toggleLoop();
@@ -48,6 +50,8 @@ private:
     std::optional<std::size_t> selected_;
     std::int64_t clip_=0, extent_=1;
     bool dragging_=false, movingExisting_=false;
+    std::uint64_t dragGeneration_=0;
+    juce::Point<float> lastPointer_;
     ClickElsewhere elsewhere_;
     bool commit();
     void changeRegion(std::size_t);

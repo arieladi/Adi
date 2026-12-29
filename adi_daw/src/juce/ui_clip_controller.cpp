@@ -223,6 +223,9 @@ void AudioEnvelopeEditor::paint(juce::Graphics& g) {
     }
     if(prev.x<static_cast<float>(plot.getRight()))g.drawLine(prev.x,prev.y,static_cast<float>(plot.getRight()),prev.y,1.5f);
 }
+bool AudioEnvelopeEditor::dragCurrent() const noexcept {
+    return dragging_ && selected_ && clip_==panel_.clip() && dragGeneration_==panel_.root.committedGeneration();
+}
 void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
     // SC-698: a click beside the plot is a click elsewhere, so it lets go of the chosen breakpoint.
     if(!plotArea().contains(e.getPosition()) || !clip_){selected_.reset();repaint();return;}
@@ -244,13 +247,16 @@ void AudioEnvelopeEditor::mouseDown(const juce::MouseEvent& e) {
         data_.points.push_back({0,0,0,1,0,0,id});
     }
     dragging_=true;
+    dragGeneration_=panel_.root.committedGeneration();
+    lastPointer_=e.position;
     if(movingExisting_)repaint();
     else mouseDrag(e);
 }
 void AudioEnvelopeEditor::mouseDrag(const juce::MouseEvent& e) {
-    if(!dragging_ || !selected_ || (movingExisting_ && !movedPastSlop(e)))return;
+    if(!dragCurrent() || (movingExisting_ && !movedPastSlop(e)))return;
     const auto plot=plotArea().toFloat();
     if(plot.isEmpty())return;
+    lastPointer_=e.position;
     auto& p=data_.points[*selected_];
     p.time=std::llround(static_cast<double>(extent_)*std::clamp((e.position.x-plot.getX())/plot.getWidth(),0.f,1.f));
     const auto level=std::clamp((plot.getBottom()-e.position.y)/plot.getHeight(),0.f,1.f);
@@ -261,11 +267,12 @@ void AudioEnvelopeEditor::mouseUp(const juce::MouseEvent& e) {
     if(!dragging_ || !selected_)return;
     // SC-217: a press inside the dot can be off centre. Keep the selection and
     // discard any drag preview if the pointer ends back within the click threshold.
-    if(movingExisting_ && !movedPastSlop(e)) {
+    if(!dragCurrent() || (movingExisting_ && !movedPastSlop(e))) {
         sync();
         return;
     }
-    mouseDrag(e);
+    // A resize can move the plot under a stationary pointer. Keep the displayed value.
+    if(e.position!=lastPointer_)mouseDrag(e);
     const auto id=data_.points[*selected_].point_id;
     std::stable_sort(data_.points.begin(),data_.points.end(),[](const auto& a,const auto& b){return a.time<b.time;});
     // SC-698: the sort moves the breakpoint, so find it again before commit() reads the clip back.
