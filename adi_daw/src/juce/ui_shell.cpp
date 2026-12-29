@@ -94,11 +94,13 @@ bool clipboardCommand(int id) noexcept {
 bool deviceOrTrackEditCommand(int id) noexcept {
     return clipboardCommand(id) || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
 }
-// SC-681: these panels handle their own edits. A shortcut they pass on must leave the song alone.
+// SC-681/682: these panels handle their own edits. A shortcut they pass on must leave the song alone.
 bool blocksSongClipboard(const AdiRootComponent &root, int id) noexcept {
     return clipboardCommand(id) &&
            ((root.browser.isShowing() && root.browser.hasKeyboardFocus(true)) ||
             (root.undoHistory.isShowing() && root.undoHistory.hasKeyboardFocus(true)) ||
+            (root.clipView.sample.isShowing() && root.clipView.sample.hasKeyboardFocus(true)) ||
+            (root.clipView.audioEnvelopes.isShowing() && root.clipView.audioEnvelopes.hasKeyboardFocus(true)) ||
             (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)));
 }
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
