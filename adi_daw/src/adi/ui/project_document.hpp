@@ -727,7 +727,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct WindowHistory;
     std::shared_ptr<WindowHistory> windowHistory_;
     void watchProjectWrites();
-    void pollProjectWrites();
+    bool pollProjectWrites();
     ViewStateStore views_;
     // Take Snapshot and the song-edit follow each keep their own head, so a
     // switch changed after the last edit still reaches the next Take Snapshot.

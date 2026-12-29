@@ -13715,6 +13715,63 @@ void closeChecksCheckpoint(const std::filesystem::path &dir) {
     }
 }
 
+void outsideDeviceEdits(const std::filesystem::path &path) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        if (request.ref && request.ref->uid == "test.outside-device")
+            return std::make_unique<SilentStateKnobs>();
+        return {};
+    };
+    std::string error;
+    auto first = ui::ProjectDocument::open(path, true, loader, error);
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = "test.outside-device";
+    plugin.name = "Shared effect";
+    plugin.subtype = "effect";
+    if (!first || !first->insertPlugin(plugin, 4) || !first->capturePluginState())
+        throw std::runtime_error("cannot prepare two-window device fixture");
+    const auto &devices = first->session().model().devices;
+    const auto found = std::ranges::find_if(devices, [&](const auto &row) { return row.name == plugin.name; });
+    if (found == devices.end()) throw std::runtime_error("missing shared device");
+    const auto id = found->id;
+    const auto instance = [id](ui::ProjectDocument &doc) {
+        return dynamic_cast<SilentStateKnobs *>(doc.session().instanceFor(id));
+    };
+    auto other = ui::ProjectDocument::open(path, false, loader, error);
+    if (!other || !instance(*first) || !instance(*other)) throw std::runtime_error("missing shared instance");
+    for (const bool poll : {true, false}) {
+        const auto patch = static_cast<std::uint8_t>(poll ? 4 : 7);
+        const auto value = poll ? 0.85 : 0.2;
+        const auto old = instance(*other)->getParam("cutoff").normalized;
+        check(other->parameterGesture(id, "cutoff", engine::ParamEventKind::Begin, old) &&
+                  other->parameterGesture(id, "cutoff", engine::ParamEventKind::Value, value) &&
+                  other->parameterGesture(id, "cutoff", engine::ParamEventKind::End, value),
+              "the second window changes a knob");
+        instance(*other)->patch = patch;
+        check(other->capturePluginState(), "the second window saves its plug-in state");
+        const auto head = History(other->store()).head();
+        if (poll) first->tick(1000);
+        const auto captured = first->capturePluginState();
+        check(captured && first->pluginStateWarning().empty() && instance(*first)->patch == patch &&
+                  std::abs(instance(*first)->getParam("cutoff").normalized - value) < 1e-6,
+              "the open device follows the newer mix without a stale warning");
+        check((captured || !first->error().empty()) && History(first->store()).head() == head,
+              "saving the stale window cannot overwrite newer device edits");
+        auto reopened = ui::ProjectDocument::open(path, false, loader, error);
+        auto *device = reopened ? instance(*reopened) : nullptr;
+        check(device && device->patch == patch && std::abs(device->getParam("cutoff").normalized - value) < 1e-6,
+              "reopening preserves the other window's knob and opaque state");
+    }
+    instance(*first)->patch = 9;
+    instance(*other)->patch = 10;
+    check(other->capturePluginState(), "the second window saves while the first has a silent edit");
+    first->tick(2000);
+    const auto head = History(other->store()).head();
+    check(!first->capturePluginState(id) && !first->error().empty() && instance(*first)->patch == 9 &&
+              History(first->store()).head() == head,
+          "a conflicting local patch stays live and cannot silently replace the newer save");
+}
+
 void outsideProjectEdits(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true, {}, error);
@@ -14643,6 +14700,7 @@ int main(int argc, char **argv) {
         test::TempDirectory daily("ui_document", "daily-versions");
         automaticDailyVersions(daily.path() / "versions.adi");
         closeChecksCheckpoint(daily.path());
+        outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
     }
     auto invalid = ui::ProjectDocument::open(temp.path() / "missing.adi", false, {}, error);

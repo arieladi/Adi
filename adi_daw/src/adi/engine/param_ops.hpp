@@ -190,6 +190,8 @@ public:
     /// attached, detach its retired entries and retain the session owner for
     /// live automation override. Returns new attachments; call after refresh.
     std::size_t attachSession(Session& s);
+    /// Owner thread, when a different connection has written to the project.
+    void followOutsideEdits(const Store& store, std::int64_t nowMs);
 
     /// N47: source notifications only enqueue owned committed batches. Before
     /// destructive delivery, transfer pending parameter/state input into owned

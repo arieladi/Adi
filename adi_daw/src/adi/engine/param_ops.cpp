@@ -206,7 +206,26 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
         bool recorded = false;               ///< a `plugin_state` row exists for it
         std::vector<std::uint8_t> baseline;  ///< decision 6: kept while `!recorded`
     };
+    // Keep the actual written values apart from the live image. A plug-in
+    // can round a knob or return different bytes immediately after recall.
+    struct Recorded {
+        std::map<std::string, std::string> stateRoles;
+        std::map<std::string, double> parameters;
+        bool operator==(const Recorded&) const = default;
+
+        static Recorded fromRows(const std::vector<Payload>& states, const std::vector<Payload>& params) {
+            Recorded result;
+            for (const auto& row : states)
+                result.stateRoles.emplace(row.at("stream_role").get<std::string>(), row.at("state_hash").get<std::string>());
+            for (const auto& row : params)
+                result.parameters.emplace(row.at("param_id").get<std::string>(), row.at("normalized_value").get<double>());
+            return result;
+        }
+    };
     struct Attached {
+        Recorded recorded;
+        bool outsideConflict = false;
+        bool recalledOutside = false;
         struct StateAcknowledgement {
             std::uint64_t epoch = 0;
             std::vector<double> parameters;
@@ -242,11 +261,6 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
         bool detached=false;
         AppliedSource fenceSource;
         std::int64_t recoveredDrops=0;
-    };
-    /// What the project already holds for a device, when a session knows it.
-    struct Recorded {
-        std::set<std::string> stateRoles;
-        std::set<std::string> paramIds;
     };
     bool attachImpl(std::int64_t deviceId, device::DeviceInstance& inst, const Recorded* rec,
                     Session* session = nullptr);
@@ -287,6 +301,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
 struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
     ParameterImage baseline;
     std::string parameter, pairedParameter;
+    std::optional<Recorded> expected;
     bool wholeState=false;
     bool editorState=false;
     double pairTolerance=0.0;
@@ -304,6 +319,8 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
             if(wholeState) {
                 origin->parameterRows=parameterRows(store,baseline.deviceId);
                 origin->stateRows=stateRows(store,baseline.deviceId);
+                if (expected && *expected != Recorded::fromRows(origin->stateRows, origin->parameterRows))
+                    return {{gesture::Error::TargetConflict, "The device changed in another window."},{}};
             } else {
                 const auto capture=[&](const std::string& endpoint) {
                     origin->scalarRows.emplace(endpoint,adi::detail::captureRowKey(const_cast<SQLite::Database&>(store.db()),
@@ -1020,6 +1037,9 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
     std::erase_if(touched_,[&](const auto& key) { return key.first == deviceId; });
     a.inst = &inst;
     a.session = session;
+    a.recorded = rec ? *rec : Recorded{};
+    a.outsideConflict = false;
+    a.recalledOutside = false;
     a.sessionLife = session ? session->lifetimeToken() : std::weak_ptr<const void>{};
     a.name = inst.identity().name;
     a.active = true;a.detached=false;
@@ -1038,7 +1058,7 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
         a.mirror[static_cast<std::size_t>(i)] = v;
         // A parameter the project already has a row for needs no opener: the
         // row's own value is its inverse.
-        if (rec != nullptr && rec->paramIds.count(d->id) != 0) touched_.insert({deviceId, i});
+        if (rec != nullptr && rec->parameters.count(d->id) != 0) touched_.insert({deviceId, i});
     }
 
     // Decision 6 and 8: the chunk as it is now -- the reference a signal is
@@ -1156,9 +1176,9 @@ std::size_t ParamOps::Runtime::attachSession(Session& s) {
         if (inst == nullptr || isAttached(e.deviceId)) continue;
         Recorded rec;
         for (const rows::PluginState& ps : s.model().pluginState)
-            if (ps.deviceId == e.deviceId) rec.stateRoles.insert(ps.role);
+            if (ps.deviceId == e.deviceId) rec.stateRoles.emplace(ps.role, ps.hash);
         for (const rows::PluginParam& pp : s.model().pluginParams)
-            if (pp.deviceId == e.deviceId) rec.paramIds.insert(pp.paramId);
+            if (pp.deviceId == e.deviceId) rec.parameters.emplace(pp.paramId, pp.normalized);
         if (attachImpl(e.deviceId, *inst, &rec, &s)) ++added;
     }
     // A new device (live or placeholder) is only available after the Session realises its
@@ -1480,6 +1500,24 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                     else acknowledgeState(attached,attached.inst->stateEpoch());
                 }
                 ++receipt.projection;receipt.parameter=0;
+            }
+            // A receipt belongs to this connection only. Never absorb a
+            // different writer's changes by rereading the whole device here.
+            for (const auto& op : batch.operations()) {
+                if (op.dispatchedType != "device.setParam" && op.dispatchedType != "device.loadState") continue;
+                const auto found = devices_.find(op.payload.at("dev").get<std::int64_t>());
+                if (found == devices_.end() || !found->second.active) continue;
+                found->second.recalledOutside = false;
+                auto& saved = found->second.recorded;
+                if (op.dispatchedType == "device.setParam") {
+                    const auto key = op.payload.at("param").get<std::string>();
+                    if (op.payload.at("norm").is_null()) saved.parameters.erase(key);
+                    else saved.parameters[key] = op.payload.at("norm").get<double>();
+                } else {
+                    const auto key = op.payload.at("role").get<std::string>();
+                    if (!op.payload.contains("hash") || op.payload.at("hash").is_null()) saved.stateRoles.erase(key);
+                    else saved.stateRoles[key] = op.payload.at("hash").get<std::string>();
+                }
             }
             replay.pending.pop_front();
         }
@@ -1985,6 +2023,11 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                     session.resolveDevice(found->second.runtimeToken) != instance)
                     return refuse({gesture::Error::TargetConflict, "live device is not attached for state capture"}, id);
                 auto& attached = found->second;
+                if (attached.outsideConflict) {
+                    if (!bestEffort) return refuse({gesture::Error::TargetConflict, "The device changed in another window."}, id);
+                    markSnapshotStale(id);
+                    continue;
+                }
                 if ((editorCapture == EditorCapture::Open && attached.editor) ||
                     (editorCapture == EditorCapture::Close && !attached.editor))
                     continue;
@@ -2058,6 +2101,10 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                     }
                 }
 
+                // Restoring a chunk and overlaying the stored knobs can
+                // produce a new serialization. That alone is not an edit.
+                if (!opening && attached.recalledOutside && image.roles == attached.committed.roles &&
+                    image.parameters == attached.committed.parameters) continue;
                 const auto imageToken = image.token;
                 auto nextOpening = opening && editorCapture != EditorCapture::Close
                     ? std::optional<ParameterImage>{image} : std::nullopt;
@@ -2393,6 +2440,80 @@ bool ParamOps::Runtime::appliedImpl(const Payload& payload, std::int64_t nowMs, 
     return true;
 }
 
+void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs) {
+    auto& owner = *runtime_;
+    owner.discardExpiredSessions();
+    // An End can commit on this connection just before Save. Deliver
+    // that receipt before deciding which rows belong to another writer.
+    if (!owner.replay_->pending.empty()) {
+        const auto delivery = owner.retryApplied(nowMs);
+        if (delivery.state != AppliedDeliveryState::Idle) throw std::runtime_error(delivery.error);
+    }
+    for (auto& [id, attached] : owner.devices_) {
+        if (!attached.active || !attached.inst || attached.sessionLife.expired() ||
+            attached.session->resolveDevice(attached.runtimeToken) != attached.inst) continue;
+        const auto params = parameterRows(store, id);
+        auto saved = Runtime::Recorded::fromRows(stateRows(store, id), params);
+        if (saved == attached.recorded) {
+            attached.outsideConflict = false;
+            continue;
+        }
+
+        // Only a quiet device can follow another writer. A silent patch,
+        // a pending touch or a refused recall must keep the stored version
+        // safe while leaving the user a chance to recover the live edit.
+        attached.outsideConflict = true;
+        if (attached.inst->stateEpoch() != attached.seenEpoch || attached.capture->hasPendingEvents() ||
+            attached.inst->hasPendingParamChanges() || attached.captureBlocked ||
+            std::any_of(owner.gestures_.begin(), owner.gestures_.end(), [id](const auto& task) {
+                return task->deviceId == id && !task->terminal();
+            })) continue;
+        ParameterImage live;
+        if (!owner.readSnapshotImage(attached, live).ok() || live.roles != attached.committed.roles ||
+            live.parameters != attached.committed.parameters) continue;
+        // A removed row has no value to replay. Do not recreate it from
+        // this instance on save.
+        if (std::any_of(attached.recorded.stateRoles.begin(), attached.recorded.stateRoles.end(),
+                        [&](const auto& row) { return !saved.stateRoles.contains(row.first); }) ||
+            std::any_of(attached.recorded.parameters.begin(), attached.recorded.parameters.end(),
+                        [&](const auto& row) { return !saved.parameters.contains(row.first); })) continue;
+        bool accepted = true;
+        for (const auto& [role, hash] : saved.stateRoles) {
+            const auto prior = attached.recorded.stateRoles.find(role);
+            if (prior != attached.recorded.stateRoles.end() && prior->second == hash) continue;
+            const auto bytes = store.getStateBlob(hash);
+            if (!bytes) { accepted = false; break; }
+            const auto refused = owner.stats_.statesRefused;
+            (void)owner.appliedStateBytes({{"dev", id}, {"role", role}, {"hash", hash}}, *bytes, true, nowMs);
+            if (owner.stats_.statesRefused != refused) { accepted = false; break; }
+        }
+        if (!accepted) continue;
+        // A state load can move all knobs. Replay the complete overlay with
+        // the same echo suppression as Undo, including unchanged rows.
+        for (const auto& row : params) {
+            const auto refused = owner.stats_.appliedRefused, unknown = owner.stats_.unknownParam;
+            (void)owner.appliedImpl({{"dev", id}, {"param", row.at("param_id")}, {"norm", row.at("normalized_value")},
+                                     {"real", row.at("real_value")}}, nowMs, false, true);
+            if (owner.stats_.appliedRefused != refused || owner.stats_.unknownParam != unknown) {
+                accepted = false;
+                break;
+            }
+        }
+        if (!accepted) continue;
+        if (attached.inst->hasPendingParamChanges()) {
+            attached.stateAcknowledgement = Runtime::Attached::StateAcknowledgement{
+                attached.inst->stateEpoch(), attached.mirror};
+        } else {
+            owner.acknowledgeState(attached, attached.inst->stateEpoch());
+            if (!owner.readSnapshotImage(attached, live).ok()) continue;
+            attached.committed = std::move(live);
+        }
+        attached.recalledOutside = true;
+        attached.recorded = std::move(saved);
+        attached.outsideConflict = false;
+    }
+}
+
 bool ParamOps::Runtime::appliedState(const Store& store, const Payload& payload, std::int64_t nowMs) {
     try {
         if(!payload.contains("hash") || payload.at("hash").is_null())return appliedStateBytes(payload,{},false,nowMs);
@@ -2534,6 +2655,7 @@ std::shared_ptr<ParamOps::Runtime::Gesture> ParamOps::Runtime::beginGesture(std:
     auto producer=std::make_unique<DeviceProducer>(editorOpening ? *editorOpening : attached.committed,
                                                    parameter,state,pairedParameter,
                                                    pairedParameter.empty()?0.0:tolerance_,editorOpening != nullptr);
+    if (state && snapshottingDevices_) producer->expected = attached.recorded;
     auto value=std::make_unique<ParameterInput>();value->image=task->input;value->ordinal=task->ordinal;value->unchangedState=task->unchangedState;
     gesture::Spec spec;spec.strategy=gesture::Strategy::LiveValues;
     if(state)spec.label=attached.name.empty()?std::string("Plugin state"):attached.name+": state";

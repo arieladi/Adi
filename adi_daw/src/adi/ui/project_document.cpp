@@ -910,18 +910,21 @@ void ProjectDocument::watchProjectWrites() {
     });
 }
 
-void ProjectDocument::pollProjectWrites() {
+bool ProjectDocument::pollProjectWrites() {
     auto &db = store_->db();
-    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return;
+    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return true;
     try {
         // SQLite increments this connection's value only for other connections.
         const auto version = db.execAndGet("PRAGMA main.data_version").getInt64();
-        if (version == windowHistory_->version) return;
+        if (version == windowHistory_->version) return true;
+        parameterOps_.followOutsideEdits(*store_, captureNowMs());
         view_.refresh(*store_, session_.overriddenLanes());
         windowHistory_->observeHead(History(*store_).head());
         windowHistory_->version = version;
+        return true;
     } catch (const std::exception &e) {
         error_ = e.what(); // Keep the old version and retry after contention clears.
+        return false;
     }
 }
 
@@ -2491,7 +2494,7 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
     pluginStateWarning_.clear();
     if (store_->readOnly())
         return true;
-    if (!synchronise())
+    if (!pollProjectWrites() || !synchronise())
         return false;
     if (deviceId) {
         const auto *entry = session_.entryFor(*deviceId);
