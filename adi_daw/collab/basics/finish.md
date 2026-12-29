@@ -2710,3 +2710,9 @@ CLAIMED SC-189, l-builder-d, 2026-12-29 · Follow-up to `clipToNewTrack` on the 
 ## Track title release · l-builder-d · 29 December 2026
 
 CLAIMED SC-263, l-builder-d, 2026-12-29 · Follow-up to `sendKnobs` and `groupTracks`. Header and mixer title drags already use the release target after a preview. A quick drop before the first preview should reorder the same tracks in one edit. Plan about 20 test lines and 2 source lines.
+
+## Quick pad drops and scope cursor · l-builder-d · 29 December 2026
+
+CLAIMED SC-309, l-builder-d, 2026-12-29 · Follow-up approved by win after the earlier pad changes landed. Check a drop before the first preview in `drumEditor`, with Undo and an empty source. Plan about 18 test lines and 3 source lines.
+
+CLAIMED SC-464, l-builder-d, 2026-12-29 · Follow-up approved by win after the sweep test landed. The Classic Scope crosshair should follow the released pointer. Check both axes in the rendered scope and keep secondary clicks distinct. Plan about 30 test lines and 10 source lines.
