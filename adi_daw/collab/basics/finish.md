@@ -3017,6 +3017,14 @@ CLAIMED J10-7, core-3, 2026-12-29 · Restore backups and startup choices after h
 CLAIMED J10-2, core-3, 2026-12-29 · Report incomplete close checkpoints, plan 100 lines.
 CLAIMED J10-1, core-3, 2026-12-29 · Preserve outside device edits at save and quit, plan 130 lines.
 
+J10-7 · runExportDoorsProbe and headless history reload exercise, plan 45, final +54/-2. Rearm backups for the new connection and offer startup choices on a failed fallback.
+J10-2 · closeChecksCheckpoint and headless close exercise, plan 100, final +97/-13. Warn about uncheckpointed edits on project switch and Quit.
+J10-1 · outsideDeviceEdits, plan 130, final +198/-13. Replay other windows' edits on quiet devices. Protect newer rows on a race or a conflicting local patch.
+Linux warnings-as-errors run on 5792e2354 passed all 3 focused suites (3,057 checks in 166.72 s). All core built. 395 passed, one loudness comparison skipped and the previously reproduced library worker priority assertion failed (0.33 s, total 3,302.11 s). The same assertion failed on all three isolated reruns (0.28/0.29/0.32 s) and 4/4 on unchanged main. No touched suite failed.
+Linux headless lifecycle harness passed 16 checks. Windows needs the complete window gate, export probe, history reload and failed fallback, switch and Quit with a pinned reader, and two enabled instances editing one song.
+
+For win: codex/session-rescue at 5792e2354 is ready
+
 ## Playback costs · core-2 · 29 December 2026
 
 CLAIMED K04, core-2, 29 December 2026. Plan ~900 lines for adi_block_benchmark, deterministic render checks and measured engine changes.
