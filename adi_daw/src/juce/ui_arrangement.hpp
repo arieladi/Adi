@@ -860,6 +860,7 @@ class ArrangementCanvas final : public juce::Component,
     std::int64_t clipEdge(std::int64_t tick, bool forward) const;
     enum class ResizeEdge { None, Left, Right };
     void beginResize(const engine::ClipNode &, std::int64_t track, ResizeEdge, bool stretch = false);
+    void resizeAtPointer(const juce::MouseEvent &);
     void resizeTo(std::int64_t tick, std::int64_t minLength);
     std::optional<std::int64_t> commitResize();
     // Shift+click: the selection from its anchor to the point clicked, across tracks too (§6.9).
