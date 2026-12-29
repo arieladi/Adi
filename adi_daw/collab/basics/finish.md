@@ -2678,3 +2678,7 @@ CLAIMED SC-436, l-builder-d, 2026-12-29 · Follow-up to `groupTracks` and `footR
 ## Locator and loop drag release · l-builder-d · 29 December 2026
 
 CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to `arrangementScrubEdgeScroll` in the drag audit. Keep the grab offset through release without an extra edge scroll. Check the time signature move in the same handler and the Note Editor edge drags. Plan about 40 test lines and 10 source lines.
+
+## Bottom panel heights on release · l-builder-d · 29 December 2026
+
+CLAIMED SC-643, l-builder-d, 2026-12-29 · Mixer View steps, plus the matching drag audit for Clip and Device View top edges in `clipView`. Plan about 25 test lines and 10 source lines. Check quick movement, the last height and a return to the start.
