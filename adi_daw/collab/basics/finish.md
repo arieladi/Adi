@@ -2621,3 +2621,5 @@ CLAIMED SC-367, checker, 2026-12-28 · follow-up requested by win on 383db72b3. 
 ## Arrangement ruler release · l-builder-d · 29 December 2026
 
 CLAIMED SC-491, l-builder-d, 2026-12-29 · Follow-up to `arrangementRulerNavigation` on the deferred view save branch. The beat-time ruler ignores movement between the last drag event and release. Exercise quick zoom, return to the start, the drag threshold, and the setting for horizontal panning only. Plan +25 test lines and about 4 source lines.
+
+CLAIMED SC-366, l-builder-d, 2026-12-29 · Follow-up to `arrangementRulerNavigation` for the time ruler below the lanes. Account for the last horizontal movement when saving on release, including fast pans, a return to the start and Follow. Plan about +20 test lines and 3 source lines.
