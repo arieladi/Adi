@@ -81,8 +81,8 @@ WarpR3Pages::WarpR3Pages(const audio::WarpRenderPlan& plan, std::uint32_t source
                          const WarpArrangementClock& tempo, double sourceOriginTick,
                          double endTick, double loopStartTick, double loopLengthTicks,
                          std::optional<std::int64_t> placementEndFrame,const ClipModulation* modulation, InputClock inputClock,
-                         WarpLaps laps)
-    : tempo_(tempo), markers_(markers.begin(), markers.end()), laps_(std::move(laps)), sourceStart_(plan.sourceStart),
+                         WarpLaps lapMaps)
+    : tempo_(tempo), markers_(markers.begin(), markers.end()), laps_(std::move(lapMaps)), sourceStart_(plan.sourceStart),
       sourceRate_(sourceRate), channels_(channels), originTick_(sourceOriginTick), loopStartTick_(loopStartTick),
       loopLengthTicks_(loopLengthTicks), modulation_(modulation && modulation->pitched()?modulation:nullptr),
       inputClock_(inputClock),

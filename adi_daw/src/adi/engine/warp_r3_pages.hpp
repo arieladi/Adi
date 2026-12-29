@@ -35,7 +35,7 @@ public:
                 double loopStartTick, double loopLengthTicks,
                 std::optional<std::int64_t> placementEndFrame = std::nullopt,
                 const ClipModulation* modulation = nullptr, InputClock inputClock = InputClock::Source,
-                WarpLaps laps = {});
+                WarpLaps lapMaps = {});
 
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
     /// Nominal physical phase for a clip envelope outside the Warp DSP.
