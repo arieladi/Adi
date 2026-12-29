@@ -22862,6 +22862,37 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                       tools->low.getValue() == 1. && engine::readClipDetails(*store, 11).clip.has_value(),
                   "SC-243: Backspace resets Maximum Velocity and keeps the clip");
             if (head() != before) return;
+            const auto deleteEnabled = [&] {
+                juce::ApplicationCommandInfo info(AppCommands::DeleteTrack);
+                commands.getCommandInfo(AppCommands::DeleteTrack, info);
+                return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+            };
+            tools->accept.grabKeyboardFocus();
+            check(tools->accept.hasKeyboardFocus(false) && !deleteEnabled(),
+                  "SC-243: Edit > Delete is disabled on the Apply button");
+            auto *mappings = commands.manager.getKeyMappings();
+            const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                          juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+            if (peer && mappings->findCommandForKeyPress(remapped) == 0) {
+                mappings->addKeyPress(AppCommands::DeleteTrack, remapped);
+                peer->handleKeyPress(remapped);
+                mappings->removeKeyPress(remapped);
+                root.frame();
+                check(head() == before && engine::readClipDetails(*store, 11).clip.has_value(),
+                      "SC-243: remapped Delete on Apply leaves the open clip alone");
+                if (head() != before) return;
+            } else check(false, "SC-243: a peer and a free key for remapped Delete");
+            ed.select({1});
+            tools->division.grabKeyboardFocus();
+            const bool menuBlocked = tools->division.hasKeyboardFocus(true) && !deleteEnabled();
+            const bool deleted = root.command(AppCommands::DeleteTrack);
+            check(menuBlocked && !deleted && head() == before && ed.selected() == std::vector<std::uint64_t>{1},
+                  "SC-243: menu Delete on Division leaves the clip and selected note alone");
+            if (head() != before) return;
+            ed.select({});
+            canvas.grabKeyboardFocus();
+            check(canvas.hasKeyboardFocus(true) && deleteEnabled(),
+                  "SC-243: Delete is available again after leaving MIDI Tools for the Arrangement");
         }
         panel.setToolsTab(0);
     }

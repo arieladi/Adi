@@ -87,6 +87,10 @@ bool newerProjectEdit(AdiRootComponent &root, int id) {
            id == C::CueSwitches || id == C::SoloSwitches || id == C::SoloInPlace ||
            id == C::HotSwap || id == C::DrawMode;
 }
+bool midiToolsFocused(const ClipViewPanel &panel) {
+    const auto *tools = panel.midiTools();
+    return tools && tools->isShowing() && tools->hasKeyboardFocus(true);
+}
 bool clipboardCommand(int id) noexcept {
     return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
            id == AppCommands::Duplicate;
@@ -1752,6 +1756,10 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
          (active_->undoHistory.isShowing() && active_->undoHistory.hasKeyboardFocus(true)))) {
         info.shortName = "Delete";
         info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
+    }
+    if (active_ && id == DeleteTrack && midiToolsFocused(active_->clipView)) {
+        info.shortName = "Delete";
+        info.setActive(false);
     }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
@@ -8803,6 +8811,9 @@ bool AdiRootComponent::command(int id) {
         return false;
     if (newerProjectEdit(*this, id))
         return fail(kNewerProjectReason);
+    // SC-243: menu and remapped Delete bypass the tool controls' own reset keys.
+    if (id == AppCommands::DeleteTrack && midiToolsFocused(clipView))
+        return false;
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
