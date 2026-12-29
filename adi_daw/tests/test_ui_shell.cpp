@@ -1139,6 +1139,9 @@ void researchReturnClipMove(AppCommands &commands, const std::filesystem::path &
     move(3, {}, copyKey);
     check(unchanged(), "SC-575: holding the copy modifier at release still refuses the return drop");
     restore();
+    move(3, copyKey, juce::ModifierKeys{});
+    check(unchanged(), "SC-575: lifting the copy modifier at a stationary return drop cannot move the original");
+    restore();
     move(2, {});
     check(unchanged(), "SC-575: a clip dragged onto a folded group stays at its original time and track");
     restore();
@@ -6951,6 +6954,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(blank != nullptr, "SC-309: the empty pad above C1 is visible");
     if (blank) {
         from = -1;
+        blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
+        blank->mouseUp(dragAt(*blank, centre(*blank), blank->getLocalPoint(hat, centre(*hat))));
+        check(from == -1, "SC-309: a quick release cannot move an empty pad");
+        from = -1;
         const auto before = OpJournal(store).headSeq();
         blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
         advance(juce::KeyPress::downKey, layerModifier);
@@ -6963,6 +6970,17 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         advance(juce::KeyPress::upKey, layerModifier);
         refresh();
     }
+    from = to = -1;
+    kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
+    kick->mouseUp(dragAt(*kick, centre(*kick), target));
+    refresh();
+    check(!combine && from == 36 && to == 42 && kick->getName() == "Hat" && hat->getName() == "Kick",
+          "SC-309: a quick pad drop swaps the pressed and released notes before the first preview");
+    if (from == 36) {
+        check(document->ops().undo().ok, "SC-309: undo the quick pad swap");
+        refresh();
+    }
+    check(kick->getName() == "Kick" && hat->getName() == "Hat", "SC-309: one Undo restores both pads");
     from = to = -1;
     kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
@@ -7034,7 +7052,29 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(child(*pads, "E-1")==kick, "SC-309: dragging the overview moves a bank of sixteen");
     pads->mouseDrag(pressAt(*pads, {8.f, bottom*.92f}, juce::ModifierKeys::leftButtonModifier|layerModifier));
     check(child(*pads, "E-2")==kick, "SC-309: a modified overview drag moves just one row");
+    const juce::Point<float> overviewStart{8.f, bottom*.95f};
+    const juce::Point<float> oneRow{8.f, bottom*.92f};
+    const juce::Point<float> oneBank{8.f, bottom*.825f};
+    pads->mouseUp(dragAt(*pads, overviewStart, oneRow));
+    check(child(*pads, "E-2")==kick, "SC-309: lifting the modifier after the last movement keeps the previewed row");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
+    pads->mouseUp(dragAt(*pads, overviewStart, oneBank));
+    check(child(*pads, "E-1")==kick, "SC-309: a quick overview drag scrolls a bank without a preview");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
+    pads->mouseDrag(dragAt(*pads, overviewStart, oneBank));
+    pads->mouseUp(dragAt(*pads, overviewStart, oneRow, layerModifier));
+    check(child(*pads, "E-2")==kick, "SC-309: the last modified movement scrolls one row from the original bank");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
+    pads->mouseDrag(dragAt(*pads, overviewStart, oneBank));
+    pads->mouseUp(dragAt(*pads, overviewStart, overviewStart));
+    check(child(*pads, "C-2")==kick, "SC-309: releasing the overview back at its press restores the first page");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
     pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
+    pads->mouseUp(dragAt(*pads, overviewStart, oneBank));
     root.stopMidiPreview = {};
     root.previewMidiNote = {};
 
@@ -10976,6 +11016,28 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
               "SC-175: a clip body drag keeps its press point as the anchor and selects only time");
     };
 
+    {
+        const auto y = static_cast<float>(laneTop(root, 2) + 20);
+        const juce::Point<float> startAt{static_cast<float>(geo.x(bar / 2)) + 1.f, y};
+        const juce::Point<float> endAt{static_cast<float>(geo.x(bar)) - 1.f, y};
+        canvas.mouseDown(pressAt(canvas, startAt));
+        canvas.mouseUp(dragAt(canvas, startAt, endAt));
+        check(sel.start == bar / 2 && sel.end == bar && sel.clip == 0,
+              "SC-175: a quick clip body drag selects through release");
+        canvas.mouseDown(pressAt(canvas, startAt));
+        canvas.mouseDrag(dragAt(canvas, startAt, endAt));
+        const juce::Point<float> earlier{static_cast<float>(geo.x(bar / 4)) + 1.f, y};
+        canvas.mouseUp(dragAt(canvas, startAt, earlier));
+        check(sel.start == bar / 2 && sel.end == bar / 4,
+              "SC-175: a time selection can reverse direction in its last movement");
+        const auto panKeys = juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier;
+        const auto panOrigin = geo.left;
+        canvas.mouseDown(pressAt(canvas, endAt, panKeys));
+        canvas.mouseDrag(dragAt(canvas, endAt, startAt, panKeys));
+        canvas.mouseUp(dragAt(canvas, endAt, endAt));
+        check(std::abs(geo.left - panOrigin) < 1e-9, "returning the hand to its press restores the view");
+        geo.left = panOrigin;
+    }
     // SC-180: a time selection moves only the material it covers.
     dragInsideClip(2, bar / 2, bar);
     const auto beforeArrow = document->ops().nextUndo();
@@ -27874,6 +27936,34 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
     check(before && afterCancel && before->txnId == afterCancel->txnId && root.reader().findTrack(1)->clips.size() == 2,
           "SC-372: releasing a cancelled drag creates no track or edit");
 
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    root.frame();
+    check(root.current()->tracks.size() == 5 && geo.selection.track > 4 && geo.selection.clip == 11 &&
+              scalar("SELECT pos_ticks FROM clips WHERE id=?", 11) == 2 * bar,
+          "SC-189: a quick release below the lanes drops the clip without a preview");
+    if (root.current()->tracks.size() == 5) {
+        check(root.command(AppCommands::Undo), "SC-189: undo the quick drop");
+        root.frame();
+    }
+
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseDrag(dragAt(canvas, from, to));
+    const auto leftBeforeDrop = geo.left;
+    geo.resizeTrack(2, 96);
+    geo.left += 4.;
+    canvas.mouseUp(dragAt(canvas, from, to));
+    geo.left = leftBeforeDrop;
+    geo.resizeTrack(2, 48);
+    root.frame();
+    check(root.current()->tracks.size() == 5 && geo.selection.track > 4 && geo.selection.clip == 11 &&
+              scalar("SELECT pos_ticks FROM clips WHERE id=?", 11) == 2 * bar,
+          "SC-189: a stationary release keeps the new-track preview when lanes and time move underneath it");
+    if (before && submitter.nextUndo() && submitter.nextUndo()->txnId != before->txnId) {
+        check(root.command(AppCommands::Undo), "SC-189: undo the stationary drop after the view changed");
+        root.frame();
+    }
+
     for (const bool copy : {false, true}) {
 #if JUCE_MAC
         const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::altModifier : 0);
@@ -27891,6 +27981,7 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
         // The clip itself is drawn in the empty area where it will land, and no outline box.
         check(!canvas.dropPreviewShown() && renderedPixel(canvas, probe) != emptyThere,
               "SC-189: the dragged clip is drawn below the last track, with no drop outline");
+        canvas.mouseDrag(dragAt(canvas, from, {x(3 * bar), to.y}, modifier));
         canvas.mouseUp(dragAt(canvas, from, to, modifier));
         root.frame();
         const auto destination = geo.selection.track;
@@ -28795,6 +28886,16 @@ void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, c
     const auto selection = geo.selection;
     canvas.mouseDown(pressAt(canvas, title));
     canvas.mouseDrag(dragAt(canvas, title, drop));
+    canvas.mouseUp(dragAt(canvas, title, title));
+    check(geo.selection == selection && submitter.nextUndo()->txnId == before,
+          "SC-181: a return on release keeps the original range without an edit");
+    if (submitter.nextUndo()->txnId != before) {
+        check(root.command(AppCommands::Undo), "restore the range after an unexpected move");
+        root.frame();
+        selectRange();
+    }
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseDrag(dragAt(canvas, title, drop));
     canvas.mouseDrag(dragAt(canvas, title, title));
     canvas.mouseUp(dragAt(canvas, title, title));
     check(geo.selection == selection && submitter.nextUndo()->txnId == before,
@@ -28842,8 +28943,10 @@ void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, c
     check(submitter.nextUndo()->txnId == beforeMove && geo.selection.clip == 0 && geo.selection.toTrack == 3 &&
               brace() == selectedBrace,
           "dragging a title inside the range keeps the three-track selection and previews without an edit");
+    canvas.mouseDrag(dragAt(canvas, title, {x(4 * bar) + 6.f, title.y}));
     canvas.mouseUp(dragAt(canvas, title, drop));
     root.frame();
+    check(geo.selection.start == 5 * bar, "SC-181: the selected material lands at release beyond the last preview");
 
     using Span = std::pair<std::int64_t, std::int64_t>;
     const auto spans = [&](std::int64_t track) {
