@@ -138,6 +138,9 @@ inline void seedSong(Store& song, std::uint64_t seed) {
           (3,'group','Band',NULL,0),(1,'audio','Loops',3,0),(2,'midi','Keys',3,1),
           (4,'return','Bus',NULL,1),(5,'audio','Print',NULL,2),(9,'master','Main',NULL,3);
         INSERT INTO mixer_strip(track_id) SELECT id FROM tracks;
+        -- ADR-0174 restores defaults on first Undo. Start with that row
+        -- so strict physical equality also applies to the group drive.
+        INSERT INTO group_summing(track_id) VALUES(3);
         INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES
           (1,'track',1,'track',3,'main'),(2,'track',2,'track',3,'main'),
           (3,'track',3,'track',9,'main'),(4,'track',4,'track',9,'main'),

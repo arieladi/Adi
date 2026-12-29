@@ -23,7 +23,8 @@ It seeds two short mono WAVs, a Re-Pitch clip with an interior warp marker,
 a second audio track, a MIDI part with a full-width note identity, two takes,
 a group, a return with an effect rack, routing, mixer strips, volume points,
 tempo and meter changes. The seed affects the samples and notes too. The
-root has no journal submissions. Edits use OpJournal and the same prepared
+root has no journal submissions. It includes the default group summing row
+because ADR-0174 specifies that first-use Undo materializes those defaults. Edits use OpJournal and the same prepared
 commands as the application. The first and last actions exercise audio and
 MIDI paste. A deliberate missing-clip deletion checks refusal. Other edits
 can also be refused, for example when a chosen marker was already deleted.
