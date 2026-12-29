@@ -1576,6 +1576,10 @@ class AdiRootComponent final : public juce::Component,
     MomentaryLatch latch_;
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
+    // Undo of the window's own latest step, by a tap or a latching key let go. It keeps Follow as it is,
+    // and an Info Text draft stays open: written here, the draft would be the step taken back.
+    bool takeBackOwnStep();
+    bool takingBackOwnStep_ = false;
     TapTempo tap_;
     std::optional<int> tapKey_;
     std::uint16_t tapsToPlay_ = 0;

@@ -3037,7 +3037,7 @@ void AdiRootComponent::refreshHistoryControls() {
         const auto [title, enabled] = historyCommandInfo(redo);
         button.setEnabled(enabled);
         const auto tip = recordingHeld ? juce::String(kRecordingHistoryMessage)
-                         : !redo && state.held ? juce::String("Undo the pending device edit.")
+                         : !redo && state.held && !infoTextChanged() ? juce::String("Undo the pending device edit.")
                          : juce::String(title);
         if (tip != button.getTooltip()) {
             button.setTooltip(tip);
@@ -3819,6 +3819,10 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
     const auto last = submitter_.nextUndo();
     if (back->step == 0 || !last || last->txnId != back->step)
         return false;
+    return takeBackOwnStep();
+}
+bool AdiRootComponent::takeBackOwnStep() {
+    const juce::ScopedValueSetter<bool> own(takingBackOwnStep_, true);
     const bool paused = arrangement.followPaused;
     const bool done = command(AppCommands::Undo);
     arrangement.followPaused = paused;
@@ -8518,11 +8522,8 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     // The run's step gives way to this tap's, while it is still the latest: one step for the run. A
     // knob edit still held commits first (DF-W29), so the check sees the step that is latest.
     (void)settleHeldEdits();
-    if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_) {
-        const bool paused = arrangement.followPaused;
-        command(AppCommands::Undo);
-        arrangement.followPaused = paused;
-    }
+    if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_)
+        (void)takeBackOwnStep();
     const auto before = submitter_.nextUndo();
     if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo")) {
         tapPlayAtMs_.reset();
@@ -8801,7 +8802,7 @@ bool AdiRootComponent::command(int id) {
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
-        if (!commitInfoText())
+        if (!takingBackOwnStep_ && !commitInfoText())
             return false;
         if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;

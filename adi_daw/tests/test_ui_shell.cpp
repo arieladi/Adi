@@ -31107,6 +31107,33 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     check(!draft->isVisible() && clipText() == "Final take" && !song.canUndo(true) &&
               song.command(AppCommands::Undo) && clipText() == prior,
           "SC-367: a new draft supersedes the old Redo and stays undoable");
+
+    // A tap from a controller, or a latching key let go, takes back its own step and never the draft.
+    const auto lastStep = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
+    const auto beforeTaps = lastStep();
+    const auto tempoNow = [&] { song.frame(); return song.bpm(); };
+    type("Half a thought");
+    song.refreshHistoryControls();
+    check(song.transport.undo.getTooltip() == "Undo Edit Info Text",
+          "SC-367: the Undo button names the open note, not a device edit");
+    song.tapTempo(100000);
+    song.tapTempo(100600);
+    const auto firstTempo = tempoNow();
+    const auto firstTap = lastStep();
+    song.tapTempo(101400);
+    check(firstTap != beforeTaps && lastStep() != firstTap && draft->isVisible() && draft->getText() == "Half a thought" &&
+              clipText() == prior && std::abs(tempoNow() - firstTempo) > .1,
+          "SC-367: a run of taps leaves the note being typed open");
+    song.arrangement.geometry.selection.track = 2;
+    song.publishSelection();
+    const auto beforeLatch = lastStep();
+    check(song.latchKey(AppCommands::SoloSelected, 's', true, 200000) && lastStep() != beforeLatch &&
+              song.latchKey(0, 's', false, 200600) && lastStep() == beforeLatch && draft->isVisible() &&
+              draft->getText() == "Half a thought",
+          "SC-367: a latched Solo goes back and leaves the note being typed open");
+    draft->onEscapeKey();
+    check(song.command(AppCommands::Undo) && lastStep() == beforeTaps && clipText() == prior,
+          "SC-367: the run of taps is still a single Undo step");
 }
 
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
@@ -58024,6 +58051,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--browser-devices-only") {
         browserDevices(commands, temp.path());
         std::printf("%d checks, %d failures (Browser devices)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--info-text-only") {
+        objectInfoText(commands, temp.path());
+        std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--browser-edge-only") {
