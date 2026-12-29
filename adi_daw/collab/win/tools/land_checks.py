@@ -185,7 +185,9 @@ LIGHT_LEGS = (
     "ubuntu x86_64 · gcc · libstdc++",
     "ubuntu x86_64 · clang · libstdc++",
     "ubuntu arm64 · gcc · libstdc++",
-    "windows x86_64 · msvc · ms stl",
+    # Since 26 December Windows is two legs, each running half of the suites.
+    "windows x86_64 · msvc · ms stl · suites 1 of 2",
+    "windows x86_64 · msvc · ms stl · suites 2 of 2",
     "zero warnings + hardened libstdc++ (gcc)",
     "zero warnings + hardened libstdc++ (clang)",
 )

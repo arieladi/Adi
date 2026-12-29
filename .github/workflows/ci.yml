@@ -262,7 +262,12 @@ jobs:
               {"name": "ubuntu x86_64 · gcc · libstdc++", "os": "ubuntu-latest", "cc": "gcc", "cxx": "g++"},
               {"name": "ubuntu x86_64 · clang · libstdc++", "os": "ubuntu-latest", "cc": "clang", "cxx": "clang++"},
               {"name": "ubuntu arm64 · gcc · libstdc++", "os": "ubuntu-24.04-arm", "cc": "gcc", "cxx": "g++"},
-              {"name": "windows x86_64 · msvc · ms stl", "os": "windows-latest"},
+              # Windows in two legs that build the same tree side by side, each
+              # running half of the suites (the build job's adi_tests step says how).
+              # On the project's own Windows runner (WIN_RUNNER=self) the two wait
+              # for each other unless it runs two runner services.
+              {"name": "windows x86_64 · msvc · ms stl · suites 1 of 2", "os": "windows-latest", "part": "1"},
+              {"name": "windows x86_64 · msvc · ms stl · suites 2 of 2", "os": "windows-latest", "part": "2"},
           ]
           strict = [
               {"name": "zero warnings + hardened libstdc++ (gcc)", "os": "ubuntu-latest",
@@ -400,10 +405,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # the five legs are listed in the plan job above; a pull request gets four
+        # the six legs are listed in the plan job above; a pull request gets five
         include: ${{ fromJSON(needs.plan.outputs.build) }}
     steps:
       - uses: actions/checkout@v4
+
+      # NINJA ON WINDOWS, since 26 December. The Visual Studio generator runs
+      # MSBuild, which builds four projects at once, but inside one project one
+      # cl compiles the files one after another. adi_core is one project of
+      # about 525 files, so for 14 of the 33 minutes of the build one compiler
+      # worked and three processors waited (run 51879255994). Ninja runs one
+      # compiler per file, as many at once as --parallel counts. The compiler
+      # is the same cl, found through the developer environment that
+      # msvc-dev-cmd sets up (ui.yml has built this way from the start), and
+      # the project's flags are the same: the step "Show two compile lines"
+      # prints the real line. CMAKE_GENERATOR reaches every configure of the
+      # job, and --config Debug is ignored by a single-config generator.
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Ninja on Windows
+        if: runner.os == 'Windows'
+        run: echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
 
       - name: Environment
         run: |
@@ -486,9 +508,18 @@ jobs:
                   -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS" ${small[@]+"${small[@]}"}
           fi
 
-      # --config is required by the multi-config Visual Studio generator on
-      # windows-latest and ignored by single-config generators, so one line
-      # serves every leg.
+      # The real cl line of one core file and one test file. The build log
+      # shows file names, not flags; this prints the flags, so a change of
+      # generator can be compared line by line (show_compile_lines.py).
+      - name: Show two compile lines
+        if: runner.os == 'Windows'
+        run: |
+          python3 .github/scripts/show_compile_lines.py adi_daw/build \
+                  adi_core src/adi/store.cpp adi_mix_gate_tests tests/test_mix_gate.cpp
+
+      # --config is required by a multi-config generator (Visual Studio, which
+      # windows-latest used until 26 December) and ignored by single-config
+      # ones, so one line serves every leg.
       #
       # A COUNTED --parallel, never a bare one. A bare `--parallel` hands make a
       # bare `-j`, one compiler per source file at once (the trap the probe step
@@ -497,7 +528,8 @@ jobs:
       # Linux runners out of memory: each GCC leg died about a minute into the
       # core library with "The runner has received a shutdown signal" (#420,
       # #421), while the clang legs, lighter per file, still passed. One
-      # compiler per processor builds the same tree without the cliff.
+      # compiler per processor builds the same tree without the cliff. Ninja
+      # on Windows reads the same count as -j.
       - name: Build
         id: build
         run: |
@@ -557,7 +589,9 @@ jobs:
       #                   ports, scanner children and quarantine, app data,
       #                   Link). App data was the one real share -- every suite
       #                   now gets its own ADI_HOME -- and the two Link suites
-      #                   hold one RESOURCE_LOCK. Nothing runs RUN_SERIAL.
+      #                   hold one RESOURCE_LOCK. Nothing ran RUN_SERIAL then;
+      #                   adi_library_tests and adi_sample_swap_tests do now
+      #                   (CMakeLists.txt says why).
       #                   What made it FAST was not parallelism. The first try
       #                   (#507 at f9bab26e) ran every Windows suite about six
       #                   times slower at --parallel 4 -- 21722 s of suite time
@@ -585,21 +619,62 @@ jobs:
       #                   Windows step is nine minutes, so 45 is five times its
       #                   healthy length and still fails a hang in under an
       #                   hour.
+      #   -I PART,,2      since 2026-12-26: THE WINDOWS SUITES IN TWO HALVES.
+      #                   On 397 suites the Windows step took 33 minutes at
+      #                   four at a time, and the processors were the limit:
+      #                   7375 s of suite time in 2002 s (run 51879255994). So
+      #                   plan writes two Windows legs, and each builds the
+      #                   whole tree and runs every second suite by ctest's
+      #                   number: part 1 runs #1, #3, #5 ..., part 2 #2, #4,
+      #                   #6 .... No list to keep: a new suite lands in one half
+      #                   by itself. Before it runs, the step lists all suites
+      #                   and both halves, and fails unless the halves share
+      #                   none and together are all; each job prints the
+      #                   count and a digest of the whole list, so the two can
+      #                   be compared. A leg without `part` runs every suite.
+      #                   validate_ci.py reads this form (check [6]).
+      #                   The tree is built twice, not handed over: the build
+      #                   is 15G, and moving it costs more than building it.
       - name: adi_tests
         timeout-minutes: 45
+        env:
+          PART: ${{ matrix.part }}
         run: |
+          set -euo pipefail
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
           # The project's own Mac has eight cores, and with eight suites at once
           # three suites with timing limits failed there on 14 December (they
           # pass alone). GitHub's Macs run three at a time, so it runs three too.
           if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ "$(uname -s)" = "Darwin" ]; then jobs=3; fi
           echo "running the suites $jobs at a time"
+          if [ -z "${PART:-}" ]; then
+            ctest --test-dir adi_daw/build --build-config Debug --output-on-failure \
+                  --no-tests=error --timeout 600 --parallel "$jobs"
+            exit 0
+          fi
+          names() { sed -n 's/^ *Test *#[0-9]*: *//p' | tr -d '\r' | sort; }
+          t="$RUNNER_TEMP"
+          ctest --test-dir adi_daw/build --build-config Debug -N | names > "$t/all.txt"
+          ctest --test-dir adi_daw/build --build-config Debug -N -I 1,,2 | names > "$t/half1.txt"
+          ctest --test-dir adi_daw/build --build-config Debug -N -I 2,,2 | names > "$t/half2.txt"
+          all=$(wc -l < "$t/all.txt"); h1=$(wc -l < "$t/half1.txt"); h2=$(wc -l < "$t/half2.txt")
+          echo "suites: $all in all, $h1 in part 1, $h2 in part 2"
+          echo "digest of the whole list: $(sha256sum < "$t/all.txt" | cut -c1-16)"
+          both=$(comm -12 "$t/half1.txt" "$t/half2.txt")
+          if [ "$all" -eq 0 ] || [ -n "$both" ] || ! sort "$t/half1.txt" "$t/half2.txt" | cmp -s - "$t/all.txt"; then
+            echo "::error::the two halves are not the whole list of suites, each suite once"
+            echo "in both halves: ${both:-none}"
+            exit 1
+          fi
+          echo "part $PART of 2 runs:"
+          sed 's/^/  /' "$t/half$PART.txt"
           ctest --test-dir adi_daw/build --build-config Debug --output-on-failure \
-                --no-tests=error --timeout 600 --parallel "$jobs"
+                --no-tests=error --timeout 600 --parallel "$jobs" -I "$PART,,2"
 
       # The Visual Studio generator puts binaries in build/Debug/, everything
-      # else puts them in build/. Resolve it once, loudly, rather than letting a
-      # later step skip silently because its `if [ -x ... ]` was false.
+      # else (Ninja on Windows since 26 December) puts them in build/. Resolve
+      # it once, loudly, rather than letting a later step skip silently
+      # because its `if [ -x ... ]` was false.
       #
       # THE THREE STEPS BELOW RUN EVEN WHEN adi_tests FAILED. A red suite used
       # to skip them, so for the days main's suites were red nothing compared
@@ -610,9 +685,13 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
-          for cand in adi_daw/build/adi_tool \
-                      adi_daw/build/adi_tool.exe \
+          # The .exe names first. Git's bash on Windows answers -f for
+          # build/adi_tool when only adi_tool.exe exists, and Python, which
+          # the SPEC step runs it from, cannot start that name (Ninja's first
+          # run, 26 December: "no such executable: adi_daw\build\adi_tool").
+          for cand in adi_daw/build/adi_tool.exe \
                       adi_daw/build/Debug/adi_tool.exe \
+                      adi_daw/build/adi_tool \
                       adi_daw/build/Debug/adi_tool; do
             if [ -f "$cand" ]; then
               echo "ADI_TOOL=$cand" >> "$GITHUB_ENV"
@@ -1262,6 +1341,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Ninja on Windows since 26 December, with the same cl and the same
+      # flags: the build job says why. The Release configure of the plug-ins
+      # below takes it too.
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Ninja on Windows
+        if: runner.os == 'Windows'
+        run: echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+
       - name: Fetch JUCE at its pinned commit
         run: bash adi_daw/tools/fetch_external.sh --with-juce
 
@@ -1272,7 +1360,9 @@ jobs:
       # that starts one compiler per source file. The Airwindows step below
       # compiles 287 of them; the macOS runner thrashed for FIVE HOURS and
       # finished nothing, while Windows passed because MSBuild bounds its own
-      # parallelism and never saw the bug.
+      # parallelism and never saw the bug. That was the Visual Studio
+      # generator; Windows builds with Ninja since 26 December, and the count
+      # below is what bounds it there too.
       #
       # Measured after bounding it: the same 287 sources build in 58 seconds.
       # The volume was never the problem.
@@ -1297,6 +1387,11 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then e21=-DADI_ENABLE_DF_E21_ACCEPTANCE=ON; fi
           cmake -S adi_daw -B adi_daw/build-juce \
                 -DCMAKE_BUILD_TYPE=Debug -DADI_WITH_JUCE=ON -DADI_ACCEPTANCE=ON "$e21"
+          # The real cl line of one JUCE file (show_compile_lines.py says how).
+          if [ "$RUNNER_OS" = Windows ]; then
+            python3 .github/scripts/show_compile_lines.py adi_daw/build-juce \
+                    adi_audio_probe juce_core/juce_core.cpp
+          fi
           cmake --build adi_daw/build-juce --config Debug \
                 --target adi_audio_probe --parallel "$ADI_JOBS"
           cmake --build adi_daw/build-juce --config Debug \
