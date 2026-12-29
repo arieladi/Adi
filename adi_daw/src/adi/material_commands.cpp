@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/consolidate.hpp"
+#include "adi/import_copy.hpp"
 #include "adi/json_reader.hpp"
 #include "adi/freeze_fingerprint.hpp"
 #include "adi/version.hpp"
@@ -30,6 +31,7 @@
 #include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
+#include "adi/media/published_rollback.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <sqlite3.h>
@@ -82,11 +84,10 @@ bool matchesFadeInput(const fs::path& resolved, const fs::path& input, const med
 struct MaterialFiles {
     fs::path directory,staged,target,recipePart,recipeRef;
     std::string hash;
-    bool published=false,committed=false;
+    bool committed=false;
     std::stop_token stop;
     ~MaterialFiles() {
         std::error_code ec;
-        if(published && !committed)fs::remove(target,ec);
         fs::remove_all(directory,ec);
     }
 };
@@ -104,10 +105,53 @@ std::shared_ptr<MaterialFiles> stage(const fs::path& parent) {
     throw std::runtime_error("cannot reserve material stage");
 }
 void paths(OpRequest& request,Store& store,const fs::path& target) {
-    const auto relative=fs::relative(target,media::projectFolder(store));
+    const auto relative=target.lexically_relative(media::projectFolder(store));
     Payload captured={{"rel_path",media::pathUtf8(relative)},{"abs_path_hint",nullptr},{"missing",0}};
     if(request.opType=="media.import")request.payload["row"].update(captured);
     else if(request.opType=="media.relink")request.payload["paths"]=std::move(captured);
+}
+// An Undo branch can retain the bytes after the pool id disappears. Give each
+// digest a stable destination independent of the id and the source basename.
+void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& request, bool derivative = false) {
+    const auto folder = media::projectFolder(store) / "audio";
+    if (fs::is_symlink(fs::symlink_status(folder)))
+        throw std::runtime_error("audio directory must not be a symlink");
+    fs::create_directories(folder);
+    const auto matches = [&](const fs::path& path) {
+        return fs::is_regular_file(fs::symlink_status(path)) &&
+               media::blake3FileNoBlock(path, files.stop).hex == files.hash;
+    };
+    if (request.opType != "media.import") {
+        // Keep a verified, already owned copy, including older id-based names.
+        const auto current = media::mediaRow(store.db(), id);
+        if (current.at("rel_path").is_string()) {
+            const auto relative = media::pathFromUtf8(current.at("rel_path").get<std::string>());
+            const auto path = media::projectFolder(store) / relative;
+            if (path.parent_path() == folder && matches(path)) {
+                files.target = path;
+                if (current.at("missing") == 0 && current.at("abs_path_hint").is_null()) {
+                    request = {};
+                    return;
+                }
+            }
+        }
+        request.opType = "media.relink";
+        request.payload = {{"id", id}, {"hash", files.hash}, {"paths", Payload::object()}};
+    }
+    if (files.target.empty()) {
+        auto ext = media::pathUtf8(files.staged.extension());
+        if (ext.size() > 12 || ext.find_first_not_of(".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
+            ext = ".bin";
+        for (char& letter : ext)
+            letter = static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+        const auto base = "import-" + files.hash;
+        files.target = folder / (base + ext);
+        // Preserve the ordinary import's no-clobber refusal. Only generated
+        // consolidations may choose a fresh location for a damaged derivative.
+        if (derivative && fs::exists(files.target) && !matches(files.target))
+            files.target = folder / (files.directory.filename().string() + "-consolidated.wav");
+    }
+    paths(request, store, files.target);
 }
 void snapshot(Store& store,const fs::path& target) {
     SQLite::Database output(media::pathUtf8(target),SQLite::OPEN_READWRITE|SQLite::OPEN_CREATE);
@@ -159,7 +203,11 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         while(identity.executeStep())if(identity.getColumn(1).getString()=="main")result.edit.sourceFile=identity.getColumn(2).getString();
         auto source=options.source.is_absolute()?options.source:media::projectFolder(store)/options.source;
         auto files=stage(media::projectFolder(store));files->stop=options.stop;result.files.push_back(files);
+        std::string originalHash;
         if(options.copyIn) {
+            const auto original = media::blake3File(source, options.stop);
+            if (!original) throw std::runtime_error("cannot read import source: " + media::pathUtf8(source));
+            originalHash = original.hex;
             files->staged=files->directory/source.filename();
             copyImport(source,files->staged,options.stop);source=files->staged;
         }
@@ -170,6 +218,8 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         const auto& info=*imported.audio;
         const auto capturedHash=(mediaRequest.opType=="media.import"?mediaRequest.payload.at("row").at("hash_blake3"):
             media::mediaRow(store.db(),imported.mediaId).at("hash_blake3")).get<std::string>();
+        if(options.copyIn && originalHash != capturedHash)
+            throw std::runtime_error("source changed while copying the sample");
         if(!index && options.shortSamplePolicy) index=options.shortSamplePolicy->library;
         const auto saved=index?loadSampleDefaults(store,*index,imported,mediaRequest):std::nullopt;
         std::optional<audio::AutoWarpResult> warped;
@@ -229,25 +279,7 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             firstUse = inserted;
             if (!firstUse) mediaRequest = {};
         }
-        if(options.copyIn && firstUse) {
-            const auto folder=media::projectFolder(store)/"audio";
-            if(fs::is_symlink(fs::symlink_status(folder)))throw std::runtime_error("audio directory must not be a symlink");
-            fs::create_directories(folder);
-            auto extension=options.source.extension().string();
-            if(extension.size()>12 || !std::all_of(extension.begin(),extension.end(),[](unsigned char c){return std::isalnum(c)!=0 || c=='.';}))extension=".bin";
-            const auto hash=media::blake3File(source);
-            if(!hash)throw std::runtime_error("cannot verify copied import");
-            files->hash=hash.hex;files->target=folder/("import-"+std::to_string(imported.mediaId)+"-"+hash.hex.substr(0,16)+extension);
-            // A damaged derivative may still belong to another undo branch.
-            // Keep it intact and give the replacement a fresh publication path.
-            if (exactMap && fs::exists(files->target) && media::blake3File(files->target,options.stop).hex!=files->hash)
-                files->target = folder/(files->directory.filename().string()+"-consolidated.wav");
-            if(imported.existing) {
-                mediaRequest.opType="media.relink";
-                mediaRequest.payload={{"id",imported.mediaId},{"hash",files->hash},{"paths",Payload::object()}};
-            }
-            paths(mediaRequest,store,files->target);
-        }
+        if(options.copyIn && firstUse) planCopy(store, *files, imported.mediaId, mediaRequest, exactMap != nullptr);
         if(!mediaRequest.opType.empty())result.edit.requests.push_back(std::move(mediaRequest));
         if(mediaOnly) {
             result.renderedMediaId=mediaId;
@@ -383,6 +415,19 @@ PreparedEdit prepareBatchReplacement(Store& store, std::span<const edit_plan::Cl
 }
 
 } // namespace
+std::shared_ptr<MaterialFiles> stageImportCopy(Store& store, std::int64_t id, OpRequest& request,
+                                                const fs::path& source, const std::string& hash) {
+    if (audio::onAudioThread) throw std::runtime_error("sample copies require a worker or owner thread");
+    auto files = stage(media::projectFolder(store));
+    files->staged = files->directory / source.filename();
+    copyImport(source, files->staged, {});
+    const auto copied = media::blake3FileNoBlock(files->staged);
+    if (!copied || copied.hex != hash)
+        throw std::runtime_error("sample changed while copying: " + media::pathUtf8(source));
+    files->hash = copied.hex;
+    planCopy(store, *files, id, request);
+    return files;
+}
 MaterialEdit prepareClipboardAudio(Store& store,const Payload& source,double referenceRate) {
     ImportOptions options;
     std::string error;
@@ -1325,20 +1370,35 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
     return result;
 }
 namespace {
-bool publishMaterialFile(MaterialFiles& files, std::string& error) {
+bool publishMaterialFile(MaterialFiles& files, media::detail::PublishedRollback& owned, std::string& error) {
     if (files.stop.stop_requested()) { error = "operation cancelled"; return false; }
     const auto hash = media::blake3File(files.staged, files.stop);
     if (!hash || hash.hex != files.hash) { error = "staged media changed after capture"; return false; }
     if (files.target.empty()) return true;
+    if (fs::is_symlink(fs::symlink_status(files.target.parent_path()))) {
+        error = "the media destination is a symbolic link";
+        return false;
+    }
+    if (fs::is_regular_file(fs::symlink_status(files.target)) &&
+        media::blake3FileNoBlock(files.target, files.stop).hex == files.hash)
+        return true;
     // publishFile moves its source. Retain the capture to allow a retry after
     // a publication failure or a deferred constraint rejecting SQL COMMIT.
-    const auto publication = files.directory / "publication.tmp";
+    const auto publication = files.directory / (files.staged.filename() == "publication.tmp" ? "publish.tmp" : "publication.tmp");
     std::error_code cleanup;
     fs::remove(publication, cleanup);
     fs::copy_file(files.staged, publication, fs::copy_options::none);
     const auto copied = media::blake3File(publication, files.stop);
     if (!copied || copied.hex != files.hash) { error = "material changed while staging publication"; return false; }
-    const auto published = media::publishFile(publication, files.target, {}, media::PublishPolicy::AtomicOnly);
+    media::PublishHooks hooks;
+    hooks.digest = files.hash;
+    hooks.stop = files.stop;
+    owned.files.push_back({files.target, {}, files.hash});
+    const auto published = media::publishFile(publication, files.target, hooks, media::PublishPolicy::AtomicOnly);
+    if (published.status == media::PublishStatus::published)
+        owned.files.back().identity = published.identity;
+    else
+        owned.files.pop_back();
     if (published.status == media::PublishStatus::exists) {
         // Undo retains owned media for redo. Reuse an identical regular file;
         // this commit must never remove pre-existing bytes on failure.
@@ -1354,11 +1414,37 @@ bool publishMaterialFile(MaterialFiles& files, std::string& error) {
             (published.status == media::PublishStatus::exists ? "file exists" : published.error);
         return false;
     }
-    files.published = true;
     return true;
 }
 } // namespace
+CommitResult commitWithImports(const std::vector<std::shared_ptr<MaterialFiles>>& files, CommitOptions options,
+                               const std::function<CommitResult(const CommitOptions&)>& commit) {
+    if (audio::onAudioThread) return {};
+    if (files.empty()) return commit(options);
+    media::detail::PublishedRollback owned;
+    const auto previous = options.beforeCommit;
+    options.beforeCommit = [&](SQLite::Database& db, std::int64_t transaction, std::string& error) {
+        if (previous && !previous(db, transaction, error)) return false;
+        for (const auto& file : files) {
+            if (file->committed) { error = "material edit was already committed"; return false; }
+            if (!publishMaterialFile(*file, owned, error)) return false;
+        }
+        return true;
+    };
+    auto result = commit(options);
+    if (result.ok) {
+        owned.committed = true;
+        for (const auto& file : files) {
+            file->committed = true;
+            if (!file->recipeRef.empty()) (void)media::replaceCacheFile(file->recipePart, file->recipeRef);
+        }
+    } else if (const auto warning = owned.rollback(); !warning.empty()) {
+        result.error += " " + warning;
+    }
+    return result;
+}
 CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
+    if (audio::onAudioThread) return {};
     auto prepared = material.edit;
     for (const auto& files : material.files) {
         CommitResult refused;
@@ -1390,28 +1476,9 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
         }
         return result;
     }
-    if (!material.files.empty()) {
-        const auto previous = prepared.options.beforeCommit;
-        prepared.options.beforeCommit = [files = material.files, previous](SQLite::Database& db,
-                                                std::int64_t transaction, std::string& error) {
-            if (previous && !previous(db, transaction, error)) return false;
-            return std::all_of(files.begin(), files.end(), [&](const auto& file) {
-                return publishMaterialFile(*file, error);
-            });
-        };
-    }
-    auto result = commitPrepared(store, prepared, actor);
-    for (const auto& files : material.files) {
-        if (result.ok) {
-            files->committed = true;
-            if (!files->recipeRef.empty()) (void)media::replaceCacheFile(files->recipePart,files->recipeRef);
-        }
-        else if (files->published && !files->committed) {
-            std::error_code error;
-            fs::remove(files->target, error);
-            if (!error) files->published = false;
-        }
-    }
-    return result;
+    return commitWithImports(material.files, prepared.options, [&](const CommitOptions& options) {
+        prepared.options = options;
+        return commitPrepared(store, prepared, actor);
+    });
 }
 } // namespace adi::clip_edit

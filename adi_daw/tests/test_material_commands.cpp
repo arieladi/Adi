@@ -425,6 +425,39 @@ void cropAudioBatch() {
               db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=8").getInt64() == 8,
           "SC-185: one Undo restores both clips in a batch crop");
 }
+void importOwnership() {
+    namespace fs = std::filesystem;
+    Project p, outside;
+    auto& store = *p.store;
+    auto options = p.options();
+    options.source = outside.options().source;
+    const auto alternate = outside.temporary.path() / "other.WAV";
+    fs::copy_file(options.source, alternate);
+    auto first = clip_edit::prepareImportAudio(store, options, 48000);
+    fs::remove(options.source);
+    check(clip_edit::commitMaterial(store, first).ok, "PD-17: a finished capture survives removal of the source");
+    const auto local = [&] {
+        return media::projectFolder(store) /
+            media::pathFromUtf8(store.db().execAndGet("SELECT rel_path FROM media_files").getString());
+    };
+    const auto original = local();
+    const auto copies = [&] {
+        return std::distance(fs::directory_iterator(original.parent_path()), fs::directory_iterator{});
+    };
+    options.source = alternate;
+    options.clipId = 12;
+    options.mediaId = 13;
+    auto second = clip_edit::prepareImportAudio(store, options, 48000);
+    check(clip_edit::commitMaterial(store, second).ok && local() == original && copies() == 1,
+          "PD-17: another name and extension spelling share the original copy");
+    check(History(store).undo().ok && History(store).undo().ok && fs::exists(original),
+          "PD-17: Undo keeps the redo file");
+    options.clipId = 14;
+    options.mediaId = 15;
+    auto fork = clip_edit::prepareImportAudio(store, options, 48000);
+    check(clip_edit::commitMaterial(store, fork).ok && local() == original && copies() == 1,
+          "PD-17: a new branch with a fresh media id reuses the same bytes");
+}
 void imports() {
     Project p;auto& db=p.store->db();auto options=p.options();
     auto prepared=clip_edit::prepareImportAudio(*p.store,options,48000);
@@ -1134,4 +1167,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
