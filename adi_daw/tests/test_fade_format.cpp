@@ -56,6 +56,14 @@ void check(bool ok, const std::string& what) {
 }
 void section(const std::string& name) { std::printf("[%s]\n", name.c_str()); }
 
+/// A 1.23 reader's gate names no fade marker. Since 1.30 every song also
+/// carries org.adidaw.clip-warp/settings at minimum reader 1030; that marker
+/// alone is all such a reader may be told.
+bool noFadeRefusal(const std::string& problem) {
+    return problem.empty() ||
+           problem == "Unsupported essential project extension org.adidaw.clip-warp/settings (minimum reader 1.30)";
+}
+
 constexpr std::int64_t kQuarter = 5765760;
 constexpr std::int64_t kTrack = 11;
 constexpr std::int64_t kClip = 21;
@@ -189,9 +197,9 @@ void exercise(const fs::path& file, const std::string& label, std::optional<int>
                   saved.song == authored.song && saved.tracks.size() == 1 && saved.tracks.at(kTrack) == authored.track,
               label + ": each edit reads back as written");
         check(saved.volumeMarkers == 1 && saved.shapeMarkers == 1 && store->essentialExtensionProblem().empty() &&
-                  store->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty(),
+                  noFadeRefusal(store->essentialExtensionProblem(kFadeSchemaUserVersion - 1)),
               label + ": the curve and the shape each write a marker that names no minimum reader; "
-                      "a 1.23 reader that has the tables finds nothing to refuse");
+                      "a 1.23 reader that has the tables finds no fade marker to refuse");
         check(store->close(), label + ": the file closes");
     }
 
@@ -234,8 +242,8 @@ void exercise(const fs::path& file, const std::string& label, std::optional<int>
         undo("the authored fade shape");
         now = stateOf(*store);
         check(now.shapes[0].empty() && now.shapes[1].empty() && now.shapeMarkers == 0 &&
-                  store->essentialExtensionProblem(kFadeSchemaUserVersion - 1).empty(),
-              label + ": Undo removes the shape; nothing is left that a 1.23 reader must refuse");
+                  noFadeRefusal(store->essentialExtensionProblem(kFadeSchemaUserVersion - 1)),
+              label + ": Undo removes the shape; no fade marker is left that a 1.23 reader must refuse");
         check(plainFade > 0 && fadeInTicks(*store) == plainFade,
               label + ": the plain fade under the shape keeps its length");
 

@@ -228,7 +228,11 @@ def rows(work: pathlib.Path):
               a_run(head, tree, drop=lc.HEAVY_LEGS))
     yield one("one heavy macOS leg is missing", full, a_run(head, tree, drop=lc.HEAVY_LEGS[1:]))
     yield one("a heavy macOS leg was skipped", full, a_run(head, tree, **{lc.HEAVY_LEGS[0]: "skipped"}))
-    yield one("a light leg was skipped", full, a_run(head, tree, **{lc.LIGHT_LEGS[3]: "skipped"}))
+    yield one("a light leg was skipped", full, a_run(head, tree, **{lc.LIGHT_LEGS[0]: "skipped"}))
+    # Windows is two legs since 26 December, each half of the suites: one half alone proves nothing.
+    win = [n for n in lc.LIGHT_LEGS if n.startswith("windows ")]
+    yield one("one half of the Windows suites was skipped", full, a_run(head, tree, **{win[1]: "skipped"}))
+    yield one("one half of the Windows suites is missing", full, a_run(head, tree, drop=win[:1]))
     yield one("a leg nobody listed here was skipped", full, a_run(head, tree, extra=[("a new leg", "skipped")]))
     yield one("a skipped leg whose name only begins like the Pd leg's", full,
               a_run(head, tree, extra=[(PD + " again", "skipped")]))

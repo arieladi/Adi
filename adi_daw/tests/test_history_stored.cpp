@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/applied_batches.hpp"
 #include "adi/check.hpp"
+#include "adi/clip_commands.hpp"
 #include "adi/digest.hpp"
+#include "adi/edit_rows.hpp"
 #include "adi/engine/param_ops.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
+#include "adi/history_compaction.hpp"
 #include "adi/history_content.hpp"
 #include "adi/history_roots.hpp"
 #include "adi/media/blake3.hpp"
@@ -73,6 +76,46 @@ UndoRetentionPolicy budget(std::int64_t n) {
 }
 std::int64_t rows(Store &store, const char *table) {
     return store.db().execAndGet("SELECT count(*) FROM " + std::string(table)).getInt64();
+}
+// A writer of `version` wrote no extension row whose reader is newer than it
+// (1.30's org.adidaw.clip-warp/settings among them). A state built in this
+// build's song still holds them, so a test that stands in for an older state
+// removes them.
+void dropLaterMarkers(Payload &state, int version) {
+    for (auto &table : state.at("tables")) {
+        if (table.at("name") != "extensions")
+            continue;
+        const auto names = table.at("columns").get<std::vector<std::string>>();
+        const auto at = std::find(names.begin(), names.end(), "min_reader");
+        require(at != names.end(), "extensions has a min_reader column");
+        const auto column = static_cast<std::size_t>(at - names.begin());
+        Payload kept = Payload::array();
+        for (const auto &row : table.at("rows"))
+            // A checkpoint cell is a tagged pair: ["int", value].
+            if (row[column].at(0) != "int" || row[column].at(1).get<std::int64_t>() <= version)
+                kept.push_back(row);
+        table["rows"] = std::move(kept);
+    }
+}
+// Installs `state` into the song as a stored state 1.28 saved: without the
+// tables and markers that came later. Every restore path ends here.
+void restoreAs28(Store &store, Payload state) {
+    state["schema_minor"] = 28;
+    const auto later = tablesAddedAfter(28);
+    Payload known = Payload::array();
+    for (const auto &table : state.at("tables"))
+        if (std::find(later.begin(), later.end(), table.at("name").get<std::string>()) == later.end())
+            known.push_back(table);
+    state["tables"] = std::move(known);
+    dropLaterMarkers(state, 1028);
+    SQLite::Transaction transaction(store.db());
+    history_detail::installCheckpoint(store, state, true);
+    transaction.commit();
+}
+std::int64_t warpMarkers(Store &store) {
+    return store.db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.clip-warp' "
+                                 "AND key='settings' AND criticality='essential' AND min_reader=1030")
+        .getInt64();
 }
 void savedPoints() {
     Project p;
@@ -723,6 +766,7 @@ void legacyCheckpoint() {
         if (std::find(later.begin(), later.end(), table.at("name").get<std::string>()) == later.end())
             known.push_back(table);
     state["tables"] = std::move(known);
+    dropLaterMarkers(state, 1020);
     const auto bytes = encodePayload(state);
     {
         SQLite::Transaction transaction(p.store->db());
@@ -761,11 +805,89 @@ void legacyCheckpoint() {
           "legacy checkpoint prefix converts to independent roots during the next cap");
     check(h.revertToSnapshot(snapshot.id, 2, prepared).ok && p.name() == "2" && !h.canUndo(),
           "legacy named base remains restorable after compaction passes it");
+    check(warpMarkers(*p.store) == 1 && !p.store->essentialExtensionProblem(1028).empty(),
+          "a 1.30 song restored to a 1.20 state keeps the clip-warp marker, so a 1.28 reader still refuses it");
     const auto hash = h.listSnapshots().front().storedStateHash;
     require(hash.has_value(), "legacy point converted");
     const auto normalized = history_detail::readCheckpointContent(p.store->db(), *hash);
     check(normalized.at("schema_minor") == kSchemaMinor && checkProject(*p.store).clean(),
           "restored legacy image is normalized and versioned for the current schema's semantics");
+}
+
+// Every path that restores a stored state (a named version, a stored root,
+// a kept Redo line, a replay base) ends in installCheckpoint. A state saved
+// by 1.28 has no clip-warp marker; the 1.30 song keeps it all the same.
+void olderStateKeepsWarpMarker() {
+    Project p;
+    p.name("before");
+    require(warpMarkers(*p.store) == 1, "a new 1.30 song carries the clip-warp marker");
+    auto state = history_detail::checkpointState(*p.store);
+    restoreAs28(*p.store, state);
+    check(p.name() == "before" && warpMarkers(*p.store) == 1 &&
+              !p.store->essentialExtensionProblem(1028).empty() && checkProject(*p.store).clean(),
+          "a 1.28 state restored into a 1.30 song leaves the clip-warp marker in place");
+}
+
+// The marker a restored older state gets back is written outside the op
+// log. It must not take an id that the edits around that state put a row
+// back under: here the Undo of a delete after a stored root is installed.
+void olderStateKeepsUndoIds() {
+    Project p;
+    auto &db = p.store->db();
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'midi','Keys');"
+            "INSERT INTO mixer_strip(track_id) VALUES(11);"
+            "INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) VALUES(21,11,'midi','A',0,960),"
+            "(22,11,'midi','B',960,960);"
+            "INSERT INTO extensions(ns,key,scope_kind,scope_id,mime,data) VALUES"
+            "('org.adidaw.clip-scale','last-local-scale','clip',21,'application/json',"
+            "CAST('{\"mask\":2741,\"root\":2,\"scale\":\"Major\"}' AS BLOB)),"
+            "('org.adidaw.clip-scale','last-local-scale','clip',22,'application/json',"
+            "CAST('{\"mask\":2741,\"root\":4,\"scale\":\"Major\"}' AS BLOB))");
+    const auto freed = db.execAndGet("SELECT id FROM extensions WHERE scope_id=22").getInt64();
+    check(freed == 2 && db.execAndGet("SELECT id FROM extensions WHERE scope_id=21").getInt64() == 1,
+          "the two remembered scales get ids 1 and 2, as in a 1.28 song: the marker leaves max(id)+1 alone");
+    p.commit("clip.delete", {{"id", 22}});
+    // The stored root of the song after the delete, as 1.28 saved it.
+    auto state = history_detail::checkpointState(*p.store);
+    restoreAs28(*p.store, state);
+    check(warpMarkers(*p.store) == 1 &&
+              db.execAndGet("SELECT count(*) FROM extensions WHERE id=" + std::to_string(freed)).getInt() == 0,
+          "the restored 1.28 state gets its marker back, and not under the id the delete freed");
+    History history(*p.store);
+    const auto undone = history.undo();
+    check(undone.ok && rows(*p.store, "clips") == 2 &&
+              db.execAndGet("SELECT scope_id FROM extensions WHERE id=" + std::to_string(freed)).getInt64() == 22,
+          "Undo of the delete puts clip B and its remembered scale back under their ids: " + undone.error);
+    check(warpMarkers(*p.store) == 1 && checkProject(*p.store).clean(), "the marker stays and the song checks clean");
+}
+
+// Redo of an edit recorded before the restore names the extension id the
+// edit before it got from SQLite (max(id)+1). The marker the restore puts
+// back must not change that id. Here a 1.28 song with no extension row sets
+// the loop (id 1) and inserts silence (naming id 1); both are undone, the
+// 1.28 state is restored into the 1.30 song, and both are redone.
+void olderStateKeepsRedoIds() {
+    Project p;
+    auto &db = p.store->db();
+    db.exec("DELETE FROM extensions"); // a 1.28 song holds no clip-warp marker
+    p.commit("arranger.setLoopRange", {{"start", 0}, {"end", 7680}});
+    require(db.execAndGet("SELECT id FROM extensions").getInt64() == 1, "the loop row gets id 1, as in 1.28");
+    const auto silence = clip_edit::prepareInsertSilence(*p.store, 0, 1920, 48000);
+    require(silence.ok && clip_edit::commitPrepared(*p.store, silence).ok, "Insert Silence moves the loop");
+    History history(*p.store);
+    require(history.undo().ok && history.undo().ok && rows(*p.store, "extensions") == 0,
+            "both edits are undone, and the song has no extension row");
+    restoreAs28(*p.store, history_detail::checkpointState(*p.store));
+    check(warpMarkers(*p.store) == 1, "the restored 1.28 state gets its marker back");
+    const auto loop = history.redo();
+    check(loop.ok && arranger_loop::loopRow(db) && arranger_loop::loopRow(db)->at("id") == 1,
+          "Redo sets the loop again under id 1: " + loop.error);
+    const auto again = history.redo();
+    const auto moved = arranger_loop::loopRow(db);
+    const auto region = moved ? arranger_loop::parseLoopData(*moved) : std::nullopt;
+    check(again.ok && region && region->at("start") == 1920,
+          "Redo of the Insert Silence finds the loop row it names: " + again.error);
+    check(warpMarkers(*p.store) == 1 && checkProject(*p.store).clean(), "the marker stays and the song checks clean");
 }
 
 void corruptionRollback() {
@@ -1419,6 +1541,9 @@ int main(int argc, char **argv) {
         archivedMedia();
         incompleteAnchor();
         legacyCheckpoint();
+        olderStateKeepsWarpMarker();
+        olderStateKeepsUndoIds();
+        olderStateKeepsRedoIds();
         corruptionRollback();
     } catch (const std::exception &error) {
         check(false, std::string("exception: ") + error.what());
