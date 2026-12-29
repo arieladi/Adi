@@ -746,6 +746,7 @@ CHECKS, PD, RECORD = {"research-assets", "validators"}, {"pd-double"}, {"already
 
 # What is known when a run starts, the jobs it skips, and words of its gate. None: no gate at all.
 KINDS = (
+    ("a closed pull request", {**PR, "github.event.action": "closed", **CODE}, None, ""),
     ("a draft", {**PR, "github.event.pull_request.draft": True}, None, ""),
     ("an ordinary push to a pull request", {**PR, **CODE}, PD | RECORD, "nor the Pd leg at 64 bits"),
     ("a pull request's full run", {**PR, **LABEL, **CODE}, RECORD, "the Pd leg at 64 bits included"),
@@ -818,7 +819,7 @@ def played_kinds(jobs: dict, blocks: dict[str, str]) -> list[str]:
         facts = {"github.repository": "a/adi", **known}
         starts = [bool(expression(asks[j], facts)) for j in ("plan", "gate")]
         if starts != [skipped is not None] * 2:
-            wrong.append(f"{kind}: the first job and the gate must both run, or on a draft neither")
+            wrong.append(f"{kind}: the first job and the gate must both run, or on a draft or closure neither")
         if skipped is None or not starts[0]:
             continue
         said = inline_python(decide, answers(r" {10}([A-Z]+)", decide, facts))[1]
@@ -1135,6 +1136,18 @@ def main() -> int:
     for other in ("github.repository == 'a/b'", "github.sha", "github.token", "toJSON(github.actor)"):
         if event_asked(f"jobs:\n  plan:\n  build:\n    steps:\n      - if: {other}\n"):
             problems.append(f"check [9] takes {other!r} for a question about the event")
+    for name in ("ci", "ui", "driver-build", "console-plugin", "midi-helper"):
+        workflow = (WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8")
+        header, _, jobs_text = workflow.partition("\njobs:\n")
+        trigger = header.partition("\n  pull_request:\n")[2]
+        if not re.search(r"^    types: .*\bclosed\b", trigger, re.M):
+            problems.append(f"{name}: no closure event to stop a running pull request")
+        if ("format('refs/pull/{0}/merge', github.event.number)" not in header
+                or "cancel-in-progress: " not in header):
+            problems.append(f"{name}: a merge must cancel the pull request without touching main")
+        first = re.search(r"^    if: (.+)$", jobs_text, re.M)
+        if not first or expression(first[1], {**PR, "github.event.action": "closed"}):
+            problems.append(f"{name}: the first job must stay off on closure")
     for wf in STANDING:
         for number, line in event_asked(wf.read_text(encoding="utf-8")):
             problems.append(f"{wf.name}:{number}: {line!r} asks which event started the run -- a "

@@ -79,9 +79,9 @@ on:
       - '.github/scripts/already_proven.py'
       - '.github/scripts/test_already_proven.py'
   pull_request:
-    # GitHub's default three, plus ready_for_review: a draft runs nothing, so
-    # the moment it is marked ready is the moment it has to be built.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # A close acquires the same concurrency group, with no work to run.
+    # Marking a draft ready starts the checks as usual.
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     paths:
       - 'adi_daw/**'
       # the lanes' logs and notes change nothing a leg builds or checks, except the
@@ -113,7 +113,7 @@ permissions:
 # then the newest, and the waiting ones between are replaced -- the newest
 # contains every merge before it, so nothing goes unbuilt.
 concurrency:
-  group: adi_daw-${{ github.ref }}
+  group: adi_daw-${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # bash on every runner, windows-latest included, so a `run:` block means the same
@@ -173,7 +173,7 @@ jobs:
     name: 'which legs run'
     runs-on: ubuntu-latest
     timeout-minutes: 15   # the longest took 0.7
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && github.event.action != 'closed' }}
     # already_proven.py reads the runs of a commit and their notices.
     permissions:
       contents: read
@@ -1890,7 +1890,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10   # the longest took 0.1
     needs: [plan, research-assets, validators, build, abi-ilp32, abi-big-endian, strict, provenance, fuzz, asan-new-forms, sanitizers, juce, pd-double, already-proven]
-    if: ${{ always() && !github.event.pull_request.draft }}
+    if: ${{ always() && !github.event.pull_request.draft && github.event.action != 'closed' }}
     steps:
       - name: Every job passed, or was skipped on purpose
         env:
