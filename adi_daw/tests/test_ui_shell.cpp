@@ -12041,7 +12041,7 @@ void checkPanelClipboard(AppCommands &commands, AdiRootComponent &root, UiPeerRo
     for (const auto id : {AppCommands::Cut, AppCommands::Copy, AppCommands::Paste, AppCommands::Duplicate}) {
         juce::ApplicationCommandInfo info(id);
         commands.getCommandInfo(id, info);
-        const auto label = "SC-681: " + info.shortName.toStdString() + " in " + where;
+        const auto label = "SC-681/682: " + info.shortName.toStdString() + " in " + where;
         const bool disabled = (info.flags & juce::ApplicationCommandInfo::isDisabled) != 0;
         check(disabled, (label + " is disabled in Edit").c_str());
         if (!disabled) // A live Cut would remove the fixture for the other commands.
@@ -12401,6 +12401,9 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         return kept;
     };
     check(panel.audio() && sample.isShowing(), "SC-682: the audio clip is open in the Sample Editor");
+    root.arrangement.canvas.grabKeyboardFocus();
+    check(root.command(AppCommands::Copy) && !commands.clipClipboard().empty(),
+          "SC-682: a copied audio clip is available for Paste");
     clickThroughPeer(peer, sample, sample.waveArea().getCentre());
     root.frame();
     const auto deleteMenuActive = [&] {
@@ -12421,6 +12424,7 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         return kept;
     };
     check(sample.hasKeyboardFocus(true) && clipKept(), "SC-682: a click on the waveform gives it the keyboard");
+    checkPanelClipboard(commands, root, peer, "the waveform with no Warp marker chosen");
     check(press(), "SC-682: Delete with no Warp marker chosen leaves the open clip");
     check(!deleteMenuActive() && menuDelete(),
           "SC-682: Edit > Delete from the menu with no Warp marker chosen is disabled and leaves the open clip");
@@ -12452,6 +12456,7 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
         sample.mouseUp(eventAt(added[1].tick));
         root.frame();
         sample.grabKeyboardFocus();
+        checkPanelClipboard(commands, root, peer, "the waveform with a Warp marker chosen");
         const auto head = OpJournal(document->store()).headSeq();
         peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
         root.frame();
@@ -12493,6 +12498,7 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
             return clip_mod::read(document->store().db(), id)[id][clip_mod::Gain].points.size();
         };
         check(envelopes.hasKeyboardFocus(true) && points() == 1, "SC-682: a click draws a breakpoint");
+        checkPanelClipboard(commands, root, peer, "an audio envelope with a breakpoint chosen");
         // SC-698: the drawn breakpoint stays chosen, so Delete removes it and only it.
         peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::deleteKey));
         root.frame();
@@ -12538,6 +12544,9 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
               "SC-682: Edit > Delete from the menu in Audio Envelope Editor removes only the chosen breakpoint");
         check(!deleteMenuActive() && menuDelete(),
               "SC-682: Edit > Delete from the menu with no envelope breakpoint chosen is disabled and leaves the open clip");
+        checkPanelClipboard(commands, root, peer, "an audio envelope with no breakpoint chosen");
+        check(press(juce::KeyPress('x', juce::ModifierKeys::commandModifier, 0)),
+              "SC-682: Cut in an audio envelope leaves the open clip");
     }
     panel.showEnvelopes(false);
     settings.set("record.shortSampleMode", previousMode, {}, error);
