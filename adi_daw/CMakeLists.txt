@@ -2475,7 +2475,9 @@ add_test(NAME adi_library_tests COMMAND adi_library_tests)
 # RUN_SERIAL: the index worker lowers its own priority, which on Windows is
 # THREAD_MODE_BACKGROUND_BEGIN (CPU, I/O and memory). Beside 16 busy suites it
 # took 137 s instead of 2 s and passed, so a parallel ctest timed it out.
-set_tests_properties(adi_library_tests PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+# Keep a hang guard above the observed background-I/O delay. Hash start and
+# cancellation are signalled by the worker, independent of this outer cap.
+set_tests_properties(adi_library_tests PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 
 # ADR-0226's fixed-rate worker. Only the selected upstream sources build.
 include(cmake/warp_tracker.cmake)

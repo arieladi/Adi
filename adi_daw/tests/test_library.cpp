@@ -5,12 +5,13 @@
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <nlohmann/json.hpp>
-#include <thread>
+#include <stdexcept>
+#include <stop_token>
 #include <tuple>
 namespace {
 using namespace adi;
@@ -149,16 +150,25 @@ void cancellation() {
     {
         Fixture idle(true);
         for (unsigned n=0;n<20;++n) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            idle.index->waitIdle();
             idle.index->cancel(); idle.index->start();
         }
         idle.index->cancel();
         check(idle.index->stats().hashed==0,"idle worker cancellation and restart complete");
     }
-    std::atomic<bool> entered=false;
-    Fixture f(true,[&](const fs::path& path,std::stop_token stop){entered=true;while(!stop.stop_requested())std::this_thread::sleep_for(std::chrono::milliseconds(1));return media::blake3File(path,stop);});
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    Fixture f(true, [&](const fs::path& path, std::stop_token stop) {
+        std::promise<void> cancelled;
+        auto stopped = cancelled.get_future();
+        std::stop_callback wake(stop, [&] { cancelled.set_value(); });
+        entered.set_value();
+        stopped.wait();
+        return media::blake3File(path, stop);
+    });
     write(f.root/"big",std::string(1024,'x'));check(f.scan().ok,"cancellation setup");
-    while(!entered.load())std::this_thread::yield();
+    if (started.wait_for(std::chrono::seconds(90)) != std::future_status::ready)
+        throw std::runtime_error("timed out waiting for the library worker to enter the hash callback");
     check(!f.index->entries().empty() && f.index->entries().front().hash.empty(),
           "browse remains available while hash runs");
     f.index->cancel();
