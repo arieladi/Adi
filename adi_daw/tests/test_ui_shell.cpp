@@ -30787,6 +30787,51 @@ void undoHistoryReopenedProject(AppCommands &commands, const std::filesystem::pa
     check(openRowIsCurrent() && tracksMatch(true, false),
           "SC-155: Open Project still recovers both saved renames from the original project");
 }
+void adjacentTempoMarks(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "tempo-marks.adi", true, {}, error);
+    check(document != nullptr, "SC-74: open a project for nearby tempo changes");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "tempo-marks");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &ruler = root.arrangement.ruler;
+    auto &lanes = root.arrangement.geometry;
+    lanes.scale = 32.;
+    lanes.left = 0.;
+    constexpr auto first = 4 * textproj::kPPQ, second = first + textproj::kPPQ / 16;
+    check(root.setTempoChange(first, "90") && root.setTempoChange(second, "105"), "SC-74: add two changes");
+    root.frame();
+    const auto bpms = [&](double a, double b) {
+        const auto *map = root.reader().tempo();
+        return map->events.size() == 3 && map->bpmAt(first) == a && map->bpmAt(second) == b;
+    };
+    check(bpms(90., 105.) && lanes.x(second) - lanes.x(first) == 2., "SC-74: separate ruler marks two pixels apart");
+    ruler.onTempoMenu = [&](const juce::PopupMenu &menu) {
+        check(menuLine(menu) == "Edit Tempo Change", "SC-74: the ruler offers to edit an existing change");
+        juce::PopupMenu::MenuItemIterator item(menu);
+        if (item.next()) item.getItem().action();
+    };
+    const auto edit = [&](float x, const char *expected, double a, double b) {
+        ruler.mouseDown(pressAt(ruler, {x, static_cast<float>(ruler.getHeight() - 6)}, juce::ModifierKeys::rightButtonModifier));
+        check(ruler.tempoEditor.isVisible() && ruler.tempoEditor.getText() == expected,
+              "SC-74: open the closest visible mark's tempo");
+        ruler.tempoEditor.setText("111", false);
+        ruler.tempoEditor.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        root.frame();
+        check(!ruler.tempoEditor.isVisible() && bpms(a, b), "SC-74: only the targeted tempo changes");
+        check(root.command(AppCommands::Undo), "SC-74: undo the ruler edit");
+        root.frame();
+        check(bpms(90., 105.), "SC-74: one undo restores both tempos");
+    };
+    edit(static_cast<float>(lanes.x(first)), "90.00", 111., 105.);
+    edit(static_cast<float>(lanes.x(second)), "105.00", 90., 111.);
+    lanes.left = 4. + 1. / lanes.scale;
+    root.arrangement.changed();
+    check(lanes.x(first) == -1. && lanes.x(second) == 1., "SC-74: the first mark is now outside the ruler");
+    edit(0.f, "105.00", 90., 111.);
+}
 void insertMarkerRevealsPosition(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "insert-marker-view.adi", true, {}, error);
@@ -58696,6 +58741,11 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--tempo-marks-only") {
+        adjacentTempoMarks(commands, temp.path());
+        std::printf("%d checks, %d failures (tempo ruler marks)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-edge-only") {
         browserEdgeResize(commands, temp.path());
         std::printf("%d checks, %d failures (Browser edge)\n", checks, failures);
@@ -63710,6 +63760,7 @@ int main(int argc, char **argv) {
     trace("returnInGroup", [&] { returnInGroup(commands, temp.path()); });
     trace("loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
     trace("arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
+    trace("adjacentTempoMarks", [&] { adjacentTempoMarks(commands, temp.path()); });
     trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
     trace("clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
     trace("playFromSelection", [&] { playFromSelection(commands, temp.path()); });
