@@ -2971,3 +2971,7 @@ CLAIMED PD-17, core-3, 2026-12-29
 ## Note Editor ruler cancellation · l-builder-d · 29 December 2026
 
 CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to the Note Editor drag release after landing 36 on codex/waveform-cancel. Only the loop and marker handles on the Note Editor ruler in `clipViewTime`. Escape clears the selection but leaves the preview and held drag active. Check Escape and Undo through further movement and release. Plan about 30 test and 24 source lines.
+
+## Save Default Clip with audio envelopes · checker · 29 December 2026
+
+CLAIMED SC-217, checker, 2026-12-29 · Save Default Clip follow-up on landing 36, `envelopeDefaults`. The staged audio envelopes go into the clip image but the Library default has nowhere to keep them. Test a clear refusal and preservation of the last saved settings on a later drop. Plan about 32 test and 3 product lines. No format change.
