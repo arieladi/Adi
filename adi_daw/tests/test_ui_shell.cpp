@@ -27934,6 +27934,16 @@ void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, c
     const auto selection = geo.selection;
     canvas.mouseDown(pressAt(canvas, title));
     canvas.mouseDrag(dragAt(canvas, title, drop));
+    canvas.mouseUp(dragAt(canvas, title, title));
+    check(geo.selection == selection && submitter.nextUndo()->txnId == before,
+          "SC-181: a return on release keeps the original range without an edit");
+    if (submitter.nextUndo()->txnId != before) {
+        check(root.command(AppCommands::Undo), "restore the range after an unexpected move");
+        root.frame();
+        selectRange();
+    }
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseDrag(dragAt(canvas, title, drop));
     canvas.mouseDrag(dragAt(canvas, title, title));
     canvas.mouseUp(dragAt(canvas, title, title));
     check(geo.selection == selection && submitter.nextUndo()->txnId == before,
@@ -27981,8 +27991,10 @@ void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, c
     check(submitter.nextUndo()->txnId == beforeMove && geo.selection.clip == 0 && geo.selection.toTrack == 3 &&
               brace() == selectedBrace,
           "dragging a title inside the range keeps the three-track selection and previews without an edit");
+    canvas.mouseDrag(dragAt(canvas, title, {x(4 * bar) + 6.f, title.y}));
     canvas.mouseUp(dragAt(canvas, title, drop));
     root.frame();
+    check(geo.selection.start == 5 * bar, "SC-181: the selected material lands at release beyond the last preview");
 
     using Span = std::pair<std::int64_t, std::int64_t>;
     const auto spans = [&](std::int64_t track) {

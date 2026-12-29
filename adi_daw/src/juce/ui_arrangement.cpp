@@ -10995,7 +10995,7 @@ void ArrangementCanvas::updateLaneDrag(const juce::MouseEvent &e, bool scroll) {
     }
     if (rangeDrag_) {
         if (!rangeDrag_->cancelled && draggingTimeRange_) {
-            const bool scrolled = view.edgeScroll(e.x, e.y, true, false);
+            const bool scrolled = scroll && view.edgeScroll(e.x, e.y, true, false);
             const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.x) - grabTicks_);
             const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
             rangeDrag_->to = !view.snaps(e.mods) ? raw : (raw - down <= up - raw ? down : up);
@@ -11136,7 +11136,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     // The release can arrive beyond the last preview. Use the current view without scrolling again.
-    if (std::exchange(lanePress_, false) && !rangeDrag_ && moving_ == 0 &&
+    if (std::exchange(lanePress_, false) && moving_ == 0 &&
         !contextMenuPress_ && !e.mods.isPopupMenu() && e.position != last)
         updateLaneDrag(e, false);
     if (curveBoxDrag_)
