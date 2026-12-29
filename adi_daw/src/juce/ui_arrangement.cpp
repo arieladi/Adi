@@ -11179,10 +11179,15 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         repaint();
         return;
     }
+    // A fast move may cross the drag threshold only on mouse-up.
+    if (pointDrag_ && pressMoved(e) && beginSingleAutomationDrag(*pointDrag_, e))
+        pointDrag_.reset();
     if (automationDrag_) {
         const bool dragged = pressMoved(e);
-        if (dragged)
+        if (dragged) {
             updateAutomationDrag(e);
+            clearAutomationValueReadout();
+        }
         auto drag = std::move(*automationDrag_);
         automationDrag_.reset();
         if (drag.movesSelection) {
@@ -12198,6 +12203,14 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         repaint();
         return true;
     }
+    if (pointDrag_ && code == juce::KeyPress::escapeKey) {
+        pointDrag_.reset();
+        chosenPoint_.reset();
+        contextMenuPress_ = true; // consume the cancelled press through mouse-up
+        clearAutomationValueReadout();
+        repaint();
+        return true;
+    }
     if (automationDrag_ && code == juce::KeyPress::escapeKey) {
         automationDrag_->cancelled = true;
         repaint();
@@ -12295,9 +12308,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
     }
     if (k == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(false);
-    if (k == juce::KeyPress::escapeKey && (moving_ != 0 || resizing_ != 0 || pointDrag_ || panning)) {
+    if (k == juce::KeyPress::escapeKey && (moving_ != 0 || resizing_ != 0 || panning)) {
         moving_ = resizing_ = 0;
-        pointDrag_.reset();
         panning = false;
         movingToNewTrack_ = false;
         contextMenuPress_ = true; // consume the cancelled drag through mouse-up

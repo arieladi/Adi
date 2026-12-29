@@ -48501,11 +48501,11 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
             canvas.mouseUp(dragAt(canvas, press, release, left));
             root.frame();
             check(canvas.automationValueReadout().isEmpty(), "SC-547: release clears the tempo drag readout");
-            if (cancel)
-                return id && pointAt(beat) == id && OpJournal(document->store()).headSeq() == before;
+            const bool changed = OpJournal(document->store()).headSeq() != before;
             const bool moved = id && !pointAt(beat) && pointAt(2 * beat) == id &&
                                root.current()->tempo->bpmAt(2 * beat) == 100.;
-            if (OpJournal(document->store()).headSeq() != before && !undoTempo()) return false;
+            if (changed && !undoTempo()) return false;
+            if (cancel) return id && pointAt(beat) == id && !changed;
             root.frame();
             return moved && pointAt(beat) == id && root.current()->tempo->bpmAt(2 * beat) == 130.;
         }
