@@ -2658,3 +2658,6 @@ CLAIMED SC-563, recorder, 2026-12-29 · follow-up with SC-565, test arrangementM
 ## Warp Marker release · l-builder-d · 29 December 2026
 
 CLAIMED SC-202, l-builder-d, 2026-12-29 · Follow-up to `clipWarpSwitch` on the waveform branch. Keep the source frame and both anchors when a marker moves past its last preview, returns to its press, or moves only at release. Plan about +22 test lines and 2 source lines.
+
+## A release after removing a pre-take key in recovery · Codex Pro recorder · 29 December 2026
+CLAIMED SC-680, recorder, 2026-12-29 · follow-up to SC-563 on the same branch. Test midiCrashRecovery with a late release that removes an earlier note. The next key still needs its recorded duration and release velocity on recovery. Planned +35 / -3.
