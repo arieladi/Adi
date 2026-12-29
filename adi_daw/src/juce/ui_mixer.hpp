@@ -387,7 +387,7 @@ class MixerStrip final : public juce::Component,
     struct TitleDrag {
         std::int64_t source;
         std::uint64_t generation;
-        int startX;
+        juce::Point<int> last;
         bool movingReturn;
         bool selectOnRelease;
         bool moving = false;

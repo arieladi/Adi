@@ -6077,6 +6077,7 @@ void TrackHeaderList::mouseDrag(const juce::MouseEvent &e) {
         // At the lanes' top or foot they scroll, and the line follows; the returns stand still.
         if (!movingReturn_ && view.edgeScroll(0, e.y, false))
             view.frame(true);
+        dropY_ = e.y;
         drop_ = movingReturn_ ? returnDropAt(e.y) : dropAt(e.y);
         repaint();
     }
@@ -6088,6 +6089,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
         (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     const auto dragged = moveId_;
+    const bool keepPreview = moving_ && e.y == dropY_;
     const bool moved = moving_ || (dragged != 0 && movedPastSlop(e));
     resizeId = moveId_ = 0;
     resizeLane_ = false;
@@ -6104,7 +6106,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
         auto &browser = view.root.browser;
         if (browser.saveLibraryItemAt(browser.getLocalPoint(this, e.getPosition()), dragged))
             return;
-        view.root.moveTracks(dragged, (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
+        view.root.moveTracks(dragged, keepPreview ? drop_.to : (movingReturn_ ? returnDropAt(e.y) : dropAt(e.y)).to);
     }
 }
 void TrackHeaderList::focusLost(FocusChangeType) {

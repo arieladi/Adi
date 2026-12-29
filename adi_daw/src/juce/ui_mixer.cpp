@@ -2247,6 +2247,7 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
             if (!drag.moving)
                 focusIfShowing(panel_);
             drag.moving = true;
+            drag.last = at;
             if (panel_.getLocalBounds().contains(at))
                 panel_.previewTrackDrop(panel_.trackDropAt(at.x, drag.movingReturn));
             else
@@ -2264,12 +2265,16 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
 }
 void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     if (const auto drag = std::exchange(titleDrag_, std::nullopt)) {
+        const auto preview = panel_.trackDrop_;
         panel_.previewTrackDrop(std::nullopt);
         if (drag->generation != panel_.root.committedGeneration())
             return;
         if (drag->moving || movedPastSlop(e)) {
             const auto at = e.getEventRelativeTo(&panel_).getPosition();
-            if (panel_.getLocalBounds().contains(at))
+            if (drag->moving && drag->last == at) {
+                if (preview)
+                    panel_.root.moveTracks(drag->source, preview->target);
+            } else if (panel_.getLocalBounds().contains(at))
                 panel_.root.moveTracks(drag->source, panel_.trackDropAt(at.x, drag->movingReturn).target);
         } else if (drag->selectOnRelease) {
             selectTitle(drag->source);
@@ -2397,7 +2402,7 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
             // The pool can rebind this strip as the Mixer scrolls. Keep the pressed track's ID.
             const bool deferSelection = geometry.inSelection(reader, track_) &&
                                         geometry.selectedTracks(reader).size() > 1;
-            titleDrag_ = TitleDrag{track_, panel_.root.committedGeneration(), e.getEventRelativeTo(&panel_).x,
+            titleDrag_ = TitleDrag{track_, panel_.root.committedGeneration(), e.getEventRelativeTo(&panel_).getPosition(),
                                    kind_ == "return", deferSelection};
             if (deferSelection) {
                 panel_.root.arrangement.changed();

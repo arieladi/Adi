@@ -2494,6 +2494,19 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         if (order() != tree)
             undo();
         check(order() == tree, "SC-263: one Undo restores the quick header drop");
+        const auto stillTarget = at(10, 6);
+        headers.mouseDown(pressAt(headers, quickTitle));
+        headers.mouseDrag(dragAt(headers, quickTitle, stillTarget));
+        const auto previewDrop = headers.drop();
+        const int priorScroll = lanes.scrollY;
+        lanes.scrollY += 40;
+        headers.mouseUp(dragAt(headers, quickTitle, stillTarget));
+        lanes.scrollY = priorScroll;
+        root.frame();
+        check(previewDrop && previewDrop->to.before == 10 && order() == bassFirst,
+              "SC-263: scrolling the lanes under a stationary drop keeps the previewed target");
+        if (order() != tree)
+            undo();
         shown = drag(17, at(10, 30), {}, "adi-track-move");
         check(shown && shown->to.parent == 10 && shown->to.before == 11 && shown->depth == 1 && lineShown &&
                   order() == std::vector<std::pair<std::int64_t, std::uint32_t>>{{10, 0}, {17, 1}, {11, 1}, {12, 1}, {13, 0},
@@ -5411,6 +5424,22 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                 root.frame();
             }
             check(laneOrder(root) == beforeDrag, "SC-263: one Undo restores both channels after a quick drop");
+            selection.track = 3;
+            selection.toTrack = 0;
+            selection.picked = {4};
+            four->mouseDown(pressAt(*four, grab, left));
+            four->mouseDrag(dragAt(*four, grab, drop, left));
+            const auto previousHidden = root.arrangement.geometry.hidden;
+            root.arrangement.geometry.hidden = {2};
+            four->mouseUp(dragAt(*four, grab, drop));
+            root.arrangement.geometry.hidden = previousHidden;
+            root.frame();
+            check(laneOrder(root) == reordered,
+                  "SC-263: a change of visible columns under the pointer preserves the previewed mixer drop");
+            if (laneOrder(root) != beforeDrag) {
+                check(root.command(AppCommands::Undo), "SC-263: undo the stationary title drop");
+                root.frame();
+            }
             selection.track = 3;
             selection.toTrack = 0;
             selection.picked = {4};

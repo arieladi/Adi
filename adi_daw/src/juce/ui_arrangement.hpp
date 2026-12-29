@@ -282,6 +282,7 @@ class TrackHeaderList final : public juce::Component,
     // The automation choosers' Show Automated Parameters Only: they list only what has automation.
     bool showAutomatedOnly_ = false;
     Drop drop_;
+    int dropY_ = 0;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
 // canvas paints every clip itself; JUCE gathers accessibility children only from
