@@ -5523,8 +5523,11 @@ juce::String AdiRootComponent::selectionText() const {
         return juce::String(ms / 60000) + ":" + juce::String(ms / 1000 % 60).paddedLeft('0', 2) + ":" +
                juce::String(ms % 1000).paddedLeft('0', 3);
     };
-    if (s.start != s.end) {
-        const auto a = std::min(s.start, s.end), b = std::max(s.start, s.end);
+    const auto &take = arrangement.takeSelection;
+    const auto start = take ? take->start : s.start;
+    const auto end = take ? take->end : s.end;
+    if (start != end) {
+        const auto a = std::min(start, end), b = std::max(start, end);
         const auto length = barSpan(a, b - a, meters);
         return "Time Selection   Start: " + where(a) + "   End: " + where(b) + "   Length: " +
                juce::String(length.bar) + "." + juce::String(length.beat) + "." +

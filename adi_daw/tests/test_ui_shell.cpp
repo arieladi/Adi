@@ -28481,6 +28481,17 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     }
     arrangement.toggleFold(2);
     geo.selection.track = 1;
+    {
+        const auto height = geo.lanesHeight;
+        geo.lanesHeight = geo.stackHeightFor(1) + 8;
+        check(root.keyPressed(show) &&
+                  geo.rowTop(root.reader(), 1) + geo.stackHeightFor(1) + ArrangementGeometry::takeLaneHeight <=
+                      geo.footTop(root.reader()),
+              "SC-253: Show Take Lanes brings at least the first pass above the pinned tracks");
+        root.keyPressed(show);
+        geo.lanesHeight = height;
+        geo.scrollY = 0;
+    }
     check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
               rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
@@ -28556,6 +28567,43 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
           "SC-253: Undo the Insert button without removing earlier takes");
 
     click(headers, 7, firstLaneY);
+    {
+        // Compare the two narrow controls with the full words fitted in the same font on this system.
+        const int width = headers.getWidth();
+        headers.setSize(84, headers.getHeight());
+        juce::Image actual(juce::Image::RGB, headers.getWidth(), headers.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(actual);
+            headers.paintEntireComponent(g, true);
+        }
+        const auto fitted = [&](juce::Rectangle<int> area, const juce::String &text, bool strong) {
+            auto expected = actual.createCopy();
+            juce::Graphics g(expected);
+            g.setColour(strong ? look::panel : arrangement.colourFor(0));
+            g.fillRect(area);
+            if (strong) {
+                controls::button(g, area.toFloat(), controls::ButtonState::Rest);
+                area = area.reduced(2, 0);
+            }
+            g.setColour(strong ? controls::labelColour(controls::ButtonState::Rest) : look::ink);
+            g.setFont(look::font(look::fontSmall, strong));
+            g.drawFittedText(text, area, strong ? juce::Justification::centred : juce::Justification::centredRight, 1);
+            for (int y = area.getY() + 1; y < area.getBottom() - 1; ++y)
+                for (int x = area.getX(); x < area.getRight(); ++x)
+                    if (actual.getPixelAt(x, y) != expected.getPixelAt(x, y))
+                        return false;
+            return true;
+        };
+        const int left = headers.nameLeft(0);
+        auto area = juce::Rectangle<int>{left + 7, firstLaneY - 5, headers.getWidth() - left - 12,
+                                         ArrangementGeometry::takeLaneHeight - 2};
+        check(fitted(area.removeFromRight(area.getWidth() / 2), "Auditioning", false),
+              "SC-253: the active take header shows Auditioning in full");
+        const auto add = headers.takeLaneInsertBox(0, insertY - ArrangementGeometry::takeLaneFooterHeight / 2);
+        check(fitted(add, "+ Insert Take Lane", true),
+              "SC-253: Insert Take Lane keeps the whole caption on a narrow header");
+        headers.setSize(width, headers.getHeight());
+    }
     click(headers, 7, secondLaneY);
     check(auditions == std::vector<std::pair<std::int64_t, std::int64_t>>{{1, 31}, {1, 32}} &&
               !arrangement.takeAuditioned(1, 31) && arrangement.takeAuditioned(1, 32),
@@ -28564,6 +28612,9 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     click(canvas, static_cast<int>(insideSecond.x), secondLaneY);
     geo.selection.clip = 11;
     geo.selection.start = 0;
+    geo.selection.end = bar / 8;
+    check(root.selectionText().contains("End: 2.1.1") && geo.selection.end == bar / 8,
+          "SC-253: the status reads the selected take span without overwriting the Arrangement range");
     geo.selection.end = bar;
     juce::StringArray menuItems;
     arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *, const juce::PopupMenu &menu) {
@@ -43144,6 +43195,22 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.midiInputPorts = {{"in:keys", "Keyboard"}, {"in:pads", "Drum Pads"}};
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Keyboard");
     root.frame(); // menu labels and actions use the frame's pinned snapshot
+    const auto routeReads = [&](const juce::String &title, const juce::String &value) {
+        if (auto *strip = row(root.mixer, midiId))
+            for (auto *child : strip->getChildren())
+                if (child->getTitle() == title)
+                    if (auto *button = dynamic_cast<juce::Button *>(child))
+                        // The button accessibility handler reads its help from the tooltip.
+                        return button->getTooltip() == value;
+        return false;
+    };
+    check(routeReads("Input Type", "Keyboard") && routeReads("Input Channel", "All Channels") &&
+              routeReads("Output Type", "No Output"),
+          "SC-590: Arrangement routing buttons describe their full current choices in accessible help");
+    root.midiInputPorts.front().name = "Studio Keyboard";
+    check(routeReads("Input Type", "Studio Keyboard"),
+          "SC-590: routing help follows a port rename without waiting for a project change");
+    root.midiInputPorts.front().name = "Keyboard";
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "2");
     const auto *routedMidi = root.current()->findTrack(midiId);
     check(routedMidi && routedMidi->inputRef == engine::midiInputRef({"in:keys", 2}),
