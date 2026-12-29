@@ -66,8 +66,10 @@ class Groups {
         if (current_.empty())
             return;
         const std::chrono::duration<double> elapsed = Clock::now() - start_;
-        std::fprintf(stderr, "[group] %s %d checks %.3f s\n", current_.c_str(),
-                     checks_ - before_, elapsed.count());
+        // Keep group records in order with the fixtures' buffered stdout.
+        std::printf("[group] %s %d checks %.3f s\n", current_.c_str(),
+                    checks_ - before_, elapsed.count());
+        std::fflush(stdout);
         current_.clear();
     }
     void error(const char *what, std::string_view value) {

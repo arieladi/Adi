@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 
 def counts(output):
     groups = {}
-    for name, checks, elapsed in re.findall(r"(?m)^\[group\] (\S+) (\d+) checks ([\d.]+) s", output):
+    for name, checks, elapsed in re.findall(r"\[group\] (\S+) (\d+) checks ([\d.]+) s", output):
         if name in groups:
             raise ValueError(f"duplicate group {name}")
         groups[name] = (int(checks), float(elapsed))
