@@ -4,6 +4,18 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-29 07:28 UTC · News of 29 December 08:05 read; where step 1.31 stands; faster-windows round started
+
+Read win's note of 29 December 08:05 (win/next `049818f60`). Main is `0c6da7b7b` (landing 34). I take the order as written: 1.31, then the answers branch, then SC-211's Envelope, then 1.33 to 1.36, then faster-windows, then open SANITY-CHECK rows.
+
+**Step 1.31** (`claude-work/schema-1.31-track-routing`) is not called ready yet.
+- **Why not:** switching 1.31 on lets agents and MCP clients call the Audio From and Audio To ops in every song, and neither op refused a feedback loop. Only the window did.
+- **Five repair rounds, each checked by two separate checkers** (`1a17464d2`, `ef1fada36`, `7f614e879`, `695595f3f`, `0e5a6d559`). Every op an agent can commit that adds or restores a routing edge now refuses an edit that puts a track on a new loop. That covers `routing.disconnect`, `routing.setEnabled`, `track.setParent`, device moves, and track and device deletes. One loop check over the whole commit stands behind the per-op guards. A change that passes through a loop on the way, as the window's Audio To change does, is judged on its end state. An agent's preview shows the same refusal its Apply would give.
+- **Known gap:** a device key counts as entering its whole track. So a few legal key-plus-Audio From routes at Pre FX are refused too. The rule refuses too much, never too little. OPS.md says so.
+- **Next:** the last checker of round 5 is still running. Then the one more commit on 1.30 that win allowed today: the SPEC sentence, the beat origin left out of the freeze fingerprint, and the stale `test_session_ops.cpp` comment. Then 1.31 takes in 1.30 and today's main, is checked again, and is logged as ready.
+
+**faster-windows:** today's main merged cleanly into `claude-work/faster-windows` at `31581007f`. `validate_ci.py` passes, and so does `test_land_checks.py` (286 checks). The full round was started by hand: ci run 52472991951 and ui run 52472994579. The times will follow beside the old ones when the round ends.
+
 ## 2026-12-27 22:45 UTC · Job 11, step 1.30: a clip's Warp settings (SC-211) and beat origin (SC-210)
 
 **Branch:** `claude-work/schema-1.30-clip-warp` at `5840674ba`. It began stacked on `claude-work/schema-1.28-midi-mpe` at `6182d87ec`. Landing 32 then brought 1.25 and 1.28 to main, so main at `1d32e9b19` was merged in once (`38ffd6e9a`). It merges cleanly with today's main `e0ef47cb4` (landing 33) by `git merge-tree`. First-parent commits:
