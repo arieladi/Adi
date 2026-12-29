@@ -496,9 +496,10 @@ void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern
     if (moved) points = std::move(expanded);
 }
 }
-void projectAudioGrooves(rows::Model& model, const groove::Pool& pool, const engine::AutomationLaneProgram* amount,
-                         double rate) {
-    if (pool.assignments.empty()) return;
+AudioGrooveLaps projectAudioGrooves(rows::Model& model, const groove::Pool& pool,
+                                   const engine::AutomationLaneProgram* amount, double rate) {
+    AudioGrooveLaps changes;
+    if (pool.assignments.empty()) return changes;
     std::optional<engine::TempoMap> tempo;
     if (amount) tempo.emplace(engine::TempoMap::fromRows(model.tempo));
     for (auto& row : model.audioClips) {
@@ -509,23 +510,60 @@ void projectAudioGrooves(rows::Model& model, const groove::Pool& pool, const eng
         if (!map || map.futureLayout) continue;
         const auto clip = amount ? std::ranges::find(model.clips,row.clipId,&rows::Clip::id) : model.clips.end();
         // The lane lives on the Arrangement clock. A Session slot and Commit still use the pool.
-        const auto amountAt = [&](std::int64_t tick) {
-            if (clip == model.clips.end()) return pool.amount;
+        if (clip == model.clips.end()) {
+            applyGroove(map.markers,*pattern,row.clipId,[&](std::int64_t) { return pool.amount; });
+        } else {
             constexpr auto limit = std::int64_t{1} << 50;
+            const auto beginNs = clip->posNs.value_or(0);
             const auto origin = clip->timeBase == 0 ? clip->posTicks.value_or(0) :
-                tempo->storedNanosecondsToTicks(clip->posNs.value_or(0));
-            if (origin < 0 || origin > limit || tick < 0 || tick > limit ||
-                clip->contentOffsetTicks < 0 || clip->contentOffsetTicks > limit) return pool.amount;
-            const auto song = std::clamp<std::int64_t>(origin + tick - clip->contentOffsetTicks,0,limit);
-            const auto frame = tempo->ticksToSeconds(song) * rate;
-            if (!std::isfinite(frame) || frame >= static_cast<double>(INT64_MAX)) return pool.amount;
-            return std::clamp(engine::valueAt(*amount,std::llround(frame)),0.,130.);
-        };
-        applyGroove(map.markers,*pattern,row.clipId,amountAt);
+                tempo->storedNanosecondsToTicks(beginNs);
+            if (origin < 0 || origin > limit || clip->contentOffsetTicks < 0 ||
+                clip->contentOffsetTicks > limit || map.markers.back().tick > limit) continue;
+            const auto sourceOrigin = origin - clip->contentOffsetTicks;
+            const auto original = map.markers;
+            const auto frameAt = [&](std::int64_t tick) {
+                const auto frame = tempo->ticksToSeconds(std::clamp<std::int64_t>(tick,0,limit)) * rate;
+                if (!std::isfinite(frame) || frame >= static_cast<double>(INT64_MAX))
+                    throw std::runtime_error("Groove amount is outside the playback clock");
+                return std::llround(frame);
+            };
+            const auto project = [&](auto& markers, std::int64_t start) {
+                applyGroove(markers,*pattern,row.clipId,[&](std::int64_t tick) {
+                    const auto local = row.reverse ? original.back().tick - tick : tick;
+                    return std::clamp(engine::valueAt(*amount,frameAt(start+local)),0.,130.);
+                });
+            };
+            project(map.markers,sourceOrigin);
+            const auto loop = clip->loopLenTicks.value_or(0);
+            if (clip->loopEnabled && loop > 0 && loop <= limit && clip->loopStartTicks >= 0 &&
+                clip->loopStartTicks <= limit && amount->points.size() > 1) {
+                auto length = clip->lengthTicks.value_or(0);
+                const auto duration = clip->lengthNs.value_or(0);
+                if (clip->timeBase != 0 && beginNs >= 0 && duration > 0 && beginNs <= INT64_MAX-duration)
+                    length = tempo->storedNanosecondsToTicks(beginNs+duration)-origin;
+                const auto end = origin + std::clamp<std::int64_t>(length,0,limit);
+                engine::WarpLaps laps;
+                std::size_t budget = 1'000'000;
+                // A trimmed placement can start many laps into the source. Skip those laps in one step.
+                const auto firstLap = std::max<std::int64_t>(1,(clip->contentOffsetTicks-clip->loopStartTicks)/loop);
+                for (auto lap = firstLap, start = sourceOrigin+firstLap*loop;
+                     start+clip->loopStartTicks < end; ++lap, start+=loop) {
+                    if ((lap == 1 || lap > firstLap) && frameAt(start-loop) >= amount->points.back().sample) break;
+                    auto next = original;
+                    project(next,start);
+                    if (next.size() > budget) throw std::runtime_error("Groove repeats exceed the Warp marker budget");
+                    budget -= next.size();
+                    if (next != (laps.empty() ? map.markers : laps.back().second))
+                        laps.emplace_back(static_cast<double>(lap),std::move(next));
+                }
+                if (!laps.empty()) changes.emplace(row.clipId,std::move(laps));
+            }
+        }
         auto bytes = audio::writeWarpMap(map.markers,frames);
         if (!bytes) throw std::runtime_error("Invalid groove Warp map");
         row.warpMarkers = std::move(bytes.bytes);
     }
+    return changes;
 }
 groove::Pattern extractGroove(const engine::ClipDetails& clip, std::int64_t length,
                               std::span<const GrooveHit> hits) {

@@ -66,6 +66,7 @@ struct ClipProject {
     rows::Model rows;
     groove::Pool grooves;
     std::shared_ptr<const AutomationLaneProgram> grooveAmount;
+    clip_edit::AudioGrooveLaps grooveLaps;
     AutoFadeConfiguration autoFades;
     fs::path folder;
     bool folderIsNetwork = false;
@@ -183,7 +184,7 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
             break;
         }
     }
-    clip_edit::projectAudioGrooves(p->rows,p->grooves,p->grooveAmount.get(),rate);
+    p->grooveLaps=clip_edit::projectAudioGrooves(p->rows,p->grooves,p->grooveAmount.get(),rate);
     return p;
 }
 const AutomationLaneProgram* clipGrooveAmount(const ClipProject& project) noexcept {
@@ -1925,15 +1926,28 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                 const auto loopStart=static_cast<double>(row.loopEnabled ? row.loopStartTicks : 0);
                 const auto loopLength=static_cast<double>(row.loopEnabled ? row.loopLenTicks.value_or(0) : 0);
                 const auto warpSourceOrigin=static_cast<double>(sourceOrigin);
+                WarpLaps laps;
+                if (const auto found = project->grooveLaps.find(row.id); found != project->grooveLaps.end()) {
+                    laps = found->second;
+                    if (clip->reverse) {
+                        for (auto& change : laps) {
+                            auto& markers = change.second;
+                            const auto last = markers.back();
+                            std::reverse(markers.begin(),markers.end());
+                            for (auto& marker : markers)
+                                marker = {last.sourceFrame-marker.sourceFrame,last.tick-marker.tick};
+                        }
+                    }
+                }
                 if (r3) {
                     clip->r3Warp=std::make_unique<WarpR3Pages>(spec,clip->sourceRate,clip->channels,
                         map.markers,warpClock,warpSourceOrigin,static_cast<double>(end),loopStart,loopLength,clip->end,
-                        clip->modulation?&*clip->modulation:nullptr);
+                        clip->modulation?&*clip->modulation:nullptr,WarpR3Pages::InputClock::Source,std::move(laps));
                 } else {
                     clip->streamingWarp=std::make_unique<WarpClipPlayer>(warpClock,std::move(spec),
                         std::move(map.markers),clip->sourceRate,clip->channels,warpSourceOrigin,
                         static_cast<double>(end),loopStart,loopLength,reverseSynthesis,
-                        clip->modulation?&*clip->modulation:nullptr);
+                        clip->modulation?&*clip->modulation:nullptr,std::move(laps));
                 }
             }
             if(!std::isfinite(row.gainDb) || std::abs(row.gainDb)>120) throw std::runtime_error("invalid clip gain");

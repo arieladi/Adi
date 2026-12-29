@@ -5,6 +5,7 @@
 #include "adi/engine/warp_arrangement_clock.hpp"
 #include "adi/engine/clip_modulation.hpp"
 #include "adi/engine/warp_onset_cache.hpp"
+#include "adi/engine/warp_laps.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -28,8 +29,8 @@ public:
                    std::vector<WarpMarker> markers, std::uint32_t sourceRate,
                    std::uint16_t channels, double sourceOrigin, double endTick,
                    double loopStart, double loopLength, bool reverseSynthesis = false,
-                   const ClipModulation* modulation = nullptr)
-        : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)),
+                   const ClipModulation* modulation = nullptr, WarpLaps laps = {})
+        : tempo_(tempo), pendingPlan_(std::move(plan)), markers_(std::move(markers)), laps_(std::move(laps)),
           sourceRate_(sourceRate), channels_(channels), endTick_(endTick),
           loopStart_(loopStart), loopLength_(loopLength),
           arrangement_{sourceOrigin, std::numeric_limits<std::int64_t>::min(), endFrame(sourceOrigin)},
@@ -55,6 +56,12 @@ public:
             onsetJob_.reset();
         }
         player_ = std::make_unique<audio::StreamingWarp>(pendingPlan_, markers_, sourceRate_, channels_);
+        for (const auto& [lap,markers] : laps_) {
+            if (pendingPlan_.transients.size() > 1'000'000 / laps_.size())
+                throw std::runtime_error("Groove repeats exceed the Beats onset budget");
+            players_.emplace_back(lap,std::make_unique<audio::StreamingWarp>(pendingPlan_,markers,sourceRate_,channels_));
+        }
+        laps_ = {};
         pendingPlan_ = {};
         std::vector<WarpMarker>().swap(markers_);
         compiled_.store(player_.get(), std::memory_order_release);
@@ -93,7 +100,9 @@ public:
     [[nodiscard]] double sourceFrameAt(Placement placement, std::int64_t frame) const noexcept {
         const auto* player = get();
         if (!player) return 0;
-        const auto view = clockView(placement, lapAt(placement, frame));
+        const auto lap = lapAt(placement, frame);
+        const auto view = clockView(placement, lap);
+        player = forLap(players_,lap,player_).get();
         const auto clock = view.clock();
         return player->sourceAtTick(clock.tickAtFrame(clock.context, static_cast<double>(view.processorFrame(frame))));
     }
@@ -106,7 +115,9 @@ public:
             std::fill_n(output.data(), output.size(), 0.0f);
             return true;
         }
-        const auto view = clockView(placement, lapAt(placement, frame));
+        const auto lap = lapAt(placement, frame);
+        const auto view = clockView(placement, lap);
+        player = forLap(players_,lap,player_).get();
         return player->renderFrame(view.processorFrame(frame), input, view.clock(), output);
     }
 
@@ -144,7 +155,7 @@ private:
             const auto view = clockView(placement, lap);
             const auto fromFrame = view.processorFrame(from), toFrame = view.processorFrame(to);
             const auto [begin, end] = std::minmax(fromFrame,toFrame);
-            add(player->sourceRange(begin, end, view.clock()));
+            add(forLap(players_,lap,player_)->sourceRange(begin, end, view.clock()));
         };
         if (firstLap == lastLap) {
             range(first, last, firstLap);
@@ -256,6 +267,7 @@ public:
         friend class WarpClipPlayer;
         const WarpClipPlayer* owner_ = nullptr;
         ClockView view_{};
+        const audio::StreamingWarp* voice_ = nullptr;
         std::int64_t next_ = 0, end_ = 0;
         audio::WarpTextureCursor texture_;
     };
@@ -272,11 +284,12 @@ public:
             const auto lap = lapAt(arrangement_, frame);
             cursor.end_ = loopLength_ > 0 ? lapBoundary(arrangement_, lap + 1) : arrangement_.endFrame;
             cursor.view_ = clockView(arrangement_, lap);
+            cursor.voice_ = forLap(players_,lap,player_).get();
             cursor.texture_ = {};
             cursor.owner_ = this;
         }
         cursor.next_ = frame + 1;
-        player->renderReversedTexture(cursor.view_.processorFrame(frame), input, cursor.view_.clock(),
+        cursor.voice_->renderReversedTexture(cursor.view_.processorFrame(frame), input, cursor.view_.clock(),
                                       cursor.texture_, output);
         return true;
     }
@@ -289,6 +302,8 @@ private:
     const WarpArrangementClock& tempo_;
     audio::WarpRenderPlan pendingPlan_;
     std::vector<WarpMarker> markers_;
+    WarpLaps laps_;
+    LapChanges<std::unique_ptr<audio::StreamingWarp>> players_;
     std::uint32_t sourceRate_;
     std::uint16_t channels_;
     double endTick_, loopStart_, loopLength_;

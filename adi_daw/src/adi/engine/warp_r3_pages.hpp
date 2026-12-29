@@ -3,6 +3,7 @@
 
 #include "adi/audio/realtime_warp_r3.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/engine/warp_laps.hpp"
 
 #include <array>
 #include <cstddef>
@@ -33,7 +34,8 @@ public:
                 const WarpArrangementClock&, double sourceOriginTick, double endTick,
                 double loopStartTick, double loopLengthTicks,
                 std::optional<std::int64_t> placementEndFrame = std::nullopt,
-                const ClipModulation* modulation = nullptr, InputClock inputClock = InputClock::Source);
+                const ClipModulation* modulation = nullptr, InputClock inputClock = InputClock::Source,
+                WarpLaps laps = {});
 
     [[nodiscard]] std::int32_t latencySamples() const noexcept;
     /// Nominal physical phase for a clip envelope outside the Warp DSP.
@@ -57,9 +59,9 @@ private:
         std::optional<std::int32_t> stitchLag;
     };
 
-    [[nodiscard]] double sourceAtTick(double tick) const noexcept;
+    [[nodiscard]] double sourceAtTick(double tick, double lap = 0) const noexcept;
     [[nodiscard]] std::int64_t steadyLocalFrameAt(std::int64_t arrangementFrame) const noexcept;
-    [[nodiscard]] double ticksPerSourceFrameAt(double localTick) const noexcept;
+    [[nodiscard]] double ticksPerSourceFrameAt(double localTick, double lap = 0) const noexcept;
     [[nodiscard]] double relativeTickAt(std::int64_t arrangementFrame) const noexcept;
     [[nodiscard]] double loopLapAt(double relativeTick) const noexcept;
     [[nodiscard]] double unrolledSourceAt(std::int64_t arrangementFrame) const noexcept;
@@ -74,6 +76,7 @@ private:
 
     const WarpArrangementClock& tempo_;
     std::vector<WarpMarker> markers_;
+    WarpLaps laps_;
     const std::uint64_t sourceStart_;
     const std::uint32_t sourceRate_;
     const std::uint16_t channels_;

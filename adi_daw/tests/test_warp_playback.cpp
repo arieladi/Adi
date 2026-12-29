@@ -830,12 +830,13 @@ void audioClipEnvelopeHistory() {
           "SC-217: clearing and undoing an envelope restores its row");
 }
 void grooveAudio() {
-    const auto render = [](bool assign, bool written, bool warp, bool sparse = false, bool varying = false) {
+    const auto render = [](bool assign, bool written, bool warp, bool sparse = false, bool varying = false, bool loop = false) {
         Fixture f;
         auto& db = f.store->db();
         test::applyGrooves(db);
         db.exec("UPDATE audio_clips SET warp_mode='re-pitch'");
         if (!warp) db.exec("UPDATE audio_clips SET warp_enabled=0");
+        if (loop) db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760,length_ticks=11531520");
         const auto& swing = groove::swings().at(-5);
         const auto odd = written ? swing.notes.back().start_ticks : q/4;
         const auto map = audio::writeWarpMap(sparse ? std::vector<WarpMarker>{{0,0},{12000,q}} :
@@ -859,7 +860,7 @@ void grooveAudio() {
         }
         const auto before = db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString();
         f.load(Precision::Float64);
-        const auto output = f.render(24000,Precision::Float64);
+        const auto output = f.render(loop ? 48000 : 24000,Precision::Float64);
         check(db.execAndGet("SELECT hex(warp_markers) FROM audio_clips").getString() == before,
               "SC-240: audition preserves authored Warp markers");
         if (assign && warp) {
@@ -885,6 +886,11 @@ void grooveAudio() {
     check(firstOnly != straight && firstOnly != expected && render(true,false,true,false,true) == firstOnly &&
           render(true,false,true,true,true) == firstOnly,
           "DF-W83: Main moves the first offbeat only, with authored or generated Warp markers");
+    auto twoPasses = render(false,true,true,false,true,true);
+    const auto bothStraight = render(false,false,true,false,false,true);
+    std::copy(bothStraight.begin()+48000,bothStraight.end(),twoPasses.begin()+48000);
+    check(render(true,false,true,false,true,true) == twoPasses,
+          "DF-W83: an audio repeat reads Main at its own tick and the second lap stays straight");
     check(render(true,false,false) == render(false,false,false),
           "SC-240: Warp off bypasses the assignment");
 }
