@@ -912,8 +912,8 @@ int entry(std::vector<std::string>& args) {
         if (groups.begin("refresh", "refreshSafety")) refreshSafety(self);
         if (groups.begin("strikes", "refreshStrikes")) refreshStrikes(self);
         if (groups.begin("rescan", "rescanLiftsBlocks")) rescanLiftsBlocks(self);
-        if (groups.begin("refresh", "validationAndRaces")) validationAndRaces(self);
-        if (groups.begin("refresh", "readOnlyWarmSuccess")) readOnlyWarmSuccess(self);
+        if (groups.begin("strikes", "validationAndRaces")) validationAndRaces(self);
+        if (groups.begin("registry", "readOnlyWarmSuccess")) readOnlyWarmSuccess(self);
         if (groups.begin("refresh", "warmRowRecheck")) warmRowRecheck(self);
         if (groups.begin("registry", "stampsAndTransaction")) stampsAndTransaction(self);
         if (groups.begin("registry", "migration")) migration(self);

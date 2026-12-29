@@ -1014,7 +1014,7 @@ int main(int argc, char **argv) {
         if (groups.begin("steady", "steady-complex")) steadyTempo("complex", 120.0, 0.08f, 0.004);
         if (groups.begin("steady", "fallback")) preparedFallbackNotice();
         if (groups.begin("export", "export-complex")) playbackExportAndReopen("complex", false);
-        if (groups.begin("export", "export-beats")) playbackExportAndReopen("beats", true);
+        if (groups.begin("steady", "export-beats")) playbackExportAndReopen("beats", true);
         if (!groups.complete()) return 2;
     } catch (const std::exception& error) {
         check(false, error.what());

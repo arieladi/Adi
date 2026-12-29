@@ -1008,9 +1008,9 @@ int main(int argc,char** argv) {
         else {
             test::Groups groups(argc, argv, checks);
             groups.run("clips", "clipWarpSettings", clipWarpSettings);
-            groups.run("clips", "grooveAudio", grooveAudio);
-            groups.run("clips", "audioClipModulation", audioClipModulation);
-            groups.run("clips", "audioClipEnvelopeHistory", audioClipEnvelopeHistory);
+            groups.run("modes", "grooveAudio", grooveAudio);
+            groups.run("long", "audioClipModulation", audioClipModulation);
+            groups.run("long", "audioClipEnvelopeHistory", audioClipEnvelopeHistory);
             groups.run("modes", "modesAndLoops", modesAndLoops);
             groups.run("long", "longWarpResponse", longWarpResponse);
             groups.run("modes", "sharedBeatsOnsets", sharedBeatsOnsets);
