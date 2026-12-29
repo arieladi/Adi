@@ -1861,7 +1861,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto now = backup::Schedule::Clock::now();
         // A backup is known by its stamp, not by its folder's name: a song kept in a folder named "Backup"
         // (an external drive's, say) is backed up like any other.
-        const bool enabled = !testLaunch() && document_ && !document_->store().readOnly() && root_ &&
+        const bool enabled = (!testLaunch() || probeBackups_) && document_ && !document_->store().readOnly() && root_ &&
             !root_->needsFirstSave && !backup::isBackup(document_->store());
         backupSchedule_.arm(now, enabled);
         backupScheduleSource_ = enabled ? appliedSource(document_->store()) : AppliedSource{};
@@ -5467,6 +5467,41 @@ class AdiApplication final : public juce::JUCEApplication,
                 check(openedFallback && trackName(firstTrack) != "Default Lead" && !History(document_->store()).canUndo(),
                       "SC-161: removing Default Set falls back cleanly to the built-in blank song");
             }
+            // Restore a kept line, then advance the backup clock on its new connection.
+            const auto reloadFile = exportDoorsProbe_.getSiblingFile("History.adi");
+            std::string reloadError;
+            auto reloadSong = ProjectDocument::open(pathFromUtf8(reloadFile.getFullPathName().toStdString()),
+                                                    true, {}, reloadError);
+            const bool openedHistory = reloadSong && install(reloadFile, false, std::move(reloadSong), projectPlugins_);
+            check(openedHistory, "open a named song for the history backup check");
+            if (openedHistory) {
+                const juce::ScopedValueSetter<bool> backups(probeBackups_, true);
+                requestProjectBackup();
+                const auto beforeReload = appliedSource(document_->store());
+                const auto editName = [this](const char *name) {
+                    OpRequest change;
+                    change.opType = "project.setName";
+                    change.payload = {{"name", name}};
+                    return document_->ops().submit(change).ok && document_->synchronise();
+                };
+                const bool branched = editName("Kept") && document_->ops().undo().ok &&
+                                      document_->synchronise() && editName("Current");
+                const auto lines = History(document_->store()).branches();
+                const auto kept = std::ranges::find_if(lines, [](const auto &line) { return line.keptRedoStateHash.has_value(); });
+                check(branched && kept != lines.end(), "create a kept version on the named song");
+                if (branched && kept != lines.end()) {
+                    pendingHistoryReload_ = {installGeneration_, HistoryKeptRedoTarget{kept->id}};
+                    reloadStoredHistory();
+                    pendingProjectBackups_.clear();
+                    const auto later = backup::Schedule::Clock::now() + backup::Schedule::interval;
+                    queueProjectBackup(later);
+                    check(document_ && !beforeReload.sameConnection(appliedSource(document_->store())) &&
+                              pendingProjectBackups_.size() == 1 &&
+                              pendingProjectBackups_.front().source.sameConnection(appliedSource(document_->store())) &&
+                              backupSchedule_.due(later + backup::Schedule::interval),
+                          "automatic backups follow the restored song and remain scheduled");
+                }
+            }
         }
         setApplicationReturnValue(failed == 0 ? 0 : 1);
         stopTimer();
@@ -6235,6 +6270,7 @@ class AdiApplication final : public juce::JUCEApplication,
         window_->setEnabled(false);
         if (history)
             history->setEnabled(false);
+        yieldProjectBackup();
         detachAudio();
         const bool showingSnapshots = root_->undoHistory.snapshotsTab.getToggleState();
         ProjectDocument::HistoryReload result;
@@ -6245,6 +6281,7 @@ class AdiApplication final : public juce::JUCEApplication,
         if (result.document) {
             install(file, false, std::move(result.document), projectPlugins_, true);
             root_->needsFirstSave = needsFirstSave;
+            requestProjectBackup();
             root_->undoHistory.openingHead = openingHead;
             root_->undoHistory.openedUtc = openedUtc;
             root_->undoHistory.rootLabel = openingLabel;
@@ -6264,6 +6301,13 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->undoHistory.refresh();
             root_->say(result.error.empty() ? "Restored project version." : result.error);
         } else {
+            ++installGeneration_;
+            hotSwap_.reset();
+            replaceProjectPrompt_.reset();
+            importStop_.request_stop();
+            stopRender();
+            closeExport();
+            samplePreview_.stop();
             if (appControl_) appControl_->attach(nullptr);
             mainMeterSource_.reset();
             floating_.reset();
@@ -6272,7 +6316,14 @@ class AdiApplication final : public juce::JUCEApplication,
             document_.reset();
             untitledIdentity_.reset();
             untitledFolder_.clear();
-            report(result.error);
+            requestProjectBackup();
+            if (testLaunch()) {
+                report(result.error);
+                quitAfterFailedOpen();
+            } else {
+                chooser_.reset();
+                offerStartupChoices(result.error);
+            }
         }
     }
     void timerCallback() override {
@@ -6516,6 +6567,7 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::Component::SafePointer<juce::AlertWindow> startupPrompt_;
     std::string startupChoices_;
     std::vector<BackupRequest> pendingProjectBackups_;
+    bool probeBackups_ = false;
     backup::Schedule backupSchedule_;
     AppliedSource backupScheduleSource_;
     std::unique_ptr<ProjectDocument> document_;
