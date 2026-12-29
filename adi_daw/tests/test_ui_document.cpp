@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_groups.hpp"
+#include "wait_for_event.hpp"
 #include "midi_destinations_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -9367,7 +9368,16 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
     doc->stopRecording();
     block();
     doc->release();
-    check(doc->settleRecording(), "SC-26: settle the mixed punch take");
+    // Service the window's normal owner turns after the device has stopped.
+    // The writer and the publication worker both have to finish before the
+    // recovery folder and the committed clip rows can be inspected.
+    auto tickTime = io.streamTimeSamples;
+    const bool published = test::waitForEvent("SC-26 mixed punch take publication", [&] {
+        if (doc->landingTake())
+            doc->tick(++tickTime);
+        return !doc->landingTake();
+    });
+    check(published && doc->settleRecording(), "SC-26: settle the mixed punch take");
 
     std::filesystem::path capture;
     for (const auto &entry : std::filesystem::directory_iterator(recovery))
