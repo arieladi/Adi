@@ -1532,7 +1532,7 @@ class AdiRootComponent final : public juce::Component,
     std::uint64_t infoGeneration_ = 0;
     juce::TextEditor infoEditor_;
     juce::String originalInfo_;
-    void finishObjectInfo(bool commit);
+    bool finishObjectInfo(bool commit);
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;

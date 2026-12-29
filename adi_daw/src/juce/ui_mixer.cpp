@@ -411,12 +411,13 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     volume.onDragStart = [this] {
         dragging_ = true;
         if (!volume.isDiscreteEdit())
-            beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change \"Track Volume\"");
+            beginLive(volume, gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb},
+                      "Change \"Track Volume\"");
     };
     pan.onDragStart = [this] {
         dragging_ = true;
         if (!pan.isDiscreteEdit())
-            beginLive(gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change \"Track Panning\"");
+            beginLive(pan, gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change \"Track Panning\"");
     };
     volume.onDragEnd = [this] {
         dragging_ = false;
@@ -1715,9 +1716,9 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
     juce::PopupMenu menu;
     const auto internal = trackNode ? trackNode->midiTrackOutput : std::optional<rows::MidiTrackOutput>{};
     const bool routed = current.has_value() || internal.has_value();
-    menu.addItem("No Output", routed, !routed, [safe] {
-        if (safe)
-            safe->panel_.root.setTrackMidiOutput(safe->track_, {});
+    menu.addItem("No Output", routed, !routed, [safe, id = track_] {
+        if (safe && safe->track_ == id)
+            safe->panel_.root.setTrackMidiOutput(id, {});
     });
     const bool allowMpe = rows::midiMpeRoutingAvailable(panel_.root.editStore());
     for (const auto& port : ports) {
@@ -1726,9 +1727,9 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
         for (int channel = 1; channel <= 16; ++channel) {
             channels.addItem("Channel " + juce::String(channel), true,
                 selectedPort && !current->mpeZone && current->channel == channel,
-                [safe, route = rows::MidiOutput{port.id, channel}] {
-                    if (safe)
-                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                [safe, id = track_, route = rows::MidiOutput{port.id, channel}] {
+                    if (safe && safe->track_ == id)
+                        safe->panel_.root.setTrackMidiOutput(id, route);
                 });
         }
         if (allowMpe) {
@@ -1736,10 +1737,10 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
             const auto zone = selectedPort ? current->mpeZone : std::nullopt;
             const auto channel = selectedPort ? current->channel : 1;
             channels.addSubMenu("MPE", mpeOutputZoneMenu(zone,
-                [safe, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
-                    if (safe) {
+                [safe, id = track_, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
+                    if (safe && safe->track_ == id) {
                         route.mpeZone = next;
-                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                        safe->panel_.root.setTrackMidiOutput(id, route);
                     }
                 }));
         }
@@ -2587,8 +2588,8 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
             if (const auto *send = findSend(current->sends, track_, returns_[index]))
-                beginLive(gesture::ScalarKind::RoutingGain, send->id, {kSendFloorDb, kSendTopDb, kSendSilenceDb},
-                          sendLevelLabel(current->tracks, returns_[index]));
+                beginLive(*control, gesture::ScalarKind::RoutingGain, send->id,
+                          {kSendFloorDb, kSendTopDb, kSendSilenceDb}, sendLevelLabel(current->tracks, returns_[index]));
     };
     knob->onDragEnd = [this, index, control = knob.get()] {
         dragging_ = false;
@@ -2605,16 +2606,17 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     addAndMakeVisible(*knob);
     return knob;
 }
-void MixerStrip::beginLive(gesture::ScalarKind kind, std::int64_t id, gesture::ScalarControlDomain domain,
-                           const std::string &label) {
+void MixerStrip::beginLive(const ValueSlider &control, gesture::ScalarKind kind, std::int64_t id,
+                           gesture::ScalarControlDomain domain, const std::string &label) {
     live_ = false;
     cancelled_ = false;
     if (!panel_.root.beginMixerDrag)
         return;
+    const bool pointerDrag = control.isPointerDrag();
     panel_.root.settleRemoteMidi();
-    // Only a mouse drag: a typed value, a double-click's reset or an accessibility set changes the clicked
-    // control alone, committed as before.
-    if (!juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
+    // The button may already be up when a quick drag starts. Keep typed values, resets and
+    // accessibility changes local to the clicked control.
+    if (!pointerDrag && !juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
         return;
     // The selected tracks go together when the dragged one is among them (a send by its track's place).
     std::vector<std::int64_t> selected;

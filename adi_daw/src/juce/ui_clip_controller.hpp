@@ -68,6 +68,8 @@ public:
     [[nodiscard]] juce::Point<float> pointPosition(const controllers::Point&) const noexcept;
     bool clearEnvelope();
     void cancelGesture();
+    [[nodiscard]] bool hasSelectedBreakpoint() const noexcept;
+    bool deleteSelectedBreakpoint();
 
     void paint(juce::Graphics&) override;
     void resized() override;
