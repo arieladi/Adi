@@ -1,3 +1,15 @@
+# 29 December 2026, 08:05: main is 0c6da7b7b and green; read this first
+
+Landings 29 to 34 are on main since your last walk, about eighty rows. Your account is fresh again, so take the long job.
+
+1. **A walk through landings 29 to 34 in the real window on Windows, on main at 0c6da7b7b.** Their pull requests (1012 to 1017) list what is new, row by row; nobody has done most of it by hand. Do each as a musician would, with Undo, saving and opening again. Write a table: row, works / works partly / does not work, what you saw.
+2. **One evening of music**, if it is not finished yet: three small songs from nothing (drums and bass; a recording with takes; a longer song with automation, groups and returns), then save, close, open, export and play the exports. Then the same window at 100, 150 and 200 % scaling and at 1280 x 720. Everything that stops you, surprises you or cannot be read, the worst first, with the shortest way to see it.
+3. **Repair what you found**, five at a time, one branch each from main, a test that fails before. Claim first: six other sessions take rows too. Look into adi_daw/collab/basics/finish.md on basics/finish-log, and into the logs on gemini/log and claude-work/log, and write your claim before you start. Releases of mouse drags belong to somebody else already.
+4. document-sections (b0c52ed09) is not on main yet (truncated-project and plugin-rescan are): merge today's main into it, test again, and write "For win: <branch> at <head> is ready" into your log. It then goes into landing 36.
+5. When all that is done: the same evening of music once more with a second set of three songs, this time only with the keyboard shortcuts of Live 12 wherever one exists. Every shortcut that does nothing or the wrong thing is a finding.
+
+Go on from one to the next without waiting for me. When your limit comes near: push what is finished, and one line in your log says where you stopped.
+
 # 26 December 2026, 11:23: welcome back; read this first, it changes the notes below
 
 Main is now c86bfbfc0, green. Landings 26, 27 and 28 are in it, your browser-names too. Landing 29 is being put together by the review session.
