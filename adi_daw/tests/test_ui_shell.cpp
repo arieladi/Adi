@@ -10512,6 +10512,28 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
               "SC-175: a clip body drag keeps its press point as the anchor and selects only time");
     };
 
+    {
+        const auto y = static_cast<float>(laneTop(root, 2) + 20);
+        const juce::Point<float> startAt{static_cast<float>(geo.x(bar / 2)) + 1.f, y};
+        const juce::Point<float> endAt{static_cast<float>(geo.x(bar)) - 1.f, y};
+        canvas.mouseDown(pressAt(canvas, startAt));
+        canvas.mouseUp(dragAt(canvas, startAt, endAt));
+        check(sel.start == bar / 2 && sel.end == bar && sel.clip == 0,
+              "SC-175: a quick clip body drag selects through release");
+        canvas.mouseDown(pressAt(canvas, startAt));
+        canvas.mouseDrag(dragAt(canvas, startAt, endAt));
+        const juce::Point<float> earlier{static_cast<float>(geo.x(bar / 4)) + 1.f, y};
+        canvas.mouseUp(dragAt(canvas, startAt, earlier));
+        check(sel.start == bar / 2 && sel.end == bar / 4,
+              "SC-175: a time selection can reverse direction in its last movement");
+        const auto panKeys = juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier;
+        const auto panOrigin = geo.left;
+        canvas.mouseDown(pressAt(canvas, endAt, panKeys));
+        canvas.mouseDrag(dragAt(canvas, endAt, startAt, panKeys));
+        canvas.mouseUp(dragAt(canvas, endAt, endAt));
+        check(std::abs(geo.left - panOrigin) < 1e-9, "returning the hand to its press restores the view");
+        geo.left = panOrigin;
+    }
     // SC-180: a time selection moves only the material it covers.
     dragInsideClip(2, bar / 2, bar);
     const auto beforeArrow = document->ops().nextUndo();

@@ -10368,6 +10368,7 @@ void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y,
 }
 void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    lanePress_ = false;
     focusIfShowing(*this);
     view.takeHeaderTarget.reset();
     takeGesture_.reset();
@@ -10533,8 +10534,10 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     clearAutomationValueReadout();
-    if (!panning && !fade && automationSelectionDown(e))
+    if (!panning && !fade && automationSelectionDown(e)) {
+        lanePress_ = true;
         return;
+    }
     if (contextMenuPress_) {
         view.select(e.x, e.y, view.snaps(e.mods), ArrangementView::SelectionPurpose::ContextMenu);
         // In Automation Mode the menu is the envelope's too: its lane's Re-Enable Automation (AU-04).
@@ -10542,6 +10545,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     clearAutomationSelection();
+    lanePress_ = panning;
     if (!panning) {
         // Held still at the lanes' edge, a drag repeats, so they keep scrolling.
         beginDragAutoRepeat(ArrangementView::kAutoRepeatMs);
@@ -10598,6 +10602,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
             // The title drag makes a range inside this clip, even when the pointer leaves it (§42.16).
             const auto begin = barClip->posTicks, end = begin + barClip->lengthTicks;
             clipTimeBounds_ = std::pair{begin, end};
+            lanePress_ = true;
             auto &geo = view.geometry;
             auto &sel = geo.selection;
             const auto raw = geo.tick(e.x);
@@ -10624,6 +10629,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
             view.changed();
             return;
         }
+        lanePress_ = true;
         // Ctrl/Cmd+click on another clip picks it besides the selected one, or lets it go again
         // (Live's "Select Multiple Items", §42.5). A plain click lets them all go. On its bar the
         // press also begins a drag of every selected clip, which Ctrl copies (mouseUp); a picked
@@ -10949,6 +10955,11 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         updateFadeDrag(e);
         return;
     }
+    updateLaneDrag(e, true);
+}
+void ArrangementCanvas::updateLaneDrag(const juce::MouseEvent &e, bool scroll) {
+    if (!panning)
+        last = e.position;
     // JUCE also reports a drag for a held press. Require pointer movement before
     // changing a time selection, even when a tiny slip crosses a grid line.
     if (movedPastSlop(e))
@@ -10956,7 +10967,8 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     if (clipTimeBounds_) {
         if (!draggingTimeRange_)
             return;
-        view.edgeScroll(e.x, e.y, true, false);
+        if (scroll)
+            view.edgeScroll(e.x, e.y, true, false);
         auto &geo = view.geometry;
         const auto raw = geo.tick(e.x);
         const auto snapped = geo.grid.snap ? geo.snap(raw, raw >= geo.selection.start) : raw;
@@ -11071,7 +11083,8 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // Dragged across lanes, the selection reaches every track between (Live 12 manual 6.9); at
         // the lanes' edge they scroll, and it reaches on.
         const bool envelopeSelection = hasAutomationSelection();
-        view.edgeScroll(e.x, e.y, true);
+        if (scroll)
+            view.edgeScroll(e.x, e.y, true);
         // A time selection covers whole grid cells while snapping (§6.10).
         const auto at = view.geometry.tick(e.x);
         sel.end = view.snaps(e.mods) ? view.geometry.snap(at, at >= sel.start) : at;
@@ -11122,6 +11135,10 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         endCurveShaping();
         return;
     }
+    // The release can arrive beyond the last preview. Use the current view without scrolling again.
+    if (std::exchange(lanePress_, false) && !rangeDrag_ && moving_ == 0 &&
+        !contextMenuPress_ && !e.mods.isPopupMenu() && e.position != last)
+        updateLaneDrag(e, false);
     if (curveBoxDrag_)
         finishCurveBox(e);
     if (std::exchange(emptyTrackPress_, false)) {
