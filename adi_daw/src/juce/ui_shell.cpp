@@ -1717,17 +1717,31 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.setTicked(notes.time.grid.fixed);
         }
     }
-    // SC-682 / SC-698: while the Sample Editor or Audio Envelope Editor has the keyboard, Edit > Delete
-    // acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
-    if (active_ != nullptr && active_->state().clipView && active_->clipView.audio() &&
-        !active_->mixViewPanel.stack.hasDeviceContext() && id == DeleteTrack) {
-        if (active_->clipView.sample.hasKeyboardFocus(true)) {
+    // SC-682 / SC-698 / SC-226: while the Sample Editor or Clip Envelope Editor has the keyboard,
+    // Edit > Delete acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
+    if (active_ != nullptr && active_->state().clipView && !active_->mixViewPanel.stack.hasDeviceContext() &&
+        id == DeleteTrack) {
+        if (active_->clipView.audio()) {
+            if (active_->clipView.sample.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
+            } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+            }
+        } else if (active_->clipView.midi() && active_->clipView.envelopesShown() &&
+                   active_->clipView.envelopes.hasKeyboardFocus(true)) {
             info.shortName = "Delete";
-            info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
-        } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
-            info.shortName = "Delete";
-            info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+            info.setActive(active_->clipView.envelopes.hasSelectedBreakpoint());
         }
+    }
+    // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
+    if (active_ != nullptr && id == DeleteTrack &&
+        ((active_->browser.isShowing() && active_->browser.hasKeyboardFocus(true)) ||
+         (active_->undoHistory.isShowing() && active_->undoHistory.hasKeyboardFocus(true)))) {
+        info.shortName = "Delete";
+        info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
     }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
@@ -2942,6 +2956,20 @@ bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) 
     return true;
 }
 
+namespace {
+// True when it cannot tell, so that a busy file never drops a note.
+bool infoOwnerExists(Store &store, const engine::Snapshot::InfoOwner &owner) {
+    const std::string table = owner.first == "track" ? "tracks" : owner.first == "clip" ? "clips" :
+                              owner.first == "device" ? "devices" : "device_chains";
+    try {
+        SQLite::Statement row(store.db(), "SELECT 1 FROM " + table + " WHERE id=?");
+        row.bind(1, owner.second);
+        return row.executeStep();
+    } catch (const std::exception &) {
+        return true;
+    }
+}
+} // namespace
 bool AdiRootComponent::finishObjectInfo(bool commit) {
     const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
     if (!owner.second)
@@ -2950,8 +2978,12 @@ bool AdiRootComponent::finishObjectInfo(bool commit) {
     if (commit && text != originalInfo_ &&
         !submitEdits({track_edits_detail::op("info.setText",
             {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
-        editedOwner_ = owner;
-        return false;
+        if (infoOwnerExists(submitter_.store(), owner)) {
+            editedOwner_ = owner;
+            return false;
+        }
+        // Undo or another edit removed the object while its box was open. Nothing can take this note.
+        say("This object no longer exists. Its Info Text was not saved.");
     }
     infoEditor_.setVisible(false);
     return true;
@@ -8762,6 +8794,12 @@ bool AdiRootComponent::command(int id) {
             id == AppCommands::Duplicate || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack)
             return mixViewPanel.stack.deviceCommand(id);
     }
+    // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
+    if (id == AppCommands::DeleteTrack && browser.isShowing() && browser.hasKeyboardFocus(true))
+        return browser.removeSelectedTuning();
+    if (id == AppCommands::DeleteTrack && undoHistory.isShowing() && undoHistory.hasKeyboardFocus(true))
+        return false;
     // The Note Editor, while it has the keyboard, takes the Edit and Options menus' commands for
     // its notes and its own grid (manual 10.5 and on): chosen from a menu, they act where their
     // keys do. Cut, Copy and Paste Time are not the editor's: there they do nothing.
@@ -8792,6 +8830,9 @@ bool AdiRootComponent::command(int id) {
     if (state_.clipView && clipView.audio() && clipView.envelopesShown() &&
         clipView.audioEnvelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
         return clipView.audioEnvelopes.deleteSelectedBreakpoint();
+    if (state_.clipView && clipView.midi() && clipView.envelopesShown() &&
+        clipView.envelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
+        return clipView.envelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
         return quantizeArrangement();
     if (id == AppCommands::QuantizeSettings) {
