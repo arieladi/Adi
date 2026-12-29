@@ -2690,3 +2690,7 @@ CLAIMED SC-291, l-builder-d, 2026-12-29 · Drag audit follow-up to `oneShotTile`
 ## Export time field release · l-builder-d · 29 December 2026
 
 CLAIMED SC-536, l-builder-d, 2026-12-29 · Drag audit follow-up to `exportTimeParts`. Keep Render Start and Render Length through the final movement, including a return and a release without a preview. Plan about 14 test lines and 1 source line.
+
+## Clip View Selector release · l-builder-d · 29 December 2026
+
+CLAIMED SC-214, l-builder-d, 2026-12-29 · Drag audit follow-up to `clipViewClipTime`. Keep the selector pan and zoom through the final movement, without toggling Clip View during a drag. Plan about 12 test lines and 6 source lines.
