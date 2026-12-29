@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/sc681-clipboard-focus` at `5e552edd4` — LAND
+
+- **Branch:** `codex/sc681-clipboard-focus` (`5e552edd4`, commits `24337fe46`, `77d7ed8f9`, `5e552edd4`: SC-681)
+- **Diff checked:** `adi_daw/src/juce/ui_shell.cpp` (+14/-4), `adi_daw/tests/test_ui_shell.cpp` (+69/-2)
+- **Merge check vs `origin/main` (`16daa8194`):** clean, 0 conflicts (`git merge-tree` -> `fb39273c62ff`).
+- **Verdict:** **LAND**
+- **Summary:** Adds `clipboardCommand` and `blocksSongClipboard` (`ui_shell.cpp:90-103`) and gates both `AppCommands::getCommandInfo` (`1763`) and `AdiRootComponent::command` (`8793`) so `Cut`, `Copy`, `Paste`, and `Duplicate` are greyed out and blocked from acting on the song whenever the Browser, Undo History, or MIDI envelope editor (`clipView.envelopes`) is showing and holds keyboard focus.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Select a clip or track in the Arrangement, focus the Browser, Undo History, or MIDI ClipControllerEditor, and press `Cut` / `Copy` / `Paste` / `Duplicate` (menu, default key, or reassigned shortcut):** **Does NOT delete/duplicate the song clip or overwrite the song clipboard or Undo stack.** `blocksSongClipboard` (`ui_shell.cpp:98-103`) disables the commands in `getCommandInfo` (`1763`) and returns `false` at the top of `AdiRootComponent::command` (`8793`).
+  2. **Use `Ctrl+X`/`Ctrl+C`/`Ctrl+V` inside the Browser search box:** **Does NOT break local text editing or leak `Ctrl+D` to the song.** JUCE `TextEditor` handles its native text shortcuts directly before `AppCommands` dispatch, while unhandled clipboard/duplicate commands that bubble to `AdiRootComponent::command` are stopped by `blocksSongClipboard`.
+  3. **Close the Browser/Undo History or move focus back to the Arrangement, Note Editor, or Device View and cut/paste/duplicate:** **Does NOT stay stuck disabled.** `blocksSongClipboard` checks `isShowing() && hasKeyboardFocus(true)` live on each panel, immediately re-enabling song clipboard commands once focus leaves.
+
+---
+
 ## 2026-12-29 — Review: `codex/midi-played-release` at `c95eaa01f` — LAND
 
 - **Branch:** `codex/midi-played-release` (`c95eaa01f`, commits `26c1dc066` & `c95eaa01f`: SC-50 & SC-239)
