@@ -843,7 +843,8 @@ StoreFileResult Store::prepareFileSave(const fs::path& output, StoreSaveKind kin
         }
         auto state = std::make_unique<StoreFileSave::Data>();
         state->kind = kind;
-        state->upgradeCopy = kind == StoreSaveKind::saveAs && !upgradeRefusal_.empty();
+        state->upgradeCopy = kind == StoreSaveKind::saveAs && major_ == kSchemaMajor &&
+                             minor_ < kSchemaMinor && essentialExtensionProblem(kUserVersion).empty();
         state->collision = collision;
         state->copyPolicy = kind == StoreSaveKind::copy ? copyPolicy : StoreCopyPolicy::preserve;
         state->openEditors = std::move(openEditors);
