@@ -832,6 +832,7 @@ class ArrangementCanvas final : public juce::Component,
         std::uint64_t right = 0, generation = 0;
         float originY = 0, initialTension = 0, tension = 0, direction = 1;
         bool cancelled = false;
+        float tensionAt(float y) const noexcept;
     };
     std::optional<AutomationCurveDrag> automationCurveDrag_;
     void commitAutomationCurve(const AutomationPick &left, std::uint64_t right, std::uint8_t shape, float tension);
@@ -861,6 +862,7 @@ class ArrangementCanvas final : public juce::Component,
     std::int64_t clipEdge(std::int64_t tick, bool forward) const;
     enum class ResizeEdge { None, Left, Right };
     void beginResize(const engine::ClipNode &, std::int64_t track, ResizeEdge, bool stretch = false);
+    void resizeAtPointer(const juce::MouseEvent &);
     void resizeTo(std::int64_t tick, std::int64_t minLength);
     std::optional<std::int64_t> commitResize();
     // Shift+click: the selection from its anchor to the point clicked, across tracks too (§6.9).
@@ -878,6 +880,7 @@ class ArrangementCanvas final : public juce::Component,
     std::int64_t moving_ = 0, movingFrom_ = 0, movingTo_ = 0, grabTicks_ = 0, movingSource_ = 0, movingTrack_ = 0;
     std::int64_t resizing_ = 0, resizeTrack_ = 0, resizeStart_ = 0, resizeFrom_ = 0, resizeLength_ = 0;
     std::optional<std::int64_t> resizeLimit_;
+    std::optional<juce::Point<float>> resizePointer_; // where the last preview was read
     ResizeEdge resizeEdge_ = ResizeEdge::None;
     bool keyResize_ = false, stretching_ = false;
     std::optional<std::pair<std::int64_t, std::int64_t>> clipTimeBounds_;

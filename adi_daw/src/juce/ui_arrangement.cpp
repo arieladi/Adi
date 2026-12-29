@@ -344,7 +344,9 @@ void ArrangementOverview::mouseDrag(const juce::MouseEvent &e) {
     view.geometry.zoom(std::exp(-d.y * .02), view.canvas.getWidth() / 2.);
     view.changed(ArrangementView::Persist::OnRelease);
 }
-void ArrangementOverview::mouseUp(const juce::MouseEvent &) {
+void ArrangementOverview::mouseUp(const juce::MouseEvent &e) {
+    if (e.position != last)
+        mouseDrag(e);
     if (std::exchange(pressMoved_, false))
         view.root.flushPersist();
 }
@@ -1884,9 +1886,11 @@ void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
         changed(Persist::OnRelease);
     }
 }
-void ArrangementView::mouseUp(const juce::MouseEvent &) {
+void ArrangementView::mouseUp(const juce::MouseEvent &e) {
     if (const auto held = std::exchange(pressedTopButton_, std::nullopt))
         repaint(topButton(*held).toNearestInt());
+    if (elapsedTimeRulerDragX_ && *elapsedTimeRulerDragX_ != e.position.x)
+        mouseDrag(e);
     const bool flush = elapsedTimeRulerDragX_.has_value() && std::exchange(elapsedTimeRulerMoved_, false);
     elapsedTimeRulerDragX_.reset();
     if (flush)
@@ -5087,7 +5091,10 @@ void TimelineRuler::mouseDrag(const juce::MouseEvent &e) {
     last = e.position;
     view.changed(ArrangementView::Persist::OnRelease);
 }
-void TimelineRuler::mouseUp(const juce::MouseEvent &) {
+void TimelineRuler::mouseUp(const juce::MouseEvent &e) {
+    // SC-491: the pointer can move again after the last drag event.
+    if (e.position != last)
+        mouseDrag(e);
     if (std::exchange(pressMoved_, false))
         view.root.flushPersist();
 }
@@ -8254,6 +8261,11 @@ bool ArrangementCanvas::commitAutomationDrag(const AutomationDrag &drag) {
     return true;
 }
 
+float ArrangementCanvas::AutomationCurveDrag::tensionAt(float y) const noexcept {
+    const auto delta = (y - originY) / kCurveTensionDragPixels;
+    return std::clamp(initialTension + delta * direction, -1.f, 1.f);
+}
+
 std::optional<ArrangementCanvas::AutomationCurvePreview>
 ArrangementCanvas::automationCurvePreview(const LaneBody &body, const TrackEnvelope &envelope) const {
     if (!automationCurveDrag_ || view.root.drawMode() || !envelope.lane || !envelope.data)
@@ -10917,8 +10929,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     if (automationCurveDrag_) {
         auto &drag = *automationCurveDrag_;
         if (!drag.cancelled && pressMoved(e)) {
-            const auto delta = (e.position.y - drag.originY) / kCurveTensionDragPixels;
-            drag.tension = std::clamp(drag.initialTension + delta * drag.direction, -1.f, 1.f);
+            drag.tension = drag.tensionAt(e.position.y);
             repaint();
         }
         return;
@@ -10982,12 +10993,7 @@ void ArrangementCanvas::updateLaneDrag(const juce::MouseEvent &e, bool scroll) {
         if (!pressMoved(e))
             return;
         const bool scrolled = view.edgeScroll(e.x, e.y, true, false);
-        const auto step = static_cast<std::int64_t>(view.geometry.gridQuarters() * textproj::kPPQ);
-        const auto raw = view.geometry.tick(e.x);
-        const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
-        const bool snaps = view.snaps(e.mods);
-        const auto tick = !snaps ? raw : (raw - down <= up - raw ? down : up);
-        resizeTo(tick, snaps || resizeEdge_ == ResizeEdge::Right ? std::max<std::int64_t>(1, step) : 1);
+        resizeAtPointer(e);
         if (scrolled)
             view.frame(true);
         repaint();
@@ -11174,10 +11180,12 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     if (automationCurveDrag_) {
         auto drag = std::move(*automationCurveDrag_);
         automationCurveDrag_.reset();
-        if (!drag.cancelled && pressMoved(e) &&
-            drag.generation == view.root.committedGeneration() && drag.tension != drag.initialTension) {
-            const auto shape = drag.tension == 0 ? engine::CurveShape::Linear : engine::CurveShape::Bezier;
-            commitAutomationCurve(drag.left, drag.right, static_cast<std::uint8_t>(shape), drag.tension);
+        if (!drag.cancelled && pressMoved(e) && drag.generation == view.root.committedGeneration()) {
+            const auto tension = drag.tensionAt(e.position.y);
+            if (tension != drag.initialTension) {
+                const auto shape = tension == 0 ? engine::CurveShape::Linear : engine::CurveShape::Bezier;
+                commitAutomationCurve(drag.left, drag.right, static_cast<std::uint8_t>(shape), tension);
+            }
         }
         repaint();
         return;
@@ -11271,6 +11279,10 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         return;
     }
     if (resizing_ != 0 && !keyResize_) {
+        // The last movement can arrive on release. Use the current view without scrolling it again. A still
+        // release keeps the preview, also when Alt was let go first or Follow has moved the view.
+        if (pressMoved(e) && resizePointer_ != e.position)
+            resizeAtPointer(e);
         auto &sel = view.geometry.selection;
         if (const auto tick = commitResize()) {
             if (resizeEdge_ == ResizeEdge::Left)
@@ -11443,6 +11455,7 @@ void ArrangementCanvas::beginResize(const engine::ClipNode &clip, std::int64_t t
     resizeStart_ = clip.posTicks;
     resizeFrom_ = resizeLength_ = clip.lengthTicks;
     resizeEdge_ = edge;
+    resizePointer_.reset();
     resizeLimit_.reset();
     if (edge == ResizeEdge::Right && !stretching_ && clip.audio && !clip.loopEnabled) {
         try {
@@ -11458,6 +11471,16 @@ void ArrangementCanvas::beginResize(const engine::ClipNode &clip, std::int64_t t
 
 std::int64_t ArrangementCanvas::resizedLength() const noexcept {
     return resizeLimit_ ? std::min(resizeLength_, *resizeLimit_) : resizeLength_;
+}
+
+void ArrangementCanvas::resizeAtPointer(const juce::MouseEvent &e) {
+    resizePointer_ = e.position;
+    const auto step = static_cast<std::int64_t>(view.geometry.gridQuarters() * textproj::kPPQ);
+    const auto raw = view.geometry.tick(e.x);
+    const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
+    const bool snaps = view.snaps(e.mods);
+    const auto tick = !snaps ? raw : (raw - down <= up - raw ? down : up);
+    resizeTo(tick, snaps || resizeEdge_ == ResizeEdge::Right ? std::max<std::int64_t>(1, step) : 1);
 }
 
 void ArrangementCanvas::resizeTo(std::int64_t tick, std::int64_t minLength) {
