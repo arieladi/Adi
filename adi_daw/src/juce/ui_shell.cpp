@@ -3923,7 +3923,7 @@ bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const 
     request.selBefore = session_.advisory();
     return edited(submitter_.submit(std::move(request)));
 }
-bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops) {
+bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops, const RackAutoSelect::Switches *copiedRacks) {
     if (ops.empty())
         return true;
     try {
@@ -3932,7 +3932,7 @@ bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops) {
         return fail(e.what());
     }
     ops.front().selBefore = session_.advisory();
-    return edited(submitter_.submit(std::move(ops)));
+    return edited(submitter_.submit(std::move(ops)), copiedRacks);
 }
 bool AdiRootComponent::writeControllerPoint(const controllers::Address &address, const controllers::Point &point,
                                             const std::optional<std::int64_t> &expectedHead) {
@@ -4072,7 +4072,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
         const auto beforeFoot = std::find_if(order.begin(), order.end(), [](const auto *t) { return rank(*t) != 0; });
         const auto index = static_cast<std::int64_t>(beforeFoot - order.begin());
         auto drop = detail::copyTrackForClipDrop(submitter_.store().db(), source, clip, copy, track->parent, index,
-                                                retainedDeviceId ? retainedDeviceId() : 0);
+                                                retainedDeviceId ? retainedDeviceId() : 0, &persistence_.rackAutoSelect());
         const char *label = copy ? "Copy Clip to New Track" : "Drop Clip(s)";
         std::vector<OpRequest> ops;
         ops.push_back(op("track.create", {{"id", drop.id}, {"kind", track->kind}, {"name", track->name},
@@ -4092,7 +4092,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
             drop.moveEnvelopes->label = label;
             ops.push_back(std::move(*drop.moveEnvelopes));
         }
-        if (!submitEdits(std::move(ops)))
+        if (!submitEdits(std::move(ops), &drop.switches))
             return false;
         arrangement.revealTrack = drop.id;
         selectClip(drop.clip);
@@ -4457,6 +4457,7 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             for (const auto *source : sources) {
                 AppCommands::TrackCopy::Track track{source->kind, source->name, source->parent, source->indexInParent,
                                                     detail::captureTrackForCopy(store.db(), source->id)};
+                track.switches = detail::captureTrackSwitches(track.contents, persistence_.rackAutoSelect());
                 if (command != ClipCommand::Cut && copyTrackDevices) {
                     OpTransactionInputs inputs;
                     if (!copyTrackDevices(track.contents, inputs, error))
@@ -4548,14 +4549,17 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
         RowIds ids(store.db());
         std::vector<std::int64_t> made;
         std::vector<OpRequest> requests;
+        RackAutoSelect::Switches copiedRacks;
         for (std::size_t k = 0; k < copy.tracks.size(); ++k) {
-            const auto &held = copy.tracks[k];
+            auto &held = copy.tracks[k];
             const auto &order = orders.at(parents[k]);
             const auto at = std::find_if(order.begin(), order.end(), [&](const Slot &slot) {
                 return slot.track == nullptr && slot.copy == k;
             });
             const auto index = static_cast<std::int64_t>(at - order.begin());
-            auto contents = detail::copyTrackContents(store.db(), held.contents, sourceParents[k], index, retained, &ids);
+            auto contents = detail::copyTrackContents(store.db(), held.contents, sourceParents[k], index, retained,
+                                                      &ids, &held.switches);
+            copiedRacks.merge(held.switches);
             const auto id = contents.at("root").get<std::int64_t>();
             made.push_back(id);
             requests.push_back(op("track.create", {{"id", id}, {"kind", held.kind}, {"name", held.name},
@@ -4572,14 +4576,14 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
                     requests.push_back(op("track.reorder", {{"id", order[i].track->id}, {"index", static_cast<std::int64_t>(i)}},
                                           label));
         if (copy.inputs.stateBlobs.empty()) {
-            if (!submitEdits(std::move(requests))) return false;
+            if (!submitEdits(std::move(requests), &copiedRacks)) return false;
         } else {
             CommitOptions options;
             options.expectHead.emplace(OpJournal(store).headSeq());
             requests.front().selBefore = session_.advisory();
             if (!edited(submitter_.commitPrepared(requests, [&](Store &destination, Actor) {
                     return OpJournal(destination).commitCaptured(requests, appliedSource(destination), options, copy.inputs);
-                })))
+                }), &copiedRacks))
                 return false;
         }
         sel.track = made.front();
@@ -5350,9 +5354,13 @@ bool AdiRootComponent::splitAtMarker() {
     }
     return true;
 }
-bool AdiRootComponent::edited(const SubmitResult &result) {
+bool AdiRootComponent::edited(const SubmitResult &result, const RackAutoSelect::Switches *copiedRacks) {
     if (!result)
         return fail(result.error);
+    // Publish only committed IDs, before the document follows the edit.
+    if (copiedRacks)
+        for (const auto &[id, on] : *copiedRacks)
+            persistence_.rackAutoSelect().set(id, on);
     arrangement.followPaused = true; // an edit pauses Follow (§6.2)
     if (afterEdit)
         afterEdit();

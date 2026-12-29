@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "adi/ops.hpp"
+#include "adi/rack_auto_select.hpp"
 #include <cstddef>
 #include <string_view>
 namespace adi { class RowIds; }
@@ -16,21 +17,27 @@ inline bool isRackUndoPacket(const Payload& inverse) {
 // The journal owns the transaction. Audio and shared plug-in blobs stay pooled.
 Payload captureTrack(SQLite::Database&,std::int64_t);
 Payload captureTrackForCopy(SQLite::Database &, std::int64_t);
+// Keep live switches alongside the clipboard image, including racks in child chains.
+RackAutoSelect::Switches captureTrackSwitches(const Payload &capture, const RackAutoSelect &live);
 // Re-key a captured track and its owned rows for an ordinary track.create op.
 // All referenced pooled assets belong to the same project. The source may have
 // been cut since capture, so new identities also skip every captured identity.
 // Several copies made for one batch share `ids`, so no two take the same identity.
+// A private copy of the clipboard switches is re-keyed for publication on success.
 Payload copyTrackContents(SQLite::Database &, const Payload &capture, std::int64_t parent, std::int64_t index,
-                          std::int64_t retainedDeviceId = 0, RowIds *ids = nullptr);
+                          std::int64_t retainedDeviceId = 0, RowIds *ids = nullptr,
+                          RackAutoSelect::Switches *switches = nullptr);
 struct ClipDropTrack {
     Payload contents;
     std::int64_t id = 0, clip = 0;
     std::optional<OpRequest> moveEnvelopes;
+    RackAutoSelect::Switches switches{};
 };
 // Clone the source track's device chain and static settings. Copy carries the one clip; Move
 // keeps the original clip id and transfers its envelopes to the cloned device/track lanes.
 ClipDropTrack copyTrackForClipDrop(SQLite::Database &, std::int64_t source, std::int64_t clip, bool copy,
-                                  std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId = 0);
+                                  std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId = 0,
+                                  const RackAutoSelect *live = nullptr);
 // SC-143: the source and destination can be different stores. Keep pooled ids
 // for the caller to resolve by hash or plug-in identity before publication.
 // Clips in Session slots stay out, since their scenes belong to the source song.

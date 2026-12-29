@@ -363,6 +363,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
             std::string kind, name;
             std::int64_t parent = 0, index = 0;
             Payload contents;
+            RackAutoSelect::Switches switches{};
         };
         std::string sourceFile;
         std::vector<Track> tracks;
@@ -1101,7 +1102,7 @@ class AdiRootComponent final : public juce::Component,
     bool submitEdit(const std::string &op, Payload payload, const char *label);
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
-    bool submitEdits(std::vector<OpRequest> ops);
+    bool submitEdits(std::vector<OpRequest> ops, const RackAutoSelect::Switches *copiedRacks = nullptr);
     bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo
@@ -1446,7 +1447,7 @@ class AdiRootComponent final : public juce::Component,
     // The registry gives the shared brace an Undo step and keeps the performance switches outside it.
     bool submitTransport(LoopEdit edit);
     // After a submit: a refusal to the Status Bar; an edit pauses Follow and repaints.
-    bool edited(const SubmitResult &);
+    bool edited(const SubmitResult &, const RackAutoSelect::Switches *copiedRacks = nullptr);
     bool focusView(int);
     bool keyboardFocusMark_ = false;
     struct FocusMarkClicks final : juce::MouseListener {

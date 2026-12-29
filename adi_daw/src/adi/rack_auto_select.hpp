@@ -15,6 +15,7 @@ namespace adi {
 // does: the set of racks that are on, in its window state; every other rack is off.
 class RackAutoSelect {
 public:
+    using Switches = std::map<std::int64_t, bool>;
     explicit RackAutoSelect(SQLite::Database& db);
     bool enabled(std::int64_t device, bool drum) const {
         const auto it = switches_.find(device);
@@ -30,7 +31,7 @@ public:
     void write(SQLite::Database& db) const;
 
 private:
-    std::map<std::int64_t, bool> switches_;
+    Switches switches_;
     bool stored_ = false;
 };
 
