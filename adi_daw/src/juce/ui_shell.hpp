@@ -1447,6 +1447,7 @@ class AdiRootComponent final : public juce::Component,
     // Transport edits leave Follow running and re-read the session after commit (afterEdit).
     // The registry gives the shared brace an Undo step and keeps the performance switches outside it.
     bool submitTransport(LoopEdit edit);
+    bool saveView(bool keepStatus);
     // After a submit: a refusal to the Status Bar; an edit pauses Follow and repaints.
     bool edited(const SubmitResult &, const RackAutoSelect::Switches *copiedRacks = nullptr);
     bool focusView(int);
@@ -1469,6 +1470,7 @@ class AdiRootComponent final : public juce::Component,
     std::string window_;
     WindowState state_;
     bool persistDeferred_ = false;
+    bool keepStatusOnFlush_ = false;
     std::optional<std::chrono::steady_clock::time_point> persistFirst_, persistDue_;
     // Why the last save of the view failed, while the Status Bar may still show it (SC-699).
     std::string viewSaveError_;

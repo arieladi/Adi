@@ -3658,6 +3658,9 @@ void AdiRootComponent::resizeBrowser(int width) {
         resized();
 }
 bool AdiRootComponent::persist() {
+    return saveView(saidSinceViewSave_);
+}
+bool AdiRootComponent::saveView(bool keepStatus) {
     persistDeferred_ = false;
     persistFirst_.reset();
     persistDue_.reset();
@@ -3666,9 +3669,8 @@ bool AdiRootComponent::persist() {
     // SC-699: what a gesture said stays in the Status Bar through the saves of that gesture, such as the
     // one view.changed() makes. A save in a later gesture clears it, as does this save's own old failure.
     std::string error;
-    const bool said = saidSinceViewSave_;
     if (persistence_.save(window_, state_, error)) {
-        if (!error_.empty() && (!said || error_ == viewSaveError_)) {
+        if (!error_.empty() && (!keepStatus || error_ == viewSaveError_)) {
             error_.clear();
             dirty_.mark(DirtySet::Status);
         }
@@ -3681,6 +3683,10 @@ bool AdiRootComponent::persist() {
     return false;
 }
 void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
+    // SC-699: several drag events can request the same save on release.
+    const bool continuingDrag = waitForEnd && persistDeferred_ && !persistDue_;
+    if (!continuingDrag)
+        keepStatusOnFlush_ = saidSinceViewSave_;
     persistDeferred_ = true;
     if (waitForEnd) {
         persistFirst_.reset();
@@ -3696,7 +3702,7 @@ void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
 bool AdiRootComponent::flushPersist() {
     if (!persistDeferred_)
         return true;
-    return persist();
+    return saveView(keepStatusOnFlush_);
 }
 juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
     // Live 12's order (manual 18.1, the Mixer View Control's options menu). Volume always shows in
@@ -5378,8 +5384,11 @@ bool AdiRootComponent::edited(const SubmitResult &result, const RackAutoSelect::
 void AdiRootComponent::say(std::string message) {
     if (onStatusMessage && !message.empty() && message != error_)
         onStatusMessage(message);
-    if (!message.empty())
+    if (!message.empty()) {
         saidSinceViewSave_ = true;
+        if (persistDeferred_)
+            keepStatusOnFlush_ = true;
+    }
     error_ = std::move(message);
     dirty_.mark(DirtySet::Status);
 }

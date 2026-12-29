@@ -1299,6 +1299,27 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     ruler.mouseDrag(dragAt(ruler, at, at, primary));
     check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.x(anchor) - at.x) < 1e-6,
           "dragging back up zooms out around the same point");
+    ruler.mouseUp(dragAt(ruler, at, at));
+
+    // SC-491: the last movement can arrive only in the release event.
+    const auto rulerSaved = [&] { return document->views().load("arrangement-ruler-navigation"); };
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseUp(dragAt(ruler, at, at.translated(0.f, 1.f)));
+    check(std::abs(geometry.scale - 64.) < 1e-6, "SC-491: a slight slip on release still counts as a click");
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseUp(dragAt(ruler, at, below));
+    check(geometry.scale > 64. && std::abs(geometry.x(anchor) - at.x) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - geometry.scale) < 1e-6,
+          "SC-491: a quick downward release zooms at the pointer and saves the new scale");
+    geometry.left = 4.;
+    geometry.scale = 64.;
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseDrag(dragAt(ruler, at, below, primary));
+    ruler.mouseUp(dragAt(ruler, at, at));
+    check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.left - 4.) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - 64.) < 1e-6,
+          "SC-491: releasing back at the start restores and saves the original view");
+    geometry.scale = 64.;
 
     auto &canvas = arrangement.canvas;
     const juce::Point<float> lane{192.f, 25.f};
@@ -1339,6 +1360,9 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     ruler.mouseDrag(dragAt(ruler, at, diagonal, primary));
     check(geometry.scale == 64. && geometry.left == 5.,
           "with ruler zoom off, diagonal drag still pans by its horizontal movement");
+    ruler.mouseUp(dragAt(ruler, at, diagonal.translated(-64.f, 14.f)));
+    check(geometry.scale == 64. && geometry.left == 6. && rulerSaved().timelineLeft == 6.,
+          "SC-491: with zoom off, the last diagonal movement pans through release without zooming");
     check(settings.reset(rulerZoomKey, {}, error), "restore the default ruler zoom setting");
     commands.reload();
     ruler.mouseDown(pressAt(ruler, at, primary));
@@ -1362,6 +1386,35 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     check(geometry.left == 5. && geometry.scale == 64. && arrangement.followPaused,
           "SC-366: dragging the time ruler sideways pans at its current zoom and pauses Follow");
     arrangement.mouseUp(pressAt(arrangement, elapsedSideways));
+    arrangement.followPaused = false;
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsed.translated(-1.f, 0.f)));
+    check(geometry.left == 5. && !arrangement.followPaused,
+          "SC-366: a small slip on release leaves the time ruler and Follow alone");
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseDrag(dragAt(arrangement, elapsed, elapsedSideways, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsed));
+    check(geometry.left == 5. && rulerSaved().timelineLeft == 5.,
+          "SC-366: releasing back at the start saves the original position below the lanes");
+    geometry.left = 5.;
+    arrangement.followPaused = false;
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsedSideways));
+    check(geometry.left == 6. && rulerSaved().timelineLeft == 6. && geometry.scale == 64. && arrangement.followPaused,
+          "SC-366: a quick release below the lanes pans, pauses Follow and saves the position without zooming");
+
+    auto &overview = arrangement.overview;
+    const auto centre = canvas.getWidth() / 2.;
+    const auto centreBeat = geometry.left + centre / geometry.scale;
+    arrangement.followPaused = false;
+    overview.mouseDown(pressAt(overview, at, primary));
+    overview.mouseUp(dragAt(overview, at, at.translated(0.f, -1.f)));
+    check(geometry.scale == 64. && !arrangement.followPaused, "SC-501: a slight slip in the Overview stays a click");
+    overview.mouseDown(pressAt(overview, at, primary));
+    overview.mouseUp(dragAt(overview, at, at.translated(0.f, -8.f)));
+    check(geometry.scale > 64. && std::abs(geometry.left + centre / geometry.scale - centreBeat) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - geometry.scale) < 1e-6 && arrangement.followPaused,
+          "SC-501: a quick Overview drag zooms about the centre and saves the view at release");
 }
 void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
     std::string error;
@@ -1427,9 +1480,13 @@ void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
         }
         overviewDragWrites = totalChanges() - mark;
         mark = totalChanges();
-        overview.mouseUp(dragAt(overview, overAt, pos));
+        const double releaseLeft = geometry.left + 12. * static_cast<double>(overview.span()) /
+                                                      textproj::kPPQ / std::max(1, overview.getWidth());
+        overview.mouseUp(dragAt(overview, overAt, pos.translated(12.f, 0.f)));
         overviewUpWrites = totalChanges() - mark;
         const auto afterOverview = document->views().load("arrangement-persist-budget");
+        check(std::abs(geometry.left - releaseLeft) < 1e-6 && std::abs(afterOverview.timelineLeft - releaseLeft) < 1e-6,
+              "SC-501: the Overview includes the final horizontal movement in its one saved position");
         check(std::abs(afterOverview.timelineLeft - geometry.left) < 1e-6 &&
                   std::abs(afterOverview.pixelsPerQuarter - geometry.scale) < 1e-6,
               "overview drag persists final position and zoom on release");
@@ -27141,6 +27198,34 @@ void statusSaysThroughViewSave(AppCommands &commands, const std::filesystem::pat
     root.frame();
     check(root.error().empty() && !root.status.messageText().contains("Computer Keyboard"),
           "SC-699: a wheel scroll clears the octave sentence when it saves the view");
+    // Reverse the order: the scroll's pending save must not erase a newer message.
+    const auto savedLeft = persistence.load("status-says").timelineLeft;
+    root.arrangement.mouseWheelMove(pressAt(root.arrangement, {300.f, 200.f}, juce::ModifierKeys::shiftModifier),
+                                    {0.f, -0.05f, false, false, false});
+    check(std::abs(geo.left - savedLeft) > 1e-6 && persistence.load("status-says").timelineLeft == savedLeft,
+          "SC-699: the second scroll has moved the view but its save is pending");
+    logged.clear();
+    check(root.keyPressed(juce::KeyPress('x', 0, 'x')), "SC-699: X changes octave while the scroll save is pending");
+    const auto newer = root.error();
+    root.frame();
+    check(root.flushPersist() && std::abs(persistence.load("status-says").timelineLeft - geo.left) < 1e-6,
+          "SC-699: flushing the pending scroll saves the new position");
+    root.frame();
+    check(newer.starts_with("Computer Keyboard: Your current octave is ") && root.error() == newer &&
+              root.status.messageText() == juce::String(newer) && logged == std::vector<std::string>{newer},
+          "SC-699: the earlier scroll save leaves the newer octave message on screen and logs it once");
+    // A gesture can also say something before scheduling its own save on release.
+    says("a save on release after another frame", [&] {
+        root.say(kept);
+        root.arrangement.changed(ArrangementView::Persist::OnRelease);
+        root.frame();
+        root.arrangement.changed(ArrangementView::Persist::OnRelease);
+        root.frame();
+        check(root.flushPersist(), "SC-699: the release saves the view");
+        root.frame();
+    });
+    root.arrangement.changed(ArrangementView::Persist::OnRelease);
+    check(root.flushPersist() && root.error().empty(), "SC-699: the next release clears the old message");
     octave("a zoom key");
     check(root.keyPressed(juce::KeyPress('=', 0, '=')), "SC-699: = zooms in");
     root.frame();

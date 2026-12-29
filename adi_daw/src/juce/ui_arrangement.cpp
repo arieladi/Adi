@@ -344,7 +344,9 @@ void ArrangementOverview::mouseDrag(const juce::MouseEvent &e) {
     view.geometry.zoom(std::exp(-d.y * .02), view.canvas.getWidth() / 2.);
     view.changed(ArrangementView::Persist::OnRelease);
 }
-void ArrangementOverview::mouseUp(const juce::MouseEvent &) {
+void ArrangementOverview::mouseUp(const juce::MouseEvent &e) {
+    if (e.position != last)
+        mouseDrag(e);
     if (std::exchange(pressMoved_, false))
         view.root.flushPersist();
 }
@@ -1884,9 +1886,11 @@ void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
         changed(Persist::OnRelease);
     }
 }
-void ArrangementView::mouseUp(const juce::MouseEvent &) {
+void ArrangementView::mouseUp(const juce::MouseEvent &e) {
     if (const auto held = std::exchange(pressedTopButton_, std::nullopt))
         repaint(topButton(*held).toNearestInt());
+    if (elapsedTimeRulerDragX_ && *elapsedTimeRulerDragX_ != e.position.x)
+        mouseDrag(e);
     const bool flush = elapsedTimeRulerDragX_.has_value() && std::exchange(elapsedTimeRulerMoved_, false);
     elapsedTimeRulerDragX_.reset();
     if (flush)
@@ -5087,7 +5091,10 @@ void TimelineRuler::mouseDrag(const juce::MouseEvent &e) {
     last = e.position;
     view.changed(ArrangementView::Persist::OnRelease);
 }
-void TimelineRuler::mouseUp(const juce::MouseEvent &) {
+void TimelineRuler::mouseUp(const juce::MouseEvent &e) {
+    // SC-491: the pointer can move again after the last drag event.
+    if (e.position != last)
+        mouseDrag(e);
     if (std::exchange(pressMoved_, false))
         view.root.flushPersist();
 }
