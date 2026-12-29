@@ -2048,7 +2048,8 @@ StoreFileResult library::save(const Item &item, const std::filesystem::path &des
             title.bind(1, media::pathUtf8(destination.stem()));
             title.exec();
         }
-        const auto result = commit(*project, prepare(*project, item), Actor::User);
+        // Collect below owns the copy and its portable library filename.
+        const auto result = commit(*project, prepare(*project, item, 0, 0, 0, 48000., false), Actor::User);
         if (!result.ok)
             return {false, result.error, {}};
         const auto collected = project->collectAllAndSave();

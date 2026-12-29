@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/library_transfer.hpp"
 #include "adi/json_reader.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/clip_image.hpp"
@@ -28,8 +29,9 @@ void append(Transfer &transfer, std::string type, Payload payload, const char *k
     op.targetId = id;
     op.label = transfer.clip ? "Import Clip" : "Import Track";
 }
-void dependencies(SQLite::Database &db, const Item &item, Payload &rows, Transfer &transfer, bool withDevices,
+void dependencies(Store &store, const Item &item, Payload &rows, Transfer &transfer, bool withDevices, bool copyIn,
                   std::span<detail::ClipDropTrack> otherTracks = {}) {
+    auto &db = store.db();
     std::set<Id> audio;
     if (!withDevices)
         for (const auto &entry : rows)
@@ -42,10 +44,27 @@ void dependencies(SQLite::Database &db, const Item &item, Payload &rows, Transfe
             continue;
         SQLite::Statement match(db, "SELECT id FROM media_files WHERE hash_blake3=?");
         match.bind(1, source.at("hash_blake3").get<std::string>());
-        if (match.executeStep()) {
-            mediaIds[id] = match.getColumn(0).getInt64();
+        const bool existing = match.executeStep();
+        const Id next = existing ? match.getColumn(0).getInt64() : ids.next("media_files");
+        mediaIds[id] = next;
+        if (copyIn) {
+            std::string error;
+            auto file = existing ? media::resolveMedia(media::projectFolder(store), media::mediaRow(db, next), error)
+                                 : std::filesystem::path{};
+            if (file.empty()) file = media::resolveMedia(item.folder, source, error);
+            if (file.empty()) throw std::runtime_error(error);
+            OpRequest request;
+            if (!existing) {
+                request.opType = "media.import";
+                request.payload = {{"id", next}, {"row", source}};
+            }
+            transfer.imports.push_back(clip_edit::stageImportCopy(
+                store, next, request, file, source.at("hash_blake3").get<std::string>()));
+            if (!request.opType.empty())
+                append(transfer, std::move(request.opType), std::move(request.payload), "media", next);
             continue;
         }
+        if (existing) continue;
         auto row = source;
         if (!row.at("rel_path").is_null()) {
             const auto raw = row.at("rel_path").get<std::string>();
@@ -57,8 +76,6 @@ void dependencies(SQLite::Database &db, const Item &item, Payload &rows, Transfe
             row["abs_path_hint"] = media::pathUtf8((item.folder / relative).lexically_normal());
             row["rel_path"] = nullptr;
         }
-        const Id next = ids.next("media_files");
-        mediaIds[id] = next;
         append(transfer, "media.import", {{"id", next}, {"row", row}}, "media", next);
     }
     for (const auto &[id, source] : item.plugins) {
@@ -137,7 +154,8 @@ void clearCoveredSpan(Store &store, const Payload &rows, Transfer &transfer, Id 
 }
 // Live 12 manual 5.3. An occupied track keeps its sound. On an empty track
 // restore the chain after the clip, so a device envelope can refer to it.
-void placeClip(SQLite::Database &db, const Item &item, Payload &rows, Transfer &transfer, Id target) {
+void placeClip(Store &store, const Item &item, Payload &rows, Transfer &transfer, Id target, bool copyIn) {
+    auto &db = store.db();
     SQLite::Statement track(db, "SELECT kind,locked,frozen,EXISTS(SELECT 1 FROM clips WHERE track_id=t.id) OR "
                                 "EXISTS(SELECT 1 FROM device_chains c JOIN devices d ON d.chain_id=c.id "
                                 "WHERE c.track_id=t.id) FROM tracks t WHERE t.id=?");
@@ -148,10 +166,10 @@ void placeClip(SQLite::Database &db, const Item &item, Payload &rows, Transfer &
     const bool empty = track.getColumn(3).getInt() == 0;
     transfer.track = target;
     if (empty)
-        dependencies(db, item, rows, transfer, true);
+        dependencies(store, item, rows, transfer, true, copyIn);
     const auto devices = detail::takeLibraryDevices(db, rows);
     if (!empty)
-        dependencies(db, item, rows, transfer, false);
+        dependencies(store, item, rows, transfer, false, copyIn);
     edit::RowEdits edits(db);
     // Clip envelopes use the target strip's single lane per parameter.
     std::map<Id, Id> reuse;
@@ -303,7 +321,8 @@ Item capture(Store &store, Id track, std::optional<Id> clip) {
     snapshot.commit();
     return item;
 }
-Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retainedDeviceId, double referenceRate) {
+Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retainedDeviceId, double referenceRate, bool copyIn) {
+    if (audio::onAudioThread) throw std::runtime_error("Browser transfers require the owner thread");
     auto &db = store.db();
     Transfer transfer;
     transfer.source = appliedSource(store);
@@ -331,7 +350,7 @@ Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retained
     transfer.track = copies.front().id;
     transfer.clip = copies.front().clip;
     if (!item.clip || target == 0)
-        dependencies(db, item, copies.front().contents.at("rows"), transfer, true,
+        dependencies(store, item, copies.front().contents.at("rows"), transfer, true, copyIn,
                      std::span<detail::ClipDropTrack>(copies).subspan(1));
     std::vector<Payload> states;
     for (auto &copy : copies) {
@@ -361,7 +380,7 @@ Transfer prepare(Store &store, const Item &item, Id target, Id tick, Id retained
         }
         if (target != 0 && item.clip) {
             clearCoveredSpan(store, rows, transfer, target, referenceRate);
-            placeClip(db, item, rows, transfer, target);
+            placeClip(store, item, rows, transfer, target, copyIn);
         } else {
             append(transfer, "track.create", {{"id", copy.id}, {"kind", kind}, {"contents", std::move(copy.contents)}},
                    "track", copy.id);
@@ -380,6 +399,8 @@ CommitResult commit(Store &store, const Transfer &transfer, Actor actor) {
     auto requests = transfer.requests;
     for (auto &op : requests)
         op.actor = actor;
-    return OpJournal(store).commitCaptured(requests, transfer.source, transfer.options, transfer.inputs);
+    return clip_edit::commitWithImports(transfer.imports, transfer.options, [&](const CommitOptions &options) {
+        return OpJournal(store).commitCaptured(requests, transfer.source, options, transfer.inputs);
+    });
 }
 } // namespace adi::library

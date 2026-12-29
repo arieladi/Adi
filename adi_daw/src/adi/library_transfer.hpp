@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/applied_batches.hpp"
+#include "adi/import_copy.hpp"
 #include "adi/op_transaction_resources.hpp"
 #include "adi/store.hpp"
 #include <map>
@@ -25,9 +26,10 @@ struct Transfer {
     std::vector<OpRequest> requests;
     std::int64_t track = 0, clip = 0;
     bool omittedVariations = false;
+    clip_edit::ImportFiles imports;
 };
 Transfer prepare(Store &, const Item &, std::int64_t target = 0, std::int64_t tick = 0,
-                 std::int64_t retainedDeviceId = 0, double referenceRate = 48000.);
+                 std::int64_t retainedDeviceId = 0, double referenceRate = 48000., bool copyIn = true);
 CommitResult commit(Store &, const Transfer &, Actor);
 StoreFileResult save(const Item &, const std::filesystem::path &destination);
 } // namespace adi::library
