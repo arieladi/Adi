@@ -6742,6 +6742,20 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         refresh();
         check(padFlags(72)==0 && padFlags(73)==0, "SC-309: dragging off the button cancels the click");
     }
+    if (auto *button = child(*kick, "Mute")) {
+        const auto at = centre(*button);
+        button->mouseDown(pressAt(*button, at, juce::ModifierKeys::leftButtonModifier));
+        check(root.submitEdit("chain.setMute", {{"id",72},{"muted",true}}, "Mute Kick"),
+              "SC-309: another control mutes Kick while M is held");
+        refresh();
+        button->mouseUp(pressAt(*button, at));
+        refresh();
+        check(padFlags(72)==1, "SC-309: releasing M does not invert the newer mute");
+        if (padFlags(72)==0)
+            (void)document->ops().undo();
+        check(document->ops().undo().ok && padFlags(72)==0, "SC-309: only the intervening mute needs Undo");
+        refresh();
+    }
     check(document->ops().undo().ok, "SC-309: restore the original Hat mapping");
     refresh();
     check(hat->getName()=="Hat", "SC-309: the buttons left no extra Undo step");
