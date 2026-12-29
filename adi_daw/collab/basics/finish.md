@@ -2628,3 +2628,9 @@ CLAIMED SC-366, l-builder-d, 2026-12-29 · Follow-up to `arrangementRulerNavigat
 SC-702 · midiPortBehindSlowDevice in adi_slow_device_tests · planned +85, final +98 / -18. A held note releases once at the Track Activator step and the note on that boundary stays silent, direct to a port and through the staged MIDI To track route. The existing document and output feed gave samples 96000 and 104880 without and with 8880 samples of delay for both 512 and 129 frame blocks. Reinstating the old mute clock locally released the direct note 8880 samples early at both sizes. No physical MIDI port or format change.
 Full run passed on 10bb64d59 with warnings as errors, all six validators, all 27 GUI targets, native export and 16 focused T6 checks passed. The optional FFmpeg comparison was skipped.
 For win: codex/slow-midi-output at 10bb64d59 is ready
+
+## Arrangement automation bend release · checker · 29 December 2026
+
+SC-347 · `automationCurveGestures` · planned about 20 test and 9 product lines, final tests +21 and product +13/−6. Two assertions failed before the focused run timed out at 9cc164551. A bend now follows the release even across the line. One Undo restores the segment. Returning to the original height writes nothing. The interrupted full check had one `adi_scan_cache_tests` diagnostic mismatch and `adi_history_retention_fuzz_tests` timed out at 1500 s. The complete restart at 08f951c9e passed, and each suite also passed three consecutive isolated runs on that commit. Warnings as errors, 6 validators, 394 core suites, all 27 GUI workflow suites, seams, 4 export and 4 plug-in suites passed. Optional external loudness skipped.
+
+For win: codex/sc347-automation-bend-release at 08f951c9e is ready
