@@ -3010,3 +3010,9 @@ For win: codex/save-rescue at 5d561a7c6 is ready
 CLAIMED K03b, core-2, 29 December 2026. Plan ~600 lines for CI scheduling, isolated Windows target selection, coverage proofs and validation.
 K03b, plan ~600 lines, final +804/-99 over K02 including 389 timing rows. Linux Debug warnings as errors and acceptance, full build, two lists verified exactly once (216 + 231), 446 passed, one optional external loudness skip, zero failures. validate_ci 16 scenarios, test_windows_test_parts 5, test_land_checks 286, prior-proof tests 114. Mac memory, hosted linkers, closure and round time need live verification. Windows GUI check stays with win.
 For win: codex/faster-round at de58c6f19 is ready
+
+## Project sessions · core-3 · 2026-12-29
+
+CLAIMED J10-7, core-3, 2026-12-29 · Restore backups and startup choices after history reload, plan 45 lines.
+CLAIMED J10-2, core-3, 2026-12-29 · Report incomplete close checkpoints, plan 100 lines.
+CLAIMED J10-1, core-3, 2026-12-29 · Preserve outside device edits at save and quit, plan 130 lines.
