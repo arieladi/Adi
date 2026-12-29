@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/arrangement-drop-release` at `6a953ec59` — LAND
+
+- **Branch:** `codex/arrangement-drop-release` (`6a953ec59`, commits `2943a608a`..`6a953ec59`: SC-175, SC-181, SC-189, SC-309 pad & overview, SC-464, SC-575)
+- **Diff checked:** `adi_daw/src/juce/ui_arrangement.{hpp,cpp}`, `adi_daw/src/juce/ui_drum_pads.hpp`, `adi_daw/src/juce/smexoscope/widgets/WaveDisplay.{h,cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`eb51d0b6c351`), `codex/sc309-pad-toggle` (`af4dba612102`), `codex/sc547-tempo-point-release` (`3df48f568d60`), and `codex/clip-ruler-release` (`156ba832179c`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - `ArrangementCanvas`: splits `updateLaneDrag(e, bool scroll)` (`ui_arrangement.cpp:10971-11092`) so `mouseUp` (`11145`) delivers final release-only motion for time selection, hand pan, range drag, and clip moves without re-scrolling (`scroll = false`) and skips when stationary (`e.position == last`, with `last = e.position` set on every `mouseDown` at `10418`); keeps a refused Return copy from turning into a move when the copy modifier lifts at the same position (`11332`: `copying_ = copying_ || e.mods.testFlags(clipCopyModifier)`); preserves a previewed new-track drop through vertical lane/time shifts (`11401`: `returnMove || newTrack`).
+  - `DevicePanelView::DrumPads`: quick pad drop past slop swaps in one Undo step while empty pads (`dragKey == -1`) remain blocked (`ui_drum_pads.hpp:91`); overview drag tracks `lastY` and applies release-only movement (`220-231`) while preserving stationary preview across modifier lifts.
+  - `WaveDisplay`: saves `pressMods` on `mouseDown`, clamps crosshair to `bounds - 1` (fixing off-by-one), applies release position on left-button release, and clears crosshair on right-button release (`WaveDisplay.cpp:40-79`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Drag a clip with the copy modifier over a Return track (refused copy preview), then lift the copy modifier without moving and release:** **Does NOT silently move the original clip away.** `e.position == last` skips `updateLaneDrag` (`ui_arrangement.cpp:11145`), keeping `copying_ == true`, and line `11332` (`copying_ || e.mods.testFlags(clipCopyModifier)`) keeps `returnMove` false so the drop is refused and the original stays put.
+  2. **Drag a clip into empty track area to create a new track (or drag a time range and return to start), then release stationary after lanes scroll/resize:** **Does NOT drop onto the wrong track or add a phantom Undo step.** `movingToNewTrack_` is updated on every `updateLaneDrag` (`11034`) and preserved across a stationary release (`11401`: `returnMove || newTrack`), while returning a range drag to start leaves the range unchanged with zero ops.
+  3. **Drag an empty drum pad onto a populated pad, or drag a populated pad quickly past slop (or release the overview stationary after lifting Shift/Ctrl):** **Does NOT corrupt pads or jump the bank.** Empty pads have `dragKey = -1`, so `from < 0` blocks `Pad::mouseUp` (`ui_drum_pads.hpp:91`); populated quick drops verify `to >= 0 && to != from && grid.current()` for one-step Undo swap; overview `mouseUp` (`230`) skips `mouseDrag` when `e.y == lastY`.
+
+---
+
 ## 2026-12-29 — Review: `codex/sc243-midi-tool-menu-delete` at `263705060` — LAND
 
 - **Branch:** `codex/sc243-midi-tool-menu-delete` (`263705060`, commits `70ce45cd7`..`263705060`: SC-243)
