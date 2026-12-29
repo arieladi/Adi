@@ -2794,3 +2794,7 @@ SC-563 · arrangementMidiLateReleaseAcrossWrap in adi_ui_document_tests · plann
 SC-680 · midiCrashRecovery in adi_ui_document_tests · planned +35 / -3, final +34 / -3. When recovery drops a pre-take key, update the affected pass's held-note lookup so the later release reaches the right note. Checked duration and release velocity after an interrupted take using the real recovery journal.
 On 0c6da7b7b with just these tests, four loop checks and one recovery check failed. All 131 focused checks passed with the fixes. Full run passed on 35666db70 with warnings as errors, all six validators, all 27 GUI targets and native export passed. The optional FFmpeg comparison was skipped.
 For win: codex/midi-held-release at 35666db70 is ready
+
+## MIDI timing when a release arrives after the wrap · Codex Pro recorder · 29 December 2026
+CLAIMED SC-50, recorder, 2026-12-29 · follow-up for a held key released during the take just before a loop wrap, delivered in the next pass. Check unmonitored played time against a prompt delivery, and monitored timing. Planned +90 / -4.
+CLAIMED SC-239, recorder, 2026-12-29 · follow-up for the same held key's bend, slide and pressure. Keep the played offsets when the events arrive across the wrap. Planned +25 / -1.
