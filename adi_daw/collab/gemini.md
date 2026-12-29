@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/midi-tool-focus-and-marker-slips` at `b1aafe5cb` — LAND
+
+- **Branch:** `codex/midi-tool-focus-and-marker-slips` (`b1aafe5cb`, commits `f58698db3`..`b1aafe5cb`: SC-243 & SC-230)
+- **Diff checked:** `adi_daw/src/juce/ui_clipview.cpp` (+4/-5), `adi_daw/src/juce/ui_midi_tools.cpp` (+4/-2), `adi_daw/tests/test_ui_shell.cpp` (+61/-1)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`5a70c830da37`). *Landing note:* overlaps `codex/clip-ruler-release` (`7fa3bffb1`) in `adi_daw/src/juce/ui_clipview.cpp` at `NoteEditor::mouseDrag`/`updateDrag` and `NoteEditor::mouseUp` — keep `updateDrag(e, false)` with `(variation ? e.y != to_.y : e.getPosition() != to_) && (pastSlop_ || movedPastSlop(e))` and the `!pastSlop_ && (drag_ == Drag::Band || drag_ == Drag::Chance || drag_ == Drag::Deviation)` guard. Disjoint from `codex/sc243-shaper-release` (`8fadba651`) in `ui_midi_tools.cpp`.
+- **Verdict:** **LAND**
+- **Summary:**
+  - `MidiToolPanel::keyPressed` (`ui_midi_tools.cpp:283-289`): handles `resetKey(key) && hasKeyboardFocus(true)`, resetting `division` to `1/16` only when `division.hasKeyboardFocus(true)` and otherwise returning `true` so Delete/Backspace on focused tool buttons never bubbles out to delete notes or clips.
+  - `NoteEditor::mouseDrag` & `mouseUp` (`ui_clipview.cpp:2813,2982-2984`): applies the shared `movedPastSlop` threshold (`pastSlop_`) to `Drag::Chance` and `Drag::Deviation` both during drag and at release.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Focus a MIDI tool button (Reset, Apply, Auto Apply, voice controls) and press `Delete` or `Backspace` while notes or a clip are selected:** **Does NOT delete the notes or clip, and does NOT reset the Division chooser.** `MidiToolPanel::keyPressed` (`ui_midi_tools.cpp:283-289`) catches `resetKey(key)` when `hasKeyboardFocus(true)`, resets `division` only if `division.hasKeyboardFocus(true)`, and returns `true` so the key stops inside the panel. (Editable child fields still consume Delete/Backspace first in JUCE before parent bubbling.)
+  2. **Click a Chance or Velocity Deviation marker with a 1-pixel slip (with or without an intermediate `mouseDrag` event):** **Does NOT alter Chance/Deviation or add an Undo step.** `NoteEditor::mouseDrag` (`ui_clipview.cpp:2813`) returns early when `!pastSlop_` for `Drag::Chance`/`Drag::Deviation`, and `NoteEditor::mouseUp` (`2983`) gates the release update on `(pastSlop_ || movedPastSlop(e))`.
+  3. **Drag a Velocity Deviation marker past slop, then release stationary after lifting Ctrl/Cmd and moving the lane:** **Does NOT jump or overwrite the previewed deviation.** `to_` was updated to the last drag position (`ui_clipview.cpp:2815`), so `e.y != to_.y` is false at release (`2982`) and `mouseUp` commits the exact displayed preview in one Undo step.
+
+---
+
 ## 2026-12-29 — Review: `codex/clip-ruler-release` at `7fa3bffb1` — LAND
 
 - **Branch:** `codex/clip-ruler-release` (`7fa3bffb1`, 14 commits `20c41f67c`..`7fa3bffb1`: SC-197, SC-192, SC-202, SC-436, SC-225, SC-643, SC-291, SC-536, SC-214, SC-263 + stationary-release guards)
