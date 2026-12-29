@@ -2967,3 +2967,7 @@ CLAIMED K02, core-2, 29 December 2026. Plan ~500 lines for group selection, coun
 ## Imported samples · core-3 · 2026-12-29
 
 CLAIMED PD-17, core-3, 2026-12-29
+
+## Note Editor ruler cancellation · l-builder-d · 29 December 2026
+
+CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to the Note Editor drag release after landing 36 on codex/waveform-cancel. Only the loop and marker handles on the Note Editor ruler in `clipViewTime`. Escape clears the selection but leaves the preview and held drag active. Check Escape and Undo through further movement and release. Plan about 30 test and 24 source lines.
