@@ -3160,7 +3160,8 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             return true;
         }
     }
-    if (code == juce::KeyPress::spaceKey && !mods.isAnyModifierKeyDown() && insert_) {
+    const auto mappedCommand = panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
+    if (insert_ && mappedCommand == AppCommands::PlayStop) {
         const auto range = timeSelection();
         panel.root.playOrStopFrom(range ? range->first : *insert_);
         return true;
@@ -3231,9 +3232,8 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         return true;
     }
     // Quantize, Split or Chop, and Join are the editor's while it has the keyboard.
-    const auto quantizeCommand = panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
-    if (quantizeCommand == AppCommands::Quantize || quantizeCommand == AppCommands::QuantizeSettings) {
-        chooseContextItem(quantizeCommand == AppCommands::Quantize ? kQuantize : kQuantizeSettings);
+    if (mappedCommand == AppCommands::Quantize || mappedCommand == AppCommands::QuantizeSettings) {
+        chooseContextItem(mappedCommand == AppCommands::Quantize ? kQuantize : kQuantizeSettings);
         return true;
     }
     if (k == juce::KeyPress('e', juce::ModifierKeys::commandModifier, 0)) {
