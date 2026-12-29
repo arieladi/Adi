@@ -2138,6 +2138,7 @@ bool ArrangementView::command(int id) {
         const auto at = root.timelineTick();
         releaseTakeSelection();
         geometry.selection.insert = geometry.selection.start = geometry.selection.end = at;
+        follow(at, true);
         geometry.selection.clip = 0;
         geometry.selection.pickedClips.clear();
         geometry.selection.marked = true;
@@ -12546,6 +12547,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
             const auto at = sel.start == sel.end
                 ? geo.nextGridLine(sel.insert, forward)
                 : (forward ? std::max(sel.start, sel.end) : std::min(sel.start, sel.end));
+            view.follow(at, true);
             selectAutomationSpan(at, at);
             view.locate();
         }
@@ -12578,6 +12580,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
                           : forward            ? std::max(sel.start, sel.end)
                                                : std::min(sel.start, sel.end);
         sel.insert = sel.start = sel.end = clipEdge(from, forward);
+        view.follow(sel.insert, true);
         sel.clip = 0;
         sel.pickedClips.clear();
         sel.marked = true;
@@ -12590,6 +12593,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
         // Move Clips with Arrow Keys off (§41.1.1): left collapses the selection to its start,
         // right to its end.
         sel.insert = sel.start = sel.end = forward ? std::max(sel.start, sel.end) : std::min(sel.start, sel.end);
+        view.follow(sel.insert, true);
         sel.clip = 0;
         sel.pickedClips.clear();
         view.locate();
@@ -12667,6 +12671,7 @@ bool ArrangementCanvas::arrow(bool forward, const juce::ModifierKeys &mods) {
     }
     // The insert marker moves by the grid.
     sel.insert = sel.start = sel.end = geo.nextGridLine(sel.marked ? sel.insert : 0, forward);
+    view.follow(sel.insert, true);
     sel.marked = true;
     view.locate();
     view.changed();
