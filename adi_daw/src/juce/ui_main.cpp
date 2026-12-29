@@ -2554,9 +2554,14 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         if (quitAfterExport_ || pluginStateQuit_.pending())
             return;
+        if (root_ && !root_->commitInfoText())
+            return;
         confirmExportInterruption("Quitting ADI", [this] { finishQuit(); });
     }
     void finishQuit() {
+        // An export can defer quitting while the editor is still available.
+        if (root_ && !root_->commitInfoText())
+            return;
         if (export_.joinable()) {
             quitAfterExport_ = true;
             showExportQuitProgress();
@@ -2756,8 +2761,11 @@ class AdiApplication final : public juce::JUCEApplication,
     bool install(const juce::File &file, bool create, std::unique_ptr<ProjectDocument> next,
                  ProjectPluginLoad plugins, bool afterHistoryReload = false) {
         const juce::ScopedValueSetter<bool> installing(installingDocument_, true);
-        if (document_ && !afterHistoryReload && !document_->requirePluginState()) {
-            report(document_->error());
+        // Loading a backup or another project may have taken long enough for another edit.
+        const bool infoRefused = !afterHistoryReload && root_ && !root_->commitInfoText();
+        if (infoRefused || (document_ && !afterHistoryReload && !document_->requirePluginState())) {
+            if (!infoRefused)
+                report(document_->error());
             if (create) {
                 const auto path = next->store().path();
                 std::error_code ignored;

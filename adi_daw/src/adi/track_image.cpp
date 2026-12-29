@@ -548,7 +548,8 @@ class TrackCopyImage {
                 keys_.emplace(identity, allocator.next(identity.first));
     }
 
-    Payload clone(SQLite::Database &db, const Catalog &catalog, std::int64_t parent, std::int64_t index) const {
+    Payload clone(SQLite::Database &db, const Catalog &catalog, std::int64_t parent, std::int64_t index,
+                  RackAutoSelect::Switches *switches = nullptr) const {
         const auto rootKey = identityOf("tracks", originalRoot_);
         const auto id = keys_.at(rootKey);
         Image image(db, catalog);
@@ -583,6 +584,22 @@ class TrackCopyImage {
             if (!image.rows.emplace(newIdentity,
                                     Row{row.table, std::move(key), std::move(values), nullptr}).second)
                 throw std::runtime_error("The duplicate would reuse a row identity.");
+        }
+        if (switches) {
+            RackAutoSelect::Switches copied;
+            for (const auto &[source, on] : *switches) {
+                const auto device = copiedId("devices", source);
+                if (!device) continue;
+                copied.emplace(*device, on);
+                // Only staged songs carry a row in the track.create image. Replace
+                // even an existing row, which may predate the user's last click.
+                if (catalog.tables.contains("rack_auto_select")) {
+                    const Payload key{{"device_id", *device}};
+                    image.rows.insert_or_assign(Identity{"rack_auto_select", key.dump()},
+                        Row{"rack_auto_select", key, {{"device_id", *device}, {"enabled", on ? 1 : 0}}, nullptr});
+                }
+            }
+            *switches = std::move(copied);
         }
         return image.encode(id);
     }
@@ -724,15 +741,27 @@ std::vector<Payload> takeLibraryDevices(SQLite::Database &db, Payload &rows) {
 Payload captureTrackForCopy(SQLite::Database &db, std::int64_t root) {
     return captureCopyRows(db, root, std::nullopt, false);
 }
+RackAutoSelect::Switches captureTrackSwitches(const Payload &capture, const RackAutoSelect &live) {
+    RackAutoSelect::Switches switches;
+    for (const auto &entry : capture.at("rows")) {
+        if (entry.at("table") != "devices" || !entry.at("after").is_null()) continue;
+        const auto &row = entry.at("before");
+        if (row.at("is_rack") == 0) continue;
+        const auto id = signedInteger(row.at("id"));
+        switches.emplace(id, live.enabled(id, row.at("rack_kind") == "drum"));
+    }
+    return switches;
+}
 Payload copyTrackContents(SQLite::Database &db, const Payload &capture, std::int64_t parent, std::int64_t index,
-                          std::int64_t retainedDeviceId, RowIds *ids) {
+                          std::int64_t retainedDeviceId, RowIds *ids, RackAutoSelect::Switches *switches) {
     const Catalog catalog(db);
     if (capture.at("assets") != pooledKeys(db, catalog, capture))
         throw std::runtime_error("The track's media or plug-in identities have changed since it was copied.");
-    return TrackCopyImage(db, catalog, capture, retainedDeviceId, false, ids).clone(db, catalog, parent, index);
+    return TrackCopyImage(db, catalog, capture, retainedDeviceId, false, ids).clone(db, catalog, parent, index, switches);
 }
 ClipDropTrack copyTrackForClipDrop(SQLite::Database &db, std::int64_t source, std::int64_t clip, bool copy,
-                                  std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId) {
+                                  std::int64_t parent, std::int64_t index, std::int64_t retainedDeviceId,
+                                  const RackAutoSelect *live) {
     const Catalog catalog(db);
     const auto clipRow = current(db, catalog.get("clips"), {{"id", clip}});
     if (clipRow.is_null() || signedInteger(clipRow.at("track_id")) != source || !clipRow.at("lane_id").is_null())
@@ -742,7 +771,8 @@ ClipDropTrack copyTrackForClipDrop(SQLite::Database &db, std::int64_t source, st
     const auto captured = image.encode(source);
     const TrackCopyImage prepared(db, catalog, captured, retainedDeviceId);
     ClipDropTrack result;
-    result.contents = prepared.clone(db, catalog, parent, index);
+    if (live) result.switches = captureTrackSwitches(captured, *live);
+    result.contents = prepared.clone(db, catalog, parent, index, &result.switches);
     result.id = result.contents.at("root").get<std::int64_t>();
     if (copy) {
         const auto copied = prepared.copiedId("clips", clip);
