@@ -4077,5 +4077,9 @@ void MixerViewResizer::mouseDrag(const juce::MouseEvent &e) {
     constexpr int step = 18;
     root.resizeMixerView(start - juce::roundToInt(static_cast<double>(e.getDistanceFromDragStartY()) / step) * step);
 }
-void MixerViewResizer::mouseUp(const juce::MouseEvent &) { root.persist(); }
+void MixerViewResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+        mouseDrag(e);
+    root.persist();
+}
 } // namespace adi::ui

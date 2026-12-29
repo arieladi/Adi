@@ -5023,7 +5023,9 @@ void DockResizer::mouseDrag(const juce::MouseEvent &e) {
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - ClipViewResizer::kCloseReach;
     root.resizeDevices(start - e.getDistanceFromDragStartY());
 }
-void DockResizer::mouseUp(const juce::MouseEvent &) {
+void DockResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+        mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);
     if (!std::exchange(moved, false))

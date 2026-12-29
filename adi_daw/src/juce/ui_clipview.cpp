@@ -7882,7 +7882,9 @@ bool ClipViewPanel::resetField(Field field) {
     default: return true; // Transpose and Stretch always return to their defaults after applying.
     }
 }
-void ClipViewPanel::mouseUp(const juce::MouseEvent &) {
+void ClipViewPanel::mouseUp(const juce::MouseEvent &e) {
+    if (edgeDrag_ || thumbDrag_)
+        mouseDrag(e);
     edgeDrag_ = false;
     thumbDrag_ = false;
 }
@@ -8455,7 +8457,9 @@ void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - kCloseReach;
     root.resizeClipView(start - e.getDistanceFromDragStartY());
 }
-void ClipViewResizer::mouseUp(const juce::MouseEvent &) {
+void ClipViewResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e))
+        mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);
     if (!std::exchange(moved, false))

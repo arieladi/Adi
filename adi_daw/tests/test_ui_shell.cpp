@@ -19241,6 +19241,13 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     // Its top edge: dragged up it grows, the arrangement giving way; dragged to the foot it closes.
     auto &resizer = root.clipResizer;
     const int before = root.clipArea().getHeight();
+    const juce::Point<float> gripAt{100.f, 3.f};
+    resizer.mouseDown(pressAt(resizer, gripAt, juce::ModifierKeys::leftButtonModifier));
+    resizer.mouseDrag(dragAt(resizer, gripAt, gripAt.translated(0.f, -28.f)));
+    resizer.mouseUp(dragAt(resizer, gripAt, gripAt));
+    check(root.clipArea().getHeight() == before && ViewStateStore(*store).load("clip-view").clipViewHeight == before,
+          "SC-643: a Clip View edge returned to its start saves the original height");
+    root.resizeClipView(before);
     resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -57.f}));
     resizer.mouseUp(pressAt(resizer, {100.f, -57.f}));
@@ -19273,6 +19280,13 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
         root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, 2.f}));
         check(root.state().docked && root.state().deviceHeight == devices,
               "the Device View's edge: a right-button drag and a one-pixel slip leave its height as it was");
+        auto &deviceGrip = root.dockResizer;
+        deviceGrip.mouseDown(pressAt(deviceGrip, gripAt, juce::ModifierKeys::leftButtonModifier));
+        deviceGrip.mouseUp(dragAt(deviceGrip, gripAt, gripAt.translated(0.f, -18.f)));
+        check(root.state().deviceHeight == devices + 18 &&
+                  ViewStateStore(*store).load("clip-view").deviceHeight == devices + 18,
+              "SC-643: a quick Device View drag saves the released height");
+        root.resizeDevices(devices);
     }
     // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
     // Let go short of the window's foot it stays at its floor; at the very bottom of the window (Live,
@@ -25595,6 +25609,10 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
             panel.mouseUp(dragAt(panel, thumbAt, thumbAt));
             check(atFoot && backAtHead && panel.arrangement() == Panels::Vertical && submitter.nextUndo()->txnId == undoBefore,
                   "the thumb dragged down brings the foot, dragged back the head; nothing is edited and the panels stay stacked");
+            panel.mouseDown(pressAt(panel, thumbAt));
+            panel.mouseUp(dragAt(panel, thumbAt, thumbAt.translated(0.f, 500.f)));
+            check(panel.columnScroll() == limit, "a quick thumb drag scrolls the panels to the released position");
+            panel.scrollColumn(0);
             const juce::Point<float> below{thumbAt.x, static_cast<float>(panel.getHeight() - 3)};
             panel.mouseDown(pressAt(panel, below));
             panel.mouseUp(pressAt(panel, below));
@@ -25652,6 +25670,12 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         };
         pull(10.f);
         check(panel.arrangement() == Panels::Vertical, "a short pull on the panels' right edge changes nothing");
+        const auto panelGrip = panel.panelsEdge().getCentre().toFloat();
+        panel.mouseDown(pressAt(panel, panelGrip));
+        panel.mouseDrag(dragAt(panel, panelGrip, panelGrip.translated(10.f, 0.f)));
+        panel.mouseUp(dragAt(panel, panelGrip, panelGrip.translated(40.f, 0.f)));
+        check(panel.arrangement() == Panels::Horizontal, "the last movement across the edge threshold opens the panels side by side");
+        pull(-40.f);
         pull(40.f);
         check(panel.arrangement() == Panels::Horizontal && !panel.panelsVertical() && panel.panelWidth() == side && ed.getX() == side + 1 && arranged() == 1 &&
                   ticked(C::ArrangePanelsHorizontally),
@@ -61557,6 +61581,9 @@ int main(int argc, char **argv) {
         grip.mouseDown(pressAt(grip, press));
         grip.mouseDrag(dragAt(grip, press, press.translated(0.f, -20.f)));
         check(integrated.state().mixerViewHeight == 341, "SC-643: a twenty-pixel drag advances one eighteen-pixel step");
+        grip.mouseUp(dragAt(grip, press, press.translated(0.f, -37.f)));
+        check(integrated.state().mixerViewHeight == 359,
+              "SC-643: the last movement crosses a second mixer height step before release");
         integrated.resizeMixerView(341);
         integrated.frame();
         check(!columns.empty() && columns[0]->volume.getTextBoxPosition() == juce::Slider::NoTextBox,
