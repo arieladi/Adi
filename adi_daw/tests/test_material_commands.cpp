@@ -17,6 +17,7 @@
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include "adi/warp_commands.hpp"
@@ -424,6 +425,29 @@ void cropAudioBatch() {
               db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=7").getInt64() == 8 &&
               db.execAndGet("SELECT media_id FROM audio_clips WHERE clip_id=8").getInt64() == 8,
           "SC-185: one Undo restores both clips in a batch crop");
+}
+void importFailure() {
+    namespace fs = std::filesystem;
+    Project song, library;
+    auto& store = *song.store;
+    auto options = song.options();
+    options.source = library.options().source;
+    const auto folder = song.temporary.path() / "audio";
+    std::ofstream(folder) << "unrelated";
+    auto blocked = clip_edit::prepareImportAudio(store, options, 48000);
+    check(!blocked.edit.ok && fs::is_regular_file(folder) && fs::exists(options.source),
+          "PD-17: a blocked audio folder refuses the import and preserves both files");
+    fs::remove(folder);
+    auto ready = clip_edit::prepareImportAudio(store, options, 48000);
+    const auto noSpace = std::make_error_code(std::errc::no_space_on_device);
+    media::injectSyncFaultsForTest({noSpace, noSpace});
+    const auto failed = clip_edit::commitMaterial(store, ready);
+    media::injectSyncFaultsForTest({});
+    check(ready.edit.ok && !failed.ok && fs::is_empty(folder) && fs::exists(options.source) &&
+              store.db().execAndGet("SELECT count(*) FROM media_files").getInt() == 0 &&
+              store.db().execAndGet("SELECT count(*) FROM clips").getInt() == 0,
+          "PD-17: a disk-full flush cannot commit a clip, pool row or partial file");
+    check(clip_edit::commitMaterial(store, ready).ok, "PD-17: publication can retry after free space returns");
 }
 void defaultImport() {
     namespace fs = std::filesystem;
@@ -1195,4 +1219,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();defaultImport();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
