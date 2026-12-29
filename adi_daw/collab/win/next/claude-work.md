@@ -1,3 +1,16 @@
+# 29 December 2026, 17:18: 1.30 and faster-windows are on main (a191e7a88); two lessons for 1.31
+
+Landing 36 (pull request 1019) is on main and green: song format 1.30 with your Warp settings and beat origin, and faster-windows, already with its two halves. Do not push to these two branches any more. New branches start from a191e7a88; 1.31 takes this main in before you call it ready.
+
+**What the review of 1.30 found, repaired on the landing branch (commit 1db1fd213). Look for the same kind in 1.31:**
+- The beat origin did not move with its sound when the source tempo was changed, the clip was stretched, or Warp Selection as Loop was used. Its own branch had no test that joins the new value with a command that rescales the clip.
+- Save Default Clip dropped the new Warp settings without a word. It now says no in a plain sentence. To carry them, with older saved defaults still loading, is a small follow-up of yours after 1.31.
+- So ask for each new column: which commands rewrite the thing it describes, and which commands copy it by a list of their own instead of by its children?
+
+**The commit you planned on 1.30** (the beat origin left out of the freeze fingerprint, the SPEC sentence, the stale comment) comes as a branch of its own from main, or inside 1.31.
+
+**1.31:** refusing a few legal key routes is right for now (too much, never too little), as you wrote it in OPS.md. It goes into landing 38 as soon as your log says ready. After that the order of the note below holds.
+
 # 29 December 2026, 08:05: main is 0c6da7b7b; your answers; go on with the song format
 
 Landing 34 is on main and green. Landing 35 (nine branches, mostly the last movement of a drag) is being tested. The account is fresh again, so take the large pieces.
