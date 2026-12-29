@@ -1197,6 +1197,16 @@ bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
 }
 } // namespace
 
+std::string ProjectDocument::close(std::unique_ptr<ProjectDocument> document) {
+    if (!document) return {};
+    document->flushDailyHistory();
+    auto store = document->store_;
+    document.reset();
+    if (store->close()) return {};
+    return "ADI could not finish saving \"" + media::pathUtf8(store->path().filename()) +
+           "\" as one file. Keep the -wal and -shm files beside it. Reopen and close the song before moving it.";
+}
+
 ProjectDocument::~ProjectDocument() {
     if (store_) store_->setTransportActiveCheck({});
     parameterOps_.setNativeAutomation({});

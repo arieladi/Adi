@@ -116,6 +116,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
+    // Release document workers and readers before the final checkpoint.
+    [[nodiscard]] static std::string close(std::unique_ptr<ProjectDocument>);
     // Closing also keeps an Auto Select switch changed before or after the last song edit.
     void flushDailyHistory() {
         followRackAutoSelect(true);
@@ -710,7 +712,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollUntitledCleanup(bool synced);
     struct SaveJob;
     struct UntitledCleanupJob;
-    std::unique_ptr<Store> store_;
+    // close() retains the Store just beyond destruction of the last reader.
+    std::shared_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
     std::string formatProblem_;              // the last one said
     std::optional<std::string> formatPending_; // for the window

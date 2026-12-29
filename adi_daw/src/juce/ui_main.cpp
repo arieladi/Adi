@@ -2491,6 +2491,19 @@ class AdiApplication final : public juce::JUCEApplication,
             libraryThread_.join();
     }
     void shutdown() override {
+        closeWarning_.close();
+        if (!closing_) {
+            const auto warning = finishShutdown();
+            if (!warning.empty()) {
+                if (diagnosticLog_) diagnosticLog_->write("Alert", warning);
+                std::fprintf(stderr, "ADI: %s\n", warning.c_str());
+            }
+        }
+        commands_.reset();
+        settings_.reset();
+    }
+    std::string finishShutdown() {
+        closing_ = true;
         installingDocument_ = true;
         ++installGeneration_; // invalidate outstanding document callbacks before any window can pump
         // A cancelled open or a normal Quit during discovery is not an interrupted launch.
@@ -2541,13 +2554,38 @@ class AdiApplication final : public juce::JUCEApplication,
         if (window_)
             window_->place.flush(); // a move still settling is kept (WIN-02)
         releaseWindow(window_, root_); // root_ is null before the window's teardown can pump (A27)
-        closeProject(takeSettled);
-        commands_.reset();
-        settings_.reset();
+        return closeProject(takeSettled, false);
+    }
+    void completeQuit() {
+        if (closing_) return;
+        // Let the command or prompt that requested Quit unwind first.
+        if (quitPosted_) return;
+        quitPosted_ = true;
+        juce::MessageManager::callAsync([this] {
+            if (juce::JUCEApplicationBase::getInstance() != this || closing_) return;
+            const auto warning = finishShutdown();
+            if (warning.empty() || testLaunch() || headlessProbe()) {
+                if (!warning.empty()) std::fprintf(stderr, "ADI: %s\n", warning.c_str());
+                quit();
+                return;
+            }
+            if (diagnosticLog_) diagnosticLog_->write("Alert", warning);
+            const auto options = juce::MessageBoxOptions()
+                                     .withIconType(juce::MessageBoxIconType::WarningIcon)
+                                     .withTitle("ADI")
+                                     .withMessage(juce::String::fromUTF8(warning.c_str()))
+                                     .withButton(juce::MessageBoxButtonOptions("OK", 0)
+                                                     .withRole(juce::MessageBoxButtonRole::cancel)
+                                                     .withPreferredAction());
+            closeWarning_ = juce::AlertWindow::showScopedAsync(options, [](int) {
+                juce::JUCEApplicationBase::quit();
+            });
+        });
     }
     // Every edit is already in the file (ADR-0203 d13). Keep the window
     // responsive while an archive finishes before quitting.
     void systemRequestedQuit() override {
+        if (closing_ || quitPosted_) return;
         if (projectSave_) {
             quitAfterProjectSave_ = true;
             return;
@@ -2578,7 +2616,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 return document_->pluginStateWarning();
             report(document_->error());
             return std::nullopt;
-        }, [] { juce::JUCEApplicationBase::quit(); });
+        }, [this] { completeQuit(); });
         if (!warning)
             return;
         const auto options = juce::MessageBoxOptions()
@@ -2593,12 +2631,12 @@ class AdiApplication final : public juce::JUCEApplication,
                                  .withAssociatedComponent(window_.get());
         pluginStateQuitPrompt_ = juce::AlertWindow::showScopedAsync(options, [this](int answer) {
             if (juce::JUCEApplicationBase::getInstance() == this && pluginStateQuit_.answer(answer == 1))
-                quit();
+                completeQuit();
         });
     }
     void anotherInstanceStarted(const juce::String &commandLine) override {
         // A test launch runs on its own (WTS-01); should one reach here, it opens nothing.
-        if (isTestLaunch(commandLine))
+        if (closing_ || quitPosted_ || isTestLaunch(commandLine))
             return;
         for (const auto &argument : launchArguments(commandLine))
             if (!argument.startsWithChar('-')) {
@@ -2697,19 +2735,20 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->say(previewError_);
         }
     }
-    void closeProject(bool takeSettled) {
+    std::string closeProject(bool takeSettled, bool alert = true) {
         if (!document_)
-            return;
+            return {};
         const auto path = document_->store().path();
         const bool mayDiscard = takeSettled && document_->pendingParameterGestures().empty();
-        document_->flushDailyHistory();
-        document_.reset();
+        const auto warning = ProjectDocument::close(std::move(document_));
         if (untitledIdentity_) {
-            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard,
+            finishClosingUntitledProject(path, *untitledIdentity_, untitledFolder_, mayDiscard && warning.empty(),
                                          testLaunch() ? nullptr : commands_.get());
             untitledIdentity_.reset();
             untitledFolder_.clear();
         }
+        if (alert && !warning.empty()) report(warning);
+        return warning;
     }
     // `failure`, when given, receives the plain words of a failure instead of an alert (SC-173).
     bool installNew(const juce::File &file, const std::filesystem::path &templatePath = {},
@@ -6646,7 +6685,8 @@ class AdiApplication final : public juce::JUCEApplication,
     juce::ScopedMessageBox exportInterruptionPrompt_;
     std::function<void()> afterAudioExport_;
     PluginStateQuit pluginStateQuit_;
-    juce::ScopedMessageBox pluginStateQuitPrompt_;
+    juce::ScopedMessageBox pluginStateQuitPrompt_, closeWarning_;
+    bool closing_ = false, quitPosted_ = false;
     std::thread render_;
     std::shared_ptr<render::HostDispatch> renderHost_;
     std::future<ExportCompletion> renderDone_;

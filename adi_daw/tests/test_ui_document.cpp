@@ -13685,6 +13685,36 @@ void projectWithoutSafetyCopy(const std::filesystem::path &dir) {
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "no safety copy: Save As gives an editable project");
 }
+void closeChecksCheckpoint(const std::filesystem::path &dir) {
+    for (const bool busy : {false, true}) {
+        const auto path = dir / (busy ? "Busy.adi" : "Clean.adi");
+        std::string error;
+        auto document = ui::ProjectDocument::open(path, true, {}, error);
+        if (!document) throw std::runtime_error(error);
+        std::unique_ptr<SQLite::Database> reader;
+        if (busy) {
+            reader = std::make_unique<SQLite::Database>(media::pathUtf8(path), SQLite::OPEN_READONLY);
+            reader->exec("BEGIN");
+            (void)reader->execAndGet("SELECT count(*) FROM project").getInt();
+        }
+        OpRequest edit;
+        edit.opType = "project.setName";
+        edit.payload = {{"name", "Last edit"}};
+        check(document->ops().submit(edit).ok && document->synchronise(), "publish an edit before closing");
+        const auto warning = ui::ProjectDocument::close(std::move(document));
+        auto wal = path;
+        wal += "-wal";
+        check(busy ? warning.find("-wal") != std::string::npos && std::filesystem::exists(wal)
+                   : warning.empty() && !std::filesystem::exists(wal),
+              "closing reports when the project still needs its sidecar");
+        if (reader) reader->exec("ROLLBACK");
+        StoreError why{};
+        auto reopened = Store::open(path, why, true);
+        check(reopened && reopened->db().execAndGet("SELECT name FROM project").getString() == "Last edit",
+              "the edit reopens with the files left at close");
+    }
+}
+
 void outsideProjectEdits(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true, {}, error);
@@ -14612,6 +14642,7 @@ int main(int argc, char **argv) {
     {
         test::TempDirectory daily("ui_document", "daily-versions");
         automaticDailyVersions(daily.path() / "versions.adi");
+        closeChecksCheckpoint(daily.path());
         outsideProjectEdits(daily.path() / "outside.adi");
     }
     auto invalid = ui::ProjectDocument::open(temp.path() / "missing.adi", false, {}, error);
