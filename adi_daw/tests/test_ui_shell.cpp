@@ -30644,8 +30644,14 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     const int savesBefore = saves;
     check(root.editObjectInfo("clip", 9), "SC-367: open the new clip's note");
     editor->setText("Fill");
-    check(root.command(AppCommands::Undo) && db.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt() == 0,
-          "SC-367: Undo removes the clip while its note is open");
+    const auto clipCount = [&] { return db.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt(); };
+    check(root.command(AppCommands::Undo) && clipCount() == 1 && !editor->isVisible() &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=9").getInt() == 0,
+          "SC-367: menu Undo takes back the first note without removing its clip");
+    check(root.editObjectInfo("clip", 9), "SC-367: reopen before a change outside the editor");
+    editor->setText("Fill");
+    check(document->ops().undo().ok && document->synchronise() && clipCount() == 0 && editor->isVisible(),
+          "SC-367: document history removes the clip while its draft stays open");
     check(root.command(AppCommands::CollectAllAndSave) && saves == savesBefore + 1 && !editor->isVisible() &&
               root.error().find("no longer exists") != std::string::npos &&
               db.execAndGet("SELECT count(*) FROM object_info WHERE text='Fill'").getInt() == 0,
