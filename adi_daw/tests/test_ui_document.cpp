@@ -13832,6 +13832,7 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     doc->enableRecordingRecovery();
     const bool mixed = mode == "mixed-linear";
     const bool loop = mode == "midi-loop";
+    const bool lateRelease = mode == "midi-drop";
     const auto set = [&](const char *type, Payload payload) {
         OpRequest req;
         req.opType = type;
@@ -13839,7 +13840,7 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         return doc->ops().submit(req).ok;
     };
     bool ready = set("track.setArm", {{"id", 2}, {"armed", true}}) &&
-                 set("track.setMonitorMode", {{"id", 2}, {"mode", 1}});
+                 set("track.setMonitorMode", {{"id", 2}, {"mode", lateRelease ? 0 : 1}});
     if (mixed)
         ready = ready && set("track.setArm", {{"id", 4}, {"armed", true}});
     if (loop) {
@@ -13869,9 +13870,18 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         io.streamTimeSamples += io.frames;
         doc->tick(io.streamTimeSamples);
     };
-    block();
+    if (lateRelease) {
+        // Record starts at stream frame 64. The driver delivers the previous key's release
+        // after key 64, so dropping key 60 changes the index used by the later NoteOff.
+        io.streamTimeSamples = 64;
+        (void)doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 0, 60, 8, 0, .8}, 55, 0);
+    } else {
+        block();
+    }
     // Released note (key 64) + MPE expression + Mod Wheel CC + still-held note (key 67)
     (void)doc->session().enqueueMidiInput(96, {0, engine::EventType::NoteOn, 0, 64, 9, 0, 0.75}, 96, 0);
+    if (lateRelease)
+        (void)doc->session().enqueueMidiInput(104, {0, engine::EventType::NoteOff, 0, 60, 8, 0, .5}, 60, 0);
     (void)doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteExpression, 0,
                                                 static_cast<std::uint16_t>(ExpressionDim::Pressure), 9, 0, 0.6}, 112, 0);
     (void)doc->session().enqueueMidiInput(120, {0, engine::EventType::Controller, 0, 0, 0, 1, 0.5}, 120, 0);
@@ -14038,6 +14048,15 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         check(has64 && has67 && has72 && hasExpr && hasCc,
               loop ? "SC-680: recovered MIDI loop clip keeps notes from both passes, held note, expression and CC"
                    : "SC-680: recovered MIDI clip keeps released note, held note closed at crash, expression and CC");
+        if (std::string_view(mode) == "midi-drop") {
+            const auto ticks = [](std::int64_t frames) { return (frames * textproj::kPPQ + 12000) / 24000; };
+            check(details.clip && details.clip->notes.size() == 2 &&
+                      std::ranges::any_of(details.clip->notes, [&](const auto &note) {
+                          return note.key == 64 && note.startTicks == ticks(32) &&
+                                 note.durationTicks == ticks(96) - ticks(32) && note.releaseVelocity == 51;
+                      }),
+                  "SC-680: after dropping the pre-take key, recovery keeps the next key's release time and velocity");
+        }
         // One Undo step removes the entire recovered take (both audio & MIDI when mixed).
         const auto undoAfter = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
         check(undoAfter != undoBefore && doc->ops().undo().ok && doc->synchronise() &&
@@ -14054,6 +14073,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
     };
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
+    runCase("midi-drop", "sc680-midi-drop", false, false, false);
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);

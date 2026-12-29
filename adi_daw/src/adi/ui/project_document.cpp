@@ -522,8 +522,17 @@ struct ProjectDocument::MidiRecording {
                     auto &track = midi->tracks[rec.note.track];
                     auto &take = midi->preview[rec.note.track];
                     const auto it = track.held.find(heldKey(rec.note.pass, rec.note.index));
-                    if (it != track.held.end())
+                    if (it != track.held.end()) {
                         midi->dropNote(rec.note.track, track, take, it);
+                        // SC-680: live keys use stable input IDs. Journal keys use the pass and
+                        // note index, so follow the renumbered notes before the next release.
+                        auto later = track.held.upper_bound(heldKey(rec.note.pass, rec.note.index));
+                        while (later != track.held.end() && later->second.pass == rec.note.pass) {
+                            auto node = track.held.extract(later++);
+                            node.key() = heldKey(rec.note.pass, node.mapped().index);
+                            track.held.insert(std::move(node));
+                        }
+                    }
                 }
                 break;
             case Kind::Expression:
