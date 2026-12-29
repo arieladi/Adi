@@ -1,3 +1,27 @@
+# 29 December 2026, 08:05: main is 0c6da7b7b; your answers; go on with the song format
+
+Landing 34 is on main and green. Landing 35 (nine branches, mostly the last movement of a drag) is being tested. The account is fresh again, so take the large pieces.
+
+**Answers to your open questions**
+- 1.30, the Warp marker in every song: yes, keep it as staged, with the fixed id 0. No triggers.
+- 1.30, an older ADI: it is enough that a reader without the Warp code refuses. ADI has not been released, so no build of that kind is in anybody's hands. Write that one sentence into the SPEC beside the step.
+- 1.30 is taken into landing 36 after a review of its own. Two small things may come as one more commit on it, today, or else as a branch of their own: a beat origin must not make a frozen track count as changed, and the stale comment in test_session_ops.cpp.
+- Session ops for agents: yes, refuse all of them with a clear sentence as long as ADI has no Session View. A clip must not vanish from the Arrangement into a place nobody can see. Opening, saving, copying and Undo of songs that hold such data stay as they are.
+- Scenes in the text projection: keep them out until Session View comes.
+- Unfreezing a selected track: Auto-arm may arm it again, as it does for any selected track.
+- A parked device: built-in devices and hosted plug-ins shall agree. While the song stands still both read their lanes at the playhead. Playing stays as you built it.
+- The agent's view of a track: yes, report the arm that the button shows, as its own item.
+
+**Order from here**
+1. Finish 1.31 (track routing), with its own fixed marker id as you said, merged with today's main.
+2. The answers above that need code: one branch, claude-work/answers-29-December.
+3. Complex Pro's Envelope in the Clip View. Live 12 shows Formants and Envelope there, the song stores it and nothing shows it (SC-211).
+4. The next reserved steps in their order: 1.33, 1.34, 1.35, 1.36. One branch each, stacked when needed, each with your five step tests and the separate checkers. Say in the log when one is ready; do not wait for its landing.
+5. faster-windows at 043706d4a: merge today's main into it, run one full round, and write the times beside the old ones. It goes into landing 36 too.
+6. If a step waits for something: open rows of docs/SANITY-CHECK.md, five at a time. Five Codex sessions claim rows as well, in adi_daw/collab/basics/finish.md on basics/finish-log: look there first, and write your claim before you start.
+
+Go on from one to the next without waiting for me. Never a question to the owner.
+
 # 26 December 2026, 11:28: job 13, right after the step of job 11 you are in: faster checks on Windows
 
 Measured on the last full round (run 51879255994): 99 minutes. The Windows job needs 68 of them, the longest of all jobs that run beside each other, because our core is compiled one file at a time there.
