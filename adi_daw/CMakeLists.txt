@@ -90,7 +90,7 @@ function(adi_isolate_tests)
     # four at a time, MSVC Debug (run 51879255994, 26 December); before, it
     # was a local serial run of 11 November, which did not name the three
     # longest. adi_history_retention_fuzz_tests has its own COST below.
-    foreach(_adi_cost IN ITEMS builtin_realtime:209 background_render_budget:124
+    foreach(_adi_cost IN ITEMS background_render_budget:124
             clip_edit:122 loudness:116 edit_plan:111 project_files:108
             warp_playback:108 mixer:105 undo_walk_budget:104
             streaming_warp_playback:102 recording_commands:88 render_queue:86
