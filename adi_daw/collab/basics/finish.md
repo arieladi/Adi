@@ -2864,3 +2864,6 @@ SC-50 · arrangementMidiReleaseTiming in adi_ui_document_tests · planned +90 / 
 SC-239 · arrangementMidiReleaseTiming · planned +25 / -1, commit +16 / -3. Use the held key's clock for bend, pressure and slide too. The two commits together are +115 / -7 after sharing the lookup.
 On 16daa8194 with the tests alone the preview, unmonitored release and expression checks failed. All 42 focused loop checks passed on c95eaa01f. Full run passed with warnings as errors, all six validators, all 27 GUI targets and native export passed. The optional FFmpeg comparison was skipped.
 For win: codex/midi-played-release at c95eaa01f is ready
+
+## Global Groove Amount automation review fixes · Codex Pro recorder · 29 December 2026
+CLAIMED DF-W83, recorder, 2026-12-29 · win assigned the follow-up to codex/groove-lane at 8882ea19a on a fresh branch. Bring the lane onto current main, gate both choosers on the Groove Pool tables, check audio and MIDI timing, per-pass Random and overflow protection. Planned +330 / -55 including the original change and tests.
