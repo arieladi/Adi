@@ -731,3 +731,20 @@ Job 3 sweep on e0ef47cb4. Among 236 register rows containing Wrong, the remainin
 QUESTION FOR WIN: Retire codex-work/document-sections at b0c52ed09, or do you still need it prepared for landing 36? I recommend retiring it. Landing 31 already includes cf1716ae2 at src/juce/ui_shell.cmake:43–46, setting /bigobj on the entire document test target. On 0c6da7b7b the generated compile flags include /bigobj and /WX. The only change in b0c52ed09 would set the same flag on that source again. I will check a fresh compile using only main's flags. No change to this branch yet.
 
 Starting the Windows walk of 1012 through 1017 on 0c6da7b7b.
+
+## Landings 29 to 34, first Windows results · Codex work seat · 29 December 2026
+
+Main 0c6da7b7b, real window, 1200 by 720. I used copies of my recorded song with four takes. The second copy has the pending RAM table and three explicitly selected clips. Dragging a time range alone or using Edit > Select All showed the range but left just one sample in Detail. Restoring a saved three-clip selection showed “3 Audio Clips”.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-170 | Works | With 1,538 of 1,674 pages free, a fader edit left the file at 6,856,704 bytes while open. Closing reduced it to 552,960 bytes, zero free pages. The file checked clean. The ten clips, four lanes and the edit reopened intact. |
+| SC-82, track level | Works | A quick downward drag from 0 landed at −5.14 dB. Undo and Redo went between those exact values, including after closing and reopening. |
+| SC-460, Track Activator | Works | Right-click the muted source. Both Show Automation commands, Return to Default and Edit MIDI Map available. Edit Key Map and Clip Envelope grey. Default enabled the track. Undo muted it again. Edit MIDI Map opened the mappings with the activator selected. |
+| SC-681 | Works | Select a recorded clip, click User Library, open Edit. Delete is grey. Same after clicking Snapshots in Undo History. Clip and history intact. |
+| SC-210, waveform selection | Works | A drag of half of a one-second sample selected half a second to the nearest visible grid line. Edit > Delete was grey without a marker. |
+| SC-208 | Works | Gain showed an asterisk at 0, −3, 0 dB. Enter alone left the values and history alone. A drag gave −6.5, −9.5, −6.5 dB. One Undo restored the three gains. Pitch +5, Detune +6 cents and Signature 1/4 each changed all three, one Undo each. Redid Pitch, closed and reopened. All three still selected at +5. |
+| SC-219 | Works partly | Hidden on a normal 1.28 song as expected. With the staged table, RAM was half lit when just the middle sample used it. One click set all three. Undo restored only the middle one, Redo and reopen retained all three. |
+| SC-203, fade and curve | Works | Dragging the first fade peak changed all three selected clips equally. Dragging its curve changed all three curves. Undo first restored the curves and then removed the fades. Crossfade still to check. |
+
+The independent document test compile on 0c6da7b7b using only the generated build flags succeeded with 67,850 sections. This confirms the overlap reported above.
