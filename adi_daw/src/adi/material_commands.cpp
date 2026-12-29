@@ -89,21 +89,25 @@ struct MaterialFiles {
     std::stop_token stop;
     ~MaterialFiles() {
         std::error_code ec;
-        fs::remove_all(directory,ec);
+        if (!directory.empty()) fs::remove_all(directory, ec);
     }
 };
 namespace {
-std::shared_ptr<MaterialFiles> stage(const fs::path& parent) {
-    auto result=std::make_shared<MaterialFiles>();
+void reserveStage(MaterialFiles& files, const fs::path& parent) {
     static std::atomic<std::uint64_t> serial{0};
     for(unsigned attempt=0;attempt<128;++attempt) {
         auto path=parent/(".adi-edit-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+
                           "-"+std::to_string(serial.fetch_add(1)));
         std::error_code ec;
-        if(fs::create_directory(path,ec)){result->directory=std::move(path);return result;}
+        if(fs::create_directory(path,ec)){files.directory=std::move(path);return;}
         if(ec && ec!=std::errc::file_exists)throw fs::filesystem_error("stage edit",path,ec);
     }
     throw std::runtime_error("cannot reserve material stage");
+}
+std::shared_ptr<MaterialFiles> stage(const fs::path& parent) {
+    auto result = std::make_shared<MaterialFiles>();
+    reserveStage(*result, parent);
+    return result;
 }
 void paths(OpRequest& request,Store& store,const fs::path& target) {
     const auto relative=target.lexically_relative(media::projectFolder(store));
@@ -113,11 +117,10 @@ void paths(OpRequest& request,Store& store,const fs::path& target) {
 }
 // An Undo branch can retain the bytes after the pool id disappears. Give each
 // digest a stable destination independent of the id and the source basename.
-void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& request, bool derivative = false) {
-    const auto folder = media::projectFolder(store) / "audio";
-    if (fs::is_symlink(fs::symlink_status(folder)))
-        throw std::runtime_error("audio directory must not be a symlink");
-    fs::create_directories(folder);
+void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& request, bool derivative = false,
+              const fs::path& ownedSource = {}) {
+    const auto projectFolder = media::projectFolder(store);
+    const auto folder = projectFolder / "audio";
     const auto matches = [&](const fs::path& path) {
         return fs::is_regular_file(fs::symlink_status(path)) &&
                media::blake3FileNoBlock(path, files.stop).hex == files.hash;
@@ -130,11 +133,11 @@ void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& re
         // Keep a verified, already owned copy, including older id-based names.
         const auto current = media::mediaRow(store.db(), id);
         if (current.at("format").is_string()) format = current.at("format").get<std::string>();
-        files.target = media::ownedSample(media::projectFolder(store), current, files.stop);
+        files.target = media::ownedSample(projectFolder, current, files.stop);
         if (!files.target.empty()) {
             files.reuseOnly = true;
             if (current.at("missing") == 0 && current.at("abs_path_hint").is_null() &&
-                current.at("rel_path") == media::pathUtf8(files.target.lexically_relative(folder.parent_path()))) {
+                current.at("rel_path") == media::pathUtf8(files.target.lexically_relative(projectFolder))) {
                 request = {};
                 return;
             }
@@ -142,7 +145,14 @@ void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& re
         request.opType = "media.relink";
         request.payload = {{"id", id}, {"hash", files.hash}, {"paths", Payload::object()}};
     }
+    if (files.target.empty() && !ownedSource.empty()) {
+        files.target = ownedSource;
+        files.reuseOnly = true;
+    }
     if (files.target.empty()) {
+        if (fs::is_symlink(fs::symlink_status(folder)))
+            throw std::runtime_error("audio directory must not be a symlink");
+        fs::create_directories(folder);
         // A WAV can be named .wav, .wave or something unrelated. Its detected
         // format makes the same destination available even after Undo.
         auto ext = format.empty() ? media::pathUtf8(files.staged.extension()) : "." + format;
@@ -207,16 +217,37 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         result.edit.options.expectHead.emplace(OpJournal(store).headSeq());
         SQLite::Statement identity(store.db(),"PRAGMA database_list");
         while(identity.executeStep())if(identity.getColumn(1).getString()=="main")result.edit.sourceFile=identity.getColumn(2).getString();
-        auto source=options.source.is_absolute()?options.source:media::projectFolder(store)/options.source;
-        auto files=stage(media::projectFolder(store));files->stop=options.stop;result.files.push_back(files);
+        const auto projectFolder = media::projectFolder(store);
+        auto source = options.source.is_absolute() ? options.source : projectFolder / options.source;
+        auto files = std::make_shared<MaterialFiles>();
+        files->stop = options.stop;
+        fs::path ownedSource;
         std::string originalHash;
-        if(options.copyIn) {
+        if (options.copyIn) {
             const auto original = media::blake3File(source, options.stop);
             if (!original) throw std::runtime_error("cannot read import source: " + media::pathUtf8(source));
             originalHash = original.hex;
-            files->staged=files->directory/source.filename();
-            copyImport(source,files->staged,options.stop);source=files->staged;
+            if (const auto ownedRel = media::ownedSampleRelative(projectFolder, source, originalHash)) {
+                ownedSource = projectFolder / *ownedRel;
+            } else {
+                SQLite::Statement existing(store.db(), "SELECT id FROM media_files WHERE hash_blake3=? AND embedded=0");
+                existing.bind(1, originalHash);
+                if (existing.executeStep()) {
+                    const auto row = media::mediaRow(store.db(), existing.getColumn(0).getInt64());
+                    ownedSource = media::ownedSample(projectFolder, row, options.stop);
+                }
+            }
+            // Consolidate writes a private recipe even when its audio already exists.
+            if (ownedSource.empty() || exactMap) reserveStage(*files, projectFolder);
+            if (!ownedSource.empty()) {
+                source = ownedSource;
+            } else {
+                files->staged = files->directory / source.filename();
+                copyImport(source, files->staged, options.stop);
+                source = files->staged;
+            }
         }
+        result.files.push_back(files);
         OpRequest mediaRequest;
         const auto imported=media::prepareImport(store,source,options.mediaId,options.importedUtc,mediaRequest,nullptr,options.stop,!options.warp);
         if(!imported.ok)throw std::runtime_error(imported.error);
@@ -285,7 +316,8 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             firstUse = inserted;
             if (!firstUse) mediaRequest = {};
         }
-        if(options.copyIn && firstUse) planCopy(store, *files, imported.mediaId, mediaRequest, exactMap != nullptr);
+        if (options.copyIn && firstUse)
+            planCopy(store, *files, imported.mediaId, mediaRequest, exactMap != nullptr, ownedSource);
         if(!mediaRequest.opType.empty())result.edit.requests.push_back(std::move(mediaRequest));
         if(mediaOnly) {
             result.renderedMediaId=mediaId;
@@ -424,14 +456,24 @@ PreparedEdit prepareBatchReplacement(Store& store, std::span<const edit_plan::Cl
 std::shared_ptr<MaterialFiles> stageImportCopy(Store& store, std::int64_t id, OpRequest& request,
                                                 const fs::path& source, const std::string& hash) {
     if (audio::onAudioThread) throw std::runtime_error("sample copies require a worker or owner thread");
-    auto files = stage(media::projectFolder(store));
-    files->staged = files->directory / source.filename();
-    copyImport(source, files->staged, {});
+    const auto projectFolder = media::projectFolder(store);
+    const auto resolvedSource = source.is_absolute() ? source : projectFolder / source;
+    auto files = std::make_shared<MaterialFiles>();
+    const auto relative = media::ownedSampleRelative(projectFolder, resolvedSource, hash);
+    const auto kept = relative ? projectFolder / *relative : fs::path{};
+    files->hash = hash;
+    files->staged = resolvedSource;
+    planCopy(store, *files, id, request, false, kept);
+    if (files->reuseOnly) {
+        files->staged = files->target;
+    } else {
+        reserveStage(*files, projectFolder);
+        files->staged = files->directory / resolvedSource.filename();
+        copyImport(resolvedSource, files->staged, {});
+    }
     const auto copied = media::blake3FileNoBlock(files->staged);
     if (!copied || copied.hex != hash)
         throw std::runtime_error("sample changed while copying: " + media::pathUtf8(source));
-    files->hash = copied.hex;
-    planCopy(store, *files, id, request);
     return files;
 }
 MaterialEdit prepareClipboardAudio(Store& store,const Payload& source,double referenceRate) {

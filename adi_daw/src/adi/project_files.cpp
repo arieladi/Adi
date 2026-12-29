@@ -2171,8 +2171,8 @@ StoreFileResult Store::collectAllAndSave() {
                 if (source.empty()) source = candidate;
                 // A relink's inverse can point outside even though a later
                 // capture already owns this digest. Prefer the owned file.
-                if (media::ownedSampleLocation(folder, candidate, hash)) {
-                    locations[hash] = media::pathUtf8(candidate.lexically_relative(folder));
+                if (const auto rel = media::ownedSampleRelative(folder, candidate, hash)) {
+                    locations[hash] = media::pathUtf8(*rel);
                     break;
                 }
             }

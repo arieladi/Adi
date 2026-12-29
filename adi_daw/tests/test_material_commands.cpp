@@ -17,6 +17,9 @@
 #include "adi/digest.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/media/blake3.hpp"
+#include "adi/media/owned_sample.hpp"
+#include "adi/import_copy.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
@@ -471,6 +474,56 @@ void defaultImport() {
     check(saved.ok && History(store).redo().ok &&
               !media::resolveMedia(media::projectFolder(store), media::mediaRow(store.db(), 8), why).empty(),
           "PD-17: first save carries the Redo copy and no longer needs the library");
+}
+void reuseRecordedTake() {
+    namespace fs = std::filesystem;
+    Project song;
+    auto& store = *song.store;
+    const auto folder = media::projectFolder(store);
+    const auto take = folder / "Samples" / "Recorded" / "Take.wav";
+    fs::create_directories(take.parent_path());
+    auto options = song.options();
+    fs::copy_file(options.source, take);
+    const auto noStage = [&] {
+        for (const auto& entry : fs::directory_iterator(folder))
+            if (media::pathUtf8(entry.path().filename()).starts_with(".adi-edit-")) return false;
+        return true;
+    };
+    check(media::importMedia(store, take, 9, 1).ok && History(store).undo().ok && fs::exists(take),
+          "PD-17: a recorded take remains available to the Browser after Undo");
+    const auto hash = media::blake3File(take).hex;
+#if !defined(_WIN32)
+    test::TempDirectory links("material_commands", "aliases");
+    const auto alias = links.path() / "alias";
+    fs::create_directory_symlink(folder, alias);
+    check(media::ownedSampleLocation(alias, take, hash), "PD-17: ownership follows an alias of the project root");
+    fs::create_symlink(take, folder / "Samples" / "link.wav");
+    check(!media::ownedSampleLocation(folder, folder / "Samples" / "link.wav", hash),
+          "PD-17: a symlink below the project root is not an owned sample");
+#endif
+    {
+        OpRequest request;
+        const auto prepared = media::prepareImport(store, take, 10, 2, request);
+        auto pending = clip_edit::stageImportCopy(store, 10, request, take, hash);
+        check(prepared.ok && pending && noStage() && request.payload.at("row").at("rel_path") == "Samples/Recorded/Take.wav",
+              "PD-17: a slot or clip reuses the owned source without a staging copy");
+    }
+    const auto external = options.source;
+    options.source = take;
+    auto drop = clip_edit::prepareImportAudio(store, options, 48000);
+    check(drop.edit.ok && noStage(), "PD-17: a Current Project drop needs no staging space");
+    check(clip_edit::commitMaterial(store, drop).ok && !fs::exists(folder / "audio") &&
+              store.db().execAndGet("SELECT rel_path FROM media_files").getString() == "Samples/Recorded/Take.wav",
+          "PD-17: dropping an unlisted take keeps its one existing location");
+    options.source = external;
+    options.clipId = 12;
+    options.mediaId = 13;
+    auto repeat = clip_edit::prepareImportAudio(store, options, 48000);
+    check(repeat.edit.ok && noStage(), "PD-17: identical library bytes reuse the verified take without staging");
+    std::ofstream(take, std::ios::binary) << "changed";
+    check(!clip_edit::commitMaterial(store, repeat).ok && fs::exists(external) &&
+              store.db().execAndGet("SELECT count(*) FROM clips").getInt() == 1,
+          "PD-17: the owned take is rechecked at commit");
 }
 void importOwnership() {
     namespace fs = std::filesystem;
@@ -1219,4 +1272,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
