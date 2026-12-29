@@ -3,7 +3,7 @@
 """Regression cases for the two measured Windows test sets."""
 import unittest
 
-from windows_test_parts import check_cover, partition, target
+from windows_test_parts import check_cover, link_times, partition, target
 
 
 class TestParts(unittest.TestCase):
@@ -20,6 +20,11 @@ class TestParts(unittest.TestCase):
         halves, totals = partition(list(costs), costs)
         self.assertLessEqual(abs(totals[0] - totals[1]), 100)
         self.assertEqual(sorted(map(len, halves)), [3, 4])
+
+    def test_link_intervals(self):
+        rows = ["# ninja log v7", "0\t5\t0\ta.exe\t1", "2\t4\t0\tsub\\b.exe\t1",
+                "3\t9\t0\tc.exe\t1", "5\t100\t0\ttool.exe\t1", "11\t15\t0\td.exe\t1"]
+        self.assertEqual(link_times(rows, list("abcd")), (4, 17, 13))
 
     def test_aliases(self):
         self.assertEqual(target("adi_tests_textproj"), "adi_tests_textproj")

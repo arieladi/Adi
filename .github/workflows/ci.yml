@@ -506,6 +506,7 @@ jobs:
             elif [ "${RUNNER_OS:-}" = "Linux" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
               small=('-DCMAKE_C_FLAGS_DEBUG=-g1' '-DCMAKE_CXX_FLAGS_DEBUG=-g1')
             fi
+            source adi_daw/tools/ci_linker.sh
             df -h . 2>/dev/null || true
             cmake -S adi_daw -B adi_daw/build -DCMAKE_BUILD_TYPE=Debug -DADI_ACCEPTANCE=ON \
                   -DADI_AGENT_HELPER_TESTS="$AGENT_HELPER_TESTS" ${small[@]+"${small[@]}"}
@@ -901,6 +902,7 @@ jobs:
             # Include both acceptance suites in the hardened native run.
             small+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DADI_ACCEPTANCE=ON)
           fi
+          source adi_daw/tools/ci_linker.sh
           df -h . 2>/dev/null || true
           cmake -S adi_daw -B build-strict \
                 -DCMAKE_BUILD_TYPE=Debug \
@@ -1814,6 +1816,7 @@ jobs:
           if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
             small=('-DCMAKE_C_FLAGS_DEBUG=-g1' '-DCMAKE_CXX_FLAGS_DEBUG=-g1')
           fi
+          source adi_daw/tools/ci_linker.sh
           df -h . 2>/dev/null || true
           cmake -S adi_daw -B adi_daw/build-pd64 -DCMAKE_BUILD_TYPE=Debug \
                 -DADI_PD_FLOATSIZE_64=ON ${small[@]+"${small[@]}"} | tee pd64-configure.log

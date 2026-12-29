@@ -85,6 +85,27 @@ def write_lines(path, lines):
     path.write_bytes(("".join(line + "\n" for line in lines)).encode("utf-8"))
 
 
+def link_times(lines, binaries):
+    # One clean Ninja run per hosted job. Report the sum of elapsed times
+    # separately from the union of intervals where any test was linking.
+    wanted = set(binaries)
+    latest = {}
+    for line in lines:
+        fields = line.split("\t")
+        if len(fields) < 5:
+            continue
+        base = fields[3].replace("\\", "/").split("/")[-1]
+        name = base[:-4] if base.endswith(".exe") else base
+        if name in wanted:
+            latest[name] = int(fields[0]), int(fields[1])
+    total = busy = end = 0
+    for start, stop in sorted(latest.values()):
+        total += stop - start
+        busy += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return len(latest), total, busy
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "verify"))
@@ -110,6 +131,11 @@ def main():
             raise ValueError(f"CTest did not select part {i} exactly (requires --tests-from-file)")
         actual.append(seen)
         if args.action == "verify" and i == args.part:
+            log = build / ".ninja_log"
+            if log.is_file():
+                count, total, busy = link_times(log.read_text(errors="replace").splitlines(), binaries)
+                print(f"test links: {count}/{len(binaries)}, summed {total / 1000:.1f}s, "
+                      f"active {busy / 1000:.1f}s including overlap with compilations")
             missing = [t["name"] for t in selected if not t.get("command")]
             if missing:
                 raise ValueError(f"missing commands after build: {missing}")
