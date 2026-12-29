@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/faster-tests` at `be68ec82c` — LAND
+
+- **Branch:** `codex/faster-tests` (`be68ec82c`, K02: splits 17 long test suites into balanced CTest parts, adds `test_groups.hpp` / `wait_for_event.hpp` / `check_test_parts.py`, and fixes Linux already-nice priority check in `library/platform.cpp`)
+- **Diff checked:** `adi_daw/src/adi/library/platform.cpp`, `.github/workflows/ui.yml`, `adi_daw/CMakeLists.txt`, `adi_daw/cmake/devices/{auto_filter,hybrid_reverb,loudness,realtime}.cmake`, `adi_daw/cmake/mix_cores.cmake`, `adi_daw/src/juce/ui_shell.cmake`, `adi_daw/tests/{test_groups.hpp,wait_for_event.hpp,track_render_wait.hpp,test_group_selection.cpp,test_library.cpp,test_app_control.cpp,test_background_render_budget.cpp,test_heavy_job_playback.cpp,acceptance/wts01_harness.hpp}` + all 17 split test drivers, `adi_daw/tools/check_test_parts.py`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`2a057e45c594`). (Note: per `core-2`, the window gate for `adi_ui_shell_tests` and the full UI set still runs on Windows/macOS CI.)
+- **Verdict:** **LAND**
+- **Summary:**
+  - Splits 17 long test suites across CMake (`_adi_<suite>_parts` loops passing `--part ${_part} ${_adi_<suite>_parts}`) so CTest runs their parts in parallel while keeping unfiltered runs intact and verified by `adi_daw/tools/check_test_parts.py` and `adi_group_selection_tests`.
+  - Updates `.github/workflows/ui.yml` (`^adi_ui_(shell|document)_tests_[a-z]+$`, `want` bumped `+14` to `44`/`41`, `--parallel 2`) and guards non-Debug `adi_builtin_realtime_tests_{64,128}` with `RESOURCE_LOCK adi_realtime_measurement`.
+  - Hardens tests against busy-runner scheduling stalls (`wait_for_event.hpp`, `track_render_wait.hpp`, `test_library.cpp`, `test_app_control.cpp`, `wts01_harness.hpp`, shared seed copy in `test_background_render_budget.cpp`).
+  - Only production source change: `adi_daw/src/adi/library/platform.cpp:24-29` checks `getpriority` before `setpriority` on Linux so a library worker launched at niceness `>= 10` does not fail with `EACCES`.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Add or rename a test group or part in one of the 17 split suites with a typo between CMake's `_adi_<suite>_parts` list and the C++ `groups.begin`/`groups.run` call, risking silent test skips while CI stays green:** **Does NOT silently skip tests.** Every CTest registration passes `--part ${_part} ${_adi_<suite>_parts}` from the same CMake list (`CMakeLists.txt`, `cmake/devices/*.cmake`, `cmake/mix_cores.cmake`, `src/juce/ui_shell.cmake`); `test::Groups` (`test_groups.hpp`) walks every group declaration on every part run, rejects unknown/empty parts and duplicate group names, and fails `complete()` (exit code 2) whenever `used_ != parts_`. All 17 split drivers (including `test_ui_shell.cpp`'s `runFixtures()` and `test_ui_document.cpp`'s `main()`) check `complete()` and return non-zero on mismatch, and `validate_ci.py`'s `Tree` expands `foreach(... IN LISTS ...)` so every part is verified as selected.
+  2. **Rename or miss one of the new split `ui_shell`/`ui_document` parts in `.github/workflows/ui.yml`, or let `adi_builtin_realtime_tests` parts contend with each other during optimised deadline measurements:** **Does NOT miss UI parts or skew realtime timing.** `ui.yml:154-167` selects `^adi_ui_(shell|document)_tests_[a-z]+$`, checks the exact expected count (`44` on macOS, `41` elsewhere = `+9` shell `+7` document `-2` replaced serial tests) before running, keeps concurrency bounded (`--parallel 2`), and `adi_ui_shell_tests --appearance-settings-only` / `--mix-view-only` still return before `test::Groups`. In `cmake/devices/realtime.cmake:16-18`, non-Debug builds attach `RESOURCE_LOCK adi_realtime_measurement` to both `64` and `128` parts.
+  3. **Launch ADI's background library indexer on Linux already at a lower priority (`nice -n 15`), or hit a heavy CPU/scheduler stall right as a render/play worker finishes:** **Does NOT break background sample indexing or falsely fail completed waits.** `library/platform.cpp:24-29` clears `errno`, reads `getpriority(PRIO_PROCESS, thread)`, and succeeds when `errno == 0 && current >= 10` without calling `setpriority`; `wait_for_event.hpp` and `track_render_wait.hpp:75-76` observe `poll()` / `!running()` before checking the deadline, with `test_heavy_job_playback.cpp:123-138` proving both real stall detection and last-tick completion.
+
+---
+
 ## 2026-12-29 — Review: `codex/copy-samples-in` at `d4eb5b318` — LAND
 
 - **Branch:** `codex/copy-samples-in` (`d4eb5b318`, 15 commits `eaaeccfcd`..`d4eb5b318`: PD-17)
