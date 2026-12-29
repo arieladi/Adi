@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `claude-work/faster-windows` at `043706d4a` — LAND
+
+- **Branch:** `claude-work/faster-windows` (`043706d4a`, commits `178530465`, `f7a7fb2cb`, `043706d4a`)
+- **Merge check vs `origin/main` (`0c6da7b7b`):** clean, 0 conflicts (`git merge-tree` -> `66c4ed18b45d`).
+- **Verdict:** **LAND**
+- **Direct answers:**
+  - **Is every test still run exactly once?** **Yes.** `ci.yml:269-270` always emits both Windows halves (`"part": "1"` and `"part": "2"`, neither marked `heavy`). Before running `ctest ... -I "$PART,,2"`, `ci.yml:655-672` lists all tests (`-N`), part 1 (`-N -I 1,,2`), and part 2 (`-N -I 2,,2`), and fails (`exit 1`) unless `all > 0`, `comm -12 half1 half2` is empty (no duplicate), and `sort half1 half2 | cmp -s - all` matches (no omission). `validate_ci.py:235-261` (`split_problem`) statically enforces the same self-check and balanced `1`/`2` matrix entries and rejects any other `-I`. Non-Windows legs leave `PART` empty and run plain `ctest`.
+  - **Can a missing half ever count as green?** **No.** Four layers block it: (1) `ci.yml:1898-1902` (`gate`) requires the `build` matrix job (both halves) to conclude `success`; (2) `land_checks.py:189-190,576` lists both `"windows x86_64 · msvc · ms stl · suites 1 of 2"` and `"suites 2 of 2"` in `LIGHT_LEGS` / `owed`, so a missing, skipped, pending, or failed half returns `WAIT` or `FAILED`; (3) `already_proven.py` checks `land_checks.not_everything` against `LIGHT_LEGS`, so any prior run missing either half (including pre-split runs) cannot prove a tree (`test_already_proven.py:232-235`); (4) `validate_ci.py:255-257` rejects unbalanced `"part"` definitions.
+  - **Other changes verified:** Ninja on Windows (`ilammy/msvc-dev-cmd@v1` + `CMAKE_GENERATOR=Ninja`) keeps bounded `--parallel` (`ci.yml:424-428,535`, `ui.yml:137-140`); `043706d4a` resolves `adi_tool.exe` before extensionless `adi_tool` (`ci.yml:692-699`); `CMakeLists.txt` updates only `COST` scheduling order (not timeouts or selection); `show_compile_lines.py` is diagnostic-only and exits 0.
+- **Three ways a person could lose work / land broken code (checked from code):**
+  1. **Add or reorder a CTest suite and have it skipped by both halves or double-run:** **Does NOT happen.** `ctest -I 1,,2` / `2,,2` partitions live CTest ordinals dynamically, and `ci.yml:655-668` fails the leg if `all == 0`, `comm -12` finds overlap, or `cmp` detects any mismatch with `all.txt`.
+  2. **Have one Windows half missing, cancelled, skipped, or omitted in a prior run and land anyway (or skip Windows via `already-proven`):** **Does NOT happen.** `gate` (`ci.yml:1898-1902`), `land_checks.py:189-190,576`, `already_proven.py` (`test_already_proven.py:232-235`), and `validate_ci.py:255-257` all require both halves to exist and pass.
+  3. **Run Windows post-build `adi_tool` verification under Ninja where binaries live in `adi_daw/build/adi_tool.exe`:** **Does NOT silently skip or fail with missing executable.** `ci.yml:692-699` tests `.exe` paths before extensionless names (avoiding Git Bash `-f` matching `adi_tool` when Python requires `.exe`) and exits 1 if none exist.
+
+---
+
 ## 2026-12-29 — Review: `claude-work/schema-1.30-clip-warp` at `5840674ba` — LAND
 
 - **Branch:** `claude-work/schema-1.30-clip-warp` (`5840674ba`)
