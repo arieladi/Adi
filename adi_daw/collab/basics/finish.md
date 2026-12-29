@@ -2661,3 +2661,12 @@ CLAIMED SC-202, l-builder-d, 2026-12-29 · Follow-up to `clipWarpSwitch` on the 
 
 ## A release after removing a pre-take key in recovery · Codex Pro recorder · 29 December 2026
 CLAIMED SC-680, recorder, 2026-12-29 · follow-up to SC-563 on the same branch. Test midiCrashRecovery with a late release that removes an earlier note. The next key still needs its recorded duration and release velocity on recovery. Planned +35 / -3.
+
+## Mouse release audit · l-builder-d · 29 December 2026
+
+Mouse release audit · landing 34 · 41 definitions under the DAW source tree, including inline and nested controls. This is the initial pass. Follow-ups below will record tests and results.
+- Click, hold or preview release with no final drag value (9) — ColourChooser, ActivatorButton, BarItem, SampleRateField, drum PreviewButton, MixChannelBrowser, MixOutputMeter, AdiRootComponent info and the scope state button.
+- Already reads the release point or delegates it to the control (11) — BrowserPanel divider, AudioEnvelopeEditor, ClipControllerEditor, ValueSlider, PrimaryMouseControl, HostedXY, ParameterControl reorder, DevicePanelView, FadeEditorPanel, MixSongStrip and StackTab.
+- Separate claims (3) — BrowserResizer SC-108, GroovePoolView table SC-240, MidiToolPanel SC-243. In the canvas, also respect the existing trim, tempo and automation bend claims.
+- Arrangement branch (3) — TimelineRuler, ArrangementView elapsed-time ruler and ArrangementOverview.
+- Checking the remaining gestures (15) — SampleEditor, ScrubArea, TrackHeaderList, ArrangementCanvas, NoteEditor, ClipViewPanel, ClipViewResizer, DockResizer, MixerStrip, MixerViewResizer, SampleTile, drum Pad, export TimeField, StatusBar selector and the scope cursor.
