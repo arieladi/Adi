@@ -13883,7 +13883,7 @@ void plainDropReadsOffTheWindow(AppCommands &commands, settings::AppSettings &se
     document->release();
 }
 // E5: ADI's import prompt (Live 12 manual 9.2; ADR-0132 d6): a drop asks while
-// `editing.importOptions` is "ask", its choices all off by default and kept as the last ones.
+// `editing.importOptions` is "ask". Copy starts on and the prompt remembers the last choices.
 // `cancelled`: the import's stop is requested before it is prepared, as Esc or a closing document does.
 void installMaterialImport(AdiRootComponent &root, ProjectDocument &document, AppCommands &commands,
                            std::vector<ImportChoices> &asked, bool cancelled = false) {
@@ -13933,10 +13933,12 @@ void importPrompt(AppCommands &commands, settings::AppSettings &settings, const 
     root.frame();
     commands.activate(root);
     std::string why;
-    // A fresh settings file: every choice off, and the prompt asks.
+    // A fresh settings file starts with Copy on. A saved plain drop still starts with Copy off.
     {
         settings::AppSettings fresh(appdata::App::Daw, dir / "import-settings.json");
-        check(importChoicesFrom(fresh) == ImportChoices{} && importAsks(fresh), "the prompt's defaults are all off, and it asks");
+        const auto defaults = importChoicesFrom(fresh);
+        check(defaults.copyIn && !defaults.warp && !defaults.edgeFades && importAsks(fresh),
+              "PD-17: the prompt asks with only Copy checked");
     }
     settings.set("editing.importOptions", std::string("ask"), {}, why);
     check(keepImportChoices(settings, ImportChoices{}, why), "the choices start off");
