@@ -3003,12 +3003,19 @@ add_executable(adi_history_stored_tests tests/test_history_stored.cpp)
 target_link_libraries(adi_history_stored_tests PRIVATE adi_core adi_warnings adi_miniz Threads::Threads)
 add_test(NAME adi_history_stored_tests COMMAND adi_history_stored_tests)
 
+add_executable(adi_group_selection_tests tests/test_group_selection.cpp)
+target_link_libraries(adi_group_selection_tests PRIVATE adi_warnings)
+target_compile_features(adi_group_selection_tests PRIVATE cxx_std_20)
+add_test(NAME adi_group_selection_tests COMMAND adi_group_selection_tests)
+
 add_executable(adi_history_retention_fuzz_tests tests/test_history_retention_fuzz.cpp)
 target_link_libraries(adi_history_retention_fuzz_tests PRIVATE adi_core adi_warnings Threads::Threads)
-add_test(NAME adi_history_retention_fuzz_tests COMMAND adi_history_retention_fuzz_tests)
-# Scheduling estimate for the long corpus; COST changes order, never its deadline.
-# 543 s on the hosted Windows runner (26 December), the longest suite: it starts first.
-set_tests_properties(adi_history_retention_fuzz_tests PROPERTIES COST 543 TIMEOUT 1500)
+set(_adi_history_retention_fuzz_parts long seed1 seed2 seed3)
+foreach(_part IN LISTS _adi_history_retention_fuzz_parts)
+    add_test(NAME adi_history_retention_fuzz_tests_${_part}
+        COMMAND adi_history_retention_fuzz_tests --part ${_part} ${_adi_history_retention_fuzz_parts})
+    set_tests_properties(adi_history_retention_fuzz_tests_${_part} PROPERTIES COST 543 TIMEOUT 1500)
+endforeach()
 
 add_executable(adi_midi_controllers_tests tests/test_midi_controllers.cpp)
 target_link_libraries(adi_midi_controllers_tests PRIVATE adi_core adi_warnings)
