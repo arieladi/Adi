@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex-work/take-readout` at `811de6cb2` — LAND
+
+- **Branch:** `codex-work/take-readout` (`811de6cb2`, 6 commits `c2e6c6914`..`811de6cb2`)
+- **Diff checked:** `adi_daw/src/juce/ui_arrangement.cpp`, `adi_daw/src/juce/ui_controls.hpp`, `adi_daw/src/juce/ui_mixer.cpp`, `adi_daw/src/juce/ui_shell.cpp`, `adi_daw/tests/test_ui_shell.cpp`
+- **Merge check vs `origin/main` (`0c6da7b7b`):** clean, 0 conflicts (`git merge-tree` -> `61c8b661a639`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - `ArrangementView::toggleTakeLanes` (`ui_arrangement.cpp:2390-2394,2405`) scrolls `geometry.scrollY` just enough to reveal the first take lane above pinned Return/Main tracks and clamps to `geometry.maxScroll(reader())`.
+  - `TrackHeaderList::paint` (`ui_arrangement.cpp:5368-5392`) uses `g.drawFittedText(..., 1)` for take-lane Audition/Muted status and `+ Insert Take Lane` so narrow headers stay legible.
+  - `PaintedButton::currentHelp` (`ui_controls.hpp:28-31`) and `MixerStrip::MixerStrip` (`ui_mixer.cpp:363-374`) compute Arrangement routing button tooltips on demand (tracking port renames with zero per-frame allocations).
+  - `AdiRootComponent::selectionText` (`ui_shell.cpp:5464-5468`) shows `arrangement.takeSelection` start/end/length in the Status Bar when a take range is selected.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Show take lanes on the bottom-most track or hide them again while a take range is selected:** **Does NOT scroll out of bounds or leave a stale take selection.** `ui_arrangement.cpp:2405` clamps `geometry.scrollY` to `geometry.maxScroll(reader())`, and hiding take lanes clears `takeSelection`, `takeHeaderTarget`, and `auditionedTakes` (`2396-2403`) so `selectionText()` falls back cleanly to `s.start`/`s.end`.
+  2. **Select a take-lane range and then run Export or Arrangement time edits:** **Does NOT silently alter the Arrangement time selection or Undo state.** `ui_shell.cpp:5464-5468` only formats the Status Bar display string in `selectionText()`; `arrangement.geometry.selection` is untouched.
+  3. **Hover or inspect routing buttons after hardware MIDI/audio ports rename or tracks are deleted:** **Does NOT crash or leave stale names.** `PaintedButton` members are direct children of `MixerStrip` (destroyed with it), and the `currentHelp` lambdas (`ui_mixer.cpp:365-374`) call the exact same live label helpers (`midiInputLabel`, `audioInputSourceLabel`, `trackAudioInput`, `outputLabel`, `outputChannel`) already used by `paint()`.
+
+---
+
 ## 2026-12-29 — Review: `codex-work/send-labels` at `64f181508` — LAND
 
 - **Branch:** `codex-work/send-labels` (`64f181508`, commits `8dd00601f`..`64f181508`)
