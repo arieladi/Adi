@@ -420,10 +420,18 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         const auto mediaRow = media::mediaRow(store.db(), mediaId);
         if (cache.at("pre_media_id") != mediaId) {
             const auto plan = engine::planGraph(rows::readModel(store));
-            if (std::ranges::any_of(plan.edges, [&](const auto &edge) {
+            bool preFxInput = false;
+            if (store.db().tableExists("track_inputs")) {
+                SQLite::Statement input(store.db(),
+                                        "SELECT 1 FROM track_inputs WHERE source_track_id=? AND tap='pre_fx' LIMIT 1");
+                input.bind(1, track);
+                preFxInput = input.executeStep();
+            }
+            if (preFxInput || std::ranges::any_of(plan.edges, [&](const auto &edge) {
                     return edge.tap == engine::Tap::PreFx && plan.nodes[edge.from].trackId == track;
                 }))
-                throw std::runtime_error("Flatten would change a Pre FX send or sidechain. Change its tap first.");
+                throw std::runtime_error(
+                    "Flatten would change a Pre FX send, sidechain or Audio From. Change its tap first.");
         }
         if (edit::row(store.db(), "clips", clip))
             throw std::runtime_error("Flatten clip ID is already in use");

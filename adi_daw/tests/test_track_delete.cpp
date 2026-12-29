@@ -705,6 +705,134 @@ void audioInputFollowsReceiverLifecycle() {
           "Redo clears the restored source references without changing the copied group");
 }
 
+// ADR-0292: Audio From names a device on the top level of its source track.
+// Moving the device elsewhere clears the choice in the same Undo step.
+void audioInputFollowsDeviceMove() {
+    test::TempDirectory directory{"track_delete", "audio-input-device-move"};
+    for (const bool intoRack : {false, true}) {
+        StoreError error{};
+        auto store = Store::createEmpty(directory.path() / (intoRack ? "rack.adi" : "track.adi"), error);
+        if (!store) throw std::runtime_error(toString(error));
+        auto &db = store->db();
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(11,'instrument','Multi'),(12,'audio','Out 3'),"
+                "(13,'instrument','Other'),(90,'master','Main');"
+                "INSERT INTO mixer_strip(track_id) VALUES(11),(12),(13);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(51,'clap','multi','Multi','instrument'),"
+                "(53,'clap','fx','FX','effect');"
+                "INSERT INTO device_chains(id,track_id) VALUES(51,11);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(52,51,0,51,'Multi');"
+                "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(60,51,1,'Audio Effect Rack',1,'audio');"
+                "INSERT INTO device_chains(id,parent_device_id,name) VALUES(61,60,'Chain');"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(62,61,0,53,'FX')");
+        const auto routed = OpJournal(*store).commit(op("routing.setTrackAudioInput",
+            {{"id", 12}, {"source", 11}, {"tap", "plugin_output"}, {"device", 52}, {"output", 37}}));
+        check(routed.ok, "SC-331: route a plug-in output before moving its device. " + routed.error);
+        if (!routed.ok) continue;
+        const auto stored = [&] {
+            return db.execAndGet("SELECT count(*) FROM track_inputs WHERE track_id=12 AND source_track_id=11 "
+                                 "AND source_device_id=52 AND output_index=37").getInt() == 1;
+        };
+        const auto cleared = [&] { return db.execAndGet("SELECT count(*) FROM track_inputs").getInt() == 0; };
+        const auto before = digestProject(*store).text;
+        if (intoRack) {
+            const auto bare = OpJournal(*store).commit(op("device.move", {{"id", 52}, {"chain", 61}, {"ord", 1}}));
+            check(!bare.ok && bare.error.find("Audio From") != std::string::npos &&
+                      digestProject(*store).text == before,
+                  "SC-331: an agent's bare device.move refuses to leave the Audio From behind");
+        }
+        const auto prepared = intoRack ? prepareDeviceMove(*store, DeviceMoveSource{52, 11, 51}, 11, 62)
+                                       : prepareDeviceMove(*store, DeviceMoveSource{52, 11, 51}, 13, {});
+        const auto moved = commitDeviceMove(*store, prepared);
+        check(moved.ok && cleared() && rows::readModel(*store).problems.empty(),
+              intoRack ? "SC-331: moving the device into a rack chain clears the Audio From that named it. " + moved.error
+                       : "SC-331: moving the device to another track clears the Audio From that named it. " + moved.error);
+        if (!moved.ok) continue;
+        check(History(*store).undo().ok && stored() && digestProject(*store).text == before,
+              "SC-331: one Undo of the move brings the device and its Audio From back");
+        check(History(*store).redo().ok && cleared(), "SC-331: one Redo moves the device and clears the route again");
+        check(History(*store).undo().ok && stored(), "SC-331: Undo once more for the stale-row check");
+        // A song written elsewhere may still hold the stale row; the reader names it.
+        db.exec("PRAGMA foreign_keys=OFF");
+        db.exec("UPDATE devices SET chain_id=61 WHERE id=52");
+        db.exec("PRAGMA foreign_keys=ON");
+        const auto problems = rows::readModel(*store).problems;
+        check(std::ranges::any_of(problems, [](const std::string &problem) {
+                  return problem.find("track_inputs#12") != std::string::npos &&
+                         problem.find("not on its source track") != std::string::npos;
+              }),
+              "SC-331: the model reader reports a plug-in output that is not on its source track");
+    }
+}
+
+// A Browser import of a whole song keeps the routes between the tracks that
+// come in together, whatever their order, and clears only the others.
+void libraryImportKeepsRoutesBetweenTracks() {
+    using engine::Tap;
+    using rows::TrackAudioInput;
+    test::TempDirectory directory{"track_delete", "library-routes"};
+    StoreError error{};
+    auto from = Store::createEmpty(directory.path() / "from.adi", error);
+    if (!from) throw std::runtime_error(toString(error));
+    auto &source = from->db();
+    test::installMidiTrackOutputs(*from);
+    source.exec("INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES"
+                "(1,'audio','Resample',NULL,0),(2,'audio','Drums',NULL,1),(3,'group','Bus',NULL,2),"
+                "(4,'audio','Inner Src',3,0),(5,'audio','Inner Rcv',3,1),(6,'audio','Hardware',NULL,3),"
+                "(9,'midi','Keys',NULL,4),(8,'audio','Out 3',NULL,5),(7,'instrument','Synth',NULL,6),"
+                "(90,'master','Main',NULL,0);"
+                "INSERT INTO mixer_strip(track_id) VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(51,'clap','multi','Multi','instrument');"
+                "INSERT INTO device_chains(id,track_id) VALUES(51,7);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(52,51,0,51,'Multi')");
+    const bool routed =
+        OpJournal(*from).commit(setTrackAudioInput(1, TrackAudioInput{2, Tap::PostFx})).ok &&
+        OpJournal(*from).commit(setTrackAudioInput(5, TrackAudioInput{4, Tap::PreFx})).ok &&
+        OpJournal(*from).commit(op("routing.setTrackAudioOutputMode",
+                                   {{"id", 6}, {"mode", "ext_out"}, {"ref", "ext:stereo:3"}})).ok &&
+        OpJournal(*from).commit(op("routing.setTrackAudioInput",
+            {{"id", 8}, {"source", 7}, {"tap", "plugin_output"}, {"device", 52}, {"output", 37}})).ok &&
+        OpJournal(*from).commit(op("routing.setMidiTrackOutput", {{"id", 9}, {"destination", 7}, {"channel", 3}})).ok;
+    check(routed, "SC-277: store the routes of the song to import");
+    if (!routed) return;
+    auto into = Store::createEmpty(directory.path() / "into.adi", error);
+    if (!into) throw std::runtime_error(toString(error));
+    auto &db = into->db();
+    test::installMidiTrackOutputs(*into);
+    db.exec("INSERT INTO tracks(id,kind,name) VALUES(90,'master','Main')");
+    const auto empty = digestProject(*into).text;
+    const auto transfer = library::prepare(*into, library::capture(*from, 0, std::nullopt));
+    const auto result = library::commit(*into, transfer, Actor::User);
+    check(result.ok && db.execAndGet("SELECT count(*) FROM tracks WHERE kind<>'master'").getInt() == 9,
+          "SC-277: import every top-level track of the song. " + result.error);
+    if (!result.ok) return;
+    const auto inputs = [&] {
+        std::string text;
+        SQLite::Statement rows(db, "SELECT r.name,s.name,i.tap,coalesce(d.name,''),coalesce(i.output_index,-1),"
+                                   "coalesce(c.track_id=s.id,1) FROM track_inputs i "
+                                   "JOIN tracks r ON r.id=i.track_id JOIN tracks s ON s.id=i.source_track_id "
+                                   "LEFT JOIN devices d ON d.id=i.source_device_id "
+                                   "LEFT JOIN device_chains c ON c.id=d.chain_id ORDER BY r.name");
+        while (rows.executeStep())
+            for (int i = 0; i < 6; ++i) text += rows.getColumn(i).getString() + (i == 5 ? ";" : ",");
+        return text;
+    };
+    check(inputs() == "Inner Rcv,Inner Src,pre_fx,,-1,1;Out 3,Synth,plugin_output,Multi,37,1;"
+                      "Resample,Drums,post_fx,,-1,1;",
+          "SC-277, SC-331: the routes between imported tracks name the new copies: " + inputs());
+    check(db.execAndGet("SELECT count(*) FROM midi_track_outputs o JOIN tracks s ON s.id=o.track_id "
+                        "JOIN tracks d ON d.id=o.destination_track_id "
+                        "WHERE s.name='Keys' AND d.name='Synth' AND o.channel=3").getInt() == 1 &&
+              db.execAndGet("SELECT count(*) FROM track_outputs o JOIN tracks t ON t.id=o.track_id "
+                            "WHERE t.name='Hardware' AND o.mode='ext_out' AND o.output_ref='ext:stereo:3'").getInt() == 1,
+          "SC-277: MIDI To and Ext. Out come along with the imported tracks");
+    check(rows::readModel(*into).problems.empty(), "SC-277: the imported song reads without a problem");
+    const auto after = digestProject(*into).text;
+    check(History(*into).undo().ok && digestProject(*into).text == empty,
+          "SC-277: one Undo removes the imported tracks and their routes");
+    check(History(*into).redo().ok && digestProject(*into).text == after,
+          "SC-277: one Redo brings them back with the same routes");
+}
+
 void libraryTrackImport(Store &source, const std::filesystem::path &target) {
     StoreError error{};
     auto into = Store::create(target, error);
@@ -1192,4 +1320,4 @@ void slotsStayInTheirSong() {
 }
 
 }
-int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{fullInverse();libraryClipTransfer();mainCannotBeDeleted();copyAGroup();batchAndConflicts();ungroupAndGuards();legacyAndReplay();transferPanelAxes();transferRackAutoSelect();outputModeFollowsTrackLifecycle();instrumentClearsMidiTo();instrumentMoveClearsMidiTo();midiOutputFollowsTrackLifecycle();audioInputFollowsReceiverLifecycle();audioInputFollowsDeviceMove();libraryImportKeepsRoutesBetweenTracks();slotsStayInTheirSong();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

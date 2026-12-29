@@ -2069,6 +2069,14 @@ minor 1.31 (`track_inputs`). The input comes from another track at `pre_fx`,
 CLAP output port id (ADR-0292).
 Clearing the source restores the track's usual input. The tap is used for
 recording and is captured before playback is suppressed on the receiver.
+Moving a hosted instrument off its source track, or into a rack chain, clears
+the Audio From that names it in the same Undo step. A bare `device.move` that
+would leave such a route behind is refused. A Browser import of a
+whole song keeps the Audio From and MIDI To between the tracks it brings and
+clears only those whose source stays behind. Bounce to New Track with the
+mixer copies the Audio To mode. Flatten refuses while an Audio From hears the
+track's Pre FX. Bounce in Place refuses while a plug-in output is heard on
+Monitor In.
 A route that would close a feedback loop is refused and nothing changes: the
 receiver may not hear a track that already hears it, through another Audio
 From, its group, a send, a device key, a drum return send or MIDI To.
