@@ -2810,11 +2810,10 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     const auto *clip = panel.details();
     if (clip == nullptr || drag_ == Drag::None)
         return;
-    // A press on the empty grid becomes a band only once the pointer has really moved: a click with a
-    // slip of a pixel makes no time selection. (A note follows the mouse from the first pixel, as its
-    // magnetic snapping needs.)
+    // A small slip must not select time or change a marker. Notes themselves follow
+    // the first pixel for magnetic snapping.
     pastSlop_ = pastSlop_ || movedPastSlop(e);
-    if (drag_ == Drag::Band && !pastSlop_)
+    if (!pastSlop_ && (drag_ == Drag::Band || drag_ == Drag::Chance || drag_ == Drag::Deviation))
         return;
     to_ = e.getPosition();
 #if JUCE_MAC
@@ -2984,8 +2983,7 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     releasePianoPreview();
     // Finish the marker at the release height. A plain click only selects it.
     const bool variation = drag_ == Drag::Chance || drag_ == Drag::Deviation;
-    if (variation ? e.y != to_.y && (!shapePreview_.empty() || e.mouseWasDraggedSinceMouseDown())
-                  : e.getPosition() != to_ && (pastSlop_ || movedPastSlop(e)))
+    if ((variation ? e.y != to_.y : e.getPosition() != to_) && (pastSlop_ || movedPastSlop(e)))
         updateDrag(e, false);
     const auto kind = std::exchange(drag_, Drag::None);
     const auto ticks = std::exchange(dragTicks_, 0);

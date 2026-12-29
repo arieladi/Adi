@@ -280,9 +280,11 @@ bool MidiToolPanel::apply() {
     return (image() || prepare()) && finish();
 }
 bool MidiToolPanel::keyPressed(const juce::KeyPress& key) {
-    if (division.hasKeyboardFocus(true) && resetKey(key)) {
+    if (resetKey(key) && hasKeyboardFocus(true)) {
         // Both tools start at 1/16. The chooser reserves ID 1 for Grid.
-        division.setSelectedId(16 + 1, juce::sendNotificationSync);
+        if (division.hasKeyboardFocus(true))
+            division.setSelectedId(16 + 1, juce::sendNotificationSync);
+        // Buttons have no value to reset. Keep Delete away from the clip and its notes.
         return true;
     }
     if (key.getKeyCode() == juce::KeyPress::escapeKey && image()) { cancel(); return true; }

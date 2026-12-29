@@ -22673,9 +22673,34 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             surface.addAndMakeVisible(root);
             surface.setVisible(true);
             surface.addToDesktop(0);
+            auto *peer = surface.getPeer();
+            const auto protectedButton = [&](juce::Button &button) {
+                button.grabKeyboardFocus();
+                const bool ready = peer && button.hasKeyboardFocus(false);
+                for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
+                    const bool handled = ready && peer->handleKeyPress(juce::KeyPress(code));
+                    const auto saved = engine::readClipDetails(*store, 11);
+                    const auto name = button.getButtonText().isEmpty() ? button.getTitle() : button.getButtonText();
+                    const auto message = "SC-243: focused " + name + " keeps Delete and Backspace in MIDI Tools";
+                    check(handled && head() == before && saved.clip && saved.clip->notes.size() == 3,
+                          message.toRawUTF8());
+                    if (head() != before) return false;
+                }
+                return true;
+            };
+            if (!protectedButton(tools->reset)) return;
+            ed.select({1});
+            for (auto *button : {&tools->accept, &tools->automatic, &tools->pattern, &tools->voices})
+                if (!protectedButton(*button)) return;
+            if (!protectedButton(tools->randomize)) return;
+            for (auto &button : tools->enabled)
+                if (!protectedButton(button)) return;
+            tools->voices.onClick();
+            if (!protectedButton(tools->up) || !protectedButton(tools->down)) return;
+            tools->pattern.onClick();
+            ed.select({});
             tools->amount.setValue(6, juce::sendNotificationSync);
             tools->amount.grabKeyboardFocus();
-            auto *peer = surface.getPeer();
             const bool focused = tools->amount.hasKeyboardFocus(false);
             const bool handled = peer && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::backspaceKey));
             check(focused && handled && tools->amount.getValue() == 16. && head() == before &&
@@ -23637,6 +23662,40 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.select({2});
         const auto lane = ed.velocityArea().withTrimmedTop(1);
         const juce::Point<float> marker(xAt(5 * beat),static_cast<float>(velocityY(100,lane.getY()+5,lane.getHeight()-10)));
+        const auto markerSlip = [&](juce::Point<float> at, juce::ModifierKeys mods, const char *message) {
+            const auto original = note(2);
+            const auto same = [&](const engine::ClipNote &n) {
+                return n.probability == original.probability && n.variation.deviation == original.variation.deviation;
+            };
+            for (const bool preview : {false, true}) {
+                const auto head = submitter.nextUndo()->txnId;
+                ed.mouseDown(pressAt(ed, at, mods));
+                const auto slip = dragAt(ed, at, at.translated(0.f, 1.f), mods, 800);
+                if (preview) ed.mouseDrag(slip);
+                check(same(ed.shown(note(2))), message);
+                ed.mouseUp(slip);
+                const bool changed = submitter.nextUndo()->txnId != head;
+                check(!changed && same(note(2)), message);
+                if (changed) {
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                }
+            }
+        };
+        markerSlip(marker, juce::ModifierKeys(command), "SC-230: a one-pixel slip leaves Velocity Deviation and Undo alone");
+        const auto threshold = marker.translated(0.f, kDragSlop);
+        const auto editorBounds = ed.getBounds();
+        ed.mouseDown(pressAt(ed, marker, juce::ModifierKeys(command)));
+        ed.mouseDrag(dragAt(ed, marker, threshold, juce::ModifierKeys(command)));
+        const auto shownDeviation = ed.shown(note(2)).variation.deviation;
+        ed.setSize(ed.getWidth(), ed.getHeight() + 10);
+        const bool shifted = ed.velocityArea().withTrimmedTop(1).getY() != lane.getY();
+        ed.mouseUp(dragAt(ed, marker, threshold));
+        ed.setBounds(editorBounds);
+        check(shifted && shownDeviation < 0 && note(2).variation.deviation == shownDeviation &&
+                  note(2).velocity == 100 && root.command(AppCommands::Undo),
+              "SC-230: a still release keeps the preview after Ctrl/Cmd is lifted and the lane moves");
+        root.frame();
         const auto lower = marker.translated(0.f,12.f);
         const auto before = submitter.nextUndo()->txnId;
         ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
@@ -23682,6 +23741,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseUp(pressAt(ed,chance));
         check(note(2).probability == 5100, "SC-230: pressing and releasing the marker leaves Chance alone");
+        markerSlip(chance, {}, "SC-230: a one-pixel slip leaves Chance and Undo alone");
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseDrag(dragAt(ed,chance,bottom));
         check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
