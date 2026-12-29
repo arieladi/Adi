@@ -5649,7 +5649,7 @@ void ClipViewPanel::resized() {
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
     grooveIds_.clear();
-    if (midiTools_) midiTools_->cancel();
+    if (midiTools_) midiTools_->clearPreview();
     details_.reset();
     node_ = nullptr;
     problem_.clear();

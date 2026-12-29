@@ -22522,6 +22522,23 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             const auto released = shape;
             tools->mouseUp(pressAt(*tools, bottom));
             check(shape == released, "SC-243: a second release cannot move a finished Shaper point");
+            for (const bool undo : {false, true}) {
+                tools->mouseDown(pressAt(*tools, left));
+                tools->mouseDrag(dragAt(*tools, left, bottom));
+                const bool shown = tools->image() != nullptr;
+                check(shown && (undo ? root.command(AppCommands::Undo)
+                                     : tools->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey))) &&
+                          !tools->image(),
+                      "SC-243: Escape and Undo cancel the Shaper preview while the point is held");
+                tools->mouseUp(dragAt(*tools, left, bottom));
+                check(!tools->image() && note(1).velocity == 100 && head() == before,
+                      "SC-243: letting go after Escape or Undo leaves the old velocities");
+                tools->mouseDown(pressAt(*tools, left));
+                tools->cancel();
+                tools->mouseDrag(dragAt(*tools, left, mid));
+                tools->mouseUp(dragAt(*tools, left, mid));
+                check(!tools->image() && head() == before, "SC-243: a cancelled Shaper drag has ended");
+            }
             tools->cancel();
             tools->reset.onClick();
             check(shape == original && !tools->image() && note(1).velocity == 100 && head() == before,

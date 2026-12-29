@@ -236,13 +236,17 @@ const engine::ClipDetails* MidiToolPanel::image() const noexcept {
     return preview_.image ? &*preview_.image : nullptr;
 }
 void MidiToolPanel::cancel() {
+    dragging_.reset(); // A held point must not bring the cancelled notes back.
+    clearPreview();
+}
+void MidiToolPanel::clearPreview() {
     if (!image()) return;
     preview_ = {};
     panel_.repaint();
     panel_.notes.repaint();
 }
 bool MidiToolPanel::prepare() {
-    cancel();
+    clearPreview();
     const auto* clip = panel_.details();
     if (!clip || !panel_.midi()) return false;
     const auto& editor = panel_.notes;
@@ -403,11 +407,12 @@ void MidiToolPanel::mouseDown(const juce::MouseEvent& event) {
 }
 void MidiToolPanel::mouseDrag(const juce::MouseEvent& event) { movePoint(event.getPosition()); }
 void MidiToolPanel::mouseUp(const juce::MouseEvent& event) {
-    movePoint(event.getPosition());
+    if (event.getPosition() != dragLast_) movePoint(event.getPosition());
     dragging_.reset();
 }
 void MidiToolPanel::movePoint(juce::Point<int> p) {
     if (!dragging_ || *dragging_ >= shaper_.points.size()) return;
+    dragLast_ = p;
     const auto i = *dragging_;
     const auto area = graph();
     auto& points = shaper_.points;
