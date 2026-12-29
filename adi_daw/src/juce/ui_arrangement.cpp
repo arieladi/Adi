@@ -6085,7 +6085,7 @@ void TrackHeaderList::mouseUp(const juce::MouseEvent &e) {
     if ((resizeId || resizeLane_) && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
         mouseDrag(e);
     const auto dragged = moveId_;
-    const bool moved = moving_;
+    const bool moved = moving_ || (dragged != 0 && movedPastSlop(e));
     resizeId = moveId_ = 0;
     resizeLane_ = false;
     moving_ = false;

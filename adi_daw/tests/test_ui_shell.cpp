@@ -2486,6 +2486,14 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
               "Bass dragged to Drums' upper half: the line above Drums, and Bass first, one step; still selected");
         undo();
         check(order() == tree && !headers.drop(), "undo puts Bass back in Body; no line once the drag is over");
+        const auto quickTitle = at(14, 16);
+        headers.mouseDown(pressAt(headers, quickTitle));
+        headers.mouseUp(dragAt(headers, quickTitle, at(10, 6)));
+        root.frame();
+        check(order() == bassFirst && !headers.drop(), "SC-263: a quick title drag moves Bass before Drums");
+        if (order() != tree)
+            undo();
+        check(order() == tree, "SC-263: one Undo restores the quick header drop");
         shown = drag(17, at(10, 30), {}, "adi-track-move");
         check(shown && shown->to.parent == 10 && shown->to.before == 11 && shown->depth == 1 && lineShown &&
                   order() == std::vector<std::pair<std::int64_t, std::uint32_t>>{{10, 0}, {17, 1}, {11, 1}, {12, 1}, {13, 0},
@@ -5372,6 +5380,18 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             const bool undone = root.command(AppCommands::Undo);
             root.frame();
             check(undone && laneOrder(root) == beforeDrag, "one undo restores both channels to their places");
+            selection.track = 3;
+            selection.toTrack = 0;
+            selection.picked = {4};
+            four->mouseDown(pressAt(*four, grab, left));
+            four->mouseUp(dragAt(*four, grab, drop));
+            root.frame();
+            check(laneOrder(root) == reordered, "SC-263: a quick mixer title drag moves both selected channels");
+            if (laneOrder(root) != beforeDrag) {
+                check(root.command(AppCommands::Undo), "SC-263: undo the quick mixer drop");
+                root.frame();
+            }
+            check(laneOrder(root) == beforeDrag, "SC-263: one Undo restores both channels after a quick drop");
             selection.track = 3;
             selection.toTrack = 0;
             selection.picked = {4};

@@ -2266,7 +2266,7 @@ void MixerStrip::mouseUp(const juce::MouseEvent &e) {
         panel_.previewTrackDrop(std::nullopt);
         if (drag->generation != panel_.root.committedGeneration())
             return;
-        if (drag->moving) {
+        if (drag->moving || movedPastSlop(e)) {
             const auto at = e.getEventRelativeTo(&panel_).getPosition();
             if (panel_.getLocalBounds().contains(at))
                 panel_.root.moveTracks(drag->source, panel_.trackDropAt(at.x, drag->movingReturn).target);
