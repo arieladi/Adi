@@ -28,20 +28,42 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
                 juce::TextButton::focusLost(reason);
             }
         } listen{*this};
-        juce::TextButton mute{"M"}, solo{"S"};
+        struct PadSwitch final : juce::TextButton {
+            Pad &pad;
+            struct Press {
+                int note;
+                std::uint64_t generation;
+            };
+            std::optional<Press> press;
+            PadSwitch(Pad &cell, bool isSolo) : juce::TextButton(isSolo ? "S" : "M"), pad(cell) {
+                onClick = [this, isSolo] {
+                    // Changing banks reuses this button. A newer project snapshot invalidates the press.
+                    if (press && (press->note < 0 || press->generation != pad.grid.generation)) return;
+                    pad.grid.toggle(press ? press->note : pad.key, isSolo);
+                };
+            }
+            void mouseDown(const juce::MouseEvent &e) override {
+                press = Press{pad.grid.current() ? pad.key : -1, pad.grid.generation};
+                juce::TextButton::mouseDown(e);
+            }
+            void mouseUp(const juce::MouseEvent &e) override {
+                const juce::Component::SafePointer<PadSwitch> alive(this);
+                juce::TextButton::mouseUp(e);
+                if (alive) press.reset();
+            }
+        } mute{*this, false}, solo{*this, true};
+        std::array<juce::TextButton *, 3> padButtons() { return {&mute, &listen, &solo}; }
         int key = -1, dragKey = -1;
         bool moving = false;
         explicit Pad(DrumPads &view) : grid(view) {
             mute.setTitle("Mute");
             listen.setTitle("Preview");
             solo.setTitle("Solo");
-            for (auto *button : {&mute, static_cast<juce::TextButton *>(&listen), &solo}) {
+            for (auto *button : padButtons()) {
                 button->getProperties().set("live.small", true);
                 button->setTooltip(button->getTitle());
                 addChildComponent(button);
             }
-            mute.onClick = [this] { grid.toggle(key, false); };
-            solo.onClick = [this] { grid.toggle(key, true); };
         }
         void bind(int note) {
             key = note;
@@ -56,7 +78,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
             };
             state(mute, &Entry::muted);
             state(solo, &Entry::soloed);
-            for (auto *button : {&mute, static_cast<juce::TextButton *>(&listen), &solo}) button->setVisible(!entries.empty());
+            for (auto *button : padButtons()) button->setVisible(!entries.empty());
             repaint();
         }
         void resized() override {
