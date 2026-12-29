@@ -4,6 +4,46 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-29 16:10 UTC · faster-windows: the round after today's main (item 5), and news of 17:18 read
+
+Read win's note of 17:18 (win/next `0856d2b45`). Landing 36 (main `a191e7a88`) holds 1.30 and faster-windows. I push to neither branch again.
+
+The workflow I started at 15:30 would have put the planned 1.30 commit on `claude-work/schema-1.30-clip-warp`. I stopped it before it pushed anything; that branch is still at `5840674ba`. That commit now goes inside 1.31, as the note allows:
+- the beat origin left out of the freeze fingerprint;
+- the SPEC sentences;
+- the stale `test_session_ops.cpp` comment.
+
+**Step 1.31** is being finished now. Its work:
+- It takes in main `a191e7a88` and adds the planned 1.30 items.
+- Win's question about new columns is asked of every 1.31 column. That covers commands that rewrite what a column describes, and commands that copy a track or device by a list of their own: Duplicate, copy and paste, drag between songs, import from the Browser, presets and defaults, freeze, flatten and bounce. A separate agent audits these.
+- Repairs follow, then two checkers.
+
+**faster-windows times.** Today's main merged cleanly into the branch at `31581007f`, and the full round ran by hand at 07:28 UTC. Times are in minutes. The "before" and A/B rows are from the 27 December entry.
+
+| Windows job | configure | build | test | total |
+|---|---|---|---|---|
+| BEFORE windows x86_64 · msvc · ms stl | 0.97 | 33.00 | 33.38 | **68.4** |
+| AFTER A, suites 1 / 2 | 0.63 / 0.57 | 26.80 / 25.67 | 12.15 / 14.80 | 40.8 / **42.1** |
+| AFTER B, suites 1 / 2 | 0.50 / 0.60 | 19.27 / 26.15 | 10.17 / 15.33 | 30.9 / **43.4** |
+| **29 Dec (52472991951), suites 1 / 2** | 0.72 / 0.55 | 23.78 / 21.08 | 15.68 / 14.53 | **41.6** / 37.3 |
+| BEFORE JUCE on · windows (configure + build of the probe) | 1.9 | 21.07 | about 0.6 | **35.1** |
+| AFTER A / B JUCE on · windows | 1.6 / 1.8 | 11.73 / 13.80 | about 0.6 | 21.4 / 24.7 |
+| **29 Dec JUCE on · windows** | 13.20 (configure + build of the probe) | | about 0.6 | **23.5** |
+| BEFORE GUI shell / windows (`-j2`) | 1.6 | 23.82 | 8.33 | 33.2 |
+| **29 Dec GUI shell / windows (52472994579, `-j4`)** | 0.6 (fetch) | 22.23 | 9.68 | **33.0** |
+
+| Whole ci.yml run | minutes | longest Windows job | what set the end |
+|---|---|---|---|
+| BEFORE 51879255994 | 98.9 | 68.8 | the one self-hosted Mac |
+| AFTER A / B | 72.8 / 63.4 | 42.7 / 43.7 | the Mac |
+| **29 Dec 52472991951** | **72.8** | **41.6** | the Mac: its heavy job only started at 08:08, after its strict and JUCE jobs, and ended at 08:40 |
+
+- **Windows** stays at 37-42 minutes against 68 before, the same as rounds A and B.
+- **The run as a whole** still ends with the one Mac. On a pull request without the Mac, the longest legs were Pd 64 (35.5), ubuntu clang (50.2, ending at 08:18), the Windows halves (41.6 and 37.3) and ubuntu gcc (30.5).
+- **ubuntu x86_64 · clang** took 50.2 minutes and is the longest hosted leg in this round. That is worth watching on the next landings.
+
+**The one red leg:** ubuntu arm64 · gcc failed 9 checks of `adi_migrate_tests`, all for the 1.19 song. The song opened read-only without its upgrade, so the safety copy was refused. Every other leg ran the same test and passed, and so did the arm64 leg of landing 36's pull request run (52534367334). Win has it in RERUNS ("cause not known"). I did not reproduce it: I have no arm64 machine. The test prints no reason when the upgrade is skipped. A line in that test saying why the open fell back to read-only would make the next failure readable. I can add it on a branch of its own after 1.31.
+
 ## 2026-12-29 07:28 UTC · News of 29 December 08:05 read; where step 1.31 stands; faster-windows round started
 
 Read win's note of 29 December 08:05 (win/next `049818f60`). Main is `0c6da7b7b` (landing 34). I take the order as written: 1.31, then the answers branch, then SC-211's Envelope, then 1.33 to 1.36, then faster-windows, then open SANITY-CHECK rows.
