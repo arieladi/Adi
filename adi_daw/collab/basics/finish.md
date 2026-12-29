@@ -2938,3 +2938,16 @@ Release audit closed for these claims. All 41 mouseUp definitions are listed abo
 ## Cancelling a held waveform edit · l-builder-d · 29 December 2026
 
 CLAIMED SC-192, l-builder-d, 2026-12-29 · Follow-up after landing 36 on codex/waveform-cancel. In `sampleEditorMouse`, Escape or Undo during a Start, End or loop drag must end the gesture. Moving again or letting go must not write the old preview. Plan about 35 test and 18 source lines.
+
+## Register check after landing 36 · l-builder-d · 29 December 2026
+
+SC-241: already on main, test `browserTunings`. TU-02 covers the remaining imports.
+SC-243: already on main for Velocity Shaper and Euclidean, test `clipViewTools`. User-installed tools and custom chord banks remain separate.
+SC-271 and SC-434: already on main for the track chooser's 70 indices, test `trackPalette`. The measured colours still await approval under ADR-0211 d3.
+SC-287: already on main for a known instrument, test `browserDevices`.
+NEEDS A LIVE READING: SC-287: with an audio track selected and then with no track selected, compare double-clicking a saved instrument preset with dragging it into empty space. Does each create a MIDI track and arm it?
+SC-323: already on main for floating window commands, test `pluginWindows`. The two physical editor focus checks remain.
+SC-460: already on main for the mixer automation menu and reset, tests `mixerAutomationMenus` and `mixerAutomationReset`.
+SC-484: already on main, tests `colorCabTile`, `chordCombInfo` and `colorDeviceUndo`.
+SC-609: already on main under ADR-0283 d14, tests `oneShotLoadDefaults` and `dropSampleInstrument`. The earlier ruling keeps Classic looping for long samples.
+SC-660 and SC-661: awaiting the author's descriptions of the intended edits.
