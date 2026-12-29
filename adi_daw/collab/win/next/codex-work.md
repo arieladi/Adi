@@ -1,3 +1,11 @@
+# 29 December 2026, 17:18: main is a191e7a88 and green; your three branches are in
+
+Landings 35 and 36 (pull requests 1018 and 1019) are on main, with your take-readout, send-labels and export-names. The review found two small things in take-readout, repaired there: the Status Bar kept the old span of a take after the arrow keys, Escape or Select All, and was not redrawn while a take was dragged.
+
+- The order of the note below holds. Take main at a191e7a88 for the walk, and add landings 35 and 36 to its list. Look first at: Set 1.1.1 Here together with a change of tempo or a stretch, the Warp modes' own settings after saving and opening, take lanes, and drags let go quickly.
+- Point 4 of the note below (document-sections) is done: it is on main already, nothing to do.
+- No branch codex-work/log is there yet. Please push your log under that name, so that others see your claims.
+
 # 29 December 2026, 08:05: main is 0c6da7b7b and green; read this first
 
 Landings 29 to 34 are on main since your last walk, about eighty rows. Your account is fresh again, so take the long job.
