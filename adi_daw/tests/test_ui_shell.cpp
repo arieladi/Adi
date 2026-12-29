@@ -33127,6 +33127,29 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         check(before.size() == 2 && added.size() == 3 && added.front() == before.front() && added.back() == before.back(),
               "double click adds an interior Warp marker without changing either source anchor");
         if (added.size() == 3) {
+            const auto releaseWarp = [&](std::int64_t preview, std::int64_t destination, const char *message) {
+                const auto head = History(document->store()).head();
+                const auto from = added[1].tick;
+                const auto press = eventAt(from);
+                const auto release = dragEvent(from, destination);
+                auto expected = added;
+                expected[1].tick += sample.time.tick(release.x) - sample.time.tick(press.x);
+                sample.mouseDown(press);
+                if (preview != from)
+                    sample.mouseDrag(dragEvent(from, preview));
+                sample.mouseUp(release);
+                root.frame();
+                const bool changed = History(document->store()).head() != head;
+                check(markers() == expected && changed == (destination != from), message);
+                if (changed) {
+                    check(root.command(AppCommands::Undo), "SC-202: undo the Warp marker release");
+                    root.frame();
+                    check(markers() == added, "SC-202: one Undo restores the anchors, frame and tick");
+                }
+            };
+            releaseWarp(2 * textproj::kPPQ, added[1].tick, "SC-202: returning to the source leaves the marker alone");
+            releaseWarp(added[1].tick, 2 * textproj::kPPQ, "SC-202: a quick drag moves only the marker's tick");
+            releaseWarp(2 * textproj::kPPQ, 3 * textproj::kPPQ, "SC-202: the last movement sets the marker's tick");
             sample.mouseDown(eventAt(added[1].tick));
             const auto betweenGridLines = 2 * textproj::kPPQ + textproj::kPPQ / 10;
             sample.mouseDrag(dragEvent(added[1].tick, betweenGridLines));

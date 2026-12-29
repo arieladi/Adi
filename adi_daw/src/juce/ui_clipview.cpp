@@ -4370,7 +4370,7 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
 }
 void SampleEditor::mouseUp(const juce::MouseEvent &e) {
     // The release can carry the final movement, even before the first preview.
-    if (drag_ == Drag::SourceRange || (drag_ != Drag::WarpMarker && e.getPosition() != last_))
+    if (drag_ == Drag::SourceRange || e.getPosition() != last_)
         mouseDrag(e);
     const auto drag = std::exchange(drag_, Drag::None);
     const auto *clip = panel.details();
