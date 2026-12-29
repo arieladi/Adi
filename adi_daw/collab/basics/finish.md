@@ -2850,3 +2850,7 @@ For win: codex/midi-tool-focus-and-marker-slips at b1aafe5cb is ready
 ## Edit menu with MIDI Tools focused · checker · 29 December 2026
 
 CLAIMED SC-243, checker, 2026-12-29 · separate follow-up to the physical Delete and Backspace checks on b1aafe5cb. The application Delete command also has a menu entry and remappable shortcuts which bypass the panel key handler. Check command availability and execution with tool focus and after returning to the Arrangement. Plan 25 test and 10 source lines in `clipViewTools` and the shell, on main after landing 35.
+
+## Drum pad overview release · l-builder-d · 29 December 2026
+
+CLAIMED SC-309, l-builder-d, 2026-12-29 · Drum pad overview only, approved by win at 12:11 on codex/arrangement-drop-release. In `drumEditor` check a quick bank change, the last row at release, a return to the start and a stationary release after a modifier change. No work on the inspector’s M and S buttons. Plan about 20 test lines and 5 source lines.
