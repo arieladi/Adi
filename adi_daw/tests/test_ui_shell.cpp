@@ -1366,6 +1366,22 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     check(geometry.left == 5. && geometry.scale == 64. && arrangement.followPaused,
           "SC-366: dragging the time ruler sideways pans at its current zoom and pauses Follow");
     arrangement.mouseUp(pressAt(arrangement, elapsedSideways));
+    arrangement.followPaused = false;
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsed.translated(-1.f, 0.f)));
+    check(geometry.left == 5. && !arrangement.followPaused,
+          "SC-366: a small slip on release leaves the time ruler and Follow alone");
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseDrag(dragAt(arrangement, elapsed, elapsedSideways, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsed));
+    check(geometry.left == 5. && rulerSaved().timelineLeft == 5.,
+          "SC-366: releasing back at the start saves the original position below the lanes");
+    geometry.left = 5.;
+    arrangement.followPaused = false;
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsedSideways));
+    check(geometry.left == 6. && rulerSaved().timelineLeft == 6. && geometry.scale == 64. && arrangement.followPaused,
+          "SC-366: a quick release below the lanes pans, pauses Follow and saves the position without zooming");
 }
 void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
     std::string error;

@@ -1884,9 +1884,11 @@ void ArrangementView::mouseDrag(const juce::MouseEvent &e) {
         changed(Persist::OnRelease);
     }
 }
-void ArrangementView::mouseUp(const juce::MouseEvent &) {
+void ArrangementView::mouseUp(const juce::MouseEvent &e) {
     if (const auto held = std::exchange(pressedTopButton_, std::nullopt))
         repaint(topButton(*held).toNearestInt());
+    if (elapsedTimeRulerDragX_ && *elapsedTimeRulerDragX_ != e.position.x)
+        mouseDrag(e);
     const bool flush = elapsedTimeRulerDragX_.has_value() && std::exchange(elapsedTimeRulerMoved_, false);
     elapsedTimeRulerDragX_.reset();
     if (flush)
