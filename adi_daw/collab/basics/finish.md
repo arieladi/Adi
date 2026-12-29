@@ -3020,3 +3020,10 @@ CLAIMED J10-1, core-3, 2026-12-29 · Preserve outside device edits at save and q
 ## Playback costs · core-2 · 29 December 2026
 
 CLAIMED K04, core-2, 29 December 2026. Plan ~900 lines for adi_block_benchmark, deterministic render checks and measured engine changes.
+
+## Audio Clip View clipboard focus · repairs · 2026-12-29
+
+SC-682 · `clipViewDeleteKeepsClip` and `envelopeBreakpointStaysChosen` · planned 5 source and 14 test lines, final source +3/−1 and tests +14/−1 beyond the SC-681 changes at 5e552edd4. On 78e406543 all four Edit commands remained live with or without a selected Warp marker or breakpoint, and Cut removed the open clip (17 failures). At 541c209c4 the new checks passed. Five prior checks depended on duplicating the clip with envelope focus. The test now verifies the refusal, gives the Arrangement focus to duplicate, and retains every breakpoint assertion. Focused 416/416 at b39cc3ee7. The assertion probe and two 32-byte debug notices appeared before and after.
+
+Full run passed on b39cc3ee7 with warnings as errors. Six validators, 394 core suites, four UI suites, four export and four plug-in suites passed. One optional loudness self-skip. All 27 GUI targets passed, six of them separately. No timeouts from the pause, no timing conclusions. Includes #1019 and the SC-681 branch in landing 37.
+For win: codex/sc682-audio-clipboard-focus at b39cc3ee7 is ready.
