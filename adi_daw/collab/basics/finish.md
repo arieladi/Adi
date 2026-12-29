@@ -2867,3 +2867,13 @@ For win: codex/midi-played-release at c95eaa01f is ready
 
 ## Global Groove Amount automation review fixes · Codex Pro recorder · 29 December 2026
 CLAIMED DF-W83, recorder, 2026-12-29 · win assigned the follow-up to codex/groove-lane at 8882ea19a on a fresh branch. Bring the lane onto current main, gate both choosers on the Groove Pool tables, check audio and MIDI timing, per-pass Random and overflow protection. Planned +330 / -55 including the original change and tests.
+
+## Clipboard commands with panel focus · repairs · 2026-12-29
+
+SC-681 · `browserDeleteKeepsSong` and `clipControllerEnvelope` · planned 24 source and 110 test lines, final source +14/−4, tests +69/−2. On 24337fe46 a Browser Cut removed the selected clip. The two groups had 28 and 8 failures, including a History check after undoing that Cut. On 5e552edd4 all 317 and 90 checks passed. Edit greys out Cut, Copy, Paste and Duplicate while the Browser, Undo History or MIDI envelope editor has focus. Direct calls and default and reassigned keys leave the selection, history and song clipboard intact. The search field keeps its native text shortcuts. The same assertion probe and two 32-byte debug allocation notices appeared before and after.
+
+Full run on 5e552edd4 with warnings as errors. Six validators, four UI suites, four export and four plug-in suites passed. Core had 393 passes, one optional loudness skip and one failure in `adi_app_control_tests` waiting for a WebSocket reply. That suite passed three consecutive isolated reruns on the same commit. All 27 GUI targets passed, including six run separately.
+For win: codex/sc681-clipboard-focus at 5e552edd4 is ready against #1018 (16daa8194).
+
+SC-223: already on main, test `clipViewNoteCursors`.
+SC-224: already on main, test `clipViewScrubArea`.
