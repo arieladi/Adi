@@ -2745,3 +2745,9 @@ SC-501 · `arrangementScrollZoomPersistBudget`, `arrangementRulerNavigation` · 
 For win: codex/deferred-view-status at a866ae869 is ready
 
 Includes landing 34. Full run on this head passed with warnings as errors, six validators, 394 core suites passed and one optional external loudness suite skipped, four window suites, four export and four plug-in suites passed. The 27 GUI workflow suites all passed on the same head, 18 in core, three in the window set, six in the supplemental run. Native export also passed.
+
+## Info Text before leaving a song and using history · checker · 29 December 2026
+
+SC-367 · `objectInfoText` · planned about 65 test and 25 product lines, final tests +81/−2 and product +26/−7 against landing 34. Close, Quit, New, Open, Open Recent and Open Backup finish the note first. Refusal stops the action with the draft open. Undo takes back the draft alone. Redo works after an unchanged note, and a new note supersedes the old Redo. Offscreen file and window callbacks. Fourteen checks failed before the fix. After merging main, two assertions used menu Undo to remove the clip under an open draft. The test now checks both menu Undo preserving the clip and document history removing it while the editor is open. Focused and full runs passed on 315d564a5 with warnings as errors, six validators, 394 core suites, all 27 GUI workflow suites including the 24 run separately, seams, four export and four plug-in suites. Optional external loudness skipped.
+
+For win: codex/sc367-info-before-leaving at 315d564a5 is ready
