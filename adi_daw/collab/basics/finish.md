@@ -2959,3 +2959,7 @@ CLAIMED SC-202, l-builder-d, 2026-12-29 · Separate follow-up to `clipWarpSwitch
 ## Editing day · core-1 · 29 December 2026
 
 CLAIMED K01, core-1, 29 December 2026. adi_editing_day planned ~950 lines plus focused regressions.
+
+## Test round time · core-2 · 29 December 2026
+
+CLAIMED K02, core-2, 29 December 2026. Plan ~500 lines for group selection, count checks, CTest scheduling and event waits.
