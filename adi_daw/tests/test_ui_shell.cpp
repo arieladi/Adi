@@ -6750,6 +6750,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(blank != nullptr, "SC-309: the empty pad above C1 is visible");
     if (blank) {
         from = -1;
+        blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
+        blank->mouseUp(dragAt(*blank, centre(*blank), blank->getLocalPoint(hat, centre(*hat))));
+        check(from == -1, "SC-309: a quick release cannot move an empty pad");
+        from = -1;
         const auto before = OpJournal(store).headSeq();
         blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
         advance(juce::KeyPress::downKey, layerModifier);
@@ -6762,6 +6766,17 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         advance(juce::KeyPress::upKey, layerModifier);
         refresh();
     }
+    from = to = -1;
+    kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
+    kick->mouseUp(dragAt(*kick, centre(*kick), target));
+    refresh();
+    check(!combine && from == 36 && to == 42 && kick->getName() == "Hat" && hat->getName() == "Kick",
+          "SC-309: a quick pad drop swaps the pressed and released notes before the first preview");
+    if (from == 36) {
+        check(document->ops().undo().ok, "SC-309: undo the quick pad swap");
+        refresh();
+    }
+    check(kick->getName() == "Kick" && hat->getName() == "Hat", "SC-309: one Undo restores both pads");
     from = to = -1;
     kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));

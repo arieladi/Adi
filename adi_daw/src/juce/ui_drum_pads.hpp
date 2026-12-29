@@ -88,7 +88,7 @@ struct DevicePanelView::DrumPads final : juce::Component, juce::FileDragAndDropT
         }
         void mouseUp(const juce::MouseEvent &e) override {
             const int from = std::exchange(dragKey, -1);
-            if (!std::exchange(moving, false)) return;
+            if (!std::exchange(moving, false) && (from < 0 || !movedPastSlop(e))) return;
             grid.highlight(-1);
             const int to = grid.keyAt(e.getEventRelativeTo(&grid).getPosition());
             if (to>=0 && to!=from && grid.current() && grid.root.swapDrumPads)
