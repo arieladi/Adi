@@ -2682,3 +2682,7 @@ CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to `arrangementScrubEdgeScr
 ## Bottom panel heights on release · l-builder-d · 29 December 2026
 
 CLAIMED SC-643, l-builder-d, 2026-12-29 · Mixer View steps, plus the matching drag audit for Clip and Device View top edges in `clipView`. Plan about 25 test lines and 10 source lines. Check quick movement, the last height and a return to the start.
+
+## Sample tile trim release · l-builder-d · 29 December 2026
+
+CLAIMED SC-291, l-builder-d, 2026-12-29 · Drag audit follow-up to `oneShotTile`. Keep the trim handle’s released position through the last parameter event, with one gesture and no duplicate value at a stationary release. Plan about 16 test lines and 6 source lines.
