@@ -69,6 +69,11 @@ void moveCheck() {
         });
     };
     check(named(), "PD-17: a move check names healthy files used in place");
+    f.store->db().exec("UPDATE media_files SET rel_path='old/outside.bin' WHERE id=1");
+    const auto outside = mediaUsedInPlace(*f.store, false);
+    check(outside.size() == 1 && outside.front().find("outside.bin") != std::string::npos,
+          "PD-17: a stale relative path cannot hide a working external hint from a current-only check");
+    f.store->db().exec("UPDATE media_files SET rel_path=NULL WHERE id=1");
     check(History(*f.store).undo().ok && named(), "PD-17: the check includes references held only for Redo");
     check(f.store->collectAllAndSave().ok && !named() && fs::exists(sample),
           "PD-17: Collect makes the history independent without changing the original");

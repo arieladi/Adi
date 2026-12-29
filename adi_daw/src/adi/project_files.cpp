@@ -475,9 +475,10 @@ void visitPaths(SQLite::Database& db,const PathTransform& transform,bool write,s
         });
     }
 }
-// Never probe an untrusted external path to list it. For project-relative
-// names, account for a link that leads out of the folder.
-void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Payload& paths) {
+// With two recorded locations, use playback's checked search order. A
+// missing or stale relative file can leave the song using the outside hint.
+void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Payload& paths,
+                 const std::string& original, const std::string& hash) {
     const auto& relative = paths.at("rel_path");
     const auto& hint = paths.at("abs_path_hint");
     if (relative.is_null() && hint.is_null()) return;
@@ -486,6 +487,19 @@ void noteInPlace(std::set<std::string>& files, const fs::path& folder, const Pay
     const auto path = media::pathFromUtf8(raw);
     if (media::isAbsolutePathText(raw, path) || media::hasParentComponent(raw) || media::isDevicePath(raw) ||
         media::isDriveRelativePath(raw) || media::isUncPath(raw)) {
+        files.insert(raw);
+        return;
+    }
+    std::string error;
+    if (!hint.is_null()) {
+        const auto fallback = media::pathFromUtf8(hint.get<std::string>());
+        const auto resolved = media::resolveMedia(folder, path, fallback, original, hash, error, {});
+        if (resolved.empty() || !localPath(resolved.lexically_relative(folder))) {
+            files.insert(media::pathUtf8(fallback));
+            return;
+        }
+    }
+    if (!media::pathAllowedFromProject(folder, folder / path, raw, error)) {
         files.insert(raw);
         return;
     }
@@ -505,12 +519,14 @@ std::set<std::string> rebaseHistory(SQLite::Database& db,const fs::path& oldFold
     visitPaths(db,[&](Payload& paths,const std::string& original,const std::string& hash){
         if (write) {
             const bool rebased = rebasePaths(paths,oldFolder,newFolder,original,hash,untitled,&changed);
-            noteInPlace(outside, newFolder, paths);
+            noteInPlace(outside, newFolder, paths, original, hash);
             return rebased;
         }
-        noteInPlace(outside, oldFolder, paths);
         // Nothing moves here, so a row that cannot be looked at must not stop the save.
-        try { (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed); }
+        try {
+            noteInPlace(outside, oldFolder, paths, original, hash);
+            (void)rebasePaths(paths,oldFolder,oldFolder,original,hash,nullptr,&changed);
+        }
         catch(const std::exception&) {}
         return false;
     },write,stop,!write);
@@ -720,8 +736,8 @@ fs::path publishCollectedMedia(const fs::path& directory, const fs::path& stage,
 std::vector<std::string> mediaUsedInPlace(const Store& store, bool includeHistory) {
     const auto folder = media::projectFolder(store);
     std::set<std::string> names;
-    visitPaths(const_cast<SQLite::Database&>(store.db()), [&](Payload& paths, const std::string&, const std::string&) {
-        noteInPlace(names, folder, paths);
+    visitPaths(const_cast<SQLite::Database&>(store.db()), [&](Payload& paths, const std::string& original, const std::string& hash) {
+        noteInPlace(names, folder, paths, original, hash);
         return false;
     }, false, {}, false, includeHistory);
     return {names.begin(), names.end()};
