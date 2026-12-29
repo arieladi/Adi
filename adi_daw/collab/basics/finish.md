@@ -2934,3 +2934,7 @@ For win: codex/arrangement-drop-release at 6a953ec59 is ready
 The focused shell and the full run both passed on this exact head with landing 35. Six validators, 394 core passes with one optional external loudness skip, all four window suites, four export and four plug-in suites passed with warnings as errors. All 27 GUI workflow targets passed, 18 in core, three in the window set and six supplemental, including the scope checks. Native export passed separately. No failure from the prior head recurred.
 
 Release audit closed for these claims. All 41 mouseUp definitions are listed above. A second pass over mouseDrag found the pad overview had no release handler. The rack mixer strip hands the drag to the framework. The separate browser, groove, MIDI tool, trim, automation and tempo fixes remain with their owners.
+
+## Cancelling a held waveform edit · l-builder-d · 29 December 2026
+
+CLAIMED SC-192, l-builder-d, 2026-12-29 · Follow-up after landing 36 on codex/waveform-cancel. In `sampleEditorMouse`, Escape or Undo during a Start, End or loop drag must end the gesture. Moving again or letting go must not write the old preview. Plan about 35 test and 18 source lines.
