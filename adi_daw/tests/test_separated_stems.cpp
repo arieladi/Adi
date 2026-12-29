@@ -463,6 +463,19 @@ void boundaries() {
         "read-only Store refuses both preparation and a foreign writable owner's result");
     Fixture occupied;occupied.options.group=1;
     check(!occupied.prepare().ready(),"occupied allocated group identity refuses before capture");
+    {
+        Fixture song;
+        const auto folder = song.project.parent_path() / "audio";
+        fs::create_directories(folder);
+        const auto original = folder / "kept.wav";
+        fs::copy_file(song.result.folder / song.result.stems.front().file, original);
+        if (!importMedia(*song.store, original, 51, 123).ok) throw std::runtime_error("owned stem fixture");
+        auto batch = song.prepare();
+        check(commitSeparatedStems(*song.store, batch, 7).ok &&
+                  song.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=51").getString() == "audio/kept.wav" &&
+                  std::distance(fs::directory_iterator(folder), fs::directory_iterator{}) == 4,
+              "PD-17: separated stems keep an existing owned sample without duplicating it");
+    }
     Fixture reuse;const auto before=digestProject(*reuse.store).text;
     for(auto& stem:reuse.result.stems){fs::copy_file(reuse.project.parent_path()/"source.wav",reuse.result.folder/stem.file,fs::copy_options::overwrite_existing);stem.hash=reuse.result.sourceHash;}
     auto existing=reuse.prepare();const auto reused=commitSeparatedStems(*reuse.store,existing,7);
