@@ -2706,3 +2706,7 @@ CLAIMED SC-181, l-builder-d, 2026-12-29 · Follow-up to `dragTimeSelection`. Che
 ## Clip drop release · l-builder-d · 29 December 2026
 
 CLAIMED SC-189, l-builder-d, 2026-12-29 · Follow-up to `clipToNewTrack` on the same drag audit branch. Keep the last pointer movement over a track or the new track gap, including a quick drop. Plan about 18 test lines and 5 source lines.
+
+## Track title release · l-builder-d · 29 December 2026
+
+CLAIMED SC-263, l-builder-d, 2026-12-29 · Follow-up to `sendKnobs` and `groupTracks`. Header and mixer title drags already use the release target after a preview. A quick drop before the first preview should reorder the same tracks in one edit. Plan about 20 test lines and 2 source lines.
