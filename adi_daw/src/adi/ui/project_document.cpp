@@ -121,7 +121,6 @@ struct ProjectDocument::MidiRecording {
         };
         Pass capture;
         std::vector<Pass> completed;
-        std::size_t previewOffset = 0;
         std::map<std::uint64_t, Held> held;
     };
     std::shared_ptr<const engine::TempoMap> tempo;
@@ -254,7 +253,6 @@ struct ProjectDocument::MidiRecording {
             auto &track = tracks[i];
             quantizePass(track, preview[i].start);
             track.completed.push_back(std::exchange(track.capture, {}));
-            track.previewOffset = preview[i].notes.size();
         }
     }
 
@@ -270,23 +268,26 @@ struct ProjectDocument::MidiRecording {
             rec.note.index = held->second.index;
             pendingJournal.push_back(std::move(rec));
         }
-        const auto index = held->second.index;
+        // SC-563: the release can arrive after a wrap. Only the onset's pass loses a note.
+        const auto dropped = held->second;
         track.held.erase(held);
-        auto &notes = track.capture.notes;
+        auto &material = owner(track, dropped);
+        auto &notes = material.notes;
+        const auto index = dropped.index;
+        take.notes.erase(take.notes.begin() + static_cast<std::ptrdiff_t>(shownIndex(track, dropped)));
         notes.erase(notes.begin() + static_cast<std::ptrdiff_t>(index));
-        take.notes.erase(take.notes.begin() + static_cast<std::ptrdiff_t>(track.previewOffset + index));
         // A note's id is its place in the pass, which also keys its expression.
         for (auto later = index; later < notes.size(); ++later)
             notes[later].id = later + 1;
         for (auto &entry : track.held)
-            if (entry.second.index > index)
+            if (entry.second.pass == dropped.pass && entry.second.index > index)
                 --entry.second.index;
-        decltype(track.capture.expression) expression;
-        for (auto &[lane, points] : track.capture.expression)
+        decltype(material.expression) expression;
+        for (auto &[lane, points] : material.expression)
             if (lane.first != index + 1)
                 expression.emplace(std::pair{lane.first > index + 1 ? lane.first - 1 : lane.first, lane.second},
                                    std::move(points));
-        track.capture.expression = std::move(expression);
+        material.expression = std::move(expression);
     }
 
     void ingest(const engine::MidiCapturePacket &packet) {
@@ -483,7 +484,6 @@ struct ProjectDocument::MidiRecording {
                     midi->quantizePass(track, midi->preview[i].start);
                     track.completed.push_back(std::move(track.capture));
                     track.capture = {};
-                    track.previewOffset = midi->preview[i].notes.size();
                 }
                 break;
             case Kind::NoteOn:
