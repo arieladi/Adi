@@ -2892,3 +2892,8 @@ CLAIMED SC-682, repairs, 2026-12-29 · Follow-up for Cut, Copy, Paste and Duplic
 
 SC-58 expression capture is on main, test expressionHistory. SC-54 already has clipViewPlayFromMarker for plain Space.
 CLAIMED SC-54, inspector, 2026-12-29 · When Play/Stop moves to another key, check it still plays from the focused Note Editor marker. Check the old key is free, Stop and the Arrangement marker. Live 12 §§6.6 and 41, ADR-0180 d6. Plan 5 source and 35 test lines.
+
+## Note Editor playback shortcut · Codex Pro inspector · 2026-12-29
+
+SC-54 · clipViewPlayFromMarker in adi_ui_shell_tests (--editor-play-only). The editor uses the current Play/Stop shortcut to play from its marker and leaves the Arrangement marker alone. The old key is free. Planned 5 source and 35 test lines, final +4/−4 source and +42 tests. Three failures at f006e0d45. All 15 checks passed after the fix, including the stop position after advancing the transport. The deliberate assertion probe and two 32-byte debug allocations appeared before and after.
+For win: codex/sc54-editor-play-key at f79cc6627 is ready against landing 35. Warnings as errors. All 27 GUI suites, seams, six validators, 394 core, four export and four plug-in suites passed. One optional loudness skip.
