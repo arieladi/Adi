@@ -2989,3 +2989,6 @@ CLAIMED SC-219, checker, 2026-12-29 · `importWithChoices` follow-up on landing 
 CLAIMED J10-6, core-3, 2026-12-29 · Template audio after first save, plan 30 lines.
 CLAIMED J10-4, core-3, 2026-12-29 · Save from a protected WAL folder, plan 32 lines.
 CLAIMED J10-8, core-3, 2026-12-29 · Save As on a protected older song, plan 25 lines.
+
+CLAIMED J10-5, core-3, 2026-12-29 · Media writes into a moved project folder, plan 115 lines.
+CLAIMED J10-3, core-3, 2026-12-29 · Carry verified audio across share boundaries, plan 105 lines.
