@@ -6,6 +6,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
+#include "adi/project_backup.hpp"
 #include "adi/digest.hpp"
 #include "adi/check.hpp"
 #include "adi/history.hpp"
@@ -26,6 +27,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+namespace adi::media::detail { extern thread_local std::string testNetworkMount; }
 #endif
 namespace {
 using namespace adi;
@@ -240,6 +244,51 @@ void collection() {
 bool resolves(Store& store,std::int64_t id) {
     std::string error;
     return !media::resolveMedia(media::projectFolder(store),media::mediaRow(store.db(),id),error).empty();
+}
+void networkSongToLocal() {
+#if defined(__linux__)
+    Fixture f;
+    test::TempDirectory local{"collect_export", "local"};
+    const auto share = f.temp.path();
+    fs::create_directory(share / "Song");
+    const auto song = share / "Song" / "Music.adi";
+    if (!f.store->saveAs(song).ok) throw std::runtime_error("prepare network song");
+    struct Reset { ~Reset() { media::detail::testNetworkMount.clear(); } } reset;
+    media::detail::testNetworkMount = media::pathUtf8(fs::canonical(share));
+    f.add("Song/audio/kick.wav", "project", 1);
+    f.add("Library/kick.wav", "library", 2);
+    const auto target = [&](const char* folder) {
+        fs::create_directory(local.path() / folder);
+        return local.path() / folder / "Music.adi";
+    };
+    const auto plays = [](const fs::path& path) {
+        StoreError error{};
+        auto opened = Store::open(path, error, true);
+        return opened && resolves(*opened, 1) && resolves(*opened, 2);
+    };
+    std::string error;
+    check(resolves(*f.store, 2) && !media::pathAllowedFromProject(local.path(), share / "Library/kick.wav",
+          media::pathUtf8(share / "Library/kick.wav"), error), "the share is accessible only from its own project");
+    backup::Job job;
+    if (!backup::prepare(*f.store, 1700000000000000LL, job).ok) throw std::runtime_error("prepare backup");
+    const auto backed = backup::write(job);
+    check(backed.file.ok && !fs::exists(backed.path.parent_path() / "audio"), "a same-share backup keeps links");
+    const auto recovery = target("Recovered");
+    check(backed.file.ok && backup::recover(backed.path, recovery).ok && plays(recovery),
+          "a recovered local project can read both network samples");
+    const auto archive = local.path() / "Song.zip";
+    const auto exported = media::collectExport(song, archive);
+    ZipReader zip(archive);
+    const auto unpacked = local.path() / "Unpacked";
+    check(exported.ok && zip.ready && zip.extract(unpacked) && plays(unpacked / "Music.adi"),
+          "a collected ZIP from a network song plays locally");
+    const auto copy = target("Copy");
+    check(f.store->saveCopy(copy).ok && plays(copy), "a local copy plays both same-name network samples");
+    const auto saved = target("Saved");
+    check(f.store->saveAs(saved).ok && resolves(*f.store, 1) && resolves(*f.store, 2) &&
+              read(share / "Song/audio/kick.wav") == "project" && read(share / "Library/kick.wav") == "library",
+          "Save As brings both samples along and preserves the network originals");
+#endif
 }
 void collectTakeLaneMedia() {
     Fixture f;
@@ -872,6 +921,7 @@ void digestRemovalAndFifo() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
+        networkSongToLocal();
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
         resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();

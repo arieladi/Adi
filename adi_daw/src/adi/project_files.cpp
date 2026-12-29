@@ -36,6 +36,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace adi {
@@ -135,9 +136,13 @@ struct UntitledMedia {
     };
     fs::path staged, canonicalSource, targetFolder;
     bool privateFolder;
+    bool networkOnly = false;
     StoreFileCollision collision;
     const std::map<fs::path,media::FileIdentity>* previousFiles;
-    std::map<fs::path,Move> sources;
+    // Only private relative paths can be retired. Transfers off a share are
+    // indexed by digest and must never enter first-save cleanup.
+    using SourceKey = std::variant<fs::path, std::string>;
+    std::map<SourceKey,Move> sources;
     std::set<std::string> destinations;
     std::vector<fs::path> createdDirectories;
     std::vector<Publication> published;
@@ -176,8 +181,8 @@ struct UntitledMedia {
            media::readFileRevision(target,error)!=targetRevision)return {};
         return Reuse{*sourceRevision,*targetRevision,sourceHash.hex};
     }
-    Move& reserveDestination(const fs::path& relative,const fs::path& source) {
-        if(const auto found=sources.find(relative);found!=sources.end())return found->second;
+    Move& reserveDestination(const fs::path& relative,const fs::path& source,const SourceKey& sourceKey) {
+        if(const auto found=sources.find(sourceKey);found!=sources.end())return found->second;
         auto candidate=relative;
         std::optional<Reuse> reused;
         if(collision!=StoreFileCollision::Fail){
@@ -197,7 +202,7 @@ struct UntitledMedia {
                 candidate=relative.parent_path()/name;
             }
         }
-        return sources.emplace(relative,Move{std::nullopt,std::move(candidate),std::move(reused),{}}).first->second;
+        return sources.emplace(sourceKey,Move{std::nullopt,std::move(candidate),std::move(reused),{}}).first->second;
     }
     void stage(const fs::path& source,Move& move) {
         if(move.identity)return;
@@ -232,7 +237,7 @@ struct UntitledMedia {
         const auto status=fs::symlink_status(primary);
         if(!fs::is_regular_file(status) && status.type()!=fs::file_type::not_found)
             throw std::runtime_error("project media is not an ordinary file: "+media::pathUtf8(primary));
-        auto& move=reserveDestination(relative,primary);
+        auto& move=reserveDestination(relative,primary,relative);
         if(fs::is_regular_file(status))stage(primary,move);
         paths["rel_path"]=media::pathUtf8(move.destination);
         paths["abs_path_hint"]=nullptr;
@@ -374,7 +379,26 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
     if(!primary.empty()) {
         const auto primaryRaw = media::pathUtf8(primary);
         if(!media::isAbsolutePathText(primaryRaw, primary))throw std::runtime_error("media path hint is not absolute");
-        if(untitled && untitled->relocate(paths,oldFolder,primary))return paths!=before;
+        // The destination must not gain access to a share merely by opening
+        // the copy. Capture the bytes while the source still authorizes them.
+        std::string pathError;
+        if(untitled && oldIsNetwork && !media::pathAllowedFromProject(newFolder,primary,primaryRaw,pathError) &&
+           fs::is_regular_file(primary) && matchesHash(primary)) {
+            const auto physicalSource = fs::canonical(primary);
+            if(!media::pathAllowedFromProject(oldFolder,physicalSource,media::pathUtf8(physicalSource),pathError))
+                throw std::runtime_error(pathError);
+            if(!fs::is_regular_file(fs::symlink_status(physicalSource)))
+                throw std::runtime_error("project media is not a regular file");
+            const auto leaf = media::detail::portableFilename(original, "Sample-" + expectedHash.substr(0,8) + ".bin");
+            auto& move = untitled->reserveDestination(fs::path("audio") / media::pathFromUtf8(leaf),
+                                                       physicalSource, expectedHash);
+            untitled->stage(physicalSource,move);
+            if(move.hash != expectedHash) throw std::runtime_error("project media changed while saving: " + original);
+            paths["rel_path"] = media::pathUtf8(move.destination);
+            paths["abs_path_hint"] = nullptr;
+            return paths != before;
+        }
+        if(untitled && !untitled->networkOnly && untitled->relocate(paths,oldFolder,primary))return paths!=before;
 #ifdef _WIN32
         // On Windows one folder has several spellings: a short (8.3) name, another case. primary is built
         // from the old folder as it was given and newFolder comes from the staged copy, and the two may
@@ -1263,13 +1287,15 @@ bool mediaLinkReaches(const fs::path& folder, const MediaLink& link, bool byHash
 // Check that a backup or recovery still reaches every file its source could reach.
 void verifyBackupMedia(SQLite::Database& copy, const fs::path& sourceFolder, const fs::path& copyFolder,
                        const std::map<std::int64_t, MediaLink>& atSnapshot, const std::string& what,
-                       std::stop_token stop) {
+                       std::stop_token stop, const UntitledMedia* stagedMedia) {
     const auto copied = mediaLinks(copy);
     for (const auto& [id, link] : atSnapshot) {
         checkSaveCancellation(stop);
         if (!mediaLinkReaches(sourceFolder, link)) continue;
         const auto found = copied.find(id);
         if (found != copied.end() && mediaLinkReaches(copyFolder, found->second)) continue;
+        if (stagedMedia && found != copied.end() && localPath(found->second.relative) &&
+            mediaLinkReaches(stagedMedia->staged, found->second, true)) continue;
         // A sample another program changed is reached by the song only by its place; the copy
         // finds files by their hash, so it cannot. That is not the copy's fault (SC-678).
         if (found != copied.end() && !mediaLinkReaches(sourceFolder, link, true)) continue;
@@ -1665,16 +1691,20 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         const bool templateMedia = major == kSchemaMajor && copyPolicy == StoreCopyPolicy::projectTemplate;
         const bool privateFolder = firstSave && sourceFolder.filename() == pending->data_->sourcePath.stem();
         const auto targetFolder=fs::canonical(target.parent_path());
-        const auto canonicalSource=(firstSave || templateMedia)?fs::weakly_canonical(sourceFolder):fs::path{};
+        const bool networkMedia = major == kSchemaMajor && media::isProjectNetworkLocation(sourceFolder);
+        const bool stageMedia = firstSave || templateMedia || networkMedia;
+        const auto canonicalSource=stageMedia?fs::weakly_canonical(sourceFolder):fs::path{};
         const auto* previous=pending && pending->data_->previousCopy ? &*pending->data_->previousCopy : nullptr;
         if(privateFolder && localPath(targetFolder.lexically_relative(canonicalSource)))
             return {false,"choose a location outside the temporary project folder",{}};
         Stage stage(target.parent_path());const auto staged=stage.path/"project.adi";
         std::optional<UntitledMedia> mediaToMove;
-        if((firstSave || templateMedia) && canonicalSource!=targetFolder)
+        if(stageMedia && canonicalSource!=targetFolder) {
             mediaToMove.emplace(stage.path/"media",canonicalSource,targetFolder,privateFolder || templateMedia,
-                                templateMedia ? StoreFileCollision::ShareLibraryMedia : collision,
+                                templateMedia || networkMedia ? StoreFileCollision::ShareLibraryMedia : collision,
                                 previous ? &previous->publishedMedia : nullptr);
+            mediaToMove->networkOnly = !firstSave && !templateMedia;
+        }
         const bool recovering = major == kSchemaMajor && pending && pending->data_->recoveringBackup;
         bool backupImage = false;
         std::set<std::string> changedMedia;
@@ -1765,7 +1795,8 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
                 // On the file as it will be published: after the rebase, the checkpoint and the journal change.
                 if (backupImage || recovering)
                     verifyBackupMedia(destination, sourceFolder, media::projectFolder(destination).parent_path(),
-                                      linksAtSnapshot, recovering ? "the recovered project" : "the backup", stop);
+                                      linksAtSnapshot, recovering ? "the recovered project" : "the backup", stop,
+                                      mediaToMove ? &*mediaToMove : nullptr);
             }
         }
         if (verifyBackup || backupImage || recovering) {
@@ -1832,8 +1863,9 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
            media::syncPublishedDirectory(targetFolder.parent_path()))
             copied.durable=false;
         if(mediaToMove && privateFolder)
-            for(const auto& [relative,move]:mediaToMove->sources)
-                if(move.identity)copied.originalMedia.emplace(relative,CopyState::OriginalMedia{*move.identity,move.hash});
+            for(const auto& [key,move]:mediaToMove->sources)
+                if(const auto* relative=std::get_if<fs::path>(&key); relative && move.identity)
+                    copied.originalMedia.emplace(*relative,CopyState::OriginalMedia{*move.identity,move.hash});
         if(mediaToMove) {
             for(const auto& file:mediaToMove->published)
                 if(file.identity)copied.publishedMedia.emplace(file.path,*file.identity);

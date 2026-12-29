@@ -41,6 +41,10 @@
 #endif
 namespace adi::media {
 namespace fs = std::filesystem;
+#if defined(__linux__)
+// The synchronous transfer tests simulate a mount without touching a real share.
+namespace detail { thread_local std::string testNetworkMount; }
+#endif
 namespace {
 constexpr bool isSlash(char c) noexcept { return c == '/' || c == '\\'; }
 constexpr char asciiLower(char c) noexcept {
@@ -140,6 +144,8 @@ MountMatch linuxMountForPath(const fs::path& path) {
     if (path.empty()) return {};
     const auto norm = pathUtf8(path.lexically_normal());
     if (norm.empty() || norm[0] != '/') return {};
+    if (isMountPrefix(detail::testNetworkMount, norm))
+        return {true, true, "fixture", detail::testNetworkMount};
     std::ifstream in("/proc/self/mountinfo");
     if (!in) return {};
     MountMatch best;
