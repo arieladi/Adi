@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-29 — Review: `codex/sc243-midi-tool-menu-delete` at `263705060` — LAND
+
+- **Branch:** `codex/sc243-midi-tool-menu-delete` (`263705060`, commits `70ce45cd7`..`263705060`: SC-243)
+- **Diff checked:** `adi_daw/src/juce/ui_shell.cpp` (+11), `adi_daw/tests/test_ui_shell.cpp` (+31)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`310b42ee139d`). *Landing note:* sits adjacent to `codex/sc681-clipboard-focus` (`5e552edd4`) at `ui_shell.cpp:90` (`midiToolsFocused` alongside `clipboardCommand`/`blocksSongClipboard`) — keep both helpers cleanly.
+- **Verdict:** **LAND**
+- **Summary:** Adds `midiToolsFocused(const ClipViewPanel &)` (`ui_shell.cpp:90-93`), disables `DeleteTrack` (`info.shortName = "Delete"; info.setActive(false);`) in `AppCommands::getCommandInfo` (`1750-1753`), and returns `false` in `AdiRootComponent::command` (`8795-8797`) whenever MIDI Tools is showing and holds keyboard focus.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Focus Apply, Reset, Division, or any MIDI Tool control while notes or a clip are selected and choose `Edit > Delete` or a remapped Delete shortcut:** **Does NOT delete notes or the clip, and adds zero Undo steps.** `getCommandInfo` (`1750-1753`) greys out `Edit > Delete` and `command()` (`8795-8797`) returns `false` before clip/note/track deletion runs.
+  2. **Press physical `Delete` or `Backspace` inside a focused MIDI Tool numeric field or Division chooser:** **Does NOT lose local field/Division reset behaviour.** JUCE routes physical keys to the focused child / `MidiToolPanel::keyPressed` before `AppCommands::DeleteTrack`.
+  3. **Hide Clip View or return focus to the Arrangement and press `Edit > Delete`:** **Does NOT stay stuck disabled.** `midiToolsFocused` (`90-93`) checks `tools && tools->isShowing() && tools->hasKeyboardFocus(true)` dynamically.
+
+---
+
 ## 2026-12-29 — Review: `codex/sc54-editor-play-key` at `f79cc6627` — LAND
 
 - **Branch:** `codex/sc54-editor-play-key` (`f79cc6627`, commits `f006e0d45`..`f79cc6627`: SC-54)
