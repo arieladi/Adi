@@ -1382,6 +1382,19 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     arrangement.mouseUp(dragAt(arrangement, elapsed, elapsedSideways));
     check(geometry.left == 6. && rulerSaved().timelineLeft == 6. && geometry.scale == 64. && arrangement.followPaused,
           "SC-366: a quick release below the lanes pans, pauses Follow and saves the position without zooming");
+
+    auto &overview = arrangement.overview;
+    const auto centre = canvas.getWidth() / 2.;
+    const auto centreBeat = geometry.left + centre / geometry.scale;
+    arrangement.followPaused = false;
+    overview.mouseDown(pressAt(overview, at, primary));
+    overview.mouseUp(dragAt(overview, at, at.translated(0.f, -1.f)));
+    check(geometry.scale == 64. && !arrangement.followPaused, "SC-501: a slight slip in the Overview stays a click");
+    overview.mouseDown(pressAt(overview, at, primary));
+    overview.mouseUp(dragAt(overview, at, at.translated(0.f, -8.f)));
+    check(geometry.scale > 64. && std::abs(geometry.left + centre / geometry.scale - centreBeat) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - geometry.scale) < 1e-6 && arrangement.followPaused,
+          "SC-501: a quick Overview drag zooms about the centre and saves the view at release");
 }
 void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
     std::string error;
@@ -1447,9 +1460,13 @@ void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
         }
         overviewDragWrites = totalChanges() - mark;
         mark = totalChanges();
-        overview.mouseUp(dragAt(overview, overAt, pos));
+        const double releaseLeft = geometry.left + 12. * static_cast<double>(overview.span()) /
+                                                      textproj::kPPQ / std::max(1, overview.getWidth());
+        overview.mouseUp(dragAt(overview, overAt, pos.translated(12.f, 0.f)));
         overviewUpWrites = totalChanges() - mark;
         const auto afterOverview = document->views().load("arrangement-persist-budget");
+        check(std::abs(geometry.left - releaseLeft) < 1e-6 && std::abs(afterOverview.timelineLeft - releaseLeft) < 1e-6,
+              "SC-501: the Overview includes the final horizontal movement in its one saved position");
         check(std::abs(afterOverview.timelineLeft - geometry.left) < 1e-6 &&
                   std::abs(afterOverview.pixelsPerQuarter - geometry.scale) < 1e-6,
               "overview drag persists final position and zoom on release");

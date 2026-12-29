@@ -344,7 +344,9 @@ void ArrangementOverview::mouseDrag(const juce::MouseEvent &e) {
     view.geometry.zoom(std::exp(-d.y * .02), view.canvas.getWidth() / 2.);
     view.changed(ArrangementView::Persist::OnRelease);
 }
-void ArrangementOverview::mouseUp(const juce::MouseEvent &) {
+void ArrangementOverview::mouseUp(const juce::MouseEvent &e) {
+    if (e.position != last)
+        mouseDrag(e);
     if (std::exchange(pressMoved_, false))
         view.root.flushPersist();
 }
