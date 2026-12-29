@@ -69,7 +69,8 @@ bool canUnmute(const rows::Model& model, const rows::Track& track) {
 
 // Walk the same topology as live playback. The bool records whether the
 // selected signal includes this track's audio effects, for device reporting.
-std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<const Source> sources) {
+std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<const Source> sources,
+                                           const ShownArm& armed = {}) {
     const auto plan = engine::planGraph(model);
     struct TapUse { std::size_t track; bool afterEffects; bool throughMute; };
     std::vector<TapUse> pending;
@@ -104,7 +105,7 @@ std::map<std::int64_t, bool> offlineTracks(const rows::Model& model, std::span<c
         at->second = use.afterEffects;
         if (track.kind == "group" && track.frozen) continue; // ingress is baked into its cache
         if (!track.frozen && track.audioInput && track.audioInput->tap == engine::Tap::PluginOutput &&
-            (track.monitorMode == 1 || (track.monitorMode == 2 && track.recordArmed)))
+            (track.monitorMode == 1 || (track.monitorMode == 2 && (armed ? armed(track) : track.recordArmed))))
             if (const auto source = plan.indexOf(track.audioInput->sourceTrack))
                 pending.push_back({*source, true, false});
         for (const auto* edge : inputs[use.track]) {
@@ -146,7 +147,8 @@ void forEachUnavailable(const engine::Session& session, const Source& source,
                         const std::vector<std::int64_t>& playing, Visit&& visit) {
     if (!session.stats().placeholders) return;
     const auto& model = session.model();
-    const auto tracks = offlineTracks(model, std::span(&source, 1));
+    const auto tracks = offlineTracks(model, std::span(&source, 1),
+                                      [&session](const rows::Track& track) { return session.buttonArmed(track); });
     for (std::size_t i = 0; i < session.entryCount(); ++i) {
         const auto& entry = session.entryAt(i);
         if (!entry.placeholder || entry.retired || entry.parked ||
@@ -551,7 +553,7 @@ std::string offlineAdmissionError(const rows::Model& model, std::span<const Sour
     if (model.staleFrozenTracks.empty() && hardwareOutputs.empty() &&
         std::none_of(model.tracks.begin(), model.tracks.end(), monitors))
         return {};
-    const auto tracks = offlineTracks(model, sources);
+    const auto tracks = offlineTracks(model, sources, armed);
     bool includeExternalMidi = false;
     std::map<std::int64_t, const rows::Track*> byId;
     if (std::any_of(hardwareOutputs.begin(), hardwareOutputs.end(), [](const auto& output) {
@@ -649,7 +651,8 @@ std::vector<std::string> unplayableForExport(const engine::Session& session, std
     if (!session.stats().skipped) return names;
     const auto& model = session.model();
     const engine::DeviceLayout layout(model);
-    const auto tracks = offlineTracks(model, sources);
+    const auto tracks = offlineTracks(model, sources,
+                                      [&session](const rows::Track& track) { return session.buttonArmed(track); });
     for (const auto& row : model.devices) {
         if (!row.isRack || layout.unsupportedRack(row.id) != &row) continue;
         const auto track = layout.trackOf(row.id);

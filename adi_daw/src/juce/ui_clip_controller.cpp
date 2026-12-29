@@ -440,6 +440,9 @@ void ClipControllerEditor::rebuildPoints() {
         std::stable_sort(points_.begin(), points_.end(),
                          [](const auto* a, const auto* b) { return a->timeTicks < b->timeTicks; });
     }
+    if (selected_ != 0u && std::none_of(points_.begin(), points_.end(),
+                                        [this](const controllers::Point* p) { return p->id == selected_; }))
+        selected_ = 0;
 }
 
 std::pair<std::int64_t, std::int64_t> ClipControllerEditor::window() const noexcept {
@@ -706,18 +709,37 @@ bool ClipControllerEditor::clearEnvelope() {
         ids.push_back(point->id);
     return deletePoints(ids);
 }
+bool ClipControllerEditor::hasSelectedBreakpoint() const noexcept {
+    return selected_ != 0 && std::any_of(points_.begin(), points_.end(),
+                                         [this](const controllers::Point* p) { return p->id == selected_; });
+}
+bool ClipControllerEditor::deleteSelectedBreakpoint() {
+    if (!hasSelectedBreakpoint())
+        return false;
+    const std::array ids{selected_};
+    return deletePoints(ids);
+}
 bool ClipControllerEditor::keyPressed(const juce::KeyPress& key) {
-    if (key.getKeyCode() == juce::KeyPress::escapeKey && gesture_) {
-        cancelGesture();
+    if (key.getKeyCode() == juce::KeyPress::escapeKey) {
+        if (gesture_) {
+            cancelGesture();
+            return true;
+        }
+        if (hasSelectedBreakpoint()) {
+            selected_ = 0;
+            repaint();
+            return true;
+        }
+        return false;
+    }
+    const bool erase =
+        panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
+    if (erase || key.getKeyCode() == juce::KeyPress::deleteKey || key.getKeyCode() == juce::KeyPress::backspaceKey) {
+        if (hasSelectedBreakpoint())
+            deleteSelectedBreakpoint();
         return true;
     }
-    if (key.getKeyCode() != juce::KeyPress::deleteKey && key.getKeyCode() != juce::KeyPress::backspaceKey)
-        return false;
-    if (selected_) {
-        const std::array ids{selected_};
-        deletePoints(ids);
-    }
-    return true;
+    return false;
 }
 
 } // namespace adi::ui
