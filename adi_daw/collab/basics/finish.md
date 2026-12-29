@@ -2854,3 +2854,7 @@ CLAIMED SC-243, checker, 2026-12-29 · separate follow-up to the physical Delete
 ## Drum pad overview release · l-builder-d · 29 December 2026
 
 CLAIMED SC-309, l-builder-d, 2026-12-29 · Drum pad overview only, approved by win at 12:11 on codex/arrangement-drop-release. In `drumEditor` check a quick bank change, the last row at release, a return to the start and a stationary release after a modifier change. No work on the inspector’s M and S buttons. Plan about 20 test lines and 5 source lines.
+
+## Still release after resizing the audio envelope plot · checker · 29 December 2026
+
+CLAIMED SC-217, checker, 2026-12-29 · `clipWarpSwitch` follow-up on landing 35. AudioEnvelopeEditor maps an unchanged release through the new plot after a resize, instead of keeping the displayed breakpoint. Check a stationary release after a modifier and size change, an actual last movement and Undo. Plan about 20 test and 6 source lines.
