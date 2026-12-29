@@ -2094,12 +2094,27 @@ StoreFileResult library::save(const Item &item, const std::filesystem::path &des
         return {false, e.what(), {}};
     }
 }
+bool Store::projectFileMoved() const noexcept {
+    if (!db_ || closed_) return true;
+    int moved = 0;
+    if (sqlite3_file_control(db_->getHandle(), "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK && moved)
+        return true;
+    if (!fileLease_) return false;
+    try {
+        const auto* name = sqlite3_db_filename(db_->getHandle(), "main");
+        return !name || !*name || !pathHasIdentity(media::pathFromUtf8(name), fileLease_->identity()) ||
+               !pathHasIdentity(fileLease_->path(), fileLease_->identity());
+    } catch (...) {
+        return true;
+    }
+}
 StoreFileResult Store::collectAllAndSave() {
     if(detail::appliedDispatchActive(*this))return {false,"reentrant collection during applied-batch delivery",{}};
     media::detail::PublishedRollback files;
     try {
         if(closed_ || !db_)return {false,"project is closed",{}};
         if(readOnly_ || major_!=kSchemaMajor)return {false,"project is read-only or unsupported",{}};
+        if(projectFileMoved())return {false,kProjectMoved,{}};
         if(!sqlite3_get_autocommit(db_->getHandle()) || sqlite3_next_stmt(db_->getHandle(),nullptr))
             return {false,"finish database transactions and statements before collecting",{}};
         if(db_->execAndGet("SELECT count(*) FROM media_files WHERE embedded<>0").getInt64()!=0 ||
@@ -2144,7 +2159,8 @@ StoreFileResult Store::collectAllAndSave() {
         std::map<std::string,std::string> locations;
         if(!sources.empty()) {
             if(fs::is_symlink(fs::symlink_status(audio)))throw std::runtime_error("audio/ must not be a symlink");
-            fs::create_directories(audio);
+            if(projectFileMoved())throw std::runtime_error(kProjectMoved);
+            fs::create_directory(audio);
             CollectionNames names;
             for (const auto& item : fs::directory_iterator(audio)) {
                 const auto [found, inserted] = names.try_emplace(collectionNameKey(item.path().filename()), item.path());
@@ -2163,6 +2179,7 @@ StoreFileResult Store::collectAllAndSave() {
             if(paths.contains("embedded"))paths["embedded"]=0;
             return paths!=before;
         },true);
+        if(projectFileMoved())throw std::runtime_error(kProjectMoved);
         db_->exec("COMMIT");transaction.committed=true;files.committed=true;
         const auto status=sqlite3_wal_checkpoint_v2(db_->getHandle(),nullptr,SQLITE_CHECKPOINT_PASSIVE,nullptr,nullptr);
         return {true,{},status==SQLITE_OK?std::string{}:std::string("collection saved; WAL checkpoint is pending")};

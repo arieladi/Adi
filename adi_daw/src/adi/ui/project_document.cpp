@@ -6327,6 +6327,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             timing.monitor = session_.midiRecordMonitor(track);
         }
     }
+    if (!armed.audio.empty() && store_->projectFileMoved()) {
+        error_ = kProjectMoved;
+        return false;
+    }
     spec.workFolder = media::projectFolder(*store_);
     if ((!armed.audio.empty() || recordingRecoveryEnabled_) && !recordFolder.empty()) {
         if (recordFolder.find('\0') != std::string::npos) {
@@ -7076,6 +7080,7 @@ void ProjectDocument::landTake() {
             if (hasMidi)
                 take.midi = std::move(midi);
             take.midiProblem = std::move(midiProblem);
+            if (store_->projectFileMoved()) throw std::runtime_error(kProjectMoved);
             take.startStaging(media::projectFolder(*store_));
         } catch (const std::exception &error) {
             const auto publication = std::move(takePublication_);
@@ -7176,6 +7181,7 @@ void ProjectDocument::pollTakePublication() {
             const auto refreshed = recording::refreshStagedCommit(*store_, take.staged, edit, take.ids, midi.linear(),
                                                                   take.recorded.placementOffsetSamples, recordEdgeFades_);
             if (refreshed == recording::StagedRefresh::restage && !take.retried) {
+                if (store_->projectFileMoved()) throw std::runtime_error(kProjectMoved);
                 take.retried = true;
                 take.startStaging(media::projectFolder(*store_));
                 return;

@@ -254,6 +254,10 @@ CommitResult commitFreeze(Store &store, FreezeEdit &prepared, std::uint64_t gene
     options.beforeCommit = [&](SQLite::Database &db, std::int64_t txn, std::string &error) {
         if (previous && !previous(db, txn, error))
             return false;
+        if (store.projectFileMoved()) {
+            error = kProjectMoved;
+            return false;
+        }
         for (std::size_t i = 0; i < files->files.size(); ++i) {
             if (files->capture.cancelled()) {
                 error = "freeze publication cancelled";

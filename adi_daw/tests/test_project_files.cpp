@@ -987,6 +987,20 @@ void sharedCopyPrivacy() {
           "sharing leaves the source request, authorization, and undo history intact");
 }
 
+void collectAfterFolderMove() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto path = f.target("Copy");
+    if (!f.store->saveAs(path).ok) throw std::runtime_error("save collection fixture");
+    const auto moved = f.temp.path() / "Moved";
+    fs::rename(path.parent_path(), moved);
+    const auto collected = f.store->collectAllAndSave();
+    check(!collected.ok, "Collect cannot commit a link into the old folder after a move");
+    check(!fs::exists(path.parent_path()),
+          "Collect refuses a moved project without recreating its old folder");
+    if (!fs::exists(path.parent_path())) fs::rename(moved, path.parent_path());
+#endif
+}
 void namedSaveAsKeepsMediaReferences() {
     const fs::path recording = "Samples/Recorded/Audio.wav";
     Fixture f(recording);
@@ -1505,6 +1519,7 @@ int main(int argc, char** argv) {
             sessionCopies();
             sharedCopyPrivacy();
             namedSaveAsKeepsMediaReferences();
+            collectAfterFolderMove();
             refusalsAndMissingMedia();
             readOnlySource();
             writeProtectedSource();
