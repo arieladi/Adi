@@ -262,8 +262,8 @@ jobs:
               {"name": "ubuntu x86_64 · gcc · libstdc++", "os": "ubuntu-latest", "cc": "gcc", "cxx": "g++"},
               {"name": "ubuntu x86_64 · clang · libstdc++", "os": "ubuntu-latest", "cc": "clang", "cxx": "clang++"},
               {"name": "ubuntu arm64 · gcc · libstdc++", "os": "ubuntu-24.04-arm", "cc": "gcc", "cxx": "g++"},
-              # Windows in two legs that build the same tree side by side, each
-              # running half of the suites (the build job's adi_tests step says how).
+              # Group the Windows registrations by binary, balancing measured
+              # work and the number of test programs compiled per leg.
               # On the project's own Windows runner (WIN_RUNNER=self) the two wait
               # for each other unless it runs two runner services.
               {"name": "windows x86_64 · msvc · ms stl · suites 1 of 2", "os": "windows-latest", "part": "1"},
@@ -380,6 +380,9 @@ jobs:
             exit 1
           fi
           echo "ran $found validators"
+
+      - name: Windows partition and coverage checks
+        run: python adi_daw/tools/test_windows_test_parts.py
 
       # The landing tools decide which pull request reaches main, and nothing
       # tested them on a change: collab/ is outside this workflow's paths,
@@ -532,7 +535,10 @@ jobs:
       # on Windows reads the same count as -j.
       - name: Build
         id: build
+        env:
+          PART: ${{ matrix.part }}
         run: |
+          set -euo pipefail
           jobs="${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
           if [ "$RUNNER_OS" = macOS ]; then
             # The universal tool links our production dependencies for both
@@ -541,6 +547,10 @@ jobs:
             for exe in adi_tool adi_tests; do
               lipo -verify_arch arm64 x86_64 "adi_daw/build/$exe"
             done
+          elif [ "$RUNNER_OS" = Windows ]; then
+            python3 adi_daw/tools/windows_test_parts.py plan adi_daw/build "$PART"
+            mapfile -t targets < "adi_daw/build/ci-targets-$PART.txt"
+            cmake --build adi_daw/build --config Debug --parallel "$jobs" --target "${targets[@]}"
           else
             cmake --build adi_daw/build --config Debug --parallel "$jobs"
           fi
@@ -628,22 +638,10 @@ jobs:
       #                   Windows step is nine minutes, so 45 is five times its
       #                   healthy length and still fails a hang in under an
       #                   hour.
-      #   -I PART,,2      since 2026-12-26: THE WINDOWS SUITES IN TWO HALVES.
-      #                   On 397 suites the Windows step took 33 minutes at
-      #                   four at a time, and the processors were the limit:
-      #                   7375 s of suite time in 2002 s (run 51879255994). So
-      #                   plan writes two Windows legs, and each builds the
-      #                   whole tree and runs every second suite by ctest's
-      #                   number: part 1 runs #1, #3, #5 ..., part 2 #2, #4,
-      #                   #6 .... No list to keep: a new suite lands in one half
-      #                   by itself. Before it runs, the step lists all suites
-      #                   and both halves, and fails unless the halves share
-      #                   none and together are all; each job prints the
-      #                   count and a digest of the whole list, so the two can
-      #                   be compared. A leg without `part` runs every suite.
-      #                   validate_ci.py reads this form (check [6]).
-      #                   The tree is built twice, not handed over: the build
-      #                   is 15G, and moving it costs more than building it.
+      # Both Windows jobs start with the full set of CTest registrations.
+      # Build only this half's executables and verify both selections with
+      # CTest again after the build. A newly registered case always gets a
+      # home, with a default weight until it has been timed.
       - name: adi_tests
         timeout-minutes: 45
         env:
@@ -665,24 +663,10 @@ jobs:
                   --no-tests=error --timeout 600 --parallel "$jobs"
             exit 0
           fi
-          names() { sed -n 's/^ *Test *#[0-9]*: *//p' | tr -d '\r' | sort; }
-          t="$RUNNER_TEMP"
-          ctest --test-dir adi_daw/build --build-config Debug -N | names > "$t/all.txt"
-          ctest --test-dir adi_daw/build --build-config Debug -N -I 1,,2 | names > "$t/half1.txt"
-          ctest --test-dir adi_daw/build --build-config Debug -N -I 2,,2 | names > "$t/half2.txt"
-          all=$(wc -l < "$t/all.txt"); h1=$(wc -l < "$t/half1.txt"); h2=$(wc -l < "$t/half2.txt")
-          echo "suites: $all in all, $h1 in part 1, $h2 in part 2"
-          echo "digest of the whole list: $(sha256sum < "$t/all.txt" | cut -c1-16)"
-          both=$(comm -12 "$t/half1.txt" "$t/half2.txt")
-          if [ "$all" -eq 0 ] || [ -n "$both" ] || ! sort "$t/half1.txt" "$t/half2.txt" | cmp -s - "$t/all.txt"; then
-            echo "::error::the two halves are not the whole list of suites, each suite once"
-            echo "in both halves: ${both:-none}"
-            exit 1
-          fi
-          echo "part $PART of 2 runs:"
-          sed 's/^/  /' "$t/half$PART.txt"
+          python3 adi_daw/tools/windows_test_parts.py verify adi_daw/build "$PART"
           ctest --test-dir adi_daw/build --build-config Debug --output-on-failure \
-                --no-tests=error --timeout 600 --parallel "$jobs" -I "$PART,,2"
+                --no-tests=error --timeout 600 --parallel "$jobs" \
+                --tests-from-file "$PWD/adi_daw/build/ci-tests-$PART.txt"
 
       # The Visual Studio generator puts binaries in build/Debug/, everything
       # else (Ninja on Windows since 26 December) puts them in build/. Resolve

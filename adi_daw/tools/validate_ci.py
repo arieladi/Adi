@@ -20,7 +20,7 @@ said so:
 
   6  every registered test is selected by a standing check, or stands in
      NOT_SELECTED below with its reason (since 26 December it reads one -I,
-     the suites in two halves: SPLIT_RUN below);
+     the suites in two halves: split_problem below);
   7  a ctest step fails when its filter finds no test, and a filtered step
      counts what it found;
   8  the steps after a red test step still run, every job of both workflows has
@@ -217,47 +217,33 @@ def words_after(command: str, word: str) -> list[str] | None:
     return out
 
 
-# THE ONE -I CHECK [6] READS (26 December): the suites in two halves by
-# ctest's number, `-I "$PART,,2"`, in a matrix whose legs come in pairs with
-# part 1 and part 2. Such a run counts as selecting every suite, which is true
-# only of the two halves together, so the rule is narrow:
-#   - the step takes PART from matrix.part,
-#   - it lists both halves with `ctest -N -I 1,,2` and `-N -I 2,,2` and fails
-#     unless they share no suite (comm -12) and together are the whole list
-#     (cmp), before it runs its own,
-#   - the workflow writes "part": "1" exactly as often as "part": "2", and no
-#     other part.
-# Any other -I is still refused.
-SPLIT_RUN = re.compile(r"^\$\{?PART\}?,,2$")
-SPLIT_LIST = ("1,,2", "2,,2")
-
-
+# The measured Windows pair counts as a full selection only with its
+# planning and verification steps. CTest itself must see the two disjoint
+# lists both before the build and after it, including unmeasured new tests.
 def split_problem(where: str, workflow_text: str, step_text: str, ct: list[str]) -> str | None:
-    """None when this ctest's -I is the halves form above; else what is wrong."""
-    flag = "-I" if "-I" in ct else "--tests-information"
-    i = ct.index(flag)
-    value = ct[i + 1] if i + 1 < len(ct) else ""
-    listing = "-N" in ct or "--show-only" in ct
-    if listing and value in SPLIT_LIST:
-        return None
-    if listing or not SPLIT_RUN.match(value):
-        return (f"{where}: ctest {flag} {value} is a selection check [6] does not read -- "
-                f"teach it, or select by -R (the one -I it reads is \"$PART,,2\" with its "
-                f"self-check)")
+    i = ct.index("--tests-from-file")
+    path = ct[i + 1] if i + 1 < len(ct) else ""
+    if path != "$PWD/adi_daw/build/ci-tests-$PART.txt" or "-N" in ct or "--show-only" in ct:
+        return f"{where}: unknown CTest test-list selection {path!r}"
+    required = 'PART: ${{ matrix.part }}'
+    verify = 'python3 adi_daw/tools/windows_test_parts.py verify adi_daw/build "$PART"'
+    build_step = workflow_text.split("      - name: Build\n", 1)[-1].split("      - name: adi_tests", 1)[0]
     lacks = []
-    if not re.search(r"^\s+PART: \$\{\{ matrix\.part \}\}\s*$", step_text, re.M):
-        lacks.append("PART: ${{ matrix.part }} in the step's env")
-    for half in SPLIT_LIST:
-        if not re.search(r"ctest --test-dir \S+ .*-N -I " + re.escape(half) + r"\b", step_text):
-            lacks.append(f"a listing 'ctest --test-dir ... -N -I {half}'")
-    if "comm -12" not in step_text or "cmp " not in step_text:
-        lacks.append("the comparison of the halves with the whole list (comm -12, cmp)")
+    if required not in step_text or required not in build_step:
+        lacks.append("matrix.part in both steps")
+    if verify not in step_text.split("--tests-from-file", 1)[0]:
+        lacks.append("CTest coverage verification before the test run")
+    if ('python3 adi_daw/tools/windows_test_parts.py plan adi_daw/build "$PART"' not in build_step
+            or 'mapfile -t targets < "adi_daw/build/ci-targets-$PART.txt"' not in build_step
+            or '--target "${targets[@]}"' not in build_step):
+        lacks.append("building the planned targets")
     parts = re.findall(r'"part":\s*"([^"]*)"', workflow_text)
-    if not parts or sorted(set(parts)) != ["1", "2"] or parts.count("1") != parts.count("2"):
-        lacks.append(f'legs in pairs with "part": "1" and "part": "2" (found {parts})')
+    if sorted(parts) != ["1", "2"]:
+        lacks.append(f"exactly the two Windows legs, found {parts}")
+    if "python adi_daw/tools/test_windows_test_parts.py" not in workflow_text:
+        lacks.append("partition regression tests")
     if lacks:
-        return f"{where}: ctest -I \"$PART,,2\" runs one half of the suites, and the step lacks " + \
-            "; ".join(lacks)
+        return f"{where}: measured halves lack " + ", ".join(lacks)
     return None
 
 
@@ -299,12 +285,12 @@ def workflow_ctests(path: pathlib.Path, problems: list[str]):
                 if ct is None or "--test-dir" not in ct:
                     continue
                 where = f"{path.name} job '{job}' step '{name}'"
-                for unread in ("-E", "--exclude-regex", "-L", "--label-regex", "-LE",
+                for unread in ("-I", "--tests-information", "--exclude-from-file", "-E", "--exclude-regex", "-L", "--label-regex", "-LE",
                                "--label-exclude", "-FA", "-FS", "-FC"):
                     if unread in ct:
                         problems.append(f"{where}: ctest {unread} is a selection check [6] does "
                                         f"not read -- teach it, or select by -R")
-                if "-I" in ct or "--tests-information" in ct:
+                if "--tests-from-file" in ct:
                     p = split_problem(where, workflow_text, text, ct)
                     if p:
                         problems.append(p)
