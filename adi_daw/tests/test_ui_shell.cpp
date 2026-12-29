@@ -1140,6 +1140,9 @@ void researchReturnClipMove(AppCommands &commands, const std::filesystem::path &
     move(3, {}, copyKey);
     check(unchanged(), "SC-575: holding the copy modifier at release still refuses the return drop");
     restore();
+    move(3, copyKey, juce::ModifierKeys{});
+    check(unchanged(), "SC-575: lifting the copy modifier at a stationary return drop cannot move the original");
+    restore();
     move(2, {});
     check(unchanged(), "SC-575: a clip dragged onto a folded group stays at its original time and track");
     restore();

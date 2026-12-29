@@ -11317,7 +11317,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     const auto *dropTrack = moving_ != 0 && getLocalBounds().contains(e.getPosition())
         ? view.geometry.trackAt(view.reader(), e.y) : nullptr;
     if (dropTrack && dropTrack->kind == "return")
-        copying_ = e.mods.testFlags(clipCopyModifier);
+        copying_ = copying_ || e.mods.testFlags(clipCopyModifier);
     const bool returnMove = clipMoveStarted_ && moveOntoReturn(dropTrack);
     if (dropTrack && ((dropTrack->kind == "return" && !returnMove) ||
                       (dropTrack->kind == "group" && view.root.state().foldedGroups.contains(dropTrack->id)))) {
