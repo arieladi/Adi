@@ -145,6 +145,9 @@ struct OpContext {
     /// whether the whole commit closes a feedback loop (`CommitLoopCheck`) and
     /// refuse with this sentence.
     const char* loopRefusal = nullptr;
+    /// The track whose edge `loopRefusal` is about. The sentence is kept only
+    /// when this track is on the loop the commit adds.
+    std::int64_t loopRefusalTrack = 0;
 };
 
 struct OpDescriptor {

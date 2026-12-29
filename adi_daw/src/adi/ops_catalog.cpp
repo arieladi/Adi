@@ -224,6 +224,14 @@ bool otherMainOutput(SQLite::Database& db, std::int64_t track, std::int64_t rout
     return other.executeStep();
 }
 
+// The track a route leaves from, or 0 for a device's. Removing or switching
+// off its route is what can bring that track's edge back into a loop.
+std::int64_t routeSourceTrack(SQLite::Database& db, std::int64_t route) {
+    SQLite::Statement source(db, "SELECT src_id FROM routing WHERE id=? AND src_kind='track'");
+    source.bind(1, route);
+    return source.executeStep() ? source.getColumn(0).getInt64() : 0;
+}
+
 // SC-567 (ADR-0283 d2): Live turns an empty audio track into a MIDI track, and an empty MIDI one
 // into an audio track, when content of the other kind lands on it. Undo and Redo restore any of the
 // three kinds exactly; a new submission makes only those two changes, and only on a track holding no
@@ -299,7 +307,10 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
         if constexpr (std::string_view(S.op) == "routing.setEnabled") {
             if (!c.replay && storesTrackAudioInputs(c.store)) {
                 if (p.at("enabled").get<bool>()) loops.emplace(c.store, true);
-                else c.loopRefusal = "This route would create a feedback loop.";
+                else {
+                    c.loopRefusal = "This route would create a feedback loop.";
+                    c.loopRefusalTrack = routeSourceTrack(c.db, p.at("id").get<std::int64_t>());
+                }
             }
         }
         SQLite::Statement st(c.db, std::string("UPDATE ") + S.table + " SET " + S.col +
@@ -1413,7 +1424,10 @@ bool routingDisconnectApply(OpContext& c, const Payload& p, std::string& err) {
             // through an Audio From route (1.31), which the realiser drops.
             // The journal judges the whole commit, since a later op of it may
             // route the track elsewhere (the window's Audio To does).
-            if (!c.replay && storesTrackAudioInputs(c.store)) c.loopRefusal = "This route would create a feedback loop.";
+            if (!c.replay && storesTrackAudioInputs(c.store)) {
+                c.loopRefusal = "This route would create a feedback loop.";
+                c.loopRefusalTrack = routeSourceTrack(c.db, id);
+            }
             detail::deleteRouting(c.db, std::span{&id, 1});
             return true;
         }

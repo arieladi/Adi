@@ -34,6 +34,8 @@ class AudioLoopGuard {
 public:
     AudioLoopGuard(const Store&, bool active);
     void refuseAdded(const char* error) const;
+    /// The tracks the song has on a loop now that were not on one before.
+    [[nodiscard]] std::vector<std::int64_t> addedLoopTracks() const;
 
 private:
     const Store& store_;
@@ -46,6 +48,9 @@ private:
 /// a loop through an Audio From. Such a loop cannot have been there before.
 /// A loop of the plan's own (`cycle`) is left as the ops left it.
 void refuseFirstAudioLoop(const Store&, const char* error);
+/// The tracks on a loop through an Audio From, for a commit that stored the
+/// song's first one: those not on a loop once every Audio From is left out.
+[[nodiscard]] std::vector<std::int64_t> firstAudioLoopTracks(const Store&);
 
 /// The ops that can add, move or bring back an edge the plan counts for
 /// `GraphPlan::cycleWithInputs`, or one the realiser joins before an Audio
@@ -67,18 +72,23 @@ void refuseFirstAudioLoop(const Store&, const char* error);
 class CommitLoopCheck {
 public:
     CommitLoopCheck(const Store&, std::span<const OpRequest> requests, std::span<const OpDescriptor* const> descs);
-    /// Keeps the first sentence an op left in `OpContext::loopRefusal`, after
-    /// the op's name, and clears it for the next op.
+    /// Keeps each sentence an op left in `OpContext::loopRefusal`, after the
+    /// op's name and with the track it touched, and clears it for the next op.
     void applied(std::string_view opType, OpContext&);
-    /// Throws the first kept sentence, or "This edit would create a feedback
-    /// loop.", when the batch put a track on a loop that was not on one.
+    /// Throws when the batch put a track on a loop that was not on one: with
+    /// the first kept sentence whose track is on the added loop, else with
+    /// "This edit would create a feedback loop.".
     void refuseAdded() const;
 
 private:
+    struct Refusal {
+        std::string sentence;
+        std::int64_t track = 0;
+    };
     const Store& store_;
     bool asks_ = false;
     std::optional<AudioLoopGuard> loops_;
-    std::string refusal_;
+    std::vector<Refusal> refusals_;
 };
 
 /// True when giving `receiver` an Audio From `source` would put a track on a

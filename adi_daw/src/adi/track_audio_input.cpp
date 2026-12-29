@@ -164,12 +164,30 @@ void AudioLoopGuard::refuseAdded(const char* error) const {
         throw std::runtime_error(error);
 }
 
-void refuseFirstAudioLoop(const Store& store, const char* error) {
+namespace {
+std::vector<std::int64_t> added(std::span<const std::int64_t> before, const engine::GraphPlan& after) {
+    std::vector<std::int64_t> tracks;
+    for (const auto track : after.loopTracks)
+        if (std::ranges::find(before, track) == before.end()) tracks.push_back(track);
+    return tracks;
+}
+} // namespace
+
+std::vector<std::int64_t> AudioLoopGuard::addedLoopTracks() const {
+    if (!active_) return {};
+    return added(before_, engine::planGraph(rows::readModel(store_)));
+}
+
+std::vector<std::int64_t> firstAudioLoopTracks(const Store& store) {
     auto model = rows::readModel(store);
     const auto after = engine::planGraph(model);
-    if (after.loopTracks.empty()) return;
+    if (after.loopTracks.empty()) return {};
     for (auto& track : model.tracks) track.audioInput.reset();
-    if (engine::addsLoopTrack(engine::planGraph(model).loopTracks, after)) throw std::runtime_error(error);
+    return added(engine::planGraph(model).loopTracks, after);
+}
+
+void refuseFirstAudioLoop(const Store& store, const char* error) {
+    if (!firstAudioLoopTracks(store).empty()) throw std::runtime_error(error);
 }
 
 bool movesAudioEdges(std::string_view op) {
@@ -202,15 +220,23 @@ CommitLoopCheck::CommitLoopCheck(const Store& store, std::span<const OpRequest> 
 }
 
 void CommitLoopCheck::applied(std::string_view opType, OpContext& context) {
-    if (context.loopRefusal && refusal_.empty()) refusal_ = std::string(opType) + ": " + context.loopRefusal;
+    if (context.loopRefusal)
+        refusals_.push_back({std::string(opType) + ": " + context.loopRefusal, context.loopRefusalTrack});
     context.loopRefusal = nullptr;
+    context.loopRefusalTrack = 0;
 }
 
 void CommitLoopCheck::refuseAdded() const {
     if (!asks_) return;
-    const auto sentence = refusal_.empty() ? std::string("This edit would create a feedback loop.") : refusal_;
-    if (loops_) loops_->refuseAdded(sentence.c_str());
-    else if (storesTrackAudioInputs(store_)) refuseFirstAudioLoop(store_, sentence.c_str());
+    const auto tracks = loops_ ? loops_->addedLoopTracks()
+                        : storesTrackAudioInputs(store_) ? firstAudioLoopTracks(store_)
+                                                         : std::vector<std::int64_t>{};
+    if (tracks.empty()) return;
+    // An op's sentence names what it did. Another op may have closed the loop,
+    // so the sentence is kept only when the track it touched is on the loop.
+    for (const auto& refusal : refusals_)
+        if (std::ranges::find(tracks, refusal.track) != tracks.end()) throw std::runtime_error(refusal.sentence);
+    throw std::runtime_error("This edit would create a feedback loop.");
 }
 
 bool audioInputAddsLoop(rows::Model& model, std::span<const std::int64_t> loopsBefore, std::int64_t receiver,

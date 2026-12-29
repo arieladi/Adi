@@ -50,7 +50,10 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
         // it. A later op of the same commit may route the track elsewhere (the
         // window's Audio To switches the mode back first, then moves the
         // route), so the journal judges the whole commit (`CommitLoopCheck`).
-        if (mode == keys.front() && !context.replay) context.loopRefusal = "This output would create a routing loop.";
+        if (mode == keys.front() && !context.replay) {
+            context.loopRefusal = "This output would create a routing loop.";
+            context.loopRefusalTrack = id;
+        }
         if (mode == keys.front()) {
             SQLite::Statement erase(context.db, "DELETE FROM track_outputs WHERE track_id=?");
             erase.bind(1, id);

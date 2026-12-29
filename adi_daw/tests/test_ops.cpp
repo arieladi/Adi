@@ -1497,6 +1497,31 @@ void testAudioOutputModeThroughCommit() {
     check(old.ok && history.undo().ok && output(45) == "sends_only>46" && history.redo().ok && output(45) == "normal",
           "with Undo and Redo: " + output(45));
 
+    // An op's sentence is kept only when its track is on the new loop. 48 Audio
+    // is in 40 Group, plays into 47 Audio and hears its group; 45 Audio plays
+    // Sends Only. 45 back to Normal closes nothing, so the commit names the op
+    // that did close the loop, or no op when that op leaves no sentence.
+    passes("track.create", {{"id", 47}, {"kind", "audio"}, {"name", "audio"}}, "47 Audio");
+    passes("track.create", {{"id", 48}, {"kind", "audio"}, {"name", "audio"}}, "48 Audio");
+    passes("track.setParent", {{"id", 48}, {"parent", 40}}, "48 Audio moves into 40 Group");
+    passes("routing.connect", mainRoute(94, 48, 47), "48 Audio plays into 47 Audio");
+    passes("routing.setTrackAudioInput", {{"id", 48}, {"source", 40}, {"tap", "post_mixer"}}, "48 Audio hears its group");
+    passes("routing.setTrackAudioOutputMode", {{"id", 45}, {"mode", "sends_only"}}, "45 Audio plays Sends Only again");
+    const auto names = [&](const std::vector<OpRequest>& batch, const std::string& sentence, const std::string& what) {
+        const auto before = song();
+        const auto result = j.commit(batch);
+        check(!result.ok && result.error == sentence && song() == before, what + ": " + result.error);
+    };
+    names({request("routing.setTrackAudioOutputMode", {{"id", 45}, {"mode", "normal"}}),
+           request("routing.disconnect", {{"id", 94}})},
+          "routing.disconnect: This route would create a feedback loop.",
+          "the removed route of 48 Audio closes the loop, not 45 back to Normal");
+    names({request("routing.setTrackAudioOutputMode", {{"id", 45}, {"mode", "normal"}}),
+           request("track.delete", {{"id", 47}})},
+          "This edit would create a feedback loop.",
+          "a deleted 47 Audio closes the loop and leaves no sentence of its own");
+    passes("routing.setTrackAudioInput", {{"id", 48}}, "48 Audio clears its Audio From");
+
     // With no Audio From at all: 71 Audio keeps a main route to 72 Audio, which
     // Sends Only bypasses, and 72 plays into 71.
     passes("routing.setTrackAudioInput", {{"id", 41}}, "41 Audio clears its Audio From");

@@ -2106,9 +2106,11 @@ commit instead, since a later op of it may route the track elsewhere. The
 window's Audio To switches the mode back to Normal and removes the old route,
 then connects the new one. So a grouped track that hears its group can still
 move from the Main, Sends Only or Ext. Out to another track in one edit. Such
-a commit is refused with the sentence of its first such op: "This route would
-create a feedback loop." for a route, "This output would create a routing
-loop." for the mode. The mode back to Normal is judged even in a song with no
+a commit is refused with the sentence of its first such op whose track is on
+the new loop: "This route would create a feedback loop." for a route (its
+source track), "This output would create a routing loop." for the mode. When
+another op closed the loop, the sentence is "This edit would create a
+feedback loop." The mode back to Normal is judged even in a song with no
 Audio From, since its bypassed route can close a loop of main routes alone.
 An agent's preview asks the same question as Apply, so the review shows the
 same refusal with the same sentence.
