@@ -275,6 +275,9 @@ void installCheckpoint(Store &target, const Payload &state, bool preserveContent
     // All tables from the writer's schema are captured, even when empty.
     if (state.at("schema_minor").get<int>() == target.schemaMinor() && seen.size() != allowed.size())
         throw std::runtime_error("checkpoint omits project tables");
+    // A state saved by an older minor lacks the markers the song's own minor
+    // requires (a 1.28 state has no clip-warp marker); put them back.
+    writeSchemaMarkers(target.db(), target.schemaMinor());
     // Old checkpoints did not record positions. The current switches always stay live.
     if (const auto range = state.find("loop_range"); range != state.end())
         installLoopRange(target, *range);

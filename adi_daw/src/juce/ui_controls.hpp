@@ -25,6 +25,10 @@ class PaintedButton final : public juce::Button {
         setWantsKeyboardFocus(true);
         setInterceptsMouseClicks(false, false);
     }
+    std::function<juce::String()> currentHelp;
+    juce::String getTooltip() override {
+        return currentHelp ? currentHelp() : juce::Button::getTooltip();
+    }
     void paintButton(juce::Graphics &g, bool, bool) override {
         if (hasKeyboardFocus(false)) {
             g.setColour(look::focus);

@@ -774,7 +774,7 @@ supported commands and explicit refusals.
 | `audioClip.setReverse` | e | S | sym | P1 |
 | `audioClip.setChannelMode` | e | S | sym | P2 |
 
-**Warp controls (SC-211, staged for 1.30).** `audioClip.setWarpSettings {id,settings}` patches
+**Warp controls (SC-211, schema 1.30).** `audioClip.setWarpSettings {id,settings}` patches
 the named numeric fields in `clip_warp_settings`. Null restores a measured
 default and an empty object removes the row. Undo restores the prior values
 or removes a first edit. The controls survive switching modes and Warp off.

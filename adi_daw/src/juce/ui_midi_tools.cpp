@@ -236,13 +236,17 @@ const engine::ClipDetails* MidiToolPanel::image() const noexcept {
     return preview_.image ? &*preview_.image : nullptr;
 }
 void MidiToolPanel::cancel() {
+    dragging_.reset(); // A held point must not bring the cancelled notes back.
+    clearPreview();
+}
+void MidiToolPanel::clearPreview() {
     if (!image()) return;
     preview_ = {};
     panel_.repaint();
     panel_.notes.repaint();
 }
 bool MidiToolPanel::prepare() {
-    cancel();
+    clearPreview();
     const auto* clip = panel_.details();
     if (!clip || !panel_.midi()) return false;
     const auto& editor = panel_.notes;
@@ -280,9 +284,11 @@ bool MidiToolPanel::apply() {
     return (image() || prepare()) && finish();
 }
 bool MidiToolPanel::keyPressed(const juce::KeyPress& key) {
-    if (division.hasKeyboardFocus(true) && resetKey(key)) {
+    if (resetKey(key) && hasKeyboardFocus(true)) {
         // Both tools start at 1/16. The chooser reserves ID 1 for Grid.
-        division.setSelectedId(16 + 1, juce::sendNotificationSync);
+        if (division.hasKeyboardFocus(true))
+            division.setSelectedId(16 + 1, juce::sendNotificationSync);
+        // Buttons have no value to reset. Keep Delete away from the clip and its notes.
         return true;
     }
     if (key.getKeyCode() == juce::KeyPress::escapeKey && image()) { cancel(); return true; }
@@ -400,9 +406,13 @@ void MidiToolPanel::mouseDown(const juce::MouseEvent& event) {
     movePoint(event.getPosition());
 }
 void MidiToolPanel::mouseDrag(const juce::MouseEvent& event) { movePoint(event.getPosition()); }
-void MidiToolPanel::mouseUp(const juce::MouseEvent&) { dragging_.reset(); }
+void MidiToolPanel::mouseUp(const juce::MouseEvent& event) {
+    if (event.getPosition() != dragLast_) movePoint(event.getPosition());
+    dragging_.reset();
+}
 void MidiToolPanel::movePoint(juce::Point<int> p) {
     if (!dragging_ || *dragging_ >= shaper_.points.size()) return;
+    dragLast_ = p;
     const auto i = *dragging_;
     const auto area = graph();
     auto& points = shaper_.points;

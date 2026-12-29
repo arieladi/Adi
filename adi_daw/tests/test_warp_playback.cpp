@@ -7,7 +7,6 @@
 #include "groove_fixture.hpp"
 #include "adi/blob.hpp"
 #include "adi/engine/clip_modulation.hpp"
-#include "warp_settings_fixture.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/warp.hpp"
@@ -81,7 +80,8 @@ struct Fixture {
         if(!session.load(*store,{},spec))throw std::runtime_error(session.error());
         session.transport().locate(0);session.transport().play();
     }
-    std::vector<double> render(std::size_t frames,Precision width) {
+    std::vector<double> render(std::size_t frames,Precision width) { return renderSession(session,frames,width); }
+    static std::vector<double> renderSession(Session& session,std::size_t frames,Precision width) {
         std::vector<double> result(frames*2);std::array<float,2048> narrow{};std::array<double,2048> wide{};
         float* out[]={narrow.data(),narrow.data()+1024};double* out64[]={wide.data(),wide.data()+1024};
         // Compare Arrangement frames at their compensated output positions,
@@ -221,7 +221,6 @@ void audioClipModulation() {
 void beatsPreserveBarFadeRender() {
     Fixture f;
     auto& db = f.store->db();
-    test::applyWarpSettings(db);
     db.exec("UPDATE audio_clips SET warp_mode='beats';"
             "INSERT INTO clip_warp_settings(clip_id,preserve,loop_mode,transient_envelope) VALUES(7,1,0,10);"
             "INSERT INTO time_signature_map(pos_ticks,numerator,denominator) VALUES(0,3,4)");
@@ -247,12 +246,69 @@ void beatsPreserveBarFadeRender() {
     check(!three.empty() && three != render(4) && inherited == three,
           "SC-211: writing fades uses the song's 3/4 bar when the clip has no meter");
 }
+// Step test c of 1.30 for the ear: settings made with the Clip View's op in
+// a new song play the same after the song is closed and opened again, and
+// Undo and Redo after the reopen bring back exactly what was heard.
+void warpSettingsPlayAfterReopen() {
+    struct Case { const char* mode; int transpose; std::vector<Payload> edits; };
+    const std::array<Case,4> cases{{
+        {"beats",0,{{{"preserve",16},{"loop_mode",0}},{{"transient_envelope",15}}}},
+        {"tones",0,{{{"tones_grain",80}}}},
+        {"texture",0,{{{"texture_grain",32.5}},{{"fluctuation",70},{"seed",9}}}},
+        {"complexPro",7,{{{"formants",0}},{{"envelope",200}}}},
+    }};
+    for(const auto& c:cases) {
+        const std::string label=std::string("SC-211 ")+c.mode;
+        const auto ok=[&](bool condition,const char* what){check(condition,(label+": "+what).c_str());};
+        Fixture f;
+        const auto file=f.temporary.path()/"song.adi";
+        {
+            SQLite::Statement mode(f.store->db(),"UPDATE audio_clips SET warp_mode=?,transpose_semis=? WHERE clip_id=7");
+            mode.bind(1,c.mode);mode.bind(2,static_cast<double>(c.transpose));mode.exec();
+        }
+        const auto hear=[&](Store& store) {
+            Session session;
+            SessionSpec spec{2,48000,1024};spec.precision=Precision::Float32;session.graph().setFadeFrames(0);
+            if(!session.load(store,{},spec))throw std::runtime_error(session.error());
+            session.transport().locate(0);session.transport().play();
+            auto pcm=Fixture::renderSession(session,22000,Precision::Float32);
+            ok(session.problems().empty() && session.clips()->underrunSamples()==0,"the clip plays without gaps");
+            return pcm;
+        };
+        const auto plain=hear(*f.store);
+        for(const auto& edit:c.edits) {
+            OpRequest request;request.opType="audioClip.setWarpSettings";request.payload={{"id",7},{"settings",edit}};
+            ok(OpJournal(*f.store).commit(request).ok,"the Clip View's edit commits");
+        }
+        const auto heard=hear(*f.store);
+        const auto saved=readClipWarpSettings(f.store->db());
+        ok(heard!=plain,"the settings change what is heard");
+        ok(f.store->close(),"the song closes");
+        f.store.reset();
+        StoreError error{};
+        f.store=Store::open(file,error);
+        ok(f.store && error==StoreError::Ok && !f.store->readOnly() && !f.store->upgradedFromMinor(),
+              "the song opens again for writing");
+        if(!f.store)return;
+        ok(readClipWarpSettings(f.store->db())==saved && hear(*f.store)==heard,
+              "after reopening the settings are intact and play the same");
+        History history(*f.store);
+        bool undone=true;
+        for(std::size_t i=0;i<c.edits.size();++i)undone=undone && history.undo().ok;
+        ok(undone && readClipWarpSettings(f.store->db()).empty() && hear(*f.store)==plain,
+              "Undo after reopening returns to the defaults as they were heard");
+        bool redone=true;
+        for(std::size_t i=0;i<c.edits.size();++i)redone=redone && history.redo().ok;
+        ok(redone && readClipWarpSettings(f.store->db())==saved && hear(*f.store)==heard,
+              "Redo plays the settings again");
+    }
+}
 void clipWarpSettings() {
     beatsPreserveBarFadeRender();
+    warpSettingsPlayAfterReopen();
     const auto hear=[](const char* mode, const char* fields, int pitch=7) {
         Fixture f;
         auto& db=f.store->db();
-        test::applyWarpSettings(db);
         db.exec(std::string("UPDATE audio_clips SET warp_mode='")+mode+"' WHERE clip_id=7");
         if (std::string_view(mode)=="complexPro") db.exec("UPDATE audio_clips SET transpose_semis="+std::to_string(pitch));
         if (fields) db.exec(std::string("INSERT INTO clip_warp_settings(clip_id) VALUES(7);"
@@ -265,7 +321,8 @@ void clipWarpSettings() {
     };
     Fixture controls;
     auto& db=controls.store->db();
-    test::applyWarpSettings(db);
+    check(1000+controls.store->schemaMinor()>=kClipBeatOriginSchemaUserVersion && db.tableExists("clip_warp_settings"),
+          "SC-211: a new song has the 1.30 Warp settings table, installed by no test");
     check(!controls.store->essentialExtensionProblem(1029).empty() &&
           controls.store->essentialExtensionProblem(1030).empty(),
           "SC-211: readers that ignore Warp settings cannot silently change the sound");
@@ -868,7 +925,6 @@ void warpedEditsKeepHeardFades() {
         db.exec("UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760,length_ticks=11531520,fade_in_ticks=8648640,fade_out_ticks=8648640,fade_in_curve=2,fade_out_curve=4");
         db.exec("UPDATE clip_playback_details SET in_tension=0.35,out_tension=-0.4");
         db.exec("ALTER TABLE clip_warp_fade_domains ADD COLUMN future_blob BLOB NOT NULL DEFAULT X'00FF01'");
-        test::applyWarpSettings(db);
         db.exec("INSERT INTO clip_warp_settings(clip_id,preserve,seed) VALUES(7,16,51)");
         f.load(width);const auto original=f.render(50000,width);const auto before=digestProject(*f.store).text;
         if(!applyEdit(f,clip_edit::prepareSplit(*f.store,7,17,{0,q/2},48000),"split a warped loop inside overlapping fades"))return;

@@ -2804,14 +2804,16 @@ void NoteEditor::scrollDrag(juce::Rectangle<int> area) {
         panel.repaint();
 }
 void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
+    updateDrag(e, true);
+}
+void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     const auto *clip = panel.details();
     if (clip == nullptr || drag_ == Drag::None)
         return;
-    // A press on the empty grid becomes a band only once the pointer has really moved: a click with a
-    // slip of a pixel makes no time selection. (A note follows the mouse from the first pixel, as its
-    // magnetic snapping needs.)
+    // A small slip must not select time or change a marker. Notes themselves follow
+    // the first pixel for magnetic snapping.
     pastSlop_ = pastSlop_ || movedPastSlop(e);
-    if (drag_ == Drag::Band && !pastSlop_)
+    if (!pastSlop_ && (drag_ == Drag::Band || drag_ == Drag::Chance || drag_ == Drag::Deviation))
         return;
     to_ = e.getPosition();
 #if JUCE_MAC
@@ -2820,7 +2822,7 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     copying_ = drag_ == Drag::Move && e.mods.isCtrlDown();
 #endif
     const auto area = notesArea();
-    if (pastSlop_) // a press held still at the edge does not scroll
+    if (scroll && pastSlop_) // neither a held click nor a release scrolls
         scrollDrag(area);
     const auto previousTicks = dragTicks_;
     const bool draggingNotes = drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End;
@@ -2980,9 +2982,9 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
 void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     releasePianoPreview();
     // Finish the marker at the release height. A plain click only selects it.
-    if ((drag_ == Drag::Chance || drag_ == Drag::Deviation) && e.y != to_.y &&
-        (!shapePreview_.empty() || e.mouseWasDraggedSinceMouseDown()))
-        mouseDrag(e);
+    const bool variation = drag_ == Drag::Chance || drag_ == Drag::Deviation;
+    if ((variation ? e.y != to_.y : e.getPosition() != to_) && (pastSlop_ || movedPastSlop(e)))
+        updateDrag(e, false);
     const auto kind = std::exchange(drag_, Drag::None);
     const auto ticks = std::exchange(dragTicks_, 0);
     const int keysBy = std::exchange(dragKeys_, 0);
@@ -4342,7 +4344,6 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     if (drag_ == Drag::Ruler) {
         time.pan(static_cast<double>(last_.x - e.x));
         time.zoom(std::pow(1.012, static_cast<double>(e.y - last_.y)), static_cast<double>(e.x));
-        last_ = e.getPosition();
     } else {
         auto low = std::int64_t{0}, high = sourceEnd_;
         const auto first = clip->loopStartTicks, length = loopLengthOf(*clip);
@@ -4366,11 +4367,12 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
         }
         preview_ = std::clamp(original_ + tickAt(e.x, e.mods) - downTick_, low, std::max(low, high));
     }
+    last_ = e.getPosition();
     repaint();
 }
 void SampleEditor::mouseUp(const juce::MouseEvent &e) {
-    // Warp Selection needs the release point even when the last drag stopped short.
-    if (drag_ == Drag::SourceRange)
+    // The release can carry the final movement, even before the first preview.
+    if (drag_ == Drag::SourceRange || e.getPosition() != last_)
         mouseDrag(e);
     const auto drag = std::exchange(drag_, Drag::None);
     const auto *clip = panel.details();
@@ -5647,7 +5649,7 @@ void ClipViewPanel::resized() {
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
     grooveIds_.clear();
-    if (midiTools_) midiTools_->cancel();
+    if (midiTools_) midiTools_->clearPreview();
     details_.reset();
     node_ = nullptr;
     problem_.clear();
@@ -7463,7 +7465,7 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
             scrollColumn(columnScroll() + (at.y < thumb.getY() ? -1 : 1) * columnArea().getHeight());
         } else {
             thumbDrag_ = true;
-            thumbFrom_ = at.y;
+            thumbFrom_ = thumbLastY_ = at.y;
             thumbScroll_ = columnScroll();
         }
         return;
@@ -7744,6 +7746,7 @@ void ClipViewPanel::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (thumbDrag_) {
+        thumbLastY_ = e.y;
         if (const int room = columnArea().getHeight() - scrollThumb().getHeight(); room > 0)
             scrollColumn(thumbScroll_ + (e.y - thumbFrom_) * columnScrollLimit() / room);
         return;
@@ -7878,7 +7881,9 @@ bool ClipViewPanel::resetField(Field field) {
     default: return true; // Transpose and Stretch always return to their defaults after applying.
     }
 }
-void ClipViewPanel::mouseUp(const juce::MouseEvent &) {
+void ClipViewPanel::mouseUp(const juce::MouseEvent &e) {
+    if (edgeDrag_ || (thumbDrag_ && thumbLastY_ != e.y))
+        mouseDrag(e);
     edgeDrag_ = false;
     thumbDrag_ = false;
 }
@@ -8438,6 +8443,7 @@ void ClipViewResizer::mouseDown(const juce::MouseEvent &e) {
     held = root.state().clipView && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
     moved = closing = false;
     start = root.clipArea().getHeight();
+    lastDelta = 0;
     stored = root.state().clipViewHeight;
 }
 void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
@@ -8449,9 +8455,12 @@ void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
     // Dragged to the very bottom of the window, past the Device View when it is open below, the view
     // closes when the mouse is let go; until then it stops at its floor.
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - kCloseReach;
-    root.resizeClipView(start - e.getDistanceFromDragStartY());
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeClipView(start - lastDelta);
 }
-void ClipViewResizer::mouseUp(const juce::MouseEvent &) {
+void ClipViewResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);
     if (!std::exchange(moved, false))
