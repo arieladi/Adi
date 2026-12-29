@@ -363,6 +363,7 @@ class AppCommands final : public juce::ApplicationCommandTarget {
             std::string kind, name;
             std::int64_t parent = 0, index = 0;
             Payload contents;
+            RackAutoSelect::Switches switches{};
         };
         std::string sourceFile;
         std::vector<Track> tracks;
@@ -478,6 +479,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     class DetailButton final : public juce::TextButton {
       public:
         DetailButton(StatusBar &bar, bool clip) : bar_(bar), clip_(clip) {}
+        void mouseUp(const juce::MouseEvent &) override;
         void clicked(const juce::ModifierKeys &) override;
 
       private:
@@ -702,7 +704,7 @@ class AdiRootComponent final : public juce::Component,
     bool canUndo(bool redo) const {
         if (recordingHoldsHistory())
             return false;
-        const bool held = clipView.hasToolPreview() || editHeld();
+        const bool held = clipView.hasToolPreview() || editHeld() || infoTextChanged();
         return redo ? submitter_.canRedo() && !held
                     : submitter_.canUndo() || held || (pluginEditorStateHeld && pluginEditorStateHeld());
     }
@@ -938,6 +940,7 @@ class AdiRootComponent final : public juce::Component,
     // What the Info View shows: the element under the mouse, read in the frame.
     bool hasObjectInfo() const;
     bool editObjectInfo(const std::string &kind, std::int64_t id);
+    bool commitInfoText() { return !editedOwner_.second || finishObjectInfo(true); }
     const juce::String &infoText() const noexcept { return infoText_; }
     void hover(juce::Component *, juce::Point<int> position = {});
     void refreshInfoFor(juce::Component &control) {
@@ -1101,7 +1104,7 @@ class AdiRootComponent final : public juce::Component,
     bool submitEdit(const std::string &op, Payload payload, const char *label);
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
-    bool submitEdits(std::vector<OpRequest> ops);
+    bool submitEdits(std::vector<OpRequest> ops, const RackAutoSelect::Switches *copiedRacks = nullptr);
     bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo
@@ -1445,8 +1448,9 @@ class AdiRootComponent final : public juce::Component,
     // Transport edits leave Follow running and re-read the session after commit (afterEdit).
     // The registry gives the shared brace an Undo step and keeps the performance switches outside it.
     bool submitTransport(LoopEdit edit);
+    bool saveView(bool keepStatus);
     // After a submit: a refusal to the Status Bar; an edit pauses Follow and repaints.
-    bool edited(const SubmitResult &);
+    bool edited(const SubmitResult &, const RackAutoSelect::Switches *copiedRacks = nullptr);
     bool focusView(int);
     bool keyboardFocusMark_ = false;
     struct FocusMarkClicks final : juce::MouseListener {
@@ -1467,6 +1471,7 @@ class AdiRootComponent final : public juce::Component,
     std::string window_;
     WindowState state_;
     bool persistDeferred_ = false;
+    bool keepStatusOnFlush_ = false;
     std::optional<std::chrono::steady_clock::time_point> persistFirst_, persistDue_;
     // Why the last save of the view failed, while the Status Bar may still show it (SC-699).
     std::string viewSaveError_;
@@ -1532,7 +1537,8 @@ class AdiRootComponent final : public juce::Component,
     std::uint64_t infoGeneration_ = 0;
     juce::TextEditor infoEditor_;
     juce::String originalInfo_;
-    void finishObjectInfo(bool commit);
+    bool infoTextChanged() const { return editedOwner_.second && infoEditor_.getText() != originalInfo_; }
+    bool finishObjectInfo(bool commit);
     void refreshHoveredInfo();
     struct HistoryControlState {
         std::uint64_t committedGeneration;
@@ -1571,6 +1577,10 @@ class AdiRootComponent final : public juce::Component,
     MomentaryLatch latch_;
     bool drawBeforeLatch_ = false, trimBeforeDrawLatch_ = false;
     bool automationBeforeLatch_ = false;
+    // Undo of the window's own latest step, by a tap or a latching key let go. It keeps Follow as it is,
+    // and an Info Text draft stays open: written here, the draft would be the step taken back.
+    bool takeBackOwnStep();
+    bool takingBackOwnStep_ = false;
     TapTempo tap_;
     std::optional<int> tapKey_;
     std::uint16_t tapsToPlay_ = 0;
@@ -1653,6 +1663,8 @@ class AdiWindow final : public juce::DocumentWindow, private juce::KeyListener {
     using juce::DocumentWindow::keyStateChanged;
     std::function<void()> onClose;
     void closeButtonPressed() override {
+        if (!root_->commitInfoText())
+            return;
         if (onClose)
             onClose();
         else

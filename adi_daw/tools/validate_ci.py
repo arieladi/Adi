@@ -19,7 +19,8 @@ registered with add_test and run by no standing check, for weeks, and nothing
 said so:
 
   6  every registered test is selected by a standing check, or stands in
-     NOT_SELECTED below with its reason;
+     NOT_SELECTED below with its reason (since 26 December it reads one -I,
+     the suites in two halves: SPLIT_RUN below);
   7  a ctest step fails when its filter finds no test, and a filtered step
      counts what it found;
   8  the steps after a red test step still run, every job of both workflows has
@@ -216,6 +217,50 @@ def words_after(command: str, word: str) -> list[str] | None:
     return out
 
 
+# THE ONE -I CHECK [6] READS (26 December): the suites in two halves by
+# ctest's number, `-I "$PART,,2"`, in a matrix whose legs come in pairs with
+# part 1 and part 2. Such a run counts as selecting every suite, which is true
+# only of the two halves together, so the rule is narrow:
+#   - the step takes PART from matrix.part,
+#   - it lists both halves with `ctest -N -I 1,,2` and `-N -I 2,,2` and fails
+#     unless they share no suite (comm -12) and together are the whole list
+#     (cmp), before it runs its own,
+#   - the workflow writes "part": "1" exactly as often as "part": "2", and no
+#     other part.
+# Any other -I is still refused.
+SPLIT_RUN = re.compile(r"^\$\{?PART\}?,,2$")
+SPLIT_LIST = ("1,,2", "2,,2")
+
+
+def split_problem(where: str, workflow_text: str, step_text: str, ct: list[str]) -> str | None:
+    """None when this ctest's -I is the halves form above; else what is wrong."""
+    flag = "-I" if "-I" in ct else "--tests-information"
+    i = ct.index(flag)
+    value = ct[i + 1] if i + 1 < len(ct) else ""
+    listing = "-N" in ct or "--show-only" in ct
+    if listing and value in SPLIT_LIST:
+        return None
+    if listing or not SPLIT_RUN.match(value):
+        return (f"{where}: ctest {flag} {value} is a selection check [6] does not read -- "
+                f"teach it, or select by -R (the one -I it reads is \"$PART,,2\" with its "
+                f"self-check)")
+    lacks = []
+    if not re.search(r"^\s+PART: \$\{\{ matrix\.part \}\}\s*$", step_text, re.M):
+        lacks.append("PART: ${{ matrix.part }} in the step's env")
+    for half in SPLIT_LIST:
+        if not re.search(r"ctest --test-dir \S+ .*-N -I " + re.escape(half) + r"\b", step_text):
+            lacks.append(f"a listing 'ctest --test-dir ... -N -I {half}'")
+    if "comm -12" not in step_text or "cmp " not in step_text:
+        lacks.append("the comparison of the halves with the whole list (comm -12, cmp)")
+    parts = re.findall(r'"part":\s*"([^"]*)"', workflow_text)
+    if not parts or sorted(set(parts)) != ["1", "2"] or parts.count("1") != parts.count("2"):
+        lacks.append(f'legs in pairs with "part": "1" and "part": "2" (found {parts})')
+    if lacks:
+        return f"{where}: ctest -I \"$PART,,2\" runs one half of the suites, and the step lacks " + \
+            "; ".join(lacks)
+    return None
+
+
 class CtestRun:
     def __init__(self, workflow, job, step, directory, regex, listing, words, text):
         self.workflow, self.job, self.step = workflow, job, step
@@ -233,6 +278,7 @@ def workflow_ctests(path: pathlib.Path, problems: list[str]):
     writes both or takes the value from a variable."""
     runs: list[CtestRun] = []
     configs: dict[tuple[str, str], dict[str, bool | None]] = {}
+    workflow_text = path.read_text(encoding="utf-8")
     for job, steps in parse_jobs(path).items():
         for name, lines in steps:
             text = "\n".join(lines)
@@ -254,10 +300,14 @@ def workflow_ctests(path: pathlib.Path, problems: list[str]):
                     continue
                 where = f"{path.name} job '{job}' step '{name}'"
                 for unread in ("-E", "--exclude-regex", "-L", "--label-regex", "-LE",
-                               "--label-exclude", "-I", "--tests-information", "-FA", "-FS", "-FC"):
+                               "--label-exclude", "-FA", "-FS", "-FC"):
                     if unread in ct:
                         problems.append(f"{where}: ctest {unread} is a selection check [6] does "
                                         f"not read -- teach it, or select by -R")
+                if "-I" in ct or "--tests-information" in ct:
+                    p = split_problem(where, workflow_text, text, ct)
+                    if p:
+                        problems.append(p)
                 regex = None
                 for flag in ("-R", "--tests-regex"):
                     if flag in ct:

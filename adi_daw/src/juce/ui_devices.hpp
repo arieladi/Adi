@@ -179,6 +179,7 @@ class SampleTile final : public juce::Component,
         std::string parameter;
         double initial;
         int origin;
+        int lastX = origin;
         bool began = false;
     };
     std::optional<TrimDrag> trimDrag_;
@@ -448,6 +449,7 @@ class DevicePanelView final : public juce::Component,
     void frameBuiltinCard(const std::shared_ptr<SharedAnalysis> &);
     bool pressBuiltinGraph(juce::Point<float>);
     bool dragBuiltinGraph(juce::Point<float>);
+    void releaseBuiltinGraph(juce::Point<float>);
     void endBuiltinGraph(bool cancel = false);
     friend class DeviceChainStrip;
 };
@@ -672,7 +674,7 @@ class DockResizer final : public juce::Component {
 
   private:
     AdiRootComponent &root;
-    int start = 0;
+    int start = 0, lastDelta = 0;
     // held: a left press on the docked view's edge; moved: past the shared slop (movedPastSlop).
     bool closing = false, held = false, moved = false;
 };

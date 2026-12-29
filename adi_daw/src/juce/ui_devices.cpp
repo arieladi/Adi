@@ -604,10 +604,16 @@ void SampleTile::mouseDrag(const juce::MouseEvent &event) {
     }
     const double width = static_cast<double>(std::max(1, waveformBounds().getWidth() - 1));
     const double normalized = std::clamp(drag.initial + static_cast<double>(event.x - drag.origin) / width, 0., 1.);
+    trimDrag_->lastX = event.x;
     if (!edit(drag.parameter, engine::ParamEventKind::Value, normalized) && alive) trimDrag_.reset();
 }
-void SampleTile::mouseUp(const juce::MouseEvent &) {
+void SampleTile::mouseUp(const juce::MouseEvent &event) {
     if (!trimDrag_) return;
+    if (!trimDrag_->began || trimDrag_->lastX != event.x) {
+        const auto alive = SafePointer<SampleTile>(this);
+        mouseDrag(event);
+        if (!alive || !trimDrag_) return;
+    }
     const auto drag = std::move(*trimDrag_);
     trimDrag_.reset();
     const auto edit = cardTrimGesture;
@@ -812,6 +818,7 @@ struct DevicePanelView::EqPreview {
         std::uint64_t instance;
         NodeAxis axis;
         juce::Point<float> start;
+        juce::Point<float> lastPoint;
         juce::Rectangle<float> graph;
         juce::Point<float> origin, current; // Hz and dB, respectively
         std::optional<engine::ParameterPair> pair;
@@ -1195,7 +1202,7 @@ bool DevicePanelView::pressEqGraph(juce::Point<float> point) {
         const auto mapped = device::mixEqNodeValue(band, axis, axis == NodeAxis::Frequency ? origin.x : origin.y);
         if (!mapped || !editFunctionParameter(mapped->id, engine::ParamEventKind::Begin, mapped->value.normalized) ||
             !safe || !editingBegan_) return false;
-        eqPreview_->edit.emplace(EqPreview::Edit{band, presentedInstance(), axis, point, graph, origin, origin, {}});
+        eqPreview_->edit.emplace(EqPreview::Edit{band, presentedInstance(), axis, point, point, graph, origin, origin, {}});
         repaint(graph.toNearestInt());
         return true;
     };
@@ -1228,7 +1235,7 @@ bool DevicePanelView::pressEqGraph(juce::Point<float> point) {
     engine::ParameterPair pair{{{frequency->id, frequency->value.normalized}, {gain->id, gain->value.normalized}}};
     const auto instance = presentedInstance();
     if (!parameterPairGesture(pair, engine::ParameterPairEvent::Begin) || !safe) return false;
-    eqPreview_->edit.emplace(EqPreview::Edit{bandIndex, instance, NodeAxis::Frequency, point, graph, origin, origin, std::move(pair)});
+    eqPreview_->edit.emplace(EqPreview::Edit{bandIndex, instance, NodeAxis::Frequency, point, point, graph, origin, origin, std::move(pair)});
     return true;
 }
 bool DevicePanelView::dragEqHandle(juce::Point<float> point) {
@@ -1263,6 +1270,7 @@ bool DevicePanelView::dragEqHandle(juce::Point<float> point) {
         finishEqEdit(true);
         return false;
     }
+    eqPreview_->edit->lastPoint = point;
     eqPreview_->edit->current = {frequency, gain};
     eqPreview_->edit->pair = std::move(pair);
     repaint(e.graph.toNearestInt());
@@ -1455,6 +1463,7 @@ struct DevicePanelView::HostedXY final : juce::Component {
         DevicePanelData target;
         std::shared_ptr<const gesture::OwnerToken> owner;
         engine::ParameterPair pair;
+        juce::Point<float> lastPosition{};
     };
     std::shared_ptr<Drag> drag;
 
@@ -1524,6 +1533,7 @@ struct DevicePanelView::HostedXY final : juce::Component {
             v = std::clamp(v, 0., 1.);
             return count > 1 ? std::round(v * (count - 1)) / (count - 1) : v;
         };
+        edit->lastPosition = event.position;
         edit->pair[0].second = quantize((event.position.x - bounds.getX()) / bounds.getWidth(), steps[0]);
         edit->pair[1].second = quantize((bounds.getBottom() - event.position.y) / bounds.getHeight(), steps[1]);
         repaint();
@@ -1531,7 +1541,13 @@ struct DevicePanelView::HostedXY final : juce::Component {
         if (!view.strip.editPairExpected(edit->target, edit->pair, Event::Value, edit->owner) && safe)
             finish(true);
     }
-    void mouseUp(const juce::MouseEvent&) override { finish(false); }
+    void mouseUp(const juce::MouseEvent& event) override {
+        const auto edit = drag;
+        if (!edit) return;
+        const auto safe = SafePointer<HostedXY>(this);
+        if (event.position != edit->lastPosition) mouseDrag(event);
+        if (safe && drag == edit) finish(false);
+    }
     void visibilityChanged() override { if (!isShowing()) finish(true); }
     void finish(bool cancel) {
         const auto edit = std::move(drag);
@@ -2943,10 +2959,15 @@ void DevicePanelView::mouseExit(const juce::MouseEvent &) {
 void DevicePanelView::mouseUp(const juce::MouseEvent &event) {
     if (event.eventComponent == &enabled) return;
     const SafePointer<DevicePanelView> safe(this);
-    endBuiltinGraph();
+    releaseBuiltinGraph(event.position);
     if (!safe) return;
     if (std::exchange(selectOnRelease_, false) && !startedDeviceDrag_ && !pressMoved_ && !movedPastSlop(event))
         strip.selectTitle(*this, false);
+    if (!safe) return;
+    if (eqPreview_ && eqPreview_->edit && event.position != eqPreview_->edit->lastPoint) {
+        dragEqHandle(event.position);
+        if (!safe) return;
+    }
     releaseEqHandle();
 }
 void DevicePanelView::mouseDrag(const juce::MouseEvent &e) {
@@ -4999,6 +5020,7 @@ void DockResizer::mouseDown(const juce::MouseEvent &e) {
     held = root.state().docked && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
     moved = closing = false;
     start = root.state().deviceHeight;
+    lastDelta = 0;
 }
 void DockResizer::mouseDrag(const juce::MouseEvent &e) {
     // A drag begins past the shared slop, so a click or a double-click resizes nothing.
@@ -5006,9 +5028,12 @@ void DockResizer::mouseDrag(const juce::MouseEvent &e) {
     if (!moved)
         return;
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - ClipViewResizer::kCloseReach;
-    root.resizeDevices(start - e.getDistanceFromDragStartY());
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeDevices(start - lastDelta);
 }
-void DockResizer::mouseUp(const juce::MouseEvent &) {
+void DockResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);
     if (!std::exchange(moved, false))

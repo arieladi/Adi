@@ -360,6 +360,18 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     configureLayout_.setTooltip("Configure MIDI Layout");
     configureLayout_.onClick = [this] { configureLayout(); };
     if (!panel.vertical()) {
+        // Button help is read on demand. A port can change its name between project edits,
+        // and the display frame must not allocate strings.
+        inputType_.currentHelp = [this] {
+            return midi_ ? midiInputLabel(RoutingChooser::MidiFrom) : audioInputSourceLabel();
+        };
+        inputChannel_.currentHelp = [this]() -> juce::String {
+            if (midi_) return midiInputLabel(RoutingChooser::MidiChannel);
+            if (const auto input = trackAudioInput()) return inputTapLabel(*input);
+            return audioInputIsResampling() ? "Stereo" : audioInputLabel();
+        };
+        outputType_.currentHelp = [this] { return outputLabel(); };
+        outputChannel_.currentHelp = [this] { return outputChannel().first; };
         for (auto *button : {&inputType_, &inputChannel_, &outputType_, &outputChannel_}) {
             addChildComponent(button);
             button->onClick = [this, button] { openRoutingAt(button->getBounds().getCentre()); };
@@ -411,12 +423,13 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     volume.onDragStart = [this] {
         dragging_ = true;
         if (!volume.isDiscreteEdit())
-            beginLive(gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb}, "Change \"Track Volume\"");
+            beginLive(volume, gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb},
+                      "Change \"Track Volume\"");
     };
     pan.onDragStart = [this] {
         dragging_ = true;
         if (!pan.isDiscreteEdit())
-            beginLive(gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change \"Track Panning\"");
+            beginLive(pan, gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change \"Track Panning\"");
     };
     volume.onDragEnd = [this] {
         dragging_ = false;
@@ -1715,9 +1728,9 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
     juce::PopupMenu menu;
     const auto internal = trackNode ? trackNode->midiTrackOutput : std::optional<rows::MidiTrackOutput>{};
     const bool routed = current.has_value() || internal.has_value();
-    menu.addItem("No Output", routed, !routed, [safe] {
-        if (safe)
-            safe->panel_.root.setTrackMidiOutput(safe->track_, {});
+    menu.addItem("No Output", routed, !routed, [safe, id = track_] {
+        if (safe && safe->track_ == id)
+            safe->panel_.root.setTrackMidiOutput(id, {});
     });
     const bool allowMpe = rows::midiMpeRoutingAvailable(panel_.root.editStore());
     for (const auto& port : ports) {
@@ -1726,9 +1739,9 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
         for (int channel = 1; channel <= 16; ++channel) {
             channels.addItem("Channel " + juce::String(channel), true,
                 selectedPort && !current->mpeZone && current->channel == channel,
-                [safe, route = rows::MidiOutput{port.id, channel}] {
-                    if (safe)
-                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                [safe, id = track_, route = rows::MidiOutput{port.id, channel}] {
+                    if (safe && safe->track_ == id)
+                        safe->panel_.root.setTrackMidiOutput(id, route);
                 });
         }
         if (allowMpe) {
@@ -1736,10 +1749,10 @@ juce::PopupMenu MixerStrip::midiOutputMenu() {
             const auto zone = selectedPort ? current->mpeZone : std::nullopt;
             const auto channel = selectedPort ? current->channel : 1;
             channels.addSubMenu("MPE", mpeOutputZoneMenu(zone,
-                [safe, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
-                    if (safe) {
+                [safe, id = track_, route = rows::MidiOutput{port.id, channel}](engine::MpeOutputZone next) mutable {
+                    if (safe && safe->track_ == id) {
                         route.mpeZone = next;
-                        safe->panel_.root.setTrackMidiOutput(safe->track_, route);
+                        safe->panel_.root.setTrackMidiOutput(id, route);
                     }
                 }));
         }
@@ -2250,6 +2263,7 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
             if (!drag.moving)
                 focusIfShowing(panel_);
             drag.moving = true;
+            drag.last = at;
             if (panel_.getLocalBounds().contains(at))
                 panel_.previewTrackDrop(panel_.trackDropAt(at.x, drag.movingReturn));
             else
@@ -2261,17 +2275,22 @@ void MixerStrip::mouseDrag(const juce::MouseEvent &e) {
     if (resizeFrom_ < 0 || !resizeMoved_)
         return;
     auto &view = panel_.root.arrangement;
-    const int dy = e.getDistanceFromDragStartY();
-    resizeFrom_ += view.dragTrackHeight(track_, resizeFrom_ + (resizeFromTop_ ? -dy : dy), e.mods.isAltDown());
+    resizeDelta_ = e.getDistanceFromDragStartY();
+    resizeFrom_ += view.dragTrackHeight(track_, resizeFrom_ + (resizeFromTop_ ? -resizeDelta_ : resizeDelta_),
+                                        e.mods.isAltDown());
 }
 void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     if (const auto drag = std::exchange(titleDrag_, std::nullopt)) {
+        const auto preview = panel_.trackDrop_;
         panel_.previewTrackDrop(std::nullopt);
         if (drag->generation != panel_.root.committedGeneration())
             return;
-        if (drag->moving) {
+        if (drag->moving || movedPastSlop(e)) {
             const auto at = e.getEventRelativeTo(&panel_).getPosition();
-            if (panel_.getLocalBounds().contains(at))
+            if (drag->moving && drag->last == at) {
+                if (preview)
+                    panel_.root.moveTracks(drag->source, preview->target);
+            } else if (panel_.getLocalBounds().contains(at))
                 panel_.root.moveTracks(drag->source, panel_.trackDropAt(at.x, drag->movingReturn).target);
         } else if (drag->selectOnRelease) {
             selectTitle(drag->source);
@@ -2282,6 +2301,8 @@ void MixerStrip::mouseUp(const juce::MouseEvent &e) {
     }
     if (resizeFrom_ < 0)
         return;
+    if (e.getDistanceFromDragStartY() != resizeDelta_ && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
     resizeFrom_ = -1;
     dragging_ = false;
     panel_.root.arrangement.changed();
@@ -2333,6 +2354,7 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     resizeMoved_ = false;
+    resizeDelta_ = 0;
     if (std::exchange(titleDrag_, std::nullopt))
         panel_.previewTrackDrop(std::nullopt);
     if (const auto edge = splitLine(e); edge && !e.mods.isPopupMenu()) {
@@ -2396,7 +2418,7 @@ void MixerStrip::mouseDown(const juce::MouseEvent &e) {
             // The pool can rebind this strip as the Mixer scrolls. Keep the pressed track's ID.
             const bool deferSelection = geometry.inSelection(reader, track_) &&
                                         geometry.selectedTracks(reader).size() > 1;
-            titleDrag_ = TitleDrag{track_, panel_.root.committedGeneration(), e.getEventRelativeTo(&panel_).x,
+            titleDrag_ = TitleDrag{track_, panel_.root.committedGeneration(), e.getEventRelativeTo(&panel_).getPosition(),
                                    kind_ == "return", deferSelection};
             if (deferSelection) {
                 panel_.root.arrangement.changed();
@@ -2591,8 +2613,8 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
             if (const auto *send = findSend(current->sends, track_, returns_[index]))
-                beginLive(gesture::ScalarKind::RoutingGain, send->id, {kSendFloorDb, kSendTopDb, kSendSilenceDb},
-                          sendLevelLabel(current->tracks, returns_[index]));
+                beginLive(*control, gesture::ScalarKind::RoutingGain, send->id,
+                          {kSendFloorDb, kSendTopDb, kSendSilenceDb}, sendLevelLabel(current->tracks, returns_[index]));
     };
     knob->onDragEnd = [this, index, control = knob.get()] {
         dragging_ = false;
@@ -2609,16 +2631,17 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     addAndMakeVisible(*knob);
     return knob;
 }
-void MixerStrip::beginLive(gesture::ScalarKind kind, std::int64_t id, gesture::ScalarControlDomain domain,
-                           const std::string &label) {
+void MixerStrip::beginLive(const ValueSlider &control, gesture::ScalarKind kind, std::int64_t id,
+                           gesture::ScalarControlDomain domain, const std::string &label) {
     live_ = false;
     cancelled_ = false;
     if (!panel_.root.beginMixerDrag)
         return;
+    const bool pointerDrag = control.isPointerDrag();
     panel_.root.settleRemoteMidi();
-    // Only a mouse drag: a typed value, a double-click's reset or an accessibility set changes the clicked
-    // control alone, committed as before.
-    if (!juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
+    // The button may already be up when a quick drag starts. Keep typed values, resets and
+    // accessibility changes local to the clicked control.
+    if (!pointerDrag && !juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
         return;
     // The selected tracks go together when the dragged one is among them (a send by its track's place).
     std::vector<std::int64_t> selected;
@@ -4072,10 +4095,16 @@ MixerViewResizer::MixerViewResizer(AdiRootComponent &r) : root(r) {
 }
 void MixerViewResizer::mouseDown(const juce::MouseEvent &) {
     start = root.state().mixerViewHeight;
+    lastDelta = 0;
 }
 void MixerViewResizer::mouseDrag(const juce::MouseEvent &e) {
     constexpr int step = 18;
-    root.resizeMixerView(start - juce::roundToInt(static_cast<double>(e.getDistanceFromDragStartY()) / step) * step);
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeMixerView(start - juce::roundToInt(static_cast<double>(lastDelta) / step) * step);
 }
-void MixerViewResizer::mouseUp(const juce::MouseEvent &) { root.persist(); }
+void MixerViewResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
+    root.persist();
+}
 } // namespace adi::ui

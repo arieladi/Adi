@@ -19,6 +19,11 @@ void valueBox(juce::Slider& slider, const juce::String& title, int minimum, int 
 int integer(const juce::Slider& slider) {
     return static_cast<int>(std::lround(slider.getValue()));
 }
+bool resetKey(const juce::KeyPress& key) {
+    const auto code = key.getKeyCode();
+    return (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) &&
+           !key.getModifiers().isAnyModifierKeyDown();
+}
 } // namespace
 
 void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlighted, bool pressed) {
@@ -49,9 +54,7 @@ void MidiToolPanel::DiagramButton::paintButton(juce::Graphics& g, bool highlight
 }
 
 bool MidiToolPanel::Parameter::keyPressed(const juce::KeyPress& key) {
-    const auto code = key.getKeyCode();
-    if ((code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) &&
-        !key.getModifiers().isAnyModifierKeyDown()) {
+    if (resetKey(key)) {
         setValue(resetValue, juce::sendNotificationSync);
         return true;
     }
@@ -70,8 +73,9 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     addAndMakeVisible(high);
     addAndMakeVisible(amount);
     addAndMakeVisible(offset);
-    amount.setWantsKeyboardFocus(true);
-    offset.setWantsKeyboardFocus(true);
+    for (auto* control : {&low, &high, &amount, &offset}) control->setWantsKeyboardFocus(true);
+    low.resetValue = 1;
+    high.resetValue = 127;
     valueBox(low, "Minimum Velocity", 1, 127);
     valueBox(high, "Maximum Velocity", 1, 127);
     low.onValueChange = [this] { shaper_.low = std::min(integer(low), shaper_.high); change(); };
@@ -232,13 +236,17 @@ const engine::ClipDetails* MidiToolPanel::image() const noexcept {
     return preview_.image ? &*preview_.image : nullptr;
 }
 void MidiToolPanel::cancel() {
+    dragging_.reset(); // A held point must not bring the cancelled notes back.
+    clearPreview();
+}
+void MidiToolPanel::clearPreview() {
     if (!image()) return;
     preview_ = {};
     panel_.repaint();
     panel_.notes.repaint();
 }
 bool MidiToolPanel::prepare() {
-    cancel();
+    clearPreview();
     const auto* clip = panel_.details();
     if (!clip || !panel_.midi()) return false;
     const auto& editor = panel_.notes;
@@ -276,6 +284,13 @@ bool MidiToolPanel::apply() {
     return (image() || prepare()) && finish();
 }
 bool MidiToolPanel::keyPressed(const juce::KeyPress& key) {
+    if (resetKey(key) && hasKeyboardFocus(true)) {
+        // Both tools start at 1/16. The chooser reserves ID 1 for Grid.
+        if (division.hasKeyboardFocus(true))
+            division.setSelectedId(16 + 1, juce::sendNotificationSync);
+        // Buttons have no value to reset. Keep Delete away from the clip and its notes.
+        return true;
+    }
     if (key.getKeyCode() == juce::KeyPress::escapeKey && image()) { cancel(); return true; }
     if (key.getKeyCode() == juce::KeyPress::returnKey && key.getModifiers().isCommandDown()) {
         apply();
@@ -391,9 +406,13 @@ void MidiToolPanel::mouseDown(const juce::MouseEvent& event) {
     movePoint(event.getPosition());
 }
 void MidiToolPanel::mouseDrag(const juce::MouseEvent& event) { movePoint(event.getPosition()); }
-void MidiToolPanel::mouseUp(const juce::MouseEvent&) { dragging_.reset(); }
+void MidiToolPanel::mouseUp(const juce::MouseEvent& event) {
+    if (event.getPosition() != dragLast_) movePoint(event.getPosition());
+    dragging_.reset();
+}
 void MidiToolPanel::movePoint(juce::Point<int> p) {
     if (!dragging_ || *dragging_ >= shaper_.points.size()) return;
+    dragLast_ = p;
     const auto i = *dragging_;
     const auto area = graph();
     auto& points = shaper_.points;

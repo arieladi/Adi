@@ -264,6 +264,8 @@ void ExportPage::TimeField::mouseDrag(const juce::MouseEvent &e) {
     }
 }
 void ExportPage::TimeField::mouseUp(const juce::MouseEvent &e) {
+    if (primary_)
+        mouseDrag(e);
     juce::TextEditor::mouseUp(e);
     if (primary_ && e.mouseWasClicked())
         setHighlightedRegion(selected_);

@@ -464,6 +464,7 @@ class NoteEditor final : public juce::Component {
     juce::Point<int> dragAnchorPoint() const noexcept;
     double dragDistanceTicks() const noexcept;
     void scrollDrag(juce::Rectangle<int> area);
+    void updateDrag(const juce::MouseEvent &, bool scroll);
     std::int64_t dragTicks_ = 0;
     int dragKeys_ = 0;
     std::uint64_t anchor_ = 0;
@@ -903,7 +904,7 @@ class ClipViewPanel final : public juce::Component,
     bool envelopesShown() const noexcept { return (midi() || audioLanes()) && envelopesShown_; }
     juce::Button &envelopesTab() noexcept { return envelopesTab_; }
     juce::ComboBox &grooveChooser() noexcept { return grooveChooser_; }
-    bool pickGroove(std::int64_t target, std::int64_t key);
+    bool pickGroove(std::int64_t target, std::int64_t key, const juce::String &file = {});
     void visibilityChanged() override;
 
   private:
@@ -930,7 +931,7 @@ class ClipViewPanel final : public juce::Component,
     std::optional<WarpControl> warpControl(Field) const noexcept;
     bool commitWarpValue(const char *key, double value);
     void editSample();
-    bool setGain(double db);
+    bool setGain(double db, bool relative = false);
     int pitchPart(Field, bool preview = false) const noexcept;
     bool setPitch(Field, int, bool relative);
     bool setWarp(bool enabled, std::optional<double> sourceBpm = {});
@@ -966,7 +967,7 @@ class ClipViewPanel final : public juce::Component,
     Panels arrangement_ = Panels::Vertical;
     bool edgeDrag_ = false, wasVertical_ = false;
     int edgeFrom_ = 0;
-    int scroll_ = 0, thumbFrom_ = 0, thumbScroll_ = 0;
+    int scroll_ = 0, thumbFrom_ = 0, thumbScroll_ = 0, thumbLastY_ = 0;
     bool thumbDrag_ = false;
     // An edit of the Main panel's that belongs to every shown clip (manual 10.8: loop, signature and
     // scale apply to all the selected clips): `build` makes it for one clip; one batch, one undo
@@ -1040,7 +1041,7 @@ class ClipViewResizer final : public juce::Component {
 
   private:
     AdiRootComponent &root;
-    int start = 0, stored = 0;
+    int start = 0, stored = 0, lastDelta = 0;
     // held: a left press on the open view's edge; moved: past the shared slop (movedPastSlop).
     bool closing = false, held = false, moved = false;
 };

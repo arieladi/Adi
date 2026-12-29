@@ -127,6 +127,8 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     bool editingInfo_ = false;
     std::int64_t locatorDragged_ = 0, locatorGrab_ = 0, locatorTo_ = -1;
     bool locatorMoved_ = false;
+    void updateDrag(const juce::MouseEvent &, bool scroll);
+    float lastDragX_ = 0.f;
     ArrangementView &view;
     std::int64_t editing_ = -1;
     bool inserting_ = false;
@@ -262,6 +264,7 @@ class TrackHeaderList final : public juce::Component,
     ArrangementView &view;
     std::int64_t resizeId = 0, renaming_ = 0;
     int initialHeight = 0;
+    int resizeDelta_ = 0;
     bool resizeFromTop_ = false;
     // The press was on the zoomed automation lane's edge: a drag sets the zoom size from initialHeight.
     bool resizeLane_ = false;
@@ -279,6 +282,7 @@ class TrackHeaderList final : public juce::Component,
     // The automation choosers' Show Automated Parameters Only: they list only what has automation.
     bool showAutomatedOnly_ = false;
     Drop drop_;
+    int dropY_ = 0;
 };
 // What a screen reader finds for one clip on screen (UI-ARCHITECTURE §6). The
 // canvas paints every clip itself; JUCE gathers accessibility children only from
@@ -649,6 +653,7 @@ class ArrangementCanvas final : public juce::Component,
     void showFadeDragCount();
     void clearFadeDragCount();
     // Once the pointer passes the drag threshold, plan at its last position when it moves or a relation is picked.
+    void updateFadeDrag(const juce::MouseEvent &);
     void planHeldFadeDrag();
     clip_edit::FadeRelation heldFadeRelation() const noexcept;
     void paintFadeDragChooser(juce::Graphics &) const;
@@ -829,6 +834,7 @@ class ArrangementCanvas final : public juce::Component,
         std::uint64_t right = 0, generation = 0;
         float originY = 0, initialTension = 0, tension = 0, direction = 1;
         bool cancelled = false;
+        float tensionAt(float y) const noexcept;
     };
     std::optional<AutomationCurveDrag> automationCurveDrag_;
     void commitAutomationCurve(const AutomationPick &left, std::uint64_t right, std::uint8_t shape, float tension);
@@ -858,6 +864,7 @@ class ArrangementCanvas final : public juce::Component,
     std::int64_t clipEdge(std::int64_t tick, bool forward) const;
     enum class ResizeEdge { None, Left, Right };
     void beginResize(const engine::ClipNode &, std::int64_t track, ResizeEdge, bool stretch = false);
+    void resizeAtPointer(const juce::MouseEvent &);
     void resizeTo(std::int64_t tick, std::int64_t minLength);
     std::optional<std::int64_t> commitResize();
     // Shift+click: the selection from its anchor to the point clicked, across tracks too (§6.9).
@@ -875,6 +882,7 @@ class ArrangementCanvas final : public juce::Component,
     std::int64_t moving_ = 0, movingFrom_ = 0, movingTo_ = 0, grabTicks_ = 0, movingSource_ = 0, movingTrack_ = 0;
     std::int64_t resizing_ = 0, resizeTrack_ = 0, resizeStart_ = 0, resizeFrom_ = 0, resizeLength_ = 0;
     std::optional<std::int64_t> resizeLimit_;
+    std::optional<juce::Point<float>> resizePointer_; // where the last preview was read
     ResizeEdge resizeEdge_ = ResizeEdge::None;
     bool keyResize_ = false, stretching_ = false;
     std::optional<std::pair<std::int64_t, std::int64_t>> clipTimeBounds_;
@@ -1318,6 +1326,8 @@ class ArrangementView final : public juce::Component {
         std::int64_t track, lane, start, end;
     };
     std::optional<TakeSelection> takeSelection;
+    // The Arrangement's own selection takes over: the keys, the canvas and the Status Bar go with it.
+    void releaseTakeSelection();
     bool copyTakeSelectionToMain(std::optional<std::int64_t> wholeAudioClip = std::nullopt);
     struct TakeHeaderTarget {
         std::int64_t track, lane; // lane 0 remembers a focused header whose lane disappeared

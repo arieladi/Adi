@@ -25,6 +25,10 @@ class PaintedButton final : public juce::Button {
         setWantsKeyboardFocus(true);
         setInterceptsMouseClicks(false, false);
     }
+    std::function<juce::String()> currentHelp;
+    juce::String getTooltip() override {
+        return currentHelp ? currentHelp() : juce::Button::getTooltip();
+    }
     void paintButton(juce::Graphics &g, bool, bool) override {
         if (hasKeyboardFocus(false)) {
             g.setColour(look::focus);
@@ -73,6 +77,7 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     bool resetting() const noexcept { return resetting_; }
     bool isDiscreteEdit() const noexcept { return discrete_; }
     bool isValueDragging() const noexcept { return drag_ != nullptr; }
+    bool isPointerDrag() const noexcept { return pressed_ && moved_; }
     static double fineScale(const juce::ModifierKeys &mods) noexcept { return mods.isShiftDown() ? .1 : 1.; }
 
     std::function<juce::Rectangle<int>()> valueEntryBounds;

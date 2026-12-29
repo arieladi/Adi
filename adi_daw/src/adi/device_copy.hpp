@@ -19,6 +19,8 @@ struct DeviceCopy {
     /// Owned live role bytes that may have no corresponding row in the source.
     std::vector<OpStateBlob> stateBlobs;
     std::string infoText{};
+    // A live rack switch can differ from the stored one until the next edit.
+    std::optional<bool> rackAutoSelect{};
 };
 /// Stored state on this connection's owner, off the callback. Uses the same
 /// settings capture as device.remove, without copying its same-identity Undo image.

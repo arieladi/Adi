@@ -1673,17 +1673,31 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
             info.setTicked(notes.time.grid.fixed);
         }
     }
-    // SC-682 / SC-698: while the Sample Editor or Audio Envelope Editor has the keyboard, Edit > Delete
-    // acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
-    if (active_ != nullptr && active_->state().clipView && active_->clipView.audio() &&
-        !active_->mixViewPanel.stack.hasDeviceContext() && id == DeleteTrack) {
-        if (active_->clipView.sample.hasKeyboardFocus(true)) {
+    // SC-682 / SC-698 / SC-226: while the Sample Editor or Clip Envelope Editor has the keyboard,
+    // Edit > Delete acts only on its chosen Warp marker or breakpoint and is disabled when none is chosen.
+    if (active_ != nullptr && active_->state().clipView && !active_->mixViewPanel.stack.hasDeviceContext() &&
+        id == DeleteTrack) {
+        if (active_->clipView.audio()) {
+            if (active_->clipView.sample.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
+            } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
+                info.shortName = "Delete";
+                info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+            }
+        } else if (active_->clipView.midi() && active_->clipView.envelopesShown() &&
+                   active_->clipView.envelopes.hasKeyboardFocus(true)) {
             info.shortName = "Delete";
-            info.setActive(active_->clipView.sample.hasSelectedWarpMarker());
-        } else if (active_->clipView.envelopesShown() && active_->clipView.audioEnvelopes.hasKeyboardFocus(true)) {
-            info.shortName = "Delete";
-            info.setActive(active_->clipView.audioEnvelopes.hasSelectedBreakpoint());
+            info.setActive(active_->clipView.envelopes.hasSelectedBreakpoint());
         }
+    }
+    // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
+    if (active_ != nullptr && id == DeleteTrack &&
+        ((active_->browser.isShowing() && active_->browser.hasKeyboardFocus(true)) ||
+         (active_->undoHistory.isShowing() && active_->undoHistory.hasKeyboardFocus(true)))) {
+        info.shortName = "Delete";
+        info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
     }
     if (active_ && (active_->mixViewPanel.stack.hasToolbarFocus() || active_->mixViewPanel.hasAnalyzerControlFocus() ||
                     active_->mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
@@ -1993,6 +2007,12 @@ void StatusBar::resized() {
         playbackIssues.setButtonText(playbackIssues.getWidth() >= 110 ? playbackIssueLabel_ : juce::String("Issues"));
     }
 }
+void StatusBar::DetailButton::mouseUp(const juce::MouseEvent &e) {
+    // A quick drag must be recognised before the button decides whether to click.
+    if (clip_ && e.getPosition() != bar_.selectorLast_)
+        bar_.mouseDrag(e);
+    juce::TextButton::mouseUp(e);
+}
 void StatusBar::DetailButton::clicked(const juce::ModifierKeys &mods) {
     // Letting go after a drag in the Clip View selector only finishes the drag.
     if (clip_ && std::exchange(bar_.selectorDragged_, false))
@@ -2211,8 +2231,13 @@ void BrowserResizer::mouseDrag(const juce::MouseEvent &event) {
     if (drag_)
         root_.resizeBrowser(drag_->visibleWidth + drag_->direction * event.getDistanceFromDragStartX());
 }
-void BrowserResizer::mouseUp(const juce::MouseEvent &) {
-    if (drag_ && root_.state().panels.find(Panel::Browser)->width != drag_->storedWidth)
+void BrowserResizer::mouseUp(const juce::MouseEvent &event) {
+    if (!drag_) return;
+    const auto changed = [this] { return root_.state().panels.find(Panel::Browser)->width != drag_->storedWidth; };
+    // A release may carry the last movement. A click alone keeps the preferred width in a narrow window.
+    if (event.getDistanceFromDragStartX() != 0 || changed())
+        mouseDrag(event);
+    if (changed())
         (void)root_.persist();
     drag_.reset();
 }
@@ -2879,8 +2904,8 @@ bool AdiRootComponent::hasObjectInfo() const {
 bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) {
     if (!hasObjectInfo() || !id)
         return false;
-    if (infoEditor_.isVisible())
-        finishObjectInfo(true);
+    if (infoEditor_.isVisible() && !finishObjectInfo(true))
+        return false;
     if (infoArea_.isEmpty() && !command(AppCommands::ToggleInfoView))
         return false;
     if (infoArea_.isEmpty())
@@ -2898,15 +2923,37 @@ bool AdiRootComponent::editObjectInfo(const std::string &kind, std::int64_t id) 
     return true;
 }
 
-void AdiRootComponent::finishObjectInfo(bool commit) {
+namespace {
+// True when it cannot tell, so that a busy file never drops a note.
+bool infoOwnerExists(Store &store, const engine::Snapshot::InfoOwner &owner) {
+    const std::string table = owner.first == "track" ? "tracks" : owner.first == "clip" ? "clips" :
+                              owner.first == "device" ? "devices" : "device_chains";
+    try {
+        SQLite::Statement row(store.db(), "SELECT 1 FROM " + table + " WHERE id=?");
+        row.bind(1, owner.second);
+        return row.executeStep();
+    } catch (const std::exception &) {
+        return true;
+    }
+}
+} // namespace
+bool AdiRootComponent::finishObjectInfo(bool commit) {
     const auto owner = std::exchange(editedOwner_, engine::Snapshot::InfoOwner{});
     if (!owner.second)
-        return;
+        return true;
     const auto text = infoEditor_.getText();
+    if (commit && text != originalInfo_ &&
+        !submitEdits({track_edits_detail::op("info.setText",
+            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")})) {
+        if (infoOwnerExists(submitter_.store(), owner)) {
+            editedOwner_ = owner;
+            return false;
+        }
+        // Undo or another edit removed the object while its box was open. Nothing can take this note.
+        say("This object no longer exists. Its Info Text was not saved.");
+    }
     infoEditor_.setVisible(false);
-    if (commit && text != originalInfo_)
-        submitEdits({track_edits_detail::op("info.setText",
-            {{"kind", owner.first}, {"id", owner.second}, {"text", text.toStdString()}}, "Edit Info Text")});
+    return true;
 }
 
 void AdiRootComponent::refreshHoveredInfo() {
@@ -2943,7 +2990,7 @@ void AdiRootComponent::refreshMidiControls() {
 void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
-                                    !recordingHeld && editHeld(),
+                                    !recordingHeld && (editHeld() || infoTextChanged()),
                                     !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld()};
     if (historyControlState_ == state)
         return;
@@ -2952,7 +2999,7 @@ void AdiRootComponent::refreshHistoryControls() {
         const auto [title, enabled] = historyCommandInfo(redo);
         button.setEnabled(enabled);
         const auto tip = recordingHeld ? juce::String(kRecordingHistoryMessage)
-                         : !redo && state.held ? juce::String("Undo the pending device edit.")
+                         : !redo && state.held && !infoTextChanged() ? juce::String("Undo the pending device edit.")
                          : juce::String(title);
         if (tip != button.getTooltip()) {
             button.setTooltip(tip);
@@ -3573,6 +3620,9 @@ void AdiRootComponent::resizeBrowser(int width) {
         resized();
 }
 bool AdiRootComponent::persist() {
+    return saveView(saidSinceViewSave_);
+}
+bool AdiRootComponent::saveView(bool keepStatus) {
     persistDeferred_ = false;
     persistFirst_.reset();
     persistDue_.reset();
@@ -3581,9 +3631,8 @@ bool AdiRootComponent::persist() {
     // SC-699: what a gesture said stays in the Status Bar through the saves of that gesture, such as the
     // one view.changed() makes. A save in a later gesture clears it, as does this save's own old failure.
     std::string error;
-    const bool said = saidSinceViewSave_;
     if (persistence_.save(window_, state_, error)) {
-        if (!error_.empty() && (!said || error_ == viewSaveError_)) {
+        if (!error_.empty() && (!keepStatus || error_ == viewSaveError_)) {
             error_.clear();
             dirty_.mark(DirtySet::Status);
         }
@@ -3596,6 +3645,10 @@ bool AdiRootComponent::persist() {
     return false;
 }
 void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
+    // SC-699: several drag events can request the same save on release.
+    const bool continuingDrag = waitForEnd && persistDeferred_ && !persistDue_;
+    if (!continuingDrag)
+        keepStatusOnFlush_ = saidSinceViewSave_;
     persistDeferred_ = true;
     if (waitForEnd) {
         persistFirst_.reset();
@@ -3611,7 +3664,7 @@ void AdiRootComponent::deferPersist(bool waitForEnd) noexcept {
 bool AdiRootComponent::flushPersist() {
     if (!persistDeferred_)
         return true;
-    return persist();
+    return saveView(keepStatusOnFlush_);
 }
 juce::PopupMenu AdiRootComponent::mixerOptionsMenu(bool viewMenu) {
     // Live 12's order (manual 18.1, the Mixer View Control's options menu). Volume always shows in
@@ -3728,6 +3781,10 @@ bool AdiRootComponent::latchKey(int id, int keyCode, bool down, std::int64_t now
     const auto last = submitter_.nextUndo();
     if (back->step == 0 || !last || last->txnId != back->step)
         return false;
+    return takeBackOwnStep();
+}
+bool AdiRootComponent::takeBackOwnStep() {
+    const juce::ScopedValueSetter<bool> own(takingBackOwnStep_, true);
     const bool paused = arrangement.followPaused;
     const bool done = command(AppCommands::Undo);
     arrangement.followPaused = paused;
@@ -3843,7 +3900,7 @@ bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const 
     request.selBefore = session_.advisory();
     return edited(submitter_.submit(std::move(request)));
 }
-bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops) {
+bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops, const RackAutoSelect::Switches *copiedRacks) {
     if (ops.empty())
         return true;
     try {
@@ -3852,7 +3909,7 @@ bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops) {
         return fail(e.what());
     }
     ops.front().selBefore = session_.advisory();
-    return edited(submitter_.submit(std::move(ops)));
+    return edited(submitter_.submit(std::move(ops)), copiedRacks);
 }
 bool AdiRootComponent::writeControllerPoint(const controllers::Address &address, const controllers::Point &point,
                                             const std::optional<std::int64_t> &expectedHead) {
@@ -3992,7 +4049,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
         const auto beforeFoot = std::find_if(order.begin(), order.end(), [](const auto *t) { return rank(*t) != 0; });
         const auto index = static_cast<std::int64_t>(beforeFoot - order.begin());
         auto drop = detail::copyTrackForClipDrop(submitter_.store().db(), source, clip, copy, track->parent, index,
-                                                retainedDeviceId ? retainedDeviceId() : 0);
+                                                retainedDeviceId ? retainedDeviceId() : 0, &persistence_.rackAutoSelect());
         const char *label = copy ? "Copy Clip to New Track" : "Drop Clip(s)";
         std::vector<OpRequest> ops;
         ops.push_back(op("track.create", {{"id", drop.id}, {"kind", track->kind}, {"name", track->name},
@@ -4012,7 +4069,7 @@ bool AdiRootComponent::dropClipOnNewTrack(std::int64_t source, std::int64_t clip
             drop.moveEnvelopes->label = label;
             ops.push_back(std::move(*drop.moveEnvelopes));
         }
-        if (!submitEdits(std::move(ops)))
+        if (!submitEdits(std::move(ops), &drop.switches))
             return false;
         arrangement.revealTrack = drop.id;
         selectClip(drop.clip);
@@ -4377,6 +4434,7 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
             for (const auto *source : sources) {
                 AppCommands::TrackCopy::Track track{source->kind, source->name, source->parent, source->indexInParent,
                                                     detail::captureTrackForCopy(store.db(), source->id)};
+                track.switches = detail::captureTrackSwitches(track.contents, persistence_.rackAutoSelect());
                 if (command != ClipCommand::Cut && copyTrackDevices) {
                     OpTransactionInputs inputs;
                     if (!copyTrackDevices(track.contents, inputs, error))
@@ -4468,14 +4526,17 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
         RowIds ids(store.db());
         std::vector<std::int64_t> made;
         std::vector<OpRequest> requests;
+        RackAutoSelect::Switches copiedRacks;
         for (std::size_t k = 0; k < copy.tracks.size(); ++k) {
-            const auto &held = copy.tracks[k];
+            auto &held = copy.tracks[k];
             const auto &order = orders.at(parents[k]);
             const auto at = std::find_if(order.begin(), order.end(), [&](const Slot &slot) {
                 return slot.track == nullptr && slot.copy == k;
             });
             const auto index = static_cast<std::int64_t>(at - order.begin());
-            auto contents = detail::copyTrackContents(store.db(), held.contents, sourceParents[k], index, retained, &ids);
+            auto contents = detail::copyTrackContents(store.db(), held.contents, sourceParents[k], index, retained,
+                                                      &ids, &held.switches);
+            copiedRacks.merge(held.switches);
             const auto id = contents.at("root").get<std::int64_t>();
             made.push_back(id);
             requests.push_back(op("track.create", {{"id", id}, {"kind", held.kind}, {"name", held.name},
@@ -4492,14 +4553,14 @@ bool AdiRootComponent::trackClipboard(ClipCommand command) {
                     requests.push_back(op("track.reorder", {{"id", order[i].track->id}, {"index", static_cast<std::int64_t>(i)}},
                                           label));
         if (copy.inputs.stateBlobs.empty()) {
-            if (!submitEdits(std::move(requests))) return false;
+            if (!submitEdits(std::move(requests), &copiedRacks)) return false;
         } else {
             CommitOptions options;
             options.expectHead.emplace(OpJournal(store).headSeq());
             requests.front().selBefore = session_.advisory();
             if (!edited(submitter_.commitPrepared(requests, [&](Store &destination, Actor) {
                     return OpJournal(destination).commitCaptured(requests, appliedSource(destination), options, copy.inputs);
-                })))
+                }), &copiedRacks))
                 return false;
         }
         sel.track = made.front();
@@ -5270,9 +5331,13 @@ bool AdiRootComponent::splitAtMarker() {
     }
     return true;
 }
-bool AdiRootComponent::edited(const SubmitResult &result) {
+bool AdiRootComponent::edited(const SubmitResult &result, const RackAutoSelect::Switches *copiedRacks) {
     if (!result)
         return fail(result.error);
+    // Publish only committed IDs, before the document follows the edit.
+    if (copiedRacks)
+        for (const auto &[id, on] : *copiedRacks)
+            persistence_.rackAutoSelect().set(id, on);
     arrangement.followPaused = true; // an edit pauses Follow (§6.2)
     if (afterEdit)
         afterEdit();
@@ -5285,8 +5350,11 @@ bool AdiRootComponent::edited(const SubmitResult &result) {
 void AdiRootComponent::say(std::string message) {
     if (onStatusMessage && !message.empty() && message != error_)
         onStatusMessage(message);
-    if (!message.empty())
+    if (!message.empty()) {
         saidSinceViewSave_ = true;
+        if (persistDeferred_)
+            keepStatusOnFlush_ = true;
+    }
     error_ = std::move(message);
     dirty_.mark(DirtySet::Status);
 }
@@ -5417,8 +5485,11 @@ juce::String AdiRootComponent::selectionText() const {
         return juce::String(ms / 60000) + ":" + juce::String(ms / 1000 % 60).paddedLeft('0', 2) + ":" +
                juce::String(ms % 1000).paddedLeft('0', 3);
     };
-    if (s.start != s.end) {
-        const auto a = std::min(s.start, s.end), b = std::max(s.start, s.end);
+    const auto &take = arrangement.takeSelection;
+    const auto start = take ? take->start : s.start;
+    const auto end = take ? take->end : s.end;
+    if (start != end) {
+        const auto a = std::min(start, end), b = std::max(start, end);
         const auto length = barSpan(a, b - a, meters);
         return "Time Selection   Start: " + where(a) + "   End: " + where(b) + "   Length: " +
                juce::String(length.bar) + "." + juce::String(length.beat) + "." +
@@ -5438,6 +5509,8 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     const std::string verb = redo ? "Redo" : "Undo";
     if (recordingHoldsHistory())
         return {verb, false};
+    if (infoTextChanged())
+        return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb + " Edit Info Text", true};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
     if (clipView.hasToolPreview() || editHeld())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
@@ -8439,11 +8512,8 @@ bool AdiRootComponent::tapTempo(std::int64_t nowMs) {
     // The run's step gives way to this tap's, while it is still the latest: one step for the run. A
     // knob edit still held commits first (DF-W29), so the check sees the step that is latest.
     (void)settleHeldEdits();
-    if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_) {
-        const bool paused = arrangement.followPaused;
-        command(AppCommands::Undo);
-        arrangement.followPaused = paused;
-    }
+    if (const auto last = submitter_.nextUndo(); tapStep_ != 0 && last && last->txnId == tapStep_)
+        (void)takeBackOwnStep();
     const auto before = submitter_.nextUndo();
     if (!setTempoAtPlay(juce::String(value, 2).toStdString(), "Tap Tempo")) {
         tapPlayAtMs_.reset();
@@ -8714,9 +8784,16 @@ bool AdiRootComponent::command(int id) {
                         id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
     if ((starting || saving) && !clipView.finishTool())
         return false;
+    // File commands can read or replace the Set before the Info Text editor loses focus.
+    const bool leaving = id == AppCommands::NewProject || id == AppCommands::OpenProject ||
+                         id == AppCommands::OpenBackup || id == AppCommands::Quit;
+    if ((saving || leaving || id == AppCommands::SaveTemplate || id == AppCommands::SaveDefaultSet) && !commitInfoText())
+        return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
             return fail(kRecordingHistoryMessage);
+        if (!takingBackOwnStep_ && !commitInfoText())
+            return false;
         if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();
@@ -8730,6 +8807,12 @@ bool AdiRootComponent::command(int id) {
             id == AppCommands::Duplicate || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack)
             return mixViewPanel.stack.deviceCommand(id);
     }
+    // SC-681: while the Browser or the Undo History has the keyboard, Edit > Delete from the menu
+    // never acts on the song's selection. In the Browser it removes the chosen tuning (SC-241).
+    if (id == AppCommands::DeleteTrack && browser.isShowing() && browser.hasKeyboardFocus(true))
+        return browser.removeSelectedTuning();
+    if (id == AppCommands::DeleteTrack && undoHistory.isShowing() && undoHistory.hasKeyboardFocus(true))
+        return false;
     // The Note Editor, while it has the keyboard, takes the Edit and Options menus' commands for
     // its notes and its own grid (manual 10.5 and on): chosen from a menu, they act where their
     // keys do. Cut, Copy and Paste Time are not the editor's: there they do nothing.
@@ -8760,6 +8843,9 @@ bool AdiRootComponent::command(int id) {
     if (state_.clipView && clipView.audio() && clipView.envelopesShown() &&
         clipView.audioEnvelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
         return clipView.audioEnvelopes.deleteSelectedBreakpoint();
+    if (state_.clipView && clipView.midi() && clipView.envelopesShown() &&
+        clipView.envelopes.hasKeyboardFocus(true) && id == AppCommands::DeleteTrack)
+        return clipView.envelopes.deleteSelectedBreakpoint();
     if (id == AppCommands::Quantize)
         return quantizeArrangement();
     if (id == AppCommands::QuantizeSettings) {
@@ -9800,7 +9886,8 @@ class ShellMenu final : public juce::MenuBarModel {
             // Opening a project replaces the root and its menu. Keep a local copy of the action and path.
             auto open = root.openProjectFile;
             const auto file = recentItems_[index];
-            open(file);
+            if (root.commitInfoText())
+                open(file);
         }
     }
 

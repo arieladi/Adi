@@ -7,6 +7,7 @@
 #include "adi/warp_commands.hpp"
 #include "ui_controls.hpp"
 #include "ui_decimal.hpp"
+#include "ui_groove_file.hpp"
 #include "ui_shell.hpp"
 #include "ui_time_navigation.hpp"
 #include "adi/media/media_ops.hpp"
@@ -2803,14 +2804,16 @@ void NoteEditor::scrollDrag(juce::Rectangle<int> area) {
         panel.repaint();
 }
 void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
+    updateDrag(e, true);
+}
+void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     const auto *clip = panel.details();
     if (clip == nullptr || drag_ == Drag::None)
         return;
-    // A press on the empty grid becomes a band only once the pointer has really moved: a click with a
-    // slip of a pixel makes no time selection. (A note follows the mouse from the first pixel, as its
-    // magnetic snapping needs.)
+    // A small slip must not select time or change a marker. Notes themselves follow
+    // the first pixel for magnetic snapping.
     pastSlop_ = pastSlop_ || movedPastSlop(e);
-    if (drag_ == Drag::Band && !pastSlop_)
+    if (!pastSlop_ && (drag_ == Drag::Band || drag_ == Drag::Chance || drag_ == Drag::Deviation))
         return;
     to_ = e.getPosition();
 #if JUCE_MAC
@@ -2819,7 +2822,7 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
     copying_ = drag_ == Drag::Move && e.mods.isCtrlDown();
 #endif
     const auto area = notesArea();
-    if (pastSlop_) // a press held still at the edge does not scroll
+    if (scroll && pastSlop_) // neither a held click nor a release scrolls
         scrollDrag(area);
     const auto previousTicks = dragTicks_;
     const bool draggingNotes = drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End;
@@ -2978,6 +2981,10 @@ void NoteEditor::mouseDrag(const juce::MouseEvent &e) {
 }
 void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     releasePianoPreview();
+    // Finish the marker at the release height. A plain click only selects it.
+    const bool variation = drag_ == Drag::Chance || drag_ == Drag::Deviation;
+    if ((variation ? e.y != to_.y : e.getPosition() != to_) && (pastSlop_ || movedPastSlop(e)))
+        updateDrag(e, false);
     const auto kind = std::exchange(drag_, Drag::None);
     const auto ticks = std::exchange(dragTicks_, 0);
     const int keysBy = std::exchange(dragKeys_, 0);
@@ -4337,7 +4344,6 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
     if (drag_ == Drag::Ruler) {
         time.pan(static_cast<double>(last_.x - e.x));
         time.zoom(std::pow(1.012, static_cast<double>(e.y - last_.y)), static_cast<double>(e.x));
-        last_ = e.getPosition();
     } else {
         auto low = std::int64_t{0}, high = sourceEnd_;
         const auto first = clip->loopStartTicks, length = loopLengthOf(*clip);
@@ -4361,9 +4367,13 @@ void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
         }
         preview_ = std::clamp(original_ + tickAt(e.x, e.mods) - downTick_, low, std::max(low, high));
     }
+    last_ = e.getPosition();
     repaint();
 }
-void SampleEditor::mouseUp(const juce::MouseEvent &) {
+void SampleEditor::mouseUp(const juce::MouseEvent &e) {
+    // The release can carry the final movement, even before the first preview.
+    if (drag_ == Drag::SourceRange || e.getPosition() != last_)
+        mouseDrag(e);
     const auto drag = std::exchange(drag_, Drag::None);
     const auto *clip = panel.details();
     if (!clip || clip->id != gestureClip_ || drag == Drag::SourceRange || preview_ == original_)
@@ -4940,9 +4950,12 @@ ClipViewPanel::ClipViewPanel(AdiRootComponent &r) : root(r), notes(*this), sampl
     editor_.onReturnKey = [this] {
         const auto field = editing_;
         const auto text = editor_.getText();
+        // SC-208: an untouched asterisk means the clips differ. Enter leaves each its own value.
+        const bool untouched = text == "*" && editorReading_ == "*";
         closeEditor();
         if (field != Field::None) {
-            typeField(field, text);
+            if (!untouched)
+                typeField(field, text);
             if (const auto &slider = valueFields_[static_cast<std::size_t>(field)])
                 focusIfShowing(*slider);
         }
@@ -5636,7 +5649,7 @@ void ClipViewPanel::resized() {
 }
 void ClipViewPanel::read(const SnapshotReader &reader) {
     grooveIds_.clear();
-    if (midiTools_) midiTools_->cancel();
+    if (midiTools_) midiTools_->clearPreview();
     details_.reset();
     node_ = nullptr;
     problem_.clear();
@@ -5654,8 +5667,6 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
         for (const auto &c : track->clips)
             if (c->id == clip_)
                 node_ = c.get();
-    if (audio())
-        gainText_ = clipGainText(details_->gainDb);
     if (!details_->notesProblem.empty())
         problem_ = "This clip's notes cannot be shown: " + details_->notesProblem;
     else if (!details_->propertiesProblem.empty())
@@ -5692,6 +5703,12 @@ void ClipViewPanel::read(const SnapshotReader &reader) {
                         break;
                     }
         others_.push_back(std::move(layer));
+    }
+    if (audio()) {
+        const bool sameGain = std::all_of(others_.begin(), others_.end(), [this](const ClipLayer &layer) {
+            return std::abs(layer.details.gainDb - details_->gainDb) < 1e-6;
+        });
+        gainText_ = sameGain ? clipGainText(details_->gainDb) : juce::String("*");
     }
     refreshGrooveChooser();
 }
@@ -5808,18 +5825,24 @@ void ClipViewPanel::refreshGrooveChooser() {
         grooveChooser_.setSelectedId(selection, juce::dontSendNotification);
     } catch (const std::exception& ex) { root.say(ex.what()); }
 }
-bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
+bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key, const juce::String &file) {
     try {
         const auto pool = groove::read(root.editStore().db());
         if (!pool.available) return false;
         std::vector<OpRequest> edits;
-        if (key < 0) {
+        if (key < 0 || file.isNotEmpty()) {
+            // Import and assignment share one edit, including the checks for warped audio.
+            std::optional<groove::Pattern> imported;
+            if (file.isNotEmpty()) {
+                imported = readGrooveFile(media::pathFromUtf8(file.toStdString()));
+                groove::validate(*imported);
+            }
             const auto& swings = groove::swings();
-            if (!swings.contains(key)) return false;
-            const auto& chosen = swings.at(key);
+            if (!imported && !swings.contains(key)) return false;
+            const auto& chosen = imported ? *imported : swings.at(key);
             const auto existing = std::ranges::find_if(pool.patterns, [&](const auto& pair) {
                 const auto& p = pair.second;
-                // A pool edit can keep the swing's name and note positions while changing its feel.
+                // A pool edit can keep the name and note positions while changing the groove's feel.
                 return p.name == chosen.name && p.length == chosen.length && p.base == chosen.base &&
                        p.quantize == chosen.quantize && p.timing == chosen.timing && p.random == chosen.random &&
                        p.velocity == chosen.velocity &&
@@ -5858,12 +5881,14 @@ bool ClipViewPanel::pickGroove(std::int64_t target, std::int64_t key) {
     } catch (const std::exception& ex) { root.say(ex.what()); return false; }
 }
 bool ClipViewPanel::isInterestedInDragSource(const SourceDetails &details) {
-    if (BrowserPanel::droppedGroove(details.description)) return !grooveIds_.empty();
+    if (BrowserPanel::droppedGroove(details.description) || BrowserPanel::droppedGrooveFile(details.description).isNotEmpty())
+        return !grooveIds_.empty();
     return isInterestedInFileDrag(BrowserPanel::droppedFiles(details.description));
 }
 void ClipViewPanel::itemDropped(const SourceDetails &details) {
-    if (const auto key = BrowserPanel::droppedGroove(details.description)) {
-        if (clip_) pickGroove(clip_, key);
+    const auto file = BrowserPanel::droppedGrooveFile(details.description);
+    if (const auto key = BrowserPanel::droppedGroove(details.description); key || file.isNotEmpty()) {
+        if (clip_) pickGroove(clip_, key, file);
         return;
     }
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
@@ -6068,7 +6093,14 @@ ClipViewPanel::Readings ClipViewPanel::readings() const {
     }
     out.position = positionText(d.loopStartTicks, clipMeters_, beatOrigin());
     out.length = lengthText(loopLengthOf(d), meter_);
-    out.signature = juce::String(meter_.numerator) + " / " + juce::String(meter_.denominator);
+    const bool sameSignature = std::all_of(others_.begin(), others_.end(), [this](const ClipLayer &layer) {
+        if (layer.details.signature.local)
+            return layer.details.signature.numerator == static_cast<std::int64_t>(meter_.numerator) &&
+                   layer.details.signature.denominator == static_cast<std::int64_t>(meter_.denominator);
+        const auto &song = meterAt(layer.details.posTicks.value_or(0), root.reader().meters());
+        return song.numerator == meter_.numerator && song.denominator == meter_.denominator;
+    });
+    out.signature = sameSignature ? juce::String(meter_.numerator) + " / " + juce::String(meter_.denominator) : juce::String("*");
     out.scaleRoot = sameRoot ? juce::String(scaleRootName(static_cast<int>(shownScale.root))) : juce::String("*");
     const auto *known = findScale(shownScale.id);
     const auto scaleName = juce::String(shownScale.id);
@@ -6930,7 +6962,9 @@ bool ClipViewPanel::fieldEnabled(Field field) const noexcept {
     if (field == Field::WarpValue || field == Field::WarpFlux)
         return warpControl(field).has_value();
     if (field == Field::Pitch || field == Field::Detune)
-        return details_ && details_->pitchEnabled;
+        return details_ && details_->pitchEnabled &&
+               std::all_of(others_.begin(), others_.end(),
+                           [](const ClipLayer &layer) { return layer.details.pitchEnabled; });
     return (field != Field::Position && field != Field::Length) || loopAvailable();
 }
 bool ClipViewPanel::unwarpedTimeField(Field field) const noexcept {
@@ -6995,43 +7029,54 @@ bool ClipViewPanel::setField(Field field, std::int64_t ticks) {
         return false;
     }
 }
-bool ClipViewPanel::setGain(double db) {
+namespace {
+int clipPitchCents(const engine::ClipDetails &clip) noexcept {
+    const auto pitch = clip.transposeSemis.value_or(0.);
+    return std::isfinite(pitch) ? static_cast<int>(std::lround(100. * std::clamp(pitch, -48., 48.))) : 0;
+}
+int clipPitchPart(const engine::ClipDetails &clip, ClipViewPanel::Field field, int deltaCents = 0) noexcept {
+    const int cents = std::clamp(clipPitchCents(clip) + deltaCents, -kPitchLimitCents, kPitchLimitCents);
+    const int semis = (cents + (cents < 0 ? -50 : 50)) / 100;
+    return field == ClipViewPanel::Field::Pitch ? semis : cents - semis * 100;
+}
+} // namespace
+bool ClipViewPanel::setGain(double db, bool relative) {
     if (!audio())
         return false;
     repaint(fieldBox(Field::Gain));
-    db = std::clamp(db, -kClipGainLimitDb, kClipGainLimitDb);
-    if (std::abs(db - details_->gainDb) < 1e-6)
-        return true;
-    if (!root.submitEdit("clip.setGain", {{"id", clip_}, {"gain", db}}, "Set Clip Gain"))
-        return false;
-    reread();
-    return true;
+    return commitForAll([db, relative](const engine::ClipDetails &clip) {
+        const double target = std::clamp(relative ? clip.gainDb + db : db, -kClipGainLimitDb, kClipGainLimitDb);
+        TrackEdit edit;
+        if (std::abs(target - clip.gainDb) >= 1e-6)
+            edit.ops.push_back(track_edits_detail::op("clip.setGain", {{"id", clip.id}, {"gain", target}}, "Set Clip Gain"));
+        return edit;
+    });
 }
 int ClipViewPanel::pitchPart(Field field, bool preview) const noexcept {
-    const auto pitch = details_->transposeSemis.value_or(0.);
-    int cents = std::isfinite(pitch) ? static_cast<int>(std::lround(100. * std::clamp(pitch, -48., 48.))) : 0;
-    if (preview && dragged_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune))
-        cents = std::clamp(cents + std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
-                                      (pressed_ == Field::Pitch ? 100 : 1), -kPitchLimitCents, kPitchLimitCents);
-    const int semis = (cents + (cents < 0 ? -50 : 50)) / 100;
-    return field == Field::Pitch ? semis : cents - semis * 100;
+    const int delta = preview && dragged_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune)
+                          ? std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
+                                (pressed_ == Field::Pitch ? 100 : 1)
+                          : 0;
+    return clipPitchPart(*details_, field, delta);
 }
 bool ClipViewPanel::setPitch(Field field, int value, bool relative) {
     if (!fieldEnabled(field))
         return false;
-    const int semis = pitchPart(Field::Pitch), cents = pitchPart(Field::Detune);
-    const int current = semis * 100 + cents;
     const int fieldValue = std::clamp(value, -kPitchLimitCents, kPitchLimitCents);
-    const auto next = relative ? current + fieldValue * (field == Field::Pitch ? 100 : 1)
-                    : field == Field::Pitch ? fieldValue * 100 + cents : semis * 100 + fieldValue;
-    const double pitch = std::clamp(next, -kPitchLimitCents, kPitchLimitCents) / 100.;
     repaint();
-    if (pitch == details_->transposeSemis)
-        return true;
-    if (!root.submitEdit("audioClip.setTranspose", {{"id", clip_}, {"semitones", pitch}}, "Set Clip Pitch"))
-        return false;
-    reread();
-    return true;
+    return commitForAll([field, fieldValue, relative](const engine::ClipDetails &clip) {
+        const int current = clipPitchCents(clip);
+        const int semis = (current + (current < 0 ? -50 : 50)) / 100;
+        const int cents = current - semis * 100;
+        const int next = relative ? current + fieldValue * (field == Field::Pitch ? 100 : 1)
+                                  : field == Field::Pitch ? fieldValue * 100 + cents : semis * 100 + fieldValue;
+        const double pitch = std::clamp(next, -kPitchLimitCents, kPitchLimitCents) / 100.;
+        TrackEdit edit;
+        if (!clip.transposeSemis || std::abs(pitch - *clip.transposeSemis) >= 1e-6)
+            edit.ops.push_back(
+                track_edits_detail::op("audioClip.setTranspose", {{"id", clip.id}, {"semitones", pitch}}, "Set Clip Pitch"));
+        return edit;
+    });
 }
 double ClipViewPanel::draggedGain() const noexcept {
     return std::clamp(details_->gainDb + dragAmount_, -kClipGainLimitDb, kClipGainLimitDb);
@@ -7129,8 +7174,6 @@ bool ClipViewPanel::typeField(Field field, const juce::String &typed) {
             root.say("Type a time signature as 3/4.");
             return false;
         }
-        if (audio())
-            return commit(setClipSignature(*details_, signature->first, signature->second));
         return commitForAll([&](const engine::ClipDetails &clip) { return setClipSignature(clip, signature->first, signature->second); });
     }
     if (field == Field::Length) {
@@ -7299,15 +7342,21 @@ juce::String ClipViewPanel::fieldText(Field field) {
     case Field::Length:
         return lengthText(fieldTicks(field), meter_).removeCharacters(" ");
     case Field::Signature:
+        if (readings().signature == "*")
+            return "*";
         return juce::String(meter_.numerator) + "/" + juce::String(meter_.denominator);
     case Field::Transpose:
         return "0";
     case Field::Stretch:
         return "100";
     case Field::Gain:
-        return juce::String(details_->gainDb, 2);
+        return gainText_ == "*" ? gainText_ : juce::String(details_->gainDb, 2);
     case Field::Pitch:
     case Field::Detune:
+        if (std::any_of(others_.begin(), others_.end(), [&](const ClipLayer &layer) {
+                return clipPitchPart(layer.details, field) != pitchPart(field);
+            }))
+            return "*";
         return juce::String(pitchPart(field));
     case Field::SourceTempo: {
         const auto bpm = sample.sourceBpm();
@@ -7416,7 +7465,7 @@ void ClipViewPanel::mouseDown(const juce::MouseEvent &e) {
             scrollColumn(columnScroll() + (at.y < thumb.getY() ? -1 : 1) * columnArea().getHeight());
         } else {
             thumbDrag_ = true;
-            thumbFrom_ = at.y;
+            thumbFrom_ = thumbLastY_ = at.y;
             thumbScroll_ = columnScroll();
         }
         return;
@@ -7697,6 +7746,7 @@ void ClipViewPanel::mouseDrag(const juce::MouseEvent &e) {
         return;
     }
     if (thumbDrag_) {
+        thumbLastY_ = e.y;
         if (const int room = columnArea().getHeight() - scrollThumb().getHeight(); room > 0)
             scrollColumn(thumbScroll_ + (e.y - thumbFrom_) * columnScrollLimit() / room);
         return;
@@ -7746,7 +7796,7 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
         repaint();
         numberChanged(field, false);
     } else if (field == Field::Gain) {
-        setGain(details_->gainDb + amount);
+        setGain(amount, true);
     } else if (field == Field::SourceTempo) {
         const auto bpm = sample.sourceBpm();
         const auto *tempo = root.reader().tempo();
@@ -7760,10 +7810,7 @@ void ClipViewPanel::adjustField(Field field, int part, double amount) {
         stretch(std::clamp(100 + 5 * steps, 10, 1000));
     } else if (field == Field::Signature) {
         const auto signature = adjustedSignature(part, steps);
-        if (audio())
-            commit(setClipSignature(*details_, signature.first, signature.second));
-        else
-            commitForAll([&](const engine::ClipDetails &clip) { return setClipSignature(clip, signature.first, signature.second); });
+        commitForAll([&](const engine::ClipDetails &clip) { return setClipSignature(clip, signature.first, signature.second); });
     } else {
         setField(field, adjustedTicks(field, part, steps));
     }
@@ -7823,7 +7870,7 @@ bool ClipViewPanel::resetField(Field field) {
                 edit.ops.push_back(track_edits_detail::op("clip.setTimeSignature", {{"id", clip.id}}, "Change Clip Time Signature"));
             return edit;
         };
-        return audio() ? commit(inherit(*details_)) : commitForAll(inherit);
+        return commitForAll(inherit);
     }
     case Field::SourceTempo: {
         const auto *tempo = root.reader().tempo();
@@ -7834,7 +7881,9 @@ bool ClipViewPanel::resetField(Field field) {
     default: return true; // Transpose and Stretch always return to their defaults after applying.
     }
 }
-void ClipViewPanel::mouseUp(const juce::MouseEvent &) {
+void ClipViewPanel::mouseUp(const juce::MouseEvent &e) {
+    if (edgeDrag_ || (thumbDrag_ && thumbLastY_ != e.y))
+        mouseDrag(e);
     edgeDrag_ = false;
     thumbDrag_ = false;
 }
@@ -7966,20 +8015,39 @@ void ClipViewPanel::paint(juce::Graphics &g) {
     field(Field::Signature, "Signature", r.signature);
     if (const auto gain = fieldBox(Field::Gain); !gain.isEmpty()) {
         const bool dragging = pressed_ == Field::Gain && dragged_;
-        field(Field::Gain, kGainLabel, dragging ? draggedGainText_ : gainText_);
+        const double delta = dragging ? dragAmount_ : 0.;
+        double lowDb = std::clamp(d.gainDb + delta, -kClipGainLimitDb, kClipGainLimitDb);
+        double highDb = lowDb;
+        for (const auto &layer : others_) {
+            const double moved = std::clamp(layer.details.gainDb + delta, -kClipGainLimitDb, kClipGainLimitDb);
+            lowDb = std::min(lowDb, moved);
+            highDb = std::max(highDb, moved);
+        }
+        const bool mixed = highDb - lowDb >= 1e-6;
+        field(Field::Gain, kGainLabel, mixed ? juce::String("*") : dragging ? draggedGainText_ : gainText_);
         const auto scale = gain.toFloat().reduced(3.f, 1.f);
         const auto centre = scale.getCentreX();
-        const double db = dragging ? draggedGain() : d.gainDb;
-        const auto amount = static_cast<float>(std::clamp(db / kClipGainLimitDb, -1., 1.));
-        const auto handle = centre + scale.getWidth() * .5f * amount;
+        const auto xOf = [&](double db) {
+            return centre + scale.getWidth() * .5f * static_cast<float>(std::clamp(db / kClipGainLimitDb, -1., 1.));
+        };
+        const float barLeft = mixed ? xOf(lowDb) : std::min(centre, xOf(lowDb));
+        const float barRight = mixed ? xOf(highDb) : std::max(centre, xOf(lowDb));
         g.setColour(look::accent);
-        g.fillRect(std::min(centre, handle), scale.getBottom() - 2.f, std::abs(handle - centre), 2.f);
+        g.fillRect(barLeft, scale.getBottom() - 2.f, mixed ? std::max(1.f, barRight - barLeft) : barRight - barLeft, 2.f);
         g.setColour(look::textDim);
         g.fillRect(centre - .5f, scale.getBottom() - 2.f, 1.f, 2.f);
     }
     if (audio()) {
         const auto readPitch = [&](Field which, const char *unit) {
-            return juce::String(pitchPart(which, true)) + unit;
+            const int delta = dragged_ && (pressed_ == Field::Pitch || pressed_ == Field::Detune)
+                                  ? std::clamp(dragSteps_, -kPitchLimitCents, kPitchLimitCents) *
+                                        (pressed_ == Field::Pitch ? 100 : 1)
+                                  : 0;
+            const int primary = clipPitchPart(d, which, delta);
+            const bool same = std::all_of(others_.begin(), others_.end(), [&](const ClipLayer &layer) {
+                return clipPitchPart(layer.details, which, delta) == primary;
+            });
+            return same ? juce::String(primary) + unit : juce::String("*");
         };
         if (getHeight() < 180) {
             for (const auto which : {Field::Pitch, Field::Detune}) {
@@ -8375,6 +8443,7 @@ void ClipViewResizer::mouseDown(const juce::MouseEvent &e) {
     held = root.state().clipView && e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
     moved = closing = false;
     start = root.clipArea().getHeight();
+    lastDelta = 0;
     stored = root.state().clipViewHeight;
 }
 void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
@@ -8386,9 +8455,12 @@ void ClipViewResizer::mouseDrag(const juce::MouseEvent &e) {
     // Dragged to the very bottom of the window, past the Device View when it is open below, the view
     // closes when the mouse is let go; until then it stops at its floor.
     closing = e.getEventRelativeTo(&root).getPosition().y >= root.status.getY() - kCloseReach;
-    root.resizeClipView(start - e.getDistanceFromDragStartY());
+    lastDelta = e.getDistanceFromDragStartY();
+    root.resizeClipView(start - lastDelta);
 }
-void ClipViewResizer::mouseUp(const juce::MouseEvent &) {
+void ClipViewResizer::mouseUp(const juce::MouseEvent &e) {
+    if (e.getDistanceFromDragStartY() != lastDelta && (e.mouseWasDraggedSinceMouseDown() || movedPastSlop(e)))
+        mouseDrag(e);
     held = false;
     const bool closeNow = std::exchange(closing, false);
     if (!std::exchange(moved, false))

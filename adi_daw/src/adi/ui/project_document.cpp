@@ -121,7 +121,6 @@ struct ProjectDocument::MidiRecording {
         };
         Pass capture;
         std::vector<Pass> completed;
-        std::size_t previewOffset = 0;
         std::map<std::uint64_t, Held> held;
     };
     std::shared_ptr<const engine::TempoMap> tempo;
@@ -254,7 +253,6 @@ struct ProjectDocument::MidiRecording {
             auto &track = tracks[i];
             quantizePass(track, preview[i].start);
             track.completed.push_back(std::exchange(track.capture, {}));
-            track.previewOffset = preview[i].notes.size();
         }
     }
 
@@ -270,23 +268,26 @@ struct ProjectDocument::MidiRecording {
             rec.note.index = held->second.index;
             pendingJournal.push_back(std::move(rec));
         }
-        const auto index = held->second.index;
+        // SC-563: the release can arrive after a wrap. Only the onset's pass loses a note.
+        const auto dropped = held->second;
         track.held.erase(held);
-        auto &notes = track.capture.notes;
+        auto &material = owner(track, dropped);
+        auto &notes = material.notes;
+        const auto index = dropped.index;
+        take.notes.erase(take.notes.begin() + static_cast<std::ptrdiff_t>(shownIndex(track, dropped)));
         notes.erase(notes.begin() + static_cast<std::ptrdiff_t>(index));
-        take.notes.erase(take.notes.begin() + static_cast<std::ptrdiff_t>(track.previewOffset + index));
         // A note's id is its place in the pass, which also keys its expression.
         for (auto later = index; later < notes.size(); ++later)
             notes[later].id = later + 1;
         for (auto &entry : track.held)
-            if (entry.second.index > index)
+            if (entry.second.pass == dropped.pass && entry.second.index > index)
                 --entry.second.index;
-        decltype(track.capture.expression) expression;
-        for (auto &[lane, points] : track.capture.expression)
+        decltype(material.expression) expression;
+        for (auto &[lane, points] : material.expression)
             if (lane.first != index + 1)
                 expression.emplace(std::pair{lane.first > index + 1 ? lane.first - 1 : lane.first, lane.second},
                                    std::move(points));
-        track.capture.expression = std::move(expression);
+        material.expression = std::move(expression);
     }
 
     void ingest(const engine::MidiCapturePacket &packet) {
@@ -483,7 +484,6 @@ struct ProjectDocument::MidiRecording {
                     midi->quantizePass(track, midi->preview[i].start);
                     track.completed.push_back(std::move(track.capture));
                     track.capture = {};
-                    track.previewOffset = midi->preview[i].notes.size();
                 }
                 break;
             case Kind::NoteOn:
@@ -522,8 +522,17 @@ struct ProjectDocument::MidiRecording {
                     auto &track = midi->tracks[rec.note.track];
                     auto &take = midi->preview[rec.note.track];
                     const auto it = track.held.find(heldKey(rec.note.pass, rec.note.index));
-                    if (it != track.held.end())
+                    if (it != track.held.end()) {
                         midi->dropNote(rec.note.track, track, take, it);
+                        // SC-680: live keys use stable input IDs. Journal keys use the pass and
+                        // note index, so follow the renumbered notes before the next release.
+                        auto later = track.held.upper_bound(heldKey(rec.note.pass, rec.note.index));
+                        while (later != track.held.end() && later->second.pass == rec.note.pass) {
+                            auto node = track.held.extract(later++);
+                            node.key() = heldKey(rec.note.pass, node.mapped().index);
+                            track.held.insert(std::move(node));
+                        }
+                    }
                 }
                 break;
             case Kind::Expression:
@@ -3296,7 +3305,8 @@ bool ProjectDocument::deviceAction(const std::string &op, Payload payload) {
     return followed;
 }
 namespace {
-bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::string &error, bool inTrack = false) {
+bool readClipboardDevice(Store &store, const RackAutoSelect &switches, std::int64_t id, DeviceCopy &out,
+                         std::string &error, bool inTrack = false) {
     auto copy = readDeviceCopy(store, id);
     if (!copy.ok) {
         error = copy.error.empty() ? "The device could not be copied." : copy.error;
@@ -3308,6 +3318,8 @@ bool readClipboardDevice(Store &store, std::int64_t id, DeviceCopy &out, std::st
         error = "A rack with chains inside it cannot be copied yet (rack paste needs a nested chain image).";
         return false;
     }
+    if (copy.insert.at("rack").get<bool>())
+        copy.rackAutoSelect = switches.enabled(id, copy.insert.at("rackKind") == "drum");
     out = std::move(copy);
     error.clear();
     return true;
@@ -3375,7 +3387,7 @@ bool ProjectDocument::copyDeviceImage(std::int64_t id, DeviceCopy &out, bool inT
         const auto source = appliedSource(*store_);
         const auto sequence = source.sequence();
         DeviceCopy copy;
-        if (!readClipboardDevice(*store_, id, copy, error_, inTrack))
+        if (!readClipboardDevice(*store_, views_.rackAutoSelect(), id, copy, error_, inTrack))
             return false;
         const auto *entry = session_.entryFor(id);
         if (!store_->readOnly() && entry && !entry->placeholder && !entry->parked && !entry->retired &&
@@ -3569,7 +3581,7 @@ bool ProjectDocument::editDeviceRange(std::span<const DevicePanelData> selected,
             for (const auto &device : devices) {
                 if (clipboard) {
                     DeviceCopy copy;
-                    if (!readClipboardDevice(*store_, device.device, copy, error_))
+                    if (!readClipboardDevice(*store_, views_.rackAutoSelect(), device.device, copy, error_))
                         return false;
                     copied.push_back(std::move(copy));
                 }
@@ -4951,6 +4963,7 @@ bool ProjectDocument::pasteDevice(const DeviceCopy &copy, std::int64_t track, st
 bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int64_t track,
                                    std::optional<std::int64_t> before, DevicePaste mode) {
     PreparedDevicePaste prepared;
+    std::vector<std::int64_t> newIds;
     try {
         if (copies.empty())
             throw std::runtime_error("The device clipboard is empty.");
@@ -4995,7 +5008,6 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
                 floor = std::max(floor, copy.insert.at("id").get<std::int64_t>());
         RowIds ids(db);
         ids.reserve("devices", floor);
-        std::vector<std::int64_t> newIds;
         newIds.reserve(copies.size());
         for (std::size_t n = 0; n < copies.size(); ++n)
             newIds.push_back(ids.next("devices"));
@@ -5015,7 +5027,12 @@ bool ProjectDocument::pasteDevices(std::span<const DeviceCopy> copies, std::int6
         return commitDevicePaste(s, p, actor);
     });
     error_ = result.error;
-    if (!result.ok || !synchronise())
+    if (!result.ok)
+        return false;
+    for (std::size_t i = 0; i < copies.size(); ++i)
+        if (copies[i].rackAutoSelect.has_value())
+            views_.rackAutoSelect().set(newIds[i], *copies[i].rackAutoSelect);
+    if (!synchronise())
         return false;
     feed_.publish(session_, realisedGeneration_);
     return true;

@@ -20,6 +20,7 @@
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
+#include "../src/juce/ui_groove_file.hpp"
 #include "../src/juce/ui_midi_tools.hpp"
 #include "../src/juce/ui_midi_layout.hpp"
 #include "adi/history.hpp"
@@ -818,6 +819,25 @@ void sharedValueSlider(const std::filesystem::path &dir) {
     check(slider.keyPressed(juce::KeyPress(juce::KeyPress::downKey, shift, 0)) && at(71.9) && messages == "bve",
           "Shift+Down steps by a tenth inside one edit");
 
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary | shift));
+    slider.mouseUp(dragAt(slider, press, press.translated(20.f, 0.f), primary | shift));
+    check(at(51.) && messages == "bve", "SC-82: a quick Shift drag applies the release distance once");
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary));
+    drag(20.f);
+    slider.mouseUp(dragAt(slider, press, press.translated(40.f, 0.f), primary | shift));
+    check(at(61.) && messages == "bvve", "SC-82: Shift on release scales only the final movement");
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary));
+    drag(20.f);
+    slider.mouseUp(dragAt(slider, press, press, primary));
+    check(at(50.) && messages == "bvve", "SC-82: dragging back to the press on release restores the value");
+    set(50.);
+    slider.mouseDown(pressAt(slider, press, primary));
+    slider.mouseUp(dragAt(slider, press, press.translated(1.f, 0.f), primary, 500));
+    check(at(50.) && messages.empty(), "SC-82: a one-pixel slip on release stays a click");
+
     const auto resetThenCheck = [&](const auto &reset, const char *label) {
         set(70.);
         reset();
@@ -1279,6 +1299,27 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     ruler.mouseDrag(dragAt(ruler, at, at, primary));
     check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.x(anchor) - at.x) < 1e-6,
           "dragging back up zooms out around the same point");
+    ruler.mouseUp(dragAt(ruler, at, at));
+
+    // SC-491: the last movement can arrive only in the release event.
+    const auto rulerSaved = [&] { return document->views().load("arrangement-ruler-navigation"); };
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseUp(dragAt(ruler, at, at.translated(0.f, 1.f)));
+    check(std::abs(geometry.scale - 64.) < 1e-6, "SC-491: a slight slip on release still counts as a click");
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseUp(dragAt(ruler, at, below));
+    check(geometry.scale > 64. && std::abs(geometry.x(anchor) - at.x) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - geometry.scale) < 1e-6,
+          "SC-491: a quick downward release zooms at the pointer and saves the new scale");
+    geometry.left = 4.;
+    geometry.scale = 64.;
+    ruler.mouseDown(pressAt(ruler, at, primary));
+    ruler.mouseDrag(dragAt(ruler, at, below, primary));
+    ruler.mouseUp(dragAt(ruler, at, at));
+    check(std::abs(geometry.scale - 64.) < 1e-6 && std::abs(geometry.left - 4.) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - 64.) < 1e-6,
+          "SC-491: releasing back at the start restores and saves the original view");
+    geometry.scale = 64.;
 
     auto &canvas = arrangement.canvas;
     const juce::Point<float> lane{192.f, 25.f};
@@ -1319,6 +1360,9 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     ruler.mouseDrag(dragAt(ruler, at, diagonal, primary));
     check(geometry.scale == 64. && geometry.left == 5.,
           "with ruler zoom off, diagonal drag still pans by its horizontal movement");
+    ruler.mouseUp(dragAt(ruler, at, diagonal.translated(-64.f, 14.f)));
+    check(geometry.scale == 64. && geometry.left == 6. && rulerSaved().timelineLeft == 6.,
+          "SC-491: with zoom off, the last diagonal movement pans through release without zooming");
     check(settings.reset(rulerZoomKey, {}, error), "restore the default ruler zoom setting");
     commands.reload();
     ruler.mouseDown(pressAt(ruler, at, primary));
@@ -1342,6 +1386,35 @@ void arrangementRulerNavigation(const std::filesystem::path &dir) {
     check(geometry.left == 5. && geometry.scale == 64. && arrangement.followPaused,
           "SC-366: dragging the time ruler sideways pans at its current zoom and pauses Follow");
     arrangement.mouseUp(pressAt(arrangement, elapsedSideways));
+    arrangement.followPaused = false;
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsed.translated(-1.f, 0.f)));
+    check(geometry.left == 5. && !arrangement.followPaused,
+          "SC-366: a small slip on release leaves the time ruler and Follow alone");
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseDrag(dragAt(arrangement, elapsed, elapsedSideways, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsed));
+    check(geometry.left == 5. && rulerSaved().timelineLeft == 5.,
+          "SC-366: releasing back at the start saves the original position below the lanes");
+    geometry.left = 5.;
+    arrangement.followPaused = false;
+    arrangement.mouseDown(pressAt(arrangement, elapsed, primary));
+    arrangement.mouseUp(dragAt(arrangement, elapsed, elapsedSideways));
+    check(geometry.left == 6. && rulerSaved().timelineLeft == 6. && geometry.scale == 64. && arrangement.followPaused,
+          "SC-366: a quick release below the lanes pans, pauses Follow and saves the position without zooming");
+
+    auto &overview = arrangement.overview;
+    const auto centre = canvas.getWidth() / 2.;
+    const auto centreBeat = geometry.left + centre / geometry.scale;
+    arrangement.followPaused = false;
+    overview.mouseDown(pressAt(overview, at, primary));
+    overview.mouseUp(dragAt(overview, at, at.translated(0.f, -1.f)));
+    check(geometry.scale == 64. && !arrangement.followPaused, "SC-501: a slight slip in the Overview stays a click");
+    overview.mouseDown(pressAt(overview, at, primary));
+    overview.mouseUp(dragAt(overview, at, at.translated(0.f, -8.f)));
+    check(geometry.scale > 64. && std::abs(geometry.left + centre / geometry.scale - centreBeat) < 1e-6 &&
+              std::abs(rulerSaved().pixelsPerQuarter - geometry.scale) < 1e-6 && arrangement.followPaused,
+          "SC-501: a quick Overview drag zooms about the centre and saves the view at release");
 }
 void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
     std::string error;
@@ -1407,9 +1480,13 @@ void arrangementScrollZoomPersistBudget(const std::filesystem::path &dir) {
         }
         overviewDragWrites = totalChanges() - mark;
         mark = totalChanges();
-        overview.mouseUp(dragAt(overview, overAt, pos));
+        const double releaseLeft = geometry.left + 12. * static_cast<double>(overview.span()) /
+                                                      textproj::kPPQ / std::max(1, overview.getWidth());
+        overview.mouseUp(dragAt(overview, overAt, pos.translated(12.f, 0.f)));
         overviewUpWrites = totalChanges() - mark;
         const auto afterOverview = document->views().load("arrangement-persist-budget");
+        check(std::abs(geometry.left - releaseLeft) < 1e-6 && std::abs(afterOverview.timelineLeft - releaseLeft) < 1e-6,
+              "SC-501: the Overview includes the final horizontal movement in its one saved position");
         check(std::abs(afterOverview.timelineLeft - geometry.left) < 1e-6 &&
                   std::abs(afterOverview.pixelsPerQuarter - geometry.scale) < 1e-6,
               "overview drag persists final position and zoom on release");
@@ -2466,6 +2543,27 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
               "Bass dragged to Drums' upper half: the line above Drums, and Bass first, one step; still selected");
         undo();
         check(order() == tree && !headers.drop(), "undo puts Bass back in Body; no line once the drag is over");
+        const auto quickTitle = at(14, 16);
+        headers.mouseDown(pressAt(headers, quickTitle));
+        headers.mouseUp(dragAt(headers, quickTitle, at(10, 6)));
+        root.frame();
+        check(order() == bassFirst && !headers.drop(), "SC-263: a quick title drag moves Bass before Drums");
+        if (order() != tree)
+            undo();
+        check(order() == tree, "SC-263: one Undo restores the quick header drop");
+        const auto stillTarget = at(10, 6);
+        headers.mouseDown(pressAt(headers, quickTitle));
+        headers.mouseDrag(dragAt(headers, quickTitle, stillTarget));
+        const auto previewDrop = headers.drop();
+        const int priorScroll = lanes.scrollY;
+        lanes.scrollY += 40;
+        headers.mouseUp(dragAt(headers, quickTitle, stillTarget));
+        lanes.scrollY = priorScroll;
+        root.frame();
+        check(previewDrop && previewDrop->to.before == 10 && order() == bassFirst,
+              "SC-263: scrolling the lanes under a stationary drop keeps the previewed target");
+        if (order() != tree)
+            undo();
         shown = drag(17, at(10, 30), {}, "adi-track-move");
         check(shown && shown->to.parent == 10 && shown->to.before == 11 && shown->depth == 1 && lineShown &&
                   order() == std::vector<std::pair<std::int64_t, std::uint32_t>>{{10, 0}, {17, 1}, {11, 1}, {12, 1}, {13, 0},
@@ -2532,6 +2630,25 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
               "SC-436: the following header, mixer row and lane move together before mouse-up");
         headers.mouseUp(dragAt(headers, from, from.translated(0, 20)));
         check(lanes.heightFor(12) == 60 && order() == tree, "a drag from the split line makes the track taller, and moves none");
+        const auto edgeAt = at(12, 58);
+        headers.mouseDown(pressAt(headers, edgeAt));
+        headers.mouseUp(dragAt(headers, edgeAt, edgeAt.translated(0, 1)));
+        check(lanes.heightFor(12) == 60, "SC-436: a slip on the split line leaves the track height alone");
+        headers.mouseDown(pressAt(headers, edgeAt));
+        headers.mouseUp(dragAt(headers, edgeAt, edgeAt.translated(0, 12)));
+        check(lanes.heightFor(12) == 72 && topOf(13) == nextY + 32 && order() == tree,
+              "SC-436: a quick drag on the track name resizes the lane through release");
+        const auto savedHeights = lanes.heights;
+        const int savedDefault = lanes.height;
+        const auto allEdge = at(12, 70);
+        const auto allTo = allEdge.translated(0.f, -12.f);
+        headers.mouseDown(pressAt(headers, allEdge));
+        headers.mouseDrag(dragAt(headers, allEdge, allTo, juce::ModifierKeys::altModifier));
+        headers.mouseUp(dragAt(headers, allEdge, allTo));
+        check(lanes.height == 60 && lanes.heights.empty(),
+              "SC-436: releasing Alt at a stationary split keeps the all-track height without an individual override");
+        lanes.height = savedDefault;
+        lanes.heights = savedHeights;
         lanes.resizeTrack(12, 40);
         root.frame();
         // The header is one piece, as Live's: the split line runs on under the track controls (the
@@ -2553,6 +2670,20 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
             controls->mouseUp(dragAt(*controls, foot, foot.translated(0, 24)));
             check(lanes.heightFor(12) == 64 && order() == tree,
                   "a drag from it makes the track taller, lanes and names with it");
+            const juce::Point<float> split{20.f, 62.f};
+            controls->mouseDown(pressAt(*controls, split));
+            controls->mouseDrag(dragAt(*controls, split, split.translated(0, 14)));
+            controls->mouseUp(dragAt(*controls, split, split));
+            check(lanes.heightFor(12) == 64 && controls->getHeight() == 64,
+                  "SC-436: releasing the mixer split at the start restores the lane and strip");
+            controls->mouseDown(pressAt(*controls, split));
+            const auto mixerTo = split.translated(0.f, 14.f);
+            controls->mouseDrag(dragAt(*controls, split, mixerTo));
+            controls->mouseUp(dragAt(*controls, split, mixerTo, juce::ModifierKeys::altModifier));
+            check(lanes.heightFor(12) == 78 && lanes.height == savedDefault,
+                  "SC-436: pressing Alt after the last mixer movement leaves the other lanes alone");
+            lanes.height = savedDefault;
+            lanes.heights = savedHeights;
         }
         lanes.resizeTrack(12, 40);
         root.frame();
@@ -2889,6 +3020,16 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     const auto stepsBefore = submitter.nextUndo()->txnId;
     const juce::Point<float> grab{static_cast<float>(lanes.x(bar3)) + 6.f, 10.f};
     const juce::Point<float> twoLater{grab.x + static_cast<float>(lanes.x(bar3 + 2 * q) - lanes.x(bar3)) + 7.f, 10.f};
+    scrub.mouseDown(pressAt(scrub, grab));
+    scrub.mouseDrag(dragAt(scrub, grab, twoLater));
+    scrub.mouseUp(dragAt(scrub, grab, grab));
+    root.frame();
+    check(meterOf(bar3) == "5/4" && submitter.nextUndo()->txnId == stepsBefore,
+          "SC-225: a time signature returned to its starting point adds no Undo step");
+    if (submitter.nextUndo()->txnId != stepsBefore) {
+        check(root.command(AppCommands::Undo), "restore the time signature before testing the move");
+        root.frame();
+    }
     scrub.mouseDown(pressAt(scrub, grab));
     root.frame();
     render("adi-meter-before-move.png");
@@ -5350,6 +5491,34 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             selection.toTrack = 0;
             selection.picked = {4};
             four->mouseDown(pressAt(*four, grab, left));
+            four->mouseUp(dragAt(*four, grab, drop));
+            root.frame();
+            check(laneOrder(root) == reordered, "SC-263: a quick mixer title drag moves both selected channels");
+            if (laneOrder(root) != beforeDrag) {
+                check(root.command(AppCommands::Undo), "SC-263: undo the quick mixer drop");
+                root.frame();
+            }
+            check(laneOrder(root) == beforeDrag, "SC-263: one Undo restores both channels after a quick drop");
+            selection.track = 3;
+            selection.toTrack = 0;
+            selection.picked = {4};
+            four->mouseDown(pressAt(*four, grab, left));
+            four->mouseDrag(dragAt(*four, grab, drop, left));
+            const auto previousHidden = root.arrangement.geometry.hidden;
+            root.arrangement.geometry.hidden = {2};
+            four->mouseUp(dragAt(*four, grab, drop));
+            root.arrangement.geometry.hidden = previousHidden;
+            root.frame();
+            check(laneOrder(root) == reordered,
+                  "SC-263: a change of visible columns under the pointer preserves the previewed mixer drop");
+            if (laneOrder(root) != beforeDrag) {
+                check(root.command(AppCommands::Undo), "SC-263: undo the stationary title drop");
+                root.frame();
+            }
+            selection.track = 3;
+            selection.toTrack = 0;
+            selection.picked = {4};
+            four->mouseDown(pressAt(*four, grab, left));
             four->mouseUp(pressAt(*four, grab));
             check(selection.track == 4 && selection.picked.empty(), "a title released in place selects only that channel");
             const auto beforeCancelled = root.committedGeneration();
@@ -6723,7 +6892,44 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         to=b;
         return document->swapDrumPads(track,rack,a,b);
     };
+#if JUCE_MAC
+    const int layerModifier = juce::ModifierKeys::commandModifier;
+#else
+    const int layerModifier = juce::ModifierKeys::altModifier;
+#endif
+    const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
     const auto target = kick->getLocalPoint(hat, centre(*hat));
+    kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
+    kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
+    advance(juce::KeyPress::upKey, 0);
+    kick->mouseUp(pressAt(*kick, target));
+    refresh();
+    check(from==36 && to==58 && hat->getName()=="Kick",
+          "SC-309: scrolling during a drag moves the original C1 kick to the visible A#2");
+    if (hat->getName()=="Kick") {
+        check(document->ops().undo().ok, "SC-309: undo the cross-bank move");
+        refresh();
+    }
+    advance(juce::KeyPress::downKey, 0);
+    check(kick->getName()=="Kick" && hat->getName()=="Hat", "SC-309: both original pads are intact");
+
+    auto *blank = child(*pads, "E1");
+    check(blank != nullptr, "SC-309: the empty pad above C1 is visible");
+    if (blank) {
+        from = -1;
+        const auto before = OpJournal(store).headSeq();
+        blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
+        advance(juce::KeyPress::downKey, layerModifier);
+        const auto dropAt = blank->getLocalPoint(hat, centre(*hat));
+        blank->mouseDrag(pressAt(*blank, dropAt, juce::ModifierKeys::leftButtonModifier));
+        blank->mouseUp(pressAt(*blank, dropAt));
+        const bool unchanged = OpJournal(store).headSeq()==before;
+        check(from==-1 && unchanged, "SC-309: scrolling a kick under an empty drag cannot pick it up");
+        if (!unchanged) check(document->ops().undo().ok, "SC-309: restore the original kick");
+        advance(juce::KeyPress::upKey, layerModifier);
+        refresh();
+    }
+    from = to = -1;
     kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
     kick->mouseUp(pressAt(*kick, target));
@@ -6748,13 +6954,8 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-309: a file drop delivers all samples in order starting at the pointed key");
     check(!stacked, "SC-309: an ordinary drop fills successive pads");
     {
-#if JUCE_MAC
-        const int modifier = juce::ModifierKeys::commandModifier;
-#else
-        const int modifier = juce::ModifierKeys::altModifier;
-#endif
         const juce::ScopedValueSetter<juce::ModifierKeys> held(juce::ModifierKeys::currentModifiers,
-                                                             juce::ModifierKeys(modifier));
+                                                             juce::ModifierKeys(layerModifier));
         auto *drop = dynamic_cast<juce::DragAndDropTarget *>(pads);
         const juce::DragAndDropTarget::SourceDetails details("adi-sample:hat.wav\nkick.wav", nullptr,
                                                              hat->getBounds().getCentre());
@@ -6786,10 +6987,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(muted()==0 && document->ops().undo().ok && muted()==2,
           "SC-295: unmute both chains in one undoable step");
     refresh();
-    const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
     check(advance(juce::KeyPress::upKey,0) && child(*pads, "E2")==kick &&
-              advance(juce::KeyPress::downKey,juce::ModifierKeys::altModifier) && child(*pads, "C2")==kick,
-          "SC-309: the overview moves sixteen keys with an arrow or a row with Alt");
+              advance(juce::KeyPress::downKey,layerModifier) && child(*pads, "C2")==kick,
+          "SC-309: the overview moves sixteen keys with an arrow or a row with the platform modifier");
     for (int i = 0; i < 10; ++i) advance(juce::KeyPress::upKey,0);
     check(child(*pads, "G8")==last, "SC-309: the last page ends at key 127");
     for (int i = 0; i < 10; ++i) advance(juce::KeyPress::downKey,0);
@@ -6798,6 +6998,9 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     pads->mouseDown(pressAt(*pads, {8.f, bottom*.95f}));
     pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
     check(child(*pads, "E-1")==kick, "SC-309: dragging the overview moves a bank of sixteen");
+    pads->mouseDrag(pressAt(*pads, {8.f, bottom*.92f}, juce::ModifierKeys::leftButtonModifier|layerModifier));
+    check(child(*pads, "E-2")==kick, "SC-309: a modified overview drag moves just one row");
+    pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
     root.stopMidiPreview = {};
     root.previewMidiNote = {};
 
@@ -6831,7 +7034,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
                              "AND receive_note=36 AND play_note=60 AND choke_group=16").getInt()==1;
     };
     advance(juce::KeyPress::upKey,0);
-    advance(juce::KeyPress::upKey,juce::ModifierKeys::altModifier);
+    advance(juce::KeyPress::upKey,layerModifier);
     check(mapped() && kick->getName()=="Kick", "SC-295: the chain plays middle C from C1 in choke group 16");
     receive()->setSelectedId(129, juce::sendNotificationSync);
     refresh();
@@ -6948,11 +7151,6 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         combine = layerPads && track==2 && rack==71 && a==36 && b==42;
         return true;
     };
-#if JUCE_MAC
-    const int layerModifier = juce::ModifierKeys::commandModifier;
-#else
-    const int layerModifier = juce::ModifierKeys::altModifier;
-#endif
     const auto end = kick->getLocalPoint(hat,centre(*hat));
     kick->mouseDown(pressAt(*kick,centre(*kick),juce::ModifierKeys::leftButtonModifier|layerModifier));
     kick->mouseDrag(pressAt(*kick,end,juce::ModifierKeys::leftButtonModifier|layerModifier));
@@ -7561,6 +7759,251 @@ void rackAutoSelectPlainSong(AppCommands &commands, const std::filesystem::path 
     document = written ? ProjectDocument::open(mainPath, false, {}, error) : nullptr;
     check(document && document->views().rackAutoSelect().enabled(78, false) && shown(*document, false) == true,
           "SC-305: a song main saved with Auto Select on opens with it on");
+}
+
+// SC-305 / DF-W89: Duplicate, Copy/Cut+Paste, Clip-drop, and empty-rack Device Duplicate
+// straight after an Auto Select switch carry the live switch on screen without needing an
+// intervening song edit, while Copy alone leaves the song untouched.
+void rackAutoSelectCopiedBeforeEdit(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    const auto rackOn = [](Store &store, std::int64_t track) -> std::int64_t {
+        SQLite::Statement q(store.db(),
+                            "SELECT coalesce(max(d.id),0) FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                            "WHERE c.track_id=? AND d.is_rack=1");
+        q.bind(1, track);
+        return q.executeStep() ? q.getColumn(0).getInt64() : 0;
+    };
+    const auto savedSwitch = [](Store &store, std::int64_t device) -> std::optional<bool> {
+        SQLite::Statement q(store.db(), "SELECT enabled FROM rack_auto_select WHERE device_id=?");
+        q.bind(1, device);
+        if (!q.executeStep())
+            return std::nullopt;
+        return q.getColumn(0).getInt() != 0;
+    };
+    const auto selectHeader = [](AdiRootComponent &root, std::int64_t track) {
+        root.frame();
+        auto &headers = root.arrangement.headers;
+        const juce::Point<float> at{42.f, static_cast<float>(laneTop(root, track) + 9)};
+        headers.mouseDown(pressAt(headers, at, juce::ModifierKeys::leftButtonModifier));
+        headers.mouseUp(pressAt(headers, at));
+    };
+
+    // 1. Staged 1.50 song (rack_auto_select table present).
+    {
+        auto document = ProjectDocument::open(dir / "rack-auto-copy-150.adi", true, {}, error);
+        check(document != nullptr, "SC-305/DF-W89: open staged 1.50 song for copy-before-edit checks");
+        if (!document)
+            return;
+        test::installRackAutoSelect(document->store());
+        std::vector<OpRequest> setup(6);
+        setup[0].opType = "chain.create";
+        setup[0].payload = {{"id", 90}, {"track", 2}, {"ord", 0}, {"name", "Devices"}};
+        setup[1].opType = "device.insert";
+        setup[1].payload = {{"id", 91}, {"chain", 90}, {"ord", 0}, {"name", "Audio Rack"}, {"latency", 0},
+                            {"rack", true}, {"rackKind", "audio_effect"}};
+        setup[2].opType = "chain.create";
+        setup[2].payload = {{"id", 92}, {"track", 3}, {"ord", 0}, {"name", "Devices"}};
+        setup[3].opType = "device.insert";
+        setup[3].payload = {{"id", 93}, {"chain", 92}, {"ord", 0}, {"name", "Drums"}, {"latency", 0},
+                            {"rack", true}, {"rackKind", "drum"}};
+        setup[4].opType = "clip.create";
+        setup[4].payload = {{"id", 94}, {"track", 3}, {"kind", "audio"}, {"pos", 0}, {"length", textproj::kWhole}};
+        setup[5].opType = "track.create";
+        setup[5].payload = {{"id", 40}, {"kind", "midi"}, {"name", "Empty Rack Track"}};
+        check(document->ops().submit(std::move(setup)).ok && document->synchronise(),
+              "SC-305/DF-W89: set up Audio Effect Rack, Drum Rack, clip and extra track");
+        std::vector<OpRequest> emptyRack(2);
+        emptyRack[0].opType = "chain.create";
+        emptyRack[0].payload = {{"id", 95}, {"track", 40}, {"ord", 0}, {"name", "Devices"}};
+        emptyRack[1].opType = "device.insert";
+        emptyRack[1].payload = {{"id", 96}, {"chain", 95}, {"ord", 0}, {"name", "Empty Rack"}, {"latency", 0},
+                                {"rack", true}, {"rackKind", "audio_effect"}};
+        check(document->ops().submit(std::move(emptyRack)).ok && document->synchronise(),
+              "SC-305/DF-W89: insert empty Audio Effect Rack");
+
+        AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                              document->sessionState(), "rack-auto-copy-150");
+        UiPeerRoot peer;
+        peer.setSize(1440, 900);
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        root.setSize(1440, 900);
+        root.afterEdit = [&] { document->synchronise(); };
+        commands.clipClipboard().held = std::monostate{};
+
+        // 1A. Track Duplicate straight after toggling Audio Effect Rack ON (no intervening edit).
+        document->views().rackAutoSelect().set(91, true);
+        check(!savedSwitch(document->store(), 91).has_value(),
+              "SC-305/DF-W89: toggling Auto Select alone does not write rack_auto_select before Duplicate");
+        selectHeader(root, 2);
+        const bool dupAudio = root.command(AppCommands::Duplicate);
+        const auto dupAudioTrack = root.arrangement.geometry.selection.track;
+        const auto dupAudioRack = rackOn(document->store(), dupAudioTrack);
+        check(dupAudio && dupAudioTrack != 2 && dupAudioRack != 0 && dupAudioRack != 91 &&
+                  savedSwitch(document->store(), dupAudioRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupAudioRack, false),
+              "SC-305/DF-W89: Duplicate straight after turning Auto Select on copies the live switch");
+        check(root.command(AppCommands::Undo) && !savedSwitch(document->store(), dupAudioRack).has_value() &&
+                  root.command(AppCommands::Redo) && savedSwitch(document->store(), dupAudioRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupAudioRack, false),
+              "SC-305/DF-W89: Undo and Redo of Duplicate keep the copied rack's Auto Select");
+
+        // 1B. Track Duplicate straight after toggling Drum Rack OFF (default ON in 1.50).
+        document->views().rackAutoSelect().set(93, false);
+        check(!savedSwitch(document->store(), 93).has_value(),
+              "SC-305/DF-W89: toggling Drum Rack Auto Select off does not write before Duplicate");
+        selectHeader(root, 3);
+        const bool dupDrum = root.command(AppCommands::Duplicate);
+        const auto dupDrumTrack = root.arrangement.geometry.selection.track;
+        const auto dupDrumRack = rackOn(document->store(), dupDrumTrack);
+        check(dupDrum && dupDrumTrack != 3 && dupDrumRack != 0 && dupDrumRack != 93 &&
+                  savedSwitch(document->store(), dupDrumRack) == false &&
+                  !document->views().rackAutoSelect().enabled(dupDrumRack, true),
+              "SC-305/DF-W89: Duplicate straight after turning Drum Rack Auto Select off copies off");
+
+        // 1C. Track Copy straight after toggling OFF does not dirty the song, and Paste carries OFF
+        // even if the source rack is switched back ON before Paste.
+        document->views().rackAutoSelect().set(91, false);
+        const auto headBeforeCopy = History(document->store()).head();
+        selectHeader(root, 2);
+        const bool copiedTrack = root.command(AppCommands::Copy);
+        check(copiedTrack && History(document->store()).head() == headBeforeCopy &&
+                  savedSwitch(document->store(), 91) == true,
+              "SC-305/DF-W89: Track Copy after toggling Auto Select does not write to the song");
+        document->views().rackAutoSelect().set(91, true);
+        const bool pastedTrack = root.command(AppCommands::Paste);
+        const auto pastedId = root.arrangement.geometry.selection.track;
+        const auto pastedRack = rackOn(document->store(), pastedId);
+        check(pastedTrack && pastedId != 2 && pastedRack != 0 && pastedRack != 91 &&
+                  savedSwitch(document->store(), pastedRack) == false &&
+                  !document->views().rackAutoSelect().enabled(pastedRack, false) &&
+                  savedSwitch(document->store(), 91) == true,
+              "SC-305/DF-W89: Track Paste carries the switch held at Copy time");
+
+        // 1D. Track Cut + Paste straight after toggling OFF carries OFF.
+        document->views().rackAutoSelect().set(91, false);
+        selectHeader(root, 2);
+        const bool cutTrack = root.command(AppCommands::Cut);
+        const bool restoredTrack = cutTrack && root.command(AppCommands::Paste);
+        const auto restoredId = root.arrangement.geometry.selection.track;
+        const auto restoredRack = rackOn(document->store(), restoredId);
+        check(restoredTrack && restoredRack != 0 && restoredRack != 91 &&
+                  savedSwitch(document->store(), restoredRack) == false &&
+                  !document->views().rackAutoSelect().enabled(restoredRack, false),
+              "SC-305/DF-W89: Track Cut and Paste straight after toggling carries the live switch");
+
+        // 1E. Clip-drop onto a new track straight after toggling Drum Rack back ON.
+        document->views().rackAutoSelect().set(93, true);
+        check(savedSwitch(document->store(), 93) == false,
+              "SC-305/DF-W89: Drum Rack row still holds the old switch before clip-drop");
+        const bool dropped = root.dropClipOnNewTrack(3, 94, 0, true);
+        const auto dropTrack = root.arrangement.geometry.selection.track;
+        const auto dropRack = rackOn(document->store(), dropTrack);
+        check(dropped && dropTrack != 3 && dropRack != 0 && dropRack != 93 &&
+                  savedSwitch(document->store(), dropRack) == true &&
+                  document->views().rackAutoSelect().enabled(dropRack, true),
+              "SC-305/DF-W89: clip-drop track clone straight after toggling carries the live switch");
+
+        // 1F. Empty rack Device Duplicate straight after toggling ON.
+        document->views().rackAutoSelect().set(96, true);
+        check(!savedSwitch(document->store(), 96).has_value(),
+              "SC-305/DF-W89: empty rack has no saved row before device copy");
+        DeviceCopy devCopy;
+        const bool devCopied = document->copyDevice(96, devCopy);
+        check(devCopied && !savedSwitch(document->store(), 96).has_value(),
+              "SC-305/DF-W89: empty rack Device Copy does not write to the song");
+        document->views().rackAutoSelect().set(96, false);
+        const bool devPasted = devCopied &&
+                               document->pasteDevices(std::span(&devCopy, 1), 40, std::nullopt,
+                                                      ProjectDocument::DevicePaste::Duplicate);
+        const auto dupEmptyRack = rackOn(document->store(), 40);
+        check(devPasted && dupEmptyRack != 0 && dupEmptyRack != 96 && savedSwitch(document->store(), 96) == false &&
+                  savedSwitch(document->store(), dupEmptyRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupEmptyRack, false),
+              "SC-305/DF-W89: empty rack Device Duplicate straight after toggling carries the live switch");
+        check(document->ops().undo().ok && document->synchronise() &&
+                  !savedSwitch(document->store(), dupEmptyRack).has_value() &&
+                  document->ops().redo().ok && document->synchronise() &&
+                  savedSwitch(document->store(), dupEmptyRack) == true &&
+                  document->views().rackAutoSelect().enabled(dupEmptyRack, false),
+              "SC-305/DF-W89: Undo and Redo of empty rack Duplicate keep its Auto Select");
+
+        commands.detach(root);
+        document->release();
+    }
+
+    // 2. Plain song (no rack_auto_select table; switches live in window state).
+    {
+        const auto plainPath = dir / "rack-auto-copy-plain.adi";
+        auto document = ProjectDocument::open(plainPath, true, {}, error);
+        check(document != nullptr, "SC-305/DF-W89: open plain song for copy-before-edit checks");
+        if (!document)
+            return;
+        document->store().db().exec(
+            "INSERT INTO device_chains(id,track_id) VALUES(77,2),(82,3);"
+            "INSERT INTO devices(id,chain_id,name,is_rack,rack_kind) VALUES(78,77,'Layers',1,'instrument'),"
+            "(83,82,'Empty Rack',1,'audio_effect');"
+            "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(79,78,0,'Low');");
+        OpRequest clip;
+        clip.opType = "clip.create";
+        clip.payload = {{"id", 84}, {"track", 2}, {"kind", "midi"}, {"pos", 0}, {"length", textproj::kWhole}};
+        check(document->ops().submit(std::move(clip)).ok &&
+                  document->synchronise() && !document->store().db().tableExists("rack_auto_select"),
+              "SC-305/DF-W89: set up plain song with nested rack, empty rack and clip");
+
+        auto window = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+                                                        commands, document->views(), document->sessionState(), "main");
+        auto &root = *window;
+        UiPeerRoot peer;
+        peer.setSize(1440, 900);
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        root.setSize(1440, 900);
+        root.afterEdit = [&] { document->synchronise(); };
+        commands.clipClipboard().held = std::monostate{};
+
+        // 2A. Plain Track Duplicate carries Auto Select ON and keeps it through reopen.
+        document->views().rackAutoSelect().set(78, true);
+        selectHeader(root, 2);
+        const bool plainDup = root.command(AppCommands::Duplicate);
+        const auto plainDupTrack = root.arrangement.geometry.selection.track;
+        const auto plainDupRack = rackOn(document->store(), plainDupTrack);
+        check(plainDup && plainDupTrack != 2 && plainDupRack != 0 && plainDupRack != 78 &&
+                  document->views().rackAutoSelect().enabled(plainDupRack, false),
+              "SC-305/DF-W89: plain Track Duplicate carries Auto Select on");
+
+        // 2B. Plain Clip-drop track clone carries Auto Select ON.
+        const bool plainDrop = root.dropClipOnNewTrack(2, 84, 0, true);
+        const auto plainDropTrack = root.arrangement.geometry.selection.track;
+        const auto plainDropRack = rackOn(document->store(), plainDropTrack);
+        check(plainDrop && plainDropTrack != 2 && plainDropRack != 0 && plainDropRack != 78 &&
+                  document->views().rackAutoSelect().enabled(plainDropRack, false),
+              "SC-305/DF-W89: plain clip-drop track clone carries Auto Select on");
+
+        // 2C. Plain empty rack Device Duplicate carries Auto Select ON.
+        document->views().rackAutoSelect().set(83, true);
+        DeviceCopy plainCopy;
+        const bool plainDevDup = document->copyDevice(83, plainCopy) &&
+                                 document->pasteDevices(std::span(&plainCopy, 1), 3, std::nullopt,
+                                                        ProjectDocument::DevicePaste::Duplicate);
+        const auto plainDupEmpty = rackOn(document->store(), 3);
+        check(plainDevDup && plainDupEmpty != 0 && plainDupEmpty != 83 &&
+                  document->views().rackAutoSelect().enabled(plainDupEmpty, false),
+              "SC-305/DF-W89: plain empty rack Device Duplicate carries Auto Select on");
+
+        commands.detach(root);
+        window.reset();
+        check(document->views().save("main", WindowState{}, error), "SC-305/DF-W89: save plain window switches");
+        document->flushDailyHistory();
+        document.reset();
+        document = ProjectDocument::open(plainPath, false, {}, error);
+        check(document && document->views().rackAutoSelect().enabled(plainDupRack, false) &&
+                  document->views().rackAutoSelect().enabled(plainDropRack, false) &&
+                  document->views().rackAutoSelect().enabled(plainDupEmpty, false),
+              "SC-305/DF-W89: plain copied racks keep Auto Select on after reopen");
+    }
 }
 
 void foldedDeviceGestures(AppCommands &commands, const std::filesystem::path &dir) {
@@ -8411,30 +8854,48 @@ void browserEdgeResize(AppCommands &commands, const std::filesystem::path &dir) 
         edge.mouseDown(pressAt(edge, start, down));
         edge.mouseDrag(dragAt(edge, start, start.translated(static_cast<float>(offset), 0), down));
     };
-    const auto release = [&] { edge.mouseUp(pressAt(edge, edge.getLocalBounds().getCentre().toFloat())); };
+    const auto release = [&](int offset) {
+        const auto start = edge.getLocalBounds().getCentre().toFloat();
+        edge.mouseUp(dragAt(edge, start, start.translated(static_cast<float>(offset), 0.f)));
+    };
     const auto startWidth = width();
     const auto mixerWidth = root.state().panels.find(Panel::Mixer)->width;
     check(edge.isVisible() && edge.getBounds().getCentreX() == root.browserArea().getRight() &&
               root.getComponentAt(edge.getBounds().getCentre()) == &edge,
           "the Browser's arrangement-facing edge receives the drag on the left");
+    const auto centre = edge.getLocalBounds().getCentre().toFloat();
+    const auto press = pressAt(edge, centre, juce::ModifierKeys::leftButtonModifier);
+    edge.mouseDown(press);
+    edge.mouseUp(press.withNewPosition(centre.translated(24.f, 0.f)));
+    check(width() == startWidth + 24 && savedWidth() == width(),
+          "SC-108: the left Browser saves a quick resize with no intermediate drag");
+    edge.mouseDown(press);
+    edge.mouseUp(press.withNewPosition(centre.translated(-24.f, 0.f)));
+    check(width() == startWidth && savedWidth() == startWidth, "SC-108: the opposite movement restores the width");
     drag(64);
     check(width() == startWidth + 64 && root.browserArea().getWidth() == width() - look::gap &&
               savedWidth() == startWidth,
           "dragging the Browser's edge updates the layout while saving waits for release");
-    release();
+    release(64);
     check(savedWidth() == startWidth + 64 && root.command(AppCommands::SwapPanels) &&
               width() == startWidth + 64 && edge.getBounds().getCentreX() == root.browserArea().getX(),
           "the saved Browser width follows it to the right, along with its inner edge");
-    drag(-32);
-    release();
-    check(width() == startWidth + 96 && savedWidth() == width(), "on the right an inward drag widens the Browser");
+    drag(-16);
+    release(-32);
+    check(width() == startWidth + 96 && savedWidth() == width(),
+          "SC-108: on the right the released width wins over the last preview");
+    const auto beforeReturn = width();
+    drag(24);
+    check(width() == beforeReturn - 24 && savedWidth() == beforeReturn, "SC-108: preview leaves saved width alone");
+    release(0);
+    check(width() == beforeReturn && savedWidth() == beforeReturn, "SC-108: releasing back at the press cancels the resize");
     drag(-2000);
-    release();
+    release(-2000);
     check(root.arrangement.getWidth() >= root.state().panels.arrangementMinWidth() &&
               root.state().panels.find(Panel::Mixer)->width == mixerWidth,
           "widening the Browser preserves the other side panel and room for the Arrangement");
     drag(2000);
-    release();
+    release(2000);
     check(width() == root.state().panels.find(Panel::Browser)->minWidth && savedWidth() == width(),
           "the Browser stops at its minimum width");
     check(root.command(AppCommands::ToggleBrowser) && !edge.isVisible() &&
@@ -10796,6 +11257,61 @@ void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     root.frame();
     checkSpan(start, "Undo restores the clip start and sample offset");
 
+    // The last movement may arrive with the release, with or without a preview.
+    const juce::Point<float> edgePress{x(start) + 1.f, y};
+    const auto downEvent = pressAt(canvas, edgePress, juce::ModifierKeys::leftButtonModifier);
+    canvas.mouseDown(downEvent);
+    canvas.mouseUp(downEvent.withNewPosition(edgePress.translated(2.f, 0.f)));
+    root.frame();
+    checkSpan(start, "SC-30: a small slip at the left edge leaves the audio in place");
+    for (const bool preview : {true, false}) {
+        canvas.mouseDown(downEvent);
+        if (preview) {
+            canvas.mouseDrag(dragAt(canvas, edgePress, {x(start + beat), y}, downEvent.mods));
+            check(canvas.resizedLength() == end - start - beat, "SC-30: preview a one-beat trim");
+        }
+        const auto target = start + 2 * beat;
+        canvas.mouseUp(downEvent.withNewPosition(juce::Point<float>{x(target), y}));
+        root.frame();
+        checkSpan(target, preview ? "SC-30: the released edge sets the offset beyond the last preview"
+                                  : "SC-30: a quick release trims the start without a preview");
+        check(geo.selection.start == target && geo.selection.end == end, "SC-30: selection follows the released edge");
+        if (audioClip() && audioClip()->posTicks != start) {
+            check(root.command(AppCommands::Undo), "SC-30: Undo the trim");
+            root.frame();
+        }
+        checkSpan(start, "SC-30: one Undo restores the original offset and both edges");
+    }
+    // A still release keeps the edge that was shown, whatever changed around the pointer.
+#if JUCE_MAC
+    constexpr auto bypassGrid = juce::ModifierKeys::commandModifier;
+#else
+    constexpr auto bypassGrid = juce::ModifierKeys::altModifier;
+#endif
+    for (const bool alt : {true, false}) {
+        const juce::Point<float> target{x(start + beat) + (alt ? 7.f : 0.f), y};
+        const auto held = alt ? downEvent.mods.withFlags(bypassGrid) : downEvent.mods;
+        const auto left = geo.left;
+        canvas.mouseDown(downEvent);
+        canvas.mouseDrag(dragAt(canvas, edgePress, target, held));
+        const auto shown = end - canvas.resizedLength();
+        check(alt ? shown > start + beat && shown < start + beat + step : shown == start + beat,
+              "SC-30: Alt previews the edge between grid lines");
+        if (!alt)
+            geo.left += 1.; // as Follow does under a held edge
+        canvas.mouseUp(dragAt(canvas, edgePress, target, downEvent.mods));
+        geo.left = left;
+        root.frame();
+        const auto *clip = audioClip();
+        check(clip && clip->posTicks == shown && clip->posTicks + clip->lengthTicks == end,
+              alt ? "SC-30: letting go of Alt before a still release keeps the shown edge"
+                  : "SC-30: a view that moved under a still pointer keeps the shown edge");
+        if (clip && clip->posTicks != start)
+            check(root.command(AppCommands::Undo), "SC-30: Undo the still release");
+        root.frame();
+        checkSpan(start, "SC-30: the clip is whole again");
+    }
+
     // Keep the stretch destinations inside the canvas, away from drag autoscroll.
     geo.scale = 60.;
     geo.left = 0.;
@@ -11312,7 +11828,9 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         tile.setCardPresentation(true, SampleTile::CardPlayback{});
         using Kind = engine::ParamEventKind;
         std::vector<Kind> events;
-        tile.cardTrimGesture = [&](const std::string &, Kind kind, double) {
+        double lastTrim = -1.;
+        tile.cardTrimGesture = [&](const std::string &, Kind kind, double value) {
+            if (kind == Kind::Value) lastTrim = value;
             events.push_back(kind);
             return true;
         };
@@ -11334,6 +11852,19 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         tile.mouseUp(dragAt(tile, handle, slipped));
         check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::Value, Kind::End},
               "a sample trim drag begins at four pixels, tracks the return and ends once");
+        events.clear();
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseUp(dragAt(tile, handle, moved));
+        check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::End} &&
+                  lastTrim == 4. / (bounds.getWidth() - 1),
+              "SC-291: a quick trim drag reaches the released position in one gesture");
+        events.clear();
+        tile.mouseDown(pressAt(tile, handle, left));
+        tile.mouseDrag(dragAt(tile, handle, moved, left));
+        tile.mouseUp(dragAt(tile, handle, slipped));
+        check(events == std::vector<Kind>{Kind::Begin, Kind::Value, Kind::Value, Kind::End} &&
+                  lastTrim == 1. / (bounds.getWidth() - 1),
+              "SC-291: the final trim movement back inside the threshold precedes End");
         panels[0]->resized();
     }
     const auto undone = [&] {
@@ -11659,6 +12190,31 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
         }
         return kept;
     };
+    const auto menuActive = [&](AppCommands::Id id) {
+        commands.activate(root);
+        juce::ApplicationCommandInfo info(id);
+        commands.getCommandInfo(id, info);
+        return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+    };
+    const auto menuDelete = [&] {
+        const auto head = OpJournal(document->store()).headSeq();
+        root.command(AppCommands::DeleteTrack);
+        root.frame();
+        const bool kept = songKept() && OpJournal(document->store()).headSeq() == head;
+        if (!kept) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        return kept;
+    };
+    const auto clickMenuBar = [&] {
+        juce::MenuBarComponent menuBar(nullptr);
+        peer.addAndMakeVisible(menuBar);
+        menuBar.setBounds(0, 0, 200, 24);
+        clickThroughPeer(peer, menuBar, {20, 12});
+        peer.removeChildComponent(&menuBar);
+        root.frame();
+    };
     // The track title is clicked, then a Place in the Browser's left list.
     const juce::Point<float> header{42.f, static_cast<float>(laneTop(root, 2) + 9)};
     arrangement.headers.mouseDown(pressAt(arrangement.headers, header, juce::ModifierKeys::leftButtonModifier));
@@ -11675,11 +12231,17 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(sel.track == 2 && sel.clip == 0 && clickPlace(), "SC-681: track 2 is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected track");
+    clickMenuBar();
+    check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected track");
     arrangement.selectClip(2, 50);
     root.frame();
     check(sel.clip == 50 && clickPlace(), "SC-681: the clip is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected clip");
+    clickMenuBar();
+    check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected clip");
     // The results list with no row chosen passes its keys to the Browser. A click below its rows
     // gives it the keyboard.
     browser.list.deselectAllRows();
@@ -11688,6 +12250,14 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(browser.list.getNumSelectedRows() == 0 && browser.list.hasKeyboardFocus(true) &&
               press(juce::KeyPress::deleteKey),
           "SC-681: Delete in the Browser's results list leaves the selected clip");
+    clickMenuBar();
+    check(browser.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's results list is disabled and leaves the selected clip");
+    clickThroughPeer(peer, browser.search, browser.search.getLocalBounds().getCentre());
+    root.frame();
+    clickMenuBar();
+    check(browser.search.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+          "SC-681: Edit > Delete from the menu in the Browser's search box is disabled and leaves the selected clip");
     // The Undo History, opened as the window opens it, with one of its tabs clicked: Delete and
     // Backspace delete neither the selected track nor the selected clip behind it.
     root.showUndoHistory();
@@ -11712,8 +12282,21 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
                 check(press(code), ("SC-681: Delete or Backspace with " + what + " leaves the selected " +
                                     (clip ? "clip" : "track")).c_str());
+            clickMenuBar();
+            check(tab->hasKeyboardFocus(false) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
+                  ("SC-681: Edit > Delete from the menu with " + what + " is disabled and leaves the selected " +
+                   (clip ? "clip" : "track")).c_str());
         }
     }
+    // The Undo History's list focused: Edit > Delete from the menu stays disabled while Undo stays active.
+    clickThroughPeer(peer, history.list, {history.list.getWidth() / 2, 10});
+    root.frame();
+    clickMenuBar();
+    check(history.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete() &&
+              menuActive(AppCommands::Undo),
+          "SC-681: Edit > Delete from the menu in the Undo History list is disabled while Undo stays active");
+    clickThroughPeer(peer, history.stepsTab, history.stepsTab.getLocalBounds().getCentre());
+    root.frame();
     // The panel keeps the Undo and Redo keys for the song.
     {
         auto *mappings = commands.manager.getKeyMappings();
@@ -11732,6 +12315,19 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     }
     history.setVisible(false);
     root.frame();
+    // Returning focus to the Arrangement restores Edit > Delete from the menu.
+    arrangement.selectClip(2, 50);
+    arrangement.canvas.grabKeyboardFocus();
+    root.frame();
+    check(menuActive(AppCommands::DeleteTrack),
+          "SC-681: Edit > Delete from the menu is active again once the Arrangement has focus");
+    root.command(AppCommands::DeleteTrack);
+    root.frame();
+    check(trackOf(2) && trackOf(2)->clips.empty(),
+          "SC-681: Edit > Delete from the menu deletes the selected clip once the Arrangement has focus");
+    root.command(AppCommands::Undo);
+    root.frame();
+    check(songKept(), "SC-681: Undo restores the clip after Arrangement Edit > Delete");
     // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
     // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
@@ -18345,6 +18941,77 @@ void browserTunings(AppCommands &commands, const std::filesystem::path &dir) {
               db.execAndGet("SELECT count(*) FROM key_map_degrees WHERE key_map_id=20").getInt() == 4 &&
               db.execAndGet("SELECT count(*) FROM key_map_tunings WHERE key_map_id=21").getInt() == 0,
           "SC-241: load on the active key only, preserving its root, compatibility mask and later changes");
+
+    UiPeerRoot peer;
+    peer.setSize(1440, 900);
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    root.frame();
+    const auto tunedHead = History(document->store()).head();
+    const auto removeKey = juce::KeyPress(juce::KeyPress::deleteKey);
+    list.grabKeyboardFocus();
+    peer.getPeer()->handleKeyPress(removeKey);
+    root.frame();
+    check(History(document->store()).head() == tunedHead && degrees() == 9 && section(),
+          "SC-241: Delete in the results list leaves the loaded tuning and song alone");
+    if (auto *active = section()) {
+        clickThroughPeer(peer, *active, active->getLocalBounds().getCentre());
+        check(active->hasKeyboardFocus(false), "SC-241: click the loaded tuning to select it for removal");
+        peer.getPeer()->handleKeyPress(removeKey);
+        root.frame();
+        root.refreshMidiControls();
+        const bool removed = !section() && degrees() == 5 &&
+            db.execAndGet("SELECT count(*) FROM key_map_tunings WHERE key_map_id=20").getInt() == 0;
+        check(removed && db.execAndGet("SELECT count(*) FROM key_map WHERE id=20 AND pos_ticks=960 AND root=5 "
+                                       "AND scale_id='major' AND scale_mask=2741").getInt() == 1 &&
+                  db.execAndGet("SELECT count(*) FROM key_map WHERE id=21 AND pos_ticks=2880").getInt() == 1 &&
+                  db.execAndGet("SELECT count(*) FROM clips WHERE id=50 AND track_id=40").getInt() == 1 &&
+                  std::filesystem::is_regular_file(four),
+              "SC-241: Delete restores standard tuning on this key only and keeps the clip and source file");
+        if (removed) {
+            check(root.command(AppCommands::Undo) && History(document->store()).head() == tunedHead && degrees() == 9,
+                  "SC-241: one Undo restores the tuning and its degrees");
+            root.frame();
+            root.refreshMidiControls();
+            check(section() && section()->getText().contains("Four"), "SC-241: Undo restores the loaded tuning section");
+            if (auto *restored = section()) {
+                const auto deleteActive = [&] {
+                    commands.activate(root);
+                    juce::ApplicationCommandInfo info(AppCommands::DeleteTrack);
+                    commands.getCommandInfo(AppCommands::DeleteTrack, info);
+                    return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+                };
+                const auto at = insert;
+                root.arrangement.selectClip(40, 50);
+                insert = at;
+                root.frame();
+                root.refreshMidiControls();
+                clickThroughPeer(peer, *restored, restored->getLocalBounds().getCentre());
+                check(root.arrangement.geometry.selection.clip == 50 && restored->hasKeyboardFocus(false) && deleteActive() &&
+                          root.command(AppCommands::DeleteTrack) && degrees() == 5 &&
+                          db.execAndGet("SELECT count(*) FROM clips WHERE id=50 AND track_id=40").getInt() == 1 &&
+                          document->ops().nextUndo()->label == "Remove Tuning",
+                      "SC-241: Edit > Delete removes the chosen tuning, as the key does, and keeps the selected clip");
+                root.frame();
+                root.refreshMidiControls();
+                check(!deleteActive(), "SC-241: Edit > Delete is disabled once the tuning is gone");
+                if (degrees() == 5)
+                    root.command(AppCommands::Undo);
+                root.frame();
+                root.refreshMidiControls();
+                check(History(document->store()).head() == tunedHead && degrees() == 9 && section(),
+                      "SC-241: one Undo takes back Edit > Delete on the tuning");
+                clickThroughPeer(peer, *restored, restored->getLocalBounds().getCentre());
+                insert = 0;
+                root.frame();
+                root.refreshMidiControls();
+                peer.getPeer()->handleKeyPress(removeKey);
+                check(!restored->hasKeyboardFocus(false) && degrees() == 9 && History(document->store()).head() == tunedHead,
+                      "SC-241: changing the active key clears the selection before another Delete");
+            }
+        }
+    }
     insert = 0;
     root.frame();
     root.refreshMidiControls();
@@ -19040,6 +19707,20 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
     // Its top edge: dragged up it grows, the arrangement giving way; dragged to the foot it closes.
     auto &resizer = root.clipResizer;
     const int before = root.clipArea().getHeight();
+    const juce::Point<float> gripAt{100.f, 3.f};
+    resizer.mouseDown(pressAt(resizer, gripAt, juce::ModifierKeys::leftButtonModifier));
+    resizer.mouseDrag(dragAt(resizer, gripAt, gripAt.translated(0.f, -28.f)));
+    resizer.mouseUp(dragAt(resizer, gripAt, gripAt));
+    check(root.clipArea().getHeight() == before && ViewStateStore(*store).load("clip-view").clipViewHeight == before,
+          "SC-643: a Clip View edge returned to its start saves the original height");
+    const auto stationaryGrip = gripAt.translated(0.f, -28.f);
+    resizer.mouseDown(pressAt(resizer, gripAt, juce::ModifierKeys::leftButtonModifier));
+    resizer.mouseDrag(dragAt(resizer, gripAt, stationaryGrip));
+    root.resizeClipView(before + 10);
+    resizer.mouseUp(dragAt(resizer, gripAt, stationaryGrip));
+    check(root.clipArea().getHeight() == before + 10 && ViewStateStore(*store).load("clip-view").clipViewHeight == before + 10,
+          "SC-643: a stationary Clip View release saves the height shown after the layout changed");
+    root.resizeClipView(before);
     resizer.mouseDown(pressAt(resizer, {100.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
     resizer.mouseDrag(dragAt(resizer, {100.f, 3.f}, {100.f, -57.f}));
     resizer.mouseUp(pressAt(resizer, {100.f, -57.f}));
@@ -19072,6 +19753,19 @@ void clipView(AppCommands &commands, const std::filesystem::path &dir, bool writ
         root.dockResizer.mouseUp(pressAt(root.dockResizer, {100.f, 2.f}));
         check(root.state().docked && root.state().deviceHeight == devices,
               "the Device View's edge: a right-button drag and a one-pixel slip leave its height as it was");
+        auto &deviceGrip = root.dockResizer;
+        deviceGrip.mouseDown(pressAt(deviceGrip, gripAt, juce::ModifierKeys::leftButtonModifier));
+        deviceGrip.mouseUp(dragAt(deviceGrip, gripAt, gripAt.translated(0.f, -18.f)));
+        check(root.state().deviceHeight == devices + 18 &&
+                  ViewStateStore(*store).load("clip-view").deviceHeight == devices + 18,
+              "SC-643: a quick Device View drag saves the released height");
+        deviceGrip.mouseDown(pressAt(deviceGrip, gripAt, juce::ModifierKeys::leftButtonModifier));
+        deviceGrip.mouseDrag(dragAt(deviceGrip, gripAt, stationaryGrip));
+        root.resizeDevices(devices + 10);
+        deviceGrip.mouseUp(dragAt(deviceGrip, gripAt, stationaryGrip));
+        check(root.state().deviceHeight == devices + 10 && ViewStateStore(*store).load("clip-view").deviceHeight == devices + 10,
+              "SC-643: a stationary Device View release saves the current height");
+        root.resizeDevices(devices);
     }
     // The director's Mac test of 4 December: it could not be dragged far enough to close the view.
     // Let go short of the window's foot it stays at its floor; at the very bottom of the window (Live,
@@ -20566,11 +21260,14 @@ void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &di
                   OpJournal(document->store()).headSeq() == pending,
               "each repeated drag scrolls both axes and keeps the held note anchored without writing an edit");
     }
-    editor.mouseUp(dragAt(editor, from, edge));
+    const auto released = edge.translated(-50.f, 0.f);
+    editor.mouseUp(dragAt(editor, from, released));
     root.frame();
-    check(panel.details()->notes.front().startTicks == expectedAt(3) &&
+    check(panel.details()->notes.front().startTicks == expectedAt(3) - beat / 2 &&
+              std::abs(editor.time.left - (before + 3 * horizontal / editor.time.scale)) < 1e-9 &&
+              editor.keys.scrollY == beforeY + 3 * vertical &&
               panel.details()->notes.front().key == editor.keys.keyAt(area.getHeight() - 1),
-          "releasing commits the last edge-scrolled note preview");
+          "SC-225: the held note follows the release after edge scrolling without an extra scroll");
 
     editor.time.left = 0;
     editor.time.grid.snap = true;
@@ -20611,6 +21308,12 @@ void noteEditorEdgeScroll(AppCommands &commands, const std::filesystem::path &di
     check(span && span->first == 0 && span->second >= last && editor.isSelected(earlyId),
           "the band retains its song-time start and notes boxed before they scroll out of view");
     editor.mouseUp(dragAt(editor, bandFrom, bandTo));
+    check(editor.timeSelection() == span, "SC-225: a stationary band release does not scroll again");
+    editor.time.left = 0;
+    editor.mouseDown(pressAt(editor, bandFrom));
+    editor.mouseUp(dragAt(editor, bandFrom, {bandFrom.x + 120.f, bandTo.y}));
+    check(editor.timeSelection() && editor.timeSelection()->second == 2 * beat && editor.isSelected(earlyId),
+          "SC-225: a quick selection box reaches the released note without a preview");
 }
 void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -20660,6 +21363,17 @@ void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::pa
     const juce::Point<float> edge(static_cast<float>(scrub.getWidth() + 12), from.y);
     check(scrub.locatorAt(from.x) == locator.front().id, "the locator is hit off-centre");
     const auto grab = geometry.tick(from.x) - beat;
+    const auto quick = from.translated(80.f, 0.f);
+    const auto beforeMove = History(document->store()).head();
+    scrub.mouseDown(pressAt(scrub, from));
+    scrub.mouseUp(dragAt(scrub, from, quick));
+    root.frame();
+    check(locatorsOf(*root.reader().get()).front().pos == geometry.tick(quick.x) - grab,
+          "SC-225: a quick locator drag keeps its offset from the release point");
+    if (History(document->store()).head() != beforeMove) {
+        check(root.command(AppCommands::Undo), "SC-225: undo the quick locator move");
+        root.frame();
+    }
     scrub.mouseDown(pressAt(scrub, from));
     scrub.mouseDrag(dragAt(scrub, from, edge));
     root.frame();
@@ -20684,7 +21398,13 @@ void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::pa
     const auto preview = scrub.braceMoving();
     check(geometry.left > 0 && preview && preview->start == expectedStart && preview->length() == 2 * beat,
           "the dragged Arrangement loop brace scrolls while keeping its original length and grab offset");
-    scrub.mouseUp(dragAt(scrub, braceFrom, braceEdge));
+    const auto releaseAt = braceEdge.translated(-112.f, 0.f);
+    const auto releasedStart = geometry.tick(releaseAt.x) - beat;
+    scrub.mouseUp(dragAt(scrub, braceFrom, releaseAt));
+    root.frame();
+    const auto released = loopOf(root.reader().transport());
+    check(released.start == releasedStart && released.length() == 2 * beat,
+          "SC-225: a loop dragged back from the scrolling edge lands at release with its length intact");
 }
 void clipViewNoteGrid(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -21336,6 +22056,87 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
               std::abs(editor.lane()->points.front().value - .25) < .01,
           "SC-596: drag an existing pressure breakpoint in time and value");
 
+    // SC-226: Edit > Delete, a remapped Delete key, and Escape while the MIDI Clip Controller Editor has focus.
+    {
+        UiPeerRoot peer;
+        peer.setSize(root.getWidth(), root.getHeight());
+        peer.addAndMakeVisible(root);
+        peer.setVisible(true);
+        peer.addToDesktop(0);
+        commands.activate(root);
+        check(editor.chooseLane(mod.id), "SC-226: switch back to the mod wheel lane with a peer");
+        root.frame();
+
+        const auto clipKept = [&] {
+            return document->store().db().execAndGet("SELECT COUNT(*) FROM clips WHERE id=" + std::to_string(clip)).getInt() == 1;
+        };
+        const auto deleteMenuActive = [&] {
+            juce::ApplicationCommandInfo info(AppCommands::DeleteTrack);
+            commands.getCommandInfo(AppCommands::DeleteTrack, info);
+            return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && info.shortName == "Delete";
+        };
+
+        // Select the first mod-wheel breakpoint, then press Escape to clear selection.
+        auto modNow = current(mod.id);
+        check(modNow.size() == 2, "SC-226: two mod-wheel breakpoints present before Escape/Delete checks");
+        const auto pt0 = editor.pointPosition(modNow[0]);
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        root.frame();
+        editor.grabKeyboardFocus();
+        check(editor.hasKeyboardFocus(true) && deleteMenuActive(),
+              "SC-226: Edit > Delete is active while a controller breakpoint is selected");
+        check(editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !deleteMenuActive(),
+              "SC-226: Escape clears the selected controller breakpoint and disables Edit > Delete");
+        const auto headAfterEsc = OpJournal(document->store()).headSeq();
+        root.command(AppCommands::DeleteTrack);
+        root.frame();
+        check(clipKept() && current(mod.id).size() == 2 && OpJournal(document->store()).headSeq() == headAfterEsc,
+              "SC-226: Edit > Delete with no controller breakpoint selected leaves the clip and Undo untouched");
+
+        // Select again and invoke Edit > Delete from the menu: removes only that breakpoint.
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        root.frame();
+        editor.grabKeyboardFocus();
+        const bool activeBeforeMenu = deleteMenuActive();
+        root.command(AppCommands::DeleteTrack);
+        root.frame();
+        check(activeBeforeMenu && clipKept() && current(mod.id).size() == 1 && !deleteMenuActive(),
+              "SC-226: Edit > Delete removes only the selected controller breakpoint and leaves the clip");
+        check(root.command(AppCommands::Undo) && current(mod.id).size() == 2,
+              "SC-226: Undo restores the controller breakpoint removed via Edit > Delete");
+        root.frame();
+
+        // A custom key remapped to Delete deletes only the selected breakpoint, then leaves the clip alone.
+        auto *mappings = commands.manager.getKeyMappings();
+        const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                      juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+        check(mappings->findCommandForKeyPress(remapped) == 0, "SC-226: a free key for remapped Delete");
+        mappings->addKeyPress(AppCommands::DeleteTrack, remapped);
+        editor.mouseDown(pressAt(editor, pt0));
+        editor.mouseUp(pressAt(editor, pt0));
+        root.frame();
+        editor.grabKeyboardFocus();
+        peer.getPeer()->handleKeyPress(remapped);
+        root.frame();
+        check(clipKept() && current(mod.id).size() == 1,
+              "SC-226: a remapped Delete key removes only the selected controller breakpoint");
+        const auto headAfterRemap = OpJournal(document->store()).headSeq();
+        peer.getPeer()->handleKeyPress(remapped);
+        root.frame();
+        check(clipKept() && current(mod.id).size() == 1 && OpJournal(document->store()).headSeq() == headAfterRemap,
+              "SC-226: a second remapped Delete with no breakpoint selected leaves the clip and Undo untouched");
+        mappings->removeKeyPress(remapped);
+        check(root.command(AppCommands::Undo) && current(mod.id).size() == 2,
+              "SC-226: Undo restores the controller breakpoint removed by the remapped Delete key");
+        root.frame();
+
+        commands.detach(root);
+        peer.removeChildComponent(&root);
+        peer.removeFromDesktop();
+    }
+
     allocations = 0;
     audit = true;
     root.frame();
@@ -21710,6 +22511,58 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         check(divisionsAre({"1/16", "1/8", "Grid"}), "SC-243: Shaper divisions");
         if (!tools) return;
         ed.select({1});
+        {
+            const auto plot = tools->graph();
+            const auto left = plot.getTopLeft().toFloat();
+            const auto bottom = plot.getBottomLeft().toFloat();
+            const auto mid = plot.getCentre().toFloat();
+            const auto &shape = commands.velocityShaper;
+            const auto original = shape;
+            tools->mouseDown(pressAt(*tools, left));
+            tools->mouseUp(dragAt(*tools, left, bottom));
+            check(shape.points.front().time == 0. && shape.points.front().value == 0. &&
+                      tools->image() && note(1).velocity == shape.low && note(2).velocity == 100 &&
+                      head() == before,
+                  "SC-243: a quick endpoint release previews the low velocity on the selected note only");
+            tools->mouseDown(pressAt(*tools, bottom));
+            tools->mouseDrag(dragAt(*tools, bottom, left));
+            tools->mouseUp(dragAt(*tools, bottom, bottom));
+            check(shape.points.front().value == 0. && note(1).velocity == shape.low && head() == before,
+                  "SC-243: returning to the pressed endpoint discards the intermediate velocity");
+            const auto release = juce::Point<int>{plot.getX() + 3 * plot.getWidth() / 4, plot.getY()};
+            tools->mouseDown(pressAt(*tools, mid));
+            tools->mouseDrag(dragAt(*tools, mid, mid.translated(8.f, 6.f)));
+            tools->mouseUp(dragAt(*tools, mid, release.toFloat()));
+            const auto &knot = shape.points.at(3);
+            check(shape.points.size() == original.points.size() &&
+                      knot.time == static_cast<double>(release.x - plot.getX()) / plot.getWidth() &&
+                      knot.value == 1. && shape.points.back() == original.points.back(),
+                  "SC-243: the interior Shaper point follows both coordinates through release");
+            const auto released = shape;
+            tools->mouseUp(pressAt(*tools, bottom));
+            check(shape == released, "SC-243: a second release cannot move a finished Shaper point");
+            for (const bool undo : {false, true}) {
+                tools->mouseDown(pressAt(*tools, left));
+                tools->mouseDrag(dragAt(*tools, left, bottom));
+                const bool shown = tools->image() != nullptr;
+                check(shown && (undo ? root.command(AppCommands::Undo)
+                                     : tools->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey))) &&
+                          !tools->image(),
+                      "SC-243: Escape and Undo cancel the Shaper preview while the point is held");
+                tools->mouseUp(dragAt(*tools, left, bottom));
+                check(!tools->image() && note(1).velocity == 100 && head() == before,
+                      "SC-243: letting go after Escape or Undo leaves the old velocities");
+                tools->mouseDown(pressAt(*tools, left));
+                tools->cancel();
+                tools->mouseDrag(dragAt(*tools, left, mid));
+                tools->mouseUp(dragAt(*tools, left, mid));
+                check(!tools->image() && head() == before, "SC-243: a cancelled Shaper drag has ended");
+            }
+            tools->cancel();
+            tools->reset.onClick();
+            check(shape == original && !tools->image() && note(1).velocity == 100 && head() == before,
+                  "SC-243: cancelling the preview and resetting leaves the original notes and history");
+        }
         check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
         root.frame();
         const auto renamed = head();
@@ -21880,16 +22733,87 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             surface.addAndMakeVisible(root);
             surface.setVisible(true);
             surface.addToDesktop(0);
+            auto *peer = surface.getPeer();
+            const auto protectedButton = [&](juce::Button &button) {
+                button.grabKeyboardFocus();
+                const bool ready = peer && button.hasKeyboardFocus(false);
+                for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
+                    const bool handled = ready && peer->handleKeyPress(juce::KeyPress(code));
+                    const auto saved = engine::readClipDetails(*store, 11);
+                    const auto name = button.getButtonText().isEmpty() ? button.getTitle() : button.getButtonText();
+                    const auto message = "SC-243: focused " + name + " keeps Delete and Backspace in MIDI Tools";
+                    check(handled && head() == before && saved.clip && saved.clip->notes.size() == 3,
+                          message.toRawUTF8());
+                    if (head() != before) return false;
+                }
+                return true;
+            };
+            if (!protectedButton(tools->reset)) return;
+            ed.select({1});
+            for (auto *button : {&tools->accept, &tools->automatic, &tools->pattern, &tools->voices})
+                if (!protectedButton(*button)) return;
+            if (!protectedButton(tools->randomize)) return;
+            for (auto &button : tools->enabled)
+                if (!protectedButton(button)) return;
+            tools->voices.onClick();
+            if (!protectedButton(tools->up) || !protectedButton(tools->down)) return;
+            tools->pattern.onClick();
+            ed.select({});
             tools->amount.setValue(6, juce::sendNotificationSync);
             tools->amount.grabKeyboardFocus();
-            auto *peer = surface.getPeer();
             const bool focused = tools->amount.hasKeyboardFocus(false);
             const bool handled = peer && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::backspaceKey));
             check(focused && handled && tools->amount.getValue() == 16. && head() == before &&
                       engine::readClipDetails(*store, 11).clip.has_value(),
                   "SC-243: Backspace resets focused Steps and leaves the clip intact");
             if (head() != before) return;
+            const auto sixteenths = panel.details()->notes.size();
+            const auto resetDivision = [&](int item, int code) {
+                tools->division.setSelectedId(item, juce::sendNotificationSync);
+                tools->division.grabKeyboardFocus();
+                const bool ready = tools->division.hasKeyboardFocus(true) && tools->division.getSelectedId() == item;
+                check(head() == before, "SC-243: choosing Division leaves the pending pattern in preview");
+                const bool consumed = ready && peer && peer->handleKeyPress(juce::KeyPress(code));
+                check(ready && consumed, "SC-243: the focused Division chooser handles the reset key");
+                if (head() != before) {
+                    const auto lastEdit = submitter.nextUndo();
+                    const auto message = "SC-243: Division reset changed song history to " +
+                                         (lastEdit ? lastEdit->label : std::string("empty"));
+                    check(false, message.c_str());
+                    return false;
+                }
+                return consumed && tools->division.getText() == "1/16";
+            };
+            check(resetDivision(5, juce::KeyPress::deleteKey) && commands.euclidean.division == 16 &&
+                      tools->image() && tools->image()->notes.size() == sixteenths &&
+                      tools->rotation[0].getValue() == 1. && engine::readClipDetails(*store, 11).clip->notes.size() == 3,
+                  "SC-243: Delete resets Division and refreshes the Euclidean preview without editing the clip");
+            if (head() != before) return;
+            tools->automatic.onClick();
+            check(resetDivision(13, juce::KeyPress::backspaceKey) && !tools->image() && commands.euclidean.division == 16,
+                  "SC-243: Backspace resets a triplet Division with Auto Apply off");
+            if (head() != before) return;
+            tools->automatic.onClick();
             tools->cancel();
+            click(panel.tabBox(3));
+            check(resetDivision(1, juce::KeyPress::deleteKey) && !tools->image() && commands.velocityShaper.division == 16,
+                  "SC-243: Delete resets Velocity Shaper Division from Grid without editing the clip");
+            if (head() != before) return;
+            tools->high.setValue(97, juce::sendNotificationSync);
+            tools->low.setValue(24, juce::sendNotificationSync);
+            const auto resetVelocity = [&](juce::Slider &slider, int code) {
+                slider.grabKeyboardFocus();
+                return slider.hasKeyboardFocus(false) && peer && peer->handleKeyPress(juce::KeyPress(code)) &&
+                       head() == before && !tools->image();
+            };
+            check(resetVelocity(tools->low, juce::KeyPress::deleteKey) && tools->low.getValue() == 1. &&
+                      tools->high.getValue() == 97.,
+                  "SC-243: Delete resets just the focused Minimum Velocity");
+            if (head() != before) return;
+            check(resetVelocity(tools->high, juce::KeyPress::backspaceKey) && tools->high.getValue() == 127. &&
+                      tools->low.getValue() == 1. && engine::readClipDetails(*store, 11).clip.has_value(),
+                  "SC-243: Backspace resets Maximum Velocity and keeps the clip");
+            if (head() != before) return;
         }
         panel.setToolsTab(0);
     }
@@ -22798,12 +23722,48 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.select({2});
         const auto lane = ed.velocityArea().withTrimmedTop(1);
         const juce::Point<float> marker(xAt(5 * beat),static_cast<float>(velocityY(100,lane.getY()+5,lane.getHeight()-10)));
+        const auto markerSlip = [&](juce::Point<float> at, juce::ModifierKeys mods, const char *message) {
+            const auto original = note(2);
+            const auto same = [&](const engine::ClipNote &n) {
+                return n.probability == original.probability && n.variation.deviation == original.variation.deviation;
+            };
+            for (const bool preview : {false, true}) {
+                const auto head = submitter.nextUndo()->txnId;
+                ed.mouseDown(pressAt(ed, at, mods));
+                const auto slip = dragAt(ed, at, at.translated(0.f, 1.f), mods, 800);
+                if (preview) ed.mouseDrag(slip);
+                check(same(ed.shown(note(2))), message);
+                ed.mouseUp(slip);
+                const bool changed = submitter.nextUndo()->txnId != head;
+                check(!changed && same(note(2)), message);
+                if (changed) {
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                }
+            }
+        };
+        markerSlip(marker, juce::ModifierKeys(command), "SC-230: a one-pixel slip leaves Velocity Deviation and Undo alone");
+        const auto threshold = marker.translated(0.f, kDragSlop);
+        const auto editorBounds = ed.getBounds();
+        ed.mouseDown(pressAt(ed, marker, juce::ModifierKeys(command)));
+        ed.mouseDrag(dragAt(ed, marker, threshold, juce::ModifierKeys(command)));
+        const auto shownDeviation = ed.shown(note(2)).variation.deviation;
+        ed.setSize(ed.getWidth(), ed.getHeight() + 10);
+        const bool shifted = ed.velocityArea().withTrimmedTop(1).getY() != lane.getY();
+        ed.mouseUp(dragAt(ed, marker, threshold));
+        ed.setBounds(editorBounds);
+        check(shifted && shownDeviation < 0 && note(2).variation.deviation == shownDeviation &&
+                  note(2).velocity == 100 && root.command(AppCommands::Undo),
+              "SC-230: a still release keeps the preview after Ctrl/Cmd is lifted and the lane moves");
+        root.frame();
         const auto lower = marker.translated(0.f,12.f);
         const auto before = submitter.nextUndo()->txnId;
         ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
         ed.mouseDrag(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
         check(submitter.nextUndo()->txnId == before, "SC-230: deviation drag is only a preview until release");
-        ed.mouseUp(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
+        const auto laneBottom = marker.withY(static_cast<float>(lane.getBottom() - 5));
+        ed.mouseUp(dragAt(ed,marker,laneBottom,juce::ModifierKeys(command)));
+        check(note(2).variation.deviation == -99, "SC-230: release at the bottom extends deviation to velocity one");
         check(note(2).velocity == 100 &&
               db.execAndGet("SELECT count(*) FROM note_variations WHERE clip_id=11 AND note_id=2 AND deviation<0").getInt() == 1,
               "SC-230: Ctrl/Cmd drag sets signed deviation while preserving the note velocity");
@@ -22839,11 +23799,19 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
               "SC-230: ten percent or one percent with Shift");
         const auto bottom = chance.withY(static_cast<float>(chanceLane.getBottom()-5));
         ed.mouseDown(pressAt(ed,chance));
+        ed.mouseUp(pressAt(ed,chance));
+        check(note(2).probability == 5100, "SC-230: pressing and releasing the marker leaves Chance alone");
+        markerSlip(chance, {}, "SC-230: a one-pixel slip leaves Chance and Undo alone");
+        ed.mouseDown(pressAt(ed,chance));
         ed.mouseDrag(dragAt(ed,chance,bottom));
         check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
               "SC-230: dragging previews the new percentage");
+        ed.mouseDrag(dragAt(ed,chance,chance));
+        check(ed.chanceReadout() == "100%" && note(2).probability == 5100,
+              "SC-230: moving back to the top still only previews the new percentage");
         ed.mouseUp(dragAt(ed,chance,bottom));
-        check(note(2).probability == 0 && root.command(AppCommands::Undo), "SC-230: release and undo the Chance drag");
+        check(note(2).probability == 0, "SC-230: release at the bottom after a full preview sets zero Chance");
+        check(root.command(AppCommands::Undo), "SC-230: undo the Chance drag");
         root.frame();
         check(note(2).probability == 5100, "SC-230: undo restores the prior percentage");
         ed.select({1,2});
@@ -24811,8 +25779,22 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
               "twenty pixels of the field are that share of the clip's two bars");
         statusBar.mouseDrag(dragAt(toggle, start, {start.x + 20.f, start.y + 15.f}));
         check(ed.time.scale > scale0, "dragged down, it zooms in");
+        static_cast<juce::Component &>(toggle).mouseUp(dragAt(toggle, start, start));
+        check(std::abs(ed.time.scale - scale0) < 1e-9 && std::abs(ed.time.left - left0) < 1e-9,
+              "SC-214: the selector follows the final movement back to the original pan and zoom");
         statusBar.clipToggle.clicked({});
         check(root.state().clipView, "letting go after a drag is not the click that hides the view");
+        ed.time.left = left0;
+        ed.time.scale = scale0;
+        statusBar.mouseDown(pressAt(toggle, start));
+        static_cast<juce::Component &>(toggle).mouseUp(dragAt(toggle, start, start.translated(20.f, 0.f)));
+        statusBar.clipToggle.clicked({});
+        check(root.state().clipView && std::abs((ed.time.left - left0) * static_cast<double>(beat) - moved) < 1e-9,
+              "SC-214: a quick selector release scrolls the clip without hiding it");
+        if (!root.state().clipView) {
+            statusBar.clipToggle.clicked({});
+            root.frame();
+        }
         statusBar.mouseDown(pressAt(toggle, start));
         statusBar.clipToggle.clicked({});
         check(!root.state().clipView, "a press let go where it began still hides the Clip View");
@@ -25232,6 +26214,17 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
             panel.mouseUp(dragAt(panel, thumbAt, thumbAt));
             check(atFoot && backAtHead && panel.arrangement() == Panels::Vertical && submitter.nextUndo()->txnId == undoBefore,
                   "the thumb dragged down brings the foot, dragged back the head; nothing is edited and the panels stay stacked");
+            panel.mouseDown(pressAt(panel, thumbAt));
+            panel.mouseUp(dragAt(panel, thumbAt, thumbAt.translated(0.f, 500.f)));
+            check(panel.columnScroll() == limit, "a quick thumb drag scrolls the panels to the released position");
+            panel.scrollColumn(0);
+            const auto thumbFoot = thumbAt.translated(0.f, 500.f);
+            panel.mouseDown(pressAt(panel, thumbAt));
+            panel.mouseDrag(dragAt(panel, thumbAt, thumbFoot));
+            wheel(10.f);
+            panel.mouseUp(dragAt(panel, thumbAt, thumbFoot));
+            check(panel.columnScroll() == 0, "SC-643: a still thumb release preserves the column scrolled under it");
+            panel.scrollColumn(0);
             const juce::Point<float> below{thumbAt.x, static_cast<float>(panel.getHeight() - 3)};
             panel.mouseDown(pressAt(panel, below));
             panel.mouseUp(pressAt(panel, below));
@@ -25289,6 +26282,12 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
         };
         pull(10.f);
         check(panel.arrangement() == Panels::Vertical, "a short pull on the panels' right edge changes nothing");
+        const auto panelGrip = panel.panelsEdge().getCentre().toFloat();
+        panel.mouseDown(pressAt(panel, panelGrip));
+        panel.mouseDrag(dragAt(panel, panelGrip, panelGrip.translated(10.f, 0.f)));
+        panel.mouseUp(dragAt(panel, panelGrip, panelGrip.translated(40.f, 0.f)));
+        check(panel.arrangement() == Panels::Horizontal, "the last movement across the edge threshold opens the panels side by side");
+        pull(-40.f);
         pull(40.f);
         check(panel.arrangement() == Panels::Horizontal && !panel.panelsVertical() && panel.panelWidth() == side && ed.getX() == side + 1 && arranged() == 1 &&
                   ticked(C::ArrangePanelsHorizontally),
@@ -25857,6 +26856,155 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(!panel.toggleLoop() && audioCount("SELECT COUNT(*) FROM clips WHERE id IN (13,14) AND loop_enabled=0"),
           "Loop is unavailable when a selected audio clip has Warp off");
 
+    // SC-208: Gain, Pitch, Detune and Time Signature act on every selected audio clip in one Undo step.
+    {
+        using Field = ClipViewPanel::Field;
+        const auto gainOf = [&](int id) {
+            return db.execAndGet("SELECT gain_db FROM clips WHERE id=" + std::to_string(id)).getDouble();
+        };
+        const auto pitchOf = [&](int id) {
+            return db.execAndGet("SELECT transpose_semis FROM audio_clips WHERE clip_id=" + std::to_string(id)).getDouble();
+        };
+        const auto sigOf = [&](int id) {
+            const auto res = engine::readClipDetails(*store, id, false);
+            if (!res.clip || !res.clip->signature.local)
+                return std::string("song");
+            return std::to_string(res.clip->signature.numerator) + "/" + std::to_string(res.clip->signature.denominator);
+        };
+        const auto dragUp = [&](juce::Point<float> at) {
+            const auto to = at.translated(0.f, -8.f);
+            const ClipFieldGesture gesture(panel, at);
+            gesture.down();
+            gesture.drag(to);
+            gesture.up(to);
+            root.frame();
+        };
+        const auto deleteField = [&](Field field) {
+            const ClipFieldGesture gesture(panel, panel.fieldBox(field).getCentre().toFloat());
+            check(gesture.slider() != nullptr && gesture.slider()->keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                  "SC-208: Delete reaches the focused Clip View field");
+            root.frame();
+        };
+        const auto closeTo = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+
+        check(panel.typeField(Field::Gain, "-6 dB") && closeTo(gainOf(13), -6.) && closeTo(gainOf(14), -6.) &&
+                  submitter.nextUndo()->opCount == 2 && root.undoTitle(false) == "Undo Set Clip Gain",
+              "SC-208: typed Clip Gain updates both selected audio clips in one Undo step");
+        check(root.command(AppCommands::Undo), "SC-208: undo multi-clip Gain");
+        root.frame();
+        check(closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 0.), "SC-208: one Undo restores Gain on both clips");
+
+        check(submitter.submit(op("clip.setGain", {{"id", 14}, {"gain", 2.}}, "Set Clip Gain")).ok,
+              "SC-208: set different Gain on the secondary audio clip");
+        root.frame();
+        dragUp(panel.fieldBox(Field::Gain).getCentre().toFloat());
+        check(closeTo(gainOf(13), 2.) && closeTo(gainOf(14), 4.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: dragging Clip Gain shifts each selected audio clip relatively in one Undo step");
+        deleteField(Field::Gain);
+        check(closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 0.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Clip Gain on both selected audio clips in one Undo step");
+        const auto afterGainReset = submitter.nextUndo()->txnId;
+        deleteField(Field::Gain);
+        check(submitter.nextUndo()->txnId == afterGainReset,
+              "SC-208: resetting Gain when all clips are at 0 dB adds no Undo step");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "SC-208: undo Gain edits back to baseline");
+        root.frame();
+
+        check(panel.typeField(Field::Pitch, "3 st") && closeTo(pitchOf(13), 3.) && closeTo(pitchOf(14), 3.) &&
+                  submitter.nextUndo()->opCount == 2 && root.undoTitle(false) == "Undo Set Clip Pitch",
+              "SC-208: typed Pitch transposes both selected audio clips in one Undo step");
+        check(submitter.submit(op("audioClip.setTranspose", {{"id", 14}, {"semitones", 3.25}}, "Set Clip Pitch")).ok,
+              "SC-208: give the secondary clip its own detune");
+        root.frame();
+        check(panel.typeField(Field::Pitch, "5") && closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.25) &&
+                  submitter.nextUndo()->opCount == 2,
+              "SC-208: typed Pitch keeps each selected clip's own detune");
+        dragUp(panel.fieldBox(Field::Detune).getCentre().toFloat());
+        check(closeTo(pitchOf(13), 5.02) && closeTo(pitchOf(14), 5.27) && submitter.nextUndo()->opCount == 2,
+              "SC-208: dragging Detune shifts each selected clip's cents in one Undo step");
+        deleteField(Field::Detune);
+        check(closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Detune on both clips while keeping semitones");
+        deleteField(Field::Pitch);
+        check(closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 0.) && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Pitch on both selected clips in one Undo step");
+        check(root.command(AppCommands::Undo) && closeTo(pitchOf(13), 5.) && closeTo(pitchOf(14), 5.),
+              "SC-208: one Undo restores Pitch on both clips");
+        check(root.command(AppCommands::Redo) && closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 0.),
+              "SC-208: Redo reapplies Pitch reset on both clips");
+
+        db.exec("UPDATE audio_clips SET warp_enabled=1, warp_mode='re-pitch' WHERE clip_id=14");
+        view.refresh(*store);
+        root.frame();
+        check(!panel.typeField(Field::Pitch, "2") && !panel.typeField(Field::Detune, "10") &&
+                  closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 0.),
+              "SC-208: Pitch and Detune are disabled when any selected clip uses Re-Pitch");
+        db.exec("UPDATE audio_clips SET warp_enabled=0, warp_mode='beats' WHERE clip_id=14");
+        view.refresh(*store);
+        root.frame();
+
+        check(submitter.submit(op("clip.setTimeSignature", {{"id", 14}, {"num", 3}, {"den", 4}}, "Change Clip Time Signature")).ok,
+              "SC-208: set different Time Signature on the secondary audio clip");
+        root.frame();
+        check(panel.readings().signature == "*", "SC-208: mixed audio clip Time Signatures display an asterisk");
+        check(panel.typeField(Field::Signature, "3/4") && sigOf(13) == "3/4" && sigOf(14) == "3/4" &&
+                  submitter.nextUndo()->opCount == 1,
+              "SC-208: typed Time Signature updates only the differing selected audio clip in one Undo step");
+        const auto sigBox = panel.fieldBox(Field::Signature);
+        dragUp({static_cast<float>(sigBox.getX() + 4), static_cast<float>(sigBox.getCentreY())});
+        check(sigOf(13) == "5/4" && sigOf(14) == "5/4" && submitter.nextUndo()->opCount == 2,
+              "SC-208: dragging Time Signature updates both selected audio clips in one Undo step");
+        deleteField(Field::Signature);
+        check(sigOf(13) == "song" && sigOf(14) == "song" && submitter.nextUndo()->opCount == 2,
+              "SC-208: Delete resets Time Signature on both selected audio clips in one Undo step");
+        check(root.command(AppCommands::Undo) && sigOf(13) == "5/4" && sigOf(14) == "5/4",
+              "SC-208: one Undo restores Time Signature on both audio clips");
+        check(root.command(AppCommands::Redo) && sigOf(13) == "song" && sigOf(14) == "song",
+              "SC-208: Redo restores inherited Time Signature on both audio clips");
+
+        // Enter on a field that differs keeps every clip's own value unless something was typed.
+        const auto mixedBase = submitter.nextUndo()->txnId;
+        check(submitter.submit(std::vector<OpRequest>{
+                  op("clip.setGain", {{"id", 14}, {"gain", 2.}}, "Set Clip Gain"),
+                  op("audioClip.setTranspose", {{"id", 14}, {"semitones", 7.25}}, "Set Clip Pitch"),
+                  op("clip.setTimeSignature", {{"id", 14}, {"num", 3}, {"den", 4}}, "Change Clip Time Signature")}).ok,
+              "SC-208: give the secondary clip its own Gain, Pitch, Detune and Time Signature");
+        root.frame();
+        const auto enterOn = [&](Field field, bool stepFirst) {
+            const auto opened = submitter.nextUndo()->txnId;
+            const bool star = ClipFieldGesture(panel, panel.fieldBox(field).getCentre().toFloat()).open() &&
+                              panel.editing() == field && panel.fieldEditor().getText() == "*";
+            if (stepFirst)
+                panel.fieldEditor().keyPressed(juce::KeyPress(juce::KeyPress::upKey));
+            const auto stepped = submitter.nextUndo()->txnId;
+            panel.fieldEditor().onReturnKey();
+            const bool kept = panel.editing() == Field::None && submitter.nextUndo()->txnId == stepped;
+            root.frame();
+            return star && kept && (stepped != opened) == stepFirst;
+        };
+        for (const auto field : {Field::Gain, Field::Pitch, Field::Detune, Field::Signature})
+            check(enterOn(field, false) && closeTo(gainOf(13), 0.) && closeTo(gainOf(14), 2.) &&
+                      closeTo(pitchOf(13), 0.) && closeTo(pitchOf(14), 7.25) && sigOf(13) == "song" && sigOf(14) == "3/4",
+                  "SC-208: a click and Enter on a differing field shows an asterisk and changes no clip");
+        check(enterOn(Field::Gain, true) && closeTo(gainOf(13), 1.) && closeTo(gainOf(14), 3.),
+              "SC-208: Up, then Enter, keeps the Gain difference between the clips");
+        check(enterOn(Field::Pitch, true) && closeTo(pitchOf(13), 1.) && closeTo(pitchOf(14), 8.25),
+              "SC-208: Up, then Enter, keeps the Pitch difference between the clips");
+        check(enterOn(Field::Detune, true) && closeTo(pitchOf(13), 1.01) && closeTo(pitchOf(14), 8.26),
+              "SC-208: Up, then Enter, keeps the Detune difference between the clips");
+        check(ClipFieldGesture(panel, panel.fieldBox(Field::Gain).getCentre().toFloat()).open(),
+              "SC-208: open the differing Gain for typing");
+        panel.fieldEditor().setText("4", false);
+        panel.fieldEditor().onReturnKey();
+        check(closeTo(gainOf(13), 4.) && closeTo(gainOf(14), 4.),
+              "SC-208: a number typed over the asterisk still goes to every selected clip");
+        for (int step = 0; step < 8 && submitter.nextUndo()->txnId != mixedBase; ++step)
+            root.command(AppCommands::Undo);
+        root.frame();
+        check(submitter.nextUndo()->txnId == mixedBase, "SC-208: undo the differing values");
+    }
+
     geo.selection.pickedClips.clear();
     root.frame();
     check(panel.readings().title == "Break" && panel.readings().sampleName == "Kick.wav" &&
@@ -26412,6 +27560,34 @@ void statusSaysThroughViewSave(AppCommands &commands, const std::filesystem::pat
     root.frame();
     check(root.error().empty() && !root.status.messageText().contains("Computer Keyboard"),
           "SC-699: a wheel scroll clears the octave sentence when it saves the view");
+    // Reverse the order: the scroll's pending save must not erase a newer message.
+    const auto savedLeft = persistence.load("status-says").timelineLeft;
+    root.arrangement.mouseWheelMove(pressAt(root.arrangement, {300.f, 200.f}, juce::ModifierKeys::shiftModifier),
+                                    {0.f, -0.05f, false, false, false});
+    check(std::abs(geo.left - savedLeft) > 1e-6 && persistence.load("status-says").timelineLeft == savedLeft,
+          "SC-699: the second scroll has moved the view but its save is pending");
+    logged.clear();
+    check(root.keyPressed(juce::KeyPress('x', 0, 'x')), "SC-699: X changes octave while the scroll save is pending");
+    const auto newer = root.error();
+    root.frame();
+    check(root.flushPersist() && std::abs(persistence.load("status-says").timelineLeft - geo.left) < 1e-6,
+          "SC-699: flushing the pending scroll saves the new position");
+    root.frame();
+    check(newer.starts_with("Computer Keyboard: Your current octave is ") && root.error() == newer &&
+              root.status.messageText() == juce::String(newer) && logged == std::vector<std::string>{newer},
+          "SC-699: the earlier scroll save leaves the newer octave message on screen and logs it once");
+    // A gesture can also say something before scheduling its own save on release.
+    says("a save on release after another frame", [&] {
+        root.say(kept);
+        root.arrangement.changed(ArrangementView::Persist::OnRelease);
+        root.frame();
+        root.arrangement.changed(ArrangementView::Persist::OnRelease);
+        root.frame();
+        check(root.flushPersist(), "SC-699: the release saves the view");
+        root.frame();
+    });
+    root.arrangement.changed(ArrangementView::Persist::OnRelease);
+    check(root.flushPersist() && root.error().empty(), "SC-699: the next release clears the old message");
     octave("a zoom key");
     check(root.keyPressed(juce::KeyPress('=', 0, '=')), "SC-699: = zooms in");
     root.frame();
@@ -27612,6 +28788,17 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     }
     arrangement.toggleFold(2);
     geo.selection.track = 1;
+    {
+        const auto height = geo.lanesHeight;
+        geo.lanesHeight = geo.stackHeightFor(1) + 8;
+        check(root.keyPressed(show) &&
+                  geo.rowTop(root.reader(), 1) + geo.stackHeightFor(1) + ArrangementGeometry::takeLaneHeight <=
+                      geo.footTop(root.reader()),
+              "SC-253: Show Take Lanes brings at least the first pass above the pinned tracks");
+        root.keyPressed(show);
+        geo.lanesHeight = height;
+        geo.scrollY = 0;
+    }
     check(root.keyPressed(show) && geo.rowTop(root.reader(), 2) ==
               rowWithoutTakes + takeRowsHeight(2),
           "SC-253: the global Show Take Lanes shortcut exposes both passes before the next track");
@@ -27687,6 +28874,43 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
           "SC-253: Undo the Insert button without removing earlier takes");
 
     click(headers, 7, firstLaneY);
+    {
+        // Compare the two narrow controls with the full words fitted in the same font on this system.
+        const int width = headers.getWidth();
+        headers.setSize(84, headers.getHeight());
+        juce::Image actual(juce::Image::RGB, headers.getWidth(), headers.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(actual);
+            headers.paintEntireComponent(g, true);
+        }
+        const auto fitted = [&](juce::Rectangle<int> area, const juce::String &text, bool strong) {
+            auto expected = actual.createCopy();
+            juce::Graphics g(expected);
+            g.setColour(strong ? look::panel : arrangement.colourFor(0));
+            g.fillRect(area);
+            if (strong) {
+                controls::button(g, area.toFloat(), controls::ButtonState::Rest);
+                area = area.reduced(2, 0);
+            }
+            g.setColour(strong ? controls::labelColour(controls::ButtonState::Rest) : look::ink);
+            g.setFont(look::font(look::fontSmall, strong));
+            g.drawFittedText(text, area, strong ? juce::Justification::centred : juce::Justification::centredRight, 1);
+            for (int y = area.getY() + 1; y < area.getBottom() - 1; ++y)
+                for (int x = area.getX(); x < area.getRight(); ++x)
+                    if (actual.getPixelAt(x, y) != expected.getPixelAt(x, y))
+                        return false;
+            return true;
+        };
+        const int left = headers.nameLeft(0);
+        auto area = juce::Rectangle<int>{left + 7, firstLaneY - 5, headers.getWidth() - left - 12,
+                                         ArrangementGeometry::takeLaneHeight - 2};
+        check(fitted(area.removeFromRight(area.getWidth() / 2), "Auditioning", false),
+              "SC-253: the active take header shows Auditioning in full");
+        const auto add = headers.takeLaneInsertBox(0, insertY - ArrangementGeometry::takeLaneFooterHeight / 2);
+        check(fitted(add, "+ Insert Take Lane", true),
+              "SC-253: Insert Take Lane keeps the whole caption on a narrow header");
+        headers.setSize(width, headers.getHeight());
+    }
     click(headers, 7, secondLaneY);
     check(auditions == std::vector<std::pair<std::int64_t, std::int64_t>>{{1, 31}, {1, 32}} &&
               !arrangement.takeAuditioned(1, 31) && arrangement.takeAuditioned(1, 32),
@@ -27695,6 +28919,9 @@ void arrangementTakeLanes(AppCommands &commands, const std::filesystem::path &di
     click(canvas, static_cast<int>(insideSecond.x), secondLaneY);
     geo.selection.clip = 11;
     geo.selection.start = 0;
+    geo.selection.end = bar / 8;
+    check(root.selectionText().contains("End: 2.1.1") && geo.selection.end == bar / 8,
+          "SC-253: the status reads the selected take span without overwriting the Arrangement range");
     geo.selection.end = bar;
     juce::StringArray menuItems;
     arrangement.onContextMenu = [&](juce::Point<int>, bool, const engine::AutomationLaneNode *, const juce::PopupMenu &menu) {
@@ -27966,6 +29193,47 @@ void arrangementAudioCompGestures(AppCommands &commands, const std::filesystem::
           "CT-04: Enter copies the ordinary drag range in one edit");
     check(root->command(AppCommands::Undo) && head() == original && initial(),
           "CT-04: one Undo restores the comp after Enter");
+    {
+        const auto pick = [&] {
+            canvas.mouseDown(pressAt(canvas, from, left));
+            canvas.mouseDrag(dragAt(canvas, from, to, left));
+            canvas.mouseUp(dragAt(canvas, from, to));
+        };
+        const auto redrawn = [&] {
+            root->frame();
+            return (root->lastDrain() & DirtySet::Status) != 0;
+        };
+        const auto press = [&](int code) { return canvas.keyPressed(juce::KeyPress(code)); };
+        canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        geometry.selection.clearMaterial();
+        root->frame();
+        canvas.mouseDown(pressAt(canvas, from, left));
+        check(redrawn(), "SC-253: pressing a take redraws the Status Bar");
+        canvas.mouseDrag(dragAt(canvas, from, to, left));
+        check(redrawn() && root->selectionText().startsWith("Time Selection"),
+              "SC-253: dragging in a take lane redraws the Status Bar with the range");
+        canvas.mouseUp(dragAt(canvas, from, to));
+        redrawn();
+        check(press(juce::KeyPress::escapeKey) && redrawn() && root->selectionText().startsWith("Insert Mark"),
+              "SC-253: Escape lets the take go and redraws the Status Bar");
+        for (const int code : {juce::KeyPress::rightKey, juce::KeyPress::downKey}) {
+            pick();
+            check(arrangement.takeSelection && press(code) && !arrangement.takeSelection &&
+                      root->selectionText().startsWith("Insert Mark"),
+                  "SC-253: an arrow key moves the Status Bar from the take to the insert mark");
+        }
+        pick();
+        check(arrangement.takeSelection && arrangement.selectAll() && !arrangement.takeSelection,
+              "SC-253: Select All takes over from a selected take");
+        pick();
+        check(arrangement.takeSelection && arrangement.selectTimeRange({0, bar}) && !arrangement.takeSelection &&
+                  root->selectionText().contains("End: 2.1.1"),
+              "SC-253: Select Loop takes over from a selected take");
+        check(head() == original, "SC-253: choosing what is selected changes nothing in the song");
+        geometry.selection.clearMaterial();
+        arrangement.changed();
+        root->frame();
+    }
 
     check(root->command(AppCommands::DrawMode) && root->drawMode(), "CT-04: enter Draw Mode from the existing command");
     canvas.mouseDown(pressAt(canvas, to, left));
@@ -28239,7 +29507,9 @@ void footRows(AppCommands &commands, const std::filesystem::path &dir) {
             check(active.isVisible() && active.track() == 2 && active.getHeight() == 48 + dy &&
                       active.getY() == root.arrangement.topHeight() + footY - dy && laneTop(root, 1) == footY + 96,
                   "SC-436: resizing a pinned Return keeps its mixer control attached through visible row changes");
-            active.mouseUp(dragAt(active, start, up));
+            active.mouseUp(dragAt(active, start, up.translated(0.f, 8.f)));
+            check(lanes.heightFor(2) == 48 + dy - 8 && active.getHeight() == 48 + dy - 8 && active.track() == 2,
+                  "SC-436: the pinned return follows the last upward resize through release");
             lanes.resizeTrack(2, 48);
             root.arrangement.changed();
             root.frame();
@@ -30139,6 +31409,161 @@ void objectInfoText(AppCommands &commands, const std::filesystem::path &dir) {
     } else {
         check(false, "SC-367: device controls are published");
     }
+
+    const auto clipText = [&] {
+        return db.execAndGet("SELECT text FROM object_info WHERE clip_id=8").getString();
+    };
+    int saves = 0;
+    std::string saved;
+    root.applicationCommand = [&](int id) {
+        if (id != AppCommands::CollectAllAndSave && id != AppCommands::TakeSnapshot) return false;
+        ++saves;
+        saved = clipText();
+        return true;
+    };
+    check(root.editObjectInfo("clip", 8), "SC-367: reopen the clip note before saving");
+    editor->setText("Loud chorus");
+    const auto before = OpJournal(document->store()).headSeq();
+    db.exec("CREATE TEMP TRIGGER refuse_info BEFORE UPDATE ON object_info "
+            "BEGIN SELECT RAISE(ABORT,'refuse info'); END;");
+    check(!root.command(AppCommands::CollectAllAndSave) && saves == 0 && editor->isVisible() &&
+              editor->getText() == "Loud chorus" && clipText() == "Quiet verse" &&
+              OpJournal(document->store()).headSeq() == before,
+          "SC-367: a rejected Info Text write stops saving and leaves the draft open");
+    db.exec("DROP TRIGGER refuse_info");
+    check(root.command(AppCommands::CollectAllAndSave) && saves == 1 && saved == "Loud chorus" && !editor->isVisible(),
+          "SC-367: retry saves the visible draft without waiting for focus loss");
+    editor->onFocusLost();
+    check(root.command(AppCommands::Undo) && clipText() == "Quiet verse",
+          "SC-367: one Undo restores the clip note after saving");
+    check(root.editObjectInfo("clip", 8), "SC-367: reopen the note before a snapshot");
+    editor->setText("Bridge");
+    check(root.command(AppCommands::TakeSnapshot) && saved == "Bridge" && !editor->isVisible(),
+          "SC-367: a snapshot sees the latest Info Text");
+
+    // The object can go away while its box is open: the box closes and nothing stays blocked.
+    make.payload = {{"id", 9}, {"track", 2}, {"kind", "midi"}, {"pos", 2 * textproj::kWhole}, {"length", textproj::kWhole}};
+    check(document->ops().submit(make).ok && document->synchronise(), "SC-367: insert another clip");
+    root.frame();
+    const int savesBefore = saves;
+    check(root.editObjectInfo("clip", 9), "SC-367: open the new clip's note");
+    editor->setText("Fill");
+    const auto clipCount = [&] { return db.execAndGet("SELECT count(*) FROM clips WHERE id=9").getInt(); };
+    check(root.command(AppCommands::Undo) && clipCount() == 1 && !editor->isVisible() &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE clip_id=9").getInt() == 0,
+          "SC-367: menu Undo takes back the first note without removing its clip");
+    check(root.editObjectInfo("clip", 9), "SC-367: reopen before a change outside the editor");
+    editor->setText("Fill");
+    check(document->ops().undo().ok && document->synchronise() && clipCount() == 0 && editor->isVisible(),
+          "SC-367: document history removes the clip while its draft stays open");
+    check(root.command(AppCommands::CollectAllAndSave) && saves == savesBefore + 1 && !editor->isVisible() &&
+              root.error().find("no longer exists") != std::string::npos &&
+              db.execAndGet("SELECT count(*) FROM object_info WHERE text='Fill'").getInt() == 0,
+          "SC-367: saving goes on after the noted object is gone, and says so");
+    check(root.editObjectInfo("clip", 8) && editor->isVisible() && editor->getText() == "Bridge",
+          "SC-367: another object's Info Text opens afterwards");
+    editor->onEscapeKey();
+    root.applicationCommand = {};
+
+    // Use a private recent list and a window without a native peer.
+    settings::AppSettings prefs(appdata::App::Daw, dir / "info-recent.json");
+    AppCommands local(prefs);
+    const juce::File recent(juce::String(media::pathUtf8(document->store().path())));
+    local.rememberProject(recent);
+    AdiWindow window(std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+        local, document->views(), document->sessionState(), "info-leave"), local, false);
+    window.setSize(1440, 900);
+    auto &song = window.root();
+    song.afterEdit = [&] { document->synchronise(); };
+    song.frame();
+    auto *draft = dynamic_cast<juce::TextEditor *>(song.findChildWithID("objectInfo"));
+    auto *bar = window.menu();
+    check(draft && bar, "SC-367: a window with an Info Text editor and File menu");
+    if (!draft || !bar) return;
+    const auto fileIndex = bar->getMenuBarNames().indexOf("File");
+    const auto files = bar->getMenuForIndex(fileIndex, "File");
+    int recentId = 0;
+    for (juce::PopupMenu::MenuItemIterator it(files, true); it.next();)
+        if (it.getItem().text == recent.getFileNameWithoutExtension() && it.getItem().isEnabled)
+            recentId = it.getItem().itemID;
+    check(recentId != 0, "SC-367: Open Recent offers the fixture");
+    if (!recentId) return;
+
+    int calls = 0;
+    std::string seen;
+    const auto observe = [&] { ++calls; seen = clipText(); };
+    window.onClose = observe;
+    song.openProjectFile = [&](const juce::File &file) { if (file == recent) observe(); };
+    song.applicationCommand = [&](int) { observe(); return true; };
+    const auto type = [&](const std::string &text) {
+        check(song.editObjectInfo("clip", 8), "SC-367: edit the clip note");
+        draft->setText(juce::String(text));
+    };
+    type("New ending");
+    const auto head = OpJournal(document->store()).headSeq();
+    db.exec("CREATE TEMP TRIGGER refuse_leave BEFORE UPDATE ON object_info "
+            "BEGIN SELECT RAISE(ABORT,'refuse draft'); END;");
+    for (const int cmd : {AppCommands::NewProject, AppCommands::OpenProject, AppCommands::OpenBackup,
+                          AppCommands::Quit, AppCommands::Undo, AppCommands::Redo})
+        check(!song.command(cmd), "SC-367: a failed write blocks project and history commands");
+    bar->menuItemSelected(recentId, fileIndex);
+    window.closeButtonPressed();
+    check(calls == 0 && draft->isVisible() && draft->getText() == "New ending" &&
+              clipText() == "Bridge" && OpJournal(document->store()).headSeq() == head,
+          "SC-367: failed writes also block Open Recent and close without losing the draft");
+    db.exec("DROP TRIGGER refuse_leave");
+    window.closeButtonPressed();
+    check(calls == 1 && seen == "New ending" && !draft->isVisible(), "SC-367: close sees the note on retry");
+    type("Recent");
+    bar->menuItemSelected(recentId, fileIndex);
+    check(calls == 2 && seen == "Recent" && !draft->isVisible(), "SC-367: Open Recent sees the current note");
+    for (const int cmd : {AppCommands::NewProject, AppCommands::OpenProject, AppCommands::OpenBackup, AppCommands::Quit}) {
+        const auto text = "Note " + std::to_string(cmd);
+        type(text);
+        check(song.command(cmd) && seen == text && !draft->isVisible(), "SC-367: finish the note before leaving the Set");
+    }
+    const auto prior = clipText();
+    type("Coda");
+    check(song.command(AppCommands::Undo) && !draft->isVisible() && clipText() == prior,
+          "SC-367: menu Undo takes back the draft alone");
+    type(prior);
+    check(song.command(AppCommands::Redo) && !draft->isVisible() && clipText() == "Coda",
+          "SC-367: Redo finishes an unchanged editor and restores the note");
+    check(song.command(AppCommands::Undo), "SC-367: leave a redo step");
+    type("Final take");
+    check(song.undoTitle(false) == "Undo Edit Info Text" && !song.canUndo(true),
+          "SC-367: history offers the draft instead of the superseded step");
+    song.command(AppCommands::Redo);
+    check(!draft->isVisible() && clipText() == "Final take" && !song.canUndo(true) &&
+              song.command(AppCommands::Undo) && clipText() == prior,
+          "SC-367: a new draft supersedes the old Redo and stays undoable");
+
+    // A tap from a controller, or a latching key let go, takes back its own step and never the draft.
+    const auto lastStep = [&] { return document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0; };
+    const auto beforeTaps = lastStep();
+    const auto tempoNow = [&] { song.frame(); return song.bpm(); };
+    type("Half a thought");
+    song.refreshHistoryControls();
+    check(song.transport.undo.getTooltip() == "Undo Edit Info Text",
+          "SC-367: the Undo button names the open note, not a device edit");
+    song.tapTempo(100000);
+    song.tapTempo(100600);
+    const auto firstTempo = tempoNow();
+    const auto firstTap = lastStep();
+    song.tapTempo(101400);
+    check(firstTap != beforeTaps && lastStep() != firstTap && draft->isVisible() && draft->getText() == "Half a thought" &&
+              clipText() == prior && std::abs(tempoNow() - firstTempo) > .1,
+          "SC-367: a run of taps leaves the note being typed open");
+    song.arrangement.geometry.selection.track = 2;
+    song.publishSelection();
+    const auto beforeLatch = lastStep();
+    check(song.latchKey(AppCommands::SoloSelected, 's', true, 200000) && lastStep() != beforeLatch &&
+              song.latchKey(0, 's', false, 200600) && lastStep() == beforeLatch && draft->isVisible() &&
+              draft->getText() == "Half a thought",
+          "SC-367: a latched Solo goes back and leaves the note being typed open");
+    draft->onEscapeKey();
+    check(song.command(AppCommands::Undo) && lastStep() == beforeTaps && clipText() == prior,
+          "SC-367: the run of taps is still a single Undo step");
 }
 
 // Live's locators (C3, N25; Live 12 manual 6.4, 6.9; MR 3.3): Set, which reads Del on a selected
@@ -31446,6 +32871,28 @@ void clipFades(AppCommands &commands, settings::AppSettings &appSettings, const 
         check(root.command(AppCommands::Undo), "undo the curve");
         root.frame();
     }
+    if (const auto diamond = canvas.fadeHandlePoint(curve)) {
+        // SC-203: releasing an Arrangement fade curve drag beyond the last move commits the release tension.
+        const auto mid = diamond->translated(0.f, -14.f);
+        const auto further = diamond->translated(0.f, -48.f);
+        canvas.mouseDown(pressAt(canvas, *diamond));
+        canvas.mouseDrag(dragAt(canvas, *diamond, mid));
+        canvas.mouseUp(dragAt(canvas, *diamond, mid));
+        root.frame();
+        const auto midTension = clips()[0]->fadeInTension;
+        check(midTension.has_value() && root.command(AppCommands::Undo), "undo stationary fade curve drag");
+        root.frame();
+        canvas.mouseDown(pressAt(canvas, *diamond));
+        canvas.mouseDrag(dragAt(canvas, *diamond, mid));
+        canvas.mouseUp(dragAt(canvas, *diamond, further));
+        root.frame();
+        check(clips()[0]->fadeInTension.has_value() && midTension.has_value() &&
+                  std::abs(*clips()[0]->fadeInTension - *midTension) > .2 &&
+                  document->ops().nextUndo() && document->ops().nextUndo()->label == "Change Fade Curve",
+              "SC-203: releasing an Arrangement fade curve drag beyond the last move commits the release tension");
+        check(root.command(AppCommands::Undo), "undo fade curve release drag");
+        root.frame();
+    }
     // The chosen fade-in square and Delete: the fade goes.
     canvas.mouseDown(pressAt(canvas, *canvas.fadeHandlePoint(Handle{first, 4, true, false})));
     canvas.mouseUp(pressAt(canvas, *canvas.fadeHandlePoint(Handle{first, 4, true, false})));
@@ -31946,7 +33393,42 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
                   clip->notes[0].durationTicks == quarter / 8 && clip->notes[0].velocity == 77 &&
                   clip->notes[1].startTicks == 25 * quarter / 16 && clip->notes[1].velocity == 113 &&
                   pool().patterns.empty(), "SC-240: the drop makes editable notes with the original timing and dynamics");
-        if (!clip || clip->notes.size() != 2) return;
+        if (!clip || !clip->posTicks || clip->notes.size() != 2) return;
+        // The same file dropped onto the new clip applies a groove without inserting more notes.
+        const auto inserted = OpJournal(document->store()).headSeq();
+        const auto &geometry = root.arrangement.geometry;
+        const juce::Point<int> inside{static_cast<int>(geometry.x(*clip->posTicks + quarter)), laneTop(root, 2) + 10};
+        const auto *lane = geometry.trackAt(root.reader(), inside.y);
+        const auto *hit = lane ? geometry.hit(*lane, geometry.tick(inside.x)) : nullptr;
+        check(hit && hit->id == id, "SC-240: the drop targets the existing MIDI clip");
+        if (!hit || hit->id != id) return;
+        canvas.itemDropped({drag("Broken.agr"), &browser.list, inside});
+        check(pool().patterns.empty() && OpJournal(document->store()).headSeq() == inserted,
+              "SC-240: a broken groove on a clip changes nothing");
+        const auto applyFile = [&](juce::DragAndDropTarget &target, juce::Point<int> point) {
+            const juce::DragAndDropTarget::SourceDetails file(good.description, &browser.list, point);
+            if (!target.isInterestedInDragSource(file)) return false;
+            target.itemDropped(file);
+            root.frame();
+            const auto applied = pool();
+            const auto *assigned = applied.forClip(id);
+            if (!assigned) return false;
+            const auto after = engine::readClipDetails(document->store(), id);
+            check(applied.patterns.size() == 1 && assigned->name == "Shuffle & Skip" && assigned->timing == 72. &&
+                      applied.amount == 63. && after.clip && after.clip->notes.size() == 2 && after.clip->notes[0].velocity == 77,
+                  "SC-240: apply the file's timing and keep the song amount and editable notes");
+            check(root.command(AppCommands::Undo) && pool().patterns.empty() && !pool().forClip(id) &&
+                      OpJournal(document->store()).headSeq() == inserted,
+                  "SC-240: one Undo removes both the assignment and import");
+            root.frame();
+            return true;
+        };
+        check(applyFile(canvas, inside), "SC-240: apply a groove file from a Place to a clip in Arrangement");
+        root.arrangement.selectClip(2, id);
+        if (!root.state().clipView) root.command(AppCommands::ToggleClipView);
+        root.frame();
+        check(applyFile(root.clipView, root.clipView.getLocalBounds().getCentre()),
+              "SC-240: apply a groove file from a Place in Clip View");
         check(root.submitEdit("note.setVelocity", {{"clip", id}, {"note", clip->notes.front().id}, {"vel", 113}},
                               "Change Velocity"), "SC-240: edit the first hit to match the second");
         root.frame();
@@ -31983,6 +33465,168 @@ void grooveFileImport(AppCommands &commands, const std::filesystem::path &dir) {
     check(document->ops().undo().ok && document->synchronise() && pool().patterns.empty() &&
               OpJournal(document->store()).headSeq() == before && document->ops().redo().ok &&
               document->synchronise() && pool().patterns.size() == 1, "SC-240: Undo and Redo one groove import");
+    // SC-240 (LIVE-READINGS-20-December-2026): drag a groove from the Groove Pool to a Browser folder
+    // to save it as <name>.agr, then load it into a fresh song and verify every field round-trips.
+    root.frame();
+    const auto savedPool = pool();
+    const auto poolId = savedPool.patterns.empty() ? std::int64_t{0} : savedPool.patterns.begin()->first;
+    int placeRow = -1, effectsRow = -1;
+    for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i) {
+        if (browser.sidebar()[static_cast<std::size_t>(i)].place == "rhythms")
+            placeRow = i;
+        if (browser.sidebar()[static_cast<std::size_t>(i)].name == "Audio Effects")
+            effectsRow = i;
+    }
+    int rescanCount = 0;
+    browser.requestLibraryRescan = [&] { ++rescanCount; };
+    const auto headBeforeSave = OpJournal(document->store()).headSeq();
+    const auto grooveDrag = BrowserPanel::grooveDescription(poolId);
+    const auto effectsAt = effectsRow >= 0 ? browser.sidebarRowBounds(effectsRow).getCentre() : juce::Point<int>{};
+    const auto placeAt = placeRow >= 0 ? browser.sidebarRowBounds(placeRow).getCentre() : juce::Point<int>{};
+    const juce::DragAndDropTarget::SourceDetails placeDrop(grooveDrag, &root.grooves, placeAt);
+    check(poolId > 0 && placeRow >= 0 && effectsRow >= 0 && browser.isInterestedInDragSource(placeDrop),
+          "SC-240: Browser accepts a Groove Pool drag to save a groove file");
+    if (poolId > 0 && placeRow >= 0 && effectsRow >= 0) {
+        browser.itemDropped({grooveDrag, &root.grooves, effectsAt});
+        check(!std::filesystem::exists(place / "Shuffle & Skip.agr") && rescanCount == 0 &&
+                  OpJournal(document->store()).headSeq() == headBeforeSave,
+              "SC-240: dropping a groove on a non-folder Browser label writes no file and adds no Undo step");
+        browser.itemDropped(placeDrop);
+        const auto firstFile = place / "Shuffle & Skip.agr";
+        check(std::filesystem::exists(firstFile) && rescanCount == 1 &&
+                  OpJournal(document->store()).headSeq() == headBeforeSave,
+              "SC-240: dropping a pool groove on a Place writes <name>.agr, rescans, and keeps Undo unchanged");
+        browser.itemDropped(placeDrop);
+        const auto secondFile = place / "Shuffle & Skip 2.agr";
+        check(std::filesystem::exists(secondFile) && rescanCount == 2,
+              "SC-240: saving the same groove name again creates a numbered copy without overwriting");
+        // Current Project lists no groove files, so a groove dropped there would be out of sight.
+        browser.setCurrentProjectSnapshot(std::make_shared<const BrowserLibrarySnapshot>(LibraryListing{}));
+        int projectRow = -1;
+        for (int i = 0; i < static_cast<int>(browser.sidebar().size()); ++i)
+            if (browser.sidebar()[static_cast<std::size_t>(i)].name == "Current Project")
+                projectRow = i;
+        check(projectRow >= 0, "SC-240: the Browser shows Current Project");
+        if (projectRow >= 0) {
+            browser.itemDropped({grooveDrag, &root.grooves, browser.sidebarRowBounds(projectRow).getCentre()});
+            check(!std::filesystem::exists(media::projectFolder(document->store()) / "Shuffle & Skip.agr") &&
+                      rescanCount == 2 && root.error() == "Drop the groove on a folder in Places.",
+                  "SC-240: a groove dropped on Current Project writes no hidden file and names the right target");
+        }
+        browser.setCurrentProjectSnapshot(nullptr);
+        // Drop onto a subfolder row inside the Place with Live-reading amounts (Base 1/8T, 35/82/13/-45).
+        const auto subFolder = place / "Swings";
+        std::filesystem::create_directories(subFolder);
+        auto edited = savedPool.patterns.at(poolId);
+        edited.name = "Groove";
+        edited.base = beat / 3;
+        edited.quantize = 35.;
+        edited.timing = 82.;
+        edited.random = 13.;
+        edited.velocity = -45.;
+        check(root.grooves.write(poolId, edited), "SC-240: update groove amounts before subfolder save");
+        root.frame();
+        showPlace(browser);
+        int subRow = -1;
+        for (int i = 0; i < static_cast<int>(browser.rows().size()); ++i)
+            if (browser.rows()[static_cast<std::size_t>(i)].folder &&
+                browser.rows()[static_cast<std::size_t>(i)].folder->name == "Swings")
+                subRow = i;
+        if (subRow >= 0) {
+            const auto subPoint = browser.list.getPosition() +
+                                  browser.list.getRowPosition(subRow, true).getCentre();
+            browser.itemDropped({grooveDrag, &root.grooves, subPoint});
+        }
+        check(subRow >= 0 && std::filesystem::exists(subFolder / "Groove.agr"),
+              "SC-240: dropping a pool groove on a Place subfolder saves Groove.agr inside that folder");
+        // Load the saved files into a brand-new song with a different Global Amount and verify full parity.
+        auto fresh = ProjectDocument::open(dir / "reload-groove.adi", true, {}, error);
+        check(fresh != nullptr, "SC-240: open a fresh song to reload saved grooves");
+        if (fresh) {
+            test::applyGrooves(fresh->store().db());
+            AdiRootComponent freshRoot(fresh->view(), fresh->ops(), fresh->mailbox(), commands, fresh->views(),
+                                       fresh->sessionState(), "groove-reload");
+            freshRoot.afterEdit = [&] { fresh->synchronise(); };
+            freshRoot.frame();
+            check(freshRoot.grooves.setAmount(88.), "SC-240: set a distinct Global Amount in the fresh song");
+            showPlace(freshRoot.browser);
+            const auto &rows = freshRoot.browser.rows();
+            const auto savedHit = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
+                return row.file && row.file->path == firstFile;
+            });
+            const bool reloaded = savedHit != rows.end() &&
+                                  freshRoot.browser.load(static_cast<int>(savedHit - rows.begin()));
+            const auto freshPool = groove::read(fresh->store().db());
+            check(reloaded && freshPool.patterns.size() == 1 && freshPool.amount == 88.,
+                  "SC-240: reloading saved Shuffle & Skip.agr imports it without changing the fresh song's Global Amount");
+            if (!freshPool.patterns.empty()) {
+                const auto &got = freshPool.patterns.begin()->second;
+                check(got.name == "Shuffle & Skip" && got.base == beat / 6 && got.length == 4 * beat &&
+                          got.quantize == 12.5 && got.timing == 72. && got.random == 9. && got.velocity == -27.,
+                      "SC-240: saved groove round-trips name, grid, length and all four percentages");
+                check(got.notes.size() == 2 && got.notes[0].key == 38 && got.notes[0].vel_on == 77 &&
+                          got.notes[0].start_ticks == beat / 4 && got.notes[0].dur_ticks == beat / 8 &&
+                          got.notes[1].start_ticks == 25 * beat / 16 && got.notes[1].dur_ticks == beat / 4 &&
+                          got.notes[1].vel_on == 113 && got.notes[1].vel_off == 52,
+                      "SC-240: saved groove round-trips every note's position, duration, pitch and velocities");
+            }
+            if (std::filesystem::exists(subFolder / "Groove.agr")) {
+                const auto subPattern = readGrooveFile(subFolder / "Groove.agr");
+                check(subPattern.name == "Groove" && subPattern.base == beat / 3 && subPattern.quantize == 35. &&
+                          subPattern.timing == 82. && subPattern.random == 13. && subPattern.velocity == -45.,
+                      "SC-240: subfolder Groove.agr round-trips Base 1/8T and Live-reading amounts");
+            }
+            fresh->release();
+        }
+    }
+    browser.requestLibraryRescan = {};
+}
+void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId) {
+    juce::Component *table = nullptr;
+    for (auto *child : root.grooves.getChildren())
+        if (auto *viewport = dynamic_cast<juce::Viewport *>(child))
+            table = viewport->getViewedComponent();
+    check(table != nullptr, "SC-240: find the Groove Pool table for pointer edits");
+    if (!table)
+        return;
+    const auto percentages = [&] {
+        const auto &p = root.grooves.pool().patterns.at(grooveId);
+        return std::array{p.quantize, p.timing, p.random, p.velocity};
+    };
+    const auto original = percentages();
+    const auto head = [&] { return OpJournal(root.editStore()).headSeq(); };
+    const auto before = head();
+    const auto gesture = [&](int column, int previewY, int releaseY, bool fine, double value, const char *why,
+                             bool changeShift = false) {
+        // The first pattern starts below the heading. Base precedes the four percentages.
+        const juce::Point<float> down{132.f + (static_cast<float>(column) + 1.5f) * 62.f, 31.f};
+        constexpr int shift = juce::ModifierKeys::shiftModifier;
+        const auto mods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | (fine ? shift : 0));
+        table->mouseDown(pressAt(*table, down, mods));
+        if (previewY != 0)
+            table->mouseDrag(dragAt(*table, down, down.translated(0.f, static_cast<float>(previewY)), mods));
+        check(head() == before, "SC-240: a pool percentage preview writes no edit");
+        const auto last = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | (fine != changeShift ? shift : 0));
+        table->mouseUp(dragAt(*table, down, down.translated(0.f, static_cast<float>(releaseY)), last));
+        root.frame();
+        auto expected = original;
+        expected[static_cast<std::size_t>(column)] = value;
+        check(percentages() == expected && root.grooves.pool().amount == 65., why);
+        if (expected == original)
+            check(head() == before, "SC-240: returning to the starting value adds no Undo step");
+        if (head() != before) {
+            check(root.command(AppCommands::Undo), "SC-240: undo a pool percentage gesture");
+            root.frame();
+            check(head() == before && percentages() == original, "SC-240: one Undo restores all pool percentages");
+        }
+    };
+    gesture(0, -3, -12, false, 47., "SC-240: Quantize follows the last movement on release");
+    gesture(1, 0, 14, false, 68., "SC-240: a quick Timing move works without an intermediate drag");
+    gesture(2, -5, -25, true, 15.5, "SC-240: Shift gives tenths through Random release");
+    gesture(2, -50, -50, true, 18., "SC-240: letting go of Shift before a still release keeps the shown value", true);
+    gesture(2, -50, -50, false, 63., "SC-240: pressing Shift before a still release keeps the shown value", true);
+    gesture(3, 10, 75, false, -100., "SC-240: Velocity reaches its signed lower bound on release");
+    gesture(1, 12, 0, false, 82., "SC-240: returning to the press point cancels the preview");
 }
 void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -32216,6 +33860,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 root.frame();
                 const auto storedPool = pool();
                 const auto* storedGroove = storedPool.forClip(id);
+                if (storedGroove)
+                    groovePoolRelease(root, key);
                 check(storedGroove && storedGroove->base==triplet.base && storedGroove->quantize==35 &&
                       storedGroove->timing==82 && storedGroove->random==13 && storedGroove->velocity==-45 &&
                       storedPool.amount==65. && root.command(AppCommands::Undo),
@@ -32471,6 +34117,29 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
         check(before.size() == 2 && added.size() == 3 && added.front() == before.front() && added.back() == before.back(),
               "double click adds an interior Warp marker without changing either source anchor");
         if (added.size() == 3) {
+            const auto releaseWarp = [&](std::int64_t preview, std::int64_t destination, const char *message) {
+                const auto head = History(document->store()).head();
+                const auto from = added[1].tick;
+                const auto press = eventAt(from);
+                const auto release = dragEvent(from, destination);
+                auto expected = added;
+                expected[1].tick += sample.time.tick(release.x) - sample.time.tick(press.x);
+                sample.mouseDown(press);
+                if (preview != from)
+                    sample.mouseDrag(dragEvent(from, preview));
+                sample.mouseUp(release);
+                root.frame();
+                const bool changed = History(document->store()).head() != head;
+                check(markers() == expected && changed == (destination != from), message);
+                if (changed) {
+                    check(root.command(AppCommands::Undo), "SC-202: undo the Warp marker release");
+                    root.frame();
+                    check(markers() == added, "SC-202: one Undo restores the anchors, frame and tick");
+                }
+            };
+            releaseWarp(2 * textproj::kPPQ, added[1].tick, "SC-202: returning to the source leaves the marker alone");
+            releaseWarp(added[1].tick, 2 * textproj::kPPQ, "SC-202: a quick drag moves only the marker's tick");
+            releaseWarp(2 * textproj::kPPQ, 3 * textproj::kPPQ, "SC-202: the last movement sets the marker's tick");
             sample.mouseDown(eventAt(added[1].tick));
             const auto betweenGridLines = 2 * textproj::kPPQ + textproj::kPPQ / 10;
             sample.mouseDrag(dragEvent(added[1].tick, betweenGridLines));
@@ -32652,8 +34321,18 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                                            static_cast<float>(sample.waveArea().getCentreY())};
             };
             const auto begin = waveformPoint(beat), end = waveformPoint(3 * beat);
+            // SC-210: the pointer may travel farther between the last drag and release.
+            sample.mouseDown(pressAt(sample, end, juce::ModifierKeys::leftButtonModifier));
+            sample.mouseDrag(dragAt(sample, end, begin, juce::ModifierKeys::leftButtonModifier));
+            sample.mouseUp(dragAt(sample, end, end));
+            const auto collapsedMenu = sample.warpContextMenu();
+            bool offersSelection = false;
+            for (juce::PopupMenu::MenuItemIterator it(collapsedMenu); it.next();)
+                offersSelection |= it.getItem().text.startsWith("Warp Selection as");
+            check(!offersSelection, "SC-210: releasing at the starting beat clears the waveform selection");
+
             sample.mouseDown(pressAt(sample, begin, juce::ModifierKeys::leftButtonModifier));
-            sample.mouseDrag(dragAt(sample, begin, end, juce::ModifierKeys::leftButtonModifier));
+            sample.mouseDrag(dragAt(sample, begin, waveformPoint(2 * beat), juce::ModifierKeys::leftButtonModifier));
             sample.mouseUp(dragAt(sample, begin, end));
             sample.onWarpContextMenu = [](juce::Point<int>) {};
             sample.mouseDown(pressAt(sample, begin, juce::ModifierKeys::rightButtonModifier));
@@ -33256,6 +34935,55 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
         edit.mouseUp(dragAt(edit, down, up));
         root.frame();
     };
+    // SC-192: check the release independently of the last preview. Undo each
+    // change so the next gesture starts with the same clip and marker positions.
+    const auto releaseMarker = [&](std::int64_t from, std::int64_t preview, std::int64_t to, int atY,
+                                   auto matches, const char *message) {
+        const auto head = History(document->store()).head();
+        const juce::Point<float> press{x(from), static_cast<float>(atY)};
+        edit.mouseDown(pressAt(edit, press, juce::ModifierKeys::leftButtonModifier));
+        if (from != preview)
+            edit.mouseDrag(dragAt(edit, press, {x(preview), press.y}, juce::ModifierKeys::leftButtonModifier));
+        edit.mouseUp(dragAt(edit, press, {x(to), press.y}));
+        root.frame();
+        const bool changed = History(document->store()).head() != head;
+        check(panel.details() && matches(*panel.details()) && changed == (to != from), message);
+        if (changed) {
+            check(root.command(AppCommands::Undo) && History(document->store()).head() == head,
+                  "SC-192: one Undo restores the waveform before the drag");
+            root.frame();
+        }
+    };
+    releaseMarker(2 * beat, 4 * beat, 2 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 2 * beat; },
+                  "SC-192: returning Start to the press leaves the clip and Undo alone");
+    releaseMarker(2 * beat, 4 * beat, 3 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 3 * beat; },
+                  "SC-192: Start lands where the pointer is released");
+    releaseMarker(6 * beat, 6 * beat, 5 * beat, y - 4, [&](const auto &c) { return c.endMarkerTicks == 5 * beat; },
+                  "SC-192: a quick End drag uses the release point");
+    {
+        const auto oldLeft = edit.time.left;
+        const bool oldSnap = edit.time.grid.snap;
+        edit.time.grid.snap = true;
+        const juce::Point<float> markerPress{x(2 * beat), static_cast<float>(y - 4)};
+        const juce::Point<float> between{x(3 * beat) + 7.f, markerPress.y};
+        const auto shownStart = edit.time.tick(between.x);
+#if JUCE_MAC
+        const auto bypassGrid = juce::ModifierKeys::commandModifier;
+#else
+        const auto bypassGrid = juce::ModifierKeys::altModifier;
+#endif
+        edit.mouseDown(pressAt(edit, markerPress, juce::ModifierKeys::leftButtonModifier));
+        edit.mouseDrag(dragAt(edit, markerPress, between, juce::ModifierKeys::leftButtonModifier | bypassGrid));
+        edit.time.left += 1.;
+        edit.mouseUp(dragAt(edit, markerPress, between));
+        root.frame();
+        check(panel.details() && panel.details()->startMarkerTicks == shownStart,
+              "SC-192: a stationary release keeps the unsnapped Start preview after the view shifts and the modifier lifts");
+        check(root.command(AppCommands::Undo), "SC-192: undo the unsnapped Start move");
+        root.frame();
+        edit.time.left = oldLeft;
+        edit.time.grid.snap = oldSnap;
+    }
     drag(2 * beat, 3 * beat, y - 4);
     check(panel.details() && panel.details()->startMarkerTicks == 3 * beat &&
               root.undoTitle(false) == "Undo Set Clip Start",
@@ -33323,6 +35051,15 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     check(panel.toggleLoop() && panel.setField(Field::Position, 3 * beat) && panel.setField(Field::Length, beat),
           "set a warped loop from beat four to beat five");
     root.frame();
+    releaseMarker(3 * beat, 2 * beat, beat, y - 14,
+                  [&](const auto &c) { return c.loopStartTicks == beat && c.loopLengthTicks == 3 * beat; },
+                  "SC-192: the loop's left edge lands at release and holds the right edge");
+    releaseMarker(4 * beat, 4 * beat, 5 * beat, y - 14,
+                  [&](const auto &c) { return c.loopStartTicks == 3 * beat && c.loopLengthTicks == 2 * beat; },
+                  "SC-192: a quick loop end drag keeps the start");
+    releaseMarker(3 * beat + beat / 2, 2 * beat + beat / 2, 4 * beat + beat / 2, y - 14,
+                  [&](const auto &c) { return c.loopStartTicks == 4 * beat && c.loopLengthTicks == beat; },
+                  "SC-192: the loop brace follows the release, keeping its length");
     drag(3 * beat + beat / 2, 4 * beat + beat / 2, y - 14);
     check(panel.details() && panel.details()->loopStartTicks == 4 * beat &&
               panel.details()->loopLengthTicks == beat,
@@ -33336,6 +35073,30 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
           "a waveform click supplies the sample-local edit point");
     const auto scale = edit.time.scale;
     const juce::Point<float> down{100.f, 6.f}, up{100.f, 26.f};
+    // SC-197: a release can report movement that no drag event delivered.
+    const auto rulerLeft = edit.time.left;
+    const auto rulerUndo = root.undoTitle(false);
+    root.arrangement.followPaused = false;
+    edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseUp(dragAt(edit, down, down.translated(-1.f, 1.f)));
+    check(edit.time.left == rulerLeft && edit.time.scale == scale && !root.arrangement.followPaused,
+          "SC-197: a small slip on the waveform ruler keeps the view and Follow");
+    const auto diagonalRelease = up.translated(-24.f, 0.f);
+    const auto heldBeat = rulerLeft + down.x / scale;
+    edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseUp(dragAt(edit, down, diagonalRelease));
+    check(edit.time.scale > scale && std::abs(edit.time.left + diagonalRelease.x / edit.time.scale - heldBeat) < 1e-6 &&
+              root.arrangement.followPaused && root.undoTitle(false) == rulerUndo,
+          "SC-197: a quick release pans and zooms under the pointer, pauses Follow and leaves Undo alone");
+    edit.time.left = rulerLeft;
+    edit.time.scale = scale;
+    edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseDrag(dragAt(edit, down, up, juce::ModifierKeys::leftButtonModifier));
+    edit.mouseUp(dragAt(edit, down, down));
+    check(std::abs(edit.time.scale - scale) < 1e-6 && std::abs(edit.time.left - rulerLeft) < 1e-6,
+          "SC-197: a release back at the press restores the original waveform view");
+    edit.time.left = rulerLeft;
+    edit.time.scale = scale;
     edit.mouseDown(pressAt(edit, down, juce::ModifierKeys::leftButtonModifier));
     edit.mouseDrag(dragAt(edit, down, up, juce::ModifierKeys::leftButtonModifier));
     edit.mouseUp(dragAt(edit, down, up));
@@ -34193,6 +35954,36 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         editor->mouseUp(dragAt(*editor, bendFrom, {bendFrom.x, bendFrom.y - 40.f}));
         check(editor->shape().size() == 4 && editor->shape()[1].tension != 0. && editor->lineY(bendFrom.x) < bendFrom.y - 2.f,
               "Alt and a drag up bends the stretch between two points up");
+        {
+            // SC-203: releasing a Fade Editor point drag or Alt-bend beyond the last move applies the release position,
+            // while releasing a dragged point back at the press point restores it.
+            const auto beforePt = editor->shape();
+            const auto grip = editor->pointOnScreen(beforePt[1]);
+            const juce::Point<float> mid{grip.x - 20.f, grip.y + 18.f};
+            const juce::Point<float> further{grip.x - 50.f, grip.y + 42.f};
+            editor->mouseDown(pressAt(*editor, grip, left));
+            editor->mouseDrag(dragAt(*editor, grip, mid, left));
+            const auto atMid = editor->shape()[1];
+            editor->mouseUp(dragAt(*editor, grip, further));
+            check(editor->shape()[1].position < atMid.position - .015 && editor->shape()[1].gain < atMid.gain - .04,
+                  "SC-203: releasing a Fade Editor point drag beyond the last move updates the curve");
+            const auto beforeReturn = editor->shape();
+            const auto gripBack = editor->pointOnScreen(beforeReturn[1]);
+            editor->mouseDown(pressAt(*editor, gripBack, left));
+            editor->mouseDrag(dragAt(*editor, gripBack, {gripBack.x + 35.f, gripBack.y - 28.f}, left));
+            editor->mouseUp(dragAt(*editor, gripBack, gripBack));
+            check(editor->shape() == beforeReturn,
+                  "SC-203: releasing a dragged Fade Editor point back at the press point restores it");
+            const auto segFrom = at(.62f);
+            const juce::Point<float> bendMid{segFrom.x, segFrom.y + 16.f};
+            const juce::Point<float> bendFar{segFrom.x, segFrom.y + 52.f};
+            editor->mouseDown(pressAt(*editor, segFrom, alt));
+            editor->mouseDrag(dragAt(*editor, segFrom, bendMid, alt));
+            const double midTension = editor->shape()[1].tension;
+            editor->mouseUp(dragAt(*editor, segFrom, bendFar));
+            check(std::abs(editor->shape()[1].tension - midTension) > .2,
+                  "SC-203: releasing an Alt-drag bend beyond the last move updates the curve tension");
+        }
         editor->mouseDown(pressAt(*editor, editor->tileArea(2).getCentre(), left));
         check(editor->shape() == FadeEditorPanel::preset(2), "a shape tile starts the curve again from it");
         check(head() == start, "nothing is written while the editor is open");
@@ -34531,6 +36322,18 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
                                       return again && (*again)[1] == FadeEditorPanel::preset(4);
                                   }),
                   "a new fade out takes the curve new fades start from, one step of Undo");
+            // SC-203: releasing a clip fade handle (peak or curve) beyond the last drag commits the release position.
+            const auto atSixty = fadeHandles(*current(), false).peakTicks;
+            check(root.command(AppCommands::Undo), "undo fade out before release-beyond-drag check");
+            root.frame();
+            const juce::Point<float> inwardFar{outHandle->x - 110.f, outHandle->y};
+            canvas.mouseDown(pressAt(canvas, *outHandle, left));
+            canvas.mouseDrag(dragAt(canvas, *outHandle, inward, left));
+            canvas.mouseUp(dragAt(canvas, *outHandle, inwardFar));
+            root.frame();
+            check(fadeHandles(*current(), false).peakTicks > atSixty + textproj::kPPQ / 16 &&
+                      root.undoTitle(false) == "Undo Change Fade",
+                  "SC-203: releasing an Arrangement fade peak drag beyond the last move commits the release length");
         }
         // Every other way of making a fade where there was none takes it too: the clip menu's Fade In (5 ms)
         // and the fade editor's own Done.
@@ -35733,6 +37536,23 @@ void fadeEditorCrossfades(AppCommands &commands, const std::filesystem::path &di
                   editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && editor->crossfadeCut() == 3 * q / 2,
               "a drag across the picture slides the cut; Escape puts it back");
         editor->mouseUp(dragAt(*editor, grab, slid));
+        {
+            // SC-196: releasing a crossfade cut slide beyond the last drag updates the cut,
+            // and releasing back at the press point puts it back.
+            const juce::Point<float> slidFar{grab.x + area.getWidth() * .22f, grab.y};
+            editor->mouseDown(pressAt(*editor, grab, left));
+            editor->mouseDrag(dragAt(*editor, grab, slid, left));
+            const auto cutMid = editor->crossfadeCut();
+            editor->mouseUp(dragAt(*editor, grab, slidFar));
+            check(editor->crossfadeCut() > cutMid + q / 20,
+                  "SC-196: releasing a crossfade cut slide beyond the last move updates the cut");
+            const auto cutAfterFar = editor->crossfadeCut();
+            editor->mouseDown(pressAt(*editor, grab, left));
+            editor->mouseDrag(dragAt(*editor, grab, slid, left));
+            editor->mouseUp(dragAt(*editor, grab, grab));
+            check(editor->crossfadeCut() == cutAfterFar,
+                  "SC-196: releasing a slide back at its press point restores its pre-drag cut");
+        }
         const juce::Point<float> farther{grab.x + area.getWidth() * .9f, grab.y};
         editor->mouseDown(pressAt(*editor, grab, left));
         editor->mouseDrag(dragAt(*editor, grab, farther, left));
@@ -39440,6 +41260,89 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
               "Auto Filter shows the current external source clear of the other controls");
         if (auto *tab = button("Envelope")) tab->onClick();
         check(!button("Sidechain Input"), "returning to Envelope hides Audio From");
+
+        // SC-455: releasing a built-in graph drag beyond the last drag event applies the release point,
+        // while a stationary release sends no duplicate move.
+        filter.records = {{.id="1", .name="Type", .playing=0., .text={}},
+                          {.id="3", .name="Frequency", .playing=.5, .text={}},
+                          {.id="4", .name="Resonance", .playing=.3, .text={}}};
+        filter.declared.clear();
+        filter.resolved.entries.clear();
+        for (const auto &r : filter.records) {
+            filter.declared.push_back({r.id, r.name});
+            filter.resolved.entries.push_back({r.id});
+        }
+        auto published = std::make_shared<std::vector<DevicePanelData>>(1, filter);
+        strip.publication = [published] { return published; };
+        view.targetValid = [] { return true; };
+        view.present(filter);
+        view.setSize(892, 247);
+        const auto area = builtin_card::profileFor(filter.uid)->face.graph;
+        const juce::Rectangle<float> graph{892.f * static_cast<float>(area.x) / 1000.f,
+                                           static_cast<float>(DevicePanelView::kTitleHeight) +
+                                               230.f * static_cast<float>(area.y) / 1000.f,
+                                           892.f * static_cast<float>(area.w) / 1000.f,
+                                           230.f * static_cast<float>(area.h) / 1000.f};
+        const auto graphAt = [&](float x, float y) {
+            return juce::Point<float>{graph.getX() + x * graph.getWidth(), graph.getBottom() - y * graph.getHeight()};
+        };
+        const auto start = graphAt(.5f, .3f), mid = graphAt(.65f, .5f), release = graphAt(.8f, .7f);
+        struct PairRecord { engine::ParameterPair pair; engine::ParameterPairEvent event; };
+        std::vector<PairRecord> pairLog;
+        strip.guardedPairGesture = [&](std::int64_t, const engine::ParameterPair &pair, engine::ParameterPairEvent event,
+                                       const engine::DeviceRuntimeToken &, std::uint64_t,
+                                       std::shared_ptr<const gesture::OwnerToken> &) {
+            pairLog.push_back({pair, event});
+            return true;
+        };
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, release));
+        const auto pairValues = [&] {
+            return std::count_if(pairLog.begin(), pairLog.end(),
+                                 [](const PairRecord &r) { return r.event == engine::ParameterPairEvent::Value; });
+        };
+        check(pairLog.size() == 4 && pairLog.front().event == engine::ParameterPairEvent::Begin &&
+                  pairLog.back().event == engine::ParameterPairEvent::End &&
+                  std::abs(pairLog.back().pair[0].second - .8) < .02 &&
+                  std::abs(pairLog.back().pair[1].second - .7) < .02,
+              "SC-455: releasing a paired built-in graph drag beyond the last move updates both axes");
+        pairLog.clear();
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, mid));
+        check(pairValues() == 1 && pairLog.back().event == engine::ParameterPairEvent::End &&
+                  std::abs(pairLog.back().pair[0].second - .65) < .02 &&
+                  std::abs(pairLog.back().pair[1].second - .5) < .02,
+              "SC-455: a stationary release on a paired built-in graph sends no duplicate movement");
+
+        // Same release rule for a single-axis built-in graph handle.
+        strip.guardedPairGesture = {};
+        struct SingleRecord { engine::ParamEventKind kind; double value; };
+        std::vector<SingleRecord> singleLog;
+        strip.guardedGesture = [&](std::int64_t, const std::string &, engine::ParamEventKind kind, double value,
+                                   const engine::DeviceRuntimeToken &, std::uint64_t) {
+            singleLog.push_back({kind, value});
+            return true;
+        };
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, release));
+        const auto singleValues = [&] {
+            return std::count_if(singleLog.begin(), singleLog.end(),
+                                 [](const SingleRecord &r) { return r.kind == engine::ParamEventKind::Value; });
+        };
+        check(singleLog.size() == 4 && singleLog.front().kind == engine::ParamEventKind::Begin &&
+                  singleLog.back().kind == engine::ParamEventKind::End &&
+                  std::abs(singleLog.back().value - .8) < .02,
+              "SC-455: releasing a single-axis built-in graph drag beyond the last move updates its parameter");
+        singleLog.clear();
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, mid));
+        check(singleValues() == 1 && singleLog.back().kind == engine::ParamEventKind::End &&
+                  std::abs(singleLog.back().value - .65) < .02,
+              "SC-455: a stationary release on a single-axis built-in graph sends no duplicate movement");
     }
     DevicePanelData hosted;
     hosted.id = 17;
@@ -39709,8 +41612,10 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     root.devices.submit = [&](const std::string &op, Payload payload) {
         return document->deviceAction(op, std::move(payload));
     };
+    int xyUpdates = 0;
     root.devices.guardedPairGesture = [&](auto dev, const auto &values, auto event, const auto &runtime,
                                           auto instance, auto &owner) {
+        if (event == engine::ParameterPairEvent::Value) ++xyUpdates;
         return document->parameterPairGestureExpected(dev, values, event, runtime, instance, owner);
     };
     std::int64_t now = 0;
@@ -39754,7 +41659,9 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     mouse(centre, {});
     mouse(centre, juce::ModifierKeys::leftButtonModifier);
     mouse(corner, juce::ModifierKeys::leftButtonModifier);
+    const int beforeRelease = xyUpdates;
     mouse(corner, {});
+    check(beforeRelease > 0 && xyUpdates == beforeRelease, "SC-326: no duplicate move on a stationary release");
     frame();
     check(knobs->getParam("0000001f").normalized > .85 && knobs->getParam("gain").normalized > .85 && head() != before,
           "SC-326: an upper-right drag raises both parameters on the hosted device");
@@ -39764,6 +41671,19 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     frame();
     check(undone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
               knobs->getParam("gain").normalized == .25, "SC-326: one Undo restores both controls");
+    // A quick movement can put the release beyond the last drag update.
+    const auto opposite = surface.getLocalPoint(pad, juce::Point<int>{4, pad->getHeight() - 4}).toFloat();
+    mouse(centre, {});
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(centre.translated(6.f, -4.f), juce::ModifierKeys::leftButtonModifier);
+    mouse(opposite, {});
+    frame();
+    check(knobs->getParam("0000001f").normalized < .1 && knobs->getParam("gain").normalized < .1 && head() != before,
+          "SC-326: both X-Y values follow the release beyond the last drag update");
+    const bool releaseUndone = head() != before && root.command(AppCommands::Undo);
+    frame();
+    check(releaseUndone && head() == before && knobs->getParam("0000001f").normalized == .5 &&
+              knobs->getParam("gain").normalized == .25, "SC-326: undo the whole quick gesture once");
     check(document->deviceAction("device.setPanel", {{"dev", id}, {"params", Payload::array({"gain"})}}),
           "SC-326: hide Cutoff");
     frame();
@@ -41902,6 +43822,22 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
     root.midiInputPorts = {{"in:keys", "Keyboard"}, {"in:pads", "Drum Pads"}};
     choose(row(root.mixer, midiId), {12.f, 8.f}, Chooser::MidiFrom, "All Ins", "Keyboard");
     root.frame(); // menu labels and actions use the frame's pinned snapshot
+    const auto routeReads = [&](const juce::String &title, const juce::String &value) {
+        if (auto *strip = row(root.mixer, midiId))
+            for (auto *child : strip->getChildren())
+                if (child->getTitle() == title)
+                    if (auto *button = dynamic_cast<juce::Button *>(child))
+                        // The button accessibility handler reads its help from the tooltip.
+                        return button->getTooltip() == value;
+        return false;
+    };
+    check(routeReads("Input Type", "Keyboard") && routeReads("Input Channel", "All Channels") &&
+              routeReads("Output Type", "No Output"),
+          "SC-590: Arrangement routing buttons describe their full current choices in accessible help");
+    root.midiInputPorts.front().name = "Studio Keyboard";
+    check(routeReads("Input Type", "Studio Keyboard"),
+          "SC-590: routing help follows a port rename without waiting for a project change");
+    root.midiInputPorts.front().name = "Keyboard";
     choose(row(root.mixerView, midiId), {12.f, 54.f}, Chooser::MidiChannel, "All Channels", "2");
     const auto *routedMidi = root.current()->findTrack(midiId);
     check(routedMidi && routedMidi->inputRef == engine::midiInputRef({"in:keys", 2}),
@@ -41970,6 +43906,39 @@ void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir
           !root.current()->findTrack(midiId)->midiTrackOutput && root.command(AppCommands::Undo) && sentToTrack() &&
           root.command(AppCommands::Redo) && root.setTrackMidiOutput(midiId, {}, internal) && sentToTrack(),
           "SC-277: switching between hardware and a track in either direction is one exclusive edit");
+    check(root.setTrackMidiOutput(receiver, midiRoute), "SC-277: the second track sends to hardware");
+    root.frame();
+    auto *senderStrip = row(root.mixerView, midiId);
+    check(senderStrip != nullptr, "SC-277: the sending strip is visible");
+    if (senderStrip) {
+        juce::PopupMenu outputs;
+        senderStrip->onRoutingMenu = [&](Chooser, juce::PopupMenu menu) { outputs = std::move(menu); };
+        senderStrip->mouseDown(pressAt(*senderStrip, {12.f, 110.f}, juce::ModifierKeys::leftButtonModifier));
+        senderStrip->onRoutingMenu = {};
+        senderStrip->bind(receiver); // The mixer reuses the strip while MIDI To is open.
+        const auto stalePick = [&](const juce::PopupMenu &menu, const char *label) {
+            for (juce::PopupMenu::MenuItemIterator it(menu, true); it.next();) {
+                const auto &item = it.getItem();
+                if (item.text != label || !item.isEnabled || !item.action) continue;
+                const auto before = OpJournal(document->store()).headSeq();
+                item.action();
+                if (OpJournal(document->store()).headSeq() != before) {
+                    root.command(AppCommands::Undo); // Keep the next probe independent.
+                    return false;
+                }
+                return sentToTrack() && root.current()->findTrack(receiver)->midiOutput == midiRoute;
+            }
+            return false;
+        };
+        juce::PopupMenu hardware;
+        for (juce::PopupMenu::MenuItemIterator it(outputs); it.next();)
+            if (const auto &item = it.getItem(); item.text == "Hardware Synth" && item.subMenu)
+                hardware = *item.subMenu;
+        check(stalePick(outputs, "No Output"), "SC-277: a stale No Output cannot clear another track");
+        check(stalePick(hardware, "Channel 8"), "SC-277: a stale channel cannot reroute another track");
+        check(stalePick(hardware, "Channels 14-15"), "SC-277: a stale MPE zone cannot reroute another track");
+        senderStrip->bind(midiId);
+    }
     root.frame();
     const auto undo = root.undoTitle(false);
     choose(row(root.mixerView, mainId), {12.f, 125.f}, Chooser::MainOut, "Speakers", "Headphones", "3/4");
@@ -43451,6 +45420,11 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
                               {{"id", laterId}, {"track", 3}, {"kind", "midi"}, {"pos", 6 * bar}, {"length", bar}},
                               "Create Clip"),
           "SC-692: MIDI clips in the third and the seventh bar");
+    // One beat is left over just before the brace. Both scrub menu repairs would move it.
+    const auto quarter = bar / 4;
+    for (const auto &[tick, numerator] : {std::pair{bar, 3}, std::pair{2 * bar, 4}})
+        check(root.submitEdit("project.insertTimeSignature", {{"pos", tick}, {"num", numerator}, {"den", 4}},
+                              "Insert Time Signature"), "SC-692: leave a one-beat fragment before the brace");
     check(root.armTrack(4, false) && root.armTrack(2, true), "SC-692: arm 3 Audio and 1 MIDI");
     root.mark(DirtySet::All);
     frame();
@@ -43485,12 +45459,16 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
     };
     // The take: Record from stopped, 3 Audio and 1 MIDI armed before the selection is made.
     check(root.command(AppCommands::ArrangementRecord) && document->recording(), "SC-692: Record records");
+    for (int b = 0; b < 4096 && !document->mailbox().playing(); ++b)
+        block();
+    check(document->mailbox().playing(), "SC-692: the take is rolling before the first edit");
     for (int b = 0; b < 8; ++b)
         block();
     frame();
     std::vector<std::string> logged;
     root.onStatusMessage = [&](const std::string &message) { logged.push_back(message); };
     const auto refused = [&](const char *what, auto &&press) {
+        const auto position = document->mailbox().position();
         const auto history = document->ops().nextUndo();
         root.say({});
         logged.clear();
@@ -43503,7 +45481,8 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
               (std::string("SC-692: ") + what + " changes nothing while a take runs").c_str());
         check(root.error() == "Loop, Punch and the loop brace can be changed after the current take finishes.",
               (std::string("SC-692: ") + what + " says why in one sentence").c_str());
-        check(document->recording(), (std::string("SC-692: the take goes on after ") + what).c_str());
+        check(document->recording() && document->mailbox().playing() && document->mailbox().position() == position + 4 * io.frames,
+              (std::string("SC-692: the take goes on after ") + what).c_str());
         check(logged == std::vector<std::string>{"Loop, Punch and the loop brace can be changed after the current take finishes."},
               (std::string("SC-699: ") + what + ": the diagnostic log has the sentence once").c_str());
     };
@@ -43520,6 +45499,33 @@ void takeKeepsBraceThroughTimeEdits(AppCommands &commands, settings::AppSettings
     check(std::min(geo.selection.start, geo.selection.end) == 2 * bar, "SC-692: the refused move keeps the selection");
     check(settings.set("editing.linkLoopToSelection", false, {}, refusal), "SC-692: Link Loop to Selection off");
     commands.reload();
+    // Keep a real time copy containing the third bar's clip. A refused cut must not replace it.
+    check(root.command(AppCommands::CopyTime) && std::holds_alternative<clip_edit::TimeCopy>(commands.clipClipboard().held),
+          "SC-692: Copy Time during a take keeps the selected material");
+    const auto copied = commands.clipboardGeneration();
+    check(selectTime(0, bar), "SC-692: select a whole bar before the fragment");
+    refused("Cut Time", [&] { root.command(AppCommands::CutTime); });
+    const auto *time = std::get_if<clip_edit::TimeCopy>(&commands.clipClipboard().held);
+    check(commands.clipboardGeneration() == copied && time && time->ticks == bar &&
+              time->material.selection.begin.value == 2 * bar && time->material.selection.end.value == 3 * bar,
+          "SC-692: refusing Cut Time keeps the original copy");
+    refused("Paste Time", [&] { root.command(AppCommands::PasteTime); });
+    refused("Duplicate Time", [&] { root.command(AppCommands::DuplicateTime); });
+    commands.clipClipboard().held = std::monostate{};
+    const auto repair = [&](const char *name) {
+        const auto menu = root.arrangement.scrub.menu(7 * quarter + quarter / 2);
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text == name && item.isEnabled && item.action) {
+                item.action();
+                return;
+            }
+        }
+        check(false, "SC-692: the scrub menu offers the fragmentary bar repair");
+    };
+    for (const auto *name : {"Delete Fragmentary Bar Time", "Complete Fragmentary Bar (Insert Time)"})
+        refused(name, [&] { repair(name); });
+
     // The bar before the brace: deleting it pulls the brace back, inserting it pushes the brace on.
     check(selectTime(bar, 2 * bar), "SC-692: a time selection in the bar before the brace");
     refused("Delete Time", [&] { root.command(AppCommands::DeleteTime); });
@@ -43798,7 +45804,8 @@ void exportTimeParts() {
     ExportSurroundings around;
     around.song = ExportRange{0, choices.lengthTicks};
     ExportPage page(choices, {{0, "Main"}}, {{0, 4, 4}, {whole, 3, 8}}, around);
-    const auto gesture = [](juce::TextEditor &field, int character, int rise, const juce::String &typed) {
+    const auto gesture = [](juce::TextEditor &field, int character, int rise, const juce::String &typed,
+                            std::optional<int> preview = std::nullopt) {
         const auto down = field.getTextBounds({character, character + 1}).getBounds().getCentre().toFloat();
         const auto end = down.translated(0.f, static_cast<float>(-rise));
         const auto now = juce::Time::getCurrentTime();
@@ -43808,9 +45815,10 @@ void exportTimeParts() {
                                     0.f, 0.f, 0.f, 0.f, &field, &field, now, down, now, 1, moved);
         };
         field.mouseDown(event(down, false));
-        if (rise != 0)
-            field.mouseDrag(event(end, true));
-        field.mouseUp(event(end, rise != 0));
+        const int intermediate = preview.value_or(rise);
+        if (intermediate != 0)
+            field.mouseDrag(event(down.translated(0.f, static_cast<float>(-intermediate)), true));
+        field.mouseUp(event(end, rise != 0 || intermediate != 0));
         if (typed.isNotEmpty()) {
             const auto digit = typed[0];
             field.keyPressed(juce::KeyPress(static_cast<int>(digit), {}, digit));
@@ -43831,6 +45839,15 @@ void exportTimeParts() {
     gesture(page.length, 4, 4, {});
     check(page.length.getText() == "2.2.1" && page.choices().lengthTicks == whole + whole / 16,
           "SC-536: dragging the length sixteenth advances one sixteenth under the new meter");
+    gesture(page.start, 0, 0, {}, 4);
+    check(page.start.getText() == "2.3.1" && page.choices().startTicks == whole + whole / 4,
+          "SC-536: releasing Render Start back at the press restores the original bar");
+    gesture(page.length, 4, 4, {}, 0);
+    check(page.choices().lengthTicks == whole + whole / 8,
+          "SC-536: Render Length follows a quick release without a preview");
+    gesture(page.length, 4, -4, {}, 4);
+    check(page.choices().lengthTicks == whole + whole / 16,
+          "SC-536: Render Length uses the released step even across a change of direction");
     gesture(page.start, 2, 0, "4");
     check(!page.exportButton.isEnabled() && std::ranges::any_of(page.refusals(), [](const std::string &reason) {
               return reason.find("not a position") != std::string::npos;
@@ -45301,6 +47318,26 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
           "with 2 MIDI and 3 Audio selected, a drag on 2 MIDI moves both by -6 dB, in one step");
     check(root.command(AppCommands::Undo) && std::abs(volumeOf(3)) < 1e-6 && std::abs(volumeOf(4) + 9) < 1e-6,
           "one Undo takes both back");
+    // No intervening drag. The button is already up when the first movement reaches the fader.
+    {
+        root.frame();
+        auto &fader = three->volume;
+        const auto centre = fader.getLocalBounds().getCentre().toFloat();
+        const auto down = pressAt(fader, centre,
+                                  juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+        juce::ModifierKeys::currentModifiers = down.mods;
+        fader.mouseDown(down);
+        letGo();
+        fader.mouseUp(down.withNewPosition(centre.translated(0, -25)));
+        root.frame();
+        const double change = volumeOf(4) + 9.;
+        check(change > 0. && std::abs(volumeOf(3) - change) < 1e-6 && document->ops().nextUndo() &&
+                  document->ops().nextUndo()->opCount == 2,
+              "SC-82: a quick Shift drag still moves both selected faders by the same amount");
+        if (change > 0.)
+            check(root.command(AppCommands::Undo) && std::abs(volumeOf(3)) < 1e-6 && std::abs(volumeOf(4) + 9) < 1e-6,
+                  "SC-82: one Undo restores both faders after a quick drag");
+    }
     // AU-04: the right button opens the fader's menu and moves nothing (JUCE's Slider would drag on it).
     {
         root.frame();
@@ -45537,15 +47574,15 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         }
         sel.track = sel.toTrack = 0;
         root.frame();
-        const auto dragFader = [&](int modifiers) {
+        const auto dragFader = [&](int modifiers, float preview = -25.f) {
             auto &box = three->volume;
             const auto centre = box.getLocalBounds().getCentre().toFloat();
             const juce::ModifierKeys buttons(juce::ModifierKeys::leftButtonModifier | modifiers);
             juce::ModifierKeys::currentModifiers = buttons;
             box.mouseDown(pressAt(box, centre, buttons));
-            box.mouseDrag(dragAt(box, centre, centre.translated(0, -25), buttons));
+            box.mouseDrag(dragAt(box, centre, centre.translated(0, preview), buttons));
             letGo();
-            box.mouseUp(pressAt(box, centre));
+            box.mouseUp(dragAt(box, centre, centre.translated(0, -25), buttons));
             root.frame();
             return volumeOf(4);
         };
@@ -45556,6 +47593,12 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
         root.frame();
         const double fine = dragFader(juce::ModifierKeys::shiftModifier) - start;
         check(plain > 0 && fine > 0 && fine < plain, "SC-82: Shift makes an equal fader drag finer");
+        check(root.command(AppCommands::Undo) && volumeOf(4) == start,
+              "SC-82: Undo restores the fader after a fine drag");
+        root.frame();
+        const double quick = dragFader(juce::ModifierKeys::shiftModifier, -10.f) - start;
+        check(std::abs(quick - fine) < 1e-9 && document->ops().nextUndo() && document->ops().nextUndo()->opCount == 1,
+              "SC-82: a fine fader drag writes the same level once when the last movement arrives on release");
     }
     // Without the live gesture, the release commits as before.
     root.beginMixerDrag = nullptr;
@@ -46229,11 +48272,27 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
         root.toggleMidiMap();
         return !root.midiMapMode();
     };
+    const auto mappingPaths = [&] {
+        root.toggleMidiMap();
+        root.frame();
+        root.refreshMidiControls();
+        juce::String paths;
+        for (auto *panel : root.getChildren())
+            if (panel->getTitle() == "MIDI Map Mode")
+                for (auto *child : panel->getChildren())
+                    if (auto *list = dynamic_cast<juce::ListBox *>(child); list && list->getTitle() == "MIDI Mappings")
+                        for (int i = 0; i < list->getListBoxModel()->getNumRows(); ++i)
+                            paths << list->getListBoxModel()->getNameForRow(i) << "\n";
+        root.toggleMidiMap();
+        return paths;
+    };
     // SC-460 / SC-59 (DF-W85): Edit MIDI Map on an untouched Send prepares the silent route and binds it.
     check(learnFromMenu(*row, sendKnob, 23), "SC-460: Edit MIDI Map on an untouched Send arms and learns a CC");
     if (const auto *created = findSend(root.current()->sends, 4, destination)) {
         check(created->gainDb == kSendSilenceDb && boundTarget(sendTarget(created->id, {}), 23),
               "SC-460: untouched Send Edit MIDI Map creates the silent route and stores its controller binding");
+        check(mappingPaths().contains("3 Audio / Mixer / Send A"),
+              "SC-460: MIDI Mappings identifies the send by its numbered source track and return");
         while (History(document->store()).head() != beforeSend)
             check(root.command(AppCommands::Undo), "SC-460: undo untouched Send MIDI Map and silent route");
     }
@@ -46269,6 +48328,9 @@ void mixerAutomationMenus(AppCommands &commands, const std::filesystem::path &di
           "SC-460: Edit MIDI Map on Volume arms MIDI Map Mode and binds Track Volume");
     check(learnFromMenu(*row, row->pan, 22) && boundTarget(pan, 22),
           "SC-460: Edit MIDI Map on Pan arms MIDI Map Mode and binds Track Pan");
+    const auto paths = mappingPaths();
+    check(paths.contains("3 Audio / Mixer / Volume") && paths.contains("3 Audio / Mixer / Pan"),
+          "SC-460: mapped Volume and Pan show the same numbered track as its send");
     const auto activator = activatorTarget(4);
     const auto openButtonMenu = [&](juce::Component &button) {
         const int before = requests;
@@ -47742,6 +49804,37 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     geometry.left = 0;
     root.arrangement.changed();
     root.frame();
+    const auto dragTempo = [&](bool preview, bool cancel, bool slip = false) {
+        for (const auto &body : canvas.laneBodies()) {
+            if (body.track->id != 1 || body.target != tempo)
+                continue;
+            const auto level = static_cast<float>(automationLevel(automationRange(tempo), 100.));
+            const juce::Point<float> press{static_cast<float>(geometry.x(beat)),
+                                           body.scaleBottom - level * (body.scaleBottom - body.top)};
+            const juce::Point<float> release{slip ? press.x + 1.f : static_cast<float>(geometry.x(2 * beat)), press.y};
+            const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+            const auto id = pointAt(beat);
+            const auto before = OpJournal(document->store()).headSeq();
+            canvas.mouseDown(pressAt(canvas, press, left));
+            if (preview) canvas.mouseDrag(dragAt(canvas, press, press.translated(12.f, 0.f), left));
+            if (cancel) canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+            canvas.mouseUp(dragAt(canvas, press, release, left));
+            root.frame();
+            check(canvas.automationValueReadout().isEmpty(), "SC-547: release clears the tempo drag readout");
+            const bool changed = OpJournal(document->store()).headSeq() != before;
+            const bool moved = id && !pointAt(beat) && pointAt(2 * beat) == id &&
+                               root.current()->tempo->bpmAt(2 * beat) == 100.;
+            if (changed && !undoTempo()) return false;
+            if (cancel) return id && pointAt(beat) == id && !changed;
+            root.frame();
+            return moved && pointAt(beat) == id && root.current()->tempo->bpmAt(2 * beat) == 130.;
+        }
+        return false;
+    };
+    check(dragTempo(true, false), "SC-547: drag a Song Tempo point one beat and undo the move");
+    check(dragTempo(false, false), "SC-547: the first motion at release also moves the Song Tempo point");
+    check(dragTempo(false, true), "SC-547: Escape before release protects the tempo map and Undo");
+    check(dragTempo(false, true, true), "SC-547: Escape before a one-pixel release prevents a click deletion");
     const auto selectTempo = [&] {
         for (const auto &body : canvas.laneBodies()) {
             if (body.track->id != 1 || body.target != tempo)
@@ -50164,6 +52257,27 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     if (bent)
         check(root.command(AppCommands::Undo) && undoStep() == beforeDrag && points() == original,
               "one Undo restores the original straight segment");
+    if (!resetTo(beforeDrag))
+        return;
+
+    // SC-347: compare with a full preview at the same release height.
+    const auto opposite = start.translated(0.f, -12.f);
+    canvas.mouseDown(pressAt(canvas, start, bend));
+    canvas.mouseDrag(dragAt(canvas, start, opposite, bend));
+    canvas.mouseUp(dragAt(canvas, start, dragged, bend));
+    root.frame();
+    check(points() == edited, "SC-347: release on the other side of the line commits the final bend");
+    check(root.command(AppCommands::Undo) && undoStep() == beforeDrag && points() == original,
+          "SC-347: the final bend is a single Undo step");
+    if (!resetTo(beforeDrag))
+        return;
+
+    canvas.mouseDown(pressAt(canvas, start, bend));
+    canvas.mouseDrag(dragAt(canvas, start, dragged, bend));
+    canvas.mouseUp(dragAt(canvas, start, start, bend));
+    root.frame();
+    check(points() == original && undoStep() == beforeDrag,
+          "SC-347: returning to the press height on release leaves the line and Undo unchanged");
     if (!resetTo(beforeDrag))
         return;
 
@@ -56728,6 +58842,16 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Browser devices)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--info-text-only") {
+        objectInfoText(commands, temp.path());
+        std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--browser-edge-only") {
+        browserEdgeResize(commands, temp.path());
+        std::printf("%d checks, %d failures (Browser edge)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--browser-clip-only") {
         browserClipDrop(temp.path());
         std::printf("%d checks, %d failures (Browser clip)\n", checks, failures);
@@ -56742,6 +58866,18 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--take-time-edits-only") {
         takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
         std::printf("%d checks, %d failures (time edits during a take)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--fade-release-only") {
+        clipFades(commands, settings, temp.path());
+        clipVolumeCurveVisibility(commands, temp.path());
+        fadeEditorCrossfades(commands, temp.path());
+        std::printf("%d checks, %d failures (fade release)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--trim-start-only") {
+        trimClipStart(commands, temp.path());
+        std::printf("%d checks, %d failures (trim clip start)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--arrangement-crop-only") {
@@ -56965,6 +59101,7 @@ int main(int argc, char **argv) {
         rackAutoSelect(commands, temp.path());
         rackAutoSelectFollowsSong(temp.path());
         rackAutoSelectPlainSong(commands, temp.path());
+        rackAutoSelectCopiedBeforeEdit(commands, temp.path());
         rackMixer(commands, temp.path(), false);
         std::printf("%d checks, %d failures (rack navigation)\n", checks, failures);
         return failures ? 1 : 0;
@@ -56990,6 +59127,16 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--plugin-windows-only") {
         pluginWindows(commands, settings, temp.path());
         std::printf("%d checks, %d failures (plug-in windows)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--clip-multi-only") {
+        clipViewMulti(commands, temp.path());
+        std::printf("%d checks, %d failures (multi-clip Clip View)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--clip-controller-only") {
+        clipControllerEnvelope(commands, temp.path());
+        std::printf("%d checks, %d failures (MIDI clip controller envelopes)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mixview-only") {
@@ -60666,6 +62813,16 @@ int main(int argc, char **argv) {
         grip.mouseDown(pressAt(grip, press));
         grip.mouseDrag(dragAt(grip, press, press.translated(0.f, -20.f)));
         check(integrated.state().mixerViewHeight == 341, "SC-643: a twenty-pixel drag advances one eighteen-pixel step");
+        grip.mouseUp(dragAt(grip, press, press.translated(0.f, -37.f)));
+        check(integrated.state().mixerViewHeight == 359,
+              "SC-643: the last movement crosses a second mixer height step before release");
+        grip.mouseDown(pressAt(grip, press));
+        const auto previewGrip = press.translated(0.f, -18.f);
+        grip.mouseDrag(dragAt(grip, press, previewGrip));
+        integrated.resizeMixerView(350);
+        grip.mouseUp(dragAt(grip, press, previewGrip));
+        check(integrated.state().mixerViewHeight == 350,
+              "SC-643: a stationary release preserves the mixer height already on screen");
         integrated.resizeMixerView(341);
         integrated.frame();
         check(!columns.empty() && columns[0]->volume.getTextBoxPosition() == juce::Slider::NoTextBox,
@@ -61602,6 +63759,7 @@ int main(int argc, char **argv) {
     trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
     trace("rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
     trace("rackAutoSelectPlainSong", [&] { rackAutoSelectPlainSong(commands, temp.path()); });
+    trace("rackAutoSelectCopiedBeforeEdit", [&] { rackAutoSelectCopiedBeforeEdit(commands, temp.path()); });
     trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
     trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
     trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });

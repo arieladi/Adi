@@ -80,6 +80,17 @@ bool GroovePoolView::write(Id id, const groove::Pattern& p) {
     try { return root_.submitEdit("groove.set",groove::edit(id,p),"Edit Groove"); }
     catch (const std::exception& ex) { root_.say(ex.what()); return false; }
 }
+std::optional<groove::Pattern> GroovePoolView::patternFor(Id key) const {
+    if (key < 0) {
+        const auto& swings = groove::swings();
+        if (const auto found = swings.find(key); found != swings.end())
+            return found->second;
+        return std::nullopt;
+    }
+    if (const auto found = pool_.patterns.find(key); found != pool_.patterns.end())
+        return found->second;
+    return std::nullopt;
+}
 void GroovePoolView::remove(Id id) {
     if (id) root_.submitEdit("groove.set",{{"id",id},{"pattern",Payload::object()}},"Remove Groove");
 }
@@ -180,12 +191,14 @@ void GroovePoolView::Table::mouseDown(const juce::MouseEvent& e) {
         menu.showMenuAsync(juce::PopupMenu::Options{}.withTargetComponent(this));
     } else if (e.x>=nameWidth) {
         field = (e.x-nameWidth)/cellWidth;
+        pointer = e.position;
         if (field>0 && field<columns) original = *values(preview)[static_cast<std::size_t>(field-1)];
     }
 }
 void GroovePoolView::Table::mouseDrag(const juce::MouseEvent& e) {
     if (field>0 && field<columns) {
         auto& v = *values(preview)[static_cast<std::size_t>(field-1)];
+        pointer = e.position;
         v = std::clamp(original-e.getDistanceFromDragStartY()*(e.mods.isShiftDown()?.1:1.),field==4?-100.:0.,100.);
         repaint();
     } else if (selected && e.getMouseDownX()<nameWidth && e.mouseWasDraggedSinceMouseDown()) {
@@ -193,7 +206,10 @@ void GroovePoolView::Table::mouseDrag(const juce::MouseEvent& e) {
             if (!container->isDragAndDropActive()) container->startDragging(BrowserPanel::grooveDescription(selected),this);
     }
 }
-void GroovePoolView::Table::mouseUp(const juce::MouseEvent&) {
+void GroovePoolView::Table::mouseUp(const juce::MouseEvent& e) {
+    // The final motion may arrive only on release. Never start a name drag here. A still release keeps
+    // the preview, also when Shift was let go first.
+    if (field>0 && field<columns && e.position!=pointer) mouseDrag(e);
     const int column = std::exchange(field,-1);
     if (column>0 && column<columns && *values(preview)[static_cast<std::size_t>(column-1)]!=original)
         panel.write(selected,preview);

@@ -8872,6 +8872,92 @@ void arrangementMidiRecordHeldNote(const std::filesystem::path &path) {
               curves.front().points.size() == 1 && curves.front().points.front().value == 2.0f,
           "the bend of a key that stays keeps its note, and the dropped key's bend is gone");
 }
+// SC-563 and SC-565. Record starts 50 frames before the wrap. A release played just before
+// Record arrives in pass two, after another note at the same index in that pass has finished.
+void arrangementMidiLateReleaseAcrossWrap(const std::filesystem::path &path) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(path, true, {}, error);
+    check(doc != nullptr, "SC-563: a project for a late release across a loop wrap");
+    if (!doc)
+        return;
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr auto beat = textproj::kPPQ;
+    const auto ticks = [](std::int64_t frames) { return (frames * textproj::kPPQ + 12000) / 24000; };
+    check(set("track.setArm", {{"id", 2}, {"armed", true}}) &&
+              set("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+              set("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
+              set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", beat}}) && doc->synchronise(),
+          "SC-563: an armed MIDI track with monitoring off and a one-beat loop");
+    doc->prepare(48000, 64);
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, nullptr, 2, 0, 64, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    auto &session = doc->session();
+    using engine::EventType;
+    constexpr std::int64_t start = 640;
+    check(session.enqueueMidiInput(600, {0, EventType::NoteOn, 0, 67, 1, 0, .8}, 600),
+          "SC-563: the driver sees a key held just before Record");
+    while (io.streamTimeSamples < start)
+        block();
+    if (!doc->startRecording(beat - ticks(50), 0, false)) {
+        check(false, "SC-563: start a MIDI take just before the loop end");
+        return;
+    }
+    const auto pitch = static_cast<std::uint16_t>(ExpressionDim::Pitch);
+    check(session.enqueueMidiInput(start + 10, {0, EventType::NoteOn, 0, 60, 2, 0, .8}, start + 10) &&
+              session.enqueueMidiInput(start + 60, {0, EventType::NoteOn, 0, 72, 3, 0, .7}, start + 60) &&
+              session.enqueueMidiInput(start + 70, {0, EventType::NoteExpression, 0, pitch, 3, 0, 2.}, start + 70) &&
+              session.enqueueMidiInput(start + 85, {0, EventType::NoteOff, 0, 72, 3, 0, .25}, start + 85) &&
+              session.enqueueMidiInput(start + 100, {0, EventType::NoteOff, 0, 67, 1, 0, .5}, start - 5) &&
+              session.enqueueMidiInput(start + 110, {0, EventType::NoteExpression, 0, pitch, 2, 0, 1.}, start + 110) &&
+              session.enqueueMidiInput(start + 135, {0, EventType::NoteOff, 0, 60, 2, 0, .5}, start + 135),
+          "SC-563: a held note, a second-pass note and the late release reach the recorder");
+    while (io.streamTimeSamples < start + 640)
+        block();
+    const auto live = doc->liveMidiTakes();
+    check(live.size() == 1 && live.front().notes.size() == 2 && live.front().notes[0].key == 60 &&
+              live.front().notes[1].key == 72,
+          "SC-563: only the key released before Record disappears from the live take");
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-563: the loop take settles");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && !landed->clips.empty(), "SC-563: the loop take lands");
+    if (!landed || !landed->ok || landed->clips.empty())
+        return;
+    const auto read = engine::readClipDetails(doc->store(), landed->clips.back(), true, true);
+    check(read.clip && read.clip->notes.size() == 2 &&
+              std::ranges::none_of(read.clip->notes, [](const auto &note) { return note.key == 67; }),
+          "SC-563: the finished clip drops only the key released before Record");
+    if (!read.clip)
+        return;
+    const auto keeps = [&](int key, std::int64_t onset, std::int64_t length, int release, float bend) {
+        for (const auto &note : read.clip->notes) {
+            if (note.key != key || note.startTicks != onset || note.durationTicks != length ||
+                note.releaseVelocity != release)
+                continue;
+            for (const auto &curve : read.clip->noteExpressions.curves)
+                if (curve.noteId == note.id && curve.points.size() == 1 && curve.points.front().value == bend)
+                    return true;
+        }
+        return false;
+    };
+    check(keeps(60, beat - ticks(40), ticks(125), 64, 1.f),
+          "SC-565: the first pass keeps the whole held note and its bend after the wrap");
+    check(keeps(72, ticks(10), ticks(25), 32, 2.f),
+          "SC-563: the second pass keeps its own note, release and bend");
+}
 void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) {
     std::string error;
     constexpr int upstream = 16;
@@ -11089,6 +11175,93 @@ void shownArmRenders(const std::filesystem::path &dir) {
     check(freezing && db.execAndGet("SELECT frozen FROM tracks WHERE id=4").getInt() == 1,
           ("SC-691: Freeze goes on with Voice's Arm button off: " + frozen).c_str());
     doc->release();
+
+    // SC-691: offlineTracks follows each PluginOutput receiver's visible Arm button rather than its stored arm.
+    auto poDoc = ui::ProjectDocument::open(dir / "shown-arm-plugin-output.adi", true, {}, error);
+    check(poDoc != nullptr, "SC-691: a song for PluginOutput track arming");
+    if (!poDoc)
+        return;
+    check(hasTrackAudioInputStorage(poDoc->store()),
+          "SC-691: a new 1.31 song stores Audio From without any table installed by hand");
+    constexpr std::int64_t srcTrack = 2, storedOut = 4, buttonOut = 5;
+    auto &poDb = poDoc->store().db();
+    const auto poEdit = [&](std::string type, Payload payload) {
+        OpRequest request;
+        request.opType = std::move(type);
+        request.payload = std::move(payload);
+        return poDoc->ops().submit(request).ok && poDoc->synchronise();
+    };
+    bool poReady = poEdit("track.rename", {{"id", srcTrack}, {"name", "Drums"}}) &&
+                   poEdit("track.setMonitorMode", {{"id", srcTrack}, {"mode", 1}}) &&
+                   poDoc->insertBuiltin("org.adidaw.rack.drum", srcTrack, std::nullopt);
+    const auto chainId = poReady ? poDb.execAndGet("SELECT id FROM device_chains WHERE track_id=2 LIMIT 1").getInt64() : 0;
+    if (poReady) {
+        poDb.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(91,'vst3','missing.sc691.synth','Missing Synth','instrument')");
+        poReady = poEdit("device.insert", {{"id", 91}, {"chain", chainId}, {"ord", 1}, {"ref", 91}, {"name", "Missing Synth"}});
+    }
+    for (const auto receiver : {storedOut, buttonOut}) {
+        ui::AudioImport import;
+        poReady = poReady && poDoc->prepareImport(media::pathUtf8(wav), 1, import);
+        if (!poReady)
+            break;
+        auto drop = ui::dropAudio(*poDoc->view().current(), receiver, 0, "Loud", import);
+        auto monitor = ui::setMonitor(poDoc->view().current()->tracks, poDoc->recordStates(), receiver, {receiver},
+                                      ui::Monitor::Auto);
+        poReady = drop.refusal.empty() && poDoc->ops().submit(std::move(drop.ops)).ok && poDoc->synchronise() &&
+                  monitor.refusal.empty() && poDoc->ops().submit(std::move(monitor.ops)).ok && poDoc->synchronise() &&
+                  poDoc->ops().submit(setTrackAudioInput(receiver, rows::TrackAudioInput{srcTrack, engine::Tap::PluginOutput, 91, 1})).ok &&
+                  poDoc->synchronise();
+    }
+    poReady = poReady && poEdit("track.setArm", {{"id", storedOut}, {"armed", true}}) &&
+              poEdit("track.setArm", {{"id", buttonOut}, {"armed", false}});
+    const auto poClick = [&](std::int64_t track) {
+        auto arm = ui::armTracks(poDoc->view().current()->tracks, poDoc->recordStates(), track, {track}, true, false);
+        return arm.refusal.empty() && poDoc->ops().submit(std::move(arm.ops)).ok && poDoc->synchronise();
+    };
+    poReady = poReady && poClick(storedOut) && poClick(buttonOut);
+    check(poReady && !poDoc->recordStates().at(storedOut).armed &&
+              poDb.execAndGet("SELECT record_armed FROM tracks WHERE id=4").getInt() == 1 &&
+              poDoc->recordStates().at(buttonOut).armed &&
+              poDb.execAndGet("SELECT record_armed FROM tracks WHERE id=5").getInt() == 0,
+          "SC-691: two PluginOutput receivers on Monitor Auto have opposite stored and button arms");
+    if (poReady) {
+        const std::array storedOnly{render::Source{storedOut, engine::OfflineTap::PostFader}};
+        const std::array buttonOnly{render::Source{buttonOut, engine::OfflineTap::PostFader}};
+        check(render::offlineAdmissionError(poDoc->session(), storedOnly).empty(),
+              "SC-691: PluginOutput receiver with Arm button off does not pull its source into admission");
+        check(render::unplayableForExport(poDoc->session(), storedOnly).empty(),
+              "SC-691: PluginOutput receiver with Arm button off does not report its source's unplayable rack");
+        check(render::unavailableForExport(poDoc->session(), storedOnly).empty(),
+              "SC-691: PluginOutput receiver with Arm button off does not report its source's unavailable plug-in");
+        const auto offExport = exportThroughPage(*poDoc, dir, "plugin-output-off", storedOnly.front());
+        check(offExport.state == render::JobState::Completed && audibleWav(dir / "plugin-output-off.wav"),
+              ("SC-691: PluginOutput receiver with Arm button off exports cleanly: " + offExport.error).c_str());
+
+        const auto onAdmission = render::offlineAdmissionError(poDoc->session(), buttonOnly);
+        check(onAdmission.find("Drums monitors live MIDI input.") != std::string::npos,
+              ("SC-691: PluginOutput receiver armed with the button pulls its source into admission: " + onAdmission).c_str());
+        const auto onRacks = render::unplayableForExport(poDoc->session(), buttonOnly);
+        check(onRacks == std::vector<std::string>{"Drum Rack"},
+              "SC-691: PluginOutput receiver armed with the button reports its source's unplayable rack");
+        const auto onMissing = render::unavailableForExport(poDoc->session(), buttonOnly);
+        check(onMissing.size() == 1 && onMissing.front().find("Missing Synth") != std::string::npos,
+              "SC-691: PluginOutput receiver armed with the button reports its source's unavailable plug-in");
+        const auto onExport = exportThroughPage(*poDoc, dir, "plugin-output-on", buttonOnly.front());
+        check(onExport.state != render::JobState::Completed &&
+                  onExport.error.find("Drums monitors live MIDI input.") != std::string::npos,
+              ("SC-691: PluginOutput receiver armed with the button refuses export when source monitors live MIDI: " +
+               onExport.error).c_str());
+
+        // Selection-only arm (SC-700) does not pull the source track into offline admission or notices.
+        check(poClick(buttonOut) && !poDoc->recordStates().at(buttonOut).armed &&
+                  poDoc->session().setSelectionArmedTrack(buttonOut),
+              "SC-691: clicking the button off and setting selection arm keeps buttonArmed off");
+        check(render::offlineAdmissionError(poDoc->session(), buttonOnly).empty() &&
+                  render::unplayableForExport(poDoc->session(), buttonOnly).empty() &&
+                  render::unavailableForExport(poDoc->session(), buttonOnly).empty(),
+              "SC-691: selection-only arm on a PluginOutput receiver does not pull its source into offline checks");
+    }
+    poDoc->release();
 }
 
 // SC-697: the check before a render names each track as its header shows it, not its stored template.
@@ -13650,6 +13823,7 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     doc->enableRecordingRecovery();
     const bool mixed = mode == "mixed-linear";
     const bool loop = mode == "midi-loop";
+    const bool lateRelease = mode == "midi-drop";
     const auto set = [&](const char *type, Payload payload) {
         OpRequest req;
         req.opType = type;
@@ -13657,7 +13831,9 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         return doc->ops().submit(req).ok;
     };
     bool ready = set("track.setArm", {{"id", 2}, {"armed", true}}) &&
-                 set("track.setMonitorMode", {{"id", 2}, {"mode", 1}});
+                 set("track.setMonitorMode", {{"id", 2}, {"mode", lateRelease ? 0 : 1}});
+    if (lateRelease)
+        ready = ready && set("track.setRecordQuantize", {{"id", 2}, {"on", false}});
     if (mixed)
         ready = ready && set("track.setArm", {{"id", 4}, {"armed", true}});
     if (loop) {
@@ -13687,9 +13863,18 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
         io.streamTimeSamples += io.frames;
         doc->tick(io.streamTimeSamples);
     };
-    block();
+    if (lateRelease) {
+        // Record starts at stream frame 64. The driver delivers the previous key's release
+        // after key 64, so dropping key 60 changes the index used by the later NoteOff.
+        io.streamTimeSamples = 64;
+        (void)doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 0, 60, 8, 0, .8}, 55, 0);
+    } else {
+        block();
+    }
     // Released note (key 64) + MPE expression + Mod Wheel CC + still-held note (key 67)
     (void)doc->session().enqueueMidiInput(96, {0, engine::EventType::NoteOn, 0, 64, 9, 0, 0.75}, 96, 0);
+    if (lateRelease)
+        (void)doc->session().enqueueMidiInput(104, {0, engine::EventType::NoteOff, 0, 60, 8, 0, .5}, 60, 0);
     (void)doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteExpression, 0,
                                                 static_cast<std::uint16_t>(ExpressionDim::Pressure), 9, 0, 0.6}, 112, 0);
     (void)doc->session().enqueueMidiInput(120, {0, engine::EventType::Controller, 0, 0, 0, 1, 0.5}, 120, 0);
@@ -13856,6 +14041,15 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         check(has64 && has67 && has72 && hasExpr && hasCc,
               loop ? "SC-680: recovered MIDI loop clip keeps notes from both passes, held note, expression and CC"
                    : "SC-680: recovered MIDI clip keeps released note, held note closed at crash, expression and CC");
+        if (std::string_view(mode) == "midi-drop") {
+            const auto ticks = [](std::int64_t frames) { return (frames * textproj::kPPQ + 12000) / 24000; };
+            check(details.clip && details.clip->notes.size() == 2 &&
+                      std::ranges::any_of(details.clip->notes, [&](const auto &note) {
+                          return note.key == 64 && note.startTicks == ticks(32) &&
+                                 note.durationTicks == ticks(96) - ticks(32) && note.releaseVelocity == 51;
+                      }),
+                  "SC-680: after dropping the pre-take key, recovery keeps the next key's release time and velocity");
+        }
         // One Undo step removes the entire recovered take (both audio & MIDI when mixed).
         const auto undoAfter = doc->ops().nextUndo() ? doc->ops().nextUndo()->txnId : 0;
         check(undoAfter != undoBefore && doc->ops().undo().ok && doc->synchronise() &&
@@ -13872,6 +14066,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
     };
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
+    runCase("midi-drop", "sc680-midi-drop", false, false, false);
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
@@ -14026,6 +14221,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--midi-held-note-only") {
         test::TempDirectory directory("ui_document", "record-midi-held");
         arrangementMidiRecordHeldNote(directory.path() / "held.adi");
+        arrangementMidiLateReleaseAcrossWrap(directory.path() / "late-wrap.adi");
         recordedControllerLayouts(directory.path() / "tuned-record.adi", true);
         recordedControllerLayouts(directory.path() / "tuned-capture.adi", false);
         std::printf("%d checks, %d failures\n", checks, failures);
@@ -14179,6 +14375,7 @@ int main(int argc, char **argv) {
         test::TempDirectory midiRecordingDir("ui_document", "record-midi");
         arrangementMidiRecord(midiRecordingDir.path() / "midi.adi", false);
         arrangementMidiRecordHeldNote(midiRecordingDir.path() / "held.adi");
+        arrangementMidiLateReleaseAcrossWrap(midiRecordingDir.path() / "late-wrap.adi");
         recordedControllerLayouts(midiRecordingDir.path() / "tuned-record.adi", true);
         recordedControllerLayouts(midiRecordingDir.path() / "tuned-capture.adi", false);
         adi::test::TempDirectory midiFilterDir("ui_document", "midi-input-filter");

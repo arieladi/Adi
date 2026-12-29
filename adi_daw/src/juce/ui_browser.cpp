@@ -228,7 +228,9 @@ BrowserPanel::BrowserPanel(AdiRootComponent &root) : root_(root) {
     setTitle("Browser");
     setFocusContainerType(FocusContainerType::focusContainer);
     tuningSection_.setTitle("Tuning");
-    tuningSection_.setInterceptsMouseClicks(false, false);
+    tuningSection_.setWantsKeyboardFocus(true);
+    tuningSection_.setMouseClickGrabsKeyboardFocus(true);
+    tuningSection_.setInterceptsMouseClicks(true, false);
     tuningSection_.setJustificationType(juce::Justification::centredLeft);
     addChildComponent(tuningSection_);
     setTooltip("Live's browser: your sounds, devices, plug-ins and files.");
@@ -356,6 +358,13 @@ const LibraryFile *BrowserPanel::selectedSample() const noexcept {
     const auto *file = rows_[static_cast<std::size_t>(row)].file;
     return file && file->isSample() ? file : nullptr;
 }
+void BrowserPanel::TuningSection::paintOverChildren(juce::Graphics &g) {
+    if (hasKeyboardFocus(false)) {
+        g.setColour(look::focus);
+        g.drawRect(getLocalBounds(), 2);
+    }
+}
+
 // SC-241, ADR-0178 d3: the active key at the insertion point owns this tuning.
 // Re-read after Undo, a change in another view, or a move to another key.
 void BrowserPanel::syncTuning() {
@@ -363,14 +372,18 @@ void BrowserPanel::syncTuning() {
                                     std::max<std::int64_t>(0, root_.arrangement.geometry.selection.insert)};
     if (tuningPosition_ == position) return;
     juce::String text;
+    std::optional<LoadedTuning> loaded;
     try {
         SQLite::Statement key(root_.editStore().db(),
-            "SELECT t.name FROM key_map k LEFT JOIN key_map_tunings a ON a.key_map_id=k.id "
+            "SELECT t.name,k.id,t.id,k.root,k.scale_mask,k.scale_id "
+            "FROM key_map k LEFT JOIN key_map_tunings a ON a.key_map_id=k.id "
             "LEFT JOIN tuning_systems t ON t.id=a.tuning_id "
             "WHERE k.pos_ticks<=? ORDER BY k.pos_ticks DESC LIMIT 1");
         key.bind(1, position.second);
         if (key.executeStep() && !key.isColumnNull(0)) {
             const auto name = key.getColumn(0).getString();
+            loaded = LoadedTuning{key.getColumn(1).getInt64(), key.getColumn(2).getInt64(),
+                                  key.getColumn(3).getInt64(), key.getColumn(4).getInt64(), key.getColumn(5).getString()};
             text = "Tuning    " + juce::String::fromUTF8(name.c_str()) +
                    "\nRef. Pitch    A3 = 440 Hz (12-TET)\nRange    MIDI keys 0 to 127";
         }
@@ -378,6 +391,11 @@ void BrowserPanel::syncTuning() {
     } catch (const std::exception &) {
         return; // Retry a busy project on the next timer tick.
     }
+    // A different key can have the same tuning name. Never carry selection across a change.
+    if (tuningSection_.hasKeyboardFocus(false) &&
+        (!loaded || !loadedTuning_ || loaded->key != loadedTuning_->key || loaded->tuning != loadedTuning_->tuning))
+        grabKeyboardFocus();
+    loadedTuning_ = std::move(loaded);
     if (tuningSection_.getText() == text) return;
     tuningSection_.setText(text, juce::dontSendNotification);
     tuningSection_.setDescription(text);
@@ -926,6 +944,44 @@ struct BrowserPanel::LibraryJob {
     std::future<std::optional<library::Item>> work;
     std::future<TrackTree> tracks;
 };
+std::filesystem::path BrowserPanel::dropFolderAt(juce::Point<int> point, bool currentProject) const {
+    std::filesystem::path destination;
+    int label = selected_;
+    const bool sidebar = sidebarArea_.contains(point);
+    if (sidebar) {
+        label = -1;
+        for (int i = 0; i < static_cast<int>(sidebar_.size()); ++i)
+            if (sidebarRowBounds(i).contains(point)) {
+                label = i;
+                break;
+            }
+    }
+    if (label >= 0 && label < static_cast<int>(sidebar_.size())) {
+        const auto &entry = sidebar_[static_cast<std::size_t>(label)];
+        if (entry.glyph == Project) {
+            if (currentProject)
+                destination = media::projectFolder(root_.editStore());
+        } else if (!entry.place.empty()) {
+            for (const auto &place : listing().places)
+                if (entry.place == place.volumeId && !place.starterDrums && place.problem.empty())
+                    destination = place.root;
+        }
+    }
+    if (!sidebar) {
+        if (!list.getBounds().contains(point))
+            return {};
+        const auto at = point - list.getPosition();
+        const int row = list.getRowContainingPosition(at.x, at.y);
+        if (!destination.empty() && row >= 0 && row < static_cast<int>(rows_.size())) {
+            const auto &result = rows_[static_cast<std::size_t>(row)];
+            if (result.folder)
+                destination /= result.folder->path;
+            else if (result.file)
+                destination = result.file->path.parent_path();
+        }
+    }
+    return destination;
+}
 bool BrowserPanel::saveLibraryItemAt(juce::Point<int> point, std::int64_t track,
                                      std::optional<std::int64_t> clip) {
     if (!isVisible() || !getLocalBounds().contains(point))
@@ -933,40 +989,9 @@ bool BrowserPanel::saveLibraryItemAt(juce::Point<int> point, std::int64_t track,
     if (hotSwap_ || libraryJob_)
         return true;
     try {
-        std::filesystem::path destination;
-        int label = selected_;
-        const bool sidebar = sidebarArea_.contains(point);
-        if (sidebar) {
-            label = -1;
-            for (int i = 0; i < static_cast<int>(sidebar_.size()); ++i)
-                if (sidebarRowBounds(i).contains(point)) {
-                    label = i;
-                    break;
-                }
-        }
-        if (label >= 0 && label < static_cast<int>(sidebar_.size())) {
-            const auto &entry = sidebar_[static_cast<std::size_t>(label)];
-            if (entry.glyph == Project)
-                destination = media::projectFolder(root_.editStore());
-            else if (!entry.place.empty()) {
-                for (const auto &place : listing().places)
-                    if (entry.place == place.volumeId && !place.starterDrums && place.problem.empty())
-                        destination = place.root;
-            }
-        }
-        if (!sidebar) {
-            if (!list.getBounds().contains(point))
-                return true;
-            const auto at = point - list.getPosition();
-            const int row = list.getRowContainingPosition(at.x, at.y);
-            if (!destination.empty() && row >= 0 && row < static_cast<int>(rows_.size())) {
-                const auto &result = rows_[static_cast<std::size_t>(row)];
-                if (result.folder)
-                    destination /= result.folder->path;
-                else if (result.file)
-                    destination = result.file->path.parent_path();
-            }
-        }
+        if (!sidebarArea_.contains(point) && !list.getBounds().contains(point))
+            return true;
+        auto destination = dropFolderAt(point);
         if (destination.empty()) {
             root_.say(clip ? "Drop the clip on Current Project or a folder in Places."
                            : "Drop the track on Current Project or a folder in Places.");
@@ -3317,10 +3342,34 @@ std::optional<bool> BrowserPanel::sampleDropFolder(const SourceDetails &details)
     return {};
 }
 bool BrowserPanel::isInterestedInDragSource(const SourceDetails &details) {
-    return sampleDropFolder(details).has_value();
+    return sampleDropFolder(details).has_value() ||
+           (!hotSwap_ && root_.grooves.available && droppedGroove(details.description) != 0);
 }
 void BrowserPanel::itemDropped(const SourceDetails &details) {
-    if (const auto drumRack = sampleDropFolder(details)) root_.devices.saveSampleDrop(details, *drumRack);
+    if (const auto drumRack = sampleDropFolder(details)) {
+        root_.devices.saveSampleDrop(details, *drumRack);
+        return;
+    }
+    const auto grooveKey = droppedGroove(details.description);
+    if (!grooveKey || hotSwap_ || !root_.grooves.available)
+        return;
+    const auto pattern = root_.grooves.patternFor(grooveKey);
+    if (!pattern)
+        return;
+    // Current Project lists only the song's samples: a groove saved there would be out of sight.
+    const auto folder = dropFolderAt(details.localPosition, false);
+    if (folder.empty()) {
+        root_.say("Drop the groove on a folder in Places.");
+        return;
+    }
+    try {
+        const auto saved = saveGrooveFile(folder, *pattern);
+        if (requestLibraryRescan)
+            requestLibraryRescan();
+        root_.say("Saved groove \"" + media::pathUtf8(saved.filename()) + "\".");
+    } catch (const std::exception &e) {
+        root_.say(e.what());
+    }
 }
 bool BrowserPanel::isInterestedInFileDrag(const juce::StringArray &files) {
     if (files.size() == 1 && libraryFileKind(media::pathFromUtf8(files[0].toStdString())) == LibraryFile::Kind::Tuning &&
@@ -3484,6 +3533,26 @@ void BrowserPanel::choose(int i) {
         }
     }
 }
+bool BrowserPanel::tuningSelected() const {
+    return loadedTuning_ && tuningSection_.hasKeyboardFocus(false);
+}
+bool BrowserPanel::removeSelectedTuning() {
+    if (!tuningSelected())
+        return false;
+    syncTuning();
+    const auto position = std::max<std::int64_t>(0, root_.arrangement.geometry.selection.insert);
+    if (!tuningSelected() || tuningPosition_ != std::pair{root_.projectViewGeneration(), position})
+        return false;
+    // Live 12 chapter 15. Drop only this key's assignment, keeping the ordinary scale.
+    const auto &entry = *loadedTuning_;
+    Payload changes{{"id", entry.key},
+                    {"scale", {{"root", entry.root}, {"scale", entry.scale}, {"mask", entry.mask}}}};
+    grabKeyboardFocus();
+    if (!root_.submitEdit("project.setKeyScale", std::move(changes), "Remove Tuning"))
+        return false;
+    syncTuning();
+    return true;
+}
 bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
     const auto command = root_.commands().manager.getKeyMappings()->findCommandForKeyPress(k);
     if (!hotSwap_ && selected_ >= 0 && !addFolderFocused_ &&
@@ -3492,10 +3561,11 @@ bool BrowserPanel::keyPressed(const juce::KeyPress &k) {
         beginLabelRename(selected_);
         return true;
     }
-    // SC-681: Delete is the Browser's while it has the keyboard. The Browser deletes nothing, and
-    // the key never reaches the song's selected track or clip.
-    if (command == AppCommands::DeleteTrack)
+    // SC-681: the Browser consumes Delete before it reaches the selected track or clip.
+    if (command == AppCommands::DeleteTrack) {
+        removeSelectedTuning();
         return true;
+    }
     if (k == juce::KeyPress::escapeKey && cancelHotSwap())
         return true;
     if (k == juce::KeyPress::returnKey && addFolderFocused_ && !hotSwap_) {

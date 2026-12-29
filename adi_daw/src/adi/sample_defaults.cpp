@@ -66,6 +66,8 @@ SampleDefaultsCapture captureSampleDefaults(Store& store,std::int64_t clipId,dou
         // Project/device automation is not portable per-file metadata. Refuse
         // instead of presenting a partial authored save as a complete default.
         for(const auto* table:{"automation_data","automation_segment_ranges"})if(image.at("children").contains(table) && !image.at("children").at(table).empty())throw std::runtime_error("clip automation cannot be saved as sample defaults");
+        if(child(image,"clip_warp_settings"))throw std::runtime_error("Sample defaults cannot keep this clip's own Warp settings, such as Grain Size or Formants. Nothing was saved.");
+        if(child(image,"clip_beat_origins"))throw std::runtime_error("Sample defaults cannot keep this clip's own 1.1.1 position. Nothing was saved.");
         SQLite::Statement media(store.db(),"SELECT hash_blake3,sample_rate,channels,frames FROM media_files WHERE id=?");media.bind(1,integer(source->at("media_id")));
         if(!media.executeStep() || media.getColumn(0).isNull() || media.getColumn(1).isNull() || media.getColumn(2).isNull() || media.getColumn(3).isNull())throw std::runtime_error("sample source identity/dimensions are missing");
         const auto rate=media.getColumn(1).getInt64(),channels=media.getColumn(2).getInt64(),frames=media.getColumn(3).getInt64();if(rate<1 || rate>768000 || channels<1 || channels>64 || frames<1)throw std::runtime_error("invalid source dimensions");
