@@ -4594,7 +4594,7 @@ bool SampleEditor::chooseWarpContextItem(int item) {
 }
 bool SampleEditor::hasMarkerDrag() const noexcept {
     return drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Loop ||
-           drag_ == Drag::LoopStart || drag_ == Drag::LoopEnd;
+           drag_ == Drag::LoopStart || drag_ == Drag::LoopEnd || drag_ == Drag::WarpMarker;
 }
 bool SampleEditor::cancelMarkerDrag() {
     if (!hasMarkerDrag())

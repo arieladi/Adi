@@ -34125,6 +34125,31 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             releaseWarp(2 * textproj::kPPQ, added[1].tick, "SC-202: returning to the source leaves the marker alone");
             releaseWarp(added[1].tick, 2 * textproj::kPPQ, "SC-202: a quick drag moves only the marker's tick");
             releaseWarp(2 * textproj::kPPQ, 3 * textproj::kPPQ, "SC-202: the last movement sets the marker's tick");
+            for (const bool undoWarp : {false, true}) {
+                const auto head = History(document->store()).head();
+                const auto from = added[1].tick;
+                sample.mouseDown(eventAt(from));
+                if (undoWarp)
+                    sample.mouseDrag(dragEvent(from, 2 * textproj::kPPQ));
+                const bool handled = undoWarp ? root.command(AppCommands::Undo)
+                                              : sample.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                const bool kept = History(document->store()).head() == head && markers() == added;
+                if (undoWarp && History(document->store()).head() != head) {
+                    root.command(AppCommands::Redo);
+                    root.frame();
+                }
+                sample.mouseDrag(dragEvent(from, 2 * textproj::kPPQ));
+                sample.mouseUp(dragAt(sample, pointAt(from), pointAt(3 * textproj::kPPQ)));
+                root.frame();
+                const bool wrote = History(document->store()).head() != head;
+                check(handled && kept && !wrote && markers() == added,
+                      undoWarp ? "SC-202: Undo ends the drag without removing the Warp marker or moving it on release"
+                               : "SC-202: Escape before the first movement keeps the Warp marker and anchors on release");
+                if (wrote) {
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                }
+            }
             sample.mouseDown(eventAt(added[1].tick));
             const auto betweenGridLines = 2 * textproj::kPPQ + textproj::kPPQ / 10;
             sample.mouseDrag(dragEvent(added[1].tick, betweenGridLines));
