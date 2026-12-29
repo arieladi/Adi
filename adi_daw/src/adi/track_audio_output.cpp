@@ -45,10 +45,12 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
         track.bind(1, id);
         if (id <= 0 || !track.executeStep() || !isAudioOutputTrack(track.getColumn(0).getString()))
             throw std::runtime_error("Choose a track with an audio output.");
-        // Back to Normal restores the edge to the parent, which can close a
-        // loop through an Audio From route. The other modes only remove it.
-        // The window asks the session first; an agent's call reaches only this.
-        const AudioLoopGuard loops(context.store, mode == keys.front() && !context.replay);
+        // Back to Normal restores the edge to the parent, or a main route the
+        // mode bypassed, which can close a loop. The other modes only remove
+        // it. A later op of the same commit may route the track elsewhere (the
+        // window's Audio To switches the mode back first, then moves the
+        // route), so the journal judges the whole commit (`CommitLoopCheck`).
+        if (mode == keys.front() && !context.replay) context.loopRefusal = "This output would create a routing loop.";
         if (mode == keys.front()) {
             SQLite::Statement erase(context.db, "DELETE FROM track_outputs WHERE track_id=?");
             erase.bind(1, id);
@@ -62,7 +64,6 @@ bool applyMode(OpContext& context, const Payload& payload, std::string& error) {
             else write.bind(3);
             write.exec();
         }
-        loops.refuseAdded("This output would create a routing loop.");
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();

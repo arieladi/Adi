@@ -137,11 +137,13 @@ struct OpContext {
     /// Absent for new submissions and previews. History supplies original log
     /// bytes for Undo/Redo, including moves between branches and stored states.
     std::optional<OpReplayMetadata> replay = std::nullopt;
-    /// 1.31: set by an op that removes or switches off a route. That can bring
-    /// back a track's default edge, which a later op of the same commit may
-    /// replace (the window's Audio To removes the old route, then connects the
-    /// new one). The journal asks whether the whole commit closes a feedback
-    /// loop through an Audio From, and refuses with this sentence.
+    /// 1.31: set by an op that removes or switches off a route, or switches a
+    /// track's output back to Normal. That can bring back a track's edge into
+    /// its group, which a later op of the same commit may replace (the
+    /// window's Audio To switches the mode back and removes the old route,
+    /// then connects the new one). The journal, and an agent's preview, ask
+    /// whether the whole commit closes a feedback loop (`CommitLoopCheck`) and
+    /// refuse with this sentence.
     const char* loopRefusal = nullptr;
 };
 

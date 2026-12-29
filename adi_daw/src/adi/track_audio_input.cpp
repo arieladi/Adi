@@ -172,6 +172,47 @@ void refuseFirstAudioLoop(const Store& store, const char* error) {
     if (engine::addsLoopTrack(engine::planGraph(model).loopTracks, after)) throw std::runtime_error(error);
 }
 
+bool movesAudioEdges(std::string_view op) {
+    return op.starts_with("routing.") || op == "track.create" || op == "track.delete" || op == "track.setParent" ||
+           op == "device.insert" || op == "device.remove" || op == "device.move" || op == "chain.create" ||
+           op == "chain.delete" || op == "chain.setDrum" || op == "chain.setDrumSend";
+}
+
+namespace {
+/// A track's output back to Normal restores its edge into its group or the
+/// Main. Unlike a removed route, that can close a loop with no Audio From in
+/// it (the track's own main route, bypassed until now), so the batch is asked
+/// even in a song with no Audio From.
+bool restoresTrackOutput(const OpRequest& request) {
+    if (request.opType != "routing.setTrackAudioOutputMode") return false;
+    const auto mode = request.payload.find("mode");
+    return mode != request.payload.end() && mode->is_string() && mode->get<std::string>() == "normal";
+}
+} // namespace
+
+CommitLoopCheck::CommitLoopCheck(const Store& store, std::span<const OpRequest> requests,
+                                 std::span<const OpDescriptor* const> descs)
+    : store_(store) {
+    asks_ = hasTrackAudioInputStorage(store_) &&
+            std::ranges::any_of(descs, [](const OpDescriptor* d) { return !d->ephemeral && movesAudioEdges(d->name); });
+    // A song with no Audio From yet is asked at the end, only if the batch
+    // stored one, or switched a track's output back to Normal.
+    if (asks_ && (storesTrackAudioInputs(store_) || std::ranges::any_of(requests, restoresTrackOutput)))
+        loops_.emplace(store_, true);
+}
+
+void CommitLoopCheck::applied(std::string_view opType, OpContext& context) {
+    if (context.loopRefusal && refusal_.empty()) refusal_ = std::string(opType) + ": " + context.loopRefusal;
+    context.loopRefusal = nullptr;
+}
+
+void CommitLoopCheck::refuseAdded() const {
+    if (!asks_) return;
+    const auto sentence = refusal_.empty() ? std::string("This edit would create a feedback loop.") : refusal_;
+    if (loops_) loops_->refuseAdded(sentence.c_str());
+    else if (storesTrackAudioInputs(store_)) refuseFirstAudioLoop(store_, sentence.c_str());
+}
+
 bool audioInputAddsLoop(rows::Model& model, std::span<const std::int64_t> loopsBefore, std::int64_t receiver,
                         std::int64_t source) {
     const auto track = std::ranges::find(model.tracks, receiver, &rows::Track::id);

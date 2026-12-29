@@ -41314,7 +41314,8 @@ void audioRoutingWindowLoops(AppCommands &commands, const std::filesystem::path 
     const auto outputs2 = root.audioOutputChoices(2);
     check(!offers(outputs2, 4) && !offers(outputs2, 5) && offers(outputs2, 3) && offers(outputs2, 1),
           "1.31: Audio To does not offer 2 Audio the track that keys what it hears");
-    check(!root.setTrackAudioOutput(2, 4), ("1.31: and the commit refuses it: " + root.error()).c_str());
+    check(!root.setTrackAudioOutput(2, 4) && root.error().find("This route would create a feedback loop.") != std::string::npos,
+          ("1.31: and the commit refuses it as a loop: " + root.error()).c_str());
 
     // 3 Audio is grouped, plays to the Main and hears its group.
     root.arrangement.geometry.selection.track = 3;
@@ -41338,8 +41339,48 @@ void audioRoutingWindowLoops(AppCommands &commands, const std::filesystem::path 
           ("1.31: 3 Audio moves from the Main to B Delay in one edit: " + root.error()).c_str());
     check(root.command(AppCommands::Undo) && mainOf3() == "1" && root.command(AppCommands::Redo) && mainOf3() == "7",
           "1.31: Undo puts it back on the Main, and Redo moves it again");
-    check(!root.setTrackAudioOutput(3, group) && mainOf3() == "7",
+    check(!root.setTrackAudioOutput(3, group) && mainOf3() == "7" &&
+              root.error().find("This route would create a feedback loop.") != std::string::npos,
           ("1.31: it still cannot go back into the group it hears: " + root.error()).c_str());
+
+    // 3 Audio back in its group, Sends Only or Ext. Out, hearing its group.
+    // Audio To switches the mode back to Normal first, then moves the route;
+    // the commit is judged as a whole, so the menu and the commit agree.
+    const auto modeOf3 = [&] {
+        return doc->store().db().execAndGet("SELECT coalesce((SELECT mode FROM track_outputs WHERE track_id=3),'normal')")
+            .getString();
+    };
+    const std::string outputLoop = "This output would create a routing loop.";
+    check(root.submitEdit("routing.setTrackAudioInput", {{"id", 3}}, "Audio From") && root.setTrackAudioOutput(3, group) &&
+              mainOf3().empty(),
+          ("1.31: 3 Audio clears its Audio From and plays into its group again: " + root.error()).c_str());
+    for (const auto mode : {rows::TrackAudioOutputMode::SendsOnly, rows::TrackAudioOutputMode::ExtOut}) {
+        const std::string named = mode == rows::TrackAudioOutputMode::SendsOnly ? "sends_only" : "ext_out";
+        const auto what = [&](const char *text) { return "1.31: " + named + ": " + text + ": " + root.error(); };
+        root.frame();
+        const bool hears =
+            root.setTrackAudioOutputMode(3, mode, mode == rows::TrackAudioOutputMode::ExtOut ? "ext:stereo:1" : "") &&
+            root.setTrackAudioInput(3, rows::TrackAudioInput{group, engine::Tap::PostMixer}) && modeOf3() == named;
+        check(hears, what("3 Audio leaves its group's input and hears the group").c_str());
+        root.frame();
+        const auto choices = root.audioOutputChoices(3);
+        check(offers(choices, 7) && offers(choices, 1) && !offers(choices, group),
+              what("Audio To offers B Delay and the Main, and not the group it hears").c_str());
+        for (const std::int64_t destination : {std::int64_t{7}, std::int64_t{1}}) {
+            const auto to = std::to_string(destination);
+            const bool moved = root.setTrackAudioOutput(3, destination) && modeOf3() == "normal" && mainOf3() == to;
+            check(moved, what(("3 Audio moves to " + to + " in one edit").c_str()).c_str());
+            const bool undone = moved && root.command(AppCommands::Undo) && modeOf3() == named && mainOf3().empty() &&
+                                root.command(AppCommands::Redo) && modeOf3() == "normal" && mainOf3() == to &&
+                                root.command(AppCommands::Undo) && modeOf3() == named && mainOf3().empty();
+            check(undone, what("Undo, Redo and Undo again").c_str());
+        }
+        const bool refused = !root.setTrackAudioOutput(3, group) && modeOf3() == named && mainOf3().empty() &&
+                             root.error().find(outputLoop) != std::string::npos;
+        check(refused, what("it cannot go back into the group it hears").c_str());
+        check(root.submitEdit("routing.setTrackAudioInput", {{"id", 3}}, "Audio From"),
+              what("3 Audio clears its Audio From").c_str());
+    }
 }
 
 void routingChooserMenus(AppCommands &commands, const std::filesystem::path &dir) {

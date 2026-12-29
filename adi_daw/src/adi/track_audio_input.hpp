@@ -5,7 +5,10 @@
 #include "adi/store_rows.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace adi {
@@ -43,6 +46,40 @@ private:
 /// a loop through an Audio From. Such a loop cannot have been there before.
 /// A loop of the plan's own (`cycle`) is left as the ops left it.
 void refuseFirstAudioLoop(const Store&, const char* error);
+
+/// The ops that can add, move or bring back an edge the plan counts for
+/// `GraphPlan::cycleWithInputs`, or one the realiser joins before an Audio
+/// From route. Clip, mixer and parameter edits cannot, so they skip the check.
+[[nodiscard]] bool movesAudioEdges(std::string_view op);
+
+/// 1.31: whether a whole batch puts a track on a feedback loop through an
+/// Audio From. The routing ops refuse one each, with their own sentence. This
+/// asks once more for the batch, so an op that moves an edge without asking (a
+/// track deleted, a device moved, a drum send) and a batch whose steps pass
+/// alone cannot store one either. An op that removes or restores an edge which
+/// a later op may replace (a route removed or switched off, a track's output
+/// back to Normal) leaves its sentence in `OpContext::loopRefusal` and is
+/// judged here. The journal asks this for each commit, and an agent's preview
+/// asks it the same way, so the review shows what Apply refuses.
+///
+/// Make it inside the batch's transaction, before the first op. Call
+/// `applied` after each op and `refuseAdded` after the last.
+class CommitLoopCheck {
+public:
+    CommitLoopCheck(const Store&, std::span<const OpRequest> requests, std::span<const OpDescriptor* const> descs);
+    /// Keeps the first sentence an op left in `OpContext::loopRefusal`, after
+    /// the op's name, and clears it for the next op.
+    void applied(std::string_view opType, OpContext&);
+    /// Throws the first kept sentence, or "This edit would create a feedback
+    /// loop.", when the batch put a track on a loop that was not on one.
+    void refuseAdded() const;
+
+private:
+    const Store& store_;
+    bool asks_ = false;
+    std::optional<AudioLoopGuard> loops_;
+    std::string refusal_;
+};
 
 /// True when giving `receiver` an Audio From `source` would put a track on a
 /// feedback loop that `loopsBefore` (the song's `GraphPlan::loopTracks`) does

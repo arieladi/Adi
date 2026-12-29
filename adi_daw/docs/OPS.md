@@ -2079,12 +2079,13 @@ From, its group, a send, a device key, a drum return send or MIDI To.
 and `sends_only` bypass the saved direct route. Sends, sidechain keys and
 hardware MIDI keep their routes. `normal` removes the optional row and
 restores the direct route. It is refused when that route would close a
-feedback loop through an Audio From. Undo restores the prior mode and reference.
+feedback loop, judged on the whole commit (below). Undo restores the prior
+mode and reference.
 
 Other edits can close a loop through an Audio From too. These ops refuse it
 with a sentence and change nothing:
 
-- `routing.setTrackAudioInput` and `routing.setTrackAudioOutputMode` (above).
+- `routing.setTrackAudioInput` (above).
 - `track.setParent`: a track moved into a group it hears. The window's drag
   into a group commits the same op.
 - `routing.connect`: a main route or send between two tracks, and a device
@@ -2097,13 +2098,20 @@ matter for them.
 
 Removing a route, or switching one off, can also close a loop: a track's main
 route gone brings back its edge into its group or the Main, and any route gone
-can let a send the plan had dropped play again. `routing.disconnect` and
-`routing.setEnabled` switching off are judged on the whole commit instead,
-since a later op of it may route the track elsewhere. The window's Audio To
-removes the old route and then connects the new one, so a grouped track that
-hears its group can still move from the Main to another track in one edit.
-Such a commit is refused with the sentence of its first removal, "This route
-would create a feedback loop."
+can let a send the plan had dropped play again. A track's output back to
+Normal brings back its edge into its group, or a main route that Sends Only or
+Ext. Out bypassed. `routing.disconnect`, `routing.setEnabled` switching off
+and `routing.setTrackAudioOutputMode` back to `normal` are judged on the whole
+commit instead, since a later op of it may route the track elsewhere. The
+window's Audio To switches the mode back to Normal and removes the old route,
+then connects the new one. So a grouped track that hears its group can still
+move from the Main, Sends Only or Ext. Out to another track in one edit. Such
+a commit is refused with the sentence of its first such op: "This route would
+create a feedback loop." for a route, "This output would create a routing
+loop." for the mode. The mode back to Normal is judged even in a song with no
+Audio From, since its bypassed route can close a loop of main routes alone.
+An agent's preview asks the same question as Apply, so the review shows the
+same refusal with the same sentence.
 
 The journal asks for the whole commit whenever it holds an op that can move
 an edge: a `routing.*` op, `track.create`, `track.delete`, `track.setParent`,
