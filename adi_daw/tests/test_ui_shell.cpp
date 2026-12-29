@@ -25203,8 +25203,22 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
               "twenty pixels of the field are that share of the clip's two bars");
         statusBar.mouseDrag(dragAt(toggle, start, {start.x + 20.f, start.y + 15.f}));
         check(ed.time.scale > scale0, "dragged down, it zooms in");
+        static_cast<juce::Component &>(toggle).mouseUp(dragAt(toggle, start, start));
+        check(std::abs(ed.time.scale - scale0) < 1e-9 && std::abs(ed.time.left - left0) < 1e-9,
+              "SC-214: the selector follows the final movement back to the original pan and zoom");
         statusBar.clipToggle.clicked({});
         check(root.state().clipView, "letting go after a drag is not the click that hides the view");
+        ed.time.left = left0;
+        ed.time.scale = scale0;
+        statusBar.mouseDown(pressAt(toggle, start));
+        static_cast<juce::Component &>(toggle).mouseUp(dragAt(toggle, start, start.translated(20.f, 0.f)));
+        statusBar.clipToggle.clicked({});
+        check(root.state().clipView && std::abs((ed.time.left - left0) * static_cast<double>(beat) - moved) < 1e-9,
+              "SC-214: a quick selector release scrolls the clip without hiding it");
+        if (!root.state().clipView) {
+            statusBar.clipToggle.clicked({});
+            root.frame();
+        }
         statusBar.mouseDown(pressAt(toggle, start));
         statusBar.clipToggle.clicked({});
         check(!root.state().clipView, "a press let go where it began still hides the Clip View");

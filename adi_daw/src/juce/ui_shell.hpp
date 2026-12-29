@@ -478,6 +478,7 @@ class StatusBar final : public juce::Component, public juce::SettableTooltipClie
     class DetailButton final : public juce::TextButton {
       public:
         DetailButton(StatusBar &bar, bool clip) : bar_(bar), clip_(clip) {}
+        void mouseUp(const juce::MouseEvent &) override;
         void clicked(const juce::ModifierKeys &) override;
 
       private:
