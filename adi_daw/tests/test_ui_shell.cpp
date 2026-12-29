@@ -12890,6 +12890,10 @@ void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem:
     const auto copies = before ? before->clips.size() : 0;
     root.arrangement.selectClip(4, id);
     runFrames();
+    head = seq();
+    check(envelopes.hasKeyboardFocus(true) && !root.command(AppCommands::Duplicate) && seq() == head,
+          "SC-682: changing the Arrangement selection leaves Duplicate with the focused envelope editor");
+    root.arrangement.canvas.grabKeyboardFocus();
     check(root.command(AppCommands::Duplicate), "SC-698: Duplicate the clip");
     runFrames();
     std::int64_t copy = 0;
