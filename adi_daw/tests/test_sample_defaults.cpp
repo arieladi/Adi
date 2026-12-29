@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/sample_defaults.hpp"
+#include "adi/clip_modulation.hpp"
+#include "clip_modulation_fixture.hpp"
 #include "adi/material_commands.hpp"
 #include "adi/library/index.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -209,6 +211,36 @@ void atomicRecall() {
     {SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READONLY);SQLite::Statement get(native,"SELECT payload FROM annotations WHERE hash=?");get.bind(1,captured.hash);check(get.executeStep() && get.getColumn(0).getString()==text,"failed future-data recall preserves the original opaque annotation bytes");}
     auto legacy=clip_edit::prepareImportAudio(*other.store,other.options(source.source()),48000);check(legacy.edit.ok && clip_edit::commitMaterial(*other.store,legacy).ok && other.store->db().execAndGet("SELECT src_start_frames=0 AND src_len_frames=96000 FROM audio_clips").getInt()==1,"explicit import without a library retains the established original-source workflow");
 }
+void envelopeDefaults() {
+    Project source, target;
+    original(source, true);
+    auto& db = source.store->db();
+    test::applyClipModulation(db);
+    std::string error;
+    auto index = library::Index::open(source.temp.path()/"library.sqlite", error, false);
+    if (!index) throw std::runtime_error(error);
+    const auto savedGain = db.execAndGet("SELECT gain_db FROM clips WHERE id=7").getDouble();
+    check(clip_edit::saveSampleDefaults(*source.store, 7, 48000, *index, error) == library::SampleSettingsProblem::None,
+          "SC-217: a clip without envelopes still saves with the staged table present");
+    db.exec("UPDATE clips SET gain_db=-12 WHERE id=7");
+    clip_mod::Envelope envelope;
+    envelope.end = envelope.length = 2*q;
+    envelope.points = {{0, 0, 0, 0, 0, 0, 1}, {q, 1, 0, 0, 0, 0, 2}};
+    for (const auto lane : {clip_mod::Offset, clip_mod::Gain}) {
+        OpRequest op;
+        op.opType = "audioClip.setEnvelope";
+        op.payload = clip_mod::edit(7, lane, envelope);
+        check(OpJournal(*source.store).commit(op).ok, "SC-217: draw an envelope before Save Default Clip");
+        error.clear();
+        check(clip_edit::saveSampleDefaults(*source.store, 7, 48000, *index, error) == library::SampleSettingsProblem::Invalid &&
+                  error.find("envelope") != std::string::npos,
+              "SC-217: name the envelopes that Save Default Clip cannot keep, with one or several lanes");
+    }
+    auto drop = clip_edit::prepareImportAudio(*target.store, target.options(source.source()), 48000, index.get());
+    check(drop.edit.ok && clip_edit::commitMaterial(*target.store, drop).ok &&
+              std::abs(target.store->db().execAndGet("SELECT gain_db FROM clips WHERE id=7").getDouble() - savedGain) < 1e-9,
+          "SC-217: a new drop recalls the previous default after a refused envelope save");
+}
 void warpOnlyValues() {
     // 1.30: a saved default would drop these without a word, so it says no and keeps the old one.
     Project source;original(source,true);auto& db=source.store->db();
@@ -281,4 +313,4 @@ void unwarpedTransposed() {
     }
 }
 }
-int main(){try{ordinary();warped();warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{ordinary();warped();envelopeDefaults();warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
