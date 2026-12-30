@@ -45066,6 +45066,65 @@ void mixerMonitorControls(AppCommands &commands, const std::filesystem::path &di
               drawActivator(strip->active) == look::value,
           "one Undo restores both Monitor switches and the In colour");
 
+    // SC-766: the Track Options button and the In/Auto menu act on the same selection.
+    auto *midiStrip = stripOf(root.mixerView, midi);
+    check(midiStrip && midiStrip->keepLatency.isEnabled(), "SC-766: MIDI Track Options available");
+    if (!midiStrip)
+        return;
+    selection.track = midi;
+    selection.toTrack = audio;
+    const auto keeps = [&](std::int64_t id) { return root.reader().findTrack(id)->recording.keepMonitoringLatency; };
+    const auto bothKeep = [&](bool on) {
+        return keeps(midi) == on && keeps(audio) == on && midiStrip->keepLatency.getToggleState() == on &&
+               strip->keepLatency.getToggleState() == on;
+    };
+    const auto latencyMenu = [](MixerStrip &channel) {
+        const auto menu = channel.monitorMenu();
+        for (juce::PopupMenu::MenuItemIterator it(menu); it.next();)
+            if (it.getItem().text == "Keep Monitoring Latency in Recorded Audio" && it.getItem().action) {
+                it.getItem().action();
+                return true;
+            }
+        return false;
+    };
+    const auto captureLatency = [&](const char *name) {
+        if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
+            auto &panel = root.mixerView;
+            const auto shot = panel.createComponentSnapshot(panel.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+            auto stream = juce::File(folder).getChildFile(name).createOutputStream();
+            check(stream && juce::PNGImageFormat{}.writeImageToStream(shot, *stream), "SC-766: mixer picture");
+        }
+    };
+    strip->keepLatency.onClick();
+    frame();
+    const auto latencyStep = document->ops().nextUndo();
+    check(bothKeep(false) && keeps(other) && latencyStep && latencyStep->opCount == 2,
+          "SC-766: one click turns off both selected strips in one edit");
+    captureLatency("adi-latency-off.png");
+    check(root.command(AppCommands::Undo), "SC-766: undo the button");
+    frame();
+    check(bothKeep(true) && keeps(other), "SC-766: Undo restores both stored and displayed values");
+    check(root.command(AppCommands::Redo), "SC-766: redo the button");
+    frame();
+    check(bothKeep(false) && keeps(other), "SC-766: Redo restores both changes");
+    check(latencyMenu(*strip), "SC-766: pick Keep Latency on the selected audio track");
+    frame();
+    const auto menuStep = document->ops().nextUndo();
+    check(bothKeep(true) && keeps(other) && menuStep && menuStep->opCount == 2, "SC-766: menu sets both tracks together");
+    captureLatency("adi-latency-on.png");
+    check(latencyMenu(*otherStrip), "SC-766: pick Keep Latency outside the selection");
+    frame();
+    check(bothKeep(true) && !keeps(other), "SC-766: an unselected target changes alone");
+    selection.toTrack = other;
+    midiStrip->keepLatency.onClick();
+    frame();
+    const auto mixedStep = document->ops().nextUndo();
+    check(bothKeep(false) && !keeps(other) && mixedStep && mixedStep->opCount == 2,
+          "SC-766: copy the clicked value across a mixed selection without a redundant edit");
+    check(root.command(AppCommands::Undo), "SC-766: undo a mixed selection");
+    frame();
+    check(bothKeep(true) && !keeps(other), "SC-766: restore each track's own setting");
+
     otherStrip->mouseDown(pressAt(*otherStrip, {4.f, 7.f}, juce::ModifierKeys::leftButtonModifier));
     otherStrip->mouseUp(pressAt(*otherStrip, {4.f, 7.f}));
     const bool titleHandled = peer->handleKeyPress(remove);
