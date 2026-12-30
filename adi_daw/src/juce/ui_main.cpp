@@ -6380,7 +6380,7 @@ class AdiApplication final : public juce::JUCEApplication,
             floating_.reset();
             historyWindow_.reset();
             releaseWindow(window_, root_);
-            document_.reset();
+            result.closeAfterFailure(std::move(document_));
             untitledIdentity_.reset();
             untitledFolder_.clear();
             requestProjectBackup();

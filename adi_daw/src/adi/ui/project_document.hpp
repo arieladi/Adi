@@ -104,6 +104,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::unique_ptr<ProjectDocument> document;
         std::string error;
         bool replayBaseChanged = false;
+        void closeAfterFailure(std::unique_ptr<ProjectDocument> previous);
     };
     // The caller must stop audio before calling and replace this document if the replay base changes.
     // If the target cannot be opened, try to restore and open the previous head.

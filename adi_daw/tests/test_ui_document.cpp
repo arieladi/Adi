@@ -683,6 +683,20 @@ void keptRedoReload(const std::filesystem::path &path) {
     } else {
         check(false, "ADR-0269 d11: add a step after the restore");
     }
+    if (!document->ops().undo().ok || !document->synchronise())
+        throw std::runtime_error("could not return to the restored head");
+    // Both opens refuse an unsupported view. A reader holds the pre-rollback snapshot.
+    document->store().db().exec("CREATE VIEW v_reload_failure AS SELECT 1");
+    SQLite::Database reader(media::pathUtf8(path), SQLite::OPEN_READONLY);
+    reader.exec("BEGIN");
+    (void)reader.execAndGet("SELECT count(*) FROM project").getInt();
+    auto failed = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, restore->txnId}, 600);
+    const auto reason = failed.error;
+    check(!failed.document && failed.replayBaseChanged && !reason.empty(), "both history reopens failed");
+    failed.closeAfterFailure(std::move(document));
+    check(failed.error.starts_with(reason) && failed.error.find("-wal") != std::string::npos,
+          "recovery reports the checkpoint warning alongside the original reload error");
+    reader.exec("ROLLBACK");
 }
 
 void capturedPluginState(const std::filesystem::path &dir) {

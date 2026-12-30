@@ -1379,6 +1379,11 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     return out;
 }
 
+void ProjectDocument::HistoryReload::closeAfterFailure(std::unique_ptr<ProjectDocument> previous) {
+    if (const auto warning = ProjectDocument::close(std::move(previous)); !warning.empty())
+        error += " " + warning;
+}
+
 std::unique_ptr<ProjectDocument> ProjectDocument::OpenJob::takeDocument() {
     return phase_ == Phase::ready ? std::move(document_) : nullptr;
 }
