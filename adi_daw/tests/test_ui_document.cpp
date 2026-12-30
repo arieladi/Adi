@@ -3743,6 +3743,59 @@ void pluginWindowStateUndo(const std::filesystem::path &dir) {
             check(false, "HI-07: open an editor with a chunk that also carries a host-visible control");
         }
     }
+    if (auto doc = start("revert-snapshot-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto snap = doc->takeSnapshot("Baseline", 100, 0);
+        if (plugin && snap.ok && begin(*doc, id)) {
+            plugin->patch = 18;
+            const auto reverted = doc->ops().revertSnapshot(snap.id, 200);
+            check(reverted.ok && doc->synchronise() && patch(*doc, id) == 1,
+                  "HI-07: reverting to a snapshot at the current head settles the open editor and restores the snapshot");
+        } else {
+            check(false, "HI-07: open an editor after taking a baseline snapshot");
+        }
+    }
+    if (auto doc = start("history-jump-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        const auto before = History(doc->store()).head();
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && patch(*doc, id) == 12, "HI-07: commit first patch before history jump");
+            const auto steps = doc->ops().timeline().steps.size();
+            if (begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 27;
+                const auto jumped = doc->ops().restoreHistoryHead(before, 300);
+                check(jumped.ok && doc->synchronise() && patch(*doc, id) == 1 &&
+                          History(doc->store()).head() == before &&
+                          doc->ops().timeline().steps.size() == steps + 1,
+                      "HI-07: jumping history settles the open editor and restores the target state");
+            } else {
+                check(false, "HI-07: reopen editor before history jump");
+            }
+        } else {
+            check(false, "HI-07: prepare first patch before history jump");
+        }
+    }
+    if (auto doc = start("redo-open.adi")) {
+        const auto id = fixtureId(*doc);
+        auto *plugin = live(*doc, id);
+        if (plugin && begin(*doc, id)) {
+            plugin->patch = 12;
+            check(end(*doc, id) && undo(*doc) && patch(*doc, id) == 1, "HI-07: create redo line for open editor");
+            if (begin(*doc, id) && live(*doc, id)) {
+                live(*doc, id)->patch = 29;
+                const auto redone = doc->ops().redo();
+                check(!redone.ok && doc->synchronise() && patch(*doc, id) == 29,
+                      "HI-07: Redo keeps the new patch in the open editor");
+            } else {
+                check(false, "HI-07: open editor before Redo");
+            }
+        } else {
+            check(false, "HI-07: prepare undone patch before Redo");
+        }
+    }
 }
 
 void devicePresetExportGate(const std::filesystem::path &dir) {

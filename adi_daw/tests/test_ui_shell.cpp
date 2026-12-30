@@ -13406,6 +13406,33 @@ void trackClipboard(AppCommands &commands, const std::filesystem::path &dir) {
                           sc09Doc->view().current()->findTrack(targetTrack) != nullptr &&
                           livePlugin() != nullptr && livePlugin()->patch == 88,
                       "SC-09 window: Undo after Cut Track restores the unannounced patch 88");
+                selectTarget();
+                check(winRoot.groupTracks(false) && sc09Doc->synchronise(),
+                      "SC-09 window: group target track for Ungroup test");
+                const auto groupId = winRoot.arrangement.geometry.selection.track;
+                check(groupId != 0 && sc09Doc->insertPlugin(ref, groupId) && sc09Doc->capturePluginState(),
+                      "SC-09 window: insert silent-state plug-in on group track");
+                sc09Doc->tick(1);
+                const auto groupFeed = sc09Doc->parameterFeed().current();
+                const auto groupDev = std::find_if(groupFeed->begin(), groupFeed->end(), [&](const auto &d) {
+                    return d.track == groupId && d.name == ref.name;
+                });
+                check(groupDev != groupFeed->end(), "SC-09 window: group plug-in row found");
+                if (groupDev != groupFeed->end()) {
+                    const auto groupDevId = groupDev->id;
+                    const auto liveGroupPlugin = [&] {
+                        return dynamic_cast<SilentTrackPlugin *>(sc09Doc->session().instanceFor(groupDevId));
+                    };
+                    if (auto *gp = liveGroupPlugin())
+                        gp->patch = 93;
+                    check(winRoot.groupTracks(true, groupId) && sc09Doc->synchronise() &&
+                              sc09Doc->view().current()->findTrack(groupId) == nullptr,
+                          "SC-09 window: Ungroup Tracks captures group plug-in state before deleting the group");
+                    check(winRoot.command(AppCommands::Undo) &&
+                              sc09Doc->view().current()->findTrack(groupId) != nullptr &&
+                              liveGroupPlugin() != nullptr && liveGroupPlugin()->patch == 93,
+                          "SC-09 window: Undo after Ungroup Tracks restores the unannounced patch 93");
+                }
                 winPeer.removeChildComponent(&winRoot);
                 winPeer.removeFromDesktop();
             }
@@ -41254,6 +41281,93 @@ void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const
         check(nestedOpened && nestedHidden && host.shown(key3), "a plug-in inside a rack opens its window, which shows with its track");
         root.devices.publication = flat;
         root.frame();
+    }
+    // Reopen + same-ID device replacement across History Jump closes the displaced plug-in's window.
+    {
+        struct TaggedPlugin final : device::DeviceInstance {
+            device::DeviceIdentity id_;
+            explicit TaggedPlugin(std::string uid, std::string name)
+                : id_{"clap", std::move(uid), std::move(name), "Test", "1.0"} {}
+            const device::DeviceIdentity &identity() const noexcept override { return id_; }
+            bool loaded() const noexcept override { return true; }
+            void process(const engine::NodeIo &io) noexcept override { device::passThrough(io); }
+        };
+        const auto taggedLoader = [](const engine::DeviceRequest &rq, std::string &)
+            -> std::unique_ptr<device::DeviceInstance> {
+            if (!rq.ref) return nullptr;
+            if (rq.ref->uid == "test.same-id-x") return std::make_unique<TaggedPlugin>(rq.ref->uid, "Plug-in X");
+            if (rq.ref->uid == "test.same-id-y") return std::make_unique<TaggedPlugin>(rq.ref->uid, "Plug-in Y");
+            return nullptr;
+        };
+        const auto path = dir / "same-id-replace-window.adi";
+        std::string err;
+        auto firstDoc = ProjectDocument::open(path, true, taggedLoader, err);
+        check(firstDoc != nullptr, "same-ID floating window fixture opens");
+        std::optional<std::int64_t> stepWithX;
+        std::int64_t reusedId = 0;
+        if (firstDoc) {
+            rows::PluginRef refX;
+            refX.format = "clap"; refX.uid = "test.same-id-x"; refX.name = "Plug-in X"; refX.subtype = "effect";
+            check(firstDoc->insertPlugin(refX, 4), "insert Plug-in X on 3 Audio");
+            firstDoc->tick(0);
+            const auto feedX = firstDoc->parameterFeed().current();
+            if (feedX && !feedX->empty()) reusedId = feedX->front().id;
+            stepWithX = History(firstDoc->store()).head();
+            check(reusedId > 0 && firstDoc->deviceAction("device.remove", {{"id", reusedId}}),
+                  "delete Plug-in X before reopening");
+            firstDoc->release();
+            firstDoc.reset();
+        }
+        auto secondDoc = ProjectDocument::open(path, false, taggedLoader, err);
+        check(secondDoc != nullptr, "reopen project after deleting Plug-in X");
+        if (secondDoc && reusedId > 0 && stepWithX) {
+            rows::PluginRef refY;
+            refY.format = "clap"; refY.uid = "test.same-id-y"; refY.name = "Plug-in Y"; refY.subtype = "effect";
+            check(secondDoc->insertPlugin(refY, 4), "insert Plug-in Y reusing the same numeric device ID");
+            secondDoc->tick(0);
+            const auto feedY = secondDoc->parameterFeed().current();
+            const std::int64_t idY = (feedY && !feedY->empty()) ? feedY->front().id : 0;
+            check(idY == reusedId, "reopened project allocates the same device ID for Plug-in Y");
+            AdiRootComponent repRoot(secondDoc->view(), secondDoc->ops(), secondDoc->mailbox(), commands,
+                                     secondDoc->views(), secondDoc->sessionState(), "same-id-replace");
+            repRoot.devices.publication = [&] { return secondDoc->parameterFeed().current(); };
+            repRoot.frame();
+            FloatingHost repHost(repRoot, commands, secondDoc->views(), secondDoc->view(),
+                                 [&](std::int64_t id) {
+                                     if (id == 0) return true;
+                                     const auto *e = secondDoc->session().entryFor(id);
+                                     return e && !e->retired;
+                                 }, false);
+            repRoot.pluginHost = &repHost;
+            std::string openedUid;
+            repRoot.pluginEditor = [&](std::int64_t id, std::string &) {
+                AdiRootComponent::PluginEditorView out;
+                if (const auto *inst = secondDoc->session().instanceFor(id))
+                    openedUid = inst->identity().uid;
+                auto comp = std::make_unique<juce::Component>();
+                comp->setSize(200, 120);
+                out.view = std::move(comp);
+                return out;
+            };
+            const auto key = AdiRootComponent::pluginWindowKey(reusedId);
+            check(repRoot.togglePluginWindow(reusedId, false) && repHost.contains(key) && openedUid == "test.same-id-y",
+                  "open Plug-in Y floating window on reused ID");
+            const auto displaced = secondDoc->session().deviceRuntimeToken(reusedId);
+            const auto jumped = secondDoc->ops().restoreHistoryHead(stepWithX, 500);
+            check(jumped.ok && secondDoc->synchronise(), "History Jump replaces Plug-in Y with Plug-in X on the same ID");
+            secondDoc->tick(1);
+            const auto *restored = secondDoc->session().instanceFor(reusedId);
+            check(restored && restored->identity().uid == "test.same-id-x" &&
+                      !displaced.sameInstance(secondDoc->session().deviceRuntimeToken(reusedId)),
+                  "the numeric ID now resolves to a different live plug-in instance");
+            repHost.collect();
+            check(!repHost.contains(key),
+                  "FloatingHost closes displaced Plug-in Y window when the same numeric ID now belongs to Plug-in X");
+            check(repRoot.togglePluginWindow(reusedId, false) && repHost.contains(key) && openedUid == "test.same-id-x",
+                  "wrench opens restored Plug-in X editor instead of closing Plug-in Y's stale window");
+            repHost.closeAll(false);
+            repRoot.pluginHost = nullptr;
+        }
     }
     host.closeAll(false);
     refuse = "This VST3 has no editor";
