@@ -3614,3 +3614,14 @@ For win: codex/nudge-thread at 1ad99627d is ready for landing 40. Linux warnings
 ## Landing 40 core · core-2 · 30 December 2026
 
 CLAIMED K06b, core-2, 30 December 2026. Join 13 reviewed heads in order on codex/landing-40-core from f64bae685. Check touched suites after each, six validators and final full Linux run. No new rows planned.
+
+## Two songs, two windows and closing · checker · 31 December 2026
+
+CLAIMED SC-920, checker, 2026-12-31 · read-only Info Text, plan 75 lines.
+CLAIMED SC-921, checker, 2026-12-31 · same-song reopen and Undo, plan 105 lines.
+CLAIMED SC-922, checker, 2026-12-31 · independent loading markers, plan 265 lines.
+CLAIMED SC-923, checker, 2026-12-31 · export interruption, plan 45 lines.
+CLAIMED SC-924, checker, 2026-12-31 · reachable export and progress windows, plan 25 lines.
+CLAIMED SC-925, checker, 2026-12-31 · Settings ownership and fit, plan 65 lines.
+CLAIMED SC-926, checker, 2026-12-31 · hidden Info Text drafts, plan 90 lines.
+CLAIMED SC-927, checker, 2026-12-31 · second-launch activation and modal windows, plan 95 lines.
