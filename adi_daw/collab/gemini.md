@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/faster-tests` at `e3af08bcb` — LAND
+
+- **Branch:** `codex/faster-tests` (`e3af08bcb`, K02 review repair over `be68ec82c` + merge of `origin/main` `b7f72dcc8`)
+- **Diff checked (delta over `be68ec82c`):** `.github/workflows/ci.yml` (`1254-1266`), `adi_daw/tools/validate_ci.py` (`25`, `1020-1032`)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`).
+- **Verdict:** **LAND** (updates earlier review of `be68ec82c`)
+- **Summary:** Repairs `.github/workflows/ci.yml`'s `asan-new-forms` filter to match all four split `adi_warp_playback_tests_[a-z]+` parts alongside the 11 whole suites (`15` tests instead of `12`, where the split previously dropped `adi_warp_playback_tests`), and strengthens `adi_daw/tools/validate_ci.py:1020-1032` so literal `[ "$n" -ne N ]` counts are statically verified against the actual matching CMake registrations.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Split a suite that is listed in a filtered `ctest -R` CI step (such as `asan-new-forms` under ASan) and forget to update the regex or its expected count:** **Does NOT silently drop the split suite from CI.** `ci.yml:1260-1264` now selects `^adi_warp_playback_tests_[a-z]+$` and asserts `$n -ne 15`, and `validate_ci.py:1020-1032` statically counts CMake registrations matching each regex and fails whenever a literal `[ "$n" -ne N ]` disagrees with CMake.
+  2. **Miss or misspell a part name between CMake's `_adi_<suite>_parts` lists and the 17 split C++ test drivers:** **Does NOT silently skip tests.** Every split registration passes `--part ${_part} ${_adi_<suite>_parts}` into `test::Groups` (`test_groups.hpp`), which fails `complete()` (exit code 2) on any missing, empty, unknown, or duplicate part/group across all 17 split suites; other `ctest -R` steps in `ci.yml` and `ui.yml` do not drop any split suite (`ui.yml` already matches `^adi_ui_(shell|document)_tests_[a-z]+$` at `44`/`41`).
+  3. **Run ADI's Linux background library indexer when the process already runs at niceness `>= 10`, or hit a busy-runner stall right as a render/play worker finishes:** **Does NOT fail indexing or false-timeout completed waits.** `library/platform.cpp:24-29` checks `getpriority` before calling `setpriority`, and `wait_for_event.hpp` / `track_render_wait.hpp:75-76` observe completion before checking the deadline.
+
+---
+
 ## 2026-12-30 — Review: `codex/sc681-analysis-shortcuts` at `5155930cd` — LAND
 
 - **Branch:** `codex/sc681-analysis-shortcuts` (`5155930cd`, SC-681: keep Cut/Copy/Paste/Duplicate shortcuts inside Analysis and Analysers windows)
