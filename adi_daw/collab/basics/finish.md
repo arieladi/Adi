@@ -3371,6 +3371,15 @@ For win: codex/editing-day at 3dbdbaad9 is ready
 
 ## Escape while holding a control · core-3 · 2026-12-30
 
+J144-1 · plan 100, final +126 -4 · cancelDeviceSurface, midiDeviceLearn, midiLearnModes. A competing turn cannot join a held knob or override a refused lane.
+J144-2 · plan 220, final +148 -17 · cancelDeviceSurface. Restore playback and recording state for single and paired previews. Drop cancelled passes before busy Stop or Save.
+J144-3 · plan 35, final +11 -3 · arrangementScrubEdgeScroll. Release the held locator or loop before other Escape actions.
+J144-4 · plan 150, final +166 -22 · mixerDragLive, rackMixer, sendKnobs. Release live and fallback controls including repeated cancellation and the next send.
+J144-5 and shared coverage · plan 300 + 400, final +607 -123 · plottedGestures, stripParamUndo, hostedPanelXY, mixViewShell, mixerDragHeard and 43 shell cases. Covers teardown, refusal, EQ, XY, sidechain, popup levels, cab, trims, pads, sends, grooves, note tools, fades and further editor gestures.
+Linux Werror 470504ffa with main 8492db653. 395 passed of 397 in 3559.61 s, one optional loudness skip. Library worker priority failed in the run and three isolated background repeats as on clean main. Both ordinary priority repeats passed. No change to that code.
+Windows gate pending for all 27 GUI suites, including adi_ui_shell_tests --escape-drags-only and full shell, adi_ui_mix_functions_tests and adi_ui_eq_pages_tests. Check actual capture, unbounded pointer, external gesture boundaries and MIDI overlap. Coordinate the groove view with K03g.
+For win: codex/escape-cancels-2 at 470504ffa is ready
+
 CLAIMED J144-1, core-3, 2026-12-30 · Isolate mouse and MIDI turns and refuse without overriding automation. Plan 100 lines.
 CLAIMED J144-2, core-3, 2026-12-30 · Restore automation on single and paired Cancel including busy retries and Stop. Plan 220 lines.
 CLAIMED J144-3, core-3, 2026-12-30 · Give the held scrub gesture precedence. Plan 35 lines.
