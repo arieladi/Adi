@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/faster-round` at `99890b40d` — LAND
+
+- **Branch:** `codex/faster-round` (`99890b40d`, K03b review repair over `de58c6f19` + merges of `origin/main` `b7f72dcc8` and `codex/faster-tests` `e3af08bcb`)
+- **Diff checked (delta over `de58c6f19`):** `.github/scripts/{already_proven.py,test_already_proven.py}`, `adi_daw/collab/win/tools/{land_checks.py,land_top.sh,test_land_checks.py,test_land_top.py}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`); stacks cleanly on `codex/faster-tests` (`e3af08bcb`).
+- **Verdict:** **LAND** (updates earlier review of `de58c6f19`)
+- **Summary:** Prevents the all-skipped `pull_request: closed` workflow run triggered at merge time from obscuring the real green PR proof in `already_proven.py` and in `land_top.sh`'s merged dry-run check (`land_checks.py --merged`), while strictly preserving refusal on open PRs, queued/cancelled/partial/fork runs, and newer red or light runs.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Merge a PR whose newest real run was red or lacked the heavy macOS legs, and let the subsequent `pull_request: closed` skipped run hide that failure so an older green run proves `main` or makes `land_top.sh` report `LAND`:** **Does NOT hide a red or partial run.** `already_proven.py:240-247` walks `runs_before(...)` newest-first, skips ONLY completed `skipped` `pull_request` runs in the same repo where `skipped_pr_jobs` sees every job `SKIPPED` with both `PLAN`+`GATE` (or `GUI_PLAN`+`GUI_PREFIX`), and `break`s on the very first non-skipped run — so a red or light run behind the close run still stops the search. `land_checks.py:446-455` drops only those exact all-skipped runs and ONLY when `merged=True` (`--merged`), leaving newer red runs visible (`test_already_proven.py:287-291`, `test_land_checks.py:357-359`).
+  2. **Have an open PR with a newer skipped run (e.g. converted back to draft or empty close-like run) or a lone skipped `gate` job attempt to land via `land_checks.py`:** **Does NOT count as `LAND`.** On open PRs `merged` defaults to `False` so skipped runs are never filtered (`test_land_checks.py:349`); even with `merged=True`, `skipped_pr_jobs` (`411-419`) returns `False` for empty job lists, lone `gate`/`plan` jobs, or any non-`SKIPPED` (pending/failed/cancelled) job (`test_land_checks.py:351-356`).
+  3. **Add a new CTest case or merge a PR on Windows/macOS under the measured two-half split and macOS `strict` acceptance setup:** **Does NOT drop coverage or break `main` runs.** `windows_test_parts.py` + `validate_ci.py` still enforce exact two-half cover and built commands across all 300+ Windows tests, `strict` on macOS still enforces `adi_acceptance_wts01` and `adi_builtin_realtime_tests_{64,128}` under `-Werror`, and all 5 workflows isolate PR concurrency in `refs/pull/{0}/merge` without touching `refs/heads/main`.
+
+---
+
 ## 2026-12-30 — Review: `codex/faster-tests` at `e3af08bcb` — LAND
 
 - **Branch:** `codex/faster-tests` (`e3af08bcb`, K02 review repair over `be68ec82c` + merge of `origin/main` `b7f72dcc8`)
