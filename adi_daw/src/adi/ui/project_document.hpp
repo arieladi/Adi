@@ -104,6 +104,7 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::unique_ptr<ProjectDocument> document;
         std::string error;
         bool replayBaseChanged = false;
+        void closeAfterFailure(std::unique_ptr<ProjectDocument> previous);
     };
     // The caller must stop audio before calling and replace this document if the replay base changes.
     // If the target cannot be opened, try to restore and open the previous head.
@@ -116,6 +117,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
+    // A replacement document on the same file still owns its open journal.
+    [[nodiscard]] bool reopeningSameFile(const ProjectDocument &next) const noexcept {
+        std::error_code error;
+        return std::filesystem::equivalent(store_->path(), next.store_->path(), error) && !error;
+    }
+    // Release document workers and readers before the final checkpoint.
+    [[nodiscard]] static std::string close(std::unique_ptr<ProjectDocument>);
     // Closing also keeps an Auto Select switch changed before or after the last song edit.
     void flushDailyHistory() {
         followRackAutoSelect(true);
@@ -713,7 +721,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     void pollUntitledCleanup(bool synced);
     struct SaveJob;
     struct UntitledCleanupJob;
-    std::unique_ptr<Store> store_;
+    // close() retains the Store just beyond destruction of the last reader.
+    std::shared_ptr<Store> store_;
     std::mutex formatMutex_;                 // SC-384
     std::string formatProblem_;              // the last one said
     std::optional<std::string> formatPending_; // for the window
@@ -727,7 +736,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct WindowHistory;
     std::shared_ptr<WindowHistory> windowHistory_;
     void watchProjectWrites();
-    void pollProjectWrites();
+    bool pollProjectWrites();
     ViewStateStore views_;
     // Take Snapshot and the song-edit follow each keep their own head, so a
     // switch changed after the last edit still reaches the next Take Snapshot.

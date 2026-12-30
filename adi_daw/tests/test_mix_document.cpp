@@ -9,6 +9,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <optional>
 #include <string_view>
@@ -18,6 +19,73 @@ using namespace adi;
 namespace {
 int checks=0,failures=0;
 void check(bool ok,const char* label){++checks;if(!ok){++failures;std::printf("FAIL %s\n",label);}}
+void outsideMixAutomation(mix::Function kind, std::uint32_t automated, const std::string& other, bool local) {
+    test::TempDirectory temp("mix_document", "outside-mix-automation");
+    const auto path = temp.path() / "project.adi";
+    std::string error;
+    auto first = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    if (!first || !first->addMixFunction(kind, 2)) {
+        check(false, "add a native mix function in the first window");
+        return;
+    }
+    auto second = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    const auto* info = mix::functionInfo(kind);
+    first->tick(0);
+    const auto panel = first->parameterFeed().current();
+    const auto row = std::find_if(panel->begin(), panel->end(), [&](const auto& entry) { return entry.uid == info->uid; });
+    if (!second || row == panel->end() || !row->available || !second->session().instanceFor(row->id)) {
+        check(false, "both windows have the native mix function");
+        return;
+    }
+    const auto id = row->id;
+    const auto key = std::to_string(automated);
+    auto* instance = first->session().instanceFor(id);
+    const auto a = instance->getParam(key).normalized;
+    const auto b = instance->getParam(other).normalized;
+    const auto at = [&](const std::string& param, double expected) {
+        return std::abs(first->session().instanceFor(id)->getParam(param).normalized - expected) < 1e-5;
+    };
+    const auto turn = [&](ui::ProjectDocument& doc, const std::string& param, double value) {
+        using Kind = engine::ParamEventKind;
+        const auto current = doc.session().instanceFor(id)->getParam(param).normalized;
+        return doc.parameterGesture(id, param, Kind::Begin, current) &&
+               doc.parameterGesture(id, param, Kind::Value, value) &&
+               doc.parameterGesture(id, param, Kind::End, value);
+    };
+    // Process a real automation event. All three hosts expose this transient value to getParam and saveState.
+    std::array<float, 64> left{}, right{};
+    std::array<const float*, 2> in{left.data(), right.data()};
+    std::array<float*, 2> out{left.data(), right.data()};
+    engine::Event event;
+    event.type = engine::EventType::ParamValue;
+    event.paramId = automated;
+    event.value = .9;
+    engine::NodeIo io;
+    io.in = in.data();
+    io.out = out.data();
+    io.channels = 2;
+    io.frames = 64;
+    io.configuredLatency = instance->latencySamples();
+    io.events = {&event, 1};
+    instance->process(io);
+    check(at(key, .9) && !at(key, a), "automation reached the first knob");
+    check(turn(*second, other, .25), "make an outside edit to the second knob");
+    first->tick(100);
+    check(at(key, .9) && at(other, .25), "outside edit leaves automation playing");
+    auto& editor = local ? *first : *second;
+    check(turn(editor, key, .125), "first touch of the automated knob");
+    first->tick(200);
+    check(at(key, .125) && at(other, .25), "both edits reached the first window");
+    check(editor.ops().undo().ok && editor.synchronise(), "undo the first touch");
+    first->tick(300);
+    const auto label = std::string(info->name) + (local ? " local Undo" : " outside Undo");
+    check(at(key, a) && at(other, .25), (label + " restores the original first knob only").c_str());
+    // Window Undo stops at another writer's edit. Undo B in the window that authored it.
+    second->tick(350);
+    check(second->ops().undo().ok && second->synchronise(), "undo the other knob in its own window");
+    first->tick(400);
+    check(at(key, a) && at(other, b), (label + " restores both original knobs").c_str());
+}
 void observeLimiterReduction() {
     test::TempDirectory temp("mix_document", "limiter-reduction");
     std::string error;
@@ -756,6 +824,11 @@ void replacePluginReferenceAtSameId() {
 }
 }
 int main() {
+    for (const bool local : {false, true}) {
+        outsideMixAutomation(mix::Function::Eq, 3, "4", local);
+        outsideMixAutomation(mix::Function::Compressor, 0, "1", local);
+        outsideMixAutomation(mix::Function::Limiter, 0, "14", local);
+    }
     replaceHighestFunction();
     observeLimiterReduction();
     replaceRetainedDeviceFromPicker();

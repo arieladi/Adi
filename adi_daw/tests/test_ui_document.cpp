@@ -332,7 +332,7 @@ class SilentStateKnobs : public SurfaceKnobs {
     std::uint64_t epoch_ = 0;
 };
 
-class WindowStateKnobs final : public SilentStateKnobs {
+class WindowStateKnobs : public SilentStateKnobs {
   public:
     std::vector<std::uint8_t> saveState(const std::string &role) const override {
         auto bytes = SilentStateKnobs::saveState(role);
@@ -686,6 +686,20 @@ void keptRedoReload(const std::filesystem::path &path) {
     } else {
         check(false, "ADR-0269 d11: add a step after the restore");
     }
+    if (!document->ops().undo().ok || !document->synchronise())
+        throw std::runtime_error("could not return to the restored head");
+    // Both opens refuse an unsupported view. A reader holds the pre-rollback snapshot.
+    document->store().db().exec("CREATE VIEW v_reload_failure AS SELECT 1");
+    SQLite::Database reader(media::pathUtf8(path), SQLite::OPEN_READONLY);
+    reader.exec("BEGIN");
+    (void)reader.execAndGet("SELECT count(*) FROM project").getInt();
+    auto failed = document->reopenAtStoredHistory(ui::HistoryStepTarget{ui::HistoryDirection::Undo, restore->txnId}, 600);
+    const auto reason = failed.error;
+    check(!failed.document && failed.replayBaseChanged && !reason.empty(), "both history reopens failed");
+    failed.closeAfterFailure(std::move(document));
+    check(failed.error.starts_with(reason) && failed.error.find("-wal") != std::string::npos,
+          "recovery reports the checkpoint warning alongside the original reload error");
+    reader.exec("ROLLBACK");
 }
 
 void capturedPluginState(const std::filesystem::path &dir) {
@@ -13893,6 +13907,474 @@ void projectWithoutSafetyCopy(const std::filesystem::path &dir) {
     check(doc->saveAs(saved) && !doc->store().readOnly() && doc->ops().submit(rename).ok && doc->synchronise(),
           "no safety copy: Save As gives an editable project");
 }
+void closeChecksCheckpoint(const std::filesystem::path &dir) {
+    for (const bool busy : {false, true}) {
+        const auto path = dir / (busy ? "Busy.adi" : "Clean.adi");
+        std::string error;
+        auto document = ui::ProjectDocument::open(path, true, {}, error);
+        if (!document) throw std::runtime_error(error);
+        std::unique_ptr<SQLite::Database> reader;
+        if (busy) {
+            reader = std::make_unique<SQLite::Database>(media::pathUtf8(path), SQLite::OPEN_READONLY);
+            reader->exec("BEGIN");
+            (void)reader->execAndGet("SELECT count(*) FROM project").getInt();
+        }
+        OpRequest edit;
+        edit.opType = "project.setName";
+        edit.payload = {{"name", "Last edit"}};
+        check(document->ops().submit(edit).ok && document->synchronise(), "publish an edit before closing");
+        const auto warning = ui::ProjectDocument::close(std::move(document));
+        auto wal = path;
+        wal += "-wal";
+        check(busy ? warning.find("-wal") != std::string::npos && std::filesystem::exists(wal)
+                   : warning.empty() && !std::filesystem::exists(wal),
+              "closing reports when the project still needs its sidecar");
+        if (reader) reader->exec("ROLLBACK");
+        StoreError why{};
+        auto reopened = Store::open(path, why, true);
+        check(reopened && reopened->db().execAndGet("SELECT name FROM project").getString() == "Last edit",
+              "the edit reopens with the files left at close");
+    }
+}
+
+struct SharedWindows {
+    struct Knobs final : WindowStateKnobs {
+        device::ParamValue getParam(const std::string &id) const noexcept override {
+            const auto value = WindowStateKnobs::getParam(id);
+            return device::ParamValue::fromNormalized(static_cast<double>(static_cast<float>(value.normalized)));
+        }
+        const device::DeviceIdentity &identity() const noexcept override { return info; }
+        device::DeviceIdentity info = controls.identity();
+        std::function<void()> onRecall;
+        bool loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) override {
+            if (onRecall) onRecall();
+            return WindowStateKnobs::loadState(role, bytes);
+        }
+        bool defer = false;
+        std::optional<device::ParamValue> pending;
+        bool hasPendingParamChanges() const noexcept override { return pending.has_value(); }
+        bool setParam(const std::string &key, const device::ParamValue &value) override {
+            if (!defer || key != "gain") return WindowStateKnobs::setParam(key, value);
+            pending = value;
+            return true;
+        }
+        void processPending() {
+            if (pending) WindowStateKnobs::setParam("gain", *pending);
+            pending.reset();
+        }
+    };
+
+    engine::DeviceLoader makeLoader() {
+        return [this](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (!request.ref || (request.ref->uid != "test.shared-knobs" && request.ref->uid != "test.new-knobs")) return {};
+            if (auto callback = std::exchange(onLoad, {})) callback();
+            return std::make_unique<Knobs>();
+        };
+    }
+    explicit SharedWindows(const std::filesystem::path &path) {
+        const auto loader = makeLoader();
+        std::string error;
+        first = ui::ProjectDocument::open(path, true, loader, error);
+        rows::PluginRef plugin;
+        plugin.format = "clap";
+        plugin.uid = "test.shared-knobs";
+        plugin.name = "Shared knobs";
+        plugin.subtype = "effect";
+        if (!first || !first->insertPlugin(plugin, 4))
+            throw std::runtime_error("cannot prepare shared knobs");
+        for (const auto &row : first->session().model().devices)
+            if (row.name == plugin.name) id = row.id;
+        other = ui::ProjectDocument::open(path, false, loader, error);
+        if (!other || !instance(*first) || !instance(*other))
+            throw std::runtime_error("missing shared knobs");
+    }
+
+    Knobs *instance(ui::ProjectDocument &doc) const {
+        return dynamic_cast<Knobs *>(doc.session().instanceFor(id));
+    }
+    void turn(ui::ProjectDocument &doc, const std::string &key, double value) const {
+        const auto old = instance(doc)->getParam(key).normalized;
+        if (!doc.parameterGesture(id, key, engine::ParamEventKind::Begin, old) ||
+            !doc.parameterGesture(id, key, engine::ParamEventKind::Value, value) ||
+            !doc.parameterGesture(id, key, engine::ParamEventKind::End, value))
+            throw std::runtime_error("could not turn " + key + " in shared project: " + doc.error());
+    }
+    bool follows(const std::string &key, double value) const {
+        return std::abs(instance(*first)->getParam(key).normalized - value) < 1e-6;
+    }
+    bool savesCleanly() const {
+        const auto head = History(other->store()).head();
+        return first->requirePluginState() && first->pluginStateWarning().empty() && History(first->store()).head() == head;
+    }
+
+    std::int64_t id = 0;
+    std::function<void()> onLoad;
+    std::unique_ptr<ui::ProjectDocument> first, other;
+};
+
+void outsideAfterLocalKnob(const std::filesystem::path &dir) {
+    for (const std::string key : {"gain", "cutoff"}) {
+        SharedWindows pair(dir / (key + "-local.adi"));
+        pair.turn(*pair.first, key, 0.6);
+        pair.other->tick(100);
+        pair.turn(*pair.other, key, 0.85);
+        pair.first->tick(200);
+        check(pair.follows(key, 0.85) && pair.savesCleanly(),
+              "committed float controls and parameter bytes allow a later outside edit");
+    }
+    SharedWindows silent(dir / "silent-local.adi");
+    silent.turn(*silent.first, "gain", 0.6);
+    silent.other->tick(100);
+    silent.instance(*silent.first)->patch = 8;
+    silent.turn(*silent.other, "gain", 0.85);
+    silent.first->tick(200);
+    check(silent.follows("gain", 0.6) && silent.instance(*silent.first)->patch == 8 &&
+              !silent.first->requirePluginState(),
+          "a real silent patch remains protected even after a local knob move");
+
+    SharedWindows automated(dir / "automated-local.adi");
+    auto *local = automated.instance(*automated.first);
+    local->info.format = "internal";
+    automated.turn(*automated.other, "cutoff", 0.4);
+    automated.first->tick(100);
+    local->setParam("cutoff", device::ParamValue::fromNormalized(0.7));
+    automated.turn(*automated.other, "gain", 0.8);
+    automated.first->tick(200);
+    check(automated.follows("cutoff", 0.7) && automated.follows("gain", 0.8),
+          "a built-in follows another knob without replaying the static value over automation");
+}
+
+void outsideDeferredKnob(const std::filesystem::path &dir) {
+    SharedWindows pair(dir / "queued-parameter.adi");
+    auto *device = pair.instance(*pair.first);
+    device->defer = true;
+    pair.turn(*pair.other, "gain", 0.85);
+    pair.first->tick(100);
+    check(device->pending && pair.follows("gain", 0.25), "outside recall waits for an audio block");
+    device->processPending();
+    pair.first->tick(200);
+    check(pair.follows("gain", 0.85) && pair.savesCleanly(),
+          "settling queued parameter bytes adds no state step on Save");
+    pair.turn(*pair.other, "gain", 0.4);
+    pair.first->tick(300);
+    device->processPending();
+    pair.turn(*pair.other, "gain", 0.75);
+    pair.first->tick(400);
+    device->processPending();
+    check(pair.follows("gain", 0.75) && pair.savesCleanly(),
+          "a second outside edit can arrive before the first acknowledgement is drained");
+}
+
+void outsideWhenQuiet(const std::filesystem::path &dir) {
+    for (const bool duringClone : {false, true}) {
+        SharedWindows pair(dir / (duringClone ? "busy-clone.adi" : "busy-poll.adi"));
+        auto *device = pair.instance(*pair.first);
+        if (duringClone) {
+            pair.turn(*pair.first, "gain", 0.6);
+            pair.other->tick(100);
+            pair.onLoad = [device] { device->pending = device->getParam("gain"); };
+        } else {
+            device->pending = device->getParam("gain");
+        }
+        pair.turn(*pair.other, "cutoff", 0.8);
+        pair.first->tick(200);
+        check(device->pending && pair.follows("cutoff", 0.5), "busy controls defer outside changes");
+        device->processPending();
+        pair.first->tick(300);
+        check(pair.follows("cutoff", 0.8) && pair.savesCleanly(),
+              "a quiet device catches up without another database change");
+    }
+}
+
+void outsideBuiltinSample(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    const auto path = dir / "shared-cab.adi";
+    const auto wave = dir / "shared-cab.wav";
+    std::array<float, 1024> impulse{};
+    impulse[0] = 0.5f;
+    audio::WavWriter writer(wave, 48000, 1, audio::WavFormat::Float32);
+    writer.write(impulse.data(), static_cast<std::uint32_t>(impulse.size()));
+    writer.close();
+    std::string error;
+    auto first = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    constexpr auto uid = "org.adidaw.builtin.color-cab";
+    if (!first || !first->insertBuiltin(uid, 4, {})) throw std::runtime_error("insert a shared Color Cab");
+    const auto shown = first->parameterFeed().current();
+    const auto row = std::ranges::find_if(*shown, [&](const auto &item) { return item.uid == uid; });
+    if (row == shown->end()) throw std::runtime_error("find the shared Color Cab");
+    const auto id = row->id;
+    auto other = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    auto *cab = first->session().instanceFor(id);
+    if (!other || !cab || !cab->paramAt(0)) throw std::runtime_error("open a shared Color Cab");
+    const auto empty = cab->saveState("sample:1");
+    const auto key = cab->paramAt(0)->id;
+    const auto opening = cab->getParam(key).normalized;
+    const auto changed = opening < 0.5 ? 1.0 : 0.0;
+    using K = engine::ParamEventKind;
+    const auto start = History(other->store()).head();
+    // Sample delivery must not adopt a live value of a never-recorded control.
+    check(cab->setParam(key, device::ParamValue::fromNormalized(changed)) && other->assignSample(id, 1, wave, 7),
+          "move a live knob while the second window assigns a sample");
+    first->tick(10);
+    check(cab->getParam(key).normalized == changed && cab->saveState("sample:1") != empty,
+          "a sample arrives without disturbing the live knob");
+    check(other->parameterGesture(id, key, K::Begin, opening) &&
+              other->parameterGesture(id, key, K::Value, changed) &&
+              other->parameterGesture(id, key, K::End, changed), "first touch after sample assignment");
+    first->tick(20);
+    check(other->ops().restoreHistoryHead(start, 30).ok && other->synchronise(), "undo the first touch and sample");
+    first->tick(40);
+    check(cab->getParam(key).normalized == opening && cab->saveState("sample:1") == empty,
+          "a sample-only change keeps the unrecorded knob opening for outside Undo");
+    check(other->parameterGesture(id, key, K::Begin, opening) &&
+              other->parameterGesture(id, key, K::Value, changed) &&
+              other->parameterGesture(id, key, K::End, changed), "change a built-in knob for the first time");
+    first->tick(100);
+    check(cab->getParam(key).normalized == changed, "follow the first built-in knob edit");
+    check(cab->setParam(key, device::ParamValue::fromNormalized(opening)), "move a live knob independently");
+    check(other->assignSample(id, 1, wave, 7), "the second window assigns a sample");
+    first->tick(200);
+    check(cab->saveState("sample:1") != empty, "the sample reaches the first window");
+    check(cab->getParam(key).normalized == opening, "a sample alone must not replay an unchanged knob");
+    check(cab->setParam(key, device::ParamValue::fromNormalized(changed)), "return to the authored knob");
+    check(other->ops().restoreHistoryHead(start, 300).ok && other->synchronise(), "undo both sample and knob");
+    first->tick(400);
+    check(cab->saveState("sample:1") == empty, "outside Undo returns the built-in slot to empty");
+    check(cab->getParam(key).normalized == opening, "restoring an empty slot also undoes the knob");
+    check(first->requirePluginState(), "built-in state can be saved after outside Undo");
+#else
+    (void)dir;
+#endif
+}
+
+void outsideUndoLocalFirstEdit(const std::filesystem::path &dir) {
+    const auto exercise = [&](bool patch, bool queued) {
+        SharedWindows pair(dir / (std::string(queued ? "queued-" : "jump-") + (patch ? "patch.adi" : "knob.adi")));
+        const auto start = History(pair.first->store()).head();
+        if (patch) {
+            pair.instance(*pair.first)->patch = 9;
+            check(pair.first->capturePluginState(), "save a first local patch");
+        } else {
+            pair.turn(*pair.first, "gain", 0.8);
+        }
+        const auto end = History(pair.first->store()).head();
+        check(start != end, "the local edit created a history step");
+        pair.other->tick(100);
+        check(pair.other->ops().restoreHistoryHead(start, 200).ok && pair.other->synchronise(),
+              "the other window steps back before the local first edit");
+        pair.first->tick(300);
+        check(pair.follows("gain", 0.25) && pair.instance(*pair.first)->patch == 1,
+              patch ? "outside Undo restores the local opening patch" : "outside Undo restores the local opening knob");
+        check(pair.savesCleanly(), "the original window can save after outside Undo");
+        check(pair.other->ops().restoreHistoryHead(end, 400).ok && pair.other->synchronise(),
+              "the other window steps forward to the local edit");
+        pair.first->tick(500);
+        check((patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8)) && pair.savesCleanly(),
+              "outside Redo of a local edit follows without resaving");
+        if (queued) {
+            // Two receipts arrive before the first one has been replayed.
+            History history(pair.first->store());
+            check(history.undo().ok && history.redo().ok && pair.first->synchronise(),
+                  "queue local Undo and Redo across the opening");
+        } else {
+            // Jumping across the opening between two local branches in one HistoryMove
+            // batch must retain the witnessed opening for a later outside Undo.
+            check(pair.first->ops().restoreHistoryHead(start, 600).ok && pair.first->synchronise(),
+                  "return locally to the opening before forking a second local branch");
+            if (patch) {
+                pair.instance(*pair.first)->patch = 7;
+                check(pair.first->capturePluginState(), "save a second local patch branch");
+            } else {
+                pair.turn(*pair.first, "gain", 0.6);
+            }
+            check(pair.first->ops().restoreHistoryHead(end, 700).ok && pair.first->synchronise(),
+                  "jump locally across the opening back to the first branch");
+        }
+        pair.first->tick(750); // Synchronising the graph alone does not drain applied receipts.
+        check(patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8),
+              "local history restored the first edit before outside Undo");
+        pair.other->tick(800);
+        check(pair.other->ops().restoreHistoryHead(start, 900).ok && pair.other->synchronise(),
+              "the other window undoes past the opening after local history replay");
+        pair.first->tick(1000);
+        check(pair.follows("gain", 0.25) && pair.instance(*pair.first)->patch == 1,
+              queued ? (patch ? "queued Undo/Redo kept the opening patch" : "queued Undo/Redo kept the opening knob")
+                     : (patch ? "branch jump kept the opening patch" : "branch jump kept the opening knob"));
+        check(pair.savesCleanly(), "outside Undo allows Save after local history replay");
+    };
+    for (const bool patch : {false, true}) {
+        exercise(patch, false);
+        exercise(patch, true);
+    }
+}
+
+void outsideReplacementDuringClone(const std::filesystem::path &dir) {
+    SharedWindows pair(dir / "replace-during-clone.adi");
+    // Keep the loaded session until after the conflict check. A document tick
+    // would normally retire this device immediately after following the edit.
+    auto &store = pair.first->store();
+    engine::Session session;
+    engine::ParamOps params;
+    if (!session.load(store, pair.makeLoader(), pair.first->session().spec()) || !params.attachSession(session))
+        throw std::runtime_error("attach the original device before the host changes");
+    pair.turn(*pair.first, "gain", 0.6);
+    check(params.retryApplied(100).state == engine::AppliedDeliveryState::Idle, "replay a local knob before cloning");
+    pair.other->tick(100);
+    pair.turn(*pair.other, "cutoff", 0.8);
+    bool replaced = false;
+    params.followOutsideEdits(store, 200, [&](std::int64_t id, std::string &) {
+        pair.other->store().db().exec(
+            "INSERT INTO remote_hosts(id,name,host,port,enabled) VALUES(7,'Offline','example.invalid',5000,0);"
+            "UPDATE devices SET remote_host_id=7 WHERE id=" + std::to_string(id));
+        replaced = true;
+        return std::make_unique<SharedWindows::Knobs>();
+    });
+    check(replaced && session.instanceFor(pair.id)->getParam("cutoff").normalized == 0.5,
+          "changing host while cloning leaves the previous device untouched");
+    const auto result = params.snapshotDeviceState(pair.id, 300, engine::ParamOps::SnapshotGestures::Completed,
+                                                   engine::ParamOps::EditorCapture::Open);
+    check(result.ok(), ("no conflict for a replaced device before retirement: " + result.status.message).c_str());
+    check(!params.hasReadyOutsideRetry() && result.journalOps == 0, "the old device needs no retry or state write");
+}
+
+void outsideDeviceReplacement(const std::filesystem::path &dir) {
+    for (const bool host : {false, true}) {
+        int oldRecalls = 0;
+        SharedWindows pair(dir / (host ? "host-change.adi" : "replacement.adi"));
+        pair.instance(*pair.first)->onRecall = [&] { ++oldRecalls; };
+        if (!host) {
+            const auto shown = pair.other->parameterFeed().current();
+            const auto row = std::ranges::find_if(*shown, [&](const auto &r) { return r.id == pair.id; });
+            rows::PluginRef replacement;
+            replacement.format = "clap";
+            replacement.uid = "test.new-knobs";
+            replacement.name = "Replacement";
+            replacement.subtype = "effect";
+            if (row == shown->end() || !pair.other->removeDevices({&*row, 1}))
+                throw std::runtime_error("remove the last device");
+            // A window keeps retired IDs for Undo. Reopen the second window
+            // before inserting so its allocator can reuse the vacant number.
+            const auto path = pair.other->store().path();
+            pair.other.reset();
+            std::string error;
+            pair.other = ui::ProjectDocument::open(path, false, pair.makeLoader(), error);
+            if (!pair.other || !pair.other->insertPlugin(replacement, 4) || !pair.instance(*pair.other) ||
+                pair.other->session().entryFor(pair.id)->resolvedUid != replacement.uid)
+                throw std::runtime_error("replace the last device using the same number");
+        }
+        pair.instance(*pair.other)->patch = 9;
+        check(pair.other->capturePluginState(), "save a different patch before the first window polls");
+        if (host) {
+            pair.other->store().db().exec(
+                "INSERT INTO remote_hosts(id,name,host,port,enabled) VALUES(7,'Offline','example.invalid',5000,0);"
+                "UPDATE devices SET remote_host_id=7 WHERE id=" + std::to_string(pair.id));
+        }
+        pair.first->tick(200);
+        check(oldRecalls == 0, host ? "a host change cannot apply a patch to the local instance"
+                                   : "a reused number cannot send a patch to the previous plug-in");
+        if (!host) {
+            const auto *current = pair.instance(*pair.first);
+            check(current && current->patch == 9, "the replacement receives its own state");
+        }
+    }
+}
+
+void reopeningCloseWarning(const std::filesystem::path &dir) {
+    for (const bool same : {true, false}) {
+        std::string error;
+        const auto path = dir / (same ? "reopening.adi" : "closing.adi");
+        auto first = ui::ProjectDocument::open(path, true, {}, error);
+        auto next = ui::ProjectDocument::open(same ? path : dir / "different.adi", !same, {}, error);
+        auto reader = same ? nullptr : ui::ProjectDocument::open(path, false, {}, error);
+        if (!first || !next || (!same && !reader)) throw std::runtime_error("open two songs for close warnings");
+        const bool alert = !first->reopeningSameFile(*next);
+        const auto warning = ui::ProjectDocument::close(std::move(first));
+        check(!warning.empty(), "the open connection keeps the previous file in WAL mode");
+        check((alert && !warning.empty()) == !same, "only leaving the file needs a checkpoint warning");
+    }
+}
+
+void outsideFirstUndo(const std::filesystem::path &dir) {
+    for (const bool patch : {false, true}) {
+        SharedWindows pair(dir / (patch ? "patch-undo.adi" : "knob-undo.adi"));
+        const auto changed = [&] {
+            return patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8);
+        };
+        if (patch) {
+            pair.instance(*pair.other)->patch = 9;
+            check(pair.other->capturePluginState(), "save the first opaque patch");
+        } else {
+            pair.turn(*pair.other, "gain", 0.8);
+        }
+        pair.first->tick(100);
+        check(changed(), "the first edit reaches the other window");
+        check(pair.other->ops().undo().ok && pair.other->synchronise(), "undo the first device edit");
+        pair.first->tick(200);
+        check(pair.follows("gain", 0.25) && pair.instance(*pair.first)->patch == 1 && pair.savesCleanly(),
+              "outside Undo restores the opening sound without recreating the removed row");
+        check(pair.other->ops().redo().ok && pair.other->synchronise(), "redo the first device edit");
+        pair.first->tick(300);
+        check(changed() && pair.savesCleanly(), "outside Redo still restores the newer sound");
+    }
+}
+
+void outsideDeviceEdits(const std::filesystem::path &path) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        if (request.ref && request.ref->uid == "test.outside-device")
+            return std::make_unique<SilentStateKnobs>();
+        return {};
+    };
+    std::string error;
+    auto first = ui::ProjectDocument::open(path, true, loader, error);
+    rows::PluginRef plugin;
+    plugin.format = "clap";
+    plugin.uid = "test.outside-device";
+    plugin.name = "Shared effect";
+    plugin.subtype = "effect";
+    if (!first || !first->insertPlugin(plugin, 4) || !first->capturePluginState())
+        throw std::runtime_error("cannot prepare two-window device fixture");
+    const auto &devices = first->session().model().devices;
+    const auto found = std::ranges::find_if(devices, [&](const auto &row) { return row.name == plugin.name; });
+    if (found == devices.end()) throw std::runtime_error("missing shared device");
+    const auto id = found->id;
+    const auto instance = [id](ui::ProjectDocument &doc) {
+        return dynamic_cast<SilentStateKnobs *>(doc.session().instanceFor(id));
+    };
+    auto other = ui::ProjectDocument::open(path, false, loader, error);
+    if (!other || !instance(*first) || !instance(*other)) throw std::runtime_error("missing shared instance");
+    for (const bool poll : {true, false}) {
+        const auto patch = static_cast<std::uint8_t>(poll ? 4 : 7);
+        const auto value = poll ? 0.85 : 0.2;
+        const auto old = instance(*other)->getParam("cutoff").normalized;
+        check(other->parameterGesture(id, "cutoff", engine::ParamEventKind::Begin, old) &&
+                  other->parameterGesture(id, "cutoff", engine::ParamEventKind::Value, value) &&
+                  other->parameterGesture(id, "cutoff", engine::ParamEventKind::End, value),
+              "the second window changes a knob");
+        instance(*other)->patch = patch;
+        check(other->capturePluginState(), "the second window saves its plug-in state");
+        const auto head = History(other->store()).head();
+        if (poll) first->tick(1000);
+        const auto captured = first->capturePluginState();
+        check(captured && first->pluginStateWarning().empty() && instance(*first)->patch == patch &&
+                  std::abs(instance(*first)->getParam("cutoff").normalized - value) < 1e-6,
+              "the open device follows the newer mix without a stale warning");
+        check((captured || !first->error().empty()) && History(first->store()).head() == head,
+              "saving the stale window cannot overwrite newer device edits");
+        auto reopened = ui::ProjectDocument::open(path, false, loader, error);
+        auto *device = reopened ? instance(*reopened) : nullptr;
+        check(device && device->patch == patch && std::abs(device->getParam("cutoff").normalized - value) < 1e-6,
+              "reopening preserves the other window's knob and opaque state");
+    }
+    instance(*first)->patch = 9;
+    instance(*other)->patch = 10;
+    check(other->capturePluginState(), "the second window saves while the first has a silent edit");
+    first->tick(2000);
+    const auto head = History(other->store()).head();
+    check(!first->capturePluginState(id) && !first->error().empty() && instance(*first)->patch == 9 &&
+              History(first->store()).head() == head,
+          "a conflicting local patch stays live and cannot silently replace the newer save");
+}
+
 void outsideProjectEdits(const std::filesystem::path &path) {
     std::string error;
     auto doc = ui::ProjectDocument::open(path, true, {}, error);
@@ -14394,6 +14876,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--outside-edits-only") {
         test::TempDirectory dir("ui_document", "outside-edits");
+        outsideBuiltinSample(dir.path());
+        outsideUndoLocalFirstEdit(dir.path());
+        outsideReplacementDuringClone(dir.path());
+        outsideDeviceReplacement(dir.path());
         outsideProjectEdits(dir.path() / "outside.adi");
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
@@ -14982,6 +15468,17 @@ static bool documentLifetime(test::TempDirectory &temp) {
     {
         test::TempDirectory daily("ui_document", "daily-versions");
         automaticDailyVersions(daily.path() / "versions.adi");
+        closeChecksCheckpoint(daily.path());
+        outsideAfterLocalKnob(daily.path());
+        outsideDeferredKnob(daily.path());
+        outsideWhenQuiet(daily.path());
+        outsideBuiltinSample(daily.path());
+        outsideUndoLocalFirstEdit(daily.path());
+        outsideReplacementDuringClone(daily.path());
+        outsideDeviceReplacement(daily.path());
+        reopeningCloseWarning(daily.path());
+        outsideFirstUndo(daily.path());
+        outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
     }
     auto invalid = ui::ProjectDocument::open(temp.path() / "missing.adi", false, {}, error);

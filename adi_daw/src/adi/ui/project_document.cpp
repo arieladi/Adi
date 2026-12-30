@@ -939,18 +939,25 @@ void ProjectDocument::watchProjectWrites() {
     });
 }
 
-void ProjectDocument::pollProjectWrites() {
+bool ProjectDocument::pollProjectWrites() {
     auto &db = store_->db();
-    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return;
+    if (!windowHistory_ || !sqlite3_get_autocommit(db.getHandle())) return true;
     try {
         // SQLite increments this connection's value only for other connections.
         const auto version = db.execAndGet("PRAGMA main.data_version").getInt64();
-        if (version == windowHistory_->version) return;
-        view_.refresh(*store_, session_.overriddenLanes());
-        windowHistory_->observeHead(History(*store_).head());
-        windowHistory_->version = version;
+        const bool changed = version != windowHistory_->version;
+        if (!changed && !parameterOps_.hasReadyOutsideRetry()) return true;
+        const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
+        parameterOps_.followOutsideEdits(*store_, captureNowMs(), clone);
+        if (changed) {
+            view_.refresh(*store_, session_.overriddenLanes());
+            windowHistory_->observeHead(History(*store_).head());
+            windowHistory_->version = version;
+        }
+        return true;
     } catch (const std::exception &e) {
         error_ = e.what(); // Keep the old version and retry after contention clears.
+        return false;
     }
 }
 
@@ -1226,6 +1233,16 @@ bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
 }
 } // namespace
 
+std::string ProjectDocument::close(std::unique_ptr<ProjectDocument> document) {
+    if (!document) return {};
+    document->flushDailyHistory();
+    auto store = document->store_;
+    document.reset();
+    if (store->close()) return {};
+    return "ADI could not finish saving \"" + media::pathUtf8(store->path().filename()) +
+           "\" as one file. Keep the -wal and -shm files beside it. Reopen and close the song before moving it.";
+}
+
 ProjectDocument::~ProjectDocument() {
     if (store_) store_->setTransportActiveCheck({});
     parameterOps_.setNativeAutomation({});
@@ -1377,6 +1394,11 @@ ProjectDocument::HistoryReload ProjectDocument::reopenAtStoredHistory(HistoryRes
     else
         out.error += " Reopen the project to return to the previous version: " + reloadError;
     return out;
+}
+
+void ProjectDocument::HistoryReload::closeAfterFailure(std::unique_ptr<ProjectDocument> previous) {
+    if (const auto warning = ProjectDocument::close(std::move(previous)); !warning.empty())
+        error += " " + warning;
 }
 
 std::unique_ptr<ProjectDocument> ProjectDocument::OpenJob::takeDocument() {
@@ -2510,7 +2532,7 @@ bool ProjectDocument::capturePluginStateImpl(std::optional<std::int64_t> deviceI
     pluginStateWarning_.clear();
     if (store_->readOnly())
         return true;
-    if (!synchronise())
+    if (!pollProjectWrites() || !synchronise())
         return false;
     if (deviceId) {
         const auto *entry = session_.entryFor(*deviceId);
