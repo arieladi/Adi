@@ -54215,6 +54215,48 @@ void automationTempoAxis(AppCommands &commands, const std::filesystem::path &dir
 
 // The Mix View (ADR-0209, ruled 1 November): F4 and the control bar's Mix button open it in place
 // of the arrangement; its tabs in the draft's order, STACK first; kept per window.
+void checkMixTimeCommands(AdiRootComponent &root, UiPeerRoot &peer, const std::string &where) {
+    using C = AppCommands;
+    auto &commands = root.commands();
+    auto &selection = root.arrangement.geometry.selection;
+    const auto previous = selection;
+    selection.start = 0;
+    selection.end = textproj::kWhole;
+    auto time = clip_edit::copyTime(root.editStore(), 0, selection.end, root.editRate());
+    check(time.ok, "SC-681: a copied bar for Paste Time behind Mix View");
+    auto held = std::move(commands.clipClipboard().held);
+    commands.clipClipboard().held = std::move(time);
+    const auto generation = commands.clipboardGeneration();
+    const auto head = History(root.editStore()).head();
+    for (const auto id : {C::CutTime, C::CopyTime, C::PasteTime, C::DuplicateTime, C::DeleteTime, C::InsertSilence}) {
+        juce::ApplicationCommandInfo info(id);
+        commands.getCommandInfo(id, info);
+        const auto label = "SC-681: " + info.shortName.toStdString() + " with focus on " + where;
+        const bool disabled = (info.flags & juce::ApplicationCommandInfo::isDisabled) != 0;
+        check(root.canTimeCommand(id) && disabled, (label + " is disabled despite a valid time selection").c_str());
+        if (disabled || id == C::CopyTime)
+            check(!root.command(id), (label + " is also blocked on direct dispatch").c_str());
+    }
+    selection.end = 0;
+    selection.marked = true;
+    const auto prompt = root.promptInsertSilence;
+    int prompts = 0;
+    root.promptInsertSilence = [&](auto) { ++prompts; };
+    const juce::KeyPress remapped(juce::KeyPress::F12Key, juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+    auto *keys = commands.manager.getKeyMappings();
+    if (peer.getPeer() && !keys->findCommandForKeyPress(remapped)) {
+        peer.getPeer()->handleKeyPress(juce::KeyPress('i', juce::ModifierKeys::commandModifier, 0));
+        keys->addKeyPress(C::InsertSilence, remapped);
+        peer.getPeer()->handleKeyPress(remapped);
+        keys->removeKeyPress(remapped);
+    } else check(false, "SC-681: a free Insert Silence mapping and a software peer");
+    check(!root.command(C::InsertSilence) && prompts == 0 && commands.clipboardGeneration() == generation &&
+              History(root.editStore()).head() == head,
+          ("SC-681: time keys leave the clipboard, history and dialog alone in " + where).c_str());
+    root.promptInsertSilence = prompt;
+    commands.clipClipboard().held = std::move(held);
+    selection = previous;
+}
 void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "mixview-navigation.adi", err);
@@ -54319,6 +54361,8 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
     for (auto *control : std::array<juce::Component *, 5>{&nav.search, &nav.show, &nav.infoMode, &nav.openInfo, &nav.list}) {
         control->grabKeyboardFocus();
         protectedContext = protectedContext && mix.hasChannelControlFocus();
+        if (control == &nav.search || control == &nav.list)
+            checkMixTimeCommands(root, fake, control == &nav.search ? "channel search" : "channel list");
         for (const int command : {AppCommands::Cut, AppCommands::Copy, AppCommands::Paste, AppCommands::Duplicate,
                                    AppCommands::RenameTrack, AppCommands::DeleteTrack}) {
             juce::ApplicationCommandInfo context(command);
@@ -54367,6 +54411,7 @@ void mixChannelNavigation(AppCommands &commands, const std::filesystem::path &di
               !mix.mainMeter.getBounds().intersects(mix.analysis.getBounds()),
           "the same Main meter remains docked when paging to Analysers");
     mix.mainMeter.weightingBox.grabKeyboardFocus();
+    checkMixTimeCommands(root, fake, "the Main meter");
     check(mix.hasAnalyzerControlFocus() && !root.command(AppCommands::DeleteTrack),
           "Main meter readout controls cannot forward destructive shortcuts to the selected track");
     check(value(*store, "SELECT count(*) FROM ops") == originalOps && root.undoTitle(false) == originalUndo,
@@ -55823,6 +55868,35 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     first->grabKeyboardFocus();
                     check(surface.hasDeviceContext() && actual.command(AppCommands::Copy) && copiedDevice == 30,
                           "global Copy dispatch keeps the Mix View's device context");
+                    commands.activate(actual);
+                    checkMixTimeCommands(actual, fake, "a device tile");
+                    const auto submitDevice = actual.devices.submit;
+                    const auto copyDevice = actual.devices.copy;
+                    const auto pasteDevice = actual.devices.paste;
+                    const auto duplicateDevice = actual.devices.duplicate;
+                    bool removed = false, cutDevice = false, usedDevice = false;
+                    actual.devices.submit = [&](const std::string &, Payload) { removed = true; return false; };
+                    actual.devices.copy = [&](std::int64_t, bool cut) { usedDevice = true; cutDevice = cut; return false; };
+                    actual.devices.paste = [&](auto, auto) { usedDevice = true; return false; };
+                    actual.devices.duplicate = [&](auto, auto, auto) { usedDevice = true; return false; };
+                    const auto timeMods = juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier;
+                    for (const int code : std::array<int, 6>{'x', 'c', 'v', 'd', juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
+                        const juce::KeyPress key(code, timeMods, 0);
+                        removed = usedDevice = false;
+                        surface.keyPressed(key);
+                        check(!removed && !usedDevice, "SC-681: a time shortcut cannot edit a Stack device");
+                        removed = usedDevice = false;
+                        fake.getPeer()->handleKeyPress(key);
+                        check(!removed && !usedDevice, "SC-681: time shortcuts leave the focused tile intact through the peer");
+                    }
+                    removed = cutDevice = false;
+                    surface.keyPressed(juce::KeyPress('x', juce::ModifierKeys::commandModifier, 0));
+                    surface.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+                    check(cutDevice && removed, "SC-681: ordinary Cut and Delete still reach the Mix View device");
+                    actual.devices.submit = submitDevice;
+                    actual.devices.copy = copyDevice;
+                    actual.devices.paste = pasteDevice;
+                    actual.devices.duplicate = duplicateDevice;
                     const auto toolbarUndo = actual.undoTitle(false);
                     const auto deviceCount = value(document->store(), "SELECT count(*) FROM devices");
                     const auto trackCount = value(document->store(), "SELECT count(*) FROM tracks");
@@ -55830,6 +55904,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     commands.activate(actual);
                     check(surface.hasToolbarFocus() && !surface.hasDeviceContext(),
                           "the channel selector owns focus without inheriting the last device target");
+                    checkMixTimeCommands(actual, fake, "the Stack toolbar");
                     bool blocked = true;
                     for (const int command : {AppCommands::Cut, AppCommands::Copy, AppCommands::Paste,
                                                AppCommands::Duplicate, AppCommands::RenameTrack, AppCommands::DeleteTrack}) {
