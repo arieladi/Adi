@@ -3137,3 +3137,7 @@ Before landing 37, 7f5d1ab03 passed focused shell. Full validators 6/0 core 395/
 Unchanged b7f72dcc8 and final 983caeb23 both passed the full Debug run with warnings as errors, 6 validators, 394 core passed and optional loudness skipped, 4 window, 4 export, 4 plug and all 24 additional window targets passed. Clip playback and history took 137.26 and 973.37 seconds on main, 258.87 and 1010.80 on the final commit. The two earlier timeouts remain unexplained. No time limits changed.
 
 For win: codex/sc217-keep-envelope-preview at 983caeb23 is ready
+
+## Bounce and render checks · core-3 · 2026-12-30
+
+CLAIMED J13-6, core-3, 2026-12-30 · Group bounce through mute and outside Solo, plan 63 lines.
