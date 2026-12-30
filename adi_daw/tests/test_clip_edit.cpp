@@ -1320,6 +1320,77 @@ void rangeCommands() {
     check(!bad.ok,"paste refuses a mismatched track mapping");
 }
 
+void copySchemaWork() {
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    db.exec("UPDATE tracks SET kind='midi'; UPDATE clips SET kind='midi',pos_ticks=(id-7)*5765760");
+    const clip_edit::RangeSelection range{{21},{0,0},{0,3*5765760}};
+    const std::array<std::int64_t,3> ids{7,8,9};
+    const auto tables = db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='table'").getInt();
+    int queries = 0;
+    sqlite3_trace_v2(db.getHandle(), SQLITE_TRACE_STMT, [](unsigned, void* out, void*, void* sql) {
+        if (std::string_view(static_cast<const char*>(sql)).find("pragma_foreign_key_list") != std::string_view::npos)
+            ++*static_cast<int*>(out);
+        return 0;
+    }, &queries);
+    const auto copied = clip_edit::copySelectedClips(store,range,ids,{});
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1101: %d foreign key queries for %d tables\n",queries,tables);
+    check(copied.ok && copied.images.size()==3 && queries<=tables,
+          "SC-1101: one schema walk covers the complete clip selection");
+    db.exec("CREATE TABLE future_child(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES clips(id) ON DELETE CASCADE);"
+            "INSERT INTO future_child VALUES(1,9)");
+    const auto blocked = clip_edit::copySelectedClips(store,range,ids,{});
+    check(!blocked.ok && blocked.error.find("future_child")!=std::string::npos,
+          "SC-1101: a new unknown cascade on the last selected clip still refuses");
+}
+void copyLinkWork() {
+    Project p;
+    auto& db = p.store->db();
+    db.exec("DELETE FROM clips; UPDATE tracks SET kind='midi';"
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<64) "
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) SELECT i,21,'midi',(i-1)*100,100 FROM c");
+    int steps = 0;
+    sqlite3_trace_v2(db.getHandle(),SQLITE_TRACE_PROFILE,[](unsigned,void* out,void* raw,void*) {
+        auto* stmt = static_cast<sqlite3_stmt*>(raw);
+        const std::string_view sql(sqlite3_sql(stmt));
+        if (sql.find("alias_of")!=sql.npos)
+            *static_cast<int*>(out) += sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_FULLSCAN_STEP,1);
+        return 0;
+    },&steps);
+    const clip_edit::RangeSelection range{{21},{0,0},{0,1600}};
+    const auto copy = clip_edit::copyRange(*p.store,range,48000);
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1102: %d scan steps looking for clip links\n",steps);
+    check(copy.ok && copy.images.size()==16 && steps<=64,"SC-1102: one pass proves there are no clip links");
+    db.exec("UPDATE clips SET alias_of=16 WHERE id=64");
+    const auto linked = clip_edit::copyRange(*p.store,range,48000);
+    check(linked.ok && linked.images.size()==16 && linked.images.back().at("alias_links")==Payload::array({64}),
+          "SC-1102: a new link from beyond the selection is still captured");
+}
+void selectedTrackWork() {
+    Project p;
+    auto& db = p.store->db();
+    db.exec("DELETE FROM clips WHERE id<>8; UPDATE tracks SET kind='midi';"
+            "INSERT INTO tracks(id,kind,name) VALUES(22,'midi','Other');"
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<512) "
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) SELECT i+8,22,'midi',i*100,100 FROM c");
+    int steps = 0;
+    sqlite3_trace_v2(db.getHandle(),SQLITE_TRACE_PROFILE,[](unsigned,void* out,void* raw,void*) {
+        auto* stmt = static_cast<sqlite3_stmt*>(raw);
+        const std::string_view sql(sqlite3_sql(stmt));
+        if (sql.find("SELECT id FROM clips WHERE track_id=")!=sql.npos)
+            *static_cast<int*>(out) += sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_VM_STEP,1);
+        return 0;
+    },&steps);
+    const auto copy = clip_edit::copyRange(*p.store,{{21},{0,0},{0,5765760}},48000);
+    const auto paste = clip_edit::preparePasteRange(*p.store,copy,{21},{0,11531520},48000);
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1103: %d VM steps selecting clips for one track\n",steps);
+    check(copy.ok && copy.images.size()==1 && paste.ok && steps>0 && steps<512,
+          "SC-1103: copy and paste do not walk every other track on the same lane");
+}
 void sparseClipboardAutomation() {
     Project project;
     auto& store=*project.store;
@@ -2811,4 +2882,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();selectedTrackWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
