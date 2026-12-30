@@ -313,7 +313,7 @@ class ArrangementCanvas final : public juce::Component,
     juce::String getTooltip() override;
     void paint(juce::Graphics &) override;
     // The Arrangement uses its timeline. The Status Bar fits the whole clip into the selector.
-    void paintWaveform(juce::Graphics &, const engine::ClipNode &, std::int64_t pos, float left, float right, float top,
+    void paintWaveform(juce::Graphics &, const engine::ClipNode &, bool muted, std::int64_t pos, float left, float right, float top,
                        float bottom, std::optional<juce::Colour> selectorInk = {}) const;
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDoubleClick(const juce::MouseEvent &) override;
@@ -917,7 +917,7 @@ class ArrangementCanvas final : public juce::Component,
     void paintGroupLane(juce::Graphics &, std::size_t at, int y, int h, juce::Colour) const;
     // Draw the snapshot's note bars over the body, spreading the keys used by
     // the clip over its height (Live 12 manual 6.1).
-    void paintNotes(juce::Graphics &, const engine::ClipNode &, std::int64_t pos, std::int64_t clipEnd,
+    void paintNotes(juce::Graphics &, const engine::ClipNode &, bool muted, std::int64_t pos, std::int64_t clipEnd,
                     float left, float right, float top, float bottom) const;
     void paintLiveMidiTake(juce::Graphics &, const LiveMidiTake &, const engine::TrackNode &,
                            std::size_t trackNumber, int y, int height) const;
