@@ -27018,6 +27018,32 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseUp(pressAt(ed, onTheirs, shiftKey));
     check(panel.clip() == 11 && ed.selectedIn(12) == std::vector<std::uint64_t>{1} && ed.selected().empty(),
           "Shift and a click on the other clip's note selects it; the edited clip stays");
+    // A plain click on a note in the edited clip clears the foreign clip's selection before Delete.
+    ed.mouseDown(pressAt(ed, grab));
+    ed.mouseUp(pressAt(ed, grab));
+    check(ed.selected() == std::vector<std::uint64_t>{1} && ed.selectedIn(12).empty(),
+          "plain-clicking an unselected note in the edited clip clears foreign-clip selection");
+    check(ed.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && panel.details()->notes.empty() &&
+              panel.others()[0].details.notes.size() == 1,
+          "Delete after plain-clicking clip 11 leaves clip 12 untouched");
+    check(root.command(AppCommands::Undo), "restore notes after plain-click Delete in clip 11");
+    root.frame();
+    // Plain-clicking a note in clip 12 while clip 11's note is selected also clears clip 11's selection.
+    ed.mouseDown(pressAt(ed, grab));
+    ed.mouseUp(pressAt(ed, grab));
+    ed.mouseDown(pressAt(ed, onTheirs));
+    ed.mouseUp(pressAt(ed, onTheirs));
+    check(panel.clip() == 12 && ed.selected() == std::vector<std::uint64_t>{1} && ed.selectedIn(11).empty(),
+          "plain-clicking a note in another clip switches to it and clears the previous clip's selection");
+    check(ed.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && panel.details()->notes.empty() &&
+              panel.others()[0].details.notes.size() == 1,
+          "Delete after plain-clicking clip 12 leaves clip 11 untouched");
+    check(root.command(AppCommands::Undo), "restore notes after plain-click Delete in clip 12");
+    root.frame();
+    check(panel.activate(11), "return to clip 11");
+    ed.select({});
+    ed.mouseDown(pressAt(ed, onTheirs, shiftKey));
+    ed.mouseUp(pressAt(ed, onTheirs, shiftKey));
     ed.mouseDown(pressAt(ed, onTheirs, shiftKey));
     ed.mouseUp(pressAt(ed, onTheirs, shiftKey));
     check(ed.selectedIn(12).empty() && !ed.anySelected(), "and again takes it out");

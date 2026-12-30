@@ -2569,6 +2569,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             // Another clip's loop bar or note: that clip becomes the one being edited (manual 10.8).
             if (panel.activate(other) && picked != 0) {
                 selected_.set({picked});
+                otherSelected_.clear();
                 auditionSelected();
             }
             repaint();
@@ -2652,7 +2653,10 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     if (chanceFocus_) {
         if (const auto* marker = markerAt(from_,true)) {
             const bool remove = isSelected(marker->id) && e.mods.isShiftDown();
-            if (!isSelected(marker->id) && !e.mods.isShiftDown()) selected_.clear();
+            if (!isSelected(marker->id) && !e.mods.isShiftDown()) {
+                selected_.clear();
+                otherSelected_.clear();
+            }
             for (const auto& n : clip->notes)
                 if (n.id == marker->id || (marker->variation.group && marker->variation.group == n.variation.group)) {
                     if (remove) selected_.erase(n.id);
@@ -2687,7 +2691,10 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
         }
         if (e.mods.isCommandDown() && clip->variationsAvailable) {
             if (const auto* marker = markerAt(from_,false)) {
-                if (!isSelected(marker->id)) selected_.set({marker->id});
+                if (!isSelected(marker->id)) {
+                    selected_.set({marker->id});
+                    otherSelected_.clear();
+                }
                 anchor_ = marker->id;
                 drag_ = Drag::Deviation;
                 shapePreview_.clear();
@@ -2720,8 +2727,10 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             else
                 selected_.add(best->id);
         } else if (best != nullptr) {
-            if (!isSelected(best->id))
+            if (!isSelected(best->id)) {
                 selected_.set({best->id});
+                otherSelected_.clear();
+            }
             anchor_ = best->id;
             beginVelocityDrag(false);
         }
@@ -2762,6 +2771,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             lockedStroke_ = (panel.root.commandSettings().get("editing.drawPitchLock") == true) != e.mods.isAltDown();
             melody_.clear();
             selected_.clear();
+            otherSelected_.clear();
             drag_ = Drag::Draw;
             audition(clip->trackId, drawKey_);
             if (!lockedStroke_) {
@@ -2783,6 +2793,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
                 selected_.add(n->id);
         } else if (!isSelected(n->id)) {
             selected_.set({n->id});
+            otherSelected_.clear();
         }
         if (isSelected(n->id)) {
             audition(clip->trackId, n->key, n->velocity);
