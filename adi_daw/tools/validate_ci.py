@@ -22,7 +22,7 @@ said so:
      NOT_SELECTED below with its reason (since 26 December it reads one -I,
      the suites in two halves: split_problem below);
   7  a ctest step fails when its filter finds no test, and a filtered step
-     counts what it found;
+     counts what it found, with literal counts checked against CMake;
   8  the steps after a red test step still run, every job of both workflows has
      a time limit, the landing tools' own tests run, and a change to those tools
      or to the parity sheets starts the run.
@@ -1004,11 +1004,19 @@ def main() -> int:
         except re.error as e:
             problems.append(f"{run.where}: the filter is not a regular expression this can read ({e})")
             continue
+        matches = 0
         for tname, places in tree.tests.items():
             if rx is not None and not rx.search(tname):
                 continue
             if any(may_register(frames, known) for _, frames in places):
                 selected.setdefault(tname, run.where)
+                matches += 1
+        # A split can leave a nonempty filter short of its stated count.
+        # Platform-specific $want values still need the runner's own list.
+        expected = re.search(r'\[ "\$n" -ne (\d+) \]', run.text)
+        if rx is not None and expected and matches != int(expected[1]):
+            problems.append(f"{run.where}: the filter expects {expected[1]} tests "
+                            f"but matches {matches} registered names")
     strays = stray_tests(tree)
     registered = {**{n: p[0][0] for n, p in tree.tests.items()}, **strays}
     for tname in sorted(registered):

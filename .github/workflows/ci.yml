@@ -1263,16 +1263,16 @@ jobs:
                          adi_builtin_devices_tests adi_oneshot_tests \
                          adi_pd_native_devices_tests adi_sampler_tests
 
-      # Counted: a renamed suite would leave the regex matching eleven, and
-      # the leg would go on passing without it.
+      # Eleven whole suites and the four parts of Warp playback. Count all
+      # fifteen registrations so a renamed test cannot drop out silently.
       - name: The twelve suites, under ASan
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          re='^adi_(replace_operator_new|automation_recording|clip_envelopes|freeze_commands|midi_capture|scala_import|send_automation|warp_playback|builtin_devices|oneshot|pd_native_devices|sampler)_tests$'
+          re='^adi_(replace_operator_new|automation_recording|clip_envelopes|freeze_commands|midi_capture|scala_import|send_automation|builtin_devices|oneshot|pd_native_devices|sampler)_tests$|^adi_warp_playback_tests_[a-z]+$'
           n=$(ctest --test-dir adi_daw/build-asan -N -R "$re" | grep -c 'Test *#' || true)
-          if [ "$n" -ne 12 ]; then
-            echo "::error::expected 12 suites to match, found $n"
+          if [ "$n" -ne 15 ]; then
+            echo "::error::expected 15 tests to match, found $n"
             exit 1
           fi
           ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=1 \
