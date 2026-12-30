@@ -2,6 +2,7 @@
 #include "midi_destinations_fixture.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/bounce_commands.hpp"
+#include "adi/blob.hpp"
 #include "adi/digest.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/freeze_commands.hpp"
@@ -722,6 +723,14 @@ void inPlaceManualArm() {
           "one Undo restores the source without replaying its manual Arm switch");
     check(arm() && history.redo().ok && armed(), "Redo keeps a newer manual Arm switch");
 }
+void writeSwitch(Store &store, std::int64_t lane, bool enabled = true) {
+    AutomationPoint on{};
+    on.point_id = 1;
+    on.value = enabled ? 1.0 : 0.0;
+    const std::array<AutomationPoint, 1> points{on};
+    if (!store.putAutomationData(lane, {}, writeStream<AutomationPoint>(FourCC::Automation, points)))
+        throw std::runtime_error("cannot write automation fixture");
+}
 void inPlaceRefusesPreFxTap() {
     auto makeOptions = [](const Project &p, bool replaceDevices) {
         clip_edit::InPlaceBounceOptions options;
@@ -821,6 +830,47 @@ void inPlaceRefusesPreFxTap() {
         const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
         check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos,
               "an audio effect after the inferred rack still changes the Pre FX send");
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("UPDATE devices SET enabled=0 WHERE id=1;"
+                "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,enabled) "
+                "VALUES(91,'device',1,'enabled','enum',1);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(42,'return','Return',3);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,pre_fader) "
+                "VALUES(82,'track',21,'track',42,'send',1);"
+                "INSERT INTO routing_send_taps(routing_id,tap) VALUES(82,'pre_fx');");
+        writeSwitch(store, 91, false);
+        check(clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader()).ready(),
+              "an off-only activator leaves the bypassed device dry");
+        writeSwitch(store, 91);
+        processed = 0;
+        (void)hear(p, "active", engine::Precision::Float32);
+        check(processed > 0, "Device Activator automation actually runs the bypassed effect");
+        for (const bool replace : {false, true}) {
+            const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, replace), loader());
+            check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos,
+                  "an automated insert cannot turn a dry send wet");
+        }
+        db.exec("UPDATE automation_lanes SET enabled=0 WHERE id=91");
+        check(clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader()).ready(),
+              "a disabled Device Activator lane leaves a bypassed insert dry");
+        db.exec("UPDATE automation_lanes SET enabled=1 WHERE id=91;"
+                "UPDATE routing_send_taps SET tap='post_fx' WHERE routing_id=82");
+        const auto state = digestProject(store).text;
+        auto parked = clip_edit::prepareBounceInPlace(store, makeOptions(p, false), loader());
+        const auto committed = clip_edit::commitTrackBounce(store, parked, 7);
+        check(committed.ok, committed.error.c_str());
+        if (committed.ok) {
+            processed = 0;
+            (void)hear(p, "parked", engine::Precision::Float32);
+            check(processed == 0 && db.execAndGet("SELECT enabled FROM automation_lanes WHERE id=91").getInt() == 0,
+                  "parking the insert also parks its activator so it cannot process twice");
+            check(History(store).undo().ok && digestProject(store).text == state,
+                  "one Undo restores the Device Activator with its points and bypass");
+        }
     }
     for (const bool frozen : {false, true}) {
         Project p;

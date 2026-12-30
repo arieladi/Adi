@@ -2,6 +2,8 @@
 #include "adi/bounce_commands.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/bounce_routing.hpp"
+#include "adi/blob.hpp"
+#include "adi/device_param_ref.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/media/media_ops.hpp"
 #include <algorithm>
@@ -566,13 +568,43 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                 "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id "
                 "LEFT JOIN instruments i ON i.id=d.id "
                 "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id");
+            SQLite::Statement activator(store.db(),
+                "SELECT a.id,d.clip_id FROM automation_lanes a JOIN automation_data d ON d.lane_id=a.id "
+                "WHERE a.owner_kind='device' AND a.owner_id=? AND a.enabled=1 AND a.param_ref=? "
+                "AND a.value_domain='enum' ORDER BY a.id");
             devices.bind(1, options.sourceTrack);
             while (devices.executeStep()) {
                 const auto id = devices.getColumn(0).getInt64();
                 const bool enabled = devices.getColumn(1).getInt() != 0;
                 const auto subtype = devices.getColumn(2).getString();
-                if (enabled && subtype != "instrument" && subtype != "drum" && subtype != "midi_effect")
-                    bakesAudioProcessing = true;
+                if (subtype != "instrument" && subtype != "drum" && subtype != "midi_effect") {
+                    bakesAudioProcessing |= enabled;
+                    // The activator is stepped and overrides manual bypass. A parked
+                    // insert must stay off even where its automation would turn it on.
+                    activator.bind(1, id);
+                    activator.bind(2, std::string(kDeviceActivatorParamRef));
+                    std::set<std::int64_t> active;
+                    while (activator.executeStep()) {
+                        const auto lane = activator.getColumn(0).getInt64();
+                        if (active.contains(lane)) continue;
+                        std::optional<std::int64_t> clip;
+                        if (!activator.getColumn(1).isNull()) clip = activator.getColumn(1).getInt64();
+                        const auto bytes = store.getAutomationData(lane, clip);
+                        if (!bytes) throw std::runtime_error("Cannot read Device Activator automation");
+                        const StreamReader<AutomationPoint> points(*bytes, FourCC::Automation);
+                        if (!points.ok()) throw std::runtime_error("Invalid Device Activator automation");
+                        for (std::uint32_t i = 0; i < points.count(); ++i)
+                            if (const auto point = points.at(i); point && point->value >= 0.5) {
+                                active.insert(lane);
+                                break;
+                            }
+                    }
+                    activator.reset();
+                    bakesAudioProcessing |= !active.empty();
+                    if (!options.replaceDevices)
+                        for (const auto lane : active)
+                            add(devicesAfterBounce, "automation.setLaneEnabled", {{"id", lane}, {"value", false}});
+                }
                 if (options.replaceDevices)
                     add(devicesAfterBounce, "device.remove", {{"id", id}});
                 else if (enabled)
