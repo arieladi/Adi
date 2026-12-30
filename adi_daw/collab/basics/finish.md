@@ -3082,3 +3082,8 @@ For win: codex/groove-amount-playback at def209517 is ready
 ## Mixed take refused on both tracks · Codex Pro recorder · 30 December 2026
 CLAIMED SC-679, recorder, 2026-12-30 · refusedRecordingKeepsMidi already tests keeping MIDI after audio refusal. For the open case where both fail, retain the MIDI reason as well as the kept audio location and gap warning. Check plain and loop takes. Planned +44 / -5.
 CLAIMED SC-58, recorder, 2026-12-30 · follow-up for SC-679. Point to Capture MIDI when recent input remains for the refused take, without promising a recovery. Check that Capture still works and a take with no input gets no hint. Planned +34 / -2.
+
+## Editing adjacent tempo changes · Codex Pro inspector · 2026-12-30
+
+SC-74 · adjacentTempoMarks in adi_ui_shell_tests (--tempo-marks-only). The beat ruler chooses the nearest visible tempo mark in the three-pixel area. A change just off the left edge no longer takes the click. Planned 15 source and 45 test lines, final +18/−4 source and +51 tests. Four failures at fe7b78ef6. All 21 checks passed after the fix, including one-step Undo. The deliberate assertion probe and two 32-byte debug allocations appeared before and after.
+For win: codex/sc74-tempo-ruler-hit at ccf2e95aa is ready against landing 37. Warnings as errors. All 27 GUI suites, seams, six validators, four export and four plug-in suites passed. In the full core run, 393 passed, one optional loudness test skipped and adi_agent_runtime_tests failed the Stop wait at 27.07 s. It passed three isolated repeats at this commit in 1.28, 1.18 and 3.02 s.
