@@ -4763,9 +4763,20 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         // (4.01 s became 1.85 s from 44.1 to 96 kHz); it is carried over as time. Loops follow from their
         // ticks at the rebuild.
         if (sampleRate != spec_.sampleRate && spec_.sampleRate > 0 && sampleRate > 0) {
-            const auto seconds = static_cast<long double>(transport_.position()) / spec_.sampleRate;
-            const auto moved = static_cast<std::int64_t>(std::llround(seconds * sampleRate));
-            transport_.locate(moved); // playing or not, as it was
+            const auto oldPosition = transport_.position();
+            const auto remaining = transport_.playbackRemaining();
+            const auto scaleSample = [&](std::int64_t sample) {
+                const auto seconds = static_cast<long double>(sample) / spec_.sampleRate;
+                return static_cast<std::int64_t>(std::llround(seconds * sampleRate));
+            };
+            transport_.locate(scaleSample(oldPosition)); // playing or not, as it was
+            if (remaining > 0) {
+                const auto end = scaleSample(oldPosition + remaining);
+                if (end > transport_.position())
+                    transport_.setPlaybackEnd(end);
+                else
+                    transport_.play(false); // the last fraction of a sample rounded onto the end
+            }
         }
         spec_.sampleRate = sampleRate;
         spec_.maxFrames = maxFrames;

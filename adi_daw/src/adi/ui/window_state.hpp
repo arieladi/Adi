@@ -4,8 +4,10 @@
 #include "adi/rack_auto_select.hpp"
 #include "adi/render/heavy_job.hpp"
 #include "adi/ui/panel_layout.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -332,7 +334,15 @@ class TransportMailbox {
         }
         return playPending_.load(std::memory_order_acquire) || playing();
     }
-    void setSampleRate(double rate) noexcept { sampleRate_.store(rate, std::memory_order_relaxed); }
+    // Message thread while the audio stream is stopped (BlockProcessor::prepare).
+    void setSampleRate(double rate) noexcept {
+        const double previous = sampleRate_.exchange(rate, std::memory_order_relaxed);
+        if (stoppedAt_ && std::isfinite(previous) && std::isfinite(rate) && previous > 0. && rate > 0. &&
+            previous != rate) {
+            const auto seconds = static_cast<long double>(*stoppedAt_) / previous;
+            stoppedAt_ = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(seconds * rate)));
+        }
+    }
     double sampleRate() const noexcept { return sampleRate_.load(std::memory_order_relaxed); }
     bool playing() const noexcept { return playing_.load(std::memory_order_relaxed); }
     std::int64_t position() const noexcept { return position_.load(std::memory_order_relaxed); }

@@ -306,6 +306,72 @@ void deviceGraphWorkers(const std::filesystem::path &dir) {
           "graph workers: a restarted device reapplies its actual grant");
     driver.close();
 }
+void rateChangePreservesContinueAndSelection(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "rate-continue-selection.adi", true, {}, error);
+    check(document != nullptr, "SC-382: open project for Continue and PlaySelection rate test");
+    if (!document) return;
+    document->prepare(44100.0, 512);
+    std::array<float, 512> l{}, r{};
+    float *out[]{l.data(), r.data()};
+    engine::AudioIo io{};
+    io.out = out;
+    io.numOut = 2;
+    io.frames = 512;
+    // Play from 4.0 s at 44.1 kHz, then Stop so stoppedAt_ records the stop position.
+    const std::int64_t start44 = 4 * 44100;
+    check(document->mailbox().post(ui::TransportMailbox::Command::Locate, start44) &&
+              document->mailbox().post(ui::TransportMailbox::Command::Play),
+          "SC-382: start playback at 4.0 s (44.1 kHz)");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().post(ui::TransportMailbox::Command::Stop), "SC-382: stop playback");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    const std::int64_t stopped44 = document->mailbox().position();
+    const auto expected96 = static_cast<std::int64_t>(
+        std::llround(static_cast<long double>(stopped44) / 44100.0L * 96000.0L));
+    // Switch to 96 kHz: mailbox position and Continue stop point must both reflect 96 kHz.
+    document->prepare(96000.0, 512);
+    check(document->mailbox().position() == expected96,
+          "SC-382: prepare republishes the rescaled position to the mailbox");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Continue), "SC-382: post Continue at 96 kHz");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().playing() && document->mailbox().position() == expected96 + 512,
+          "SC-382: Continue resumes at the same song time at 96 kHz instead of jumping to raw 44.1 kHz samples");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Stop), "SC-382: stop after Continue");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    // PlaySelection across a rate change (44.1 kHz -> 96 kHz) must preserve its end boundary.
+    document->prepare(44100.0, 512);
+    // At default 120 BPM, one quarter note (kPPQ ticks) is 0.5 s: 22050 samples at 44.1 kHz, 48000 at 96 kHz.
+    check(document->mailbox().post(ui::TransportMailbox::Command::PlaySelection, 0, textproj::kPPQ),
+          "SC-382: start PlaySelection of one beat at 44.1 kHz");
+    document->process(io);
+    io.streamTimeSamples += io.frames;
+    check(document->mailbox().playing() && document->session().transport().playbackRemaining() > 0,
+          "SC-382: PlaySelection is running with a finite end boundary");
+    document->prepare(96000.0, 512);
+    check(document->session().transport().playing() && document->session().transport().playbackRemaining() > 0,
+          "SC-382: rate change keeps PlaySelection's end boundary instead of clearing it");
+    for (int block = 0; block < 100 && document->mailbox().playing(); ++block) {
+        document->process(io);
+        io.streamTimeSamples += io.frames;
+    }
+    check(!document->mailbox().playing() && document->mailbox().position() == 48000,
+          "SC-382: PlaySelection still stops at 0.5 s (48000 samples) after switching to 96 kHz");
+    // The final 96 kHz sample and its end both round to one second at 44.1 kHz.
+    auto &clock = document->session().transport();
+    clock.locate(95999);
+    clock.play();
+    clock.setPlaybackEnd(96000);
+    document->prepare(44100.0, 512);
+    document->process(io);
+    check(!document->mailbox().playing() && document->mailbox().position() == 44100,
+          "SC-867: an end rounded onto the playhead stops there without opening an unlimited selection");
+    document->release();
+}
 double bin(const std::array<float, 2048> &data, int k) {
     std::complex<double> sum{};
     for (int i = 0; i < 1024; ++i)
@@ -15718,6 +15784,7 @@ int main(int argc, char **argv) {
     newerSongKeepsMpeOutput(temp.path());
     refusedBeginOwnership(temp.path());
     playbackProblemProjection();
+    rateChangePreservesContinueAndSelection(temp.path());
     interruptedStartup(temp.path());
     heldOffAfterACrash(temp.path());
     rememberedRouteStartsANewInstance(temp.path());

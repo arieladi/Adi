@@ -5694,6 +5694,7 @@ void ProjectDocument::configureGraphWorkers(std::function<std::uint32_t(std::int
 }
 void ProjectDocument::prepare(double rate, std::int32_t frames) {
     deviceStopped_.store(false, std::memory_order_release);
+    const bool wasSelection = session_.transport().playing() && session_.transport().playbackRemaining() > 0;
     if (graphWorkerCount_)
         session_.prepareWithGraphWorkers(rate, frames, graphWorkerCount_(frames), graphWorkerMinimumFrames_);
     else
@@ -5701,7 +5702,10 @@ void ProjectDocument::prepare(double rate, std::int32_t frames) {
     if (session_.deviceFormatReady()) {
         engineRate_ = rate;
         engineFrames_ = frames;
-        mailbox_.setSampleRate(rate);
+        if (mailbox_.sampleRate() != rate) {
+            mailbox_.setSampleRate(rate);
+            mailbox_.publish(session_.transport(), {}, wasSelection && !session_.transport().playing());
+        }
     }
     // SC-384: the engine refuses a format outside 44.1 to 768 kHz or above 4096 frames (ADR-0157), and the
     // reason stayed inside the session while the window showed nothing. It is said in plain words.
