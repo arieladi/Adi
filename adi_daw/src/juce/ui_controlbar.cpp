@@ -470,6 +470,7 @@ BarValue::BarValue(const juce::String &value, char separator, int parts, bool wh
     setScrollWheelEnabled(false);
     enableValueEdits(std::nullopt, 1.);
     setTypedEntryOnClick(true);
+    enableDragEscape();
     onDragStart = [this] { setValue(0., juce::dontSendNotification); };
     onValueChange = [this, wholeBpmDrag] {
         if (isValueDragging() && !isDiscreteEdit() && adjust) {
@@ -482,7 +483,7 @@ BarValue::BarValue(const juce::String &value, char separator, int parts, bool wh
         setValue(0., juce::dontSendNotification);
         preview_.clear();
         repaint();
-        if (!isDiscreteEdit() && adjust && steps != 0.)
+        if (!isCancellingDrag() && !isDiscreteEdit() && adjust && steps != 0.)
             adjust(wholeBpmDrag ? 0 : part_, steps, true);
     };
     onValueStep = [this](double steps) {
