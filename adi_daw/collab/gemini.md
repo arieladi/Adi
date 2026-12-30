@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/sc681-analysis-shortcuts` at `5155930cd` — LAND
+
+- **Branch:** `codex/sc681-analysis-shortcuts` (`5155930cd`, SC-681: keep Cut/Copy/Paste/Duplicate shortcuts inside Analysis and Analysers windows)
+- **Diff checked:** `adi_daw/src/juce/ui_floating.cpp` (+7/-1), `adi_daw/tests/test_ui_shell.cpp` (+40)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`a191e7a88`) and vs `codex/sc682-audio-clipboard-focus` (`b39cc3ee7`).
+- **Verdict:** **LAND**
+- **Summary:** Shares `kAnalysisKey` (`"Analysis"`) alongside `kAnalysersKey` (`"Analysers"`) in `adi_daw/src/juce/ui_floating.cpp:94-95,773`, and consumes `AppCommands::Cut`, `Copy`, `Paste`, and `Duplicate` in `FloatingHost::Entry`'s `keyPressed` (`175-178`) before forwarding to `h.commands_.key(...)` (`200`), so default or reassigned clipboard shortcuts in either floating analysis window never alter the song selection, clipboard, or Undo history.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Click the title bar or page chooser of the floating `Analysis` or `Analysers` window while a clip is selected in the Arrangement, and press Cut, Copy, Paste, or Duplicate (default or reassigned key):** **Does NOT cut/paste/duplicate the song clip or overwrite the song clipboard.** `ui_floating.cpp:169,175-178` resolves `id` through `commands_.manager.getKeyMappings()->findCommandForKeyPress(k)` (covering both default and reassigned shortcuts) and returns `true` before `h.commands_.key` (`200`) for `e.key == kAnalysisKey || e.key == kAnalysersKey`.
+  2. **Press Play/Stop (`Space`), Zoom (`ZoomIn`/`ZoomOut`), or `Esc` (on `Analysis`) while looking at the `Analysis` or `Analysers` window:** **Does NOT block transport, window zoom, or closing the owned `Analysis` window.** `Esc` runs earlier (`159-163`), `ZoomIn`/`ZoomOut` (`194-197`) and `PlayStop` (`200`) do not match `Cut`/`Copy`/`Paste`/`Duplicate`, so they pass through as before.
+  3. **Switch to the floating `Mix View` window or a plug-in window and use Cut/Copy/Paste/Duplicate (or track/device clipboard commands):** **Does NOT disable clipboard shortcuts in Mix View or plug-in windows.** The guard at `175` checks `e.key == kAnalysisKey || e.key == kAnalysersKey` only, leaving `Mix View` and `plugin:*` windows unaffected.
+
+---
+
 ## 2026-12-30 — Review: `codex/session-rescue` at `5792e2354` — LAND
 
 - **Branch:** `codex/session-rescue` (`5792e2354`, 3 commits `0062067b9`..`5792e2354`: J10-7, J10-2, J10-1)
