@@ -2636,9 +2636,12 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
                 // Loading a clone can pump input even after a quiet first check.
                 attachedPtr->outsideRetry = owner.outsideBusy(id, *attachedPtr) || source.sequence() != sequence ||
                     attachedPtr->inst->stateEpoch() != epoch || afterMarks.reserved != marks.reserved;
+                if (!sameDevice(id, *attachedPtr)) {
+                    attachedPtr->outsideConflict = attachedPtr->outsideRetry = false;
+                    continue;
+                }
                 if (attachedPtr->outsideRetry ||
-                    Runtime::Recorded::fromRows(stateRows(store, id), parameterRows(store, id)) != saved ||
-                    !sameDevice(id, *attachedPtr)) continue;
+                    Runtime::Recorded::fromRows(stateRows(store, id), parameterRows(store, id)) != saved) continue;
                 // The loader can yield to an editor with no epoch notification.
                 ParameterImage after;
                 if (!owner.readSnapshotImage(*attachedPtr, after).ok() ||

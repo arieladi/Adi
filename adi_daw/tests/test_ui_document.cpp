@@ -14094,6 +14094,35 @@ void outsideUndoLocalFirstEdit(const std::filesystem::path &dir) {
     }
 }
 
+void outsideReplacementDuringClone(const std::filesystem::path &dir) {
+    SharedWindows pair(dir / "replace-during-clone.adi");
+    // Keep the loaded session until after the conflict check. A document tick
+    // would normally retire this device immediately after following the edit.
+    auto &store = pair.first->store();
+    engine::Session session;
+    engine::ParamOps params;
+    if (!session.load(store, pair.makeLoader(), pair.first->session().spec()) || !params.attachSession(session))
+        throw std::runtime_error("attach the original device before the host changes");
+    pair.turn(*pair.first, "gain", 0.6);
+    check(params.retryApplied(100).state == engine::AppliedDeliveryState::Idle, "replay a local knob before cloning");
+    pair.other->tick(100);
+    pair.turn(*pair.other, "cutoff", 0.8);
+    bool replaced = false;
+    params.followOutsideEdits(store, 200, [&](std::int64_t id, std::string &) {
+        pair.other->store().db().exec(
+            "INSERT INTO remote_hosts(id,name,host,port,enabled) VALUES(7,'Offline','example.invalid',5000,0);"
+            "UPDATE devices SET remote_host_id=7 WHERE id=" + std::to_string(id));
+        replaced = true;
+        return std::make_unique<SharedWindows::Knobs>();
+    });
+    check(replaced && session.instanceFor(pair.id)->getParam("cutoff").normalized == 0.5,
+          "changing host while cloning leaves the previous device untouched");
+    const auto result = params.snapshotDeviceState(pair.id, 300, engine::ParamOps::SnapshotGestures::Completed,
+                                                   engine::ParamOps::EditorCapture::Open);
+    check(result.ok(), ("no conflict for a replaced device before retirement: " + result.status.message).c_str());
+    check(!params.hasReadyOutsideRetry() && result.journalOps == 0, "the old device needs no retry or state write");
+}
+
 void outsideDeviceReplacement(const std::filesystem::path &dir) {
     for (const bool host : {false, true}) {
         int oldRecalls = 0;
@@ -14710,6 +14739,7 @@ int main(int argc, char **argv) {
         test::TempDirectory dir("ui_document", "outside-edits");
         outsideBuiltinSample(dir.path());
         outsideUndoLocalFirstEdit(dir.path());
+        outsideReplacementDuringClone(dir.path());
         outsideDeviceReplacement(dir.path());
         outsideProjectEdits(dir.path() / "outside.adi");
         std::printf("%d checks, %d failures\n", checks, failures);
@@ -15170,6 +15200,7 @@ int main(int argc, char **argv) {
         outsideWhenQuiet(daily.path());
         outsideBuiltinSample(daily.path());
         outsideUndoLocalFirstEdit(daily.path());
+        outsideReplacementDuringClone(daily.path());
         outsideDeviceReplacement(daily.path());
         reopeningCloseWarning(daily.path());
         outsideFirstUndo(daily.path());
