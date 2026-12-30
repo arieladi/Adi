@@ -6279,7 +6279,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             error_ = "Arm a track to record into it.";
             return false;
         }
-        if (deviceStopped_.load(std::memory_order_acquire)) {
+        if (deviceStopped_.load(std::memory_order_acquire) || !session_.live()) {
             error_ = "Recording needs an active audio device.";
             return false;
         }
@@ -6309,7 +6309,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         error_ = "The audio device has no inputs to record from. Choose an input device in the Settings' Audio page.";
         return false;
     }
-    if (deviceStopped_.load(std::memory_order_acquire)) {
+    if (deviceStopped_.load(std::memory_order_acquire) || !session_.live()) {
         error_ = "Recording needs an active audio device.";
         return false;
     }

@@ -270,6 +270,47 @@ void unsupportedFormatWhileRecordingLandsTake(const std::filesystem::path &dir, 
     doc->release();
 }
 
+void unsupportedFormatRefusesRecording(const std::filesystem::path &dir) {
+    const auto run = [&](const char *file, bool midi, bool restart, int rate, int frames) {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
+        check(doc != nullptr, "SC-737: open a fresh format refusal fixture");
+        if (!doc) return;
+        if (midi) {
+            OpRequest arm;
+            arm.opType = "track.setArm";
+            arm.payload = {{"id", 2}, {"armed", true}};
+            check(doc->ops().submit(arm).ok && doc->synchronise(), "SC-737: arm a MIDI track before changing format");
+        }
+        doc->prepare(48000, 256);
+        if (restart) doc->release();
+        doc->prepare(rate, frames);
+        const bool started = doc->startRecording(0, 0, false);
+        check(!started && !doc->recording() && !doc->landingTake(), file);
+        if (started) {
+            doc->stopRecording();
+            doc->release();
+            (void)doc->settleRecording();
+            return;
+        }
+        if (midi) {
+            const std::array<std::int64_t, 1> tracks{2};
+            check(!doc->session().startMidiInputCapture(tracks, error),
+                  "SC-737: MIDI capture also refuses the stale graph directly");
+        }
+        doc->prepare(48000, 256);
+        check(doc->startRecording(0, 0, false) && doc->recording(),
+              "SC-737: a supported format allows recording again");
+        doc->stopRecording();
+        doc->release();
+        check(doc->settleRecording(), "SC-737: Stop settles after format recovery");
+    };
+    run("refuse-automation-32k.adi", false, true, 32000, 256);
+    run("refuse-midi-8192.adi", true, true, 48000, 8192);
+    run("refuse-midi-direct-32k.adi", true, false, 32000, 256);
+    run("refuse-automation-direct-8192.adi", false, false, 48000, 8192);
+}
+
 void deviceGraphWorkers(const std::filesystem::path &dir) {
     std::array<WorkerTone, 4> sources;
     std::vector<std::int64_t> tracks;
@@ -14695,6 +14736,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
+    unsupportedFormatRefusesRecording(dir);
     recordedAutomationSurvivesSampleRateChange(dir);
     midiReplaceRecordingMutesOldClipAndMonitorsLive(dir);
     arrangementMidiAutoTiming(dir / "midi-auto.adi", false);

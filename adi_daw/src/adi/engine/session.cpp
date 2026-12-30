@@ -4760,6 +4760,7 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         }
         spec_.sampleRate = sampleRate;
         spec_.maxFrames = maxFrames;
+        live_ = false;
     }
     return !loaded_ || rebuild();  // `process` writes silence until a project arrives
 }
@@ -5783,7 +5784,7 @@ void Session::clearMidiPreviewDevice() noexcept {
 }
 
 bool Session::startMidiInputCapture(std::span<const std::int64_t> tracks, std::string& error, bool overdub) {
-    if (!loaded_ || !spec_.performanceState || spec_.exporting || tracks.empty() || tracks.size() > 256) {
+    if (!loaded_ || !live_ || !spec_.performanceState || spec_.exporting || tracks.empty() || tracks.size() > 256) {
         error = "MIDI capture needs a live project and between 1 and 256 armed tracks";
         return false;
     }

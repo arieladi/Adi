@@ -643,6 +643,7 @@ public:
     /// override or insert marker, like RenderBlock::startPlayback.
     [[nodiscard]] bool recordingStartsAfterLoop(std::int64_t insertTick,
                                                 std::optional<std::int64_t> playingSample) const noexcept;
+    [[nodiscard]] bool live() const noexcept { return live_; }
     bool startRecording(const AudioRecordingSpec&,std::string& error);
     [[nodiscard]] AudioInputRecorder& recording() noexcept;
     // Owner-only track focus. Wake the affected instruments without changing
