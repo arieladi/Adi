@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/recording-faults` at `fbc0ccab3` — LAND
+
+- **Branch:** `codex/recording-faults` (`fbc0ccab3`, K04a recording — J12-1..8, SC-736, SC-737, SC-738: 11 commits `762b83db5`..`fbc0ccab3`)
+- **Diff checked:** `adi_daw/src/adi/engine/{audio_recording.{hpp,cpp},live_midi_input.{hpp,cpp},midi_clips.{hpp,cpp},midi_input_capture.{hpp,cpp},session.{hpp,cpp}}`, `adi_daw/src/adi/ui/{project_document.{hpp,cpp},window_state.{hpp,cpp}}`, `adi_daw/src/juce/ui_shell.cpp`, `adi_daw/tests/{test_audio_recording.cpp,test_clip_playback.cpp,test_ui_document.cpp,test_ui_shell.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/session-rescue` (`369826c44`), and `codex/save-rescue` (`a20f254b4`) (0 production conflicts vs `codex/mixed-take-capture` `0283b1971`; test-only conflict in `test_ui_document.cpp`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - **SC-738 (mixed punch tail & monitoring):** `pollRecording` (`project_document.cpp:6603-6606`) lets active audio finish collecting its compensated tail after MIDI reaches Punch Out, while `AudioInputRecorder::{capture,captureAndRender}` (`audio_recording.cpp:1154-1156,1194-1212`) only suppress clip monitoring while `punch == RecordingPunch::Within`.
+  - **SC-736 (dropout continuity):** `RenderBlock::processDropout` (`session.cpp:5531-5535`) advances `midiInputCapture_` through `beginSlice`/`endSlice` across dropped driver blocks (including loop wraps) so MIDI capture stays continuous.
+  - **SC-737 (unsupported format during/before recording):** `RenderBlock::process` (`session.cpp:5337,5362`) calls `recording_->observeStopped()` on rejected blocks so stopping a take still lands it; `prepareFormat` (`4763`) clears `live_` on format change (restored only if `rebuild()` succeeds), and `startMidiInputCapture` (`5787`) / `ProjectDocument::startRecording` (`6283,6313`) refuse capture when `!session_.live()`.
+  - **J12-4/5/7/8 + recovery + Play Selection:** aligns `Audio From` `TrackTap` recording with `graph->outputLatencyOf(tap)` (`project_document.cpp:6383-6386`); mutes replaced arrangement MIDI clips only during active replace capture (`recordingMidiReplaceTracks_`) while monitoring live MIDI on armed Auto tracks; tracks per-span `sampleRate` via `DriverClock::sampleRate` so recorded automation stays at song time through sample-rate changes; closes held MIDI notes before quantizing on crash-recovery `Wrap` (`490`); chooses pending Record loop mode at exact `locateSample`/`continueTick`; and clears pending Record on `PlaySelection` (`ui_shell.cpp:9113-9115`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Record a mixed audio+MIDI punch take with plugin/device latency, or hit an audio driver dropout / unsupported format block mid-take and press Stop:** **Does NOT truncate the compensated audio tail, stall MIDI capture across dropouts, or strand the take un-landed on stop.** `collectingTail` (`project_document.cpp:6603-6606`) defers `stopRecording()` until the audio tail lands, `processDropout` (`session.cpp:5531-5535`) advances `midiInputCapture_` cleanly, and `observeStopped()` (`audio_recording.cpp:1169-1172`, `session.cpp:5337,5362`) acknowledges the stop snapshot even on rejected blocks.
+  2. **Switch the audio device sample rate mid-take while recording automation, or try to start recording after an unsupported format fails to rebuild:** **Does NOT shift recorded automation off song time or record into a dead session.** `AutomationPass` (`project_document.cpp:1116-1130,5876-5893`) splits spans on `clock.sampleRate != last.sampleRate` and converts each span at its own `span.sampleRate`; `prepareFormat` (`session.cpp:4763`) leaves `live_ = false` on failed rebuilds so `startRecording` (`6283,6313`) and `startMidiInputCapture` (`5787`) refuse cleanly.
+  3. **Start MIDI Replace recording over an existing clip (or hit Record-pending then Continue/Scrub/Play Selection, or crash-recover a looped MIDI take with held notes across wraps):** **Does NOT leave old MIDI clips bleeding during replace, drop live monitoring, pick the wrong loop mode, or leave held notes unclosed before quantize.** `recordingMidiReplaceTracks_` is scoped strictly to `graph_.process()` (`session.cpp:5428,5448`) while `tracks_` is immutable during active capture, `continueTick`/`locateSample` align the pending loop check (`project_document.cpp:6320-6323`), `PlaySelection` clears `recordPending` (`ui_shell.cpp:9113-9115`), and crash recovery calls `midi->closeHeldNotes()` on `Wrap` (`project_document.cpp:490`).
+
+---
+
 ## 2026-12-30 — Review: `codex/render-listening` at `e1834ba51` — LAND
 
 - **Branch:** `codex/render-listening` (`e1834ba51`, K03e J119 findings 1–5 over `5fc6c99ee`: commits `74eccaee1`, `88bae31ea`, `e1834ba51`, merged with `origin/main` at `a28d1cefc`)
