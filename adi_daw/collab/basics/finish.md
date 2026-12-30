@@ -3098,3 +3098,9 @@ In `adi_ui_shell_tests`, test-only 06485cefd failed the six SC-192 and two SC-20
 
 For win: codex/waveform-cancel at 1ce400cc8 is ready
 Merged through #1020. Warnings as errors. On that exact commit all six validators, 394 core tests (one optional external loudness check skipped), four window suites, four export suites and four plug-in suites passed. All 27 GUI workflow targets passed, including the six run separately after the full check. Native export passed separately too.
+
+## Muted track waveforms and notes · Codex Pro inspector · 2026-12-30
+
+SC-76 already on main, test_ui_window_state checks the fresh-window default. SC-80 already on main, trackClipboard. SC-84 already on main, the Browser plug-in drop tests in test_ui_shell.
+SC-90 already on main for the title and background, arrangementClipColour.
+CLAIMED SC-90, inspector, 2026-12-30 · In ordinary Arrangement lanes, dim waveforms, notes and loop turns consistently when the track is deactivated. Compare the same material deactivated by clip, then check Undo. Live 12 §§6 and 8.1.1.1. Plan 14 source and 30 test lines.
