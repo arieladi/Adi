@@ -117,6 +117,38 @@ at least one second per project, including the first callback and rounding up
 to a full block. The file contains native stereo samples in left then right
 blocks with no metadata. Only compare complete, successful runs byte for byte.
 
+### Playback measurements
+
+[All 270 before and after rows](playback-comparison.csv) compare the driver
+at `9da3f34ec` with `d680b78b3`, including both the Re-Pitch tap change and
+the ordinary mono clip path. Each row has five alternating baseline and
+candidate pairs, with 160 measured blocks apiece. P50 and P99 are the
+medians of the five respective statistics, maximum is the largest of 800
+timed blocks per build, and misses count blocks over budget. The paired
+P50 change is the median of five percentage changes from baseline.
+A negative change means a shorter block.
+
+This Linux Release sample used one logical CPU for the whole process,
+including the reader workers, on a shared four-thread system. Each batch
+started at a one-minute load of 1.6 or less. Busy intervals were retried.
+For large projects up to four reader workers on the same CPU could raise
+load by themselves. During these runs the other three CPUs had to average
+at least 50% idle at each check. Some batches were split by workload to
+keep the baseline and candidate close in time. These figures describe
+primed playback under those conditions. They are not hardware targets.
+
+| Source tracks | Median paired P50 change | Cases with lower P99 | Misses before | Misses after |
+|---:|---:|---:|---:|---:|
+| 10 | -17.85% | 82/90 | 0 | 0 |
+| 50 | -23.40% | 83/90 | 2,481 | 1,286 |
+| 200 | -18.66% | 80/90 | 45,797 | 39,726 |
+
+The median paired change across rows was -18.90%. The maximum block time
+fell in 204 cases and rose in 66. In particular, the worst 32-frame block
+rose from 6.16 to 6.68 ms. At 200 sources with Re-Pitch at 48 kHz and
+512 frames, even the improved median of 20.65 ms exceeded the 10.67 ms
+budget. The 200 seeded renders matched byte for byte for each change.
+
 ## Original graph matrix and projects
 
 The original graph projects run stereo at **48 kHz**, at **32, 64, 128, 256, 512, 1024, 2048
