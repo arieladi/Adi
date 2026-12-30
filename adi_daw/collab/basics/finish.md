@@ -3291,3 +3291,10 @@ CLAIMED J11 findings 3 and 5, checker, 2026-12-30 · codex/plugin-window-undo. T
 ## MIDI clips and Note Editor · Codex Pro inspector · 2026-12-30
 
 CLAIMED SC-840 through SC-849 and SC-232 Session chase follow-up, inspector, 2026-12-30 · codex/note-editor-day on codex/clip-window-2 plus main. Controller tempo, looped cuts, multi-clip selection and tools, envelope time edits, quantize overlaps, negative ruler, folded pitches, Session chase and controller prefix paint. Plan eleven separate commits, about 1,500 source and 950 test lines in all, no song format change.
+
+## Session recovery review · core-3 · 2026-12-30
+
+CLAIMED J108 S1, core-3, 2026-12-30 · SC-703 built-in sample and knob recall, plan 60 lines.
+CLAIMED J108 S2, core-3, 2026-12-30 · SC-703 Undo from another window after local first edits, plan 55 lines.
+CLAIMED J108 S3, core-3, 2026-12-30 · SC-703 replacement device identity including remote host, plan 65 lines.
+CLAIMED J108 S4, core-3, 2026-12-30 · SC-704 avoid the same-song close alert, plan 25 lines.
