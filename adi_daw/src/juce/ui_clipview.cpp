@@ -1424,6 +1424,16 @@ void NoteEditor::rulerDrag(const juce::ModifierKeys &mods) {
         break;
     }
 }
+bool NoteEditor::cancelRulerDrag() {
+    if (!hasRulerDrag())
+        return false;
+    drag_ = Drag::None;
+    rulerDrag_ = picked_ = RulerPart::None;
+    loopPreview_.reset();
+    markerPreview_.reset();
+    repaint();
+    return true;
+}
 bool NoteEditor::rulerKey(const juce::KeyPress &k) {
     const auto *clip = panel.details();
     if (clip == nullptr || picked_ == RulerPart::None)
@@ -1431,6 +1441,8 @@ bool NoteEditor::rulerKey(const juce::KeyPress &k) {
     const auto code = k.getKeyCode();
     const auto mods = k.getModifiers();
     if (code == juce::KeyPress::escapeKey) {
+        if (cancelRulerDrag())
+            return true;
         picked_ = RulerPart::None;
         repaint();
         return true;
@@ -4319,8 +4331,7 @@ void SampleEditor::mouseDown(const juce::MouseEvent &e) {
         drag_ = Drag::SourceRange;
         repaint();
     }
-    markerRegionSelected_ = drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Loop ||
-                            drag_ == Drag::LoopStart || drag_ == Drag::LoopEnd;
+    markerRegionSelected_ = hasMarkerDrag();
     preview_ = original_;
 }
 void SampleEditor::mouseDrag(const juce::MouseEvent &e) {
@@ -4593,8 +4604,22 @@ bool SampleEditor::chooseWarpContextItem(int item) {
     return panel.root.commitEdit(clip_edit::prepareWarpFromHere(panel.root.editStore(), panel.clip(), *warpContextTick_,
         frames, options, panel.root.editRate()));
 }
+bool SampleEditor::hasMarkerDrag() const noexcept {
+    return drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Loop ||
+           drag_ == Drag::LoopStart || drag_ == Drag::LoopEnd || drag_ == Drag::WarpMarker;
+}
+bool SampleEditor::cancelMarkerDrag() {
+    if (!hasMarkerDrag())
+        return false;
+    // Forget the press too. Another drag event or the release can still carry movement.
+    drag_ = Drag::None;
+    repaint();
+    return true;
+}
 bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     const auto code = key.getKeyCode();
+    if (code == juce::KeyPress::escapeKey && cancelMarkerDrag())
+        return true;
     const bool erase =
         panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
     if ((erase || code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && deleteWarpMarker())
@@ -5586,6 +5611,7 @@ void ClipViewPanel::numberChanged(Field field, bool typed) {
 }
 void ClipViewPanel::visibilityChanged() {
     if (!isVisible()) {
+        cancelMarkerDrag();
         envelopes.cancelGesture();
         closeEditor();
         cancelFieldDrag();
@@ -5595,9 +5621,10 @@ void ClipViewPanel::showEnvelopes(bool show) {
     if ((show && !midi() && !audioLanes()) || envelopesShown_ == show)
         return;
     envelopesShown_ = show;
-    if (show)
+    if (show) {
+        cancelMarkerDrag();
         notes.releasePianoPreview();
-    else
+    } else
         envelopes.cancelGesture();
     resized();
     repaint();
@@ -5942,6 +5969,7 @@ void ClipViewPanel::frame(const SnapshotReader &reader) {
         if (other) {
             closeEditor();
             cancelFieldDrag();
+            notes.cancelRulerDrag();
             notes.select({});
             if (midi())
                 notes.showClip();

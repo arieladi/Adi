@@ -24422,6 +24422,37 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
                   part(xAt(8 * beat), foot) == Part::None && ed.rulerSelection() == Part::None,
               "the brace's ends and its bar are in the ruler's upper half, the two markers in its lower");
         const auto marker = ed.insertMarker();
+        // SC-225: cancelling a ruler preview ends the press, including subsequent auto-repeat events.
+        for (const bool undoRuler : {false, true}) {
+            const auto head = History(*store).head();
+            const auto priorLoop = ed.loopBrace();
+            const auto priorEnd = ed.markerX(true);
+            const juce::Point<float> handle{xAt(12 * beat) - (undoRuler ? 1.f : 0.f), undoRuler ? foot : top};
+            const auto heldAt = handle.withX(xAt(9 * beat));
+            drag(handle, heldAt, false);
+            check(undoRuler ? ed.markerX(true) != priorEnd : ed.loopBrace() != priorLoop,
+                  "SC-225: the Note Editor ruler shows the pending edit before cancellation");
+            const bool handled = undoRuler ? root.command(AppCommands::Undo)
+                                           : ed.keyPressed(key(juce::KeyPress::escapeKey));
+            const bool keptStep = History(*store).head() == head;
+            if (!keptStep && undoRuler) {
+                root.command(AppCommands::Redo);
+                root.frame();
+            }
+            ed.mouseDrag(dragAt(ed, handle, heldAt.withX(xAt(8 * beat))));
+            check(ed.markerX(true) == priorEnd && ed.loopBrace() == priorLoop && ed.rulerSelection() == Part::None,
+                  "SC-225: motion after cancellation cannot restore the ruler preview or selection");
+            ed.mouseUp(dragAt(ed, handle, heldAt.withX(xAt(7 * beat))));
+            root.frame();
+            const bool wrote = History(*store).head() != head;
+            check(handled && keptStep && !wrote && endMarkerOf(details()) == 8 * beat && loopLengthOf(details()) == 8 * beat,
+                  undoRuler ? "SC-225: Undo cancels the End marker drag and keeps the previous edit"
+                            : "SC-225: Escape cancels the loop edge through release");
+            if (wrote) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        }
         // The brace's end, dragged.
         drag({xAt(12 * beat), top}, {xAt(8 * beat) + 2.f, top}, false);
         check(ed.loopBrace() && std::abs(ed.loopBrace()->getEnd() - static_cast<int>(xAt(8 * beat))) <= 1 && loopLengthOf(details()) == 8 * beat,
@@ -34465,6 +34496,31 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             releaseWarp(2 * textproj::kPPQ, added[1].tick, "SC-202: returning to the source leaves the marker alone");
             releaseWarp(added[1].tick, 2 * textproj::kPPQ, "SC-202: a quick drag moves only the marker's tick");
             releaseWarp(2 * textproj::kPPQ, 3 * textproj::kPPQ, "SC-202: the last movement sets the marker's tick");
+            for (const bool undoWarp : {false, true}) {
+                const auto head = History(document->store()).head();
+                const auto from = added[1].tick;
+                sample.mouseDown(eventAt(from));
+                if (undoWarp)
+                    sample.mouseDrag(dragEvent(from, 2 * textproj::kPPQ));
+                const bool handled = undoWarp ? root.command(AppCommands::Undo)
+                                              : sample.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                const bool kept = History(document->store()).head() == head && markers() == added;
+                if (undoWarp && History(document->store()).head() != head) {
+                    root.command(AppCommands::Redo);
+                    root.frame();
+                }
+                sample.mouseDrag(dragEvent(from, 2 * textproj::kPPQ));
+                sample.mouseUp(dragAt(sample, pointAt(from), pointAt(3 * textproj::kPPQ)));
+                root.frame();
+                const bool wrote = History(document->store()).head() != head;
+                check(handled && kept && !wrote && markers() == added,
+                      undoWarp ? "SC-202: Undo ends the drag without removing the Warp marker or moving it on release"
+                               : "SC-202: Escape before the first movement keeps the Warp marker and anchors on release");
+                if (wrote) {
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                }
+            }
             sample.mouseDown(eventAt(added[1].tick));
             const auto betweenGridLines = 2 * textproj::kPPQ + textproj::kPPQ / 10;
             sample.mouseDrag(dragEvent(added[1].tick, betweenGridLines));
@@ -35281,6 +35337,37 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     };
     releaseMarker(2 * beat, 4 * beat, 2 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 2 * beat; },
                   "SC-192: returning Start to the press leaves the clip and Undo alone");
+    const auto cancelMarker = [&](std::int64_t from, std::int64_t to, int atY, bool undo, const char *message) {
+        const auto head = History(document->store()).head();
+        const auto priorTitle = root.undoTitle(false);
+        const bool couldRedo = root.canUndo(true);
+        const juce::Point<float> press{x(from), static_cast<float>(atY)}, end{x(to), press.y};
+        const auto held = juce::ModifierKeys::leftButtonModifier;
+        edit.mouseDown(pressAt(edit, press, held));
+        edit.mouseDrag(dragAt(edit, press, end, held));
+        if (undo)
+            check(root.undoTitle(false) == "Undo" && !root.canUndo(true),
+                  "SC-192: while dragging, Undo targets the preview and Redo waits");
+        const bool handled = undo ? root.command(AppCommands::Undo)
+                                  : edit.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        const bool keptStep = History(document->store()).head() == head;
+        if (!keptStep && undo)
+            root.command(AppCommands::Redo); // restore the fixture if Undo took the preceding edit
+        edit.mouseDrag(dragAt(edit, press, {(press.x + end.x) / 2.f, press.y}, held));
+        edit.mouseUp(dragAt(edit, press, end));
+        root.frame();
+        const bool wrote = History(document->store()).head() != head;
+        check(handled && keptStep && !wrote && root.undoTitle(false) == priorTitle &&
+                  root.canUndo(true) == couldRedo, message);
+        if (wrote) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+    };
+    cancelMarker(2 * beat, 4 * beat, y - 4, false,
+                 "SC-192: Escape ends a Start drag through another movement and release");
+    cancelMarker(6 * beat, 4 * beat, y - 4, true,
+                 "SC-192: Undo cancels the End preview without undoing the previous edit or losing Redo");
     releaseMarker(2 * beat, 4 * beat, 3 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 3 * beat; },
                   "SC-192: Start lands where the pointer is released");
     releaseMarker(6 * beat, 6 * beat, 5 * beat, y - 4, [&](const auto &c) { return c.endMarkerTicks == 5 * beat; },
@@ -35379,6 +35466,9 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     releaseMarker(3 * beat, 2 * beat, beat, y - 14,
                   [&](const auto &c) { return c.loopStartTicks == beat && c.loopLengthTicks == 3 * beat; },
                   "SC-192: the loop's left edge lands at release and holds the right edge");
+    cancelMarker(4 * beat, 6 * beat, y - 14, false, "SC-192: Escape ends the loop end drag through release");
+    cancelMarker(3 * beat + beat / 2, 5 * beat + beat / 2, y - 14, true,
+                 "SC-192: Undo ends the loop brace drag and leaves the previous change alone");
     releaseMarker(4 * beat, 4 * beat, 5 * beat, y - 14,
                   [&](const auto &c) { return c.loopStartTicks == 3 * beat && c.loopLengthTicks == 2 * beat; },
                   "SC-192: a quick loop end drag keeps the start");
