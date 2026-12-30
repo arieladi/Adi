@@ -28,6 +28,7 @@
 namespace adi::control {
 
 class ProjectAccess;
+struct ProposalReplay;
 
 /// Stale is computed from the current head and can clear after Undo.
 enum class Review { AwaitingReview, Applied, Rejected, Stale, Expired };
@@ -49,6 +50,13 @@ struct QueuedChangeset {
     bool requiresReview = false;
     std::string projectUuid;      ///< machine-local log routing, never shown on the wire
     std::weak_ptr<ProjectAccess> projectAccess;  ///< exactly the attachment that previewed the edit
+    std::weak_ptr<ProposalReplay> replay = {};
+};
+
+// Only a retained idempotency key can keep an evicted proposal alive.
+// Access the saved result under the queue mutex, just like a current entry.
+struct ProposalReplay {
+    std::optional<QueuedChangeset> evicted;
 };
 
 struct RejectedChangeset {
@@ -78,7 +86,9 @@ public:
     /// The entry this credential already queued under this key, if any. The
     /// caller compares its paramsDigest and project before replaying it.
     [[nodiscard]] std::optional<QueuedChangeset> findByKey(const std::string& credential,
-                                                           const std::string& key) const;
+                                                           const std::string& key,
+                                                           std::shared_ptr<ProposalReplay>& replay);
+    [[nodiscard]] bool hasKey(const std::string& credential, const std::string& key) const;
     /// The entry with this id, only if this credential owns it.
     [[nodiscard]] std::optional<QueuedChangeset> find(std::string_view id,
                                                       const std::string& credential) const;

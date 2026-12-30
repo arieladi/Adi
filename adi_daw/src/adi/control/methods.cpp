@@ -788,7 +788,12 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             {"required", Json::array({"request", "ops", "baseHead"})},
             {"additionalProperties", false}};
         m.screen = [&ctx](CallContext& call, Json& p) -> std::optional<Outcome> {
-            return screenProposal(ctx, call.meta, p);
+            auto denied = screenProposal(ctx, call.meta, p);
+            // The review queue may still own this key after a service eviction.
+            if (denied && call.meta.idempotencyKey &&
+                ctx.queue.hasKey(call.who.credential, *call.meta.idempotencyKey))
+                call.cacheable = false;
+            return denied;
         };
         m.run = [&ctx, &service, scopedTier](CallContext& call, const Json& p) -> Outcome {
             RpcError e;
@@ -808,13 +813,32 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
             // only for the same arguments: a corrected request under an old
             // key is refused, never answered with the old proposal (R2.4).
             if (call.meta.idempotencyKey) {
-                if (auto prior = ctx.queue.findByKey(call.who.credential, *call.meta.idempotencyKey)) {
-                    if (prior->paramsDigest != digest || prior->projectAccess.lock() != project)
+                if (auto prior = ctx.queue.findByKey(call.who.credential, *call.meta.idempotencyKey,
+                                                     call.liveReplay)) {
+                    if (prior->paramsDigest != digest || prior->projectAccess.lock() != project) {
+                        call.cacheable = false;
                         return refusal(errc::InvalidParams, "idempotencyKey reused with different arguments",
                                        "invalid");
+                    }
+                    Review state = prior->state;
+                    if (state != Review::Applied && state != Review::Rejected) {
+                        if (project->wasApplied(prior->changeset.actorDetail)) {
+                            ctx.queue.setState(prior->id, call.who.credential, Review::Applied);
+                            state = Review::Applied;
+                        } else {
+                            ctx.queue.expire(ctx.steadyMs());
+                            if (auto fresh = ctx.queue.find(prior->id, call.who.credential)) state = fresh->state;
+                            if (state == Review::AwaitingReview) {
+                                std::string headError;
+                                const auto headNow = project->head(headError);
+                                if (headError.empty() && headNow != prior->changeset.baseHead)
+                                    state = Review::Stale;
+                            }
+                        }
+                    }
                     auto replay = prior->proposal;
-                    if (prior->state == Review::Rejected) {
-                        replay["status"] = std::string(toString(Review::Rejected));
+                    if (state != Review::AwaitingReview) {
+                        replay["status"] = std::string(toString(state));
                         replay.erase("apply");
                     }
                     if (exceedsWireBudget(ctx, replay))
@@ -822,6 +846,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                                              "the changeset proposal exceeds the response frame limit; propose fewer ops");
                     if (auto denied = requirePreviewConsent(ctx, call, *project, replay))
                         return std::move(*denied);
+                    if (state == Review::Applied || state == Review::Rejected) call.liveReplay.reset();
                     return Outcome::ok(std::move(replay));
                 }
             }
@@ -1003,6 +1028,10 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 proposal["txnId"] = applied.txnId;
                 proposal.erase("apply");
                 entry.proposal = proposal;
+            }
+            if (!entry.idempotencyKey.empty() && entry.state == Review::AwaitingReview) {
+                call.liveReplay = std::make_shared<ProposalReplay>();
+                entry.replay = call.liveReplay;
             }
             ctx.queue.add(std::move(entry));
             if (diffIncludesRemarkText(proposal.at("diff").get_ref<const std::string&>()) ||

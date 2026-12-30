@@ -81,6 +81,7 @@ private:
 
 enum class RunOrigin { Direct, MarkerPrompt };
 struct ConsentDestination;
+struct ProposalReplay;
 
 /// One host-owned model run. All tools dispatched for the run share this state.
 struct RunPolicy {
@@ -137,6 +138,9 @@ struct CallContext {
     Tier tier;                  ///< the granted tier
     const RequestMeta& meta;
     std::optional<std::uint64_t> agentWriteEpoch = {};
+    /// While a proposal can change, keep its key bound but ask the owner for status.
+    std::shared_ptr<ProposalReplay> liveReplay = {};
+    bool cacheable = true;
 };
 
 struct MethodSpec {
@@ -256,9 +260,11 @@ private:
     struct Cached {
         std::size_t paramsDigest = 0;
         Outcome outcome;
+        std::shared_ptr<ProposalReplay> liveReplay = {};
     };
 
-    void remember(const std::string& key, std::size_t paramsDigest, const Outcome& outcome);
+    void remember(const std::string& key, std::size_t paramsDigest, const Outcome& outcome,
+                  std::shared_ptr<ProposalReplay> liveReplay = {});
     [[nodiscard]] std::optional<Cached> recall(const std::string& key) const;
     /// The fixed wire answer for an exception out of a screen or a handler;
     /// what was thrown goes to options_.log, never to the caller.
