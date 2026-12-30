@@ -3012,6 +3012,16 @@ Focused Linux run on 5d561a7c6 with warnings as errors passed 7/7 in 245.52 s an
 
 For win: codex/save-rescue at 5d561a7c6 is ready
 
+Save and media recovery review · core-3 · 2026-12-30
+- J95-1 b79e7bc91 networkSourceAliases, J10-3 original plan 105, review +50/-12. Check the source's own physical share before choosing a link or local copy. Existing restrictions on timed backups are unchanged.
+- J95-2 5141d87f6 networkMissingFile, J10-3 original plan 105, review +18/-1. Unavailable media can stay missing in a copy.
+- J95-3 9a5f5bb19 networkFirstSave, J10-3 original plan 105, review +32/-2. Distinguish identical library audio from a retry whose previous flush was unconfirmed.
+- J95-4 a20f254b4 extractAfterMove, importAfterMove, stemCaptureAfterMove, separationAfterMove, midiRecoveryAfterMove, writesAfterFolderReplacement, J10-5 original plan 115, review +176/-12. Protect eight more project writers. The container test reaches the guard before decoding.
+- All 13 failures seen twice. The corrected first-save fixture reproduced the warning twice too. Merged b7f72dcc8. Linux warnings as errors, 10 focused suites passed with 4,676 checks. Full suite in 3,203.38 s with 395 passed and one external loudness comparison skipped. Only adi_library_tests failed the worker priority check (0.36 s), also on three isolated reruns (0.37, 0.32, 0.31 s). Unmodified b7f72dcc8 reproduced the same failure 4/4.
+- Windows gate pending. The real mapped drive and DFS still need Windows checks for Save As, Save a Copy, template creation, Collect and Export and backup recovery. Test moved and replaced folders, protected WAL, read-only upgrades and native stems. Integrate both sets of edits with copy-samples-in in project_files.cpp, material_commands.cpp, its tests and the stem path.
+
+For win: codex/save-rescue at a20f254b4 is ready
+
 ## CI round time · core-2 · 29 December 2026
 
 CLAIMED K03b, core-2, 29 December 2026. Plan ~600 lines for CI scheduling, isolated Windows target selection, coverage proofs and validation.
