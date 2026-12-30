@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/freeze_commands.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/bounce_routing.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/edit_rows.hpp"
 #include "adi/edit_time.hpp"
@@ -420,10 +421,8 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         const auto mediaRow = media::mediaRow(store.db(), mediaId);
         if (cache.at("pre_media_id") != mediaId) {
             const auto plan = engine::planGraph(rows::readModel(store));
-            if (std::ranges::any_of(plan.edges, [&](const auto &edge) {
-                    return edge.tap == engine::Tap::PreFx && plan.nodes[edge.from].trackId == track;
-                }))
-                throw std::runtime_error("Flatten would change a Pre FX send or sidechain. Change its tap first.");
+            if (hasPreFxListener(plan, track))
+                throw std::runtime_error("Flatten would change a Pre FX send, sidechain or track input. Change its tap first.");
         }
         if (edit::row(store.db(), "clips", clip))
             throw std::runtime_error("Flatten clip ID is already in use");

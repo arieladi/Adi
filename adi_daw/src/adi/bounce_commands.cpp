@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/bounce_commands.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/bounce_routing.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/media/media_ops.hpp"
 #include <algorithm>
@@ -575,12 +576,9 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
             }
             if (bakesAudioProcessing) {
                 const auto plan = engine::planGraph(rows::readModel(store));
-                if (std::ranges::any_of(plan.edges, [&](const auto &edge) {
-                        return edge.tap == engine::Tap::PreFx && edge.from < plan.nodes.size() &&
-                               plan.nodes[edge.from].trackId == options.sourceTrack;
-                    }))
+                if (hasPreFxListener(plan, options.sourceTrack))
                     throw std::runtime_error(
-                        "Bounce in Place would change a Pre FX send or sidechain. Change its tap first.");
+                        "Bounce in Place would change a Pre FX send, sidechain or track input. Change its tap first.");
             }
             if (track.getColumn(4).getInt() != 0)
                 add(devicesAfterBounce, "track.setArm", {{"id", options.sourceTrack}, {"armed", false}});

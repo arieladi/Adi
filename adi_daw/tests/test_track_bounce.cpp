@@ -15,6 +15,8 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 namespace {
@@ -777,6 +779,39 @@ void inPlaceRefusesPreFxTap() {
         check(allowed.ready(),
               allowed.error().empty() ? "changing sidechain tap to Post FX allows Bounce in Place"
                                       : allowed.error().c_str());
+    }
+    for (const bool frozen : {false, true}) {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        if (!db.tableExists("track_inputs")) {
+            std::ifstream schema(fs::path(__FILE__).parent_path().parent_path() /
+                                 "docs/format/pending/track-routing-1.31.sql");
+            if (!schema)
+                throw std::runtime_error("missing staged Audio From schema");
+            db.exec(std::string{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()});
+        }
+        db.exec("INSERT INTO track_inputs(track_id,source_track_id,tap) VALUES(22,21,'pre_fx')");
+        if (frozen)
+            freezeSource(p, 21, 1200);
+        const auto state = digestProject(store).text;
+        if (frozen) {
+            const auto refused = freeze::flatten(store, 21, 31);
+            check(!refused.ok && refused.error.find("Pre FX") != std::string::npos &&
+                      digestProject(store).text == state,
+                  "Flatten preserves a different track's dry Audio From input");
+        } else {
+            for (const bool replace : {false, true}) {
+                const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, replace), loader());
+                check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos &&
+                          digestProject(store).text == state,
+                      "Bounce in Place preserves a different track's dry Audio From input");
+            }
+            db.exec("UPDATE track_inputs SET tap='post_fx' WHERE track_id=22");
+            const auto allowed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+            check(allowed.ready(), allowed.error().empty() ? "Post FX Audio From permits Bounce in Place"
+                                                          : allowed.error().c_str());
+        }
     }
 }
 void wholeSongRates() {
