@@ -59,7 +59,9 @@ Refusal screen(const Changeset& cs, const Limits& limits, std::string& error) {
             return Refusal::OpNotAllowed;
         }
         const auto* d = OpRegistry::instance().find(q.opType);
-        const auto issues = validateSubmission(*d, q.payload);
+        // Agent changesets use the same caller boundary as MCP/RPC so
+        // inverse-only '_' keys (such as clip.setFades._restore) are refused.
+        const auto issues = validateSubmission(*d, q.payload, Bounds::Remote);
         if (!issues.empty()) {
             error = q.opType + ": " + issues.front().key + " " + issues.front().problem;
             return Refusal::Invalid;

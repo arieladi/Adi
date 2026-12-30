@@ -205,6 +205,27 @@ void testGuardrails() {
     bad.ops.push_back(op("mixer.setVolume", {{"id", 2}, {"decibels", -6.0}}));
     check(preview(*f.store, bad).refusal == Refusal::Invalid,
           "a payload the schema would reject is refused before anything runs");
+
+    // Inverse-only '_' keys bypass forward bounds checks and raw-row guards.
+    // Agent preview/apply must reject them just like the remote control path.
+    f.db().exec("INSERT INTO clips(id,track_id,kind,name,pos_ticks,length_ticks) "
+                "VALUES (70,2,'audio','Loop',0,960)");
+    const auto fadeHead = journal.headSeq();
+    Changeset fadeRestore = begin(*f.store, "reserved fade field", "m", kT0);
+    fadeRestore.ops.push_back(op(
+        "clip.setFades",
+        {{"id", 70}, {"in", {{"ticks", 120}, {"curve", 1}}}, {"_restore", Payload::object()}}));
+    const auto fadePr = preview(*f.store, fadeRestore);
+    const auto fadeAr = apply(*f.store, fadeRestore);
+    check(fadePr.refusal == Refusal::Invalid && fadePr.error.find("_restore internal field") != std::string::npos,
+          "clip.setFades with _restore is refused at agent preview");
+    check(fadeAr.refusal == Refusal::Invalid && fadeAr.error.find("_restore internal field") != std::string::npos &&
+              journal.headSeq() == fadeHead &&
+              count(*f.store, "SELECT fade_in_ticks FROM clips WHERE id = 70") == 0,
+          "clip.setFades with _restore cannot commit from an agent changeset");
+    Changeset fadeNormal = begin(*f.store, "valid fade", "m", kT0);
+    fadeNormal.ops.push_back(op("clip.setFades", {{"id", 70}, {"in", {{"ticks", 120}, {"curve", 1}}}}));
+    check(preview(*f.store, fadeNormal).ok, "ordinary clip.setFades without _restore stays allowed");
 }
 
 // --- preview ---------------------------------------------------------------------------
