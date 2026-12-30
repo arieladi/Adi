@@ -3012,6 +3012,8 @@ For win: codex/save-rescue at 5d561a7c6 is ready
 CLAIMED K03b, core-2, 29 December 2026. Plan ~600 lines for CI scheduling, isolated Windows target selection, coverage proofs and validation.
 K03b, plan ~600 lines, final +804/-99 over K02 including 389 timing rows. Linux Debug warnings as errors and acceptance, full build, two lists verified exactly once (216 + 231), 446 passed, one optional external loudness skip, zero failures. validate_ci 16 scenarios, test_windows_test_parts 5, test_land_checks 286, prior-proof tests 114. Mac memory, hosted linkers, closure and round time need live verification. Windows GUI check stays with win.
 For win: codex/faster-round at de58c6f19 is ready
+K03b review, core-2, 30 December 2026. Planned ~600 lines, final +910/-110 over corrected K02. Included b7f72dcc8 and e3af08bcb. Close runs no longer obscure earlier proofs or merged dry runs. test_already_proven 127, test_land_checks 292, test_land_top sh 231, validate_ci 16 scenarios, test_windows_test_parts 5, 3 Linux Debug tests passed. Verify the new parallel library and sample swap scheduling on Apple and the Windows gate on real runners.
+For win: codex/faster-round at 99890b40d is ready
 
 ## Project sessions · core-3 · 2026-12-29
 
