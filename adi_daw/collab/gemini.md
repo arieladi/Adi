@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/sc217-keep-envelope-preview` at `983caeb23` — LAND
+
+- **Branch:** `codex/sc217-keep-envelope-preview` (`983caeb23`, SC-217: preserve Audio Envelope preview across Clip View resize & stationary Shift lift, and discard drags invalidated by Escape/Undo/hide)
+- **Diff checked:** `adi_daw/src/juce/ui_clip_controller.{hpp,cpp}`, `adi_daw/src/juce/ui_clipview.cpp`, `adi_daw/tests/test_ui_shell.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`) and vs `codex/waveform-cancel` (`1ce400cc8`).
+- **Verdict:** **LAND**
+- **Summary:** Adds `AudioEnvelopeEditor::dragCurrent()` (`dragging_ && selected_ && clip_ == panel_.clip() && dragGeneration_ == panel_.root.committedGeneration()`, `ui_clip_controller.cpp:226-228`), tracks `dragGeneration_` and `lastPointer_` (`250-259`), skips `audioEnvelopes.sync()` during `ClipViewPanel::resized()` while `dragCurrent()` holds (`ui_clipview.cpp:5646`), skips re-sampling in `mouseUp` on a stationary release (`e.position != lastPointer_`, `ui_clip_controller.cpp:275`), and clears `dragging_` on `visibilityChanged()` (`ui_clip_controller.hpp:24`) and stale history in `mouseUp` (`270-272`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Drag a Sample Offset breakpoint while holding Shift, resize Clip View during the drag, then lift Shift and release without moving (or release at a new position):** **Does NOT drop the edit or jump to a wrong coordinate under the resized plot.** `ClipViewPanel::resized()` (`ui_clipview.cpp:5646`) skips `sync()` while `dragCurrent()` is true, keeping `data_.points[*selected_]` live; `mouseUp` (`ui_clip_controller.cpp:275`) skips `mouseDrag(e)` when `e.position == lastPointer_` (preserving the displayed value across Shift-lift/resize) and calls `mouseDrag(e)` against the resized `plotArea()` when the pointer moved, committing in one Undo step (`test_ui_shell.cpp:34123-34142`).
+  2. **Hold an audio envelope drag and press Undo before the next frame, then release the mouse button:** **Does NOT resurrect the undone breakpoint or corrupt history.** `dragGeneration_` (`250`) no longer matches `panel_.root.committedGeneration()`, so `dragCurrent()` returns `false`, `mouseDrag` (`256`) ignores motion, and `mouseUp` (`270-272`) calls `sync()` (which sets `dragging_ = false` and reloads `data_`) without calling `commit()` (`test_ui_shell.cpp:34151-34156`).
+  3. **Press Escape or hide Clip View / switch clips while holding a breakpoint drag, then release:** **Does NOT commit a stale drag onto the clip.** `Escape` calls `selected_.reset(); sync();` (`293`, resetting `dragging_ = false`), `visibilityChanged()` clears `dragging_ = false` (`ui_clip_controller.hpp:24`), and a clip switch fails `clip_ == panel_.clip()` in `dragCurrent()` (`227`).
+
+---
+
 ## 2026-12-30 — Review: `codex/save-rescue` at `a20f254b4` — LAND
 
 - **Branch:** `codex/save-rescue` (`a20f254b4`, J95-1..J95-4 review repairs over `5d561a7c6`: commits `b79e7bc91`, `5141d87f6`, `9a5f5bb19`, `a20f254b4` + merge of `origin/main` `b7f72dcc8`)
