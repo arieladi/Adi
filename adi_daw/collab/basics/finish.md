@@ -3547,6 +3547,17 @@ CLAIMED SC-1064, core-2, 30 December 2026. MIDI takes and slots on audio convers
 CLAIMED SC-1065, core-2, 30 December 2026. Record Quantize near take boundaries. Plan 7 source and 37 test lines.
 CLAIMED SC-1066, core-2, 30 December 2026. Portable sample state when copying. Plan 8 source and 19 test lines.
 CLAIMED SC-1067, core-2, 30 December 2026. Expired fades in Warp as Loop. Plan 29 source and 44 test lines.
+- SC-1060 ad6da13d7 frozenPreFxSidechain, Freeze commands 209/209 twice. Planned source/test +3/+88, actual source +0/-3 and tests +101/-0.
+- SC-1061 7189dc6e4 warpFromHereClampsBounds and warpFromHereMovesLateStart, Warp actions 137/137 twice. Planned source/test +75/+40, actual source +54/-1 and tests +72/-0.
+- SC-1062 cbf1b372a uncompensatedOfflineRetap 112/112, uncompensatedExportAndFreezeLatency and groupLatencyParity 55/55 twice. Planned source/test +88/+330, actual source +71/-8 and tests +394/-3.
+- SC-1063 9819179ab countInAndMetronomeUncompensated 374/374, latencyBoundary 194/194 twice. Planned source/test +6/+80, actual source +9/-3 and tests +42/-10.
+- SC-1064 dd605adfa flattenMidiTrackDropsMidiTakes, Freeze commands 222/222, clip edit 668/668, edit plan 794/794 and playback 767/767 twice. Planned source/test +64/+90, actual source +57/-1 and tests +94/-0.
+- SC-1065 OPEN recordQuantizeNeverFlingsToOppositeGridLine conflicts with arrangementMidiRecordTriplets and ADR-0286 d4, patch omitted. Planned source/test +7/+37, actual source +0/-0 and tests +0/-0.
+- SC-1066 14b9a647e devicePresetRoundTrip 33/33 twice. Planned source/test +8/+19, actual source +8/-1 and tests +41/-0.
+- SC-1067 ad78f0232 warpAsLoopClearsExpiredSplitFade, Warp actions 147/147 twice. Planned source/test +29/+44, actual source +29/-5 and tests +44/-0.
+The graph, offline latency subset, transport and Link each passed twice with the thread checker at 9819179ab, 735 checks per round. No suppressions. The group used a real 2,053-frame delay, an internal post-FX sidechain and a 13-frame external return. Compared 6,272 stereo frames including the opening and tail with compensation both off and on. Live Main includes the return. Group files are compared upstream of that return. Whole-group Freeze uses the capture API. The document checks cover a serial-source Freeze, a group Bounce to New Track and a keyed Bounce in Place against compensated exports with live compensation disabled. A concurrent reader observed 256 delay changes in each precision.
+Linux Debug, warnings as errors. GNU full build at ad78f0232. Clang built the focused targets. The full run took 2007.68 s for 397 suites. 395 passed, one optional loudness comparison skipped, and adi_library_tests failed on the worker lowering its own OS priority. The same assertion failed three times alone at lowest background priority here and three times on main 8492db653. Two isolated runs here at ordinary priority passed. No test changes or exclusions for that failure.
+For win: codex/first-to-last at ad78f0232 is ready for the Windows gate, SC-1065 OPEN (ADR-0286 d4). Run the full GUI set. Check a frozen Pre FX key across a device preview and Undo, both Warp actions on split and late loops, Delay Compensation off with count-in and Link, group export and both bounces with a delayed key and return, MIDI takes and Session slots after Flatten and Undo, and a pasted embedded preset waveform with no source file. Native window, MSVC and Apple runs pending.
 
 ## Very large songs · core-3 · 2026-12-30 · results
 
