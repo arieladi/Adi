@@ -5063,10 +5063,24 @@ void TimelineRuler::paintTempos(juce::Graphics &g) const {
 }
 std::int64_t TimelineRuler::tempoPosition(const juce::MouseEvent &e) const {
     const auto &geometry = view.geometry;
-    if (e.getPosition().y >= getHeight() - kTempoRowHeight)
-        if (const auto *tempo = view.reader().tempo())
-            for (const auto &event : tempo->events)
-                if (std::abs(geometry.x(event.posTicks) - e.position.x) <= 3.) return event.posTicks;
+    if (const auto *tempo = view.reader().tempo(); tempo && e.getPosition().y >= getHeight() - kTempoRowHeight) {
+        // Use the same visible ticks and pixel positions as paintTempos. Hit areas can overlap.
+        const auto from = geometry.tick(0.), to = geometry.tick(getWidth());
+        const int click = e.getPosition().x;
+        std::optional<std::int64_t> nearest;
+        int best = 4;
+        for (const auto &event : tempo->events) {
+            if (event.posTicks < from) continue;
+            if (event.posTicks > to) break;
+            const int x = juce::roundToInt(geometry.x(event.posTicks));
+            if (x >= getWidth()) break;
+            if (const int distance = std::abs(x - click); distance < best) {
+                nearest = event.posTicks;
+                best = distance;
+            }
+        }
+        if (nearest) return *nearest;
+    }
     const auto at = geometry.tick(e.position.x);
     return std::max<std::int64_t>(0, view.snaps(e.mods) ? geometry.snap(at, false) : at);
 }
