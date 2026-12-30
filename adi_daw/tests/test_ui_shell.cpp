@@ -58338,12 +58338,28 @@ void deviceOutputGrantPublication() {
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
     check(processor.rendered.enabled == sparseGrant.enabled && processor.rendered.trackStereoPairs == 0,
           "SC-628: a restarted driver keeps track pairs silent until Output Config is published");
-    bridge.setTrackStereoPairs(1u << 6);
-    bridge.setMonoOutputs(0b1100);
+    check(bridge.takeOutputConfigNeeded() && !bridge.takeOutputConfigNeeded(),
+          "SC-861: each fresh grant requests Output Config once");
+    const auto applyOutputs = [&] {
+        bridge.setTrackStereoPairs(1u << 6);
+        bridge.setMonoOutputs(0b1100);
+    };
+    applyOutputs();
     bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
     check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100} &&
               bridge.configuredOutputs() == processor.rendered,
           "SC-628: Output Config can split 3/4 without disabling either physical channel");
+    // Poll the owner after a live driver restart with no device-list notification.
+    bridge.audioDeviceAboutToStart(&driver);
+    check(bridge.configuredOutputs() && bridge.configuredOutputs()->trackStereoPairs == 0 &&
+              bridge.configuredOutputs()->monoOutputs == 0,
+          "SC-628: a restart cannot inherit another device's channel choices");
+    if (bridge.takeOutputConfigNeeded())
+        applyOutputs();
+    (void)bridge.takeDeviceProblem();
+    bridge.audioDeviceIOCallbackWithContext(nullptr, 0, nullptr, 4, 1, {});
+    check(processor.rendered == engine::OutputChannelMap{0b11001100, 1u << 6, 0b1100},
+          "SC-861: after the owner polls a live restart, stereo 7/8 and mono 3 and 4 sound again");
     configure({});
     check(duringPrepare == sparseGrant && bridge.physicalOutputChannels() == engine::OutputChannelMap{0},
           "restarting keeps the previous complete grant until the new grant is ready, including an empty grant");
@@ -58354,6 +58370,7 @@ void deviceOutputGrantPublication() {
           "the complete grant preserves all 64 output bits");
     bridge.audioDeviceStopped();
     check(!bridge.physicalOutputChannels(), "a stopped device has no output grant");
+    check(!bridge.takeOutputConfigNeeded(), "SC-861: stopping cancels a pending output refresh");
 }
 void missingCueOutputStatus(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;

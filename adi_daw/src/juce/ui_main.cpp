@@ -2661,6 +2661,8 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto error = backgroundAudio_.update(manager_, *settings_, foreground, playing);
         if (backgroundAudio_.released && !wasReleased)
             bridge_->acknowledgeDeviceSetup(); // an intentional stop, no device-loss warning
+        if (wasReleased && !backgroundAudio_.released && error.isEmpty())
+            applyInputChannels();
         if (error.isNotEmpty() && root_)
             root_->status.setAudioDeviceProblem("Could not reopen the audio device: " + error);
     }
@@ -6061,6 +6063,10 @@ class AdiApplication final : public juce::JUCEApplication,
     void applyInputChannels() {
         if (!document_)
             return;
+        // Consume the pending restart flag before reading the physical grant and publishing masks
+        // so a concurrent driver restart cannot have its new flag dropped after we finish writing.
+        if (bridge_)
+            (void)bridge_->takeOutputConfigNeeded();
         document_->setExternalAudioInputs(readExternalAudioInputs(manager_, *settings_));
         const auto outputs = bridge_ ? bridge_->physicalOutputChannels() : std::nullopt;
         if (outputs)
@@ -6311,9 +6317,12 @@ class AdiApplication final : public juce::JUCEApplication,
             root_->refreshMidiControls();
             if (root_->status.setPlaybackProblems(document_->session().problems()))
                 root_->arrangement.canvas.repaint();
-            if (bridge_)
+            if (bridge_) {
+                if (bridge_->takeOutputConfigNeeded())
+                    applyInputChannels();
                 if (auto problem = bridge_->takeDeviceProblem(); problem.isNotEmpty())
                     root_->status.setAudioDeviceProblem(std::move(problem));
+            }
             // SC-384: a rate or buffer the engine cannot use, said; cleared when a usable one runs again.
             if (auto format = document_->takeFormatProblem())
                 root_->status.setAudioDeviceProblem(juce::String::fromUTF8(format->c_str()));
