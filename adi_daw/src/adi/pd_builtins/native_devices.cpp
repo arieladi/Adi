@@ -382,6 +382,9 @@ class OneShotNative final : public NativePdDevice {
     }
     bool usesTypedMidi() const noexcept override { return true; }
     void resetTypedMidi() noexcept override { core_.resetVoices(); core_.setMidiChannels({}); }
+    void setTypedMidiMpeZone(bool allowed, int master, std::uint16_t members) noexcept override {
+        core_.setMpeZone(allowed, master, members);
+    }
     // OneShot keeps its own transport for the tempo; the Pd fallback is not used.
     void process(const engine::NodeIo& io, const PdTransport*) noexcept override {
         const auto* buffer = PdSampleBlock::get(1);
@@ -435,6 +438,9 @@ class SamplerNative final : public NativePdDevice {
     }
     bool usesTypedMidi() const noexcept override { return true; }
     void resetTypedMidi() noexcept override { core_.resetVoices(); }
+    void setTypedMidiMpeZone(bool allowed, int master, std::uint16_t members) noexcept override {
+        core_.setMpeZone(allowed, master, members);
+    }
     void process(const engine::NodeIo& io, const PdTransport*) noexcept override {
         std::array<Sampler::SlotSample, Sampler::kSlots> slots{};
         for (std::size_t i = 0; i < slots.size(); ++i) {

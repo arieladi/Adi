@@ -458,17 +458,62 @@ void OneShot::rememberMidiControl(MidiChannels &channels, const engine::Event &e
     if (e.channel >= channels.size() || !std::isfinite(e.value))
         return;
     auto &channel = channels[e.channel];
+    const auto selfMask = static_cast<std::uint16_t>(~(1u << e.channel));
     if (e.type == engine::EventType::Controller) {
-        if (e.paramId == 64)
-            channel.sustain = e.value >= .5;
-        else if (e.paramId == 120 || e.paramId == 123)
+        const auto midiValue = [&] {
+            return static_cast<int>(std::lround(std::clamp(e.value, 0., 1.) * 127.));
+        };
+        if (e.paramId == 101)
+            channel.rpnMsb = static_cast<std::uint8_t>(midiValue());
+        else if (e.paramId == 100)
+            channel.rpnLsb = static_cast<std::uint8_t>(midiValue());
+        else if (e.paramId == 98 || e.paramId == 99)
+            channel.rpnMsb = channel.rpnLsb = 0x7f;
+        else if (e.paramId == 6 && channel.rpnMsb == 0 && channel.rpnLsb == 6 &&
+                 (e.channel == 0 || e.channel == 15)) {
+            const int count = std::min(midiValue(), 15);
+            std::uint16_t mask = 0;
+            for (int i = 1; i <= count; ++i) {
+                const int member = e.channel == 0 ? i : 15 - i;
+                mask = static_cast<std::uint16_t>(mask | (1u << member));
+            }
+            const auto retainMembers = [](MidiChannel &zone, std::uint16_t keep) noexcept {
+                zone.mcmMembers &= keep;
+                zone.sustainMembers &= keep;
+                zone.modMembers &= keep;
+                zone.bendMembers &= keep;
+            };
+            // A zone with no members is explicitly off. Do not fall back to
+            // an old explicit assignment or a stale control tag on shrink.
+            retainMembers(channel, mask);
+            channel.mcmMembers = mask;
+            channel.mcmDefined = true;
+            if (mask != 0) {
+                auto &opposite = channels[e.channel == 0 ? 15 : 0];
+                retainMembers(opposite, static_cast<std::uint16_t>(~(mask | (1u << e.channel))));
+            }
+            return;
+        }
+        const auto tagged = static_cast<std::uint16_t>(e.dim & selfMask);
+        if (e.paramId == 64) {
+            const bool down = e.value >= .5;
+            channel.sustain = down;
+            // An untagged duplicate down is still the same pedal.
+            if (!down || tagged != 0)
+                channel.sustainMembers = down ? tagged : std::uint16_t{0};
+        } else if (e.paramId == 120 || e.paramId == 123) {
             channel.sustain = false;
-        else if (e.paramId == 1)
+            channel.sustainMembers = 0;
+        } else if (e.paramId == 1) {
             channel.modulation = std::clamp(e.value, 0., 1.);
-        else if (e.paramId == controllers::kPitchBend)
+            channel.modMembers = tagged;
+        } else if (e.paramId == controllers::kPitchBend) {
             channel.bend = (std::clamp(e.value, 0., 1.) * 2. - 1.) * engine::MpeZone{}.masterBendSemitones;
+            channel.bendMembers = tagged;
+        }
     } else if (e.type == engine::EventType::NoteExpression && e.noteId == 0 &&
                e.dim == static_cast<std::uint16_t>(ExpressionDim::Pitch)) {
+        channel.bendMembers = static_cast<std::uint16_t>((e.paramId >> 16) & selfMask);
         channel.bend = std::clamp(e.value, -96., 96.);
     }
 }
@@ -498,7 +543,7 @@ void OneShot::event(const engine::Event &e, const Sample *s,
                     v.held = false;
                     continue;
                 }
-                if (midiChannels_[v.channel].sustain)
+                if (channelSustained(v.channel))
                     v.sustained = true;
                 else
                     releaseVoice(v, p);
@@ -510,21 +555,28 @@ void OneShot::event(const engine::Event &e, const Sample *s,
             if (v.active && v.id == e.noteId)
                 v.tuning = std::clamp(e.value, -96., 96.);
     } else {
+        const bool controller = e.type == engine::EventType::Controller && e.channel < 16 && std::isfinite(e.value);
+        const bool allOff = controller && (e.paramId == 120 || e.paramId == 123);
+        const auto members = allOff && mpeAllowed_
+            ? static_cast<std::uint16_t>(effectiveAnyMasterMembers(e.channel) | e.dim)
+            : std::uint16_t{0};
+        const bool resize = controller && e.paramId == 6 && (e.channel == 0 || e.channel == 15) &&
+                            midiChannels_[e.channel].rpnMsb == 0 && midiChannels_[e.channel].rpnLsb == 6;
         rememberMidiControl(midiChannels_, e);
-        if (e.type == engine::EventType::Controller && std::isfinite(e.value)) {
-            if (e.paramId == 64 && e.value < .5) {
-                for (auto &v : voices_)
-                    if (v.active && v.sustained && v.channel == e.channel)
-                        releaseVoice(v, p);
-            } else if (e.paramId == 123) {
-                for (auto &v : voices_)
-                    if (v.active && v.channel == e.channel)
-                        releaseVoice(v, p);
-            } else if (e.paramId == 120) {
-                for (auto &v : voices_)
-                    if (v.active && v.channel == e.channel)
-                        v.active = false;
+        if (allOff) {
+            for (auto &v : voices_) {
+                if (!v.active || (v.channel != e.channel && !(members & (1u << v.channel)))) continue;
+                if (e.paramId == 120)
+                    v.active = false;
+                else
+                    releaseVoice(v, p);
             }
+        } else if (resize || (controller && e.paramId == 64)) {
+            // A new zone can remove members from either master. A key
+            // sustained by another pedal still belongs to that pedal.
+            for (auto &v : voices_)
+                if (v.active && v.sustained && !channelSustained(v.channel))
+                    releaseVoice(v, p);
         }
     }
 }
@@ -631,7 +683,17 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
         for (int c = 0; c < 2; ++c)
             std::fill_n(acc[c], n, 0.);
         if (s)
-            for (auto &v : voices_)
+            for (auto &v : voices_) {
+                if (!v.active) continue;
+                // Master controls are constant up to the next MIDI event.
+                const auto &midi = midiChannels_[v.channel];
+                const int bendMaster = mpeMasterForMask(v.channel, &MidiChannel::bendMembers);
+                const int modMaster = mpeMasterForMask(v.channel, &MidiChannel::modMembers);
+                const double masterBend =
+                    bendMaster >= 0 ? midiChannels_[static_cast<std::size_t>(bendMaster)].bend : 0.;
+                const double masterMod =
+                    modMaster >= 0 ? midiChannels_[static_cast<std::size_t>(modMaster)].modulation : 1.;
+                const double modulation = midi.modulation * masterMod;
                 for (int k = 0; k < n && v.active; ++k) {
                     // DF-E37 (d): a Classic voice with Loop on keeps looping
                     // through its release (Live's manual for Sampler; reading 3
@@ -688,9 +750,9 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             v.random = static_cast<double>(v.rng) / 2147483648. - 1;
                         }
                     }
-                    const auto &midi = midiChannels_[v.channel];
                     const double pitch = (p[Mode] == 2 ? 0 : v.key - rootKey_) + p[Transpose] +
-                                         p[Detune] / 100. + v.tuning + midi.bend + lfo * p[LfoPitch] * midi.modulation;
+                                         p[Detune] / 100. + v.tuning + midi.bend + masterBend +
+                                         lfo * p[LfoPitch] * modulation;
                     // exp2 only when the pitch moves (an LFO, an expression):
                     // the same pitch gives the same increment, bit for bit.
                     if (!(pitch == v.pitchSeen)) {
@@ -699,7 +761,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     }
                     const double increment = v.increment;
                     double amplitude = v.gain * v.env * (1 - velocityAmount + velocityAmount * v.velocity) *
-                                       level * (1 - p[LfoVolume] / 200. * midi.modulation * (1 - lfo));
+                                       level * (1 - p[LfoVolume] / 200. * modulation * (1 - lfo));
                     if (!classic)
                         amplitude *= std::min(1., (v.end - v.position) / increment /
                                                       std::max(1., rate_ * p[FadeOut] * .001));
@@ -708,7 +770,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     // this sample when the LFO moves the cutoff.
                     double g = gFixed, q = qFixed, r = rFixed, d = dFixed;
                     if (p[FilterOn] > 0 && !filterFixed) {
-                        coefficients(lfo, midi.modulation, g, q);
+                        coefficients(lfo, modulation, g, q);
                         r = 1 / q;
                         d = 1 + g * (g + r);
                     }
@@ -727,7 +789,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                             if (p[Slope] > 0)
                                 x = v.filters[c][1].run(x, g, r, d, static_cast<int>(p[FilterType]));
                         }
-                        const double pan = lfo * p[LfoPan] * midi.modulation / 100.;
+                        const double pan = lfo * p[LfoPan] * modulation / 100.;
                         // sqrt(1) is exactly 1: no pan, no square root.
                         acc[c][k] += x * amplitude *
                                      (pan == 0 ? 1. : std::sqrt(std::clamp(1 + (c == 0 ? -pan : pan), 0., 2.)));
@@ -735,6 +797,7 @@ void OneShot::processSample(const engine::NodeIo& io, const Sample* s,
                     v.position += increment;
                     ++v.played;
                 }
+            }
         if (io.out)
             for (int c = 0; c < io.channels; ++c)
                 if (io.out[c])

@@ -3,6 +3,7 @@
 #include "adi/sampler_declarations.hpp"
 #include "adi/dsp/sampler.hpp"
 #include "adi/pd_builtins/oneshot_midi.hpp"
+#include "adi/engine/mpe_input.hpp"
 #include "adi/engine/snapshot.hpp"
 #include "adi/pd_builtins/native_devices.hpp"
 #include "juce/builtin_samples.hpp"
@@ -2079,6 +2080,406 @@ double samplerPeak(const std::vector<std::int32_t>& slots,bool reload,double vol
     return peak;
 }
 #endif
+#if ADI_WITH_PD
+void instrumentMpeMasterControls(DeviceInstance& source,const std::filesystem::path& sampleFile) {
+    const auto param=[](int index){return std::to_string(index+1);};
+    const auto configureShot=[&](DeviceInstance& inst) {
+        inst.prepare(48000,64);
+        return inst.loadState("sample:1",source.saveState("sample:1")) &&
+               inst.setParam(param(OneShot::Attack),ParamValue::withReal(0,0)) &&
+               inst.setParam(param(OneShot::Release),ParamValue::withReal(0,1)) &&
+               inst.setParam(param(OneShot::Volume),ParamValue::withReal(0,0));
+    };
+    std::array<std::array<float,64>,2> output{};
+    float* out[]{output[0].data(),output[1].data()};
+    NodeIo io;io.out=out;io.channels=2;io.frames=64;
+    const auto peak=[&](std::size_t from,std::size_t to) {
+        double result=0;
+        for(std::size_t i=from;i<to;++i)result=std::max(result,std::abs(static_cast<double>(output[0][i])));
+        return result;
+    };
+    // 1. Plain multi-channel MIDI under default Auto route: ch 0 CC64 must NOT bleed onto ch 1.
+    {
+        auto plain=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*plain),"configure OneShot for plain multi-channel isolation");
+        const std::array<Event,3> ev{{{
+            0,EventType::NoteOn,1,60,31,0,1},
+            {4,EventType::Controller,0,0,0,64,1},
+            {8,EventType::NoteOff,1,60,31,0,0}}};
+        io.events={ev.data(),static_cast<std::int32_t>(ev.size())};
+        plain->process(io);
+        check(peak(57,64)==0,"default Auto route keeps plain ch 0 CC64 isolated from ch 1");
+    }
+    // 2. Live MPE Lower Zone and Upper Zone via MpeParser under default Auto route.
+    for(const bool upper:{false,true}) {
+        auto inst=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*inst),upper?"configure OneShot for MPE Upper Zone":"configure OneShot for MPE Lower Zone");
+        MpeParser parser;
+        parser.setZone(upper?MpeZone::upper(7):MpeZone::lower());
+        std::vector<Event> parsed;
+        const auto sink=[](void* ctx,const Event& e) noexcept {
+            auto ev=e;
+            if(ev.type!=EventType::Controller && ev.channel>0)--ev.channel;
+            static_cast<std::vector<Event>*>(ctx)->push_back(ev);
+            return true;
+        };
+        const std::uint8_t memberCh=upper?14:1; // 0-based ch 14 (MIDI 15) vs ch 1 (MIDI 2)
+        const std::uint8_t masterCh=upper?15:0; // 0-based ch 15 (MIDI 16) vs ch 0 (MIDI 1)
+        const std::uint8_t onMsg[3]{static_cast<std::uint8_t>(0x90|memberCh),60,127};
+        const std::uint8_t pedDown[3]{static_cast<std::uint8_t>(0xb0|masterCh),64,127};
+        const std::uint8_t offMsg[3]{static_cast<std::uint8_t>(0x80|memberCh),60,0};
+        parser.setFrame(0);parser.feed(onMsg,3,sink,&parsed);
+        parser.setFrame(4);parser.feed(pedDown,3,sink,&parsed);
+        parser.setFrame(8);parser.feed(offMsg,3,sink,&parsed);
+        io.events={parsed.data(),static_cast<std::int32_t>(parsed.size())};
+        inst->process(io);
+        io.events={};
+        inst->process(io);
+        check(peak(0,64)>.05,upper?"MPE Upper Zone master ch 15 CC64 sustains member ch 14"
+                                  :"MPE Lower Zone master ch 0 CC64 sustains member ch 1");
+        // Untagged flush (as LiveMidiInput::release emits on disarm) still releases sustained voices.
+        const Event flushUp{0,EventType::Controller,masterCh,0,0,64,0};
+        io.events={&flushUp,1};
+        inst->process(io);
+        check(peak(57,64)==0,upper?"releasing Upper Zone master CC64 releases member ch 14"
+                                  :"releasing Lower Zone master CC64 releases member ch 1");
+    }
+    // 3. Explicit MpeMidi + Upper Zone on untagged events.
+    {
+        auto explicitUpper=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*explicitUpper) &&
+                  explicitUpper->setExpressionRoute(RouteChoice::MpeMidi) &&
+                  explicitUpper->setMpeOutputZone(MpeOutputZone{true,7}),
+              "configure explicit Upper Zone on OneShot");
+        const std::array<Event,3> ev{{{
+            0,EventType::NoteOn,14,60,41,0,1},
+            {4,EventType::Controller,15,0,0,64,1},
+            {8,EventType::NoteOff,14,60,41,0,0}}};
+        io.events={ev.data(),static_cast<std::int32_t>(ev.size())};
+        explicitUpper->process(io);
+        io.events={};
+        explicitUpper->process(io);
+        check(peak(0,64)>.05,"explicit Upper Zone sustains untagged member ch 14 from ch 15 CC64");
+    }
+    const auto parseMidi=[](MpeParser& parser,std::int32_t frame,const std::uint8_t* bytes,std::int32_t n,
+                            std::vector<Event>& parsedEvents) {
+        const auto sink=[](void* ctx,const Event& e) noexcept {
+            auto ev=e;
+            if(ev.type!=EventType::Controller && ev.channel>0)--ev.channel;
+            static_cast<std::vector<Event>*>(ctx)->push_back(ev);
+            return true;
+        };
+        parser.setFrame(frame);
+        parser.feed(bytes,n,sink,&parsedEvents);
+    };
+    // 4. Mixed tagged CC64 + untagged ch 0 CC1 must NOT break subsequent untagged disarm CC64=0 release.
+    {
+        auto inst=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*inst),"configure OneShot for mixed tagged/untagged ch 0 sustain release");
+        MpeParser parser;
+        parser.setZone(MpeZone::lower());
+        std::vector<Event> parsed;
+        const std::uint8_t onMsg[3]{0x91,60,127},pedDown[3]{0xb0,64,127},offMsg[3]{0x81,60,0};
+        parseMidi(parser,0,onMsg,3,parsed);
+        parseMidi(parser,4,pedDown,3,parsed);
+        parseMidi(parser,8,offMsg,3,parsed);
+        io.events={parsed.data(),static_cast<std::int32_t>(parsed.size())};
+        inst->process(io);
+        const Event untaggedMod{0,EventType::Controller,0,0,0,1,0.25};
+        io.events={&untaggedMod,1};
+        inst->process(io);
+        check(peak(0,64)>.05,"untagged ch 0 CC1 keeps MPE-sustained member ch 1 sounding");
+        const Event disarmUp{0,EventType::Controller,0,0,0,64,0};
+        io.events={&disarmUp,1};
+        inst->process(io);
+        check(peak(57,64)==0,"untagged disarm CC64=0 still releases member ch 1 after untagged ch 0 CC1");
+    }
+    // SC-1007: a second, untagged pedal down must not orphan the held members.
+    // Releasing the key precedes both the duplicate down and the disarm flush.
+    for (const bool upper : {false,true}) {
+        auto inst = load("org.adidaw.builtin.oneshot");
+        check(configureShot(*inst),"configure sustained MPE duplicate pedal");
+        const std::uint8_t master = upper ? 15 : 0;
+        const std::uint8_t member = upper ? 14 : 1;
+        const auto mask = static_cast<std::uint16_t>(1u << member);
+        const std::array<Event,3> start{{
+            {0,EventType::NoteOn,member,60,71,0,1},
+            {4,EventType::Controller,master,mask,0,64,1},
+            {8,EventType::NoteOff,member,60,71,0,0}}};
+        io.events={start.data(),3}; inst->process(io);
+        check(peak(57,64)>.01,"SC-1007 tagged master pedal holds the released key");
+        const Event repeat{0,EventType::Controller,master,0,0,64,1};
+        io.events={&repeat,1}; inst->process(io);
+        check(peak(57,64)>.01,"SC-1007 ordinary duplicate pedal down does not lift the tagged pedal");
+        const Event flush{0,EventType::Controller,master,0,0,64,0};
+        io.events={&flush,1}; inst->process(io);
+        check(peak(57,64)==0,"SC-1007 disarm releases sustained notes after a duplicate untagged pedal down");
+    }
+    // A narrower MCM keeps the pedal on the retained members only.
+    for (const int count : {0,1,2}) {
+        for (const bool tagged : {false,true}) {
+            auto inst = load("org.adidaw.builtin.oneshot");
+            check(configureShot(*inst),"configure MCM pedal resize");
+            const auto members = static_cast<std::uint16_t>(tagged ? 14 : 0);
+            const std::array<Event,6> start{{
+                {0,EventType::Controller,0,0,0,101,0.0},
+                {0,EventType::Controller,0,0,0,100,6.0/127.0},
+                {0,EventType::Controller,0,0,0,6,3.0/127.0},
+                {0,EventType::NoteOn,2,60,72,0,1},
+                {4,EventType::Controller,0,members,0,64,1},
+                {8,EventType::NoteOff,2,60,72,0,0}}};
+            io.events={start.data(),6}; inst->process(io);
+            check(peak(57,64)>.01,"SC-1007 MCM sustained the second member before resize");
+            const Event resize{0,EventType::Controller,0,0,0,6,static_cast<double>(count)/127.0};
+            io.events={&resize,1}; inst->process(io);
+            check(count==2 ? peak(57,64)>.01 : peak(57,64)==0,
+                  "SC-1007 removed members release when a zone shrinks or switches off, retained members keep playing");
+            const Event flush{0,EventType::Controller,0,0,0,64,0};
+            io.events={&flush,1}; inst->process(io);
+            check(peak(57,64)==0,"SC-1007 disarm after resizing leaves no sustained member");
+        }
+    }
+    // A received Upper Zone takes its members out of the explicit Lower Zone.
+    {
+        auto inst = load("org.adidaw.builtin.oneshot");
+        check(configureShot(*inst) && inst->setExpressionRoute(RouteChoice::MpeMidi),
+              "configure the explicit default Lower Zone");
+        const std::array<Event,6> upper{{
+            {0,EventType::Controller,15,0,0,101,0.},
+            {0,EventType::Controller,15,0,0,100,6./127.},
+            {0,EventType::Controller,15,0,0,6,7./127.},
+            {0,EventType::NoteOn,14,60,73,0,1},
+            {4,EventType::Controller,15,0,0,64,1},
+            {8,EventType::NoteOff,14,60,73,0,0}}};
+        io.events={upper.data(),6}; inst->process(io);
+        check(peak(57,64)>.01,"Upper Zone master takes precedence on reassigned member 14");
+        const Event disable{0,EventType::Controller,15,0,0,6,0};
+        io.events={&disable,1}; inst->process(io);
+        check(peak(57,64)==0,"disabling Upper Zone releases its held member");
+    }
+    // A member still holding its own pedal stays sounding after the master is disabled.
+    {
+        auto inst = load("org.adidaw.builtin.oneshot");
+        check(configureShot(*inst),"configure independent member sustain");
+        const std::array<Event,8> events{{
+            {0,EventType::Controller,0,0,0,101,0.},
+            {0,EventType::Controller,0,0,0,100,6./127.},
+            {0,EventType::Controller,0,0,0,6,2./127.},
+            {0,EventType::NoteOn,2,60,74,0,1},
+            {4,EventType::Controller,0,0,0,64,1},
+            {6,EventType::Controller,2,0,0,64,1},
+            {8,EventType::NoteOff,2,60,74,0,0},
+            {10,EventType::Controller,0,0,0,6,0}}};
+        io.events={events.data(),8}; inst->process(io);
+        check(peak(57,64)>.01,"zone removal respects a separate member pedal");
+        const Event up{0,EventType::Controller,2,0,0,64,0};
+        io.events={&up,1}; inst->process(io);
+        check(peak(57,64)==0,"the last pedal releases its note");
+    }
+    // 5. Master Pitch Bend, Master CC1 (Mod Wheel), and Master CC123/CC120 (plus plain ch 0 isolation).
+    {
+        const auto countCrossings=[&](DeviceInstance& inst,const std::vector<Event>& first) {
+            io.events={first.data(),static_cast<std::int32_t>(first.size())};
+            inst.process(io);
+            io.events={};
+            int crossings=0;
+            float prev=0.f;
+            for(int b=0;b<20;++b) {
+                inst.process(io);
+                for(std::size_t i=0;i<64;++i) {
+                    const float cur=output[0][i];
+                    if((prev<=0.f && cur>0.f) || (prev>=0.f && cur<0.f))++crossings;
+                    prev=cur;
+                }
+            }
+            return crossings;
+        };
+        auto plainBend=load("org.adidaw.builtin.oneshot");
+        auto mpeBend=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*plainBend) && configureShot(*mpeBend),"configure OneShot for master Pitch Bend");
+        const std::vector<Event> plainEv{
+            {0,EventType::NoteOn,1,60,51,0,1},
+            {0,EventType::NoteExpression,0,static_cast<std::uint16_t>(ExpressionDim::Pitch),0,0,12.0}};
+        MpeParser parser;
+        parser.setZone(MpeZone::lower());
+        std::vector<Event> mpeEv;
+        const std::uint8_t onMsg[3]{0x91,60,127},bendUp[3]{0xe0,0x7f,0x7f};
+        parseMidi(parser,0,onMsg,3,mpeEv);
+        parseMidi(parser,0,bendUp,3,mpeEv);
+        const int plainCount=countCrossings(*plainBend,plainEv);
+        const int mpeCount=countCrossings(*mpeBend,mpeEv);
+        check(plainCount>=50 && plainCount<=56 && mpeCount>=plainCount+4,
+              "MPE master Pitch Bend shifts member ch 1 while plain ch 0 bend stays isolated");
+
+        // Master CC1 (Mod Wheel) with LfoShape=4 (Saw_up starts at -1 -> amplitude scales by 1 - modulation).
+        const auto configureMod=[&](DeviceInstance& inst) {
+            return configureShot(inst) &&
+                   inst.setParam(param(OneShot::LfoOn),ParamValue::withReal(0,1)) &&
+                   inst.setParam(param(OneShot::LfoShape),ParamValue::withReal(0,4)) &&
+                   inst.setParam(param(OneShot::LfoRate),ParamValue::withReal(0,0.01)) &&
+                   inst.setParam(param(OneShot::LfoVolume),ParamValue::withReal(0,100));
+        };
+        auto plainMod=load("org.adidaw.builtin.oneshot");
+        auto mpeMod=load("org.adidaw.builtin.oneshot");
+        check(configureMod(*plainMod) && configureMod(*mpeMod),"configure OneShot for master CC1 modulation");
+        const std::array<Event,2> plainModEv{{{0,EventType::Controller,0,0,0,1,0.0},
+                                              {0,EventType::NoteOn,1,60,52,0,1}}};
+        io.events={plainModEv.data(),static_cast<std::int32_t>(plainModEv.size())};
+        plainMod->process(io);
+        const double plainModPeak=peak(0,64);
+        MpeParser modParser;
+        modParser.setZone(MpeZone::lower());
+        std::vector<Event> mpeModEv;
+        const std::uint8_t modZero[3]{0xb0,1,0};
+        parseMidi(modParser,0,modZero,3,mpeModEv);
+        parseMidi(modParser,0,onMsg,3,mpeModEv);
+        io.events={mpeModEv.data(),static_cast<std::int32_t>(mpeModEv.size())};
+        mpeMod->process(io);
+        const double mpeModPeak=peak(0,64);
+        check(plainModPeak<.01 && mpeModPeak>.4,
+              "MPE master CC1 scales member ch 1 LFO depth while plain ch 0 CC1 stays isolated");
+
+        // Master CC123 (All Notes Off) and CC120 (All Sound Off).
+        for(const std::uint32_t cc:{123u,120u}) {
+            auto plainPanic=load("org.adidaw.builtin.oneshot");
+            auto mpePanic=load("org.adidaw.builtin.oneshot");
+            check(configureShot(*plainPanic) && configureShot(*mpePanic),"configure OneShot for master panic CC");
+            const Event plainOn{0,EventType::NoteOn,1,60,53,0,1};
+            io.events={&plainOn,1};plainPanic->process(io);
+            const Event plainCc{0,EventType::Controller,0,0,0,cc,0};
+            io.events={&plainCc,1};plainPanic->process(io);
+            const double plainAfter=peak(57,64);
+
+            MpeParser panicParser;
+            panicParser.setZone(MpeZone::lower());
+            std::vector<Event> startEv,ccEv;
+            parseMidi(panicParser,0,onMsg,3,startEv);
+            io.events={startEv.data(),static_cast<std::int32_t>(startEv.size())};
+            mpePanic->process(io);
+            const std::uint8_t ccMsg[3]{0xb0,static_cast<std::uint8_t>(cc),0};
+            parseMidi(panicParser,0,ccMsg,3,ccEv);
+            io.events={ccEv.data(),static_cast<std::int32_t>(ccEv.size())};
+            mpePanic->process(io);
+            const double mpeAfter=cc==120u?peak(0,64):peak(57,64);
+            check(plainAfter>.05 && mpeAfter==0,
+                  cc==120u?"MPE master CC120 silences member ch 1 immediately while plain ch 0 stays isolated"
+                          :"MPE master CC123 fades member ch 1 while plain ch 0 stays isolated");
+        }
+    }
+    // 6. Dual Zone via MPE MCM (RPN 0,6): Lower (ch 0 -> ch 1..7) and Upper (ch 15 -> ch 8..14).
+    {
+        auto dual=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*dual),"configure OneShot for Dual Zone MCM");
+        const std::array<Event,6> mcm{{{
+            0,EventType::Controller,0,0,0,101,0.0},
+            {0,EventType::Controller,0,0,0,100,6.0/127.0},
+            {0,EventType::Controller,0,0,0,6,7.0/127.0},
+            {0,EventType::Controller,15,0,0,101,0.0},
+            {0,EventType::Controller,15,0,0,100,6.0/127.0},
+            {0,EventType::Controller,15,0,0,6,7.0/127.0}}};
+        io.events={mcm.data(),static_cast<std::int32_t>(mcm.size())};
+        dual->process(io);
+        // Lower master ch 0 sustains ch 1, NOT Upper member ch 14.
+        const std::array<Event,3> lowerCross{{{0,EventType::NoteOn,14,60,61,0,1},
+                                              {4,EventType::Controller,0,0,0,64,1},
+                                              {8,EventType::NoteOff,14,60,61,0,0}}};
+        io.events={lowerCross.data(),static_cast<std::int32_t>(lowerCross.size())};
+        dual->process(io);
+        check(peak(57,64)==0,"Dual Zone MCM: Lower master ch 0 does not sustain Upper member ch 14");
+        const std::array<Event,2> lowerHit{{{0,EventType::NoteOn,1,60,62,0,1},
+                                            {8,EventType::NoteOff,1,60,62,0,0}}};
+        io.events={lowerHit.data(),static_cast<std::int32_t>(lowerHit.size())};
+        dual->process(io);
+        io.events={};dual->process(io);
+        check(peak(0,64)>.05,"Dual Zone MCM: Lower master ch 0 sustains Lower member ch 1");
+        const Event lowerUp{0,EventType::Controller,0,0,0,64,0};
+        io.events={&lowerUp,1};dual->process(io);
+        check(peak(57,64)==0,"Dual Zone MCM: releasing Lower master ch 0 releases member ch 1");
+        // Upper master ch 15 sustains ch 14, NOT Lower member ch 1.
+        const std::array<Event,3> upperCross{{{0,EventType::NoteOn,1,60,63,0,1},
+                                              {4,EventType::Controller,15,0,0,64,1},
+                                              {8,EventType::NoteOff,1,60,63,0,0}}};
+        io.events={upperCross.data(),static_cast<std::int32_t>(upperCross.size())};
+        dual->process(io);
+        check(peak(57,64)==0,"Dual Zone MCM: Upper master ch 15 does not sustain Lower member ch 1");
+        const std::array<Event,2> upperHit{{{0,EventType::NoteOn,14,60,64,0,1},
+                                            {8,EventType::NoteOff,14,60,64,0,0}}};
+        io.events={upperHit.data(),static_cast<std::int32_t>(upperHit.size())};
+        dual->process(io);
+        io.events={};dual->process(io);
+        check(peak(0,64)>.05,"Dual Zone MCM: Upper master ch 15 sustains Upper member ch 14");
+    }
+    // 7. Plain route blocks tagged MPE master controls; mpeOutputZone() round-trips on typed-MIDI built-ins only.
+    {
+        auto blocked=load("org.adidaw.builtin.oneshot");
+        check(configureShot(*blocked) && blocked->setExpressionRoute(RouteChoice::Plain),
+              "configure OneShot on Plain route");
+        MpeParser parser;
+        parser.setZone(MpeZone::lower());
+        std::vector<Event> parsed;
+        const std::uint8_t onMsg[3]{0x91,60,127},pedDown[3]{0xb0,64,127},offMsg[3]{0x81,60,0};
+        parseMidi(parser,0,onMsg,3,parsed);
+        parseMidi(parser,4,pedDown,3,parsed);
+        parseMidi(parser,8,offMsg,3,parsed);
+        io.events={parsed.data(),static_cast<std::int32_t>(parsed.size())};
+        blocked->process(io);
+        check(peak(57,64)==0,"Plain route blocks tagged MPE master CC64 from sustaining member ch 1");
+        check(blocked->mpeOutputZone()==MpeOutputZone{} &&
+                  blocked->setMpeOutputZone(MpeOutputZone{true,7}) &&
+                  blocked->mpeOutputZone()==MpeOutputZone{true,7} &&
+                  blocked->setMpeOutputZone(MpeOutputZone{}) &&
+                  blocked->mpeOutputZone()==MpeOutputZone{},
+              "OneShot mpeOutputZone() round-trips default and custom zones");
+        auto delay=load("org.adidaw.builtin.delay");
+        check(!delay->mpeOutputZone().has_value() && !delay->setMpeOutputZone(MpeOutputZone{true,7}),
+              "non-typed-MIDI built-ins return nullopt from mpeOutputZone()");
+    }
+    // 8. Sampler: plain ch 0/1 isolation, live MPE master CC64 + untagged CC1 + disarm flush, and mpeOutputZone().
+    {
+        const auto sampleBytes=Payload::to_cbor(device::captureBuiltinSample(
+            device::samplerUid,1,sampleFile,sampleFile,48000));
+        const auto configureSampler=[&](DeviceInstance& inst) {
+            inst.prepare(48000,64);
+            return inst.loadState("sample:1",sampleBytes) &&
+                   inst.setParam("1",ParamValue::withReal(0,0)) &&
+                   inst.setParam("3",ParamValue::withReal(0,0.1)) &&
+                   inst.setParam("6",ParamValue::withReal(0,1));
+        };
+        auto plainSmp=load("org.adidaw.builtin.sampler");
+        check(configureSampler(*plainSmp),"configure Sampler for plain multi-channel isolation");
+        const std::array<Event,3> plainEv{{{0,EventType::NoteOn,1,60,71,0,1},
+                                           {4,EventType::Controller,0,0,0,64,1},
+                                           {8,EventType::NoteOff,1,60,71,0,0}}};
+        io.events={plainEv.data(),static_cast<std::int32_t>(plainEv.size())};
+        plainSmp->process(io);
+        check(peak(57,64)==0,"Sampler under Auto keeps plain ch 0 CC64 isolated from ch 1");
+
+        auto mpeSmp=load("org.adidaw.builtin.sampler");
+        check(configureSampler(*mpeSmp) && mpeSmp->mpeOutputZone()==MpeOutputZone{} &&
+                  mpeSmp->setMpeOutputZone(MpeOutputZone{true,7}) &&
+                  mpeSmp->mpeOutputZone()==MpeOutputZone{true,7} &&
+                  mpeSmp->setMpeOutputZone(MpeOutputZone{}),
+              "Sampler loads sample slot 1 and round-trips mpeOutputZone()");
+        MpeParser parser;
+        parser.setZone(MpeZone::lower());
+        std::vector<Event> parsed;
+        const std::uint8_t onMsg[3]{0x91,60,127},pedDown[3]{0xb0,64,127},offMsg[3]{0x81,60,0};
+        parseMidi(parser,0,onMsg,3,parsed);
+        parseMidi(parser,4,pedDown,3,parsed);
+        parseMidi(parser,8,offMsg,3,parsed);
+        io.events={parsed.data(),static_cast<std::int32_t>(parsed.size())};
+        mpeSmp->process(io);
+        const Event untaggedMod{0,EventType::Controller,0,0,0,1,0.25};
+        io.events={&untaggedMod,1};
+        mpeSmp->process(io);
+        check(peak(0,64)>.05,"Sampler MPE Lower Zone master ch 0 CC64 sustains member ch 1 across untagged CC1");
+        const Event disarmUp{0,EventType::Controller,0,0,0,64,0};
+        io.events={&disarmUp,1};
+        mpeSmp->process(io);
+        check(peak(57,64)==0,"Sampler releases MPE-sustained member ch 1 on untagged disarm CC64=0");
+    }
+}
+#endif
 void samplerSession() {
 #if ADI_WITH_PD
     const auto* info=findBuiltin(device::samplerUid);
@@ -2246,7 +2647,10 @@ void instrumentSession() {
     const bool loaded=session.load(store,withBuiltinDevices(),{2,48000,64});
     if(!session.error().empty())std::printf("session: %s\n",session.error().c_str());
     check(loaded,"the project with OneShot loads in an ordinary Session");
-    if(auto* live=session.instanceFor(inserted.deviceId))instrumentSustainWithAutomation(*live);
+    if(auto* live=session.instanceFor(inserted.deviceId)) {
+        instrumentSustainWithAutomation(*live);
+        instrumentMpeMasterControls(*live,file);
+    }
     session.transport().play();
     std::array<std::array<float,64>,2> output{};float* out[]={output[0].data(),output[1].data()};
     double peak=0;int firstSound=-1;

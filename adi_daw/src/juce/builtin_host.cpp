@@ -648,7 +648,8 @@ public:
                 engine::Graph::deriveEventCapacity(rate,frames,32),512)));
         for(auto& [slot,sample]:preparedSamples)(void)samples_.publish(slot,std::move(sample));
         applyParameters(true);publishLatency();
-        router_.configure(desiredRoute(),engine::ExpressionCaps{},15);router_.reset();
+        router_.configure(expressionRouteFor(routeChoice_.load(std::memory_order_acquire)),engine::ExpressionCaps{},15);
+        router_.reset();
         bypassResetPending_.store(false,std::memory_order_relaxed);
         rate_=rate;frames_=frames;prepared_=true;
     }
@@ -676,9 +677,22 @@ public:
         engine::MpeOutList messages(midi_.data(),static_cast<std::int32_t>(midi_.size()));
         engine::EventList notes(typedMidi_.data(),static_cast<std::int32_t>(typedMidi_.size()));
         const bool typed=native_->usesTypedMidi();
-        const auto desired=desiredRoute();
+        const auto choice=routeChoice_.load(std::memory_order_acquire);
+        const auto desired=expressionRouteFor(choice);
         if(typed) {
             bypassResetPending_.store(true,std::memory_order_relaxed);
+            const auto packed=mpeZonePacked_.load(std::memory_order_acquire);
+            if(choice==engine::RouteChoice::Plain) {
+                native_->setTypedMidiMpeZone(false,-1,0);
+            } else if(choice==engine::RouteChoice::MpeMidi || packed!=0) {
+                const auto zone=packed!=0?engine::MpeOutputZone::fromPacked(packed):engine::MpeOutputZone{};
+                std::uint16_t mask=0;
+                for(int idx=0;idx<static_cast<int>(zone.memberCount);++idx)
+                    mask=static_cast<std::uint16_t>(mask|(1u<<zone.memberChannel(idx)));
+                native_->setTypedMidiMpeZone(true,zone.masterChannel(),mask);
+            } else {
+                native_->setTypedMidiMpeZone(true,-1,0);
+            }
             for(const auto& event:io.events) {
                 const bool perNoteExpression=event.type==engine::EventType::NoteExpression && event.noteId!=0;
                 if(engine::isNoteStream(event.type) && !(desired==engine::ExpressionRoute::Plain && perNoteExpression))
@@ -748,7 +762,18 @@ public:
     std::uint64_t latencyEpoch()const noexcept override{return epoch_.load(std::memory_order_relaxed);}
     bool setExpressionRoute(engine::RouteChoice choice)override {
         if(choice==engine::RouteChoice::NoteExpression)return false;
-        route_.store(choice==engine::RouteChoice::Plain?engine::ExpressionRoute::Plain:engine::ExpressionRoute::MpeMidi,std::memory_order_release);return true;
+        routeChoice_.store(choice,std::memory_order_release);
+        return true;
+    }
+    std::optional<engine::MpeOutputZone> mpeOutputZone()const noexcept override {
+        if(!native_->usesTypedMidi())return std::nullopt;
+        const auto packed=mpeZonePacked_.load(std::memory_order_acquire);
+        return packed!=0?engine::MpeOutputZone::fromPacked(packed):engine::MpeOutputZone{};
+    }
+    bool setMpeOutputZone(engine::MpeOutputZone zone)noexcept override {
+        if(!native_->usesTypedMidi() || !zone.valid())return false;
+        mpeZonePacked_.store(zone==engine::MpeOutputZone{}?std::uint8_t{0}:zone.packed(),std::memory_order_release);
+        return true;
     }
     void pumpMainThread()override{(void)samples_.collect();}
     std::vector<std::string> stateRoles()const override {
@@ -952,7 +977,9 @@ private:
         const auto latency=native_->latencySamples();
         if(latency_.exchange(latency,std::memory_order_relaxed)!=latency)epoch_.fetch_add(1,std::memory_order_relaxed);
     }
-    engine::ExpressionRoute desiredRoute()const noexcept{return route_.load(std::memory_order_acquire);}
+    static engine::ExpressionRoute expressionRouteFor(engine::RouteChoice choice) noexcept {
+        return choice==engine::RouteChoice::Plain ? engine::ExpressionRoute::Plain : engine::ExpressionRoute::MpeMidi;
+    }
     bool legacyUtility_ = false;
     bool legacyAutoFilter_ = false;
     const BuiltinInfo& info_;DeviceIdentity identity_;PdDeclarations declarations_;
@@ -973,7 +1000,8 @@ private:
     ReactivationGate gate_;bool prepared_=false;double rate_=0;std::int32_t frames_=0;
     std::atomic<bool> bypassResetPending_{false};
     std::atomic<std::int32_t> latency_{0};std::atomic<std::uint64_t> epoch_{0};
-    std::atomic<engine::ExpressionRoute> route_{engine::ExpressionRoute::MpeMidi};
+    std::atomic<engine::RouteChoice> routeChoice_{engine::RouteChoice::Auto};
+    std::atomic<std::uint8_t> mpeZonePacked_{0};
     engine::MpeRouter router_;std::vector<engine::MpeOut> midi_;
     std::vector<engine::Event> typedMidi_;
     PdSampleSlots samples_;PdSampleBlock sampleBlock_;Payload extra_=Payload::object();

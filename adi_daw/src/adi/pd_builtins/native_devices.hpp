@@ -51,6 +51,7 @@ class NativePdDevice {
     // of crossing the Pd MIDI 1 wire and reconstructing note identities.
     [[nodiscard]] virtual bool usesTypedMidi() const noexcept { return false; }
     virtual void resetTypedMidi() noexcept {}
+    virtual void setTypedMidiMpeZone(bool, int, std::uint16_t) noexcept {}
     virtual void tempo(double) noexcept {}
     virtual void midi(const engine::MpeOut&) noexcept {}
 };

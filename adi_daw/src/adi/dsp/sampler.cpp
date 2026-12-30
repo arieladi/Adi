@@ -228,6 +228,7 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
                         const OneShot::PreparedSample *sample, std::uint64_t generation,
                         bool slot) noexcept {
     engine.setMidiChannels(midiChannels_);
+    engine.setMpeZone(mpeAllowed_, explicitMpeMaster_, explicitMpeMembers_);
     // This block's values, by index: no string lookup per layer (DEV-21).
     for (std::size_t i = 0; i + 1 < params_.size(); ++i) {
         engine.setParamAt(static_cast<int>(destinations_[i]), initial[i]);
