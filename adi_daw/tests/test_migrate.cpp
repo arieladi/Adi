@@ -2207,7 +2207,7 @@ void testRoutingMigration() {
     check(project->upgradedFromMinor() == 30 && !backup.empty() && fs::is_regular_file(backup) &&
               fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
               backup.filename().string().rfind("Before upgrade from 1.30-", 0) == 0,
-          "the upgrade is reported and its copy sits in the song's own folder");
+          "the upgrade is reported and its copy sits in the song's own folder" + refusalOf(project));
     if (!backup.empty() && fs::is_regular_file(backup)) {
         // SQLite's backup writes the change counter (24-27), the schema cookie
         // (40-43), the version-valid-for number (92-95) and the writer's
@@ -2507,7 +2507,7 @@ void testRoutingMarkerKeepsOlderUndo() {
     StoreError error{};
     auto project = Store::open(file, error);
     check(project && error == StoreError::Ok && project->upgradedFromMinor() == 30 && !project->readOnly(),
-          "the 1.30 song with the delete in its history is upgraded");
+          "the 1.30 song with the delete in its history is upgraded" + refusalOf(project));
     if (!project) return;
     auto& db = project->db();
     check(extensionIds(db) == "-1031:org.adidaw.track-routing 0:org.adidaw.clip-warp ",
@@ -2550,7 +2550,7 @@ void testRoutingMarkerKeepsOlderRedo() {
     StoreError error{};
     auto project = Store::open(file, error);
     check(project && error == StoreError::Ok && project->upgradedFromMinor() == 30 && !project->readOnly(),
-          "the 1.30 song with both edits in its history is upgraded");
+          "the 1.30 song with both edits in its history is upgraded" + refusalOf(project));
     if (!project) return;
     auto& db = project->db();
     History history(*project);
@@ -2598,7 +2598,7 @@ void testRoutingMarkerBesideForeignRows() {
         StoreError error{};
         auto project = Store::open(file, error);
         check(project && error == StoreError::Ok && project->upgradedFromMinor() == 30 && !project->readOnly(),
-              "the song is upgraded, not refused");
+              "the song is upgraded, not refused" + refusalOf(project));
         if (!project) return;
         auto& db = project->db();
         const auto wanted = takenId
