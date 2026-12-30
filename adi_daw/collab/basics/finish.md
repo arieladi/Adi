@@ -3308,3 +3308,10 @@ Used the actual render and recording entry points and the device controls in pla
 At f1aeb42be all 451 focused checks passed. Full Windows run with warnings as errors passed six validators, four UI, four export and four plug-in suites. Core had 393 passes, one optional loudness skip and one timeout in adi_library_tests at 120.19 s. Three consecutive isolated runs on the same head passed in 4.51, 1.99 and 2.22 s. All 27 GUI workflow targets passed, including six run separately. The initial full run remains recorded as failed.
 
 For win: codex/midi-tool-preview at f1aeb42be is ready against #1021 (8492db653).
+
+
+## Mixed take recovery review · Codex Pro recorder · 30 December 2026
+SC-58 and SC-679 · liveHistoryConsumption, wrapAndIsolation, refusedRecordingKeepsMidi, mixedPunchKeepsMidi and recordMidiWhenAudioFallsBeforeSongStart · planned +120 / -20, final +143 / -24 for both repairs. Includes a small rolling buffer and a first callback without physical audio. Tests alone on 5e1627a22 failed two MIDI and three document checks. Both refused recordings still had playable notes after the MIDI write failure.
+Capture MIDI and the availability hint now use the same event rule. The callback publishes the last usable serial. The punch and missing input paths keep both reasons and offer capture when it can help. A release or per-note pitch alone stays readable without a recovery promise.
+Merged main 8492db653. On 0283b1971 the six focused core suites and document suite passed, then the full run with warnings as errors, six validators, 395 core entries (optional FFmpeg skipped), four window, four export and four plug-in suites had no failures. All 27 GUI targets and SC-506 native export passed.
+For win: codex/mixed-take-capture at 0283b1971 is ready.
