@@ -3607,6 +3607,10 @@ CLAIMED SC-1105, core-2, 30 December 2026. Export, Freeze, Bounce and recombined
 
 CLAIMED SC-1540, core-1, 30 December 2026. Plan 45 lines on codex/nudge-thread.
 
+SC-1540 · 45 lines planned, +38/-2 final. phaseNudgeDuringPlayback in adi_ui_document_tests failed twice on the two new checks before the repair. Passed 19/19 three times and 2397/2397 in the document suite. Press and release now read the published map on the owner thread. No other live owner render entry found. SC-358 and DF-E137 remain open for wider tempo behaviour.
+
+For win: codex/nudge-thread at 1ad99627d is ready for landing 40. Linux warnings as errors, 395 of 397 passed. One optional loudness comparison skipped. The existing library worker priority check failed at +15 three times and passed at normal priority and +10 three times each, matching the baseline. Windows gate should run the full window set, especially controlBarAdjustments and phaseNudgeDuringPlayback, and press and release both nudge directions during live playback.
+
 ## Landing 40 core · core-2 · 30 December 2026
 
 CLAIMED K06b, core-2, 30 December 2026. Join 13 reviewed heads in order on codex/landing-40-core from f64bae685. Check touched suites after each, six validators and final full Linux run. No new rows planned.
