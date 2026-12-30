@@ -3063,3 +3063,9 @@ CLAIMED SC-243, repairs, 2026-12-30 · Assigned second part on the same branch. 
 ## Joined keyboard review · repairs · 2026-12-30
 
 CLAIMED SC-681, SC-682, SC-72, SC-105, SC-243 and SC-240, repairs, 2026-12-30 · J98 and its check, assigned by win for codex/keyboard-focus-2. Combine the reviewed analysis, audio Clip View and marker-key changes with the two focus follow-ups on #1020. Reproduce the remaining panel, floating frame, drop and empty-header cases, time edits and Shift-arrow extension before changing them. Plan about 100 additional source and 210 test lines. No design or storage change.
+
+## Global Groove Amount on Main · Codex Pro recorder · 30 December 2026
+DF-W83 · songTempoEnvelope, groovePlayback, grooveRandomLoop and grooveAudio · planned +330 / -55, final +372 / -78. The chooser requires the Groove Pool tables. MIDI reads Main at each original attack, keeping the timing bounds and main's Random draws. Audio uses the same clock for authored and generated Warp markers, including later passes with different amounts, without changing the saved map. Extra lines cover those passes. The rendered comparison uses Re-Pitch. Session slots and Commit Groove keep the pool setting.
+Tests alone on 16fa96ab4 failed one UI, three MIDI and one audio check. On 3ab775eb3 the added second pass still swung. After the correction 21f70352a passed the three suites and 32 Main checks. Its full run had one SC-161 Default Set failure in adi_ui_export_doors_tests at 7.85 s. Alone on that commit it passed in 14.51, 15.77 and 12.35 s.
+Merged main b7f72dcc8. Full run on def209517 passed with warnings as errors, six validators, 395 core entries, four UI, four export including SC-161 and four plug-in tests. The optional FFmpeg comparison was skipped. All 27 GUI targets and native export passed.
+For win: codex/groove-amount-playback at def209517 is ready
