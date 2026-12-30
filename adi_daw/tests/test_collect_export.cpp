@@ -277,6 +277,31 @@ void networkMissingFile() {
           "a looping link to missing media does not prevent saving the rest of a network project");
 #endif
 }
+void networkFirstSave() {
+#if defined(__linux__)
+    Fixture f;
+    test::TempDirectory local{"collect_export", "first"};
+    const auto folder = f.temp.path() / "Untitled";
+    fs::create_directory(folder);
+    const auto song = folder / "Untitled.adi";
+    StoreError error{};
+    f.store = Store::createEmpty(song, error);
+    if (!f.store) throw std::runtime_error("prepare a private network project");
+    f.store->db().exec("INSERT INTO project(id,name) VALUES(1,'Untitled')");
+    f.add("Untitled/audio/take.wav", "a take", 1);
+    const auto target = local.path() / "First.adi";
+    fs::create_directory(local.path() / "audio");
+    const auto audio = local.path() / "audio" / "take.wav";
+    write(audio, "a take");
+    struct Reset { ~Reset() { media::detail::testNetworkMount.clear(); } } reset;
+    media::detail::testNetworkMount = media::pathUtf8(fs::canonical(f.temp.path()));
+    const auto result = f.store->saveUntitledAs(target);
+    f.store->finishUntitledSave();
+    check(result.ok && result.warning.find("durability") == std::string::npos && !fs::exists(song) &&
+              resolves(*f.store, 1) && read(audio) == "a take" && !fs::exists(audio.parent_path() / "take (2).wav"),
+          "first save can reuse matching audio without reporting a failed flush or retaining the unnamed song");
+#endif
+}
 void networkSongToLocal() {
 #if defined(__linux__)
     Fixture f;
@@ -955,6 +980,7 @@ int main() {
     try {
         networkSourceAliases();
         networkMissingFile();
+        networkFirstSave();
         networkSongToLocal();
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);

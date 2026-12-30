@@ -1888,8 +1888,12 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             for(const auto& [relative,move]:mediaToMove->sources){
                 (void)relative;
                 if(move.reused){
-                    copied.publishedMedia.emplace(targetFolder/move.destination,move.reused->target.identity);
-                    copied.durable=copied.durable && previous && previous->durable;
+                    const auto destination = targetFolder / move.destination;
+                    copied.publishedMedia.emplace(destination, move.reused->target.identity);
+                    if (previous && previous->publishedMedia.contains(destination))
+                        copied.durable = copied.durable && previous->durable;
+                    else if (mediaToMove->collision != StoreFileCollision::ShareLibraryMedia)
+                        copied.durable = false;
                 }
             }
         }
