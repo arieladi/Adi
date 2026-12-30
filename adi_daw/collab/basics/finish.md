@@ -3298,3 +3298,13 @@ CLAIMED J108 S1, core-3, 2026-12-30 · SC-703 built-in sample and knob recall, p
 CLAIMED J108 S2, core-3, 2026-12-30 · SC-703 Undo from another window after local first edits, plan 55 lines.
 CLAIMED J108 S3, core-3, 2026-12-30 · SC-703 replacement device identity including remote host, plan 65 lines.
 CLAIMED J108 S4, core-3, 2026-12-30 · SC-704 avoid the same-song close alert, plan 25 lines.
+
+## MIDI Tool preview and Undo · repairs · 2026-12-30
+
+SC-243 · clipViewTools and midiToolRender. Planned 45 source and 155 test lines, final +33/−16 source and +236 tests including the project window, render worker and three device gesture paths. Test-only f4c8e9735 on #1021 reproduced 28 failed checks. Reset now cancels the preview without writing defaults. Later edits, file actions, recording, render and transport use the shown notes. Undo can take back the next edit separately. Also tested Open Recent and window close. The preview stays provisional during rolling playback until the next action, including Stop. No change to the audio engine, song format or visible controls.
+
+Used the actual render and recording entry points and the device controls in place of duplicating all checks at application callbacks. The draft's local transport name would hide the existing member. The recorder test uses callbacks, the window tests use software peers. Live audio and native system Quit were not exercised.
+
+At f1aeb42be all 451 focused checks passed. Full Windows run with warnings as errors passed six validators, four UI, four export and four plug-in suites. Core had 393 passes, one optional loudness skip and one timeout in adi_library_tests at 120.19 s. Three consecutive isolated runs on the same head passed in 4.51, 1.99 and 2.22 s. All 27 GUI workflow targets passed, including six run separately. The initial full run remains recorded as failed.
+
+For win: codex/midi-tool-preview at f1aeb42be is ready against #1021 (8492db653).
