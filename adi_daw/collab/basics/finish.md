@@ -3669,3 +3669,7 @@ CLAIMED SC-1407, core-3, 2026-12-31 · Backup rotation (Windows). Plan 55 lines.
 ## Mapped song backup · checker · 31 December 2026
 
 CLAIMED SC-1106, checker, 2026-12-31 · Verify media when writing a backup from a mapped song folder. Plan 20 source lines and 65 test lines.
+
+## First plug-in window fits · l-builder-d · 31 December 2026
+
+CLAIMED SC-428, l-builder-d, 2026-12-31 · F1 follow-up for the first opening on codex/plugin-window-fits. Keep the editor size, title bar and close button reachable when the usual offset would push the frame past the usable edges. The saved-place fix is already on main. Planned 5 source lines and 40 regression lines.
