@@ -455,10 +455,11 @@ PcmReadResult PcmStream::read(std::span<float> output,std::stop_token stop) {
     if(stop.stop_requested())return {PcmReadStatus::Cancelled,0};
     if(impl_->failed)return {PcmReadStatus::Failed,0};
     if(impl_->ended)return {PcmReadStatus::End,0};
+    std::uint64_t got=0;
     try {
         fileIoPoint();
         const auto requested=output.size()/channels;
-        const auto got=impl_->decoder->read(output.data(),requested);
+        got=impl_->decoder->read(output.data(),requested);
         if(got>requested || got>std::numeric_limits<std::uint64_t>::max()-impl_->produced)
             throw DecodeError(DecodeProblem::Corrupt,"PCM decoder exceeded its requested span/counter");
         if(impl_->info.frames && (impl_->produced>*impl_->info.frames || got>*impl_->info.frames-impl_->produced))
@@ -469,7 +470,11 @@ PcmReadResult PcmStream::read(std::span<float> output,std::stop_token stop) {
             impl_->ended=true;return {PcmReadStatus::End,0};
         }
         impl_->produced+=got;return {PcmReadStatus::Frames,static_cast<std::uint32_t>(got)};
-    } catch(const DecodeError& failure){impl_->problem=failure.problem();impl_->error=failure.what();}
+    } catch(const DecodeError& failure) {
+        impl_->problem=failure.problem();impl_->error=failure.what();
+        impl_->failed=true;
+        return {PcmReadStatus::Failed,0,got==0 && impl_->produced>0 && failure.problem()==DecodeProblem::Corrupt};
+    }
     catch(const std::bad_alloc&){impl_->problem.reset();impl_->error="out of memory";}
     catch(const std::exception& failure){impl_->problem=DecodeProblem::Corrupt;impl_->error=failure.what();}
     impl_->failed=true;return {PcmReadStatus::Failed,0};

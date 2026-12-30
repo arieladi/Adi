@@ -18,6 +18,9 @@ enum class PcmReadStatus { Frames, End, Cancelled, InvalidBuffer, AudioThread, W
 struct PcmReadResult {
     PcmReadStatus status=PcmReadStatus::Failed;
     std::uint32_t frames=0;
+    // The stream still failed. Preview can finish on earlier complete
+    // frames when decoding stops short, never on a frame count overrun.
+    bool usablePrefix=false;
 };
 enum class PcmOpenStatus { Ready, Cancelled, AudioThread, Failed };
 struct PcmOpenResult;

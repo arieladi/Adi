@@ -23,6 +23,7 @@
 #include "adi/audio/pitch_compare.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/auto_fades.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/media/publish_file.hpp"
 #include "adi/edit_time.hpp"
@@ -1672,6 +1673,18 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     throw MissingClipMedia("missing audio file");
                 if(!opened.compressedInfo) opened.compressedInfo=audio::inspectPcm(clip->path);
                 const auto& info=*opened.compressedInfo;
+                // SC-391: a cut-short download holds fewer decoded frames than its header declares.
+                // Verify its saved digest and play the decoded cache copy instead of progressive strict-EOF.
+                const bool truncatedSource = source->frames && *source->frames > 0 && info.frames &&
+                    static_cast<std::uint64_t>(*source->frames) < *info.frames;
+                const auto verifyTruncatedSource = [&] {
+                    if (!source->hashBlake3.empty()) {
+                        const auto actual = media::blake3File(clip->path);
+                        if (!actual || actual.hex != source->hashBlake3)
+                            throw audio::DecodeError(audio::DecodeProblem::Unreadable,
+                                                     "progressive source differs from its saved BLAKE3");
+                    }
+                };
                 if(a->warpEnabled || pitch) {
                     if(info.channels<1 || info.channels>64)
                         throw std::runtime_error("source channel count outside supported bounds");
@@ -1679,9 +1692,20 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                     clip->sourceRate=info.sampleRate;
                     sourceFrames=info.frames;
                     if (!pitch && (nativeWarp || r3Mode) && info.frames && *info.frames) {
-                        auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
-                        clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
+                        if (truncatedSource) {
+                            verifyTruncatedSource();
+                            clip->reader = opened.decoded.lock();
+                            if (!clip->reader) {
+                                clip->reader = std::make_shared<WavSource>(clip->path, true);
+                                opened.decoded = clip->reader;
+                            }
+                        } else {
+                            auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
+                            clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
+                        }
                     }
+                } else if(truncatedSource) {
+                    verifyTruncatedSource();
                 } else if(info.frames && *info.frames) {
                     auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
                     clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);

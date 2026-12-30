@@ -22,6 +22,7 @@
 #include "adi/auto_fades.hpp"
 #include "adi/smooth_comp_edges.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
@@ -2423,6 +2424,59 @@ void sharedWavReaders() {
               "600 clips share a source under the file limit across an edit with the old generation alive");
     }
 }
+void truncatedCompressedClip() {
+    // SC-391: a cut-short compressed download imported via plain drop must play both
+    // immediately (warm cache) and after cache eviction (cold cache).
+    Fixture f;
+    const auto source = f.dir.path() / "truncated.flac";
+    fs::copy_file(fs::path(ADI_DECODE_FIXTURES) / "truncated.flac", source);
+    OpRequest mediaOp;
+    const auto prepared = media::prepareImport(*f.store, source, 2, 1, mediaOp);
+    check(prepared.ok && prepared.audio && prepared.audio->frames > 0,
+          "SC-391: plain import captures decoded frames of a truncated FLAC");
+    if (!prepared.ok || !prepared.audio)
+        return;
+    const auto drop = ui::dropAudio(*SnapshotBuilder::fromStore(*f.store), 1, 0, "Cut",
+        ui::AudioImport{prepared.mediaId, prepared.audio->sampleRate, prepared.audio->frames, std::move(mediaOp), 0});
+    check(drop.refusal.empty() && OpJournal(*f.store).commit(drop.ops).ok,
+          "SC-391: drop commits the truncated FLAC clip");
+    const auto play = [&](bool evictAfter, const char* message) {
+        bool loaded = false, primed = false, noProblems = false, available = false, audible = false;
+        {
+            Session live;
+            live.graph().setFadeFrames(0);
+            loaded = live.load(*f.store, {}, {2, 48000.0, 512});
+            if (loaded)
+                live.transport().play();
+            primed = loaded && live.clips()->prime(std::chrono::seconds(10));
+            std::vector<float> pcm(1024, 0.f);
+            float *out[2] = {pcm.data(), pcm.data() + 512};
+            if (primed)
+                live.process({out, nullptr, 2, 0, 512, 0});
+            noProblems = live.problems().empty();
+            available = !live.clipPlaybackUnavailable(drop.clip);
+            audible = std::any_of(pcm.begin(), pcm.end(), [](float v) { return v != 0.f; });
+        }
+        check(loaded && primed && noProblems && available && audible, message);
+        if (evictAfter) {
+            const auto saved = audio::defaultDecodeCache().limits();
+            audio::defaultDecodeCache().setLimits({0, 0});
+            audio::defaultDecodeCache().trim();
+            audio::defaultDecodeCache().setLimits(saved);
+        }
+    };
+    play(true, "SC-391: truncated FLAC clip plays with warm decode cache");
+    play(false, "SC-391: truncated FLAC clip plays after decode cache eviction");
+    const auto duration = f.store->db().execAndGet("SELECT length_ticks FROM clips").getInt64();
+    const std::array<WarpMarker, 2> markers{{{0, 0}, {prepared.audio->frames, duration}}};
+    const auto map = audio::writeWarpMap(markers, static_cast<std::uint64_t>(prepared.audio->frames));
+    if (!map) throw std::runtime_error("prepare the truncated clip Warp map");
+    SQLite::Statement setMap(f.store->db(), "UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=?");
+    setMap.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+    setMap.exec();
+    play(true, "SC-391: streaming Re-Pitch plays the decoded FLAC prefix with a warm cache");
+    play(false, "SC-391: streaming Re-Pitch plays the decoded FLAC prefix after eviction");
+}
 void decodedPins() {
     // ADR-0156: a decoded clip pins its cache copy while a generation reads
     // it, and the pin goes back with the generation. Every edit rebuilds, and
@@ -2854,7 +2908,7 @@ int main(int argc,char** argv) {
         if(only=="all" || only=="highRates")highRates();
         if(only=="all" || only=="shared-wav")sharedWavReaders();
         if(only=="--large-clip-memory-only")largeClipMemory();
-        if(only=="all" || only=="pins")decodedPins();
+        if(only=="all" || only=="pins"){truncatedCompressedClip();decodedPins();}
         if(only=="all" || only=="inputs")externalSourceSnapshots();
     }
     catch(const std::exception& e){check(false,e.what());}
