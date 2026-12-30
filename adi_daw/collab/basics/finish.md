@@ -3157,6 +3157,16 @@ CLAIMED J13-1, core-3, 2026-12-30 · Carry manual automation overrides into offl
 CLAIMED J13-2, core-3, 2026-12-30 · Cue Switches and hidden Solo during export, plan 40 lines.
 CLAIMED J13-3, core-3, 2026-12-30 · Keep audition switches out of saved state, history and renders, plan 145 lines.
 
+J13-1 · 445cb4d49 · overriddenAutomationInOfflineRenders · planned 250, final +251/-4. Export, Bounce and Freeze use the manual device and fader settings. The test also restores one lane.
+J13-2 · a415ff132 · offlineCueModeIgnoresHiddenSolo · planned 40, final +41/-4. Keep the whole group on Main in Cue mode, restore Solo when selected again.
+J13-3 · 5fc6c99ee · listeningControls and listeningSwitchHistory · planned 145, final +142/-17. Clip and Limiter audition stays out of renders, history and recall.
+
+All three reproduced twice before repair. All seven focused Linux suites passed on 5fc6c99ee in 184.59 s, with 4,210 checks across Document, Mix Limiter, Mix Document, Cue Monitor, Gesture Playback, Automation Snapshot and Track Bounce. Full Linux core with warnings as errors on 5fc6c99ee in 3,154.70 s, 395 passed and one loudness comparison skipped. Only adi_library_tests failed the worker priority assertion (0.38 s). Repeated alone three times with the same failure (0.32, 0.33 and 0.31 s). Unchanged b7f72dcc8 reproduced it 4/4.
+
+Windows gate pending for ui_main.cpp, native device interaction and the actual Clip processing chain. Try overridden automation and selective re-enable in both Export pages, Freeze and both Bounce commands, Solo before Cue mode, then all seven live listening switches through save, Undo, reopen and render. Linux built the mix host and exercised a recording backend. Native Windows and macOS were not run.
+
+For win: codex/render-listening at 5fc6c99ee is ready
+
 ## Joined keyboard review · repairs · 2026-12-30
 
 J98 on #1020 includes the remaining audio, analysis, marker and focus changes. Shared guards and checks count once under SC-681. Counts below are added source/test lines. The follow-up budget was about 100/210 beyond the original plans. Combined diff +94/−27 source and +376/−5 tests. No design or format change.
