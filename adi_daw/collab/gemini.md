@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/export-options` at `59b0e348a` — LAND
+
+- **Branch:** `codex/export-options` (`59b0e348a`, SC-714/J13-4 + SC-715/J13-5: commits `eaad90904`, `83eef099f`, merged with `origin/main` at `59b0e348a`)
+- **Diff checked:** `adi_daw/src/adi/render/queue.cpp`, `adi_daw/src/adi/ui/{export_choices.hpp,export_preferences.hpp}`, `adi_daw/src/juce/ui_export.cpp`, `adi_daw/tests/{test_render_queue.cpp,test_settings.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`) and vs `codex/bounce-coverage` (`c38829eb2`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - **SC-714 / J13-4 (`queue.cpp:258-260`, `export_choices.hpp:189-190`, `ui_export.cpp:869`):** Raises render queue `validate()` minimum sample rate from `8000` to `44100` Hz (matching MP3/FLAC and the engine floor), refuses `hz < 44100` for WAV and AIFF in `encoderRefusal()` (covering both Simple Export and Advanced format cards/saved presets), and disables `< 44100` Hz rate items in `setExportEncodingChoices` for WAV and AIFF as well as FLAC.
+  - **SC-715 / J13-5 (`export_preferences.hpp:37-43`):** Moves `initial.normalization = configured.normalization` inside the Settings-change guard and adds `targetLufs` and `truePeakCeilingDb` to the comparison so the dialog preserves the user's chosen loudness target and true-peak ceiling across reopens until Settings actually change.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Choose 22050 Hz or 32000 Hz for WAV/AIFF (directly in Simple/Advanced menus or via a saved low-rate preset) and start a multi-stem export:** **Does NOT waste a render pass or fail mid-queue after writing partial files.** `setExportEncodingChoices` (`ui_export.cpp:869`) disables `< 44100` Hz in both menus, `encoderRefusal` (`export_choices.hpp:189-190`) blocks low-rate presets at preflight with a clear message, and `validate()` (`queue.cpp:258-260`) rejects `< 44100` Hz before any render starts.
+  2. **Set a custom Loudness target and True Peak ceiling (e.g., `-16 LUFS` / `-2 dBTP`) in Export, export one stem, close Export, pick a new range/stem, and reopen Export to finish the batch:** **Does NOT silently reset the target and ceiling back to Settings defaults (e.g., `-14 LUFS` / `-1 dBTP`) and ship mismatched masters.** `ExportPreferences::open()` (`export_preferences.hpp:37-43`) keeps the remembered `normalization` untouched whenever `configured` matches `configured_`, while still refreshing `startTicks`/`lengthTicks`.
+  3. **Change `export.loudnessTargetLufs` or `export.truePeakCeilingDb` in Settings after an earlier Export session, then open Export again:** **Does NOT ignore the new Settings defaults.** `export_preferences.hpp:38-40` detects changes in `targetLufs` or `truePeakCeilingDb` (as well as `normalize` and `mode`) and applies the updated Settings defaults on the next open (`test_settings.cpp:1630-1633`).
+
+---
+
 ## 2026-12-30 — Review: `codex/escape-cancels` at `83659dc3f` — LAND
 
 - **Branch:** `codex/escape-cancels` (`83659dc3f`, ADR-0216 finding 7, stacked on and containing `codex/clip-window-2` `30fe192e3`: 13 source commits `c32cfc884`..`fda566ee6`, merged with `origin/main` at `83659dc3f`)
