@@ -3073,3 +3073,7 @@ DF-W83 · songTempoEnvelope, groovePlayback, grooveRandomLoop and grooveAudio ·
 Tests alone on 16fa96ab4 failed one UI, three MIDI and one audio check. On 3ab775eb3 the added second pass still swung. After the correction 21f70352a passed the three suites and 32 Main checks. Its full run had one SC-161 Default Set failure in adi_ui_export_doors_tests at 7.85 s. Alone on that commit it passed in 14.51, 15.77 and 12.35 s.
 Merged main b7f72dcc8. Full run on def209517 passed with warnings as errors, six validators, 395 core entries, four UI, four export including SC-161 and four plug-in tests. The optional FFmpeg comparison was skipped. All 27 GUI targets and native export passed.
 For win: codex/groove-amount-playback at def209517 is ready
+
+## Mixed take refused on both tracks · Codex Pro recorder · 30 December 2026
+CLAIMED SC-679, recorder, 2026-12-30 · refusedRecordingKeepsMidi already tests keeping MIDI after audio refusal. For the open case where both fail, retain the MIDI reason as well as the kept audio location and gap warning. Check plain and loop takes. Planned +44 / -5.
+CLAIMED SC-58, recorder, 2026-12-30 · follow-up for SC-679. Point to Capture MIDI when recent input remains for the refused take, without promising a recovery. Check that Capture still works and a take with no input gets no hint. Planned +34 / -2.
