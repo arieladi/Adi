@@ -2519,6 +2519,10 @@ bool NoteEditor::commit(NoteEdit edit) {
         edit = withOverlaps(*clip, std::move(edit));
     for (const auto &layer : panel.others())
         edit = withOverlaps(layer.details, std::move(edit));
+    if (!edit.refusal.empty()) {
+        panel.root.say(std::move(edit.refusal));
+        return false;
+    }
     // One batch, one undo step; the clip is read again at once, so the next event sees it.
     if (!panel.root.submitEdits(std::move(edit.ops)))
         return false;

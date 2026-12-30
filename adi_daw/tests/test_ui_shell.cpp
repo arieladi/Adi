@@ -25141,6 +25141,49 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(panel.typeField(Field::QuantizeSwing, "0") && panel.chooseQuantize(1), "restore zero swing and the editing grid");
         root.frame();
         check(note(2).startTicks == beat, "and the note is back on its beat");
+        // Quantize removes same-pitch collisions and trims overlapping tails in one undoable step.
+        check(submitter.submit(std::vector<OpRequest>{
+                  op("note.insert", {{"clip", 11}, {"note", 81}, {"start", 7 * beat + beat / 8}, {"dur", beat}, {"key", 76}}, "Add Note"),
+                  op("note.insert", {{"clip", 11}, {"note", 82}, {"start", 7 * beat + beat / 4}, {"dur", beat}, {"key", 76}}, "Add Note")}).ok,
+              "insert two loose E4 notes that snap onto the same beat");
+        root.frame();
+        check(panel.chooseQuantize(2), "choose 1/4 quantize grid for collision check");
+        ed.select({81, 82});
+        const auto beforeCollision = previousEdit();
+        check(ed.quantize() && panel.details() != nullptr &&
+                  std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                                [](const engine::ClipNote &n) { return n.key == 76; }) == 1 &&
+                  submitter.nextUndo() && submitter.nextUndo()->txnId != beforeCollision &&
+                  submitter.nextUndo()->label == "Quantize Notes",
+              "NoteEditor::quantize deduplicates same-pitch notes snapping to one beat");
+        check(root.command(AppCommands::Undo), "undo colliding Quantize restores both notes");
+        root.frame();
+        check(std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                            [](const engine::ClipNote &n) { return n.key == 76; }) == 2,
+              "both loose E4 notes return after one Undo");
+        // Arrangement-level Quantize also cleans up overlaps in one undo step.
+        ed.select({});
+        ed.contextOverride = false;
+        root.selectClip(11);
+        root.frame();
+        const auto beforeArrangementSnap = previousEdit();
+        check(root.canQuantizeArrangement() && root.command(AppCommands::Quantize),
+              "Arrangement Quantize runs on the selected MIDI clip");
+        root.frame();
+        check(panel.details() != nullptr &&
+                  std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                                [](const engine::ClipNote &n) { return n.key == 76; }) == 1,
+              "Arrangement Quantize cleans up same-pitch collisions");
+        check(previousEdit() != beforeArrangementSnap && root.command(AppCommands::Undo) &&
+                  previousEdit() == beforeArrangementSnap, "one Undo takes back Arrangement Quantize");
+        ed.contextOverride.reset();
+        root.frame();
+        check(panel.details() != nullptr &&
+                  std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                                [](const engine::ClipNote &n) { return n.key == 76; }) == 2 &&
+                  root.command(AppCommands::Undo) && panel.chooseQuantize(1),
+              "Arrangement Quantize Undo restores both E4 notes; cleanup removes them and restores the editing grid");
+        root.frame();
         ed.select({});
         panel.setToolsTab(0);
     }

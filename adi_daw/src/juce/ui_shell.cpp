@@ -5988,7 +5988,7 @@ bool AdiRootComponent::quantizeArrangement() {
         }
         if (read.clip->kind != "midi")
             continue;
-        auto edit = quantizeNotes(*read.clip, {}, grid, ClipWindow::of(*read.clip).toSource(0), settings);
+        auto edit = withOverlaps(*read.clip, quantizeNotes(*read.clip, {}, grid, ClipWindow::of(*read.clip).toSource(0), settings));
         if (!edit.refusal.empty())
             return fail(std::move(edit.refusal));
         for (auto &operation : edit.ops)

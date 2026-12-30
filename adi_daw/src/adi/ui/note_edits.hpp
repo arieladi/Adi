@@ -10,6 +10,7 @@
 #include "adi/engine/clip_details.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/engine/curves.hpp"
+#include "adi/note_transforms.hpp"
 #include "adi/ops.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/note_geometry.hpp"
@@ -19,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -1616,7 +1618,7 @@ inline NoteEdit insertTime(const engine::ClipDetails &clip, std::int64_t from, s
 // another on the same key, the note just placed survives whole. An older note that begins inside it
 // is removed; an older note that began before it is cut to end where it begins, and what the older
 // note had after it is gone. The edit's batch gains those ops, so the whole is still one undo step.
-// Only this clip's ops in the batch are read; notes the edit itself placed never cut each other.
+// Only this clip's ops are read. Quantize can also shorten one target at the next target on its key.
 inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
     using namespace note_edits_detail;
     if (!edit.refusal.empty() || edit.ops.empty())
@@ -1626,7 +1628,8 @@ inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
         std::int64_t start, duration;
         int key;
         bool touched, gone;
-        bool placed = false; // put where it is by this batch: inserted, or moved
+        bool placed = false;         // put where it is by this batch: inserted, or moved
+        bool quantizeTarget = false; // targeted by note.quantize (even if already on-grid)
     };
     std::vector<Placed> notes;
     for (const auto &n : clip.notes)
@@ -1637,8 +1640,33 @@ inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
                 return &n;
         return nullptr;
     };
+    bool hasQuantize = false;
     for (const auto &o : edit.ops) {
-        if (!o.payload.contains("clip") || o.payload.at("clip") != clip.id || !o.payload.contains("note"))
+        if (!o.payload.contains("clip") || o.payload.at("clip") != clip.id)
+            continue;
+        if (o.opType == "note.quantize" && o.payload.contains("note_ids") && o.payload.at("note_ids").is_array()) {
+            try {
+                const adi::notes::Quantizer quantizer(o.payload);
+                for (const auto &rawId : o.payload.at("note_ids")) {
+                    auto *n = find(rawId.get<std::uint64_t>());
+                    if (n == nullptr || n->gone)
+                        continue;
+                    n->quantizeTarget = true;
+                    const auto [start, duration] = quantizer.timing(n->start, n->duration);
+                    if (start != n->start || duration != n->duration) {
+                        n->touched = true;
+                        n->placed = n->placed || start != n->start;
+                        hasQuantize = true;
+                        n->start = start;
+                        n->duration = duration;
+                    }
+                }
+            } catch (const std::exception &error) {
+                return {{}, {}, error.what()};
+            }
+            continue;
+        }
+        if (!o.payload.contains("note"))
             continue;
         const auto id = o.payload.at("note").get<std::uint64_t>();
         if (o.opType == "note.insert") {
@@ -1660,8 +1688,10 @@ inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
     }
     const char *label = edit.ops.front().label.c_str();
     std::vector<OpRequest> extra;
+    std::vector<std::uint64_t> dropped, removed;
+    const auto active = [&](const Placed &p) noexcept { return p.touched || (hasQuantize && p.quantizeTarget); };
     for (auto &old : notes) {
-        if (old.touched || old.gone)
+        if (active(old) || old.gone)
             continue;
         for (const auto &placed : notes) {
             if (!placed.touched || placed.gone || placed.key != old.key)
@@ -1677,21 +1707,22 @@ inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
         const auto *was = note_edits_detail::find(clip, old.id);
         if (was == nullptr)
             continue;
-        if (old.gone)
+        if (old.gone) {
+            removed.push_back(old.id);
             extra.push_back(op("note.delete", {{"clip", clip.id}, {"note", old.id}}, label));
-        else if (old.duration != was->durationTicks)
+        } else if (old.duration != was->durationTicks) {
             extra.push_back(op("note.resize", {{"clip", clip.id}, {"note", old.id}, {"dur", std::max<std::int64_t>(1, old.duration)}}, label));
+        }
     }
     // Two notes this batch puts on one key at one start are one note: the first stays. (Fit to Scale,
-    // an inversion or a fold can carry two notes to one place.)
-    std::vector<std::uint64_t> dropped, removed;
+    // an inversion, quantize or a fold can carry two notes to one place.)
     for (std::size_t i = 0; i < notes.size(); ++i) {
         const auto &first = notes[i];
-        if (!first.touched || first.gone)
+        if (!active(first) || first.gone)
             continue;
         for (std::size_t j = i + 1; j < notes.size(); ++j) {
             auto &second = notes[j];
-            if (!second.touched || second.gone || second.key != first.key || second.start != first.start ||
+            if (!active(second) || second.gone || second.key != first.key || second.start != first.start ||
                 !(first.placed || second.placed))
                 continue;
             second.gone = true;
@@ -1700,6 +1731,28 @@ inline NoteEdit withOverlaps(const engine::ClipDetails &clip, NoteEdit edit) {
                 extra.push_back(op("note.delete", {{"clip", clip.id}, {"note", second.id}}, label));
             else
                 dropped.push_back(second.id); // made by this batch: its ops go instead
+        }
+    }
+    if (hasQuantize) {
+        // Trim any quantized note whose tail now overlaps a later surviving note on the same key.
+        // An already on-grid targeted note survives rather than being deleted above, and trims only
+        // against a moved note that lands inside its tail.
+        for (auto &n : notes) {
+            if (!active(n) || n.gone)
+                continue;
+            std::optional<std::int64_t> nextStart;
+            for (const auto &other : notes) {
+                if (&other == &n || other.gone || other.key != n.key || other.start <= n.start)
+                    continue;
+                if (!n.touched && !other.touched)
+                    continue;
+                if (!nextStart || other.start < *nextStart)
+                    nextStart = other.start;
+            }
+            if (nextStart && n.start + n.duration > *nextStart) {
+                n.duration = std::max<std::int64_t>(1, *nextStart - n.start);
+                extra.push_back(op("note.resize", {{"clip", clip.id}, {"note", n.id}, {"dur", n.duration}}, label));
+            }
         }
     }
     const auto among = [](const std::vector<std::uint64_t> &ids, std::uint64_t id) {
