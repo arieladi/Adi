@@ -8518,6 +8518,11 @@ void browserClipDrop(const std::filesystem::path &dir) {
     listing.files.push_back(saved);
     browser.setListing(listing);
     browser.choose(place);
+    UiPeerRoot surface;
+    surface.setSize(root.getWidth(), root.getHeight());
+    surface.addAndMakeVisible(root);
+    surface.setVisible(true);
+    surface.addToDesktop(0);
     auto &model = *browser.list.getListBoxModel();
     bool opened = false;
     root.openProjectFile = [&](const juce::File &) { opened = true; };
@@ -8527,6 +8532,8 @@ void browserClipDrop(const std::filesystem::path &dir) {
         auto &selection = geo.selection;
         selection.track = target;
         selection.insert = 12 * beat;
+        browser.list.grabKeyboardFocus();
+        check(browser.list.hasKeyboardFocus(true), "SC-105: the Browser has focus before opening the saved clip");
         if (enter)
             model.returnKeyPressed(0);
         else
@@ -8537,6 +8544,8 @@ void browserClipDrop(const std::filesystem::path &dir) {
         check(!opened && (enter ? at == 2 : at != 0 && at != 2 && at != target),
               enter ? "SC-143: Enter inserts the library clip on the selected MIDI track"
                     : "SC-143: double-click over an audio selection inserts a MIDI track without opening a project");
+        check(canvas.hasKeyboardFocus(true) && selection.clip != 0 && root.command(AppCommands::Copy),
+              "SC-105: the saved clip gets the keyboard when the background transfer finishes");
         if (OpJournal(document->store()).headSeq() != head) {
             check(document->ops().undo().ok && OpJournal(document->store()).headSeq() == head,
                   "SC-143: one Undo removes the Browser insertion");
@@ -12302,6 +12311,7 @@ void checkPanelClipboard(AppCommands &commands, AdiRootComponent &root, UiPeerRo
     }
 }
 void writeDropMidi(const std::filesystem::path &path);
+void installMaterialImport(AdiRootComponent &, ProjectDocument &, AppCommands &, std::vector<ImportChoices> &, bool);
 // SC-681. Delete or Backspace with the Browser, or one of ADI's own windows, in focus changes
 // nothing in the song: neither the selected track nor the selected clip is deleted.
 void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &dir) {
@@ -12517,6 +12527,11 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             check(browser.hasKeyboardFocus(true) && clips() == 0, ("SC-681: the Browser has the keyboard before " + what).c_str());
             drop();
             root.frame();
+            const auto generation = commands.clipboardGeneration();
+            peer.getPeer()->handleKeyPress(juce::KeyPress('c', juce::ModifierKeys::commandModifier, 0));
+            check(arrangement.canvas.hasKeyboardFocus(true) && sel.track == track && sel.clip != 0 &&
+                      menuActive(AppCommands::Copy) && commands.clipboardGeneration() != generation,
+                  ("SC-105: Copy works without clicking again after " + what).c_str());
             check(clips() == 1 && menuActive(AppCommands::Duplicate), ("SC-681: Duplicate is on after " + what).c_str());
             const auto keys = commands.manager.getKeyMappings()->getKeyPressesAssignedToCommand(AppCommands::Duplicate);
             if (!keys.isEmpty())
@@ -12534,6 +12549,64 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             arrangement.headers.filesDropped(names(wav), 42, laneTop(root, 4) + 9);
         });
         check(songKept(), "SC-681: Undo takes the dropped clips back");
+        LibraryListing listing;
+        listing.places.push_back({"Imports", dir, "imports"});
+        listing.files.push_back({wav.filename().string(), wav, "imports", LibraryFile::Kind::Audio});
+        listing.files.push_back({midi.filename().string(), midi, "imports", LibraryFile::Kind::Midi});
+        browser.setListing(listing);
+        for (std::size_t i = 0; i < browser.sidebar().size(); ++i)
+            if (browser.sidebar()[i].place == "imports")
+                browser.choose(static_cast<int>(i));
+        const auto activate = [&](bool audio, bool enter) {
+            sel = {};
+            sel.track = audio ? 4 : 3;
+            root.publishSelection();
+            auto &model = *browser.list.getListBoxModel();
+            for (int row = 0; row < model.getNumRows(); ++row) {
+                if (model.getNameForRow(row) != juce::String((audio ? wav : midi).filename().string()))
+                    continue;
+                browser.list.selectRow(row);
+                if (enter)
+                    peer.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::returnKey));
+                else
+                    model.listBoxItemDoubleClicked(row, pressAt(browser.list, {45.f, 9.f}));
+                return;
+            }
+            check(false, "SC-105: the file is listed in the Browser");
+        };
+        for (const bool enter : {false, true}) {
+            dropped(3, enter ? "Enter on MIDI" : "double-click on MIDI", [&] { activate(false, enter); });
+            dropped(4, enter ? "Enter on audio" : "double-click on audio", [&] { activate(true, enter); });
+        }
+        auto &settings = commands.writableSettings();
+        const auto savedOptions = settings.get("editing.importOptions");
+        const auto savedChoices = importChoicesFrom(settings);
+        std::vector<ImportChoices> asked;
+        installMaterialImport(root, *document, commands, asked, false);
+        settings.set("editing.importOptions", std::string("ask"), {}, error);
+        dropped(4, "a confirmed Browser import", [&] {
+            activate(true, true);
+            check(root.importPrompt() != nullptr, "SC-105: the audio import asks first");
+            if (auto *prompt = root.importPrompt()) {
+                prompt->copy.setToggleState(true, juce::dontSendNotification);
+                prompt->answer(true);
+            }
+        });
+        check(asked.size() == 1, "SC-105: the confirmed load used the material import");
+        root.importMaterial = {};
+        keepImportChoices(settings, savedChoices, error);
+        settings.set("editing.importOptions", savedOptions, {}, error);
+        root.importAudio = [](const std::string &, AudioImport &, std::string &why) {
+            why = "Unreadable sample";
+            return false;
+        };
+        browser.list.grabKeyboardFocus();
+        const auto beforeRefusal = OpJournal(document->store()).headSeq();
+        activate(true, false);
+        root.frame();
+        check(browser.list.hasKeyboardFocus(true) && OpJournal(document->store()).headSeq() == beforeRefusal,
+              "SC-105: a failed load keeps the keyboard in the Browser");
+        root.importAudio = {};
     }
     // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
     // Analysers window that a double-click on the Info spectrum opens.
