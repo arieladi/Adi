@@ -4944,12 +4944,13 @@ bool DeviceChainStrip::folded(std::int64_t id) const {
 }
 bool DeviceChainStrip::edit(std::int64_t id, const std::string &p, engine::ParamEventKind k,
                             double v) {
-    return gesture && gesture(id, p, k, v);
+    return gesture && (k != engine::ParamEventKind::Begin || root.clipView.finishTool()) && gesture(id, p, k, v);
 }
 bool DeviceChainStrip::editPairExpected(const DevicePanelData &expected, const engine::ParameterPair &pair,
                                         engine::ParameterPairEvent event, std::shared_ptr<const gesture::OwnerToken> &owner) {
     using Event = engine::ParameterPairEvent;
     if ((event == Event::Begin || event == Event::Value) && !validExpected(expected)) return false;
+    if (event == Event::Begin && !root.clipView.finishTool()) return false;
     return guardedPairGesture && guardedPairGesture(expected.id, pair, event, expected.runtime, expected.instance, owner);
 }
 bool DeviceChainStrip::editExpected(const DevicePanelData &expected, const std::string &parameter,
@@ -4964,6 +4965,7 @@ bool DeviceChainStrip::editExpected(const DevicePanelData &expected, const std::
         return d.id == expected.id && d.instance == expected.instance && d.available;
     });
     if (found == latest->end()) return false;
+    if (kind == engine::ParamEventKind::Begin && !root.clipView.finishTool()) return false;
     if (guardedGesture)
         return guardedGesture(expected.id, parameter, kind, value, expected.runtime, expected.instance);
     // Component/fake-host clients may not expose a Session token. Their publication stamp is

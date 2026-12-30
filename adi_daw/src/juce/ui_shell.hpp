@@ -941,6 +941,7 @@ class AdiRootComponent final : public juce::Component,
     bool hasObjectInfo() const;
     bool editObjectInfo(const std::string &kind, std::int64_t id);
     bool commitInfoText() { return !editedOwner_.second || finishObjectInfo(true); }
+    bool commitFileEdits() { return clipView.finishTool() && commitInfoText(); }
     const juce::String &infoText() const noexcept { return infoText_; }
     void hover(juce::Component *, juce::Point<int> position = {});
     void refreshInfoFor(juce::Component &control) {
@@ -1663,7 +1664,7 @@ class AdiWindow final : public juce::DocumentWindow, private juce::KeyListener {
     using juce::DocumentWindow::keyStateChanged;
     std::function<void()> onClose;
     void closeButtonPressed() override {
-        if (!root_->commitInfoText())
+        if (!root_->commitFileEdits())
             return;
         if (onClose)
             onClose();

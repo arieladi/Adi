@@ -106,6 +106,7 @@ MidiToolPanel::MidiToolPanel(ClipViewPanel& owner)
     accept.onClick = [this] { apply(); };
     reset.onClick = [this] {
         // Reset only changes the controls. It must not transform the notes.
+        cancel();
         if (generate_) rhythm_ = {};
         else shaper_ = {};
         sync();

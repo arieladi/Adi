@@ -5594,6 +5594,8 @@ void ClipViewPanel::visibilityChanged() {
 void ClipViewPanel::showEnvelopes(bool show) {
     if ((show && !midi() && !audioLanes()) || envelopesShown_ == show)
         return;
+    if (show && !finishTool())
+        return;
     envelopesShown_ = show;
     if (show)
         notes.releasePianoPreview();

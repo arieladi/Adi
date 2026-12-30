@@ -3955,6 +3955,8 @@ void AdiRootComponent::refreshSelectionArming() {
     changeSelectionArming(eligible ? track->id : 0);
 }
 bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const char *label) {
+    if (!clipView.finishTool())
+        return false;
     OpRequest request;
     request.opType = op;
     request.payload = std::move(payload);
@@ -3965,6 +3967,8 @@ bool AdiRootComponent::submitEdit(const std::string &op, Payload payload, const 
 bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops, const RackAutoSelect::Switches *copiedRacks) {
     if (ops.empty())
         return true;
+    if (!clipView.finishTool())
+        return false;
     try {
         filter_scale::prepare(submitter_.store(), ops);
     } catch (const std::exception& e) {
@@ -5495,6 +5499,8 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
     const auto *track = current ? current->findTrack(id) : nullptr;
     if (track == nullptr || !canRenderTrack(action, *track))
         return fail("That track is no longer available for this command.");
+    if (!clipView.finishTool())
+        return false;
     bool ok = false;
     std::string renderStatus;
     switch (action) {
@@ -6836,6 +6842,8 @@ bool AdiRootComponent::requestArrangementRecording(std::int64_t takeStart, bool 
 bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool rolling) {
     if (!startRecording || !stopRecording || !recording)
         return fail("Recording runs in the application, with an audio device.");
+    if (!clipView.finishTool())
+        return false;
     if (!rolling && !mailbox_.hasRoom())
         return fail("Transport command queue is full");
     const auto insertTick = rolling ? arrangement.geometry.selection.insert : takeStart;
@@ -8817,17 +8825,18 @@ bool AdiRootComponent::command(int id) {
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;
-    // Publish the same note edit the editor shows before playback or a file operation reads it.
-    const bool starting = id == AppCommands::PlaySelection ||
-                          ((id == AppCommands::PlayStop || id == AppCommands::ContinuePlay) && !mailbox_.desiredPlaying());
-    const bool saving = id == AppCommands::TakeSnapshot || id == AppCommands::SaveAs ||
-                        id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport;
-    if ((starting || saving) && !clipView.finishTool())
+    // Auto Apply can also start during playback. Keep the shown notes when stopping.
+    const bool playOrStop = id == AppCommands::PlaySelection || id == AppCommands::Stop ||
+                            id == AppCommands::PlayStop || id == AppCommands::ContinuePlay;
+    if ((playOrStop || id == AppCommands::ExportAudio || id == AppCommands::ExportMidiClip) && !clipView.finishTool())
         return false;
+    const bool saving = id == AppCommands::TakeSnapshot || id == AppCommands::SaveAs ||
+                        id == AppCommands::SaveCopy || id == AppCommands::CollectAllAndSave || id == AppCommands::CollectAndExport ||
+                        id == AppCommands::SaveTemplate || id == AppCommands::SaveDefaultSet;
     // File commands can read or replace the Set before the Info Text editor loses focus.
     const bool leaving = id == AppCommands::NewProject || id == AppCommands::OpenProject ||
                          id == AppCommands::OpenBackup || id == AppCommands::Quit;
-    if ((saving || leaving || id == AppCommands::SaveTemplate || id == AppCommands::SaveDefaultSet) && !commitInfoText())
+    if ((saving || leaving) && !commitFileEdits())
         return false;
     if (id == AppCommands::Undo || id == AppCommands::Redo) {
         if (recordingHoldsHistory())
@@ -8858,7 +8867,7 @@ bool AdiRootComponent::command(int id) {
     // keys do. Cut, Copy and Paste Time are not the editor's: there they do nothing.
     if (noteEditorHasContext()) {
         if (const int item = noteEditorItem(id, clipView.notes); item != 0)
-            return clipView.notes.chooseContextItem(item);
+            return clipView.finishTool() && clipView.notes.chooseContextItem(item);
         if (id >= AppCommands::NarrowGrid && id <= AppCommands::FixedGrid) {
             clipView.notes.gridKey(id - AppCommands::NarrowGrid + 1);
             return true;
@@ -9926,7 +9935,7 @@ class ShellMenu final : public juce::MenuBarModel {
             // Opening a project replaces the root and its menu. Keep a local copy of the action and path.
             auto open = root.openProjectFile;
             const auto file = recentItems_[index];
-            if (root.commitInfoText())
+            if (root.commitFileEdits())
                 open(file);
         }
     }

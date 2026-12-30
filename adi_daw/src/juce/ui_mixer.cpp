@@ -2639,6 +2639,8 @@ void MixerStrip::beginLive(const ValueSlider &control, gesture::ScalarKind kind,
     // accessibility changes local to the clicked control.
     if (!pointerDrag && !juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
         return;
+    if (!panel_.root.clipView.finishTool())
+        return;
     // The selected tracks go together when the dragged one is among them (a send by its track's place).
     std::vector<std::int64_t> selected;
     const auto picked = panel_.root.arrangement.geometry.selectedTracks(panel_.root.reader());
