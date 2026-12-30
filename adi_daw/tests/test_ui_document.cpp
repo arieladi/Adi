@@ -5836,6 +5836,169 @@ void resamplingRecording(const std::filesystem::path &dir) {
     }
 }
 
+void trackAudioInputRecordingCompensatesSourceLatency(const std::filesystem::path &dir) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    constexpr std::int32_t delay = 256;
+    class LatentDelay final : public device::DeviceInstance {
+      public:
+        explicit LatentDelay(std::int32_t latency)
+            : latency_(latency), ring_(static_cast<std::size_t>(latency) * 2, 0.f) {}
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        std::int32_t latencySamples() const noexcept override { return latency_; }
+        void prepare(double, std::int32_t) override {
+            std::fill(ring_.begin(), ring_.end(), 0.f);
+            pos_ = 0;
+        }
+        void process(const engine::NodeIo &io) noexcept override {
+            for (std::int32_t i = 0; i < io.frames; ++i) {
+                const auto at = io.blockOffset + i;
+                for (std::int32_t ch = 0; ch < std::min<std::int32_t>(io.channels, 2); ++ch) {
+                    const auto slot = (pos_ * 2) + static_cast<std::size_t>(ch);
+                    const float inSample = (io.in && io.in[ch]) ? io.in[ch][at] : 0.f;
+                    const float delayed = ring_[slot];
+                    ring_[slot] = inSample;
+                    if (io.out && io.out[ch])
+                        io.out[ch][at] = delayed;
+                }
+                pos_ = (pos_ + 1) % static_cast<std::size_t>(latency_);
+            }
+        }
+      private:
+        device::DeviceIdentity identity_{"clap", "test.tap.delay", "LatentDelay", "", ""};
+        std::int32_t latency_;
+        std::vector<float> ring_;
+        std::size_t pos_ = 0;
+    };
+    class ImpulseSource final : public engine::Node {
+      public:
+        explicit ImpulseSource(const engine::Transport &transport) : transport_(transport) {}
+        void process(const engine::NodeIo &io) noexcept override {
+            for (std::int32_t i = 0; i < io.frames; ++i) {
+                const auto sample = transport_.playing() ? transport_.sampleAt(io.blockOffset + i) : -1;
+                const float value = (sample == 0 || sample == 600 || sample == 1100) ? 0.5f : 0.f;
+                for (std::int32_t ch = 0; ch < io.channels; ++ch)
+                    if (io.out && io.out[ch])
+                        io.out[ch][io.blockOffset + i] = value;
+            }
+        }
+        const char *name() const noexcept override { return "impulse source"; }
+      private:
+        const engine::Transport &transport_;
+    };
+
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "track-tap-latency.adi", true,
+        [&](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            return request.ref && request.ref->uid == "test.tap.delay" ? std::make_unique<LatentDelay>(delay) : nullptr;
+        }, error);
+    check(doc != nullptr, "Audio From: open project for latent Track Audio From recording");
+    if (!doc)
+        return;
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+    if (!schema)
+        throw std::runtime_error("Cannot read staged Track Audio From schema");
+    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    auto &db = doc->store().db();
+    db.exec(sql);
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr std::int64_t song = 30, post = 31;
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(30,'clap','test.tap.delay','LatentDelay')");
+    const bool setup = edit("track.create", {{"id", song}, {"kind", "audio"}, {"name", "Source"}}) &&
+                       edit("chain.create", {{"id", 30}, {"track", song}, {"ord", 0}, {"name", "Devices"}}) &&
+                       edit("device.insert", {{"id", 30}, {"chain", 30}, {"ord", 0}, {"ref", 30},
+                                              {"name", "LatentDelay"}, {"latency", delay}}) &&
+                       edit("track.create", {{"id", post}, {"kind", "audio"}, {"name", "Receiver"}}) &&
+                       edit("track.setArm", {{"id", post}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", post}, {"mode", 0}}) &&
+                       doc->ops().submit(setTrackAudioInput(post, rows::TrackAudioInput{song, engine::Tap::PostFx})).ok &&
+                       doc->synchronise();
+    check(setup, "Audio From: route Receiver Post FX from Source with 256-sample delay");
+    if (!setup)
+        return;
+    ImpulseSource source(doc->session().transport());
+    doc->session().setSourcesFor([&](std::int64_t track) {
+        return track == song ? std::vector<engine::Node *>{&source} : std::vector<engine::Node *>{};
+    });
+
+    // 1. Linear take from song 0: impulse at sample 0 must align to frame src_start_frames + 0.
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    check(doc->startRecording(0, 0, false), "Audio From: start linear TrackTap recording");
+    std::array<float, frames> outL{}, outR{};
+    float *outputs[]{outL.data(), outR.data()};
+    for (int block = 0; block < 16; ++block)
+        doc->process({outputs, nullptr, 2, 0, frames, static_cast<std::int64_t>(block) * frames});
+    doc->release();
+    check(doc->settleRecording(), "Audio From: settle linear TrackTap recording");
+    const auto linear = doc->takeLanded();
+    check(linear && linear->ok && linear->clips.size() == 1, "Audio From: linear TrackTap clip lands");
+    if (linear && linear->ok && linear->clips.size() == 1) {
+        SQLite::Statement clip(db,
+                               "SELECT c.pos_ticks, a.src_start_frames, a.src_len_frames, m.rel_path "
+                               "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                               "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+        clip.bind(1, linear->clips.front());
+        check(clip.executeStep() && clip.getColumn(0).getInt64() == 0 &&
+                  clip.getColumn(1).getInt64() == delay,
+              "Audio From: linear TrackTap advances sourceStartFrame by the source tap's 256-sample latency");
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(clip.getColumn(3).getString()));
+        std::vector<float> pcm(static_cast<std::size_t>(wav.frames()) * 2);
+        const auto start = static_cast<std::uint64_t>(clip.getColumn(1).getInt64());
+        check(wav.channels() == 2 && wav.frames() >= start + 601 &&
+                  wav.read(pcm.data(), static_cast<std::uint32_t>(wav.frames())) == wav.frames() &&
+                  std::abs(pcm[static_cast<std::size_t>(start) * 2] - 0.5f) < 1e-4f &&
+                  std::abs(pcm[static_cast<std::size_t>(start + 600) * 2] - 0.5f) < 1e-4f,
+              "Audio From: recorded impulses align to timeline samples 0 and 600 instead of 256 and 856");
+    }
+
+    // 2. Punched take [600, 1200) (exact ticks: kPPQ / 40 and kPPQ / 20 at 120 BPM / 48 kHz):
+    // must stay open through punchTail to capture impulse at 1100 (which emerges at callback 1356).
+    constexpr std::int64_t punchInTick = textproj::kPPQ / 40;
+    constexpr std::int64_t punchOutTick = textproj::kPPQ / 20;
+    check(edit("transport.setLoop", {{"on", false}, {"start", punchInTick}, {"end", punchOutTick}}) &&
+              edit("transport.setPunch", {{"in", true}, {"out", true}}) && doc->synchronise(),
+          "Audio From: set Punch-In/Out [600, 1200)");
+    doc->prepare(48000, frames);
+    check(doc->startRecording(0, 0, false), "Audio From: start punched TrackTap recording");
+    std::optional<ui::ProjectDocument::TakeLanded> punched;
+    const auto deadline = Clock::now() + 5s;
+    for (std::int64_t stream = 0; !punched && Clock::now() < deadline; stream += frames) {
+        doc->process({outputs, nullptr, 2, 0, frames, stream});
+        doc->tick(stream + frames);
+        punched = doc->takeLanded();
+        if (!punched && stream > 1200 + delay + 4 * frames)
+            std::this_thread::sleep_for(1ms);
+    }
+    check(punched && punched->ok && punched->clips.size() == 1, "Audio From: punched TrackTap clip lands");
+    if (punched && punched->ok && punched->clips.size() == 1) {
+        SQLite::Statement clip(db,
+                               "SELECT c.pos_ticks, c.length_ticks, a.src_start_frames, a.src_len_frames, m.rel_path "
+                               "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                               "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+        clip.bind(1, punched->clips.front());
+        check(clip.executeStep() && clip.getColumn(0).getInt64() == punchInTick &&
+                  clip.getColumn(1).getInt64() == punchOutTick - punchInTick &&
+                  clip.getColumn(3).getInt64() == 600,
+              "Audio From: punched TrackTap keeps all 600 frames across Punch-Out");
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(clip.getColumn(4).getString()));
+        std::vector<float> pcm(static_cast<std::size_t>(wav.frames()) * 2);
+        const auto start = static_cast<std::uint64_t>(clip.getColumn(2).getInt64());
+        check(wav.channels() == 2 && wav.frames() >= start + 600 &&
+                  wav.read(pcm.data(), static_cast<std::uint32_t>(wav.frames())) == wav.frames() &&
+                  std::abs(pcm[static_cast<std::size_t>(start) * 2] - 0.5f) < 1e-4f &&
+                  std::abs(pcm[static_cast<std::size_t>(start + 500) * 2] - 0.5f) < 1e-4f,
+              "Audio From: punched TrackTap captures both sample 600 and sample 1100 (within the final 256-sample tail)");
+    }
+    doc->release();
+}
+
 void trackAudioInputRecording(const std::filesystem::path &dir) {
     class Half final : public device::DeviceInstance {
       public:
@@ -14794,6 +14957,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
+    trackAudioInputRecordingCompensatesSourceLatency(dir);
     unsupportedFormatRefusesRecording(dir);
     recordedAutomationSurvivesSampleRateChange(dir);
     midiReplaceRecordingMutesOldClipAndMonitorsLive(dir);

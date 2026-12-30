@@ -6368,6 +6368,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
     // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
     // plays to what they hear: the input arrives that much later too (SC-694).
+    const auto *realized = session_.graph().current();
     const auto *graph = session_.graph().currentGraph();
     const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
     spec.placementOffsetSamples = deviceLatencySamples + songDelay;
@@ -6379,7 +6380,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
         if (const auto* input = stagedAudioInput(id)) {
-            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::TrackTap, *input});
+            const auto tap = realized ? realized->recordingTapFor(id, *input) : engine::kInvalidNode;
+            const std::int64_t tapDelay = (graph && graph->delayCompensation() && tap != engine::kInvalidNode)
+                ? graph->outputLatencyOf(tap).value_or(std::int64_t{0}) : 0;
+            spec.targets.push_back({id, {0, 1}, tapDelay, engine::RecordingSource::TrackTap, *input});
             continue;
         }
         const auto *track = current->findTrack(id);
