@@ -218,5 +218,63 @@ void warpOnlyValues() {
     refused("INSERT INTO clip_warp_settings(clip_id,texture_grain) VALUES(7,200)","clip_warp_settings","Grain Size");
     refused("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,40000)","clip_beat_origins","1.1.1");
 }
+void unwarpedTransposed() {
+    // A 1 s source window pitched down 12 semitones plays for 2 s; a Start or Loop
+    // past 1 s must recall cleanly and preserve the pitched duration.
+    test::TempDirectory home{"sample_defaults","unwarped_transposed"};
+    std::string error;
+    auto index=library::Index::open(home.path()/"library.sqlite",error,false);
+    if(!index)throw std::runtime_error(error);
+    {
+        Project source,target;original(source);
+        source.store->db().exec("UPDATE audio_clips SET transpose_semis=-12 WHERE clip_id=7;"
+                                "UPDATE clips SET content_offset_ticks=13837824,length_ns=800000000,fade_in_ticks=0,fade_out_ticks=0 WHERE id=7;"
+                                "UPDATE clip_playback_details SET content_offset_ns=1200000000,source_end_ns=2000000000,"
+                                "in_begin_ns=NULL,in_end_ns=NULL,out_begin_ns=NULL,out_end_ns=NULL WHERE clip_id=7");
+        check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None,
+              "save unwarped pitched-down sample defaults starting past unpitched length");
+        auto recalled=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());
+        if(!recalled.edit.ok)std::printf("pitch recall: %s\n",recalled.edit.error.c_str());
+        check(recalled.edit.ok && clip_edit::commitMaterial(*target.store,recalled).ok,
+              "pitched-down sample defaults starting past 1 s recall instead of refusing every drop");
+        if(recalled.edit.ok) {
+            check(target.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=7").getInt64()==800000000,
+                  "recalled pitched-down clip keeps its full 800 ms extent after the 1.2 s Start");
+            const auto expected=render(*source.store,48000,Precision::Float64,38400);
+            const auto actual=render(*target.store,48000,Precision::Float64,38400);
+            check(expected==actual && std::any_of(actual.begin(),actual.end(),[](double x){return x!=0;}),
+                  "recalled pitched-down clip plays identical non-silent PCM to the saved clip");
+        }
+    }
+    {
+        Project source,target;original(source);
+        source.store->db().exec("UPDATE audio_clips SET transpose_semis=-12 WHERE clip_id=7;"
+                                "UPDATE clips SET loop_enabled=1,loop_start_ticks=5765760,loop_len_ticks=11531520,"
+                                "content_offset_ticks=0,length_ns=1500000000,fade_in_ticks=0,fade_out_ticks=0 WHERE id=7;"
+                                "UPDATE clip_playback_details SET content_offset_ns=0,source_end_ns=2000000000,"
+                                "loop_begin_ns=500000000,loop_end_ns=1500000000 WHERE clip_id=7");
+        const auto saved=clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error);
+        if(saved!=library::SampleSettingsProblem::None)std::printf("loop save: %s\n",error.c_str());
+        check(saved==library::SampleSettingsProblem::None,"save unwarped pitched-down loop extending past unpitched length");
+        auto recalled=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());
+        if(!recalled.edit.ok)std::printf("pitch recall: %s\n",recalled.edit.error.c_str());
+        check(recalled.edit.ok && clip_edit::commitMaterial(*target.store,recalled).ok &&
+                  target.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=7").getInt64()==1500000000,
+              "pitched-down loop defaults recall cleanly with full loop end");
+    }
+    {
+        Project source,target;original(source);
+        source.store->db().exec("UPDATE audio_clips SET transpose_semis=12 WHERE clip_id=7;"
+                                "UPDATE clips SET content_offset_ticks=0,length_ns=500000000,fade_in_ticks=0,fade_out_ticks=0 WHERE id=7;"
+                                "UPDATE clip_playback_details SET content_offset_ns=0,source_end_ns=NULL WHERE clip_id=7");
+        check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None,
+              "save unwarped pitched-up sample defaults without explicit source_end_ns");
+        auto recalled=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());
+        if(!recalled.edit.ok)std::printf("pitch recall: %s\n",recalled.edit.error.c_str());
+        check(recalled.edit.ok && clip_edit::commitMaterial(*target.store,recalled).ok &&
+                  target.store->db().execAndGet("SELECT length_ns FROM clips WHERE id=7").getInt64()==500000000,
+              "pitched-up unwarped defaults recall at 0.5 s rather than 1.0 s with trailing silence");
+    }
 }
-int main(){try{ordinary();warped();warpOnlyValues();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+}
+int main(){try{ordinary();warped();warpOnlyValues();unwarpedTransposed();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
