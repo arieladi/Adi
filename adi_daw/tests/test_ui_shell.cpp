@@ -22665,13 +22665,17 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
               "one Undo restores the local signature");
     }
 }
-void midiToolRender(AppCommands &commands, const std::filesystem::path &dir) {
+void midiToolRender(const std::filesystem::path &dir) {
+    settings::AppSettings settings(appdata::App::Daw, dir / "pending-pattern.json");
+    AppCommands commands(settings);
     for (const bool bounce : {false, true}) {
         std::string error;
         auto document = ProjectDocument::open(dir / (bounce ? "preview-bounce.adi" : "preview-freeze.adi"),
                                               true, {}, error);
         check(document != nullptr, "SC-243: open a document for a pending pattern");
         if (!document) return;
+        const juce::File recent(juce::String(media::pathUtf8(document->store().path())));
+        commands.rememberProject(recent);
         auto content = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
             commands, document->views(), document->sessionState(), "pending-pattern");
         AdiWindow window(std::move(content), commands, false);
@@ -22706,6 +22710,20 @@ void midiToolRender(AppCommands &commands, const std::filesystem::path &dir) {
             if (stored()) root.command(AppCommands::Undo);
             root.frame();
             tools->offset.setValue(5, juce::sendNotificationSync);
+            auto *bar = window.menu();
+            const auto fileIndex = bar->getMenuBarNames().indexOf("File");
+            const auto files = bar->getMenuForIndex(fileIndex, "File");
+            bool opened = false;
+            root.openProjectFile = [&](const juce::File &file) { opened = file == recent && stored(); };
+            for (juce::PopupMenu::MenuItemIterator it(files, true); it.next();)
+                if (it.getItem().text == recent.getFileNameWithoutExtension() && it.getItem().isEnabled)
+                    bar->menuItemSelected(it.getItem().itemID, fileIndex);
+            root.openProjectFile = nullptr;
+            check(opened, "SC-243: Open Recent sees the pending notes before switching projects");
+            tools->cancel();
+            if (stored()) root.command(AppCommands::Undo);
+            root.frame();
+            tools->offset.setValue(6, juce::sendNotificationSync);
         }
         check(tools->image() && root.command(bounce ? AppCommands::BounceToNewTrack : AppCommands::FreezeTrack) &&
                   document->trackRenderRunning() && stored(),
@@ -22959,6 +22977,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                 restore();
             }
             preview();
+            check(panel.toggleLoop() && storedVelocity() == velocity && root.command(C::Undo) && committed(),
+                  "SC-243: Loop is a separate edit after the Shaper");
+            restore();
+            preview();
             panel.showEnvelopes(true);
             check(committed(), "SC-243: settle before an envelope edit captures the song version");
             panel.showEnvelopes(false);
@@ -22980,6 +23002,39 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             root.endMixerDrag = nullptr;
             restore();
 
+            DeviceChainStrip chain(root);
+            auto publication = std::make_shared<ParameterPublication>();
+            DevicePanelData target;
+            target.id = 17;
+            target.instance = 7;
+            target.available = true;
+            publication->push_back(target);
+            chain.publication = [&] { return publication; };
+            chain.gesture = [&](auto...) { return committed(); };
+            chain.guardedGesture = [&](const auto &...) { return committed(); };
+            chain.guardedPairGesture = [&](const auto &...) { return committed(); };
+            preview();
+            check(chain.edit(target.id, "gain", engine::ParamEventKind::Begin, .5),
+                  "SC-243: a device knob begins after the Shaper edit");
+            restore();
+            preview();
+            check(chain.editExpected(target, "gain", engine::ParamEventKind::Begin, .5),
+                  "SC-243: a guarded device knob begins after the Shaper edit");
+            restore();
+            preview();
+            const engine::ParameterPair pair{{{"frequency", .5}, {"gain", .5}}};
+            std::shared_ptr<const gesture::OwnerToken> owner;
+            check(chain.editPairExpected(target, pair, engine::ParameterPairEvent::Begin, owner),
+                  "SC-243: a paired device drag begins after the Shaper edit");
+            restore();
+
+            preview();
+            ed.contextOverride = true;
+            check(root.command(C::Duplicate) && storedVelocity() == velocity &&
+                      root.command(C::Undo) && committed(),
+                  "SC-243: Edit > Duplicate keeps the Shaper edit on the original note");
+            ed.contextOverride.reset();
+            restore();
             ed.select({});
             panel.setToolsTab(4);
             const int grid = static_cast<int>(panel.quantizeValue()) + 1;
@@ -59456,7 +59511,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--midi-tools-only") {
         clipViewTools(commands, temp.path());
-        midiToolRender(commands, temp.path());
+        midiToolRender(temp.path());
         clipViewClipTime(commands, temp.path());
         std::printf("%d checks, %d failures (MIDI tools)\n", checks, failures);
         return failures ? 1 : 0;
@@ -64193,7 +64248,7 @@ int main(int argc, char **argv) {
     trace("clipControllerEnvelope", [&] { clipControllerEnvelope(commands, temp.path()); });
     trace("clipViewFields", [&] { clipViewFields(commands, temp.path()); });
     trace("clipViewTools", [&] { clipViewTools(commands, temp.path()); });
-    trace("midiToolRender", [&] { midiToolRender(commands, temp.path()); });
+    trace("midiToolRender", [&] { midiToolRender(temp.path()); });
     trace("clipViewMore", [&] { clipViewMore(commands, temp.path()); });
     trace("noteEditorThemeRows", [&] { noteEditorThemeRows(commands, temp.path()); });
     trace("clipViewTime", [&] { clipViewTime(commands, temp.path()); });
