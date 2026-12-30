@@ -20840,6 +20840,38 @@ void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &
 // on an empty MIDI lane, Insert Empty MIDI Clip(s) on a time selection), and its notes are added,
 // moved, resized, given velocities and deleted with the mouse and the keys, each gesture one undo
 // step, a drag previewed while it is held, and a refused op leaving the notes as they were.
+// Repeat an edit just before its normal release test, cancelling instead of committing.
+void escapeNoteDrag(AdiRootComponent &root, OpSubmitter &ops, juce::Point<float> start, juce::Point<float> end,
+                    const char *what, juce::ModifierKeys mods = {}) {
+    auto &ed = root.clipView.notes;
+    const auto head = [&] { return ops.nextUndo() ? ops.nextUndo()->txnId : 0; };
+    const auto prior = head();
+    ed.mouseDown(pressAt(ed, start, mods));
+    ed.mouseDrag(dragAt(ed, start, end, mods));
+    const auto chosen = ed.selected();
+    const auto clear = [&] {
+        for (const auto &note : root.clipView.details()->notes) {
+            const auto shown = ed.shown(note);
+            if (shown.startTicks != note.startTicks || shown.durationTicks != note.durationTicks ||
+                shown.velocity != note.velocity || shown.key != note.key)
+                return false;
+        }
+        return ed.drawnSteps().empty() && ed.shapedVelocities().empty() && ed.trimmedLengths().empty();
+    };
+    check(!clear(), (std::string(what) + " has a preview").c_str());
+    const bool handled = ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    check(handled && clear() && ed.selected() == chosen, (std::string("Escape drops only the preview for ") + what).c_str());
+    ed.mouseDrag(dragAt(ed, start, end.translated(1.f, 1.f), mods));
+    ed.mouseUp(dragAt(ed, start, end, mods));
+    root.frame();
+    check(clear() && head() == prior && ed.selected() == chosen, (std::string("no edit on release for ") + what).c_str());
+    if (head() != prior) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
+    if (ed.selected() != chosen)
+        ed.select(chosen);
+}
 void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "clip-view-notes.adi", err);
@@ -20945,6 +20977,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
           "a double-click adds E3 on the second beat, a beat long, velocity 100, selected, one undo step");
 
     // Dragged by its body: a grid step later and two keys up, previewed while held, one step on release.
+    escapeNoteDrag(root, submitter, centre(0), centre(0).translated(static_cast<float>(step), 0.f), "note move");
     auto from = centre(0);
     ed.mouseDown(pressAt(ed, from));
     ed.mouseDrag(dragAt(ed, from, {from.x + static_cast<float>(step), from.y - static_cast<float>(2 * kh)}));
@@ -20959,6 +20992,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     // Its end edge dragged a step right: twice as long.
     auto box = *ed.boxOf(note(0));
     from = {static_cast<float>(static_cast<int>(box.x + box.width) - 2), static_cast<float>(box.y + box.height / 2)};
+    escapeNoteDrag(root, submitter, from, from.translated(static_cast<float>(step), 0.f), "note end");
     ed.mouseDown(pressAt(ed, from));
     ed.mouseDrag(dragAt(ed, from, {from.x + static_cast<float>(step), from.y}));
     ed.mouseUp(pressAt(ed, {from.x + static_cast<float>(step), from.y}));
@@ -20970,6 +21004,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     // takes both back.
     box = *ed.boxOf(note(0));
     from = {static_cast<float>(static_cast<int>(box.x) + 1), static_cast<float>(box.y + box.height / 2)};
+    escapeNoteDrag(root, submitter, from, from.translated(static_cast<float>(step), 0.f), "note start");
     ed.mouseDown(pressAt(ed, from));
     ed.mouseDrag(dragAt(ed, from, {from.x + static_cast<float>(step), from.y}));
     ed.mouseUp(pressAt(ed, {from.x + static_cast<float>(step), from.y}));
@@ -20986,6 +21021,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     const float markerX = static_cast<float>(vel.getX() + static_cast<int>(ed.time.x(2 * bar + note(0).startTicks)));
     const int downTo = static_cast<int>(velocityY(50, vTop, vHeight));
     const juce::Point<float> marker(markerX, static_cast<float>(static_cast<int>(velocityY(100, vTop, vHeight))));
+    escapeNoteDrag(root, submitter, marker, {markerX, static_cast<float>(downTo)}, "velocity");
     ed.mouseDown(pressAt(ed, marker));
     ed.mouseDrag(dragAt(ed, marker, {markerX, static_cast<float>(downTo)}));
     ed.mouseUp(pressAt(ed, {markerX, static_cast<float>(downTo)}));
@@ -23698,6 +23734,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     const auto xAt = [&](std::int64_t tick) { return static_cast<float>(area.getX() + static_cast<int>(ed.time.x(tick))); };
     const auto yOf = [&](int key) { return static_cast<float>(area.getY() + *ed.keys.y(key) + kh / 2); };
     const auto countBefore = panel.details()->notes.size();
+    escapeNoteDrag(root, submitter, {xAt(4 * beat) + 5.f, yOf(67)}, {xAt(6 * beat) + 5.f, yOf(62)}, "draw notes");
     ed.mouseDown(pressAt(ed, {xAt(4 * beat) + 5.f, yOf(67)}));
     ed.mouseDrag(dragAt(ed, {xAt(4 * beat) + 5.f, yOf(67)}, {xAt(6 * beat) + 5.f, yOf(62)}));
     check(ed.drawnSteps() == std::vector<std::int64_t>({4 * beat, 5 * beat, 6 * beat}) && panel.details()->notes.size() == countBefore,
@@ -23906,6 +23943,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
         if (n.startTicks >= 0 && n.startTicks <= 6 * beat)
             ++under;
     const auto beforeStroke = submitter.nextUndo()->txnId;
+    escapeNoteDrag(root, submitter, strokeFrom, strokeTo, "velocity shape");
     ed.mouseDown(pressAt(ed, strokeFrom));
     ed.mouseDrag(dragAt(ed, strokeFrom, strokeTo));
     check(ed.shapedVelocities().size() == under && under >= 6 && submitter.nextUndo()->txnId == beforeStroke,
@@ -23951,6 +23989,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     panel.mouseUp(pressAt(panel, panel.trimBox().getCentre().toFloat()));
     check(ed.trimMode() && !ed.drawMode(), "the header's Trim switch turns the trim tool on");
     const juce::Point<float> cutFrom(xAt(2 * beat) + 3.f, yOf(60) - 3.f), cutTo(xAt(2 * beat) + 3.f, yOf(60) + 3.f);
+    escapeNoteDrag(root, submitter, cutFrom, cutTo, "trim");
     ed.mouseDown(pressAt(ed, cutFrom));
     ed.mouseDrag(dragAt(ed, cutFrom, cutTo));
     check(ed.trimmedLengths() == std::vector<std::pair<std::uint64_t, std::int64_t>>{{1, 2 * beat}} && note(1).durationTicks == 3 * beat &&
@@ -23974,6 +24013,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     const double hHeight = hLane.getHeight() - 10;
     const int v1 = note(1).velocity, v2 = note(2).velocity;
     const juce::Point<float> grabTilt = tilt.getCentre().toFloat();
+    escapeNoteDrag(root, submitter, grabTilt, grabTilt.translated(0.f, -8.f), "tilt handle");
     ed.mouseDown(pressAt(ed, grabTilt));
     ed.mouseDrag(dragAt(ed, grabTilt, {grabTilt.x, grabTilt.y - 8.f}));
     const int raised = std::clamp(static_cast<int>(std::lround(v2 + 8. * 127. / hHeight)), 1, 127);
@@ -24182,6 +24222,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         root.frame();
         const auto lower = marker.translated(0.f,12.f);
         const auto before = submitter.nextUndo()->txnId;
+        escapeNoteDrag(root, submitter, marker, lower, "deviation", juce::ModifierKeys(command));
         ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
         ed.mouseDrag(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
         check(submitter.nextUndo()->txnId == before, "SC-230: deviation drag is only a preview until release");
@@ -24226,6 +24267,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseUp(pressAt(ed,chance));
         check(note(2).probability == 5100, "SC-230: pressing and releasing the marker leaves Chance alone");
         markerSlip(chance, {}, "SC-230: a one-pixel slip leaves Chance and Undo alone");
+        escapeNoteDrag(root, submitter, chance, bottom, "chance");
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseDrag(dragAt(ed,chance,bottom));
         check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
@@ -24795,6 +24837,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.select({});
         ed.setDrawMode(true);
         const juce::Point<float> from1(mark(4 * beat, 30).x + 2.f, yOf(30)), to1(mark(6 * beat, 30).x + 2.f, yOf(30));
+        escapeNoteDrag(root, submitter, from1, to1, "velocity draw");
         ed.mouseDown(pressAt(ed, from1));
         ed.mouseDrag(dragAt(ed, from1, to1));
         ed.mouseUp(dragAt(ed, from1, to1));
@@ -26158,6 +26201,7 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
               "with several notes selected a pair of markers stands at the selection's start and end, in their own strip between the ruler and the key tracks");
         // The End marker dragged from beat 4 to beat 6: half as long again. The F3 at 5 is not selected and stays.
         const auto unwritten = submitter.nextUndo()->txnId;
+        escapeNoteDrag(root, submitter, at(song(4 * beat)), at(song(6 * beat), 2.f), "stretch");
         ed.mouseDown(pressAt(ed, at(song(4 * beat))));
         ed.mouseDrag(dragAt(ed, at(song(4 * beat)), at(song(6 * beat), 2.f)));
         check(ed.stretchSpan() == Span({song(0), song(6 * beat)}) && submitter.nextUndo()->txnId == unwritten && note(3).startTicks == 2 * beat,
@@ -59570,6 +59614,12 @@ int main(int argc, char **argv) {
         clipViewFields(commands, temp.path());
         clipViewTools(commands, temp.path());
         clipWaveforms(commands, temp.path());
+        clipViewNotes(commands, temp.path());
+        clipViewMore(commands, temp.path());
+        clipViewTime(commands, temp.path());
+        clipViewTime(commands, temp.path(), true);
+        clipViewClipTime(commands, temp.path());
+        sampleEditorMouse(commands, settings, temp.path());
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
