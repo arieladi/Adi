@@ -13929,6 +13929,27 @@ void outsideDeferredKnob(const std::filesystem::path &dir) {
           "a second outside edit can arrive before the first acknowledgement is drained");
 }
 
+void outsideWhenQuiet(const std::filesystem::path &dir) {
+    for (const bool duringClone : {false, true}) {
+        SharedWindows pair(dir / (duringClone ? "busy-clone.adi" : "busy-poll.adi"));
+        auto *device = pair.instance(*pair.first);
+        if (duringClone) {
+            pair.turn(*pair.first, "gain", 0.6);
+            pair.other->tick(100);
+            pair.onLoad = [device] { device->pending = device->getParam("gain"); };
+        } else {
+            device->pending = device->getParam("gain");
+        }
+        pair.turn(*pair.other, "cutoff", 0.8);
+        pair.first->tick(200);
+        check(device->pending && pair.follows("cutoff", 0.5), "busy controls defer outside changes");
+        device->processPending();
+        pair.first->tick(300);
+        check(pair.follows("cutoff", 0.8) && pair.savesCleanly(),
+              "a quiet device catches up without another database change");
+    }
+}
+
 void outsideDeviceEdits(const std::filesystem::path &path) {
     const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
         if (request.ref && request.ref->uid == "test.outside-device")
@@ -14918,6 +14939,7 @@ int main(int argc, char **argv) {
         closeChecksCheckpoint(daily.path());
         outsideAfterLocalKnob(daily.path());
         outsideDeferredKnob(daily.path());
+        outsideWhenQuiet(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
     }

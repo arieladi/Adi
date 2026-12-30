@@ -226,6 +226,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     struct Attached {
         Recorded recorded;
         bool outsideConflict = false;
+        bool outsideRetry = false;
         bool recalledOutside = false;
         struct StateAcknowledgement {
             std::uint64_t epoch = 0;
@@ -278,6 +279,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     void stampOwnGroup(std::int64_t,Attached&,std::vector<OpRequest>&,std::size_t first,bool state,std::uint64_t ordinal=0);
     void acknowledgeState(Attached&, std::uint64_t epoch);
     void settleStateAcknowledgement(Attached&);
+    bool outsideBusy(std::int64_t id, const Attached&) const noexcept;
     std::size_t snapshotOne(std::int64_t id, Attached& a, std::vector<OpRequest>& out, bool save);
     void rereadParams(std::int64_t id, Attached& a);
     std::pair<ParameterImage, bool> rebaseEditorOpening(const Attached::Editor&, const ParameterImage&,
@@ -797,7 +799,12 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
         try {
             // Promotion records the durable image without replaying an older
             // preview over an already-owned younger live gesture.
-            committed=committedImage(store,found->second.committed);base=at;
+            // A late promotion must neither absorb a pending outside knob
+            // nor replace an already recalled image with this older gesture.
+            const auto& device = found->second;
+            committed = device.outsideConflict || device.recalledOutside
+                ? device.committed : committedImage(store, device.committed);
+            base=at;
             found->second.committed=committed;
             return result(gesture::PresentationState::Current);
         } catch(const std::exception& error){return result(gesture::PresentationState::Refused,error.what());}
@@ -1067,6 +1074,7 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
     a.session = session;
     a.recorded = rec ? *rec : Recorded{};
     a.outsideConflict = false;
+    a.outsideRetry = false;
     a.recalledOutside = false;
     a.sessionLife = session ? session->lifetimeToken() : std::weak_ptr<const void>{};
     a.name = inst.identity().name;
@@ -2473,6 +2481,22 @@ bool ParamOps::Runtime::appliedImpl(const Payload& payload, std::int64_t nowMs, 
     return true;
 }
 
+bool ParamOps::Runtime::outsideBusy(std::int64_t id, const Attached& a) const noexcept {
+    return a.inst->stateEpoch() != a.seenEpoch || a.capture->hasPendingEvents() ||
+           a.inst->hasPendingParamChanges() || a.captureBlocked ||
+           std::any_of(gestures_.begin(), gestures_.end(), [id](const auto& task) {
+               return task->deviceId == id && !task->terminal();
+           });
+}
+
+bool ParamOps::hasReadyOutsideRetry() const noexcept {
+    for (const auto& [id, a] : runtime_->devices_)
+        if (a.outsideRetry && a.active && a.inst && !a.sessionLife.expired() &&
+            a.session->resolveDevice(a.runtimeToken) == a.inst && !runtime_->outsideBusy(id, a))
+            return true;
+    return false;
+}
+
 void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const EditorClone& makeClone) {
     auto& owner = *runtime_;
     if (owner.followingOutsideEdits_ || owner.snapshottingDevices_ || owner.pumpingGestures_)
@@ -2507,6 +2531,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         auto saved = Runtime::Recorded::fromRows(stateRows(store, id), params);
         if (saved == attachedPtr->recorded) {
             attachedPtr->outsideConflict = false;
+            attachedPtr->outsideRetry = false;
             continue;
         }
 
@@ -2514,11 +2539,8 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         // a pending touch or a refused recall must keep the stored version
         // safe while leaving the user a chance to recover the live edit.
         attachedPtr->outsideConflict = true;
-        if (attachedPtr->inst->stateEpoch() != attachedPtr->seenEpoch || attachedPtr->capture->hasPendingEvents() ||
-            attachedPtr->inst->hasPendingParamChanges() || attachedPtr->captureBlocked ||
-            std::any_of(owner.gestures_.begin(), owner.gestures_.end(), [id](const auto& task) {
-                return task->deviceId == id && !task->terminal();
-            })) continue;
+        attachedPtr->outsideRetry = owner.outsideBusy(id, *attachedPtr);
+        if (attachedPtr->outsideRetry) continue;
         ParameterImage live;
         if (attachedPtr->inst->identity().format != "internal") {
             if (!owner.readSnapshotImage(*attachedPtr, live).ok()) continue;
@@ -2548,18 +2570,15 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
                 found = owner.devices_.find(id);
                 const auto afterMarks = fence ? fence->watermarks() : gesture::detail::StateProducerFence::Watermarks{};
                 if (!sameRoles || !source.alive() || !source.sameConnection(owner.replay_->source) ||
-                    source.sequence() != sequence || found == owner.devices_.end() || !found->second.active ||
-                    !found->second.inst || found->second.sessionLife.expired() ||
-                    found->second.session->resolveDevice(token) != found->second.inst ||
-                    found->second.inst->stateEpoch() != epoch || found->second.capture->hasPendingEvents() ||
-                    found->second.inst->hasPendingParamChanges() || found->second.captureBlocked ||
-                    afterMarks.reserved != marks.reserved || afterMarks.fault || afterMarks.closed ||
-                    std::any_of(owner.gestures_.begin(), owner.gestures_.end(), [id](const auto& task) {
-                        return task->deviceId == id && !task->terminal();
-                    }) ||
-                    Runtime::Recorded::fromRows(stateRows(store, id), parameterRows(store, id)) != saved)
-                    continue;
+                    found == owner.devices_.end() || !found->second.active || !found->second.inst ||
+                    found->second.sessionLife.expired() || found->second.session->resolveDevice(token) != found->second.inst ||
+                    afterMarks.fault || afterMarks.closed) continue;
                 attachedPtr = &found->second;
+                // Loading a clone can pump input even after a quiet first check.
+                attachedPtr->outsideRetry = owner.outsideBusy(id, *attachedPtr) || source.sequence() != sequence ||
+                    attachedPtr->inst->stateEpoch() != epoch || afterMarks.reserved != marks.reserved;
+                if (attachedPtr->outsideRetry ||
+                    Runtime::Recorded::fromRows(stateRows(store, id), parameterRows(store, id)) != saved) continue;
                 // The loader can yield to an editor with no epoch notification.
                 ParameterImage after;
                 if (!owner.readSnapshotImage(*attachedPtr, after).ok() ||

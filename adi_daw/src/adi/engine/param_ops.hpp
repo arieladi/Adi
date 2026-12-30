@@ -193,6 +193,7 @@ public:
     using EditorClone = std::function<std::unique_ptr<device::DeviceInstance>(std::int64_t, std::string&)>;
     /// Owner thread, when a different connection has written to the project.
     void followOutsideEdits(const Store& store, std::int64_t nowMs, const EditorClone& = {});
+    [[nodiscard]] bool hasReadyOutsideRetry() const noexcept;
 
     /// N47: source notifications only enqueue owned committed batches. Before
     /// destructive delivery, transfer pending parameter/state input into owned

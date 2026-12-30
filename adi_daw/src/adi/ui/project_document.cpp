@@ -928,12 +928,15 @@ bool ProjectDocument::pollProjectWrites() {
     try {
         // SQLite increments this connection's value only for other connections.
         const auto version = db.execAndGet("PRAGMA main.data_version").getInt64();
-        if (version == windowHistory_->version) return true;
+        const bool changed = version != windowHistory_->version;
+        if (!changed && !parameterOps_.hasReadyOutsideRetry()) return true;
         const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
         parameterOps_.followOutsideEdits(*store_, captureNowMs(), clone);
-        view_.refresh(*store_, session_.overriddenLanes());
-        windowHistory_->observeHead(History(*store_).head());
-        windowHistory_->version = version;
+        if (changed) {
+            view_.refresh(*store_, session_.overriddenLanes());
+            windowHistory_->observeHead(History(*store_).head());
+            windowHistory_->version = version;
+        }
         return true;
     } catch (const std::exception &e) {
         error_ = e.what(); // Keep the old version and retry after contention clears.
