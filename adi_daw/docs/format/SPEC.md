@@ -78,7 +78,7 @@ is merely advisory is a trap. See ADR-0029.
 
 ```sql
 PRAGMA application_id = 1094994225;
-PRAGMA user_version   = 1030;          -- schema 1.30
+PRAGMA user_version   = 1031;          -- schema 1.31
 PRAGMA page_size      = 4096;          -- set before the first write; see §3.4
 PRAGMA encoding       = 'UTF-8';
 PRAGMA foreign_keys   = ON;
@@ -890,20 +890,81 @@ reads only the conventional route.
 
 
 Track hardware audio endpoints use physical channel references. External
-inputs use `tracks.input_ref`. The staged 1.31 Audio To choice (ADR-0288)
-uses `track_outputs.output_ref` for `ext_out`. Both use `ext:mono:N` for
+inputs use `tracks.input_ref`. Since schema 1.31 the Audio To choice Ext.
+Out (ADR-0288) uses `track_outputs.output_ref`. Both use `ext:mono:N` for
 channel N or `ext:stereo:L` for L and L+1, with a positive decimal integer
 in ASCII, no leading zeros and no suffix. L can be even. Channels start
-at one. An unavailable reference stays stored and silent. Main Out and Cue
-Out keep their own zero-based convention. Legacy audio routes from a track
-to `hw_out` remain outside the playback plan.
+at one. An unavailable reference stays stored and silent. A mono output
+takes (L + R) x 0.5 on its one channel (ADR-0288 d5, SC-615). Main Out and
+Cue Out use the same grammar from 1.31 and still read their old zero-based
+pair indices (§8.4). Legacy audio routes from a track to `hw_out` remain
+outside the playback plan.
+
+**Audio From and Audio To (schema 1.31; SC-277, SC-331, SC-628; ADR-0288
+d7 to d9, ADR-0292).** `track_inputs` holds at most one Audio From row per
+receiving audio track. It names the source track and its tap: `pre_fx`
+(before its effects), `post_fx` (after them), `post_mixer` (after its
+mixer), or `plugin_output`, one output of a hosted instrument on the source
+track. Only `plugin_output` sets `source_device_id`, the device instance,
+and `output_index`, the VST3 audio output bus index or the CLAP output port
+id, from 0 to 4294967294; the three track taps leave both NULL. A track
+never takes its own audio. The receiver owns the row and deleting it
+deletes the row. A source is a reference: deleting a source track removes
+its listeners' rows in the same captured edit, and Undo puts them back, so
+a copy of the source follows no ownership edge into other tracks. Deleting
+the source device removes its routes the same way. The device sits on a
+top-level chain of the source track; a reader reports a row whose device
+does not. Moving the device off that track or into a rack chain clears the
+route in the same edit. An output that is not
+available stays stored and silent. The index `track_inputs_source` finds a
+source's listeners.
+
+`track_outputs` holds at most one Audio To mode per track: `sends_only` or
+`ext_out`. No row means the track feeds its saved destination, or its
+parent, or Main. Both modes bypass that destination and keep the sends,
+the sidechain keys and hardware MIDI. Only `ext_out` has an `output_ref`,
+in the grammar above. An offline render of Main leaves an Ext. Out track
+out but keeps what its sends put into the returns. The earlier preview's
+`no_output` mode is not in the format (ADR-0283 d11).
+
+A frozen track's own Audio To is not in its frozen render, and neither is
+an Audio From other than a plug-in output, because a frozen track monitors
+no input. Both stay editable and keep the freeze. A plug-in output feed and
+the Audio To of a child inside a frozen group are in the render.
+
+When a frozen track hears another track's plug-in output, the source's
+clips, devices, device automation and plug-in state are in the render. Its
+fader, pan, split pan, mute, solo, lock, place in the track list and Audio
+To are not, because the output leaves the plug-in before them. They stay
+editable on the source and keep the freeze. Another track's Audio To counts
+only where Normal would send its sound into the render. No render plays a
+monitored Audio From other than a plug-in output, so only that one counts
+on any track.
+
+The essential project marker `org.adidaw.track-routing/audio_io`, minimum
+reader 1031, says that a reader which ignores these tables would play a
+different sound. Every 1.31 song carries it for the life of the schema, with
+routes or without: a new song from `schema.sql`, an older song from the
+1.31 step of its upgrade. Its row id is -1031. Every 1.31 song already holds
+a row at id 0 (the 1.30 marker, or the row of another tool that sent the
+1.30 marker below it, §6.4), so the marker leaves max(id) as it was and
+every edit gets the id it got before 1.31. Should another row already hold
+-1031, the marker goes one below the lowest id. A history state saved
+before 1.31 has no marker; restoring it into a 1.31 song keeps the marker
+(§8.6). A reader without the code that reads both tables is told the
+marker's name, opens the song read-only and refuses playback and
+rendering. A reader that has both tables and reads them keeps editing the
+song (§11). The earlier preview's marker
+was `org.adidaw.track-routing/audio_routes`; no released schema wrote it,
+and a reader that meets it opens the song read-only.
 
 The `routing` table connects tracks, sends, sidechains, and VCA control links. A row is
 `(src_kind, src_id) → (dst_kind, dst_id)` with `kind ∈ {main, send, sidechain,
 vca, cue}`, `gain`, `pan`, `pre_fader`, `enabled`.
 
-Audio To selects one direct destination. The staged `sends_only` and `ext_out`
-modes suppress any saved main route while preserving sends and sidechains.
+Audio To selects one direct destination. The `sends_only` and `ext_out`
+modes of `track_outputs` (schema 1.31) suppress any saved main route while
+preserving sends and sidechains.
 
 **The endpoint kinds are of two sorts, and a reader must treat them
 differently:**
@@ -1493,14 +1554,15 @@ never serialized into this metadata. `referenceFromRole` distinguishes a zero
 role still takes effect after a Cue Volume/output edit. Reference designation belongs to project
 format N38; an explicit performance audition target is not a substitute role.
 
-In staged 1.31 (ADR-0291), `cue.controls` writes `output_ref` (Cue) and
+Since schema 1.31 (ADR-0291), `cue.controls` writes `output_ref` (Cue) and
 `main_output_ref` (Main) as `ext:stereo:L` or `ext:mono:N`. Physical numbers
 are one-based, 1 through 64, with stereo pairs starting on 1 through 63.
 The existing `cue.setOutput` and `mixer.setMainOutput` operations each take
 `output_ref`. Readers still accept the old zero-based stereo pair indices
 `first` and `main_first` (both operations used `first`). Absent Main means 1/2.
-These are saved performance controls in the existing session row. Until the
-1.31 routing tables are present, writers retain the old stereo indices.
+These are saved performance controls in the existing session row. Where the
+1.31 routing tables are absent (an older song opened read-only), writers
+retain the old stereo indices and refuse `output_ref`.
 
 The monitor identity matters: restoring a plugin window to `x=3200` on a machine
 that no longer has a second monitor puts it offscreen. Readers MUST clamp
@@ -1554,11 +1616,12 @@ A file older than 1.3 has no `history_snapshots` table; a 1.3 reader treats that
 as "no snapshots".
 
 A history state saved by an older minor lacks the markers that the song's
-own minor writes. Restoring it, by any path, writes them again: in a 1.30
-song, `org.adidaw.clip-warp/settings` at id 0 (§6.4). No allocator hands out
-0 and the marker leaves max(id) as it was, so the edits recorded around that
-state still Undo and Redo, and a row inserted with no id gets the id it got
-before.
+own minor writes. Restoring it, by any path, writes them again: from 1.30,
+`org.adidaw.clip-warp/settings` at id 0 (§6.4); from 1.31,
+`org.adidaw.track-routing/audio_io` at id -1031 (§6.7). No allocator hands
+out either id and neither marker moves max(id), so the edits recorded
+around that state still Undo and Redo, and a row inserted with no id gets
+the id it got before.
 
 ### 8.7 Agent requests (schema 1.4)
 
@@ -1825,8 +1888,21 @@ empty, and writes one row: the essential project marker
 that an older edit's Undo puts a row back under, nor change the id that
 SQLite gives a row inserted with no id (max(id)+1). No
 other row is written, and the Warp maps of existing clips are kept byte for
-byte.
+byte. An older ADI without the Warp code names the marker and refuses to
+play or render a 1.30 song. ADI has not been released, so no build of that
+kind is in anybody's hands.
 1.29 stays empty (ADR-0318 d12).
+
+Schema 1.31 adds only `track_inputs`, its index `track_inputs_source` and
+`track_outputs`, all empty, and writes one row: the essential project
+marker `org.adidaw.track-routing/audio_io` with minimum reader 1031, under
+id -1031 (§6.7). The 1.30 marker at id 0 already keeps max(id) at 0 or
+above, so the new row takes no id an older edit's Undo puts back and
+changes no id SQLite gives a row inserted with no id. No route is written:
+every track of an older song keeps its destination, its input and its
+sends. An older ADI without the track-routing code names the marker and
+refuses to play or render a 1.31 song. ADI has not been released, so no
+build of that kind is in anybody's hands.
 
 Schema 1.14 adds only track_recording_options, keyed by track_id. It stores
 record_enabled/record_grid, play_enabled/play_grid/play_forgiveness_ms and
