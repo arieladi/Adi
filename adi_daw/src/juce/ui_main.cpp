@@ -2855,8 +2855,10 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         // The timer and posted callbacks read root_; the window's teardown can run them (walk-A A27).
         releaseWindow(window_, root_);
-        if (!afterHistoryReload)
+        if (!afterHistoryReload) {
+            yieldProjectBackup();
             closeProject(takeSettled);
+        }
         document_ = std::move(next);
         startupTakeOpeningNotice_.clear();
         startupScanNotice_.reset();
@@ -5539,6 +5541,27 @@ class AdiApplication final : public juce::JUCEApplication,
                               pendingProjectBackups_.front().source.sameConnection(appliedSource(document_->store())) &&
                               backupSchedule_.due(later + backup::Schedule::interval),
                           "automatic backups follow the restored song and remain scheduled");
+                    // Pin the old connection until install waits for the backup.
+                    backup::Job pinned;
+                    const bool prepared = document_ && !backupJob_.valid() &&
+                        backup::prepare(document_->store(), juce::Time::currentTimeMillis() * 1000, pinned).ok;
+                    check(prepared, "a timed backup can pin the restored song");
+                    if (prepared) {
+                        const auto nextFile = exportDoorsProbe_.getSiblingFile("AfterHistory.adi");
+                        auto nextSong = ProjectDocument::open(pathFromUtf8(nextFile.getFullPathName().toStdString()),
+                                                              true, {}, reloadError);
+                        BackupRequest request{document_->store().path(), appliedSource(document_->store()), {}};
+                        backupJob_ = std::async(std::launch::deferred, [job = std::move(pinned), request]() mutable {
+                            job.file = StoreFileSave{};
+                            return BackupJobResult{std::move(request), {false, "cancelled", {}}, {}, true};
+                        });
+                        const bool switched = nextSong && install(nextFile, false, std::move(nextSong), projectPlugins_);
+                        check(switched && backupJob_.valid() &&
+                                  backupJob_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready,
+                              "switching songs releases the backup reader before closing the old song");
+                        yieldProjectBackup();
+                        if (backupJob_.valid()) (void)backupJob_.get();
+                    }
                 }
             }
         }
