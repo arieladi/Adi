@@ -783,12 +783,12 @@ bool NoteEditor::copyOrCutSelected(bool cut) {
     const auto edited = clip->id;
     if (cut) {
         auto edit = span
-            ? deleteNotes(*clip, timed)
+            ? MultiEdit{deleteNotes(*clip, timed), {}}
             : across([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
                   return deleteNotes(of, ids);
               });
-        for (auto &op : edit.ops)
-            op.label = edit.ops.size() == 1 ? "Cut Note" : "Cut Notes";
+        for (auto &op : edit.edit.ops)
+            op.label = edit.edit.ops.size() == 1 ? "Cut Note" : "Cut Notes";
         if (!commit(std::move(edit)))
             return false;
     }
@@ -856,11 +856,11 @@ bool NoteEditor::duplicate() {
     const auto *clip = panel.details();
     if (clip == nullptr)
         return false;
-    if (selected_.empty()) {
+    if (!anySelected()) {
         // SC-233: time selected and no note: the notes that begin in it are copied to the time after
         // it, which becomes the time selected, as Live's Duplicate does.
         const auto span = timeSelection();
-        if (!span || anySelected())
+        if (!span)
             return false;
         const auto window = ClipWindow::of(*clip);
         const auto ids = notesInTime();
@@ -872,8 +872,13 @@ bool NoteEditor::duplicate() {
         selectTime(span->second, span->second + (span->second - span->first));
         return true;
     }
-    return commit(copyNotes(*clip, selected(), spanOf(*clip, selected()), 0,
-                            selected_.size() == 1 ? "Duplicate Note" : "Duplicate Notes"));
+    const auto range = selectedNoteSpan();
+    if (!range)
+        return false;
+    const auto step = range->second - range->first;
+    return commit(across([step](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+        return copyNotes(of, ids, step, 0, ids.size() == 1 ? "Duplicate Note" : "Duplicate Notes");
+    }));
 }
 int NoteEditor::barsHeight() const noexcept {
     const auto count = panel.others().size();
@@ -1107,17 +1112,18 @@ void NoteEditor::rehome(std::int64_t from, std::int64_t to) {
     if (!mine.empty())
         otherSelection(from) = std::move(mine);
 }
-NoteEdit NoteEditor::across(const Build &build) const {
-    NoteEdit all;
+NoteEditor::MultiEdit NoteEditor::across(const Build &build) const {
+    MultiEdit out;
+    auto &all = out.edit;
     const auto *clip = panel.details();
     if (clip == nullptr)
-        return all;
+        return out;
     // The edited clip first; then, with Focus off, every other shown clip that has notes selected.
     // One clip's refusal refuses the whole gesture.
     if (!selected_.empty() || !anySelected())
         all = build(*clip, selected());
     if (!all.refusal.empty() || panel.focus())
-        return all;
+        return out;
     for (const auto &layer : panel.others()) {
         const auto &ids = selectedIn(layer.details.id);
         if (ids.empty())
@@ -1126,12 +1132,14 @@ NoteEdit NoteEditor::across(const Build &build) const {
         if (!part.refusal.empty()) {
             all.ops.clear();
             all.refusal = std::move(part.refusal);
-            return all;
+            out.otherSelect.clear();
+            return out;
         }
         for (auto &o : part.ops)
             all.ops.push_back(std::move(o));
+        out.otherSelect.emplace_back(layer.details.id, std::move(part.select));
     }
-    return all;
+    return out;
 }
 std::optional<std::pair<std::int64_t, std::int64_t>> NoteEditor::timeSelection() const noexcept {
     if (!insert_ || !head_ || *head_ == *insert_)
@@ -2127,7 +2135,7 @@ NoteEditor::ContextEntry NoteEditor::contextEntry(int item) const {
     case kPaste:
         return {"Paste", hasNoteCopy()};
     case kDuplicate:
-        return {"Duplicate", !selected_.empty() || (!notes && timed)};
+        return {"Duplicate", notes || (!notes && timed)};
     case kDelete:
         return {"Delete", notes || timedNotes};
     case kDeactivate: {
@@ -2422,6 +2430,21 @@ bool NoteEditor::commit(NoteEdit edit) {
     if (!edit.select.empty() || !selected_.empty())
         selected_.set(std::move(edit.select));
     panel.reread();
+    return true;
+}
+bool NoteEditor::commit(MultiEdit multi) {
+    if (!commit(std::move(multi.edit)))
+        return false;
+    if (!multi.otherSelect.empty()) {
+        for (auto &entry : multi.otherSelect) {
+            if (entry.second.empty())
+                otherSelected_.erase(entry.first);
+            else
+                otherSelection(entry.first).set(std::move(entry.second));
+        }
+        prune();
+        repaint();
+    }
     return true;
 }
 bool NoteEditor::scrubGestureAt(juce::Point<int> at, const juce::ModifierKeys &mods) const {
@@ -3432,7 +3455,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
                 auto edit = across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
                     return moveNotes(of, ids, by, 0);
                 });
-                for (auto &op : edit.ops)
+                for (auto &op : edit.edit.ops)
                     op.label = "Move Notes";
                 if (commit(std::move(edit)))
                     auditionSelected();
@@ -5644,18 +5667,43 @@ juce::Rectangle<int> ClipViewPanel::chanceControl(int item) const noexcept {
     return velocityStripArea().contains(box) ? box : juce::Rectangle<int>();
 }
 bool ClipViewPanel::randomizeChance() {
-    NoteEditor::VariationValues values;
-    std::map<std::int64_t,int> shared;
-    for (const auto* n : notes.chanceTargets(true)) {
-        const auto group = n->variation.group;
-        if (!group || !shared.contains(group)) {
-            const int delta = randomOffset ? randomOffset(chanceAmount) :
-                              std::uniform_int_distribution<int>(-chanceAmount,chanceAmount)(random_);
-            shared[group] = n->probability + 100*delta;
+    if (!details_ || !midi())
+        return false;
+    return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+        NoteEdit edit;
+        edit.refusal = note_edits_detail::closed(of);
+        if (!edit.refusal.empty())
+            return edit;
+        edit.select = ids;
+        std::unordered_set<std::int64_t> groups;
+        for (const auto *n : note_edits_detail::pick(of, ids))
+            if (n->variation.group)
+                groups.insert(n->variation.group);
+        const std::unordered_set<std::uint64_t> targets(ids.begin(), ids.end());
+        std::map<std::int64_t, int> shared;
+        auto entries = Payload::array();
+        for (const auto &n : of.notes) {
+            const bool targeted = ids.empty() ||
+                                  targets.contains(n.id) ||
+                                  groups.contains(n.variation.group);
+            if (!targeted)
+                continue;
+            const auto group = n.variation.group;
+            if (!group || !shared.contains(group)) {
+                const int delta = randomOffset ? randomOffset(chanceAmount)
+                                               : std::uniform_int_distribution<int>(-chanceAmount, chanceAmount)(random_);
+                shared[group] = n.probability + 100 * delta;
+            }
+            const int value = std::clamp(shared.at(group), 0, 10000);
+            if (value != n.probability)
+                entries.push_back({{"note", n.id}, {"prob", value}});
         }
-        values.emplace_back(n->id,shared.at(group));
-    }
-    return notes.applyVariation(values,true);
+        if (!entries.empty())
+            edit.ops.push_back(note_edits_detail::op("note.setVariation",
+                                                     {{"clip", of.id}, {"notes", std::move(entries)}},
+                                                     "Change Chance"));
+        return edit;
+    });
 }
 bool ClipViewPanel::randomize() {
     if (!details_ || !midi())
@@ -5665,12 +5713,16 @@ bool ClipViewPanel::randomize() {
             return randomOffset(amount);
         return std::uniform_int_distribution<int>(-amount, amount)(random_);
     };
-    return notes.apply(randomizeVelocities(*details_, notes.selected(), randomAmount, offset));
+    return notes.applyAcross([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+        return randomizeVelocities(of, ids, randomAmount, offset);
+    });
 }
 bool ClipViewPanel::ramp() {
     if (!details_ || !midi())
         return false;
-    return notes.apply(rampVelocities(*details_, notes.selected(), rampStart, rampEnd));
+    return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+        return rampVelocities(of, ids, rampStart, rampEnd);
+    });
 }
 void ClipViewPanel::numberChanged(Field field, bool typed) {
     if (field == Field::Deviation && details_) {
@@ -6563,7 +6615,9 @@ bool ClipViewPanel::stretch(int percent) {
     }
     if (percent == 100)
         return true;
-    return notes.apply(stretchNotes(*details_, notes.selected(), percent, 100));
+    return notes.applyAcross([percent](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+        return stretchNotes(of, ids, percent, 100);
+    });
 }
 int *ClipViewPanel::plainField(Field field, int *low, int *high) noexcept {
     const auto range = [&](int a, int b) {
@@ -6710,69 +6764,113 @@ bool ClipViewPanel::chooseChord(int item) {
 bool ClipViewPanel::runTool(Tool tool) {
     if (!details_ || !midi())
         return false;
-    const auto &d = *details_;
-    const auto &ids = notes.selected();
     switch (tool) {
     case Tool::FitToScale:
-        return notes.apply(fitNotesToScale(d, ids, static_cast<int>(d.scale.root), d.scale.mask));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return fitNotesToScale(of, ids, static_cast<int>(of.scale.root), of.scale.mask);
+        });
     case Tool::Invert:
-        return notes.apply(invertNotes(d, ids));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return invertNotes(of, ids);
+        });
     case Tool::Reverse:
-        return notes.apply(reverseNotes(d, ids));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return reverseNotes(of, ids);
+        });
     case Tool::Double:
-        return notes.apply(stretchNotes(d, ids, 2, 1));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return stretchNotes(of, ids, 2, 1);
+        });
     case Tool::Halve:
-        return notes.apply(stretchNotes(d, ids, 1, 2));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return stretchNotes(of, ids, 1, 2);
+        });
     case Tool::Legato: {
         // The last notes reach the end of the time selection, else the loop end (SC-236).
-        std::optional<std::int64_t> end;
-        if (const auto range = notes.timeSelection())
-            end = ClipWindow::of(d).toSource(range->second);
-        return notes.apply(legatoNotes(d, ids, end));
+        const auto range = notes.timeSelection();
+        return notes.applyAcross([range](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            std::optional<std::int64_t> end;
+            if (range)
+                end = ClipWindow::of(of).toSource(range->second);
+            return legatoNotes(of, ids, end);
+        });
     }
     case Tool::FixedLength: {
         // Set Length (manual 10.5.9.6): the Duration chooser's length for the selected notes, or all;
         // with Time Range chosen, Fit to Time Range (10.5.5).
         if (kDurations[duration_].ticks < 0)
             return notes.fitToRange();
-        auto set = fixedLengths(d, ids, durationTicks());
-        for (auto &o : set.ops)
-            o.label = "Set Length";
-        return notes.apply(std::move(set));
+        const auto length = durationTicks();
+        return notes.applyAcross([length](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            auto set = fixedLengths(of, ids, length);
+            for (auto &o : set.ops)
+                o.label = "Set Length";
+            return set;
+        });
     }
     case Tool::AddInterval:
-        return notes.apply(addInterval(d, ids, intervalSize, d.scale.local ? d.scale.mask : 0, static_cast<int>(d.scale.root)));
+        return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return addInterval(of, ids, intervalSize, of.scale.local ? of.scale.mask : 0, static_cast<int>(of.scale.root));
+        });
     case Tool::OverlapsMono:
-        return notes.apply(deleteOverlaps(d, ids, false));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return deleteOverlaps(of, ids, false);
+        });
     case Tool::OverlapsPoly:
-        return notes.apply(deleteOverlaps(d, ids, true));
-    case Tool::Chord:
-        return notes.apply(makeChords(d, ids, chordType()));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return deleteOverlaps(of, ids, true);
+        });
+    case Tool::Chord: {
+        const auto &type = chordType();
+        return notes.applyAcross([&type](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return makeChords(of, ids, type);
+        });
+    }
     case Tool::InvertUp:
-        return notes.apply(invertChords(d, ids, true));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return invertChords(of, ids, true);
+        });
     case Tool::InvertDown:
-        return notes.apply(invertChords(d, ids, false));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return invertChords(of, ids, false);
+        });
     case Tool::Drop2:
-        return notes.apply(dropVoicing(d, ids, {2}, "Drop 2"));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return dropVoicing(of, ids, {2}, "Drop 2");
+        });
     case Tool::Drop3:
-        return notes.apply(dropVoicing(d, ids, {3}, "Drop 3"));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return dropVoicing(of, ids, {3}, "Drop 3");
+        });
     case Tool::VelocityAdd:
-        return notes.apply(addToVelocities(d, ids, velocityAmount));
+        return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return addToVelocities(of, ids, velocityAmount);
+        });
     case Tool::VelocityScale:
-        return notes.apply(scaleVelocities(d, ids, velocityPercent));
+        return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return scaleVelocities(of, ids, velocityPercent);
+        });
     case Tool::VelocityLimit:
-        return notes.apply(limitVelocities(d, ids, velocityLow, velocityHigh));
+        return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return limitVelocities(of, ids, velocityLow, velocityHigh);
+        });
     case Tool::DeleteDoubles:
-        return notes.apply(deleteDoubles(d, ids));
+        return notes.applyAcross([](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return deleteDoubles(of, ids);
+        });
     case Tool::RestrictPolyphony:
-        return notes.apply(restrictPolyphony(d, ids, voices));
+        return notes.applyAcross([this](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+            return restrictPolyphony(of, ids, voices);
+        });
     case Tool::Quantize:
         return notes.quantize();
     }
     return false;
 }
 bool ClipViewPanel::transpose(int semitones) {
-    return details_ && midi() && notes.apply(transposeNotes(*details_, notes.selected(), semitones));
+    return details_ && midi() && notes.applyAcross([semitones](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+        return transposeNotes(of, ids, semitones);
+    });
 }
 juce::Rectangle<int> ClipViewPanel::programBox(int index) const noexcept {
     if (panelsFolded_ || !programHeight() || index < 0 || index >= 3)

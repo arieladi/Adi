@@ -27069,6 +27069,43 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     check(ed.keys.rowCount() == 2 && ed.keys.rowOf(60) == 0 && ed.keys.rowOf(53) == 1, "Fold keeps the key tracks any shown clip uses");
     ed.setFold(false);
 
+    // Tools and Duplicate respect secondary-clip selections and preserve them across commits.
+    {
+        const auto foreignBox = *ed.boxOf(theirs(), panel.others()[0].details);
+        const juce::Point<float> onForeign(static_cast<float>(static_cast<int>(foreignBox.x + foreignBox.width / 2)),
+                                           static_cast<float>(foreignBox.y + foreignBox.height / 2));
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        check(panel.clip() == 11 && ed.selected().empty() && ed.selectedIn(12) == std::vector<std::uint64_t>{1},
+              "select clip 12's note alone before testing tools and Duplicate");
+        check(panel.transpose(12) && mine().key == mineKey && theirs().key == theirKey + 12 &&
+                  ed.selected().empty() && ed.selectedIn(12) == std::vector<std::uint64_t>{1},
+              "Transpose with only another clip's note selected rewrites that clip and leaves the active clip untouched");
+        check(root.command(AppCommands::Undo), "undo multi-clip transpose");
+        root.frame();
+        const auto beforeDuplicateOther = History(*store).head();
+        check(ed.duplicate() && panel.details()->notes.size() == 1 && panel.others()[0].details.notes.size() == 2 &&
+                  ed.selected().empty() && ed.selectedIn(12).size() == 1 && ed.selectedIn(12).front() != 1,
+              "Duplicate with only another clip's note selected copies that note and selects the new copy");
+        check(History(*store).head() != beforeDuplicateOther && root.command(AppCommands::Undo) &&
+                  History(*store).head() == beforeDuplicateOther, "undo multi-clip duplicate");
+        root.frame();
+        // With notes selected in both clips, tools and Duplicate update both clips and advance both selections.
+        check(ed.keyPressed(all) && panel.runTool(ClipViewPanel::Tool::Double) &&
+                  mine().durationTicks == 2 * beat && theirs().durationTicks == 2 * beat && submitter.nextUndo()->opCount == 2,
+              "Double acts on selected notes in both clips in one undo step");
+        check(root.command(AppCommands::Undo), "undo multi-clip double");
+        root.frame();
+        check(ed.keyPressed(all) && ed.duplicate() && panel.details()->notes.size() == 2 &&
+                  panel.others()[0].details.notes.size() == 2 && ed.selected().size() == 1 && ed.selected().front() != 1 &&
+                  ed.selectedIn(12).size() == 1 && ed.selectedIn(12).front() != 1,
+              "Duplicate across two clips copies both and selects the new copies in each clip");
+        check(root.command(AppCommands::Undo), "undo multi-clip duplicate of both");
+        root.frame();
+        ed.select({});
+    }
+
     // The panels act on every shown clip; the title counts them; notes copied from several go back each into its own (manual 10.8).
     {
         using Field = ClipViewPanel::Field;

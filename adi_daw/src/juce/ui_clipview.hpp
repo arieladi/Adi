@@ -86,6 +86,8 @@ class NoteEditor final : public juce::Component {
     juce::Rectangle<int> laneDivider() const noexcept;
     // A batch from outside the editor's own gestures (the Pitch and Time panel): one undo step.
     bool apply(NoteEdit edit) { return commit(std::move(edit)); }
+    using Build = std::function<NoteEdit(const engine::ClipDetails &, const std::vector<std::uint64_t> &)>;
+    bool applyAcross(const Build &build) { return commit(across(build)); }
     // The trim tool (ADR-0241 d2, from Cubase's Trim tool; the header's switch): a stroke down
     // across notes cuts each one it crosses where the stroke is, on the grid; one undo step.
     bool trimMode() const noexcept { return trimMode_; }
@@ -412,9 +414,13 @@ class NoteEditor final : public juce::Component {
     void handleDrag();
     juce::Rectangle<int> selectedVelocityFrame() const noexcept;
     juce::Rectangle<int> handleBox(LaneHandle, juce::Rectangle<int> frame) const noexcept;
+    struct MultiEdit {
+        NoteEdit edit;
+        std::vector<std::pair<std::int64_t, std::vector<std::uint64_t>>> otherSelect;
+    };
     bool commit(NoteEdit);
-    using Build = std::function<NoteEdit(const engine::ClipDetails &, const std::vector<std::uint64_t> &)>;
-    NoteEdit across(const Build &) const;
+    bool commit(MultiEdit);
+    MultiEdit across(const Build &) const;
     engine::ClipNote dragged(const engine::ClipNote &) const noexcept;
     const Selection *selectionFor(std::int64_t clip) const noexcept;
     Selection &otherSelection(std::int64_t clip);
