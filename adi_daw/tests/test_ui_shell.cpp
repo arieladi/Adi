@@ -58291,6 +58291,76 @@ void playbackProblemNotices(AppCommands &commands, const std::filesystem::path &
               !root.devices.hasPlaybackProblem(21) && root.status.audioSettings.isVisible(),
           "when playback problems clear, their marks and action go away and Audio Settings remains available");
 }
+void replugRestoresSavedFormatAndChannels(const std::filesystem::path &dir) {
+    settings::AppSettings store(appdata::App::Daw, dir / "replug-return.json");
+    std::string why;
+    check(store.set("audio.outputDevice", "Interface", {}, why) &&
+              store.set("audio.inputDevice", "Interface", {}, why) &&
+              store.set("audio.sampleRate", 44100, {}, why) &&
+              store.set("audio.bufferSize", 256, {}, why),
+          "SC-378: save interface rate and buffer");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface", "USB Mic"}, 0);
+    driver->outs = juce::StringArray{"Speakers", "Interface"};
+    manager.addAudioDeviceType(std::move(driver));
+    // Fallback Speakers opened output-only at 48 kHz / 512 samples with inputChannels cleared by useChannelConfig.
+    juce::AudioDeviceManager::AudioDeviceSetup fallback;
+    fallback.outputDeviceName = "Speakers";
+    fallback.sampleRate = 48000.;
+    fallback.bufferSize = 512;
+    check(openAudioDevice(manager, fallback, store, false).isEmpty() &&
+              manager.getAudioDeviceSetup().inputChannels.isZero(),
+          "SC-378: fallback Speakers opens output-only with cleared input channel mask");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty(),
+          "SC-378: returning interface reopens cleanly");
+    const auto restored = manager.getAudioDeviceSetup();
+    const auto *device = manager.getCurrentAudioDevice();
+    check(restored.outputDeviceName == "Interface" && restored.inputDeviceName == "Interface" &&
+              restored.sampleRate == 44100. && restored.bufferSize == 256 && device != nullptr &&
+              device->getActiveInputChannels().countNumberOfSetBits() == 2 &&
+              device->getActiveOutputChannels().countNumberOfSetBits() == 2,
+          "SC-378: returning interface restores saved rate, buffer, input and output channels");
+    // If only an explicit input returns while output is the system default (empty), keep the working output open.
+    check(openAudioDevice(manager, fallback, store, false).isEmpty(),
+          "SC-378: reopen Speakers before input-only return");
+    check(reopenReturnedAudioDevice(manager, store, {}, "USB Mic", true).isEmpty(),
+          "SC-378: returning input with empty chosenOutput reopens cleanly");
+    const auto inputBack = manager.getAudioDeviceSetup();
+    const auto *afterInput = manager.getCurrentAudioDevice();
+    check(inputBack.outputDeviceName == "Speakers" && inputBack.inputDeviceName == "USB Mic" &&
+              afterInput != nullptr && afterInput->getActiveOutputChannels().countNumberOfSetBits() == 2 &&
+              afterInput->getActiveInputChannels().countNumberOfSetBits() == 2,
+          "SC-378: returning input preserves the working system output instead of silencing it");
+    // With no saved sampleRate and an open default recording input, returning output uses native rate
+    // instead of keeping the fallback rate and preserves the active default input.
+    settings::AppSettings unsavedRate(appdata::App::Daw, dir / "replug-unsaved-rate.json");
+    check(unsavedRate.set("audio.outputDevice", "Interface", {}, why),
+          "SC-378: configure explicit output with unset rate and system-default input");
+    juce::AudioDeviceManager::AudioDeviceSetup withMic = fallback;
+    withMic.inputDeviceName = "USB Mic";
+    withMic.sampleRate = 44100.;
+    check(openAudioDevice(manager, withMic, unsavedRate, true).isEmpty(),
+          "SC-378: open fallback output with active system recording mic at 44.1 kHz");
+    check(reopenReturnedAudioDevice(manager, unsavedRate, "Interface", {}, true).isEmpty(),
+          "SC-378: returning output reopens cleanly without saved rate");
+    const auto nativeBack = manager.getAudioDeviceSetup();
+    check(nativeBack.outputDeviceName == "Interface" && nativeBack.inputDeviceName == "USB Mic" &&
+              nativeBack.sampleRate == 48000.,
+          "SC-378: unset saved rate resets to the returning device's native rate and keeps active default input");
+
+    manager.closeAudioDevice();
+    check(!manager.getCurrentAudioDevice(), "SC-863: unplug with no fallback leaves no device open");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", "Interface", true).isEmpty() &&
+              manager.getCurrentAudioDevice() && manager.getAudioDeviceSetup().sampleRate == 44100. &&
+              manager.getAudioDeviceSetup().bufferSize == 256 &&
+              manager.getCurrentAudioDevice()->getActiveInputChannels().countNumberOfSetBits() == 2 &&
+              manager.getCurrentAudioDevice()->getActiveOutputChannels().countNumberOfSetBits() == 2,
+          "SC-863: a returning device restores the saved format and both sides with no fallback");
+    check(reopenReturnedAudioDevice(manager, store, "Interface", {}, false).isEmpty() &&
+              manager.getCurrentAudioDevice() && manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+              manager.getCurrentAudioDevice()->getActiveInputChannels().isZero(),
+          "SC-863: returning playback does not reopen the input without microphone permission");
+}
 void heldOutputKeepsInput(const std::filesystem::path &dir) {
     settings::AppSettings fresh(appdata::App::Daw, dir / "held-output-audio.json");
     juce::AudioDeviceManager manager;
@@ -63857,6 +63927,7 @@ int main(int argc, char **argv) {
     trace("classicScopeValueControl", [&] { classicScopeValueControl(commands); });
     trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
     trace("arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
+    trace("replugRestoresSavedFormatAndChannels", [&] { replugRestoresSavedFormatAndChannels(temp.path()); });
     trace("heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
     trace("deviceOutputGrantPublication", deviceOutputGrantPublication);
     trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });

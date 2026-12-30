@@ -76,6 +76,11 @@ juce::String openAudioDevice(juce::AudioDeviceManager &, const juce::AudioDevice
                              const std::function<void(const std::string &)> &openingDevice = {});
 // Opens the configured or default input for recording, beside the running output. Call after permission.
 juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppSettings &);
+// SC-378: reopens a returning device with its saved rate, buffer and Channel Configuration,
+// keeping the active side when only the other side returned.
+juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &, const settings::AppSettings &,
+                                       const juce::String &chosenOutput, const juce::String &chosenInput,
+                                       bool inputPermitted = true);
 // SC-383: `audio.inputDevice` when the user chose No Device: no input, never the system's (which is the
 // empty name, what a first run keeps).
 inline constexpr const char *kNoInputDevice = "No Device";

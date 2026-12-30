@@ -449,6 +449,35 @@ juce::String openRecordingInput(juce::AudioDeviceManager &manager, const setting
         return "Enable an input channel in Settings > Audio before recording.";
     return {};
 }
+juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &manager, const settings::AppSettings &store,
+                                       const juce::String &chosenOutput, const juce::String &chosenInput,
+                                       bool inputPermitted) {
+    auto back = manager.getAudioDeviceSetup();
+    const auto saved = audioStartupSetup(store);
+    if (chosenOutput.isNotEmpty())
+        back.outputDeviceName = chosenOutput;
+    if (!inputPermitted || store.get("audio.inputDevice") == kNoInputDevice)
+        back.inputDeviceName.clear();
+    else if (chosenInput.isNotEmpty())
+        back.inputDeviceName = chosenInput;
+    // Always restore saved.sampleRate (0 when unset, so the returning device takes its native clock
+    // rather than inheriting the fallback device's rate).
+    back.sampleRate = saved.sampleRate;
+    if (saved.bufferSize > 0)
+        back.bufferSize = saved.bufferSize;
+    // JUCE's default channel counts can still be zero from an input-only or output-only fallback.
+    back.useDefaultOutputChannels = back.useDefaultInputChannels = false;
+    back.outputChannels.clear();
+    back.inputChannels.clear();
+    if (back.outputDeviceName.isNotEmpty())
+        back.outputChannels.setRange(0, 2, true);
+    if (back.inputDeviceName.isNotEmpty())
+        back.inputChannels.setRange(0, 2, true);
+    auto error = manager.setAudioDeviceSetup(back, true);
+    if (error.isEmpty())
+        error = useChannelConfig(manager, store);
+    return error;
+}
 AudioDevicePage::ChannelButtons::ChannelButtons() {
     setTitle("Channel Configuration");
     addAndMakeVisible(input);

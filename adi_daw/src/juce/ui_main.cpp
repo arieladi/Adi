@@ -6091,12 +6091,11 @@ class AdiApplication final : public juce::JUCEApplication,
         }
     }
     void changeListenerCallback(juce::ChangeBroadcaster *) override {
-        if (!settings_ || noAudio_ || reloadingHistory_)
+        if (!settings_ || noAudio_ || reloadingHistory_ || audioEngineOff_ || backgroundAudio_.released)
             return;
         applyInputChannels(); // a device with other inputs, or none
         const auto setup = manager_.getAudioDeviceSetup();
-        if (!manager_.getCurrentAudioDevice())
-            return;
+        const bool hasDevice = manager_.getCurrentAudioDevice() != nullptr;
         const bool inputPermitted = audioInputPermission() == AudioInputPermission::granted;
         // SC-378: an interface unplugged opens the system's device in its place, and plugged back nothing
         // returned to it, the system's device saved over the user's choice. The choice is kept: while its
@@ -6109,8 +6108,10 @@ class AdiApplication final : public juce::JUCEApplication,
             watch.chosenInput = settings_->get("audio.inputDevice").get<std::string>();
             if (!inputPermitted || watch.chosenInput == kNoInputDevice)
                 watch.chosenInput.clear(); // SC-383: No Device holds nothing to come back to
-            watch.openOutput = setup.outputDeviceName.toStdString();
-            watch.openInput = setup.inputDeviceName.toStdString();
+            if (hasDevice) {
+                watch.openOutput = setup.outputDeviceName.toStdString();
+                watch.openInput = setup.inputDeviceName.toStdString();
+            }
             if (auto *kind = manager_.getCurrentDeviceTypeObject()) {
                 for (const auto &n : kind->getDeviceNames(false)) watch.outputs.push_back(n.toStdString());
                 for (const auto &n : kind->getDeviceNames(true)) watch.inputs.push_back(n.toStdString());
@@ -6132,17 +6133,18 @@ class AdiApplication final : public juce::JUCEApplication,
                     settingsWindow_->panel().refreshValues();
                 return;
             case settings::DeviceChange::Return: {
-                auto back = setup;
-                back.outputDeviceName = juce::String::fromUTF8(watch.chosenOutput.c_str());
-                back.inputDeviceName = juce::String::fromUTF8(watch.chosenInput.c_str());
                 const auto said = missing();
                 holdingDevice_ = false;
-                if (const auto error = manager_.setAudioDeviceSetup(back, true); error.isNotEmpty())
+                if (const auto error = reopenReturnedAudioDevice(
+                        manager_, *settings_, juce::String::fromUTF8(watch.chosenOutput.c_str()),
+                        juce::String::fromUTF8(watch.chosenInput.c_str()), inputPermitted);
+                    error.isNotEmpty())
                     report("The audio device " + said + " is back but did not open: " + error.toStdString());
                 else if (root_) {
                     root_->status.setAudioDeviceProblem({});
                     root_->say(said + " is back.");
                 }
+                applyInputChannels();
                 return; // the reopen's own change message saves its grant
             }
             case settings::DeviceChange::Keep:
@@ -6150,6 +6152,8 @@ class AdiApplication final : public juce::JUCEApplication,
                 break;
             }
         }
+        if (!hasDevice)
+            return;
         // A grant the setting does not offer (WASAPI's 480) keeps the request; the page shows the grant.
         // SC-379: Windows Audio's mode is kept, not folded into shared mode.
         const auto type = juce::String(settings::driverSettingFor(manager_.getCurrentAudioDeviceType().toStdString()));
