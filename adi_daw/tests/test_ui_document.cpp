@@ -15235,6 +15235,7 @@ static bool documentLifetime(test::TempDirectory &temp) {
                 return st.statesApplied + st.statesAppliedEqual + st.statesCleared + st.statesRefused + st.unknownDevice;
             };
             const auto appliedBefore = handed();
+            cab->copyImportedMedia = [] { return false; }; // exercise missing media in an in-place slot
             check(cab->assignSample(device, 1, wav, 7) && cab->ops().nextUndo() &&
                       cab->ops().nextUndo()->label == "Assign device sample",
                   "a fixture WAV assigned to Impulse, one step named Assign device sample");

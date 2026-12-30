@@ -1237,7 +1237,8 @@ void BrowserPanel::pollLibraryTransfer() {
 }
 bool AdiRootComponent::placeLibraryItem(const library::Item &item, std::int64_t track, std::int64_t tick) {
     try {
-        auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0, editRate());
+        auto transfer = library::prepare(editStore(), item, track, tick, retainedDeviceId ? retainedDeviceId() : 0,
+                                         editRate(), importChoicesFrom(commands_.settings()).copyIn);
         transfer.requests.front().selBefore = session_.advisory();
         const auto placed = transfer.track, clip = transfer.clip;
         const bool omittedVariations = transfer.omittedVariations;

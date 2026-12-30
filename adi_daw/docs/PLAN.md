@@ -1231,7 +1231,7 @@ ADI's own devices, from the director's word of 30 November on the Cubase 16 inta
 | CO-05 | **Shared media and the bucket client** · 0182; 0032 | DR-12-11 | Objects media/<blake3> in the owner's bucket; ADR-0182 d4's selection (all, none, per file); an S3 client with SigV4 and a conditional-write probe; a keychain adapter per platform; a resumable upload queue that survives a crash. [XC-40] *[ADR-0263 d4, d8 to d10: a shared cloud folder for finished batches and media is studied beside the bucket; one storage per song, the owner's; everything shared is encrypted with a project key carried in the invitation; an optional helper in the owner's own account for invitations, arrival notices and a setup check, never holding the key.]* | C4, C7 | Git of the text projection as the carrier. | doc | The SigV4 vectors byte for byte; an upload resumes after a crash; conditional create against a MinIO job. | engine, window | P2 |
 | EX-10 | **NI Stems: normalization and macOS** *(was refinement)* · 0205 d8; 0191 d4; 0204 d5 | DR-13-11 | Refuse Peak and Loudness normalization on an NI Stems job now (one check, one test); later one gain measured on the premix for all five streams, checked after AAC; the macOS fix as PD-00. [XC-05, XC-04] | in tree / own | Writing a Pioneer stem container (none exists; AWAITING 17). | meas | An NI Stems job with Loudness normalization is refused; mac-probe on both AAC suites. | engine, win | M5 |
 | PD-16 | **Trashed files leave only when the user empties the trash** · 0271 d1, d8 | none in the bundle | Files a song no longer refers to go to a trash folder inside the song, their size shown, and are removed only when the user empties it. A purge by age exists as a setting, off by default. *[ADR-0317 d14: the trash is a hidden folder named `.adi-trash`; the lead's reading: on Windows ADI also sets the hidden mark]* | none | none | doc | nothing is deleted from a song's folder without the user emptying its trash. | engine, window | M3 |
-| PD-17 | **Imports copied into the song by default** · 0271 d2; 0272 d2 | none in the bundle | An imported file is copied into the song's folder by default, with an explicit "use in place" for large libraries; a file used in place is named in every check before a song is moved. Recordings and renders always go into the song's folder. The setting `files.copyImportedMedia` keeps "never" as a choice; its default changes. *[ADR-0318 d3: in the groundwork, step 3 of `docs/ROAD.md`, before ADI's move]* | none | none | doc | a dropped file is copied into the song; with "use in place" the move check names it. | engine, window | M3 |
+| PD-17 | **Imports copied into the song by default** · 0271 d2; 0272 d2 | none in the bundle | An imported file is copied into the song's folder by default, with an explicit "use in place" for large libraries; a file used in place is named in every check before a song is moved. Recordings and renders always go into the song's folder. The setting `files.copyImportedMedia` defaults to `always` and keeps saved `ask` and `never` choices. *[ADR-0318 d3: in the groundwork, step 3 of `docs/ROAD.md`, before ADI's move]* | material, sample slots, Browser transfers and project files | none | doc | A drop copies the file. With use in place, the move check names the file. | engine, window | M3 |
 | PD-18 | **One copy for each song, by hash** · 0271 d3, d11 | none in the bundle | Inside a song a file used many times is stored once, by its hash. A store shared between songs may come later as an option behind the same interface; one song is one folder. A hash is pending or verified; finding a moved file uses verified hashes only. | none | none | doc | the same file imported three times is stored once. | engine | M3 |
 | EX-13 | **The Export page's advanced side** · 0273 d10, d21; 0070; 0071 | none in the bundle | Agreed from sheets export-1 to export-3: many sources, parts and formats in one run, a naming pattern, presets, and a line where a command typed by the user or an agent only fills the page. With it: a queue of several setups; what is written into each file (title, artist, ISRC and the like); an album cut, so that its tracks play on without a gap. One button after an export shows the file in ADI's Browser; there is no "Show in folder" button (ADR-0275 d3, amending ADR-0273 d10). An album of several separate songs on one timeline is a later addition at P2, a sheet first (ADR-0275 d10; §2's table of P2 and P3 rulings). | none | a command line that presses Export | doc | an album cut of four tracks plays gapless in a player that honours gapless; each file carries its title and ISRC. | engine, window | M5 |
 | EX-14 | **An export is written under a temporary name** · 0271 d12 | none in the bundle | An export is written under a temporary name and takes its real name only when it is whole. | none | none | doc | an export killed half-way leaves no file under the real name. | engine | M5 |
@@ -5809,17 +5809,26 @@ Live reading named in a card is NOT RUN.
 
 #### PD-17 Imports copied into the song by default
 
-*decided* · size S · evidence documented · lane engine, window · milestone M3 · after: none
+*implemented* · size S · lane engine, window · milestone M3 · groundwork step 3
 
-- **Need:** a song that carries its own media.
-- **Decision now:** ADR-0271 d2; ADR-0272 d2 (confirms it against ADR-0203 d11's "never, as Live").
-- **On main (not read for this row, 29 November):** not audited when the row was written; its builder reads main first.
-- **Proposed contract:** as the row in §3.
-- **Reuse:** none.
-- **Reject or defer:** none.
-- **Research IDs:** none in the bundle.
-- **Unresolved test (NOT RUN):** as the row in §3.
-- **Cross-check and this plan:** added on 29 November (ADR-0271 d2); its milestone is win's placement, to strike if wrong.
+ADR-0271 d2 and ADR-0272 d2 supersede the original default in ADR-0203 d11.
+A new profile starts with `files.copyImportedMedia` set to `always`. The prompt
+reads the saved choice. `never` uses files in place. `ask` keeps asking on
+Arrangement drops. See [Settings](SETTINGS.md#keeping-imported-samples-with-a-song-pd-17).
+
+- Arrangement drops, sample slots, drum pads, clip replacement and Browser track
+  and clip imports can publish a verified copy in the same transaction as the edit.
+  A new copy goes under `audio/import-<digest>.<format>`. The display name stays
+  with the sample. The full content digest identifies the bytes across Undo branches.
+- First save carries local media and history from the unnamed song. Undo retains
+  the sound for Redo. Opening an existing song leaves its references alone.
+- A full media check lists outside references as `media.inPlace`, including those
+  in history. Save As and Save a Copy can still depend on the previous folder.
+  Collect All and Save makes the destination independent and reuses verified owned
+  samples. Collect and Export reports the outside sources for the selected history.
+- Regression coverage includes `defaultImport`, `importOwnership`, `moveCheck`,
+  `outsideArchive`, `drumPadSample` and `libraryClipTransfer`. The window prompt
+  and its callbacks also need the Windows shell suite.
 
 #### PD-18 One copy for each song, by hash
 

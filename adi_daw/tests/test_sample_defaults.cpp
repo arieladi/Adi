@@ -80,6 +80,10 @@ void ordinary() {
     check(target.store->db().execAndGet("SELECT count(*) FROM clip_properties WHERE clip_id=7 AND signature_numerator=255 AND signature_denominator=128").getInt()==1,"native recalled signature properties survive actual project rows");
     for(const auto rate:{48000.0,44100.0})for(const auto width:{Precision::Float32,Precision::Float64}){const auto frames=static_cast<std::size_t>(rate*.8);const auto expected=render(*source.store,rate,width,frames),heard=render(*target.store,rate,width,frames);check(expected==heard && std::any_of(heard.begin(),heard.end(),[](double x){return x!=0;}),"saved source window, gain and curved fades play identically at both widths/rates across project tempo");}
     std::vector<OpRequest> requests;SQLite::Statement logged(target.store->db(),"SELECT op_type,payload FROM ops ORDER BY seq");while(logged.executeStep()){OpRequest request;request.opType=logged.getColumn(0).getString();const auto blob=logged.getColumn(1);const auto* bytes=static_cast<const std::uint8_t*>(blob.getBlob());request.payload=Payload::from_cbor(bytes,bytes+blob.getBytes());requests.push_back(std::move(request));}
+    // The journal holds the project-relative reference. Give the independent
+    // replay the song's media folder and take the original library file away.
+    fs::copy(target.temp.path() / "audio", replay.temp.path() / "audio");
+    fs::remove(source.source());
     check(OpJournal(*replay.store).commit(requests).ok,"actual journal CBOR replays the import with no sample library");
     History history(*target.store);check(history.undo().ok && target.store->db().execAndGet("SELECT count(*) FROM clips").getInt()==0,"one native undo removes the recalled import");check(history.redo().ok && target.store->db().execAndGet("SELECT src_start_frames FROM audio_clips WHERE clip_id=7").getInt64()==2400,"native redo restores source defaults without consulting a library");
     check(render(*replay.store,48000,Precision::Float64,38000)==render(*target.store,48000,Precision::Float64,38000),"journal replay and redo produce the same actual native PCM");

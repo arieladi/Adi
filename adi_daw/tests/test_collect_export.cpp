@@ -403,6 +403,32 @@ void collectRelink() {
     check(history.undo().ok && resolves(*f.store,8),"collected relink inverse resolves without its original source");
     check(history.redo().ok && resolves(*f.store,8),"collected relink forward path stays portable");
 }
+void collectKeptAudio() {
+    Fixture f;
+    const std::string bytes = "owned freeze";
+    const auto hash = media::blake3Bytes(std::as_bytes(std::span(bytes))).hex;
+    f.add("freeze-" + hash + ".wav", bytes, 1);
+    f.add("Samples/Recorded/Take.wav", "owned recording", 2);
+    check(f.store->collectAllAndSave().ok && !fs::exists(f.temp.path() / "audio") &&
+              resolves(*f.store, 1) && resolves(*f.store, 2),
+          "PD-17: Collect keeps a freeze and a recorded take at their current locations");
+}
+void outsideArchive() {
+    Fixture f;
+    adi::test::TempDirectory library{"collect_export", "outside"};
+    const auto file = library.path() / "Library hit.bin";
+    write(file, "external sample");
+    check(media::importMedia(*f.store, file, 7, 1).ok, "PD-17: external archive fixture");
+    const auto shared = f.store->saveCopy(f.temp.path() / "share.adi");
+    check(shared.ok && shared.warning.find("Library hit.bin") != std::string::npos,
+          "PD-17: Save a Copy names files used in place");
+    check(History(*f.store).undo().ok, "PD-17: retain the outside sample for Redo");
+    const auto archive = f.store->collectAndExport(f.temp.path() / "all.zip", true);
+    const auto current = f.store->collectAndExport(f.temp.path() / "current.zip", false);
+    check(archive.ok && archive.warning.find("Library hit.bin") != std::string::npos &&
+              current.ok && current.warning.find("Library hit.bin") == std::string::npos,
+          "PD-17: export names exactly the outside files in the selected history");
+}
 void exportHistory() {
     Fixture f;f.add("elsewhere/hidden.bin","only in history",7);
     History history(*f.store);check(history.undo().ok,"ZIP fixture has media only in history");
@@ -873,7 +899,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
-        collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
+        collectionRefusals(); collectRelink(); collectKeptAudio(); outsideArchive(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
         resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();
 #if !defined(_WIN32)
         inodeReuseDuringCollectRollback();

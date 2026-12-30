@@ -204,8 +204,20 @@ void testRulings() {
     const auto* results = find("library.maxResults");
     check(results && results->defaultValue == 0 && results->min == 0,
           "browser results are unlimited by default: 0 is legal and the default");
-    check(dflt("files.copyImportedMedia") == "never" && dflt("lookfeel.wheelChangesParameters") == "never",
-          "imported media is never copied and the wheel never moves a control, as Live");
+    check(dflt("files.copyImportedMedia") == "always" && dflt("lookfeel.wheelChangesParameters") == "never",
+          "PD-17 copies imported media by default and the wheel never moves a control");
+    {
+        adi::test::TempDirectory choices("settings", "import_policy");
+        const auto path = choices.path() / "settings.json";
+        for (const auto* policy : {"never", "ask", "always"}) {
+            AppSettings preferences(appdata::App::Daw, path);
+            std::string error;
+            check(preferences.set("files.copyImportedMedia", std::string(policy), kUser, error) &&
+                      preferences.save(error) &&
+                      AppSettings(appdata::App::Daw, path).get("files.copyImportedMedia") == policy,
+                  std::string("PD-17 keeps an explicit import policy on reopening: ") + policy);
+        }
+    }
     const auto* metronome = find("audio.metronomeOutput");
     check(metronome && metronome->defaultValue == "" && metronome->help.find("Cue Out") != std::string::npos,
           "the metronome's empty output is Live's Cue Out");

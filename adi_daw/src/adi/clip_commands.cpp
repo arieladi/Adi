@@ -14,6 +14,8 @@
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/material_commands.hpp"
+#include "adi/import_copy.hpp"
+#include "adi/audio/io_audit.hpp"
 #include "adi/note_stream_detail.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
@@ -603,7 +605,9 @@ std::optional<TimePoint> audioResizeLimit(Store& store,std::int64_t clipId,const
     return TimePoint{linear?1:0,std::max(edit::addTime(first,length),end)};
 }
 PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t mediaId,
-                              std::int64_t frames,std::int64_t sampleRate,OpRequest capturedMedia) {
+                              std::int64_t frames,std::int64_t sampleRate,OpRequest capturedMedia,
+                              bool copyIn,const std::filesystem::path& droppedFile) {
+    if (audio::onAudioThread) return {};
     PreparedEdit result;
     try {
         if(mediaId<=0 || frames<=0 || sampleRate<=0 || sampleRate>768000)
@@ -682,6 +686,17 @@ PreparedEdit prepareSetSource(Store& store,std::int64_t clipId,std::int64_t medi
                     throw std::runtime_error("The replacement sample ends at or before the clip's Start at its current Pitch.");
             }
             source["media_id"]=mediaId;
+        }
+        if (copyIn && (!capturedMedia.opType.empty() || !droppedFile.empty())) {
+            auto row = capturedMedia.opType == "media.import" ? capturedMedia.payload.at("row")
+                                                              : media::mediaRow(store.db(), mediaId);
+            if (capturedMedia.opType == "media.relink") row.update(capturedMedia.payload.at("paths"));
+            std::string error;
+            const auto file = droppedFile.empty() ? media::resolveMedia(media::projectFolder(store), row, error)
+                                                  : droppedFile;
+            if (file.empty()) throw std::runtime_error(error);
+            result.importedFile = stageImportCopy(store, mediaId, capturedMedia, file,
+                                                  row.at("hash_blake3").get<std::string>());
         }
         if(!capturedMedia.opType.empty()) {
             capturedMedia.label="Replace Clip Sample";
