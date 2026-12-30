@@ -1421,6 +1421,73 @@ void performedTempoAcrossGesture(Precision precision) {
     f.cancel(*edit, "cancel after authored resume");
 }
 
+void frozenForeignAdoption(Precision precision) {
+    // 1. With another track frozen, a non-control edit on an unfrozen track committed while a
+    // mixer gesture is active must refresh the running graph instead of staying silent.
+    {
+        Fixture f(precision, true);
+        const auto wavPath = f.directory.path() / "frozen-foreign.wav";
+        std::vector<float> samples(512, 0.25f);
+        {
+            audio::WavWriter wav(wavPath, 48000, 2, audio::WavFormat::Float32);
+            wav.write(samples.data(), 256);
+            wav.close();
+        }
+        OpRequest importReq;
+        require(media::prepareImport(*f.store, wavPath, 1, 0, importReq).ok &&
+                    OpJournal(*f.store).commit(importReq).ok,
+                "import audio for frozen-foreign track");
+        f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Frozen',3);"
+                           "INSERT INTO mixer_strip(track_id) VALUES(4);"
+                           "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                           "VALUES(10,4,'audio',1,0,5333333);"
+                           "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+                           "VALUES(10,1,0,256);");
+        render::FreezeCaptureSpec freezeSpec;
+        freezeSpec.tracks = {4};
+        freezeSpec.endSample = 256;
+        freezeSpec.session.sampleRate = 48000;
+        freezeSpec.session.maxFrames = 64;
+        freezeSpec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*f.store, freezeSpec, [&](const DeviceRequest&, std::string&) {
+            return std::make_unique<Device>(std::make_shared<Probe>(), f.store->db().getHandle(), true);
+        });
+        require(captured.ready(), "capture frozen track for foreign adopt: " + captured.error());
+        auto prepared = freeze::prepareFreeze(*f.store, std::move(captured), 0, 10);
+        require(prepared.ready(), "prepare frozen track for foreign adopt: " + prepared.error());
+        require(freeze::commitFreeze(*f.store, prepared, 0).ok && f.session.refresh(*f.store),
+                "commit frozen track for foreign adopt");
+        f.view.refresh(*f.store);
+        f.notes({100}, "unlooped unfrozen MIDI clip before gesture");
+        auto volume = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
+        f.update(*volume, std::make_unique<g::ScalarInput>(-6.0), "open volume drag with frozen peer");
+        OpRequest loopEdit;
+        loopEdit.opType = "clip.setLoop";
+        loopEdit.payload = {{"id", 4}, {"on", true}, {"start", 0}, {"length", 48048}};
+        require(OpJournal(*f.store).commit(loopEdit).ok, "commit clip loop on unfrozen track during drag");
+        check(f.coordinator->drain(800).status.ok(), "adopt unfrozen clip loop while another track is frozen");
+        f.notes({100, 300, 500}, "looped MIDI is audible while the gesture is still held");
+        const auto committed = volume->commit();
+        check(committed.status.ok() && committed.durable && committed.durable->ok,
+              "commit volume drag after adopting unfrozen clip loop");
+        f.notes({100, 300, 500}, "looped unfrozen MIDI clip is audible after gesture ends");
+    }
+    // 2. A first-time non-zero mixer.setInputGain committed during a live gesture must refresh
+    // to create the InputGainNode instead of throwing during controls() staging.
+    {
+        Fixture f(precision);
+        auto pan = f.begin(g::scalarProducer({g::ScalarKind::TrackPan, 1}));
+        f.update(*pan, std::make_unique<g::ScalarInput>(0.5), "open pan drag before first input gain");
+        OpRequest inputGain;
+        inputGain.opType = "mixer.setInputGain";
+        inputGain.payload = {{"id", 1}, {"db", -20.0}};
+        require(OpJournal(*f.store).commit(inputGain).ok, "commit first non-zero input gain during drag");
+        check(f.coordinator->drain(801).status.ok(), "adopt first non-zero input gain during drag");
+        f.cancel(*pan, "cancel pan drag after first input gain");
+        f.sound(0.025, 0.05, "first non-zero input gain is heard after cancel");
+    }
+}
+
 void countInAcrossGesture(Precision precision) {
     Fixture f(precision, true, false, 128);
     f.session.transport().play(false);
@@ -1491,6 +1558,10 @@ int main() {
     try { endpointLifetimes(); } catch (const std::exception& exception) { check(false, std::string("unexpected endpoint fixture exception: ") + exception.what()); }
     try { readOnlyInspection(); } catch (const std::exception& exception) { check(false, std::string("unexpected read-only fixture exception: ") + exception.what()); }
     try { relativeScalarOrigins(); } catch (const std::exception& exception) { check(false, std::string("unexpected relative-origin fixture exception: ") + exception.what()); }
+    for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        try { frozenForeignAdoption(precision); }
+        catch (const std::exception& exception) { check(false, std::string("unexpected frozen-foreign fixture exception: ") + exception.what()); }
+    }
     std::printf("gesture playback: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

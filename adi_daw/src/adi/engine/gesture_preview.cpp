@@ -180,6 +180,33 @@ Tables topology(Tables value, const std::set<std::int64_t>& trackDelayTargets = 
     }
     return value;
 }
+// Call only after topology matches. That comparison already covers
+// the non-control columns of the strip, pan and summing tables, including
+// the equivalence between a missing strip and its default settings.
+Tables frozenReaderBasis(Tables tables) {
+    stripChainSwitches(tables);
+    tables.erase("mixer_strip");
+    tables.erase("mixer_pan_settings");
+    tables.erase("group_summing");
+    for (const auto* name : {"tracks", "routing"}) {
+        const auto found = tables.find(name);
+        if (found == tables.end()) continue;
+        for (auto& row : found->second) {
+            if (found->first == "tracks") {
+                row.erase("muted");
+                row.erase("soloed");
+            } else if (row.at("kind") == "send") {
+                row.erase("gain_db");
+                row.erase("pan");
+            }
+        }
+        // Removing a field can change canonical row order.
+        std::sort(found->second.begin(), found->second.end(), [](const Payload& a, const Payload& b) {
+            return adi::detail::signedInteger(a.at("id")) < adi::detail::signedInteger(b.at("id"));
+        });
+    }
+    return tables;
+}
 const std::set<std::string> scalarOps{"mixer.setVolume","mixer.setPan","mixer.setPanLeft","mixer.setPanRight",
     "mixer.setInputGain","routing.setGain","routing.setPan","group.setSummingDrive","track.setMute","track.setSolo",
     "chain.setMute","chain.setSolo","chain.setVolume","chain.setPan"};
@@ -803,12 +830,17 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 return {};
             }
             const bool topologyChanged=committed && encodeTables(topology(committed->tables))!=encodeTables(topology(next->tables));
-            // With a frozen track no base generation is staged below, so nothing would carry new
-            // transport settings (the metronome, its level and sound, the loop brace) to the
-            // audio's TimingView: the click stayed as it was until another edit. Refresh instead.
+            // Frozen playback retains its readers. Controls alone cannot carry
+            // new clips, automation, key gains or timing into those readers.
+            const bool needsInputGain = std::any_of(next->model.strips.begin(), next->model.strips.end(),
+                [owner](const rows::MixerStrip& strip) {
+                    return strip.inputGainDb != 0.0 && !owner->inputGains_.contains(strip.trackId);
+                });
             const bool frozen=!owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty();
             const bool frozenTransportChanged=frozen && owner->transportSettings_!=next->transport;
-            if(topologyChanged || owner->cueSettings_!=next->cue || frozenTransportChanged) {
+            if(topologyChanged || needsInputGain || owner->cueSettings_!=next->cue || frozenTransportChanged ||
+               (frozen && committed && committed->bytes != next->bytes &&
+                frozenReaderBasis(committed->tables) != frozenReaderBasis(next->tables))) {
                 // Foreign topology is ordinary committed work, never a scratch
                 // preview. Withdraw overlays, refresh the real Session, and
                 // retain every gesture as suspended against the new base.
