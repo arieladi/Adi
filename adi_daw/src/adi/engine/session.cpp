@@ -4465,7 +4465,9 @@ void Session::attachTaps() {
 void Session::bindOwnerNodes() {
     HearingFlags hearingFlags;
     hearingFlags.soloInPlace = cueSettings_.soloInPlace;
-    hearingFlags.soloIsCue = spec_.performanceState && cueSettings_.cueMode;
+    // Cue mode hides the stored Solo switches even when the render
+    // has no live cue bus. Keep the clean Main mix in both sessions.
+    hearingFlags.soloIsCue = cueSettings_.cueMode;
     hearingFlags.referenceTrack = cueSettings_.projectReferenceTrack;
     strips_.sync(model_, &transport_, stripAutomation_, spec_.delayCompensation, hearingFlags); // ADR-0163
     summing_.sync(model_);                                                                      // ADR-0174

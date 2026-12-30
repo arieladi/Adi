@@ -522,7 +522,7 @@ std::shared_ptr<GestureAudio> makeGestureAudio(){return std::make_shared<Audio>(
 std::shared_ptr<const GestureControls> nativeGestureControls(Session& owner) {
     auto result=std::make_shared<Controls>();
     HearingFlags hearing;hearing.soloInPlace=owner.cueSettings_.soloInPlace;
-    hearing.soloIsCue=owner.spec_.performanceState && owner.cueSettings_.cueMode;
+    hearing.soloIsCue=owner.cueSettings_.cueMode;
     hearing.referenceTrack=owner.cueSettings_.projectReferenceTrack;
     result->mixer=owner.strips_.prepareControls(owner.model_,&owner.transport_,owner.stripAutomation_,owner.spec_.delayCompensation,hearing);
     result->summing=owner.summing_.prepareControls(owner.model_);
@@ -564,7 +564,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         const auto program=compileAutomation(playback,owner->spec_.sampleRate);
         const auto bound=bindStripAutomation(program,suspended);
         HearingFlags hearing;hearing.soloInPlace=committed->cue.soloInPlace;
-        hearing.soloIsCue=owner->spec_.performanceState && committed->cue.cueMode;hearing.referenceTrack=committed->cue.projectReferenceTrack;
+        hearing.soloIsCue=committed->cue.cueMode;hearing.referenceTrack=committed->cue.projectReferenceTrack;
         auto out=std::make_shared<Controls>();
         out->mixer=owner->strips_.prepareControls(model,&owner->transport_,bound,owner->spec_.delayCompensation,hearing);
         out->summing=owner->summing_.prepareControls(model);
