@@ -8937,53 +8937,51 @@ bool AdiRootComponent::command(int id) {
             const auto &clip = *read.clip;
             const auto window = ClipWindow::of(clip);
             const auto loopLen = clip.loopEnabled ? loopLengthOf(clip) : std::int64_t{0};
-            const bool loopedPastEnd = target.range && clip.loopEnabled && loopLen > 0 &&
-                                       window.toSource(target.range->second) > clip.loopStartTicks + loopLen;
-            if (loopedPastEnd) {
-                const auto srcFrom = window.toSource(target.range->first);
-                const auto loopStart = clip.loopStartTicks;
-                const auto loopEnd = loopStart + loopLen;
-                const auto keepFrom = std::min(srcFrom, loopStart);
-                const auto keepTo = loopEnd;
-                const auto newStart = srcFrom < loopStart ? srcFrom : loopStart + (srcFrom - loopStart) % loopLen;
-                if (keepFrom < 0 || newStart < 0 || keepTo <= newStart)
-                    return fail("Select a valid range inside the looped clip.");
-                auto edit = cropNotes(clip, keepFrom, keepTo, true);
-                if (!edit.refusal.empty())
-                    return fail(std::move(edit.refusal));
-                cropEnvelopes(edit, controllers::readLanes(editStore(), clip.id), keepFrom, keepTo);
-                if (!edit.refusal.empty())
-                    return fail(std::move(edit.refusal));
-                auto combined = withOverlaps(clip, std::move(edit));
-                const auto currentEnd = endMarkerOf(clip);
-                const auto addMarker = [&](const char *type, std::int64_t ticks) {
-                    combined.ops.push_back(note_edits_detail::op(type, {{"id", clip.id}, {"ticks", ticks}}, cropLabel));
-                };
-                if (newStart >= currentEnd)
-                    addMarker("clip.setEndMarker", keepTo);
-                if (newStart != clip.startMarkerTicks)
-                    addMarker("clip.setStartMarker", newStart);
-                if (newStart < currentEnd && keepTo != currentEnd)
-                    addMarker("clip.setEndMarker", keepTo);
+            const auto loopEnd = clip.loopStartTicks + loopLen;
+            const auto from = target.range ? window.toSource(target.range->first)
+                                           : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
+            const auto to = target.range ? window.toSource(target.range->second)
+                                         : clip.loopEnabled ? loopEnd : endMarkerOf(clip);
+            // A selection reaching into a later pass needs the complete
+            // loop, including any selected lead-in. Only the start wraps.
+            const bool wrapped = target.range && loopLen > 0 && to > loopEnd;
+            const auto keepFrom = wrapped ? std::min(from, clip.loopStartTicks) : from;
+            const auto keepTo = wrapped ? loopEnd : to;
+            const auto newStart = wrapped && from >= clip.loopStartTicks
+                                      ? clip.loopStartTicks + (from - clip.loopStartTicks) % loopLen : from;
+            if (keepFrom < 0 || newStart < 0 || keepTo <= newStart)
+                return fail("Select a valid range inside the clip.");
+            auto edit = cropNotes(clip, keepFrom, keepTo, target.range || clip.loopEnabled);
+            if (!edit.refusal.empty())
+                return fail(std::move(edit.refusal));
+            cropEnvelopes(edit, controllers::readLanes(editStore(), clip.id), keepFrom, keepTo);
+            if (!edit.refusal.empty())
+                return fail(std::move(edit.refusal));
+            auto combined = withOverlaps(clip, std::move(edit));
+            const auto currentEnd = endMarkerOf(clip);
+            const auto addMarker = [&](const char *type, std::int64_t ticks) {
+                combined.ops.push_back(note_edits_detail::op(type, {{"id", clip.id}, {"ticks", ticks}}, cropLabel));
+            };
+            if (newStart >= currentEnd)
+                addMarker("clip.setEndMarker", keepTo);
+            if (newStart != clip.startMarkerTicks)
+                addMarker("clip.setStartMarker", newStart);
+            if (newStart < currentEnd && keepTo != currentEnd)
+                addMarker("clip.setEndMarker", keepTo);
+            if (target.range) {
+                if (clip.loopEnabled && !wrapped) {
+                    auto loop = setClipLoop(clip, keepFrom, keepTo - keepFrom);
+                    if (!loop.refusal.empty())
+                        return fail(std::move(loop.refusal));
+                    for (auto &request : loop.ops)
+                        combined.ops.push_back(std::move(request));
+                }
                 const auto newLen = target.range->second - target.range->first;
                 if (target.range->first != window.pos || newLen != window.length) {
                     combined.ops.push_back(note_edits_detail::op(
                         "clip.resize", {{"id", clip.id}, {"pos", target.range->first}, {"length", newLen}}, cropLabel));
                 }
-                for (auto &op : combined.ops) {
-                    op.label = cropLabel;
-                    midiOps.push_back(std::move(op));
-                }
-                continue;
             }
-            const auto from = target.range ? window.toSource(target.range->first)
-                                           : clip.loopEnabled ? clip.loopStartTicks : clip.startMarkerTicks;
-            const auto to = target.range ? window.toSource(target.range->second)
-                                         : clip.loopEnabled ? clip.loopStartTicks + loopLengthOf(clip) : endMarkerOf(clip);
-            auto edit = cropNotes(clip, from, to, target.range || clip.loopEnabled);
-            if (!edit.refusal.empty())
-                return fail(std::move(edit.refusal));
-            auto combined = withOverlaps(clip, std::move(edit));
             for (auto &op : combined.ops) {
                 op.label = cropLabel;
                 midiOps.push_back(std::move(op));

@@ -22147,6 +22147,66 @@ void cropMidiEnvelopes(AppCommands &commands, const std::filesystem::path &dir) 
           trimmed->notes.size() == 1 && trimmed->notes.front().durationTicks == 2 * beat &&
           lanes.ok && lanes.lanes.size() == 1 && lanes.lanes.front().points.size() == 2 &&
           lanes.lanes.front().points.front().timeTicks == 0, ("SC-598: clamp a crop crossing the left edge to the clip " + root.error()).c_str());
+
+    // Arrangement Crop Clip (focus outside NoteEditor) on an unlooped MIDI clip must also crop
+    // controller envelopes, move Start/End markers, and trim the Arrangement clip bounds.
+    check(root.insertMidiClips({2}, 12 * beat, 16 * beat), "SC-598: insert unlooped Arrangement crop clip");
+    const auto arrClip = root.arrangement.geometry.selection.clip;
+    check(root.submitEdit("clip.setLoop", {{"id", arrClip}, {"on", false}}, "Deactivate Loop"),
+          "SC-598: turn looping off on Arrangement crop clip");
+    root.frame();
+    const auto arrRead = engine::readClipDetails(document->store(), arrClip);
+    if (!arrRead.clip) {
+        check(false, "SC-598: read Arrangement crop clip");
+        return;
+    }
+    auto arrSeed = addNote(*arrRead.clip, 0, 4 * beat, 64, 96);
+    arrSeed.ops.push_back(controllers::writeRequest({250, arrClip, 2, controllers::kPitchBend}, wheel));
+    arrSeed.ops.push_back(controllers::writeRequest({251, arrClip, 3, 64}, pedal));
+    check(root.submitEdits(std::move(arrSeed.ops)), "SC-598: seed note, pitch ramp and sustain on Arrangement clip");
+    root.frame();
+    const auto arrBefore = controllers::readLanes(document->store(), arrClip);
+    check(root.command(AppCommands::ToggleClipView), "SC-598: close the Note Editor for Arrangement Crop");
+    auto &sel = root.arrangement.geometry.selection;
+    sel.track = 2;
+    sel.toTrack = 0;
+    sel.clip = 0;
+    sel.picked.clear();
+    sel.pickedClips.clear();
+    sel.insert = sel.start = 13 * beat;
+    sel.end = 15 * beat;
+    sel.marked = true;
+    root.publishSelection();
+    root.frame();
+    check(!root.noteEditorHasContext() && root.command(AppCommands::CropClip),
+          "SC-598: Arrangement Crop Clip succeeds on unlooped MIDI time selection");
+    root.frame();
+    const auto arrAfter = engine::readClipDetails(document->store(), arrClip);
+    const auto arrCropped = controllers::readLanes(document->store(), arrClip);
+    const auto arrLane = [&](int number) -> std::vector<controllers::Point> {
+        for (const auto &entry : arrCropped.lanes)
+            if (entry.controller == number) return entry.points;
+        return {};
+    };
+    const auto arrPitch = arrLane(controllers::kPitchBend);
+    const auto arrPedal = arrLane(64);
+    check(arrAfter.clip && arrAfter.clip->posTicks == 13 * beat && arrAfter.clip->lengthTicks == 2 * beat &&
+              arrAfter.clip->startMarkerTicks == beat && endMarkerOf(*arrAfter.clip) == 3 * beat &&
+              arrAfter.clip->notes.size() == 1 && arrAfter.clip->notes.front().startTicks == beat &&
+              arrAfter.clip->notes.front().durationTicks == 2 * beat,
+          "SC-598: Arrangement Crop Clip moves Start/End markers, trims clip bounds, and crops notes");
+    check(arrCropped.ok && arrPitch.size() == 3 && arrPitch.front().timeTicks == beat && arrPitch.front().value == .5 &&
+              arrPitch[1] == wheel[1] && arrPitch.back().timeTicks == 3 * beat && arrPitch.back().value == .5 &&
+              arrPedal.size() == 1 && arrPedal.front().timeTicks == beat && arrPedal.front().value == 1.,
+          "SC-598: Arrangement Crop Clip crops MIDI controller envelopes identically to NoteEditor::crop");
+    check(root.command(AppCommands::Undo), "SC-598: undo Arrangement MIDI Crop Clip");
+    root.frame();
+    const auto arrRestored = engine::readClipDetails(document->store(), arrClip);
+    check(arrRestored.clip && arrRestored.clip->posTicks == 12 * beat && arrRestored.clip->lengthTicks == 4 * beat &&
+              arrRestored.clip->startMarkerTicks == 0 && arrRestored.clip->notes.size() == 1 &&
+              arrRestored.clip->notes.front().startTicks == 0 && arrRestored.clip->notes.front().durationTicks == 4 * beat &&
+              controllers::readLanes(document->store(), arrClip).lanes == arrBefore.lanes,
+          "SC-598: one Undo restores Arrangement clip bounds, markers, notes, and envelopes");
 }
 
 void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &dir) {
