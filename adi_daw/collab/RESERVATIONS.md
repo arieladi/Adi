@@ -17,17 +17,17 @@ same "212 ops" headline.
 
 ## Schema minors (`src/adi/store.hpp`, `kSchemaMinor`)
 
-Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors land in numeric order; the numbers that ADR-0318 d12 leaves empty are passed over. Check 9 of `tools/validate_schema.py` needs a frozen `docs/format/history/schema-1.N.sql` for every other lower minor. An empty number has no frozen file: it stands below as "stays empty (ADR-0318 d12)" and in one short list that check 9 passes over, which the branch that lands 1.25 brings. *[26 December: the list is `EMPTY_MINORS` in `tools/validate_schema.py`, on `claude-work/schema-1.25-session`.]* *[26 December: since step 1.28 the migration passes over the same list, `kEmptySchemaMinors` in `src/adi/store.hpp`, on `claude-work/schema-1.28-midi-mpe`. Check 9h and `adi_migrate_tests` compare both lists with this table.]* ~~If work lands before a lower reserved minor, it takes that number, and the rows it passes move up by one.~~ *[24 December, ADR-0318 d12: what still has to be built takes its number when it lands, the lowest number above the highest one then used; finished steps that wait on their branches keep theirs.]* Win records each change here and in `collab/win.md`.
+Main is at 1.30 (`kSchemaMinor = 30`, `kUserVersion = 1030` in `src/adi/store.hpp`; `1.25`, `1.28` and `1.30` have landed on `main`, and `1.31` is next). PLAN PD-10's register of pending minors is this table. Minors land in numeric order; the numbers that ADR-0318 d12 leaves empty are passed over. Check 9 of `tools/validate_schema.py` needs a frozen `docs/format/history/schema-1.N.sql` for every other lower minor. An empty number has no frozen file: it stands below as "stays empty (ADR-0318 d12)" and in one short list that check 9 passes over, which the branch that lands 1.25 brings. *[26 December: the list is `EMPTY_MINORS` in `tools/validate_schema.py`, on `claude-work/schema-1.25-session`.]* *[26 December: since step 1.28 the migration passes over the same list, `kEmptySchemaMinors` in `src/adi/store.hpp`, on `claude-work/schema-1.28-midi-mpe`. Check 9h and `adi_migrate_tests` compare both lists with this table.]* ~~If work lands before a lower reserved minor, it takes that number, and the rows it passes move up by one.~~ *[24 December, ADR-0318 d12: what still has to be built takes its number when it lands, the lowest number above the highest one then used; finished steps that wait on their branches keep theirs.]* Win records each change here and in `collab/win.md`.
 
 | Minor | Seat | What | Pull request | Status |
 |---|---|---|---|---|
 | 1.22 | mixview | the device key taps, `routing_key_taps` (DEV-05, MX-24, DF-M11) | #651 (#674 carried the same) | landed (#651) |
 | 1.23 | engine | the send taps, `routing_send_taps` (DF-E22, ADR-0245 d10) | #677 (#665 closed, superseded) | landed (#677) |
 | 1.24 | the tracks seat (engine, lent); switched on by win | the fade system's stored part: the clip-owned volume envelope, the project's and each track's Auto Fades settings, and the authored fade shapes (`clip_volume_envelopes`, `auto_fade_settings`, `clip_fade_shapes`; ADR-0272 d1, ADR-0273 d6, d8, d9; AU-07; DF-W63). Reserved as 1.29 on 29 November; took 1.24 on 30 November (ADR-0278) | `basics/fades-format-on` | switched on 30 November (ADR-0278); win marks it landed with its pull request |
-| 1.25 | the session seat (engine, lent); fitted to main by the Claude work seat (job 11) | Session View's data: `scenes`, `clip_slots`, `clip_launch` and the essential extension `org.adidaw.session` (TM-SV-02, ADR-0101 d2, d4); slot clips stay out of the Arrangement's accessor and its SQL readers | `claude-work/schema-1.25-session` (from `76baa905f` on `seats/session-chain`, fitted to the main of 26 December, `c86bfbfc0`) | reserved 27 November; 1.24 until 30 November (ADR-0278); finished step, on `claude-work/schema-1.25-session` (26 December); win marks it landed with its pull request |
+| 1.25 | the session seat (engine, lent); fitted to main by the Claude work seat (job 11) | Session View's data: `scenes`, `clip_slots`, `clip_launch` and the essential extension `org.adidaw.session` (TM-SV-02, ADR-0101 d2, d4); slot clips stay out of the Arrangement's accessor and its SQL readers | `claude-work/schema-1.25-session` (from `76baa905f` on `seats/session-chain`, fitted to the main of 26 December, `c86bfbfc0`) | landed on main (frozen in `docs/format/history/schema-1.25.sql`; ADR-0278 d9, ADR-0272 d8) |
 | 1.26 | engine | the modulation route side tables (source, target device and parameter, depth, curve points, mode, bipolar, enable), persisted and undoable; outputs never persist (DEV-07, ADR-0230 d4, XC-16) | none yet: engine queue item 12 | stays empty (ADR-0318 d12); the tables take their number when they land, after DEV-06 (ADR-0249 d3) |
 | 1.27 | the pitch seat (engine, lent) | the Pitch Editor's clip-owned edit rows: stable note identities against the source's hash and the analysis version, authored edits in the project because ADIA is evictable (`docs/CLIP-VIEW-ADDITIONS.md` C1; plan row TM-PE-01, owed under DF-R3); with them, in the same minor, the marker `clip_pitch_extractions` owned by an extraction's output clip, which outlives the audio source | none yet: `seats/pitch-chain` | stays empty (ADR-0318 d12); the tables, reserved here on 27 November, take their number when they land |
-| 1.28 | the basics routing session (engine, lent); switched on by the Claude work seat (job 11) | SC-404, a MIDI track's own output: one optional row per track holding the endpoint's identifier, its saved name and a MIDI channel 1 to 16; it goes with the track on delete, Undo and duplicate; with it SC-406, the MPE zone and channel range sent to an output (reserved 2 December) *[26 December: SC-404's output is the hardware `routing` row on main (#830, #1004) and needs no step. 1.28 holds SC-406's zone as the optional keys `mpeZone` and `mpeMembers` of that row's `channel_map` (ADR-0309 d6): no table, no row rewritten.]* | `claude-work/schema-1.28-midi-mpe` (stacked on `claude-work/schema-1.25-session`) | reserved 27 November; finished step, on `claude-work/schema-1.28-midi-mpe`, stacked on `claude-work/schema-1.25-session` (26 December); win marks it landed with its pull request |
+| 1.28 | the basics routing session (engine, lent); switched on by the Claude work seat (job 11) | SC-404, a MIDI track's own output: one optional row per track holding the endpoint's identifier, its saved name and a MIDI channel 1 to 16; it goes with the track on delete, Undo and duplicate; with it SC-406, the MPE zone and channel range sent to an output (reserved 2 December) *[26 December: SC-404's output is the hardware `routing` row on main (#830, #1004) and needs no step. 1.28 holds SC-406's zone as the optional keys `mpeZone` and `mpeMembers` of that row's `channel_map` (ADR-0309 d6): no table, no row rewritten.]* | `claude-work/schema-1.28-midi-mpe` (stacked on `claude-work/schema-1.25-session`) | landed on main (frozen in `docs/format/history/schema-1.28.sql`; `docs/format/pending/midi-output-1.28.md` removed) |
 | 1.29 | engine | the rack macro side tables: the saved chain selector and its settings, macro settings, enabled mappings, mapping breakpoint curves and authored target caps, keyed by (device, parameter id) (DEV-06, ADR-0060 d3-d5, ADR-0203 d15) | none yet: `engine/dev06-rack-macros` plays the macros without it | stays empty (ADR-0318 d12); the tables take their number when they land, after DEV-03 (ADR-0249 d3); the saved selector waits for DEV-02 |
 | 1.30 | the clips queue (engine, lent), or the stretcher seat if it reaches the row first; switched on by the Claude work seat (job 11) | TM-WT-02's minor: each clip's own Warp mode settings (SC-211; the modes of ADR-0273 d14 need them) and a clip origin for Set 1.1.1 Here (SC-210), as a field of its own so that pickups stay addressable and the existing marker stream stays readable (the queue's recommendation, taken). Asked in `basics/clips-log` on 28 November *[27 December: `clip_beat_origins` and `clip_warp_settings`, as staged, and the essential project marker `org.adidaw.clip-warp/settings` at minimum reader 1030, which every 1.30 song carries, as staged; the upgrade writes it into an older song, under row id 0, which no allocator hands out, so that it never takes an id an older edit's Undo puts back and changes no id an edit gets.]* | `claude-work/schema-1.30-clip-warp` (stacked on `claude-work/schema-1.28-midi-mpe`) | reserved 29 November; finished step, on `claude-work/schema-1.30-clip-warp`, first stacked on `claude-work/schema-1.28-midi-mpe`, then merged with main once 1.25 and 1.28 landed (27 December); landed with #1019 on 29 December |
 | 1.31 | the routing session (engine, lent) | SC-277, a track's input from and output to another track, with the tap it takes (pre or post its effects), so a submix, a resampled track and an instrument recorded as audio work (MX-24, MX-25); with it, from ADR-0288 d7 to d9, Ext. Out: `track_outputs` takes mode `sends_only` or `ext_out` (`no_output` leaves) and the column `output_ref` in the `ext:` grammar of `tracks.input_ref`, mono refs refused by the op until SC-615, and the marker renamed from `org.adidaw.track-routing/audio_routes` to `org.adidaw.track-routing/audio_io` (14 December). ADR-0291 on `codex/mixer-basics` adds Main Out and Cue Out to the same 1.31 reservation. `cue.controls` stores `main_output_ref` and `output_ref` in the `ext:stereo:L` / `ext:mono:N` grammar and still reads the legacy pair indices | none yet | reserved 2 December |
@@ -58,7 +58,7 @@ Main is at 1.24. PLAN PD-10's register of pending minors is this table. Minors l
 
 **Changed on 30 November 2026 (ADR-0278).** The fade system (the clip's volume curve, Auto Fades, authored fade shapes) was on main with its button and its key, but its tables were staged for 1.29, behind 1.24 to 1.28, none of which is on main. So in every real song its edits were refused. The basics come first (ADR-0257), and the lead lands or renumbers: the fade system took the next number, **1.24**, and is on main. Session View, promised the next step of the stored format (ADR-0272 d8), takes **1.25** when its seat brings its branch up to main. The rack macro tables move to the number the fades left, **1.29**. Modulation (1.26), pitch (1.27), routing (1.28) and TM-WT-02 (1.30) keep their numbers. Nothing was on main under 1.24, 1.25 or 1.29, so nothing is burned. The table is in the order the minors must land, which is the order of their numbers.
 
-**The order of the minors.** The file on main is at 1.24. A later minor is staged under its number and switched on only when every minor below it is on main, the empty numbers of ADR-0318 d12 passed over. Session View's 1.25 is next; after it come routing's 1.28 and TM-WT-02's 1.30, and so on in the order of the table. When work is ready and a lower number is not, win lands or renumbers, as on 30 November: ready work for the basics does not wait behind a number.
+**The order of the minors.** The file on main is at 1.30 (`kSchemaMinor = 30`, `kUserVersion = 1030` in `src/adi/store.hpp`). Session View's 1.25, MIDI output MPE's 1.28 and TM-WT-02's 1.30 have landed on main, passing over the empty numbers 1.26, 1.27 and 1.29 (ADR-0318 d12). A later minor is staged under its number and switched on only when every minor below it is on main, the empty numbers of ADR-0318 d12 passed over. Track routing's 1.31 is next, and so on in the order of the table. When work is ready and a lower number is not, win lands or renumbers, as on 30 November: ready work for the basics does not wait behind a number.
 
 **Changed on 24 December (ADR-0318 d12, the lead's ruling).** The steps go on one after the other without waiting for a window that shows them. 1.25 is next, on a branch of its own, fitted to the main of the day. The numbers 1.26, 1.27, 1.29, 1.32, 1.40 and 1.49 stay empty. Modulation, the Pitch Editor's tables, the rack macros and SC-562's table take their numbers when they land: the lowest number above the highest one then used. So does the full identity of a VST3 (ADR-0318 d13). Finished steps that wait on their branches keep their numbers.
 
@@ -88,9 +88,10 @@ Three seats share DF-E, so each DF-E id is reserved here first.
 
 | Rows | Highest on main | Next free | Reserved by |
 |---|---|---|---|
-| SC-694 to SC-696 | SC-701 | SC-703 | `claude-work/slow-device-tests` (landed in #1010) |
-| SC-697 to SC-701 | SC-701 | SC-703 | Job 10: `claude-work/f18-drum-rack-bounce`, `claude-work/f19-envelope-selection`, `claude-work/f20-status-refusal`, `claude-work/f15-auto-arm`, `claude-work/f21-one-arm` (landed in #1010) |
-| SC-702 | SC-701 | SC-703 | Job 10b: `claude-work/sc702-device-automation` |
+| SC-694 to SC-696 | SC-786 | SC-787 | `claude-work/slow-device-tests` (landed in #1010) |
+| SC-697 to SC-701 | SC-786 | SC-787 | Job 10: `claude-work/f18-drum-rack-bounce`, `claude-work/f19-envelope-selection`, `claude-work/f20-status-refusal`, `claude-work/f15-auto-arm`, `claude-work/f21-one-arm` (landed in #1010) |
+| SC-702 | SC-786 | SC-787 | Job 10b: `claude-work/sc702-device-automation` (landed in #1011, #1018) |
+| SC-703 to SC-786 | SC-786 | SC-787 | records patch of 30 December 2026 (`SC-703` to `SC-756` late-December code-truth audit; `SC-757` to `SC-786` Live 12 manual parity check) |
 
 ## PLAN rows (`docs/PLAN.md`)
 
@@ -101,34 +102,34 @@ Three seats share DF-E, so each DF-E id is reserved here first.
 | CO | CO-05 | CO-06 | — |
 | CT | CT-09 | CT-10 | — |
 | CTL | CTL-09 | CTL-10 | — |
-| DEV | DEV-38 | DEV-40 | DEV-39 — `basics/records-1209` |
+| DEV | DEV-44 | DEV-45 | — |
 | DRM | DRM-04 | DRM-05 | — |
 | ED | ED-14 | ED-15 | — |
 | EX | EX-14 | EX-15 | — |
 | G | G-1 | G-2 | — |
 | HI | HI-11 | HI-12 | — |
 | IC | IC-03 | IC-04 | — |
-| MI | MI-10 | MI-11 | — |
-| MX | MX-51 | MX-52 | — |
+| MI | MI-12 | MI-13 | — |
+| MX | MX-54 | MX-55 | — |
 | P | P-10 | P-11 | — |
 | PD | PD-18 | PD-19 | — |
 | RE | RE-03 | RE-04 | — |
-| REL | REL-02 | REL-03 | — |
-| SRF | SRF-17 | SRF-18 | — |
+| REL | REL-03 | REL-04 | — |
+| SRF | SRF-18 | SRF-19 | — |
 | TM-FC | TM-FC-07 | TM-FC-08 | — |
 | TM-IC | TM-IC-05 | TM-IC-06 | — |
 | TM-LS | TM-LS-04 | TM-LS-05 | — |
-| TM-MD | TM-MD-10 | TM-MD-11 | — |
+| TM-MD | TM-MD-16 | TM-MD-17 | — |
 | TM-PE | TM-PE-01 | TM-PE-02 | — |
-| TM-SV | TM-SV-05 | TM-SV-06 | — |
+| TM-SV | TM-SV-06 | TM-SV-07 | — |
 | TM-TT | TM-TT-01 | TM-TT-02 | — |
 | TM-WT | TM-WT-11 | TM-WT-12 | — |
 | TU | TU-04 | TU-05 | — |
-| WIN | WIN-14 | WIN-15 | — |
+| WIN | WIN-15 | WIN-16 | — |
 | WT | WT-6 | WT-7 | — |
 | WTS | WTS-11 | WTS-12 | — |
 
-SC-674 to SC-676 and DEV-39 are reserved by `basics/records-1209` (PR #887); the next free SC and DEV numbers skip them.
+SC-674 to SC-676, DEV-39 and DEV-40 are on main; the 30 December 2026 records patch assigns `SC-703` to `SC-786` and `DEV-41` to `DEV-44`, `MI-11` to `MI-12`, `MX-52` to `MX-54`, `REL-03`, `SRF-18`, `TM-MD-11` to `TM-MD-16`, `TM-SV-06` and `WIN-15`.
 
 ## Op names (`docs/OPS.md`)
 
