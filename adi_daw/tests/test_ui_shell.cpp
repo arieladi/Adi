@@ -12612,13 +12612,14 @@ void toolEditKeys(AdiRootComponent &root, UiPeerRoot &peer, ProjectDocument &doc
     auto &sel = root.arrangement.geometry.selection;
     auto *keys = commands.manager.getKeyMappings();
     const auto head = [&] { return OpJournal(document.store()).headSeq(); };
+    bool midi = false;
     const auto select = [&](int id) {
         sel = {};
-        sel.track = 4;
+        sel.track = midi ? 2 : 4;
         sel.marked = true;
         sel.end = textproj::kPPQ;
         if (id == C::Split || id == C::RenameTrack || id == C::DeleteFades) {
-            sel.clip = clip;
+            sel.clip = midi ? 155 : clip;
             sel.insert = textproj::kPPQ;
         }
         root.publishSelection();
@@ -12663,6 +12664,17 @@ void toolEditKeys(AdiRootComponent &root, UiPeerRoot &peer, ProjectDocument &doc
     root.showUndoHistory();
     checkKey(peer, root.undoHistory.list, "Undo History", C::Split, true);
     root.undoHistory.setVisible(false);
+    check(root.command(C::ToggleGroovePool) && root.grooves.isShowing(), "SC-787: open the Groove Pool");
+    for (auto *child : root.grooves.getChildren())
+        if (auto *port = dynamic_cast<juce::Viewport *>(child))
+            if (auto *table = port->getViewedComponent())
+                checkKey(peer, *table, "Groove Pool", C::Split);
+    root.command(C::ToggleGroovePool);
+    check(root.setMixView(true, false), "SC-787: open Mix View");
+    root.frame();
+    checkKey(peer, root.mixViewPanel.channels.list, "Mix View channels", C::Split);
+    checkKey(peer, root.mixViewPanel.stack.channelScope, "Stack toolbar", C::Split);
+    root.setMixView(false, false);
 
     FloatingHost host(root, commands, document.views(), document.view(), [](std::int64_t) { return true; }, false);
     root.pluginHost = &host;
@@ -12705,6 +12717,19 @@ void toolEditKeys(AdiRootComponent &root, UiPeerRoot &peer, ProjectDocument &doc
     peer.getPeer()->handleKeyPress(juce::KeyPress('e', juce::ModifierKeys::commandModifier, 0));
     check(head() != before, "SC-787: Split still works from the Arrangement keyboard");
     if (head() != before) root.command(C::Undo);
+
+    check(root.submitEdit("clip.create", {{"id", 155}, {"track", 2}, {"kind", "midi"},
+                                        {"pos", 0}, {"length", textproj::kWhole}}, "Add MIDI Clip"),
+          "SC-787: a clip for the MIDI panels");
+    midi = true;
+    select(C::Split);
+    root.showClipView();
+    root.frame();
+    root.clipView.setToolsTab(3);
+    if (auto *tools = root.clipView.midiTools())
+        checkKey(peer, tools->accept, "MIDI Tools", C::Split, true);
+    root.clipView.showEnvelopes(true);
+    checkKey(peer, root.clipView.envelopes, "MIDI envelopes", C::Split);
 }
 
 // SC-682. Delete in the Clip View's Sample Editor, or in an audio clip's envelopes, with nothing
