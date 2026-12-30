@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/editing-day` at `3dbdbaad9` — LAND
+
+- **Branch:** `codex/editing-day` (`3dbdbaad9`, J143 patch 01 over `bc5b22e68`: commit `3dbdbaad9`)
+- **Diff checked (delta over `bc5b22e68`):** `adi_daw/CMakeLists.txt`, `adi_daw/docs/ENGINE-EDITING-DAY.md`, `adi_daw/tests/{editing_day_song.hpp,test_editing_day.cpp}` (0 production files changed)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`).
+- **Verdict:** **LAND** (updates earlier review of `bc5b22e68`)
+- **Summary:** Bounds failure reduction (`reduceFailure` in `test_editing_day.cpp:450-503`) to 64 trials (`<= 32` steps) / 256 trials (`> 32` steps) and a 60-second start budget across chunk removal, single-step deletion retries, and short-subsequence search (checked by `checkReduction()`); validates each audio clip's volume envelope against its actual positive `media_files.frames` (`editing_day_song.hpp:287-297`) and preserves native `fs::path` for the `-wal` check (`365-367`, verified with a non-ASCII UTF-8 filename in `checkEnvelopeBounds()`); and bumps `adi_editing_day` `PROPERTIES TIMEOUT` from `60` to `240` (`CMakeLists.txt:3015`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Run `adi_editing_day` on a song with a non-ASCII filename or path on Windows:** **Does NOT mangle the `-wal` path check or skip WAL verification.** `savedBytes()` (`editing_day_song.hpp:365-367`) constructs `auto wal = file; wal += "-wal";` using `std::filesystem::path` directly rather than narrowing via `file.string()`, tested by `checkEnvelopeBounds()` with `u8"\u97f3\u697d.adi"`.
+  2. **Trigger a multi-step failure during a 128-step soak or run `--short` on a slower parallel Debug build:** **Does NOT hang reduction exponentially or spuriously time out the short CTest gate.** `reduceFailure()` (`test_editing_day.cpp:450-503`) gates every phase on `startTrial()` (64/256 trial cap + 60 s wall-clock cap, skipping subsequence enumeration above 32 steps), and `CMakeLists.txt:3015` gives `adi_editing_day --short` a 240-second timeout.
+  3. **Write a clip volume point past a clip's actual media length (or with NULL `media_files.frames`) on a source shorter or longer than the fixture constant:** **Does NOT slip past integrity checks.** `editing_day_song.hpp:287-297` queries `media_files.frames` per clip via `audio_clips.media_id`, requiring a positive non-NULL length and `point.sourceFrame <= maxFrame` (`checkEnvelopeBounds()` verifies `8000`, `7999`, `NULL`, and `16000`).
+
+---
+
 ## 2026-12-30 — Review: `codex/mixed-take-capture` at `0283b1971` — LAND
 
 - **Branch:** `codex/mixed-take-capture` (`0283b1971`, SC-58 + SC-679 J107 M1/M2 repairs over `566393956`: commit `ee251a52e`, merged with `origin/main` at `0283b1971`)
