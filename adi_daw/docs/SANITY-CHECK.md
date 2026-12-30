@@ -1055,3 +1055,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
 |---|---|---|---|---|---|---|---|
 | SC-840 | MIDI controller envelopes follow the notes through tempo ramps and before a late first tempo event. `tempoRampsAndLateOrigin` checks a Bezier midpoint without callback allocation, the sustain transition at the end of a linear ramp and the first beat at a late tempo. | A | Done | `src/adi/engine/midi_controllers.cpp` | midi | 1 | Note Editor |
+| SC-841 | After a split or left trim in a later repeat of a MIDI loop, Start wraps into the loop and End stays past Start. `loopedMidiSplitWrapsStartMarker` checks both operations, disabling Loop on the right piece and Undo. | A | Done | `src/adi/clip_commands.cpp` | clips | 1 | Note Editor |
