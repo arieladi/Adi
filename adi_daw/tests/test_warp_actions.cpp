@@ -455,6 +455,76 @@ void warpFromHere() {
     const std::vector<WarpMarker> expected{before[0],before[1],{13230,q},{44100,17*q/10}};
     check(map()==expected,"the explicit BPM variant makes a straight suffix through the source endpoint");
 }
+void warpFromHereClampsBounds() {
+    Fixture f(false);
+    auto& db=f.store->db();
+    auto warp=f.options();
+    warp.analysis.sourceBpm=120;
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"seed looped clip for Warp From Here"))return;
+    if(!apply(f,clip_edit::prepareBeatOrigin(*f.store,7,3*q/2,48000),"set 1.1.1 inside suffix"))return;
+    {
+        SQLite::Statement setLoop(db,"UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=?,fade_out_ticks=? WHERE id=7");
+        setLoop.bind(1,2*q);setLoop.bind(2,q/2);setLoop.exec();
+        SQLite::Statement setEnd(db,"INSERT OR REPLACE INTO clip_properties(clip_id,end_marker_ticks) VALUES(7,?)");
+        setEnd.bind(1,2*q);setEnd.exec();
+        SQLite::Statement setFade(db,"INSERT OR REPLACE INTO clip_warp_fade_domains(clip_id,out_begin_ticks,out_end_ticks) VALUES(7,?,?)");
+        setFade.bind(1,3*q/2);setFade.bind(2,2*q);setFade.exec();
+    }
+    const auto before=digestProject(*f.store).text;
+    audio::AutoWarpOptions analysis;
+    analysis.sourceBpm=60;
+    if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,7,q,{},analysis,48000),
+              "shrink Warp suffix via Warp From Here Set BPM"))return;
+    const auto newEnd=3*q/2;
+    check(db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=7").getInt64()==newEnd &&
+          db.execAndGet("SELECT fade_out_ticks FROM clips WHERE id=7").getInt64()==0 &&
+          db.execAndGet("SELECT end_marker_ticks FROM clip_properties WHERE clip_id=7").getInt64()==newEnd &&
+          db.execAndGet("SELECT out_begin_ticks IS NULL AND out_end_ticks IS NULL FROM clip_warp_fade_domains WHERE clip_id=7").getInt()!=0 &&
+          db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()==5*q/4,
+          "shrinking Warp From Here clamps loop, end marker and collapsed fade and remaps 1.1.1");
+    Session session;
+    session.graph().setFadeFrames(0);
+    check(session.load(*f.store,{},{2,48000,256}) && session.clips() &&
+          !session.clips()->clipUnavailable(7) && session.problems().empty() &&
+          session.exportBlockingProblems().empty(),
+          "shrunk looped clip remains playable and exportable without out-of-window error");
+    const auto after=digestProject(*f.store).text;
+    History history(*f.store);
+    check(history.undo().ok && digestProject(*f.store).text==before &&
+          history.redo().ok && digestProject(*f.store).text==after,
+          "Undo and Redo restore exact Warp From Here bounds and beat origin");
+}
+void warpFromHereMovesLateStart() {
+    Fixture f(false);
+    auto warp=f.options();
+    warp.analysis.sourceBpm=120;
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"seed late loop for Warp From Here"))return;
+    auto& db=f.store->db();
+    SQLite::Statement late(db,"UPDATE clips SET content_offset_ticks=?,loop_enabled=1,"
+                              "loop_start_ticks=?,loop_len_ticks=? WHERE id=7");
+    late.bind(1,7*q/4);late.bind(2,7*q/4);late.bind(3,q/4);late.exec();
+    const auto before=digestProject(*f.store).text;
+    audio::AutoWarpOptions analysis;
+    analysis.sourceBpm=60;
+    if(!apply(f,clip_edit::prepareWarpFromHere(*f.store,7,q,{},analysis,48000),
+              "shorten the suffix past both Start and loop start"))return;
+    const auto offset=db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=7").getInt64();
+    const auto start=db.execAndGet("SELECT loop_start_ticks FROM clips WHERE id=7").getInt64();
+    const auto length=db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=7").getInt64();
+    // 7/4 beats at 120 BPM lands at source frame 38587.5, rounded to 38588.
+    constexpr auto expected=q+(16538*q+22050)/44100;
+    check(offset==start && start==expected && length==3*q/2-expected,
+          "late loop and Start stay together inside the shortened suffix");
+    Session session;
+    check(session.load(*f.store,{},{2,48000,256}) && session.clips() &&
+          !session.clips()->clipUnavailable(7) && session.exportBlockingProblems().empty(),
+          "the shortened late loop retains a playable sample span");
+    const auto after=digestProject(*f.store).text;
+    History history(*f.store);
+    check(history.undo().ok && digestProject(*f.store).text==before &&
+          history.redo().ok && digestProject(*f.store).text==after,
+          "late Start and loop survive Undo and Redo");
+}
 void warpWholeSampleAsLoop() {
     Fixture f(false);
     auto warp=f.options();
@@ -540,6 +610,8 @@ void cancellationAndCaptureGuards() {
 int main() {
     try {
         actionAndHistory();
+        warpFromHereClampsBounds();
+        warpFromHereMovesLateStart();
         stretchHistory();
         beatOriginFollowsTheMap();
         replaceClipSource();

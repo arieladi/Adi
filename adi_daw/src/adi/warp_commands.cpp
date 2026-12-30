@@ -685,9 +685,11 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                                 double referenceRate) {
     options.fromFirstBeat=false;
     return prepareWarpMapEdit(store,clipId,referenceRate,"Warp From Here",
-        [&](auto& markers,const Payload& source,Payload&,edit::RowEdits&) {
+        [&](auto& markers,const Payload& source,Payload& image,edit::RowEdits& plan) {
             if(startTick<0 || startTick>=markers.back().tick)
                 throw std::runtime_error("Choose a point before the end of the sample.");
+            const auto oldMarkers=markers;
+            const auto oldEnd=markers.back().tick;
             const auto startFrame=mapPosition(markers,startTick,&WarpMarker::tick,&WarpMarker::sourceFrame);
             const auto sourceEnd=markers.back().sourceFrame;
             const auto right=std::ranges::lower_bound(markers,startTick,{},&WarpMarker::tick);
@@ -719,6 +721,57 @@ PreparedEdit prepareWarpFromHere(Store& store,std::int64_t clipId,std::int64_t s
                 const auto& marker=suffix.markers[i];
                 markers.push_back({startFrame+marker.sourceFrame,startTick+marker.tick});
             }
+            const auto newEnd=markers.back().tick;
+            const auto remap=[&](std::int64_t tick) {
+                if(tick<=startTick)return tick;
+                const auto frame=mapPosition(oldMarkers,tick,&WarpMarker::tick,&WarpMarker::sourceFrame);
+                const auto moved=mapPosition(markers,frame,&WarpMarker::sourceFrame,&WarpMarker::tick);
+                return std::min(moved,newEnd-1);
+            };
+            moveBeatOrigin(store.db(),plan,clipId,remap);
+            if(newEnd>=oldEnd)return;
+
+            // A start one tick before End can round to End in samples. Preserve
+            // the source frame for starts displaced by the shorter map.
+            auto& root=image.at("row");
+            for(const auto* field:{"content_offset_ticks","loop_start_ticks"}) {
+                const auto tick=integer(root,field);
+                if(tick>=newEnd) {
+                    const auto moved=remap(tick);
+                    root[field]=moved==newEnd-1 ? startTick : moved;
+                }
+            }
+            if(!root.at("loop_len_ticks").is_null()) {
+                const auto room=newEnd-integer(root,"loop_start_ticks");
+                root["loop_len_ticks"]=std::min(integer(root,"loop_len_ticks"),room);
+            }
+            const auto& children=image.at("children");
+            const auto& properties=children.at("clip_properties");
+            if(!properties.empty() && !properties.front().at("end_marker_ticks").is_null()) {
+                auto property=properties.front();
+                property["end_marker_ticks"]=std::clamp(integer(property,"end_marker_ticks"),
+                                                        integer(root,"content_offset_ticks")+1,newEnd);
+                plan.set("clip_properties",clipId,std::move(property));
+            }
+            const auto& fades=children.at("clip_warp_fade_domains");
+            if(!fades.empty()) {
+                struct FadePair {const char* begin;const char* end;const char* length;};
+                auto domain=fades.front();
+                for(const FadePair pair:{
+                        FadePair{"in_begin_ticks","in_end_ticks","fade_in_ticks"},
+                        FadePair{"out_begin_ticks","out_end_ticks","fade_out_ticks"}}) {
+                    if(domain.at(pair.begin).is_null() && domain.at(pair.end).is_null())continue;
+                    if(integer(domain,pair.begin)>=newEnd) {
+                        domain[pair.begin]=nullptr;
+                        domain[pair.end]=nullptr;
+                        root[pair.length]=0;
+                    } else if(integer(domain,pair.end)>newEnd) {
+                        domain[pair.end]=newEnd;
+                    }
+                }
+                plan.set("clip_warp_fade_domains",clipId,std::move(domain));
+            }
+            plan.set("clips",clipId,root);
         });
 }
 PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<WarpLoopSelection> selection,
