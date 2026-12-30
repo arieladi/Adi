@@ -3,6 +3,7 @@
 #include "temp_directory.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/audio/io_audit.hpp"
+#include "adi/audio/wav_file.hpp"
 #include "adi/automation_edits.hpp"
 #include "adi/blob.hpp"
 #include "adi/controller_lanes.hpp"
@@ -10,9 +11,12 @@
 #include "adi/engine/project_view.hpp"
 #include "adi/engine/midi_hardware.hpp"
 #include "adi/engine/session.hpp"
+#include "adi/freeze_commands.hpp"
 #include "adi/gesture_presentation.hpp"
 #include "adi/gesture_producers.hpp"
 #include "adi/history.hpp"
+#include "adi/media/media_ops.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/textproj.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -48,7 +52,11 @@ struct Source final : Node {
     int prepares = 0;
     std::optional<int> impulse;
     std::array<double, 2> level{0.25, 0.5};
-    void prepare(double, std::int32_t) override { ++prepares; }
+    bool rejectNext = false;
+    void prepare(double, std::int32_t) override {
+        ++prepares;
+        if (std::exchange(rejectNext, false)) throw std::runtime_error("reject test format");
+    }
     bool processesDouble() const noexcept override { return true; }
     const char* name() const noexcept override { return "gesture native source"; }
     void process(const NodeIo& io) noexcept override {
@@ -436,6 +444,166 @@ void trackDelay(Precision precision) {
           "Track Delay preview is unavailable while compensation is off");
     f.cancel(*disabled, "release the disabled delay drag");
     f.clean("Track Delay");
+}
+
+void rebuildAcrossGesture(Precision precision) {
+    // A failed prepare can already have changed the shared nodes. A
+    // cancellation still needs a valid graph in the original configuration.
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "preview before failed precision switch");
+        const auto changes = f.session.stats().formatChanges;
+        const Precision other = precision == Precision::Float32 ? Precision::Float64 : Precision::Float32;
+        f.source.rejectNext = true;
+        check(!f.session.setPrecision(other) && !f.source.rejectNext &&
+                  f.session.error().find("reject test format") != std::string::npos &&
+                  f.session.stats().formatChanges == changes && f.session.spec().precision == precision &&
+                  f.session.graph().currentGraph()->precision() == precision &&
+                  f.session.graph().currentGraph()->preparationCurrent() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "a rejected precision restores shared preparation, counters and preview");
+        f.cancel(*drag, "cancel after failed precision switch");
+        check(f.session.graph().currentGraph()->latencySamples() == 0 &&
+                  f.session.graph().currentGraph()->preparationCurrent(),
+              "cancel after refusal restores the committed graph");
+    }
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "preview before device block change");
+        f.session.prepare(48000, 128);
+        check(f.session.error().empty() && f.session.graph().currentGraph()->latencySamples() == 21,
+              "device block change retains the drag");
+        f.cancel(*drag, "cancel after block change");
+        check(f.session.graph().currentGraph()->latencySamples() == 0 &&
+                  f.session.graph().currentGraph()->preparationCurrent(),
+              "cancel at the new device format restores the committed graph");
+    }
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "preview before refused PDC switch");
+        f.session.setSourcesFor([&f, reject = true](std::int64_t track) mutable {
+            if (std::exchange(reject, false)) throw std::runtime_error("reject PDC graph");
+            if (track == 1) return std::vector<Node*>{&f.source};
+            if (track == 2) return std::vector<Node*>{&f.referenceSource};
+            return std::vector<Node*>{};
+        });
+        check(!f.session.setDelayCompensation(false) && f.session.spec().delayCompensation &&
+                  f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "refused PDC switch keeps the preview compensated");
+        f.cancel(*drag, "cancel after refused PDC switch");
+        check(f.session.graph().currentGraph()->latencySamples() == 0,
+              "refused PDC switch leaves the committed delay available");
+    }
+    // 1. Toggling Delay Compensation during an active Track Delay drag must keep
+    // compensation off when the drag is cancelled instead of restoring a stale graph.
+    {
+        Fixture f(precision, false, false, 64, false, true);
+        OpRequest seedDelay;
+        seedDelay.opType = "mixer.setDelay";
+        seedDelay.payload = {{"id", 1}, {"samples", -12}};
+        require(OpJournal(*f.store).commit(seedDelay).ok && f.session.refresh(*f.store),
+                "seed committed Track Delay");
+        f.view.refresh(*f.store);
+        auto drag = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+        f.update(*drag, std::make_unique<g::ScalarInput>(-21), "Track Delay drag before toggling PDC");
+        check(f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 21,
+              "Track Delay preview active with compensation on");
+        check(f.session.setDelayCompensation(false) && !f.session.spec().delayCompensation &&
+                  !f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "disabling Delay Compensation during Track Delay drag suspends compensation");
+        const Precision other = precision == Precision::Float32 ? Precision::Float64 : Precision::Float32;
+        check(f.session.setPrecision(other) && f.session.spec().precision == other &&
+                  f.session.graph().currentGraph()->precision() == other &&
+                  !f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "switching precision during a Track Delay drag rebuilds staged and restore generations");
+        f.cancel(*drag, "cancel Track Delay drag after disabling compensation and switching precision");
+        check(!f.session.spec().delayCompensation && f.session.spec().precision == other &&
+                  !f.session.graph().currentGraph()->delayCompensation() &&
+                  f.session.graph().currentGraph()->precision() == other &&
+                  f.session.graph().currentGraph()->latencySamples() == 0,
+              "cancelling Track Delay drag keeps Delay Compensation off and switched precision active");
+    }
+    // 2. With a frozen track present, toggling Delay Compensation or Precision during a live
+    // mixer drag must succeed and keep spec_ and the running graph in sync.
+    {
+        Fixture f(precision);
+        const auto wavPath = f.directory.path() / "frozen.wav";
+        std::vector<float> samples(512, 0.25f);
+        {
+            audio::WavWriter wav(wavPath, 48000, 2, audio::WavFormat::Float32);
+            wav.write(samples.data(), 256);
+            wav.close();
+        }
+        OpRequest importReq;
+        require(media::prepareImport(*f.store, wavPath, 1, 0, importReq).ok &&
+                    OpJournal(*f.store).commit(importReq).ok,
+                "import audio for frozen track");
+        f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Frozen',3);"
+                           "INSERT INTO mixer_strip(track_id) VALUES(4);"
+                           "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) "
+                           "VALUES(10,4,'audio',1,0,5333333);"
+                           "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) "
+                           "VALUES(10,1,0,256);");
+        render::FreezeCaptureSpec freezeSpec;
+        freezeSpec.tracks = {4};
+        freezeSpec.endSample = 256;
+        freezeSpec.session.sampleRate = 48000;
+        freezeSpec.session.maxFrames = 64;
+        freezeSpec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*f.store, freezeSpec, [&](const DeviceRequest&, std::string&) {
+            return std::make_unique<Device>(std::make_shared<Probe>(), f.store->db().getHandle(), false);
+        });
+        require(captured.ready(), "capture frozen track: " + captured.error());
+        auto prepared = freeze::prepareFreeze(*f.store, std::move(captured), 0, 10);
+        require(prepared.ready(), "prepare frozen track: " + prepared.error());
+        require(freeze::commitFreeze(*f.store, prepared, 0).ok && f.session.refresh(*f.store),
+                "commit and load frozen track");
+        f.view.refresh(*f.store);
+        auto volume = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
+        f.update(*volume, std::make_unique<g::ScalarInput>(-12.0), "volume preview with frozen track");
+        check(f.session.setDelayCompensation(false) && !f.session.spec().delayCompensation &&
+                  !f.session.graph().currentGraph()->delayCompensation(),
+              "setDelayCompensation(false) succeeds during a mixer drag with a frozen track");
+        const Precision other = precision == Precision::Float32 ? Precision::Float64 : Precision::Float32;
+        const auto renderAt = [&](Precision width) {
+            std::array<float, 64> a{}, b{};
+            std::array<double, 64> aw{}, bw{};
+            float* outputs[]{a.data(), b.data()};
+            double* wide[]{aw.data(), bw.data()};
+            AudioIo io;
+            io.out = outputs;
+            io.numOut = 2;
+            io.frames = 64;
+            io.streamTimeSamples = f.clock;
+            if (width == Precision::Float64) io.out64 = wide;
+            f.probe->clock = f.clock;
+            f.session.process(io);
+            f.clock += 64;
+        };
+        const int beforeWide = f.probe->wideBlocks, beforeFloat = f.probe->floatBlocks;
+        check(f.session.setPrecision(other) && f.session.spec().precision == other &&
+                  f.session.graph().currentGraph()->precision() == other,
+              "setPrecision succeeds during a mixer drag with a frozen track");
+        renderAt(other);
+        check(other == Precision::Float64 ? f.probe->wideBlocks == beforeWide + 1
+                                          : f.probe->floatBlocks == beforeFloat + 1,
+              "rebuilt frozen graph processes audio at the switched precision during the drag");
+        const int afterSwitchWide = f.probe->wideBlocks, afterSwitchFloat = f.probe->floatBlocks;
+        check(f.session.setPrecision(precision) && f.session.setDelayCompensation(true),
+              "restoring precision and compensation during the same drag succeeds");
+        renderAt(precision);
+        check(precision == Precision::Float64 ? f.probe->wideBlocks == afterSwitchWide + 1
+                                              : f.probe->floatBlocks == afterSwitchFloat + 1,
+              "restored precision processes audio at the original width during the drag");
+        f.cancel(*volume, "cancel volume drag after frozen rebuilds");
+    }
 }
 
 void relativeScalars(Precision precision) {
@@ -1315,7 +1483,7 @@ void countInAcrossGesture(Precision precision) {
 } // namespace
 int main() {
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
-        try { trackDelay(precision); }
+        try { trackDelay(precision); rebuildAcrossGesture(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected Track Delay fixture exception: ") + exception.what()); }
         try { hardwareThroughStructure(precision); scalars(precision); relativeScalars(precision); relativeScalarAtomicFailure(precision); relativeScalarForeign(precision); switches(precision); foreignAndCommit(precision); structure(precision); automationPreview(precision); largeBlockPreview(precision); firstScalarOverAutomation(precision); pedalAcrossPreview(precision); linkAcrossGesture(precision); performedTempoAcrossGesture(precision); countInAcrossGesture(precision); retainedRefusal(precision); nativeMaterialGuard(precision); idleDrainReadsNoImage(precision); referenceAndCue(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected native fixture exception: ") + exception.what()); }

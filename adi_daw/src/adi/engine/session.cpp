@@ -4772,19 +4772,44 @@ bool Session::setPrecision(Precision p) {
     if (p == spec_.precision) return true;
     // A format change of its own: every buffer, sum and ring changes width,
     // so it is a new graph, never a change to the playing one (ADR-0207 d2).
+    const Precision previous = spec_.precision;
+    const auto previousChanges = stats_.formatChanges;
+    const auto previousEpoch = runtimeEpoch_;
     ++stats_.formatChanges;
     ++runtimeEpoch_;
     spec_.precision = p;
     graph_.setPrecision(p);
     if (!loaded_) return true;
-    return rebuild();
+    if (rebuild()) return true;
+    stats_.formatChanges = previousChanges;
+    runtimeEpoch_ = previousEpoch;
+    spec_.precision = previous;
+    graph_.setPrecision(previous);
+    // A failed preparation may already have handed the new precision
+    // to shared nodes. Re-prepare the old format and its Cancel graph
+    // before another fixed-format edit can use those nodes.
+    auto reason = std::move(error_);
+    const auto restored = rebuildGestureRuntime(gestureRuntime_, true);
+    if (!(restored ? *restored : rebuild()))
+        reason += ". Restoring the previous precision failed: " + error_;
+    error_ = std::move(reason);
+    return false;
 }
 
 bool Session::setDelayCompensation(bool on) {
     if(on==spec_.delayCompensation)return true;
+    const bool previous=spec_.delayCompensation;
     spec_.delayCompensation=on;graph_.setDelayCompensation(on);
     if(!loaded_)return true;
-    return rebuild();
+    if(rebuild())return true;
+    spec_.delayCompensation=previous;graph_.setDelayCompensation(previous);
+    // Returning the setting to its old value still advances the host
+    // configuration. A drag must be able to cancel under that revision.
+    auto reason = std::move(error_);
+    if (const auto restored = rebuildGestureRuntime(gestureRuntime_); restored && !*restored)
+        reason += ". Restoring delay compensation failed: " + error_;
+    error_ = std::move(reason);
+    return false;
 }
 
 TransportInfo Session::TimingView::at(const Transport& transport) const noexcept {
