@@ -575,16 +575,19 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
             return;
         // As JUCE's own device selector: the panel is the driver's; when it says something changed, the
         // device is closed and opened again, and the page shows what it grants now.
-        if (device->showControlPanel()) {
-            manager_.closeAudioDevice();
-            manager_.restartLastAudioDevice();
-            error_ = manager_.getCurrentAudioDevice() == nullptr ? juce::String("The device did not reopen after its Hardware Setup.")
-                                                                : juce::String();
-        }
-        finishSetupChange();
+        const auto before = manager_.getAudioDeviceSetup();
+        if (!device->showControlPanel())
+            return;
+        manager_.closeAudioDevice();
+        manager_.restartLastAudioDevice();
+        error_ = manager_.getCurrentAudioDevice() == nullptr ? juce::String("The device did not reopen after its Hardware Setup.")
+                                                            : juce::String();
+        finishSetupChange(manager_.getAudioDeviceSetup() != before);
     };
     channels.output.onClick = [this] { openConfig(false); };
     driver_.onChange = [this] {
+        const auto before = manager_.getAudioDeviceSetup();
+        const auto previousDriver = manager_.getCurrentAudioDeviceType();
         if (!selectAudioDriver(manager_, driver_.getText().toStdString())) {
             error_ = driver_.getText() + " is not available.";
             refresh();
@@ -593,7 +596,8 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
         error_ = manager_.getCurrentAudioDevice() == nullptr ? driver_.getText() + " could not open a device."
                                                              : useChannelConfig(manager_, settings_,
                                                                    microphoneHooks_.permission() == AudioInputPermission::granted);
-        finishSetupChange();
+        finishSetupChange(previousDriver != manager_.getCurrentAudioDeviceType() ||
+                          before != manager_.getAudioDeviceSetup());
     };
     input_.onChange = [this] {
         // SC-383: No Device is kept as itself, apart from the empty name of the system's input.
@@ -770,12 +774,13 @@ void AudioDevicePage::openConfig(bool inputs) {
             page->apply([&target](auto &current) { current.inputDeviceName = target; });
             return;
         }
+        const auto before = page->manager_.getAudioDeviceSetup();
         page->error_ = saved ? useChannelConfig(page->manager_, page->settings_,
                                                  page->microphoneHooks_.permission() == AudioInputPermission::granted)
                              : juce::String::fromUTF8(why.c_str());
         page->closeConfig();
         if (saved)
-            page->finishSetupChange();
+            page->finishSetupChange(before != page->manager_.getAudioDeviceSetup());
         else
             page->refresh();
     };
@@ -801,24 +806,24 @@ void AudioDevicePage::closeConfig() {
     }
 }
 void AudioDevicePage::apply(const std::function<void(juce::AudioDeviceManager::AudioDeviceSetup &)> &change) {
-    auto setup = manager_.getAudioDeviceSetup();
+    const auto before = manager_.getAudioDeviceSetup();
+    auto setup = before;
     const bool inputPermitted = microphoneHooks_.permission() == AudioInputPermission::granted;
-    const auto previousOutput = setup.outputDeviceName;
-    const bool unnamedInput = setup.inputDeviceName.isEmpty();
     change(setup);
     if (!inputPermitted)
         setup.inputDeviceName.clear();
-    else if (unnamedInput && setup.inputDeviceName.isEmpty() && setup.outputDeviceName == previousOutput)
+    else if (before.inputDeviceName.isEmpty() && setup.inputDeviceName.isEmpty() &&
+             setup.outputDeviceName == before.outputDeviceName)
         setup.inputDeviceName = effectiveInputDeviceName(manager_, settings_);
     error_ = manager_.setAudioDeviceSetup(setup, true);
     // Another device opens with the channels its own record keeps in use (N20).
     if (error_.isEmpty())
         error_ = useChannelConfig(manager_, settings_, inputPermitted);
-    finishSetupChange();
+    finishSetupChange(before != manager_.getAudioDeviceSetup());
 }
-void AudioDevicePage::finishSetupChange() {
+void AudioDevicePage::finishSetupChange(bool deviceChanged) {
     if (onSetupChanged)
-        onSetupChanged(error_.isEmpty());
+        onSetupChanged(error_.isEmpty(), error_.isEmpty() && deviceChanged);
     refresh();
 }
 void AudioDevicePage::changeListenerCallback(juce::ChangeBroadcaster *) { refresh(); }

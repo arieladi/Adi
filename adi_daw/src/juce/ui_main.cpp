@@ -2668,6 +2668,7 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     void detachAudio() {
         backgroundAudio_ = {};
+        userDeviceChoice_.reset();
         if (bridge_)
             manager_.removeAudioCallback(bridge_.get());
         manager_.closeAudioDevice();
@@ -5955,9 +5956,12 @@ class AdiApplication final : public juce::JUCEApplication,
                                 report("This change will disable active track routings. To view and modify track "
                                        "routings, choose In/Out from the View menu.");
                         };
-                        page->onSetupChanged = [this](bool applied) {
-                            userChoseDevice_ = true; // SC-378: the user's own choice, saved as made
-                            systemRecordingInput_ = false; // An input chosen there is the user's.
+                        page->onSetupChanged = [this](bool applied, bool deviceChanged) {
+                            if (deviceChanged && manager_.getCurrentAudioDevice()) {
+                                // A delayed device notification must match the setup the page actually chose.
+                                userDeviceChoice_ = manager_.getAudioDeviceSetup();
+                                systemRecordingInput_ = false;
+                            }
                             if (applied && audioEngineOff_ && !bridge_ && manager_.getCurrentAudioDevice() != nullptr) {
                                 audioEngineOff_ = false;
                                 if (root_) {
@@ -6119,7 +6123,8 @@ class AdiApplication final : public juce::JUCEApplication,
         // it is reopened. A change made on the Audio page is the user's, and saved as before.
         {
             settings::DeviceWatch watch;
-            watch.userChose = std::exchange(userChoseDevice_, false);
+            const auto choice = std::exchange(userDeviceChoice_, std::nullopt);
+            watch.userChose = choice && hasDevice && *choice == setup;
             watch.chosenOutput = settings_->get("audio.outputDevice").get<std::string>();
             watch.chosenInput = settings_->get("audio.inputDevice").get<std::string>();
             if (!inputPermitted || watch.chosenInput == kNoInputDevice)
@@ -6553,7 +6558,8 @@ class AdiApplication final : public juce::JUCEApplication,
     ProjectPluginLoad projectPlugins_;
     ScanStatusLine scanLine_; // SC-330: the scan's progress in the Status Bar
     std::unique_ptr<juce::FileChooser> presetChooser_; // SC-329: Load Preset File
-    bool userChoseDevice_ = false, holdingDevice_ = false; // SC-378
+    std::optional<juce::AudioDeviceManager::AudioDeviceSetup> userDeviceChoice_;
+    bool holdingDevice_ = false; // SC-378
     bool systemRecordingInput_ = false, audioPermissionPending_ = false, launchPermissionsAsked_ = false;
     std::future<void> localNetworkProbe_;
     std::function<void(bool)> afterAudioPermission_;

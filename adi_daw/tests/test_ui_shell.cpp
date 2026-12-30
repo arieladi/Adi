@@ -58453,6 +58453,45 @@ void heldOutputKeepsInput(const std::filesystem::path &dir) {
           "the free input is open, inputs 1/2 on, though the output is not");
     check(why.contains("Settings"), "and it says where to choose another output");
 }
+void failedOrNoOpAudioEditDoesNotArmUserChoice(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "audio-user-choice.json");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Mic"}, 0);
+    auto *const type = driver.get();
+    type->outs = juce::StringArray{"Interface", "Busy Output", "Speakers"};
+    type->unavailableOutput = "Busy Output";
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "SC-378: open initial interface");
+    AudioDevicePage page(manager, prefs);
+    bool lastApplied = false, lastDeviceChanged = false;
+    int calls = 0;
+    page.onSetupChanged = [&](bool applied, bool deviceChanged) {
+        lastApplied = applied;
+        lastDeviceChanged = deviceChanged;
+        ++calls;
+    };
+    juce::ComboBox *output = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "Audio Output Device")
+            output = box;
+    check(output != nullptr, "SC-378: locate Audio Output Device chooser");
+    if (!output) return;
+    // Selecting a held output fails: must not arm deviceChanged.
+    check(output->getItemText(2) == "Busy Output" && output->getItemText(3) == "Speakers",
+          "SC-378: output chooser lists the expected test devices");
+    output->setSelectedId(3, juce::sendNotificationSync);
+    check(calls == 1 && !lastApplied && !lastDeviceChanged && page.error().isNotEmpty(),
+          "SC-866: a refused output choice leaves the next automatic change alone");
+    // Selecting a valid different output succeeds and arms deviceChanged.
+    output->setSelectedId(4, juce::sendNotificationSync);
+    check(calls == 2 && lastApplied && lastDeviceChanged && page.error().isEmpty(),
+          "SC-378: a real output change reports both applied and deviceChanged");
+    const auto before = manager.getAudioDeviceSetup();
+    output->onChange();
+    check(calls == 3 && lastApplied && !lastDeviceChanged && manager.getAudioDeviceSetup() == before,
+          "SC-866: applying the same output does not mark the next hotplug as a user choice");
+}
 void deviceOutputGrantPublication() {
     struct Processor final : engine::BlockProcessor {
         std::function<void()> onPrepare;
@@ -64007,6 +64046,7 @@ int main(int argc, char **argv) {
     trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
     trace("lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
     trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
+    trace("failedOrNoOpAudioEditDoesNotArmUserChoice", [&] { failedOrNoOpAudioEditDoesNotArmUserChoice(temp.path()); });
     trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
     trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
     trace("newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });

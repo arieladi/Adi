@@ -119,8 +119,9 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     // The name in the Input Config instructions, independent of the saved setup key.
     juce::String inputConfigName() const;
     // A setup attempt or a saved Input/Output Config edit, including names alone.
-    // The acknowledgement is true only if the device accepted the setup.
-    std::function<void(bool applied)> onSetupChanged;
+    // `applied` is true when the action succeeded; `deviceChanged` is true only when the
+    // device manager actually changed its active setup and will notify its listeners.
+    std::function<void(bool applied, bool deviceChanged)> onSetupChanged;
     std::function<void(const settings::ChannelConfig &)> onOutputConfig;
     // The system's microphone permission as the page reads and asks for it; the system's own by default.
     struct MicrophoneHooks {
@@ -146,7 +147,7 @@ class AudioDevicePage final : public juce::Component, public SettingsPageHead, p
     void changeListenerCallback(juce::ChangeBroadcaster *) override;
     // Shows the manager's state: its drivers, devices, rates, buffer sizes and latencies.
     void refresh();
-    void finishSetupChange();
+    void finishSetupChange(bool deviceChanged);
     void apply(const std::function<void(juce::AudioDeviceManager::AudioDeviceSetup &)> &);
     // Opens the Input Config or Output Config dialog for the device in use on that side.
     void openConfig(bool inputs);
