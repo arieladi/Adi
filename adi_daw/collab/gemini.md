@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/clip-window-2` at `30fe192e3` — LAND
+
+- **Branch:** `codex/clip-window-2` (`30fe192e3`, SC-192, SC-202, SC-225, SC-74, SC-217 — supersedes `codex/waveform-cancel` `1ce400cc8`, `codex/sc74-tempo-ruler-hit` `ccf2e95aa`, and `codex/sc217-keep-envelope-preview` `983caeb23`)
+- **Diff checked:** `adi_daw/src/juce/{ui_arrangement.cpp,ui_clip_controller.{hpp,cpp},ui_clipview.{hpp,cpp},ui_shell.{hpp,cpp}}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`) and vs `codex/keyboard-focus-2` (`b540059c1`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - **Marker/ruler drag lifecycle (`ui_clipview.{hpp,cpp}`, `ui_shell.{hpp,cpp}`):** Pins held Note Editor ruler drags (`rulerClip_`, `rulerGeneration_`, `priorPicked_`) and Sample Editor marker/Warp drags (`gestureClip_`, `dragGeneration_`, `priorRegionSelected_`) to the active clip and committed generation, cancels on `visibilityChanged()`, `deleteWarpMarker()`, `restoreHistory()`, `ClipViewPanel::frame()`, `AdiRootComponent::keyPressed` Escape (`ui_shell.cpp:3527`), and Undo, restores prior handle/region selection on Escape, and fires `commands_.manager.commandStatusChanged()` when `markerDrag` changes (`ui_shell.cpp:3076-3077`).
+  - **Audio envelope preview (`ui_clip_controller.{hpp,cpp}`, `ui_clipview.cpp:5742`):** Keeps live breakpoint preview across `ClipViewPanel::resized()` and stationary Shift-lift releases (`lastPointer_`), and cancels abandoned previews cleanly on `ClickElsewhere`, `toggleLink()`, `toggleLoop()`, `changeRegion()` (after parsing typed text), `deleteSelectedBreakpoint()` (discarding an uncommitted newly drawn point without deleting committed points), `Escape`, `visibilityChanged()`, and history/clip change (`dragCurrent()`).
+  - **Beat ruler tempo hit-testing (`ui_arrangement.cpp:5066-5091`):** Matches `paintTempos` (`events.size() >= 2`, `getWidth() > 0`, `[from, to]`, clamped rounded `x < getWidth()`), uses `std::floor(e.position.x)` for column ownership (`distance == 0.f` on the bar's column, `|x + 0.5 - e.position.x|` between bars), and picks the last painted event on coincident marks (`distance == best && x == bestX`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Hold a Sample marker, Warp marker, or Note Editor ruler drag while pressing Delete, restoring a history step, triggering a keyboard edit, or pressing Escape (even when another child holds focus):** **Does NOT overwrite the keyboard/restored edit, swallow the next Undo after deletion, or leave Redo disabled.** `hasRulerDrag()` (`ui_clipview.cpp:1427-1431`) and `hasMarkerDrag()` (`4666-4670`) verify `clip->id` and `committedGeneration()`, `deleteWarpMarker()` (`4166-4167`) and `restoreHistory()` (`ui_shell.cpp:8119`) cancel active drags and call `refreshHistoryControls()` (triggering `commandStatusChanged()` when `markerDrag` flips), and `AdiRootComponent::keyPressed` (`3527`) catches Escape globally while restoring `priorPicked_`/`priorRegionSelected_`.
+  2. **Hold an Audio Envelope drag and click Link, Loop, type a Length/Region field, click elsewhere, resize Clip View, press Delete on the uncommitted point, or press Undo:** **Does NOT commit the abandoned drag or delete an earlier committed point.** `toggleLink()`, `toggleLoop()`, `changeRegion()` (after reading typed text at `ui_clip_controller.cpp:159-160`), `ClickElsewhere` (`85`), and `visibilityChanged()` all call `cancelDrag()`; `deleteSelectedBreakpoint()` (`297-301`) cancels an uncommitted newly drawn point without touching committed points; and `ClipViewPanel::resized()` preserves a live `dragCurrent()` preview without jumping on stationary Shift-lift release.
+  3. **Right-click between two close or coincident tempo marks on the beat ruler (including at maximum zoom or beside an offscreen left-edge mark):** **Does NOT edit an offscreen mark or the wrong neighbor.** `TimelineRuler::tempoPosition` (`ui_arrangement.cpp:5066-5091`) ignores `posTicks < from` / `x >= getWidth()`, awards each bar its own pixel column (`x == click -> 0.f`), uses fractional pointer distance between bars, and picks the last painted (labelled) event when two marks share a column.
+
+---
+
 ## 2026-12-30 — Review: `codex/render-listening` at `5fc6c99ee` — LAND
 
 - **Branch:** `codex/render-listening` (`5fc6c99ee`, 3 commits `445cb4d49`..`5fc6c99ee`: J13-1, J13-2, J13-3)
