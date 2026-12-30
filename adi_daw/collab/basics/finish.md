@@ -3704,3 +3704,24 @@ CLAIMED SC-1367, core-2, 31 December 2026. codex/warp-day-window ui_shell, plann
 CLAIMED SC-1251, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +47/-3 plus register.
 CLAIMED SC-1370, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +20/-4 plus register.
 CLAIMED SC-1371, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +47/-1 plus register.
+
+## Automation · repairs · 2026-12-31
+
+Lines added, source/tests, planned → final. Each row includes its register entry separately.
+
+SC-820 · 10/15 → 10/41 · functions and cleanCompressor. Expanded and folded activators switch the playing state and leave the function in place.
+SC-821 · 20/46 → 20/46 · arrangementAutomation. Release retains the pass after Loop switches off or the tempo folds the playhead.
+SC-822 · 399/102 → 407/133 · tempoRampTimeEdits. Insert, duplicate, delete, paste and Undo, both Bézier directions, mismatched joins, final surviving ticks and linear clip shifts.
+SC-823 · 18/64 → 22/63 · timelines. Linear and Bézier tempo ramps, callback allocations and a late first tempo row.
+SC-824 · 69/35 → 73/50 · relativeScalarOrigins and mixerDragHeard. Pan, volume, selection offsets and a silent automated peer.
+SC-825 · 244/206 → 246/225 · automationPreview, recordedAutomationHoldsWhileStationary and mixerDragLive. Saved-value crossings, cancel, release, recorded peers, Send, Pan and quiet volume at −64.3 dB.
+SC-826 · 75/70 → 74/86 · soloRules, mixerAutomationReset and focusWorkspace. Held mute steps, toggle from playback, Return to Default and Focus.
+SC-827 · 51/157 → 32/157 · midiLearnModes. Track mute, pan, Pickup and two consecutive device switch messages in one frame.
+SC-828 · 5/50 → 5/50 · testDeviceActivator. Parked audio and parameter chase behind 256 samples of latency.
+SC-829 · 4/4 → 4/12 · timeClipboardGuards. Paste Time and Undo retain lane height and visibility. Rebinding still fails.
+
+Test-only 23caa85c1 reproduced all ten on #1021. Focused 29ce19e60 passed four core and two UI suites, 678 document and shell checks plus the Mix View suite. The pause ended before testing. Inspected the expanded and folded device switches, mixer overrides, track switches, Stack and Focus in software-rendered pictures. Product sources match the delivery branch. The two local picture helpers stay out. Both focused shell runs logged the intentional assertion probe and the same pair of 32-byte CRT blocks on exit.
+
+Windows full run on 822c7cce2 PASS. Six validators, 394 core passes and one optional adi_loudness_ffmpeg_tests skip, four UI, four export and four plug-in passes. All 27 GUI targets passed including the six extras. The short branch name failed checkout before the run, so the full check used the exact pushed commit ID.
+
+For win: codex/automation-day at 822c7cce2 is ready on #1021. Overlaps with codex/recording-faults in AutomationPass::advance, codex/escape-cancels-2 in mixer and MIDI dispatch, codex/note-editor-day SC-840 in the controller clock and codex/mixer-day at the mixerDragLive test insertion. Nearby codex/session-rescue-2 adds close after the helper namespace. Windows gate, keep the rate-bearing spans and points with SC-821 wrap logic, the cancel guards around commitVolume and commitPan, and the accepted-only override in MIDI mapping with a fresh snapshot for mute. Keep one controller clock with the finite checks and both test sets. Exercise curved joins, grouped saved-value release, folded native switches and immediate MIDI toggles. Physical controls and live hardware remain unverified.
