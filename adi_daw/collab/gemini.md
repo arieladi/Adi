@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/editing-day` at `bc5b22e68` — LAND
+
+- **Branch:** `codex/editing-day` (`bc5b22e68`, K01: commits `0640370cc`, `72c0ebda6`, `e0698c028`, `b0f923af3`, merged with `origin/main` at `bc5b22e68`)
+- **Diff checked:** `adi_daw/CMakeLists.txt`, `adi_daw/docs/ENGINE-EDITING-DAY.md`, `adi_daw/tests/{editing_day_song.hpp,test_editing_day.cpp}` (test harness + guide only; 0 production files changed)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`).
+- **Verdict:** **LAND** (watch-item for Windows gate: `TIMEOUT 60` at `CMakeLists.txt:3015` may be tight on parallel Windows Debug if Linux single-run is ~25 s)
+- **Summary:** Adds the seeded headless `adi_editing_day` regression harness (`--short` runs seeds `1459` and `44`, 12 steps each, checking Undo/Redo bit-exact SQLite material & offline 64/512-frame renders, `saveCopy`/`saveAs`/WAL-closed byte-for-byte reopen round-trips, cross-project clipboard pastes, refusal invariants, and automatic step reduction on failure) plus `docs/ENGINE-EDITING-DAY.md`.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Run `adi_editing_day` in a working checkout or on Windows with active project files:** **Does NOT touch or corrupt user/repo files or leak locked SQLite files on Windows.** Every run opens projects exclusively inside scoped `test::TempDirectory` instances (`test_editing_day.cpp:325-326,377-378`) declared strictly before their `std::unique_ptr<Store>` handles (`song`, `receiver`, and inner-scoped `copy` in `editing_day_song.hpp:386-392`), and `savedBytes()` (`353-364`) closes and resets `song` before reading bytes and reopening.
+  2. **Replay a failing seed or run a long soak with invalid arguments or a flaky failure:** **Does NOT produce silent false-greens or hang indefinitely.** `execute()` (`test_editing_day.cpp:545-555`) validates `seed != 0`, `steps` in `[3, 1900]`, `seconds >= 0`, and strictly increasing `--replay` indices (`499-500`), prints the seed before work, confirms failures twice before reducing (`512-523`), and `--short` asserts minimum command/transfer/save/refusal coverage (`541-543`).
+  3. **Ship an unnoticed production regression alongside a test-only harness:** **Does NOT alter any shipping engine, store, or UI behavior.** Only `CMakeLists.txt` (+5 lines), `docs/ENGINE-EDITING-DAY.md`, and the two new test files under `adi_daw/tests/` are changed; `adi_editing_day --short` runs in the standing CTest suite (watch whether `PROPERTIES TIMEOUT 60` at `CMakeLists.txt:3015` needs headroom on parallel Windows Debug).
+
+---
+
 ## 2026-12-30 — Review: `codex/lighter-engine` at `49a0600be` — LAND
 
 - **Branch:** `codex/lighter-engine` (`49a0600be`, K04: commits `9da3f34ec`, `fdd1e3d83`, `d680b78b3`, `950122682`, merged with `origin/main` at `49a0600be`)
