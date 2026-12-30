@@ -1956,9 +1956,10 @@ Node* Session::tapFor(std::int64_t trackId, Tap tap, const DeviceLayout& layout)
         case Tap::Tail:
             return nodes.empty() ? nullptr : nodes.back();
         case Tap::PostFader:
-            return strip;
         case Tap::PostMixer:
-            return at + 1 < nodes.size() ? nodes[at + 1] : strip;
+            // The console encoder after the strip belongs only to the
+            // main edge into its summing bus (ADR-0174).
+            return strip;
         case Tap::PostFx:
             return at > 0 && at <= nodes.size() ? nodes[at - 1] : nullptr;
         case Tap::PreFx: {
