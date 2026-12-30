@@ -36,6 +36,7 @@
 #include "adi/ui/tempo_edits.hpp"
 #include "adi/ui/track_edits.hpp"
 #include "adi/ui/routing_commit.hpp"
+#include "adi/ui/return_hearing.hpp"
 #include "adi/store.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/edit_rows.hpp"
@@ -6384,12 +6385,13 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     return true;
 }
 bool AdiRootComponent::returnHeardDuringSolo(const engine::TrackNode &track) const {
-    if (reader().soloInPlace() || !reader().anySoloed()) return true;
+    const auto *snapshot = reader().get();
+    if (!snapshot) return true;
     if (trackRenderDocument_) {
         if (const auto *strip = trackRenderDocument_->session().strips().stripFor(track.id))
             return strip->captureControls().audible;
     }
-    return track.soloed;
+    return returnHeard(*snapshot, track);
 }
 
 bool AdiRootComponent::soloTrack(std::int64_t id, bool add) {

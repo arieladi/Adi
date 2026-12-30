@@ -48,6 +48,7 @@
 #include "adi/ui/snapshot_reader.hpp"
 #include "adi/ui/track_edits.hpp"
 #include "adi/ui/routing_commit.hpp"
+#include "adi/ui/return_hearing.hpp"
 #include "adi/ui/track_order.hpp"
 #include "adi/ui/track_tree.hpp"
 
@@ -847,6 +848,59 @@ void metersCountBars() {
     ui::forEachBar(10 * q, 16 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
     check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{11 * q, 4}, {14 * q, 5}, {15 * q, 6}}),
           "only the bars in the range, still numbered from the start");
+}
+
+void soloReturnAudibility() {
+    section("SC-806: Return activators follow planned sends and cue mode");
+    engine::Snapshot snapshot;
+    for (int id=1; id<=5; ++id) {
+        auto track = std::make_shared<engine::TrackNode>();
+        track->id = id;
+        track->kind = id==1 ? "master" : id<4 ? "audio" : "return";
+        track->soloed = id==2;
+        snapshot.tracks.push_back(track);
+    }
+    const auto send = [&](int source,int destination,double db) {
+        auto route = std::make_shared<engine::SendRoute>();
+        route->sourceKind = route->destinationKind = "track";
+        route->id = static_cast<std::int64_t>(snapshot.sends.size())+1;
+        route->sourceId = source;
+        route->destinationId = destination;
+        route->gainDb = db;
+        snapshot.sends.push_back(route);
+    };
+    const auto heard = [&](int id){return ui::returnHeard(snapshot,*snapshot.findTrack(id));};
+    snapshot.cue.soloInPlace = true;
+    send(2,4,-12);
+    check(heard(4) && !heard(5),"an unreachable Return stays grey");
+    send(2,3,ui::kSendSilenceDb);
+    send(3,5,0);
+    check(!heard(5),"a silent send to a non-Return does not open the next Return");
+    auto lane = std::make_shared<engine::AutomationLaneNode>();
+    lane->ownerId = 2;
+    lane->ownerKind = "routing";
+    lane->paramRef = "gain_db";
+    lane->valueDomain = "real";
+    lane->defaultValue = -3;
+    lane->enabled = true;
+    snapshot.automationLanes.push_back(lane);
+    check(heard(5),"send automation opens a path above silence");
+    lane->overridden = true;
+    check(!heard(5),"the overridden lane no longer opens the path");
+    lane->overridden = false;
+    auto loop = std::make_shared<engine::TrackNode>(*snapshot.findTrack(5));
+    loop->audioOutput = 3;
+    snapshot.tracks.back() = loop;
+    check(!heard(5),"a dropped cyclic send cannot open its destination");
+    loop->audioOutput.reset();
+    snapshot.sends.resize(1);
+    send(5,4,ui::kSendSilenceDb);
+    send(4,5,0);
+    check(heard(5),"legal Return feedback remains audible");
+    snapshot.cue.soloInPlace = false;
+    check(!heard(5),"Solo in Place off silences the unselected Return");
+    snapshot.cue.cueMode = true;
+    check(heard(5),"Cue Switches bypass the hidden solo");
 }
 
 void checkTrackMoveRouting() {
@@ -3306,6 +3360,7 @@ int main() {
     projectViewTree();
     projectViewRowsFromTheSnapshot();
     metersCountBars();
+    soloReturnAudibility();
     checkTrackMoveRouting();
     groupAndUngroupAsBatches();
     insertTrackMovesTheReturnsAndMainDown();

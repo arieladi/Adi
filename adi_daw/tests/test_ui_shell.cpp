@@ -4487,6 +4487,113 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
           "restore Solo in Place and the original track solo states");
     root.frame();
     check(buttonFill(delay->active) == look::accent, "the return activator is lit again when the solo clears");
+    // With Solo in Place on, only returns reachable over planned (and automated) sends stay lit;
+    // unreachable returns and returns reached only by a dropped cyclic send paint grey, while
+    // automated sends rising above silence open their destination and Cue Switches keeps returns lit.
+    check(root.soloTrack(3, false), "solo 3 Audio with Solo in Place on");
+    root.frame();
+    check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::buttonRest,
+          "Solo in Place keeps a sent return lit and paints an unreachable return grey");
+    {
+        std::vector<OpRequest> cyclic;
+        const auto addOp = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            cyclic.push_back(std::move(r));
+        };
+        // Main route B Delay (6) -> 4 Audio (4) plus send 3 -> 4 at 0 dB opens 4 Audio, while send 4 -> 6
+        // involves a non-Return track and closes a loop, so planGraph drops routing#901 and B Delay stays grey.
+        addOp("routing.connect",
+              {{"id", 899}, {"srcKind", "track"}, {"src", 6}, {"dstKind", "track"}, {"dst", 4}, {"kind", "main"}});
+        addOp("routing.connect",
+              {{"id", 900}, {"srcKind", "track"}, {"src", 3}, {"dstKind", "track"}, {"dst", 4}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 900}, {"db", 0.0}});
+        addOp("routing.connect",
+              {{"id", 901}, {"srcKind", "track"}, {"src", 4}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 901}, {"db", 0.0}});
+        check(submitter.submit(std::move(cyclic)).ok, "seed stored non-return cyclic send");
+        root.frame();
+        check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::buttonRest,
+              "returnHeardDuringSolo ignores a stored non-return cyclic send dropped by planGraph");
+        check(root.command(AppCommands::Undo), "undo non-return cyclic send seed");
+        root.frame();
+    }
+    {
+        std::vector<OpRequest> feedback;
+        const auto addOp = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            feedback.push_back(std::move(r));
+        };
+        // SC-619: Return-to-Return feedback (6 -> 5 and 5 -> 6) stays planned as a feedback edge,
+        // so soloed 3 Audio -> A Reverb (5) -> B Delay (6) keeps B Delay audible during Solo in Place.
+        addOp("routing.connect",
+              {{"id", 900}, {"srcKind", "track"}, {"src", 6}, {"dstKind", "track"}, {"dst", 5}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 900}, {"db", kSendSilenceDb}});
+        addOp("routing.connect",
+              {{"id", 901}, {"srcKind", "track"}, {"src", 5}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 901}, {"db", 0.0}});
+        check(submitter.submit(std::move(feedback)).ok, "seed SC-619 return-to-return feedback send");
+        root.frame();
+        check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::accent,
+              "SC-619 return-to-return feedback remains planned and lights B Delay during Solo in Place");
+        check(root.command(AppCommands::Undo), "undo return-to-return feedback seed");
+        root.frame();
+    }
+    {
+        // A non-return send (3 Audio -> 4 Audio) stored at -inf does not open 4 Audio -> B Delay
+        // until an enabled gain_db automation lane rises above silence.
+        std::vector<OpRequest> chain;
+        const auto addOp = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            chain.push_back(std::move(r));
+        };
+        addOp("routing.connect",
+              {{"id", 902}, {"srcKind", "track"}, {"src", 3}, {"dstKind", "track"}, {"dst", 4}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 902}, {"db", kSendSilenceDb}});
+        addOp("routing.connect",
+              {{"id", 903}, {"srcKind", "track"}, {"src", 4}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 903}, {"db", kSendSilenceDb}});
+        check(submitter.submit(std::move(chain)).ok, "seed silent non-return send chain to B Delay");
+        root.frame();
+        check(buttonFill(delay->active) == look::buttonRest,
+              "a silent (-inf) non-return send does not open B Delay during Solo in Place");
+        automation::LaneSpec sendLane;
+        sendLane.id = 904;
+        sendLane.ownerKind = "routing";
+        sendLane.ownerId = 902;
+        sendLane.paramRef = "gain_db";
+        sendLane.paramName = "Send";
+        sendLane.valueDomain = "real";
+        sendLane.defaultValue = kSendSilenceDb;
+        sendLane.enabled = true;
+        auto points = automation::writePoints(
+            905, sendLane.id, nullptr,
+            Payload::array({{{"id", 1}, {"time", 0}, {"value", 0.0}, {"curve", 1}, {"tension", 0.0}}}));
+        check(submitter.submit(std::vector<OpRequest>{automation::createLane(sendLane), std::move(points)}).ok,
+              "automate non-return send above silence");
+        root.frame();
+        check(buttonFill(delay->active) == look::accent,
+              "an enabled send automation lane rising above silence opens downstream B Delay during Solo in Place");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "undo send automation and non-return send chain");
+        root.frame();
+    }
+    check(root.command(AppCommands::SoloInPlace) &&
+              submitter.submit(cueModeEdit(*root.current(), true).ops).ok,
+          "enable Cue Switches with Solo in Place off and a hidden solo flag");
+    root.frame();
+    check(buttonFill(delay->active) == look::accent && buttonFill(reverb->active) == look::accent,
+          "Cue Switches disables Solo so returns stay lit regardless of hidden solo flags");
+    check(submitter.submit(cueModeEdit(*root.current(), false).ops).ok &&
+              root.command(AppCommands::SoloInPlace) && root.command(AppCommands::Undo),
+          "restore Cue Switches, Solo in Place, and unsolo 3 Audio");
+    root.frame();
+    check(buttonFill(delay->active) == look::accent, "return activator restored after Cue Switches check");
     // The right-click half of it: a press and release with the popup modifier on the Solo switch
     // opens its menu, never puts the switch down and solos nothing (JUCE's Button takes any
     // release after a press as a click), where a plain press and release still solos the track.
