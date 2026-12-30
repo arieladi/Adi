@@ -48765,6 +48765,39 @@ void mixerAutomationReset(AppCommands &commands, const std::filesystem::path &di
     check(reset(row->volumeMenuItems(), volume, 1) && root.automationCurrent(volume) == 0. &&
               root.command(AppCommands::Undo) && root.automationCurrent(volume) == -6.,
           "SC-555: a changed saved value resets in exactly one undoable edit");
+    // Return to Default on a statically muted track that is automated ON must return to Active, not toggle to Muted.
+    check(root.submitEdit("track.setMute", {{"id", 4}, {"muted", true}}, "Deactivate Track"),
+          "mute track 4 statically before testing Return to Default on automated-ON activator");
+    const auto *muteLane = envelopeOf(*root.current(), active).lane;
+    check(muteLane != nullptr && !muteLane->envelopes.empty(), "track 4 has an authored mute lane");
+    if (muteLane && !muteLane->envelopes.empty()) {
+        check(doc->ops().submit(automation::writePoints(
+                  muteLane->envelopes.front()->id, muteLane->id, nullptr,
+                  Payload::array({Payload{{"id", 10}, {"time", 0}, {"value", 0.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  doc->synchronise() && doc->reenableAutomation(),
+              "automate statically muted track 4 to Active (0.0)");
+        play();
+        check(row->active.getToggleState(), "track activator follows automated ON even when saved muted");
+        check(reset(row->activatorMenuItems(), active, 1) && row->active.getToggleState() &&
+                  !root.current()->findTrack(4)->muted,
+              "Return to Default on an automated-ON muted track sets Active and overrides instead of muting");
+        const auto *restored = envelopeOf(*root.current(), active).lane;
+        check(restored && !restored->envelopes.empty() &&
+                  doc->ops().submit(automation::writePoints(
+                      restored->envelopes.front()->id, restored->id, nullptr,
+                      Payload::array({Payload{{"id", 11}, {"time", 0}, {"value", 1.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  doc->synchronise() && doc->reenableAutomation(),
+              "SC-826: automate a saved active track to muted");
+        play();
+        check(!row->active.getToggleState(), "SC-826: the activator shows the automated mute");
+        const auto beforeToggle = OpJournal(doc->store()).headSeq();
+        check(root.activateTrack(4, false), "SC-826: activate the automated muted track");
+        play();
+        const auto *clicked = envelopeOf(*root.current(), active).lane;
+        check(clicked && clicked->overridden && row->active.getToggleState() &&
+                  !root.current()->findTrack(4)->muted && OpJournal(doc->store()).headSeq() == beforeToggle,
+              "SC-826: activating the track overrides its mute lane without a redundant edit");
+    }
 }
 
 void mixerShowsAutomation(AppCommands &commands, const std::filesystem::path &dir) {

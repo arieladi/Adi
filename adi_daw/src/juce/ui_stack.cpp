@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ui_stack.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/ui/track_edits.hpp"
 #include "ui_stack_picker.hpp"
 #include "adi/builtin_catalog.hpp"
@@ -308,7 +309,8 @@ void StackRow::present(const stack::RowGeo &input) {
     if (std::exchange(state_->levelPixels, levels) != levels)
         repaint(0, 0, look::gap, getHeight());
     const int buttonY = juce::roundToInt(chip.chip.y - geo.top + chip.chip.h) + look::border;
-    const auto *track = stack_.root.reader().findTrack(track_);
+    const auto &trackReader = stack_.root.reader();
+    const auto *track = trackReader.findTrack(track_);
     const auto small = look::fieldHeight;
     const bool switches = track && track->kind != "master" && track->kind != "main" && buttonY + small <= getHeight();
     state_->mute.setVisible(switches);
@@ -317,7 +319,9 @@ void StackRow::present(const stack::RowGeo &input) {
         const auto x = juce::roundToInt(chip.chip.x);
         state_->mute.setBounds(x, buttonY, small, small);
         state_->solo.setBounds(x + small + look::border, buttonY, small, small);
-        state_->mute.setToggleState(track->muted, juce::dontSendNotification);
+        const auto muteLane = followedLane(*trackReader.get(), "track", track_, "mute", stack_.root.timelineTick());
+        state_->mute.setToggleState(muteLane.value ? (*muteLane.value >= 0.5) : track->muted,
+                                    juce::dontSendNotification);
         state_->solo.setToggleState(track->soloed, juce::dontSendNotification);
     }
     state_->presentedLane = lane;

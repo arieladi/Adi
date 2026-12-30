@@ -930,10 +930,22 @@ void MixerStrip::followAutomation(double volumeDb, double panValue) {
     };
     follow(volume, automation_[0], "track", track_, "volume", kFloorDb, kTopDb, std::max(kFloorDb, volumeDb));
     follow(pan, automation_[1], "track", track_, "pan", -1, 1, panValue);
-    const auto *mute = laneOf(*snapshot, "track", track_, "mute");
-    const auto activator = !mute ? Automation::None : mute->overridden ? Automation::Overridden : Automation::Followed;
+    const auto muteLane = followedLane(*snapshot, "track", track_, "mute", tick);
+    const auto activator = !muteLane.automated ? Automation::None
+                         : muteLane.overridden ? Automation::Overridden
+                                               : Automation::Followed;
     relit = relit || activator != automation_[2].state;
     automation_[2].state = activator;
+    if (muteLane.value) {
+        const auto *track = snapshot->findTrack(track_);
+        const bool returnHeard = kind_ != "return" || !track || panel_.root.returnHeardDuringSolo(*track);
+        active.setToggleState(*muteLane.value < 0.5 && returnHeard, juce::dontSendNotification);
+    } else if (automation_[2].showing) {
+        const auto *track = snapshot->findTrack(track_);
+        active.setToggleState(track && !track->muted && (kind_ != "return" || panel_.root.returnHeardDuringSolo(*track)),
+                              juce::dontSendNotification);
+    }
+    automation_[2].showing = muteLane.value.has_value();
     // A send's lane is its routing row's (`sendTarget`).
     const auto &rows = panel_.root.reader().sends();
     for (std::size_t i = 0; i < sends_.size(); ++i) {
@@ -2840,9 +2852,16 @@ void addMixerAutomationItems(juce::PopupMenu &menu, AdiRootComponent &root, cons
                     safe->submitEdits(setSend(*current, track, route->destinationId, kSendFloorDb).ops);
                     return;
                 }
-        } else if (target.paramRef == "mute")
-            safe->activateTrack(track, false);
-        else if (target.paramRef == "pan")
+        } else if (target.paramRef == "mute") {
+            const auto laneId = lane ? std::optional<std::int64_t>(lane->id) : std::nullopt;
+            if (!safe->submitEdit("track.setMute", {{"id", track}, {"muted", false}}, "Activate Track"))
+                return;
+            if (safe && laneId && safe->overrideLane)
+                if (const auto after = safe->current())
+                    if (const auto *afterLane = after->findAutomationLane(*laneId);
+                        afterLane && !afterLane->overridden)
+                        safe->overrideLane(*laneId);
+        } else if (target.paramRef == "pan")
             safe->submitEdit("mixer.setPan", {{"id", track}, {"pan", 0.}}, "Change \"Track Panning\"");
         else
             safe->submitEdit("mixer.setVolume", {{"id", track}, {"db", 0.}}, "Change Track Volume");

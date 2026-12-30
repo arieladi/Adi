@@ -1863,6 +1863,29 @@ void focusWorkspace(AppCommands &commands, const std::filesystem::path &director
     root.frame();
     check(focus.channelIds() == std::vector{first, added, second} && mix.stack.model().shownIndex(added),
           "manual membership is retained without writing a solo");
+    {
+        focus.select(first);
+        const auto muteTarget = activatorTarget(first);
+        check(root.addAutomationPoint(first, muteTarget, 0, 0.0, true) &&
+                  root.addAutomationPoint(first, muteTarget, textproj::kPPQ, 1.0, true) &&
+                  doc->synchronise(),
+              "seed track mute automation for Mix View Focus");
+        driver.locate(0);
+        doc->mailbox().publish(driver);
+        root.frame();
+        check(!focus.mute.getToggleState(),
+              "Mix View Focus shows Active before the mute automation step");
+        driver.locate(static_cast<std::int64_t>(std::max(48000.0, doc->mailbox().sampleRate())));
+        doc->mailbox().publish(driver);
+        root.frame();
+        check(focus.mute.getToggleState(),
+              "Mix View Focus follows Track Activator mute automation as the playhead crosses it");
+        check(doc->ops().undo().ok && doc->ops().undo().ok && doc->synchronise(),
+              "restore Mix View Focus fixture before solo test");
+        driver.locate(0);
+        doc->mailbox().publish(driver);
+        root.frame();
+    }
     focus.toggleMemberSolo(first);
     root.frame();
     check(!solo(first) && solo(second) && !solo(added) &&
