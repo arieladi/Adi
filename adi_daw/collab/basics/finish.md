@@ -3484,3 +3484,5 @@ CLAIMED SC-1101, core-3, 2026-12-30 · Copying several clips checks the song sch
 
 CLAIMED SC-1102, core-3, 2026-12-30 · Check once for absent links and clip envelopes when copying a selection. Plan 65 lines.
 CLAIMED SC-1103, core-3, 2026-12-30 · Read each selected track's clips without stepping over every other track for each copy and paste. Plan 60 lines.
+
+CLAIMED SC-1104, core-3, 2026-12-30 · Pasting envelopes for a selection does not copy every staged note stream and clip for each destination. Plan 115 lines.
