@@ -810,3 +810,19 @@ CLAIMED beside SC-643, codex-work/detail-room, zero lane space with both detail 
 | SC-699 | Works for successive actions | Computer MIDI Keyboard X showed C4 to D5. A wheel scroll restored Insert Mark. With lane focus, X then Right changed the message to the new insert time of 3.813 seconds. Did not isolate a deferred save between frames by hand. |
 
 NEEDS A LIVE READING: SC-354: With transport stopped at bar one, insertion marker at two and a right-click at four, where does Add Locator in the scrub menu put the locator? Check Create > Add Locator separately. Manual 6.4 specifies the stopped Set button and does not disambiguate these menus.
+
+## Tempo editing, mixer mappings and export ranges · Codex work seat · 30 December 2026
+
+Main a191e7a88 on Windows, 1200 × 720, 29–30 December.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-547 | Works partly | Main → Mixer → Song Tempo edited the tempo map directly. Global Groove Amount was grey as ruled. I added points at 120 BPM and raised bar 6 to 153.74. After reopening with Automation Mode off, the ruler kept the tempo labels and the saved map held beats 0, 12 and 20 in 4/4. Undo restored time and value together. A small sideways slip can change the time by two beats, below. Escape during the drag and SC-347 Alt bending passed in the shell suite only. I could not hold a modifier or interrupt a drag by hand here. |
+| SC-82 | Works | With time selected across chime and drift, dragging volume down 24 pixels took 0 and −4.7 dB to −3.7 and −8.3. A pan drag up 29 pixels put both at 12R. Double-click reset only the clicked pan. Three Undos restored that pan, centred both, then restored both volumes. |
+| SC-460 | Works | Track Activator offered Show Automation, Show Automation In New Lane, grey modulation and Edit Key Map, working Edit MIDI Map and Copy Parameter Name. CC 50–52 showed volume, pan and Send A on 1 Source, 53–55 on 02 Second. After I dragged Second first and reopened, the same controls read 2 Source and 01 Second. Undo Move Track restored all six names and numbers. Checked the mapping list without sending external MIDI. |
+| SC-697 | Works | With 01 Second armed and Monitor In, selecting five bars gave “01 Second monitors live audio input.” and disabled Simple Export. Advanced also named 01 Second, with zero files and Main left out. The queue check ran in the suite only. Cancel preserved the selection. Undo Monitor In restored Off and left the track armed. |
+| SC-536 | Works partly | From Start 1.1.1 and Length 5.0.0 I dragged Start beats up 20 pixels to 2.2.1, Length sixteenths up 24 to 5.1.2, then Length bars down 12 to 2.1.2. The estimate became five seconds. Clicking Length beats highlighted the middle 1, but sending 3 left it unchanged. Focus reported Start. Key delivery to the floating window is uncertain, so typing remains unconfirmed. |
+
+SC-547 reproduction. Enlarge Main from 88 to 198 pixels. With the grid at 1/2, pull the bar 4 breakpoint down from 189.55 to 120 BPM, from (496,620) to (495,633). It lands at 3.3.1, beat 10. Undo and pull straight down or finish one pixel to the right instead. Both keep bar 4, beat 12. In src/juce/ui_arrangement.cpp lines 8182–8188 any horizontal travel applies geo.snap(wanted, false), rounding down. This concerns the snap rule during the drag.
+
+QUESTION FOR WIN: Should a value drag keep the original beat until horizontal movement reaches the usual drag threshold, or keep the present floor snap for even one pixel? I recommend the threshold. No change made.
