@@ -172,6 +172,33 @@ void authoredManualFadeShapes() {
           history.undo().ok && clip_fade_shapes::read(db,7)[0].empty() &&
           history.redo().ok && pin()==oldPin && clip_fade_shapes::read(db,7)[0]==authored,
           "the snapshot publishes custom fade points with exact Undo and Redo");
+    // A pure curve/tension bend (without ticks, startTicks, source, or shape) must keep pinned fade clocks.
+    {
+        Project bendFixture;
+        auto& bstore=*bendFixture.store;
+        auto& bdb=bstore.db();
+        bdb.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+                 "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(71,'bend-pin',48000,192000);"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,71,192000);"
+                 "UPDATE clips SET length_ticks=4*5765760 WHERE id=7");
+        check(bendFixture.fade({{"id",7},{"in",{{"ticks",2*quarter},{"source",{{"base",1},{"begin",0},{"end",1000000000}}}}}}),
+              "pin a 1.0 s fade-in at 120 BPM");
+        bdb.exec("UPDATE tempo_map SET bpm=240 WHERE pos_ticks=0");
+        const auto beforeBend=SnapshotBuilder::fromStore(bstore);
+        check(bendFixture.clip(*beforeBend).fadeInHandles==ClipFadeHandles{0,4*quarter},
+              "pinned fade expands to 4 beats at 240 BPM before curve bend");
+        check(bendFixture.fade({{"id",7},{"in",{{"curve",5},{"tension",0.4}}}}),
+              "bend fade curve with curve and tension only");
+        const auto afterBend=SnapshotBuilder::fromStore(bstore);
+        check(bdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1000000000").getInt()==1 &&
+              bendFixture.clip(*afterBend).fadeInHandles==ClipFadeHandles{0,4*quarter} &&
+              bendFixture.clip(*afterBend).fadeInTension==0.4,
+              "curve/tension-only fade bend preserves pinned source nanoseconds and 4-beat handle length");
+        check(History(bstore).undo().ok &&
+              bdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1000000000").getInt()==1 &&
+              !bendFixture.clip(*SnapshotBuilder::fromStore(bstore)).fadeInTension,
+              "undoing the bend restores prior tension while keeping the pinned source clock");
+    }
     auto bent=authored;
     bent[1].tension=0.9;
     const std::array<std::int64_t,1> selected{7};
@@ -2418,6 +2445,41 @@ void rangeTimeLaneScope() {
         check(History(*p.store).undo().ok && rangeRows(*p.store)==before &&
               History(*p.store).redo().ok && rangeRows(*p.store)==after,
               "Time lane edits undo and redo exact captured rows, original identities, lane links and global placement");
+    }
+    for(int mode=0;mode<3;++mode) {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips;DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(23,'group','Group')");
+        db.exec("INSERT INTO tracks(id,parent_id,kind,name) VALUES(22,23,'midi','Grouped')");
+        db.exec("INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take'),(302,22,'take')");
+        db.exec("INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks) VALUES"
+                "(8,21,NULL,'midi',0,2*5765760),(9,21,301,'midi',0,2*5765760)");
+        db.exec("INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ns,length_ns) VALUES(10,22,302,'midi',1,0,1000000000)");
+        clip_edit::PreparedEdit edit;
+        if(mode==0) {
+            edit=clip_edit::prepareDuplicateTime(*p.store,0,2*q,48000);
+        } else {
+            const auto copy=clip_edit::copyTime(*p.store,0,2*q,48000);
+            check(copy.ok && copy.material.images.size()==3,"Copy Time captures main and take clips before Paste Time");
+            if(mode==2)db.exec("DELETE FROM clips WHERE lane_id=301;DELETE FROM lanes WHERE id=301");
+            edit=clip_edit::preparePasteTime(*p.store,copy,2*q,48000);
+        }
+        const auto before=rangeRows(*p.store);
+        const auto committed=clip_edit::commitPrepared(*p.store,edit);
+        check(edit.ok && committed.ok,"Duplicate Time and Paste Time commit cleanly with take lanes");
+        if(!committed.ok)continue;
+        const int mainTrack21=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id IS NULL").getInt();
+        const int take301=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id=301").getInt();
+        const int take302=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id=302").getInt();
+        check(mainTrack21==2 && take301==(mode==2?0:2) && take302==2,
+              mode==2 ? "Paste Time skips clips whose take lane was deleted instead of dumping them onto the main lane"
+                      : "Duplicate Time and Paste Time keep take-lane copies on their own take lanes without stacking on main");
+        const auto followOn=clip_edit::prepareMoveRange(*p.store,{{21},{0,2*q},{0,4*q}},{0,4*q},edit_plan::Options{48000,{}});
+        check(followOn.ok,"a follow-on range move across the pasted main lane succeeds with no overlap error");
+        const auto after=rangeRows(*p.store);
+        check(History(*p.store).undo().ok && rangeRows(*p.store)==before &&
+              History(*p.store).redo().ok && rangeRows(*p.store)==after,
+              "Duplicate Time and Paste Time take-lane edits undo and redo exactly");
     }
 }
 

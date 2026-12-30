@@ -1538,9 +1538,9 @@ SourceFn Session::playbackSources(ClipPlayback* clipSource, MidiClips* midiSourc
     };
 }
 
-bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
+bool Session::validateRouting(const rows::Model& candidate,std::string& error, bool keyCyclesOnly) {
     RealizeOptions options;options.channels=spec_.channels;
-    const DeviceLayout layout(candidate);
+    DeviceLayout layout(candidate);
     options.devicesFor=[this,&layout](std::int64_t track){return trackChain(track,layout);};
     options.rackFor=[this,&layout](const Node& node){return rackPlacement(node,layout);};
     options.keyTapFor=[this,&layout](std::int64_t track,Tap tap)->std::optional<Node*> {
@@ -1567,6 +1567,19 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
         return FeedbackNodes{&nodes[0], &nodes[1]};
     };
     auto draft=realize(planGraph(candidate),options);
+    if (keyCyclesOnly) {
+        if (draft->cyclicKeys().empty()) return true;
+        layout = DeviceLayout(model_); // A move also changes which nodes each track contains.
+        const auto baseline = realize(planGraph(model_), options);
+        const auto& previous = baseline->cyclicKeys();
+        for (const auto id : draft->cyclicKeys()) {
+            if (std::find(previous.begin(), previous.end(), id) == previous.end()) {
+                error = "That edit would feed a sidechain back into its own source. Change the sidechain first.";
+                return false;
+            }
+        }
+        return true;
+    }
     if(!draft->ok()){error=draft->error();return false;}
     if(!draft->problems().empty()) {
         const auto baseline=realize(planGraph(model_),options);

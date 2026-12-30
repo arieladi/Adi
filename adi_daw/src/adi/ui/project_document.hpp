@@ -803,6 +803,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     std::map<std::optional<std::int64_t>, MixerDrag> mixerDrags_;
     struct DeviceBanks;
     std::shared_ptr<DeviceBanks> banks_;
+    bool validateNoSidechainCycle(std::string &error);
     void refreshBanks();
     ParameterFeed feed_{parameterOps_};
     // Owner-only. Refresh the pointer even when latency fields still match so

@@ -1100,6 +1100,7 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
         reason = error_;
         return false;
     });
+    ops_.validateRouting([this](std::string &reason) { return validateNoSidechainCycle(reason); });
     const auto lifetime = session_.lifetimeToken();
     analysis_ = std::make_shared<SharedAnalysis>(
         [this, lifetime](engine::ScopeSource source, double seconds) -> std::shared_ptr<const engine::ScopeTap> {
@@ -4400,6 +4401,12 @@ bool ProjectDocument::setDeviceKey(const DevicePanelData& target,std::optional<s
     const auto result=ops_.commitPrepared(std::move(prepared),[](Store& store,PreparedDeviceKey& p,Actor actor){return commitDeviceKey(store,p,actor);});
     error_=result.error;if(!result.ok || !synchronise())return false;
     feed_.publish(session_,realisedGeneration_);return true;
+}
+bool ProjectDocument::validateNoSidechainCycle(std::string &error) {
+    // No model read or topology probe for songs without device keys.
+    SQLite::Statement keys(store_->db(), "SELECT 1 FROM routing WHERE enabled=1 AND kind='sidechain' "
+                                        "AND dst_kind='device' LIMIT 1");
+    return !keys.executeStep() || session_.validateRouting(rows::readModel(*store_), error, true);
 }
 bool ProjectDocument::setDeviceKeyGain(const DevicePanelData& target,double gainDb) {
     if(!deviceTargetCurrent(target.id,target.runtime,target.instance)) {
