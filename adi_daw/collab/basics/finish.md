@@ -3440,3 +3440,19 @@ CLAIMED SC-905, core-3, 2026-12-30 · Index track lookups in the published view.
 CLAIMED SC-906, core-3, 2026-12-30 · Build controller identity by track and clip. Plan 106 lines.
 CLAIMED SC-907, core-3, 2026-12-30 · Prune obsolete device comparison history. Plan 94 lines.
 SC-908 is design only. No implementation in this set.
+
+## Samples and Browser K08 · core-2 · 30 December 2026
+
+CLAIMED SC-880, core-2, 30 December 2026. Arrangement drop and MIDI insert past Session clip IDs. Plan 10 source and 26 test lines.
+CLAIMED SC-391, core-2, 30 December 2026. Reopened for clip playback and preview beyond the decoder tests on main. Plan 35 source and 73 test lines.
+CLAIMED SC-881, core-2, 30 December 2026. Header-only import bounds. Plan 55 source and 66 test lines.
+CLAIMED SC-882, core-2, 30 December 2026. Cold opening of over 32 compressed files. Plan 50 source and 34 test lines.
+CLAIMED SC-883, core-2, 30 December 2026. Unwarped transpose defaults. Plan 5 source and 55 test lines.
+CLAIMED SC-884, core-2, 30 December 2026. Unreadable library subfolders. Plan 55 source and 95 test lines.
+CLAIMED SC-885, core-2, 30 December 2026. Peaks and transients cancellation. Plan 6 source and 10 test lines.
+CLAIMED SC-886, core-2, 30 December 2026. Warp and sample assignment cancellation. Plan 44 source and 359 test lines.
+CLAIMED SC-887, core-2, 30 December 2026. Crop decode pin lifetime. Plan 19 source and 52 test lines.
+CLAIMED SC-888, core-2, 30 December 2026. Track header and mixer drops. Plan 69 source and 62 test lines.
+CLAIMED SC-889, core-2, 30 December 2026. Copy-In extension handling. Plan 2 source and 16 test lines.
+CLAIMED SC-890, core-2, 30 December 2026. Current Project audio names. Plan 15 source and 33 test lines.
+CLAIMED SC-891, core-2, 30 December 2026. MIDI chooser extensions. Plan 3 source and 6 test lines.
