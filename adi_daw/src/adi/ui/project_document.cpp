@@ -5417,7 +5417,12 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
         return false;
     }
     const auto key = std::make_pair(id, param);
-    if (kind == engine::ParamEventKind::Begin && !surfaceGestures_.contains(key)) {
+    const auto held = surfaceGestures_.find(key);
+    if (kind == engine::ParamEventKind::Cancel &&
+        (held == surfaceGestures_.end() || held->second.instance != stamp))
+        return false;
+    if (kind == engine::ParamEventKind::Begin &&
+        (held == surfaceGestures_.end() || held->second.instance != stamp)) {
         for (const auto &pending : parameterOps_.pendingGestures())
             if (pending.deviceId == id && (pending.parameterId == param || pending.pairedParameterId == param)) {
                 error_ = "Another editor is still editing that parameter.";
@@ -5425,14 +5430,9 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
             }
     }
     const bool taken = parameterGesture(id, param, kind, value);
-    if (taken && kind == engine::ParamEventKind::Begin) {
-        for (const auto &pending : parameterOps_.pendingGestures())
-            if (pending.deviceId == id && pending.parameterId == param && pending.owner) {
-                surfaceGestures_[key] = {stamp, pending.owner};
-                break;
-            }
-    }
-    if (taken && kind == engine::ParamEventKind::End) surfaceGestures_.erase(key);
+    if (taken && kind == engine::ParamEventKind::Begin)
+        if (auto opened = surfaceGestures_.find(key); opened != surfaceGestures_.end())
+            opened->second.instance = stamp;
     return taken;
 }
 bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param,
@@ -5466,8 +5466,24 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
                 break;
             }
     const auto key=std::make_pair(id,param);
-    if(kind==engine::ParamEventKind::End && parameterWrites_.contains(key))
-        return commitParameterAutomation(id,param);
+    if (kind == engine::ParamEventKind::Cancel) {
+        // Cancel only the owner issued on Begin, even if a different edit now has this ID.
+        const auto held = surfaceGestures_.find(key);
+        if (held == surfaceGestures_.end()) return false;
+        const auto owner = held->second.owner;
+        surfaceGestures_.erase(held);
+        if (const auto pass = parameterWrites_.find(key); pass != parameterWrites_.end() &&
+            pass->second.owner && owner->sameOwner(*pass->second.owner)) {
+            if (const auto lane = pass->second.suspendedLane) session_.finishAutomationWrite(*lane, false);
+            parameterWrites_.erase(pass);
+        }
+        return releaseParameterPreview(owner);
+    }
+    if(kind==engine::ParamEventKind::End && parameterWrites_.contains(key)) {
+        const bool committed = commitParameterAutomation(id,param);
+        if (committed) surfaceGestures_.erase(key);
+        return committed;
+    }
     AutomationPass *write=nullptr;
     bool created=false;
     engine::Session::DriverClock clock;
@@ -5525,6 +5541,8 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
         // untouched, and never send an End to an authored id's replacement.
         (void)parameterOps_.cancelPending(*newOwner, captureNowMs());
     }
+    if (committed && newOwner) surfaceGestures_[key] = {0, newOwner};
+    if (committed && taken && kind == engine::ParamEventKind::End) surfaceGestures_.erase(key);
     // A value taken overrode its lane with no op (ADR-0162): the snapshot says so before any
     // frame, so Re-Enable Automation lights with the knob's move.
     followOverrides();
