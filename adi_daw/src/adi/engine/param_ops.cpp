@@ -66,6 +66,7 @@ struct ParameterImage {
     }
     DeviceRuntimeToken token;
     std::map<std::string,double> parameters;
+    std::set<std::string> listeningOnly;
     std::map<std::string,device::ParamDescriptor> declarations;
     std::map<std::string,std::vector<std::byte>> roles;
 };
@@ -480,6 +481,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                 if(writeUnauthoredParameters) {
                     const auto values = editorState ? editorParameters(value->image) : value->image.parameters;
                     for(const auto& [id,wanted]:values) {
+                        if (value->image.listeningOnly.contains(id) || baseline.listeningOnly.contains(id)) continue;
                         const auto existing=std::find_if(parameters.begin(),parameters.end(),[&wantId=id](const auto& row){return row.at("param_id")==wantId;});
                         if (editorState && !value->image.roles.empty() && existing != parameters.end())
                             continue;
@@ -492,6 +494,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                 for(const auto& row:parameters) {
                     if(value->image.roles.empty())break;
                     const auto id=row.at("param_id").get<std::string>();
+                    if (value->image.listeningOnly.contains(id) || baseline.listeningOnly.contains(id)) continue;
                     const auto found=value->image.parameters.find(id);
                     if(found==value->image.parameters.end())throw std::runtime_error("whole state snapshot omitted a stored parameter");
                     if(storedPosition(row)!=found->second)appendParameter(id,found->second);
@@ -796,7 +799,7 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
                 }
             }
             for(const auto& [parameter,value]:image.parameters) {
-                if(!task->contains(parameter))continue;
+                if(!task->contains(parameter) || instance->listeningOnlyParam(parameter))continue;
                 if(newer(parameter))continue;
                 const auto index=Runtime::indexOf(*instance,parameter);
                 if(index<0)return result(gesture::PresentationState::Refused,"captured parameter no longer exists");
@@ -1190,6 +1193,10 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
                 return false;
             }
         }
+        // A legacy listening row can outlive the optional control declaration.
+        if (rec)
+            for (const auto& id : rec->paramIds)
+                if (inst.listeningOnlyParam(id)) a.committed.listeningOnly.insert(id);
         for (const auto& [role, bytes] : a.committed.roles) {
             Role capture;
             capture.recorded = rec && rec->stateRoles.contains(role);
@@ -1916,32 +1923,16 @@ std::size_t ParamOps::Runtime::snapshot(std::int64_t deviceId, std::int64_t nowM
     return appended;
 }
 
-std::pair<ParameterImage, bool> ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& editor,
-    const ParameterImage& committed, const ParameterImage& current, const SessionSpec& spec,
-    const EditorClone& makeClone) const {
-    auto opening = editor.opening;
-    std::vector<std::pair<std::string, double>> changed;
-    for (const auto& [parameter, value] : committed.parameters) {
-        const auto authored = editor.authored.find(parameter);
-        const auto original = opening.parameters.find(parameter);
-        if (original == opening.parameters.end() || (authored != editor.authored.end() && authored->second == value) ||
-            original->second == value) continue;
-        original->second = value;
-        changed.emplace_back(parameter, value);
-    }
-    return replayControls(std::move(opening), current, spec, makeClone, changed);
-}
+namespace {
+using ParameterChanges = std::vector<std::pair<std::string, double>>;
 
-std::pair<ParameterImage, bool> ParamOps::Runtime::replayControls(ParameterImage opening, const ParameterImage& current,
-    const SessionSpec& spec, const EditorClone& makeClone, const ControlEdits& changed) const {
-    // A host gesture can change the very same bytes as an opaque editor edit.
-    // Replay just the authored controls on an isolated instance so a previous
-    // private edit cannot be absorbed into the scalar's separate history step.
-    const bool sameRawRoles = opening.roles == current.roles;
-    if (changed.empty() || opening.roles.empty() || sameRawRoles)
-        return {std::move(opening), sameRawRoles};
+// Both state capture and editor history need a private copy. Never move the
+// live controls even briefly while the processor may still be rendering.
+template<class Apply>
+void withParameterReplay(std::int64_t deviceId, const SessionSpec& spec, const ParamOps::EditorClone& makeClone,
+                         const ParameterChanges& changed, Apply apply) {
     std::string error;
-    auto clone = makeClone ? makeClone(current.deviceId, error) : nullptr;
+    auto clone = makeClone ? makeClone(deviceId, error) : nullptr;
     if (!clone || !clone->loaded())
         throw std::runtime_error(error.empty() ? "Could not separate the plug-in's parameter and window edits." : error);
     const bool needsProcess = clone->identity().format == "vst3";
@@ -1974,20 +1965,70 @@ std::pair<ParameterImage, bool> ParamOps::Runtime::replayControls(ParameterImage
             bytes.assign(span.begin(), span.end());
         }
     };
-    normalize(opening.roles);
-    bool sameRoles = opening.roles == current.roles;
-    if (!sameRoles && std::ranges::all_of(changed, [&](const auto& edit) {
-            const auto observed = current.parameters.find(edit.first);
-            return observed != current.parameters.end() && std::fabs(edit.second - observed->second) <= tolerance_;
-        })) {
-        // VST3 can store the controller's double while JUCE reports a float.
-        // Normalize both through the same exposed controls before treating
-        // that representation difference as a private editor change.
-        auto closing = current.roles;
-        normalize(closing);
-        sameRoles = opening.roles == closing;
-    }
+    apply(normalize);
     if (needsProcess) clone->release();
+}
+
+ParameterChanges restoreDrivenParameters(const Session& session, const ParameterImage& authored, ParameterImage& image) {
+    ParameterChanges changes;
+    const auto* lanes = session.deviceAutomation();
+    if (!lanes) return changes;
+    const auto active = lanes->byDevice.find(image.deviceId);
+    if (active == lanes->byDevice.end()) return changes;
+    for (auto& [id, value] : image.parameters) {
+        const auto saved = authored.parameters.find(id);
+        if (saved == authored.parameters.end()) continue;
+        const auto ref = automationParamRef(image.format, id);
+        if (!ref) continue;
+        const auto lane = lanes->laneFor.find({image.deviceId, *ref});
+        if (lane == lanes->laneFor.end() || !active->second->hasLane(lane->second)) continue;
+        value = saved->second;
+        changes.emplace_back(id, value);
+    }
+    return changes;
+}
+} // namespace
+
+std::pair<ParameterImage, bool> ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& editor,
+    const ParameterImage& committed, const ParameterImage& current, const SessionSpec& spec,
+    const EditorClone& makeClone) const {
+    auto opening = editor.opening;
+    ParameterChanges changed;
+    for (const auto& [parameter, value] : committed.parameters) {
+        const auto authored = editor.authored.find(parameter);
+        const auto original = opening.parameters.find(parameter);
+        if (original == opening.parameters.end() || (authored != editor.authored.end() && authored->second == value) ||
+            original->second == value) continue;
+        original->second = value;
+        changed.emplace_back(parameter, value);
+    }
+    return replayControls(std::move(opening), current, spec, makeClone, changed);
+}
+
+std::pair<ParameterImage, bool> ParamOps::Runtime::replayControls(ParameterImage opening, const ParameterImage& current,
+    const SessionSpec& spec, const EditorClone& makeClone, const ControlEdits& changed) const {
+    // A host gesture can change the very same bytes as an opaque editor edit.
+    // Replay just the authored controls on an isolated instance so a previous
+    // private edit cannot be absorbed into the scalar's separate history step.
+    const bool sameRawRoles = opening.roles == current.roles;
+    if (changed.empty() || opening.roles.empty() || sameRawRoles)
+        return {std::move(opening), sameRawRoles};
+    bool sameRoles = false;
+    withParameterReplay(current.deviceId, spec, makeClone, changed, [&](const auto& normalize) {
+        normalize(opening.roles);
+        sameRoles = opening.roles == current.roles;
+        if (!sameRoles && std::ranges::all_of(changed, [&](const auto& edit) {
+                const auto observed = current.parameters.find(edit.first);
+                return observed != current.parameters.end() && std::fabs(edit.second - observed->second) <= tolerance_;
+            })) {
+            // VST3 can store the controller's double while JUCE reports a float.
+            // Normalize both through the same exposed controls before treating
+            // that representation difference as a private editor change.
+            auto closing = current.roles;
+            normalize(closing);
+            sameRoles = opening.roles == closing;
+        }
+    });
     return {std::move(opening), sameRoles};
 }
 
@@ -2132,6 +2173,34 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                     if (!bestEffort) return refuse(std::move(status), id);
                     markSnapshotStale(id);
                     continue;
+                } else {
+                    // Automation changes both exposed controls and potentially
+                    // the processor's opaque state. Keep private edits in that
+                    // state by replaying only the driven controls on a clone.
+                    const auto changes = restoreDrivenParameters(session, attached.committed, image);
+                    if (!changes.empty() && !image.roles.empty() && image.roles != attached.committed.roles) {
+                        const auto source = replay_->source;
+                        const auto sequence = source.sequence();
+                        const auto spec = session.spec();
+                        gesture::Status replayStatus;
+                        try {
+                            withParameterReplay(id, spec, makeClone, changes,
+                                                [&](const auto& normalize) { normalize(image.roles); });
+                        } catch (const std::exception& error) {
+                            replayStatus = captureFailure(error);
+                        }
+                        // The device loader may have yielded to the owner.
+                        const auto current = devices_.find(id);
+                        if (!source.alive() || !source.sameConnection(replay_->source) || source.sequence() != sequence ||
+                            current == devices_.end() || &current->second != &attached || !current->second.active ||
+                            session.resolveDevice(image.token) != instance)
+                            return refuse({gesture::Error::Busy, "device changed during automation state capture"}, id);
+                        if (!replayStatus.ok()) {
+                            if (!bestEffort) return refuse(std::move(replayStatus), id);
+                            markSnapshotStale(id);
+                            continue;
+                        }
+                    }
                 }
                 const auto after = attached.stateFence->watermarks();
                 if (instance->stateEpoch() != epoch || after.reserved != marks.reserved ||
@@ -2475,6 +2544,7 @@ bool ParamOps::Runtime::appliedImpl(const Payload& payload, std::int64_t nowMs, 
     Attached& a = it->second;
     const std::int32_t i = indexOf(*a.inst, paramId);
     if (i < 0) { ++stats_.unknownParam; return false; }
+    if (a.inst->listeningOnlyParam(paramId)) return false;
     const device::ParamDescriptor* d = a.inst->paramAt(i);
     if (!fromUi) cancelUi(deviceId,a,i);
     if (paramId == "1" && a.inst->identity().format == "internal" &&
@@ -2842,11 +2912,13 @@ bool ParamOps::Runtime::readImage(Attached& attached,ParameterImage& image,Image
     image.name=attached.name;image.format=instance->identity().format;
     for(std::int32_t index=0;index<instance->paramCount();++index) {
         const auto* descriptor=instance->paramAt(index);if(!descriptor)continue;
+        const bool listening = instance->listeningOnlyParam(descriptor->id);
         if (purpose == ImagePurpose::Preset &&
-            (descriptor->missing || (!descriptor->automatable && !descriptor->configurable))) continue;
+            (descriptor->missing || listening || (!descriptor->automatable && !descriptor->configurable))) continue;
         const auto value=instance->getParam(descriptor->id).normalized;
         if(!std::isfinite(value) || value<0 || value>1)return false;
         image.parameters.emplace(descriptor->id,value);
+        if (listening) image.listeningOnly.insert(descriptor->id);
         if (purpose == ImagePurpose::Snapshot) image.declarations.emplace(descriptor->id,*descriptor);
     }
     for(const auto& role:instance->stateRoles()) {

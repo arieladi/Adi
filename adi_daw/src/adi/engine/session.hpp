@@ -141,6 +141,8 @@ struct SessionSpec {
     /// Owner-prepared fixed-tempo Session audio. Each Session owns its driver
     /// state. Isolated renders bypass this optional performance input.
     std::shared_ptr<const LaunchAudioProject> launchAudio = {};
+    /// Manual overrides captured when the user starts an offline render.
+    std::set<std::int64_t> overriddenAutomationLanes{};
 };
 
 /// What a loader is asked for: the row, the identity it names, and the format
@@ -546,6 +548,11 @@ public:
     /// ParamOps may outlive the Session without dereferencing an old instance.
     [[nodiscard]] std::weak_ptr<const void> lifetimeToken() const noexcept { return lifetime_; }
     [[nodiscard]] const SessionSpec& spec() const noexcept { return spec_; }
+    void copyRenderSettingsTo(SessionSpec& target) const {
+        target.precision = graph_.precision();
+        target.delayCompensation = graph_.delayCompensation();
+        target.overriddenAutomationLanes = overridden_;
+    }
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 

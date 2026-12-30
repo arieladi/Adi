@@ -945,6 +945,7 @@ void Session::restoreState(const Store& store, const rows::Device& row,
     }
     for (const rows::PluginParam& p : model_.pluginParams) {
         if (p.deviceId != row.id) continue;
+        if (inst.listeningOnlyParam(p.paramId)) continue;
         auto want = valueOf(p);
         if (p.paramId == "1" && inst.identity().format == "internal" &&
             inst.identity().uid == "org.adidaw.builtin.auto-filter") {
@@ -3326,6 +3327,7 @@ bool Session::prepareLoad(const Store& store, DeviceLoader loader, SessionSpec s
     }
     spec_ = spec;
     automationArmed_ = spec_.automationArmed;
+    if (spec_.offline || spec_.exporting) overridden_ = spec_.overriddenAutomationLanes;
     transport_.setPlaybackBlocker(!borrowedSnapshot && spec.performanceState && !spec.exporting && !spec.offline
                                       ? render::heavyJobBlocksPlayback : nullptr);
     graph_.setPrecision(spec_.precision);   // ADR-0207 d2
@@ -4464,7 +4466,9 @@ void Session::attachTaps() {
 void Session::bindOwnerNodes() {
     HearingFlags hearingFlags;
     hearingFlags.soloInPlace = cueSettings_.soloInPlace;
-    hearingFlags.soloIsCue = spec_.performanceState && cueSettings_.cueMode;
+    // Cue mode hides the stored Solo switches even when the render
+    // has no live cue bus. Keep the clean Main mix in both sessions.
+    hearingFlags.soloIsCue = cueSettings_.cueMode;
     hearingFlags.referenceTrack = cueSettings_.projectReferenceTrack;
     strips_.sync(model_, &transport_, stripAutomation_, spec_.delayCompensation, hearingFlags); // ADR-0163
     summing_.sync(model_);                                                                      // ADR-0174

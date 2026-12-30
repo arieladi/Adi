@@ -29,6 +29,18 @@ bool settleScopes(Session& session) {
 struct Synth : device::DeviceInstance {
     device::DeviceIdentity id;
     bool active=false;
+    double level=1.0;
+    device::ParamDescriptor volume;
+    Synth() {
+        id={"vst3","synth","Synth","ADI","1"};
+        volume.id="1";
+        volume.automatable=true;
+        volume.defaultValue=device::ParamValue::fromNormalized(1);
+    }
+    std::int32_t paramCount() const noexcept override {return 1;}
+    const device::ParamDescriptor* paramAt(std::int32_t i) const noexcept override {
+        return i==0 ? &volume : nullptr;
+    }
     const device::DeviceIdentity& identity() const noexcept override { return id; }
     bool loaded() const noexcept override { return true; }
     EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
@@ -36,9 +48,10 @@ struct Synth : device::DeviceInstance {
         for(const auto& e : io.events) {
             if(e.type==EventType::NoteOn) active=true;
             if(e.type==EventType::NoteOff) active=false;
+            if(e.type==EventType::ParamValue && e.paramId==1) level=e.value;
         }
         for(int i=0;i<io.frames;++i) for(int c=0;c<io.channels;++c)
-            io.out[c][io.blockOffset+i]=static_cast<float>((active ? 0.05 : 0.0)*std::sin(2*std::numbers::pi*1000*
+            io.out[c][io.blockOffset+i]=static_cast<float>((active ? 0.05*level : 0.0)*std::sin(2*std::numbers::pi*1000*
                 static_cast<double>(io.transport->timelineSample+io.blockOffset+i)/48000.0));
     }
 };
@@ -93,6 +106,26 @@ void transaction() {
     check(History(*f.store).undo().ok && f.gain(1)==6 && f.gain(2)==-3,"one undo restores both original gains");
     const auto again=f.session.autoGainStage(*f.store);
     check(again.commit.ok && again.tracks[0].gainDb==r.tracks[0].gainDb && again.tracks[1].gainDb==r.tracks[1].gainDb,"repeat is deterministic");
+}
+void overriddenInstrument() {
+    Fixture f;
+    f.store->db().exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref) VALUES(91,'device',1,'1')");
+    const std::array<AutomationPoint,1> points{{{0,0.25,0,1,0,0,1}}};
+    const auto data=writeStream<AutomationPoint>(FourCC::Automation,points);
+    check(f.store->putAutomationData(91,std::nullopt,data) && f.session.refresh(*f.store),
+          "add active instrument level automation");
+    const auto measured=[&](double expected) {
+        const auto result=f.session.autoGainStage(*f.store);
+        return result.commit.ok && result.tracks.size()==2 &&
+               std::abs(result.tracks[1].measuredDb-expected)<0.001;
+    };
+    constexpr double manual=-29.0308998699;
+    const auto automated=manual+20.0*std::log10(0.25);
+    check(measured(automated),"Auto Gain Stage measures active instrument automation");
+    check(f.session.overrideAutomationLane(91) && measured(manual),
+          "Auto Gain Stage keeps an overridden instrument at the manual level");
+    check(f.session.reenableAutomation(91) && measured(automated),
+          "Auto Gain Stage follows a re-enabled instrument lane");
 }
 void firstBlockMeasurement() {
     for (const int block : {32,512}) {
@@ -251,7 +284,7 @@ void modes() {
 int main(int argc, char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     if(argc==2 && std::string(argv[1])=="--placement") placement();
-    else { transaction(); modes(); firstBlockMeasurement(); placement(); stale(); }
+    else { transaction(); overriddenInstrument(); modes(); firstBlockMeasurement(); placement(); stale(); }
     std::printf("%s -- %d checks, %d failures\n",failures?"FAIL":"PASS",checks,failures);
     return failures?1:0;
 }

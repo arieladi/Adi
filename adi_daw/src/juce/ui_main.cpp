@@ -1501,8 +1501,7 @@ class AdiApplication final : public juce::JUCEApplication,
         }
         for (auto &job : jobs) {
             job.playingDevices = playing;
-            job.session.precision = session.graph().precision();
-            job.session.delayCompensation = session.graph().delayCompensation();
+            session.copyRenderSettingsTo(job.session);
         }
         audioExport_->rendering = true;
         auto stateWarning = document_->pluginStateWarning();

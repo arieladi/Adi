@@ -2992,8 +2992,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
         job.session.maxFrames = std::clamp(engineFrames_, 1, 4096);
-        job.session.precision = session_.graph().precision();
-        job.session.delayCompensation = session_.graph().delayCompensation();
+        session_.copyRenderSettingsTo(job.session);
         job.encoding.format = audio::WavFormat::Float32;
 
         // SC-697: a refusal names each track as its header shows it, not its stored template.
@@ -4045,6 +4044,11 @@ void ProjectDocument::appendDevicePreset(PreparedBuiltinInsert &prepared, preset
         add("device.setParam", std::move(payload));
     };
     if (inPlace) {
+        // Old mix presets can carry audition controls absent from today's baseline.
+        if (const auto *instance = session_.instanceFor(device))
+            std::erase_if(presetValue.parameters, [&](const auto &entry) {
+                return instance->listeningOnlyParam(entry.first);
+            });
         auto baseline = parameterOps_.readDevicePresetState(device, error_);
         if (!baseline)
             throw std::runtime_error(error_);
@@ -5497,7 +5501,20 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
     // Explicit configuration uses this same owner, transaction and exact-runtime
     // path without treating the setting as automatable. Other non-automatable
     // parameters remain read-only.
-    const auto *instance = session_.instanceFor(id);
+    auto *instance = session_.instanceFor(id);
+    if (instance && instance->listeningOnlyParam(param)) {
+        if (kind == engine::ParamEventKind::Begin || kind == engine::ParamEventKind::End) {
+            error_.clear();
+            return true;
+        }
+        if (kind != engine::ParamEventKind::Value || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
+            return false;
+        if (!instance->setParam(param, device::ParamValue::fromNormalized(normalized)))
+            return false;
+        feed_.publish(session_, realisedGeneration_);
+        error_.clear();
+        return true;
+    }
     bool configuration = false;
     if (instance)
         for (std::int32_t i = 0; i < instance->paramCount(); ++i)
@@ -5723,7 +5740,7 @@ std::string ProjectDocument::refusalReason(std::int64_t id, const std::string &p
         return "The plug-in has no parameter \"" + param + "\".";
     if (descriptor->missing)
         return "The plug-in no longer has the parameter \"" + descriptor->name + "\".";
-    if (!descriptor->automatable && !descriptor->configurable)
+    if (!descriptor->automatable && !descriptor->configurable && !instance->listeningOnlyParam(param))
         return "The plug-in does not let \"" + descriptor->name + "\" be edited from here.";
     return "The plug-in did not take the value.";
 }

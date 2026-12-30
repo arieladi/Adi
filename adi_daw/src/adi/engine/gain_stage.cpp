@@ -81,9 +81,10 @@ GainStageResult Session::autoGainStage(Store& store, const GainStageOptions& opt
     commitOptions.expectHead = journal.headSeq();
     Session offline;
     offline.graph().setFadeFrames(0);
-    // Measured at the precision the session plays at (ADR-0207 d2).
+    // Measure instruments with the same precision and lane overrides as playback.
     SessionSpec offlineSpec{2,spec_.sampleRate,spec_.maxFrames};
-    offlineSpec.precision=spec_.precision;
+    copyRenderSettingsTo(offlineSpec);
+    offlineSpec.offline=true;
     offlineSpec.performanceState=false;
     offlineSpec.exporting=false;
     if (!offline.load(store,loader_,offlineSpec)) return fail(offline.error());
