@@ -214,8 +214,19 @@ struct ProjectDocument::MidiRecording {
             index += track.completed[earlier].notes.size();
         return index;
     }
-    std::int64_t unwrap(const Track &track, std::int64_t at, const Track::Held &held) const noexcept {
-        return at + static_cast<std::int64_t>(track.completed.size() - held.pass) * (loopEndTick - loopBeginTick);
+    std::int64_t unwrap(const Track &track, std::int64_t at, const Track::Held &held,
+                        std::optional<std::int64_t> sample = {}) const noexcept {
+        auto laps = track.completed.size() - held.pass;
+        // SC-50, SC-239: a delayed release or expression can belong to an earlier pass. Go back in samples
+        // before converting to ticks, as the tempo at the two loop edges can differ.
+        if (sample && loop && laps && *sample < loop->beginSample) {
+            do {
+                *sample += loop->endSample - loop->beginSample;
+                --laps;
+            } while (laps && *sample < loop->beginSample);
+            at = tickAt(*sample);
+        }
+        return at + static_cast<std::int64_t>(laps) * (loopEndTick - loopBeginTick);
     }
 
     void closeHeldNotes() {
@@ -333,7 +344,8 @@ struct ProjectDocument::MidiRecording {
         if (control && (event.channel >= 16 || !controllers::validController(address) ||
                         !std::isfinite(controlValue) || controlValue < 0. || controlValue > 1.))
             return;
-        const auto played = tickAt(packet.timelineSample - (packet.streamSample - packet.inputSample));
+        const auto playedSample = packet.timelineSample - (packet.streamSample - packet.inputSample);
+        const auto played = tickAt(playedSample);
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             auto &track = tracks[i];
             if (!track.filter.matches(packet.port, event.channel))
@@ -345,7 +357,8 @@ struct ProjectDocument::MidiRecording {
                 ? monitorsAt(track, packet.timelineSample)
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
-            const auto tick = monitored ? tickAt(packet.timelineSample - track.monitor->instrumentArrival) : played;
+            const auto sample = monitored ? packet.timelineSample - track.monitor->instrumentArrival : playedSample;
+            const auto tick = monitored ? tickAt(sample) : played;
             const auto at = std::clamp(tick, capturedStart, capturedEnd - 1);
             if (control) {
                 if (!monitored && packet.inputSample < firstStreamSample)
@@ -384,11 +397,10 @@ struct ProjectDocument::MidiRecording {
                 auto &material = owner(track, held->second);
                 auto &note = material.notes[held->second.index];
                 auto &shown = take.notes[shownIndex(track, held->second)];
-                const auto unwrapped = unwrap(track, at, held->second);
+                const auto unwrapped = unwrap(track, at, held->second, sample);
                 if (event.type == engine::EventType::NoteOff) {
                     note.duration = std::max<std::int64_t>(1, unwrapped - shown.start);
-                    if (held->second.pass == track.completed.size())
-                        shown.end = shown.start + note.duration;
+                    shown.end = std::min(take.end, shown.start + note.duration);
                     note.releaseVelocity = static_cast<int>(std::lround(std::clamp(event.value, 0.0, 1.0) * 127.0));
                     if (!recoveryDir.empty()) {
                         engine::recording_recovery::MidiJournalRecord rec;

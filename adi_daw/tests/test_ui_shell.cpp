@@ -1139,6 +1139,9 @@ void researchReturnClipMove(AppCommands &commands, const std::filesystem::path &
     move(3, {}, copyKey);
     check(unchanged(), "SC-575: holding the copy modifier at release still refuses the return drop");
     restore();
+    move(3, copyKey, juce::ModifierKeys{});
+    check(unchanged(), "SC-575: lifting the copy modifier at a stationary return drop cannot move the original");
+    restore();
     move(2, {});
     check(unchanged(), "SC-575: a clip dragged onto a folded group stays at its original time and track");
     restore();
@@ -6855,6 +6858,71 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     kick->mouseUp(pressAt(*kick, centre(*kick)));
     auto *list = dynamic_cast<juce::ListBox *>(child(*root.devices.panels.front(), "Rack Chains"));
     check(list && list->isRowSelected(0) && list->getNumSelectedRows()==1, "SC-295: a pad selects its chain");
+    // Scroll the very same button from C1 to a populated E2 between press and release.
+    check(document->swapDrumPads(2,71,42,52), "SC-309: put Hat one bank above Kick");
+    refresh();
+    const auto padFlags = [&](int id) {
+        SQLite::Statement flags(db, "SELECT muted + 2*soloed FROM device_chains WHERE id=?");
+        flags.bind(1, id);
+        return flags.executeStep() ? flags.getColumn(0).getInt() : -1;
+    };
+    for (const bool isSolo : {false, true}) {
+        auto *button = child(*kick, isSolo ? "Solo" : "Mute");
+        check(button && button->isVisible(), "SC-309: the pressed pad has a mixer button");
+        if (!button) continue;
+        const auto at = centre(*button);
+        const auto down = pressAt(*button, at, juce::ModifierKeys::leftButtonModifier);
+        button->mouseDown(down);
+        check(pads->keyPressed(juce::KeyPress(juce::KeyPress::upKey)) && kick->getName()=="Hat" &&
+                  padFlags(72)==0 && padFlags(73)==0,
+              "SC-309: changing banks while holding the button writes nothing");
+        button->mouseUp(pressAt(*button, at));
+        refresh();
+        check(padFlags(72)==(isSolo ? 2 : 1) && padFlags(73)==0,
+              isSolo ? "SC-309: Solo stays with the pressed Kick" : "SC-309: Mute stays with the pressed Kick");
+        if (padFlags(72) || padFlags(73))
+            check(document->ops().undo().ok, "SC-309: Undo the pad button click");
+        refresh();
+        check(pads->keyPressed(juce::KeyPress(juce::KeyPress::downKey)) && kick->getName()=="Kick" &&
+                  padFlags(72)==0 && padFlags(73)==0, "SC-309: one Undo restores both banks");
+
+        button->mouseDown(down);
+        const auto outside = at.translated(0.f, -100.f);
+        button->mouseDrag(dragAt(*button, at, outside, down.mods));
+        button->mouseUp(dragAt(*button, at, outside));
+        refresh();
+        check(padFlags(72)==0 && padFlags(73)==0, "SC-309: dragging off the button cancels the click");
+    }
+    if (auto *button = child(*kick, "Mute")) {
+        const auto at = centre(*button);
+        button->mouseDown(pressAt(*button, at, juce::ModifierKeys::leftButtonModifier));
+        check(root.submitEdit("chain.setMute", {{"id",72},{"muted",true}}, "Mute Kick"),
+              "SC-309: another control mutes Kick while M is held");
+        refresh();
+        button->mouseUp(pressAt(*button, at));
+        refresh();
+        check(padFlags(72)==1, "SC-309: releasing M does not invert the newer mute");
+        if (padFlags(72)==0)
+            (void)document->ops().undo();
+        check(document->ops().undo().ok && padFlags(72)==0, "SC-309: only the intervening mute needs Undo");
+        refresh();
+        // A click on M ends a rename of the track. Its new name lands between the press and the release.
+        button->mouseDown(pressAt(*button, at, juce::ModifierKeys::leftButtonModifier));
+        check(root.submitEdit("track.rename", {{"id",2},{"name","Drums"}}, "Change \"Track Name\""),
+              "SC-309: the track gets a name while M is held");
+        refresh();
+        button->mouseUp(pressAt(*button, at));
+        refresh();
+        check(padFlags(72)==1, "SC-309: the click that stores a track name still mutes the pad");
+        if (padFlags(72)==1)
+            (void)document->ops().undo();
+        check(document->ops().undo().ok && padFlags(72)==0, "SC-309: the mute and the name are two Undo steps");
+        refresh();
+    }
+    check(document->ops().undo().ok, "SC-309: restore the original Hat mapping");
+    refresh();
+    check(hat->getName()=="Hat", "SC-309: the buttons left no extra Undo step");
+
     auto *mute = dynamic_cast<juce::Button *>(child(*kick, "Mute"));
     auto *solo = dynamic_cast<juce::Button *>(child(*hat, "Solo"));
     if (mute && mute->onClick) mute->onClick();
@@ -6898,6 +6966,10 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(blank != nullptr, "SC-309: the empty pad above C1 is visible");
     if (blank) {
         from = -1;
+        blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
+        blank->mouseUp(dragAt(*blank, centre(*blank), blank->getLocalPoint(hat, centre(*hat))));
+        check(from == -1, "SC-309: a quick release cannot move an empty pad");
+        from = -1;
         const auto before = OpJournal(store).headSeq();
         blank->mouseDown(pressAt(*blank, centre(*blank), juce::ModifierKeys::leftButtonModifier));
         advance(juce::KeyPress::downKey, layerModifier);
@@ -6910,6 +6982,17 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
         advance(juce::KeyPress::upKey, layerModifier);
         refresh();
     }
+    from = to = -1;
+    kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
+    kick->mouseUp(dragAt(*kick, centre(*kick), target));
+    refresh();
+    check(!combine && from == 36 && to == 42 && kick->getName() == "Hat" && hat->getName() == "Kick",
+          "SC-309: a quick pad drop swaps the pressed and released notes before the first preview");
+    if (from == 36) {
+        check(document->ops().undo().ok, "SC-309: undo the quick pad swap");
+        refresh();
+    }
+    check(kick->getName() == "Kick" && hat->getName() == "Hat", "SC-309: one Undo restores both pads");
     from = to = -1;
     kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
@@ -6981,7 +7064,29 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
     check(child(*pads, "E-1")==kick, "SC-309: dragging the overview moves a bank of sixteen");
     pads->mouseDrag(pressAt(*pads, {8.f, bottom*.92f}, juce::ModifierKeys::leftButtonModifier|layerModifier));
     check(child(*pads, "E-2")==kick, "SC-309: a modified overview drag moves just one row");
+    const juce::Point<float> overviewStart{8.f, bottom*.95f};
+    const juce::Point<float> oneRow{8.f, bottom*.92f};
+    const juce::Point<float> oneBank{8.f, bottom*.825f};
+    pads->mouseUp(dragAt(*pads, overviewStart, oneRow));
+    check(child(*pads, "E-2")==kick, "SC-309: lifting the modifier after the last movement keeps the previewed row");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
+    pads->mouseUp(dragAt(*pads, overviewStart, oneBank));
+    check(child(*pads, "E-1")==kick, "SC-309: a quick overview drag scrolls a bank without a preview");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
+    pads->mouseDrag(dragAt(*pads, overviewStart, oneBank));
+    pads->mouseUp(dragAt(*pads, overviewStart, oneRow, layerModifier));
+    check(child(*pads, "E-2")==kick, "SC-309: the last modified movement scrolls one row from the original bank");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
+    pads->mouseDrag(dragAt(*pads, overviewStart, oneBank));
+    pads->mouseUp(dragAt(*pads, overviewStart, overviewStart));
+    check(child(*pads, "C-2")==kick, "SC-309: releasing the overview back at its press restores the first page");
+    advance(juce::KeyPress::downKey, 0);
+    pads->mouseDown(pressAt(*pads, overviewStart));
     pads->mouseDrag(pressAt(*pads, {8.f, bottom*.825f}, juce::ModifierKeys::leftButtonModifier));
+    pads->mouseUp(dragAt(*pads, overviewStart, oneBank));
     root.stopMidiPreview = {};
     root.previewMidiNote = {};
 
@@ -10923,6 +11028,28 @@ void splitAndRangeEdits(AppCommands &commands, settings::AppSettings &settings, 
               "SC-175: a clip body drag keeps its press point as the anchor and selects only time");
     };
 
+    {
+        const auto y = static_cast<float>(laneTop(root, 2) + 20);
+        const juce::Point<float> startAt{static_cast<float>(geo.x(bar / 2)) + 1.f, y};
+        const juce::Point<float> endAt{static_cast<float>(geo.x(bar)) - 1.f, y};
+        canvas.mouseDown(pressAt(canvas, startAt));
+        canvas.mouseUp(dragAt(canvas, startAt, endAt));
+        check(sel.start == bar / 2 && sel.end == bar && sel.clip == 0,
+              "SC-175: a quick clip body drag selects through release");
+        canvas.mouseDown(pressAt(canvas, startAt));
+        canvas.mouseDrag(dragAt(canvas, startAt, endAt));
+        const juce::Point<float> earlier{static_cast<float>(geo.x(bar / 4)) + 1.f, y};
+        canvas.mouseUp(dragAt(canvas, startAt, earlier));
+        check(sel.start == bar / 2 && sel.end == bar / 4,
+              "SC-175: a time selection can reverse direction in its last movement");
+        const auto panKeys = juce::ModifierKeys::commandModifier | juce::ModifierKeys::altModifier;
+        const auto panOrigin = geo.left;
+        canvas.mouseDown(pressAt(canvas, endAt, panKeys));
+        canvas.mouseDrag(dragAt(canvas, endAt, startAt, panKeys));
+        canvas.mouseUp(dragAt(canvas, endAt, endAt));
+        check(std::abs(geo.left - panOrigin) < 1e-9, "returning the hand to its press restores the view");
+        geo.left = panOrigin;
+    }
     // SC-180: a time selection moves only the material it covers.
     dragInsideClip(2, bar / 2, bar);
     const auto beforeArrow = document->ops().nextUndo();
@@ -12129,6 +12256,52 @@ void clickThroughPeer(UiPeerRoot &peer, juce::Component &on, juce::Point<int> sp
     }
     juce::ModifierKeys::currentModifiers = {};
 }
+// SC-681: a panel with the keyboard must not edit the song or replace its clipboard.
+void checkPanelClipboard(AppCommands &commands, AdiRootComponent &root, UiPeerRoot &peer, const std::string &where) {
+    commands.activate(root);
+    auto *mappings = commands.manager.getKeyMappings();
+    const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                  juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+    const auto head = OpJournal(root.editStore()).headSeq();
+    const auto generation = commands.clipboardGeneration();
+    const auto &sel = root.arrangement.geometry.selection;
+    const auto track = sel.track;
+    const auto clip = sel.clip;
+    const auto unchanged = [&] {
+        return OpJournal(root.editStore()).headSeq() == head && commands.clipboardGeneration() == generation &&
+               sel.track == track && sel.clip == clip;
+    };
+    for (const auto id : {AppCommands::Cut, AppCommands::Copy, AppCommands::Paste, AppCommands::Duplicate}) {
+        juce::ApplicationCommandInfo info(id);
+        commands.getCommandInfo(id, info);
+        const auto label = "SC-681: " + info.shortName.toStdString() + " in " + where;
+        const bool disabled = (info.flags & juce::ApplicationCommandInfo::isDisabled) != 0;
+        check(disabled, (label + " is disabled in Edit").c_str());
+        if (!disabled) // A live Cut would remove the fixture for the other commands.
+            continue;
+        check(!root.command(id) && unchanged(), (label + " is refused even when invoked directly").c_str());
+        // The search field handles native text shortcuts itself. Leave the system clipboard alone.
+        if (!root.browser.search.hasKeyboardFocus(true)) {
+            const auto keys = mappings->getKeyPressesAssignedToCommand(id);
+            check(!keys.isEmpty(), (label + " has a default shortcut").c_str());
+            if (!keys.isEmpty()) {
+                peer.getPeer()->handleKeyPress(keys[0]);
+                root.frame();
+                check(unchanged(), (label + " by key leaves the song and its clipboard alone").c_str());
+            }
+        }
+        const bool freeKey = mappings->findCommandForKeyPress(remapped) == 0;
+        check(freeKey, (label + " has a free key for remapping").c_str());
+        if (freeKey) {
+            mappings->addKeyPress(id, remapped);
+            peer.getPeer()->handleKeyPress(remapped);
+            mappings->removeKeyPress(remapped);
+            root.frame();
+            check(unchanged(), (label + " by remapped key leaves the song and its clipboard alone").c_str());
+        }
+    }
+}
+void writeDropMidi(const std::filesystem::path &path);
 // SC-681. Delete or Backspace with the Browser, or one of ADI's own windows, in focus changes
 // nothing in the song: neither the selected track nor the selected clip is deleted.
 void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &dir) {
@@ -12160,9 +12333,9 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
         return track != nullptr && track->clips.size() == 1 && track->clips.front()->id == 50;
     };
     // A wrong deletion is undone, so the next check starts from the same song.
-    const auto press = [&](int code) {
+    const auto press = [&](int code, juce::ModifierKeys mods = {}) {
         const auto head = OpJournal(document->store()).headSeq();
-        peer.getPeer()->handleKeyPress(juce::KeyPress(code));
+        peer.getPeer()->handleKeyPress(juce::KeyPress(code, mods, 0));
         root.frame();
         const bool kept = songKept() && OpJournal(document->store()).headSeq() == head;
         if (!kept) {
@@ -12215,14 +12388,24 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     clickMenuBar();
     check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected track");
+    checkPanelClipboard(commands, root, peer, "the Browser with a track selected");
     arrangement.selectClip(2, 50);
+    arrangement.canvas.grabKeyboardFocus();
     root.frame();
+    check(root.command(AppCommands::Copy) && !commands.clipClipboard().empty(),
+          "SC-681: the Arrangement supplies a real clip for Paste");
     check(sel.clip == 50 && clickPlace(), "SC-681: the clip is selected and a Browser label clicked");
     for (const int code : {juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey})
         check(press(code), "SC-681: Delete or Backspace in the Browser's left list leaves the selected clip");
     clickMenuBar();
     check(browser.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's left list is disabled and leaves the selected clip");
+    checkPanelClipboard(commands, root, peer, "the Browser with a clip selected");
+    if (!press('x', juce::ModifierKeys::commandModifier)) {
+        check(false, "SC-681: Cut in the Browser leaves the selected clip");
+        arrangement.selectClip(2, 50);
+        root.frame();
+    }
     // The results list with no row chosen passes its keys to the Browser. A click below its rows
     // gives it the keyboard.
     browser.list.deselectAllRows();
@@ -12234,11 +12417,13 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     clickMenuBar();
     check(browser.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's results list is disabled and leaves the selected clip");
+    checkPanelClipboard(commands, root, peer, "the Browser results");
     clickThroughPeer(peer, browser.search, browser.search.getLocalBounds().getCentre());
     root.frame();
     clickMenuBar();
     check(browser.search.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
           "SC-681: Edit > Delete from the menu in the Browser's search box is disabled and leaves the selected clip");
+    checkPanelClipboard(commands, root, peer, "the Browser search field");
     // The Undo History, opened as the window opens it, with one of its tabs clicked: Delete and
     // Backspace delete neither the selected track nor the selected clip behind it.
     root.showUndoHistory();
@@ -12267,6 +12452,7 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
             check(tab->hasKeyboardFocus(false) && !menuActive(AppCommands::DeleteTrack) && menuDelete(),
                   ("SC-681: Edit > Delete from the menu with " + what + " is disabled and leaves the selected " +
                    (clip ? "clip" : "track")).c_str());
+            checkPanelClipboard(commands, root, peer, what + (clip ? " with a clip selected" : " with a track selected"));
         }
     }
     // The Undo History's list focused: Edit > Delete from the menu stays disabled while Undo stays active.
@@ -12276,6 +12462,7 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     check(history.list.hasKeyboardFocus(true) && !menuActive(AppCommands::DeleteTrack) && menuDelete() &&
               menuActive(AppCommands::Undo),
           "SC-681: Edit > Delete from the menu in the Undo History list is disabled while Undo stays active");
+    checkPanelClipboard(commands, root, peer, "the Undo History list");
     clickThroughPeer(peer, history.stepsTab, history.stepsTab.getLocalBounds().getCentre());
     root.frame();
     // The panel keeps the Undo and Redo keys for the song.
@@ -12302,6 +12489,9 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     root.frame();
     check(menuActive(AppCommands::DeleteTrack),
           "SC-681: Edit > Delete from the menu is active again once the Arrangement has focus");
+    check(menuActive(AppCommands::Cut) && menuActive(AppCommands::Copy) && menuActive(AppCommands::Paste) &&
+              menuActive(AppCommands::Duplicate),
+          "SC-681: Cut, Copy, Paste and Duplicate are active again in the Arrangement");
     root.command(AppCommands::DeleteTrack);
     root.frame();
     check(trackOf(2) && trackOf(2)->clips.empty(),
@@ -12309,6 +12499,42 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     root.command(AppCommands::Undo);
     root.frame();
     check(songKept(), "SC-681: Undo restores the clip after Arrangement Edit > Delete");
+    // A file dragged out of the Browser leaves the keyboard there until it lands. The new clip then has the keys.
+    {
+        const auto midi = dir / "browser-drop.mid", wav = dir / "browser-drop.wav";
+        writeDropMidi(midi);
+        {
+            const std::vector<float> samples(48000, .25f);
+            audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Pcm16);
+            writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+        }
+        root.importAudio = [&](const std::string &name, AudioImport &out, std::string &) {
+            return document->prepareImport(name, 1, out);
+        };
+        const auto dropped = [&](std::int64_t track, const std::string &what, const std::function<void()> &drop) {
+            const auto clips = [&] { return trackOf(track) ? trackOf(track)->clips.size() : 99u; };
+            browser.list.grabKeyboardFocus();
+            check(browser.hasKeyboardFocus(true) && clips() == 0, ("SC-681: the Browser has the keyboard before " + what).c_str());
+            drop();
+            root.frame();
+            check(clips() == 1 && menuActive(AppCommands::Duplicate), ("SC-681: Duplicate is on after " + what).c_str());
+            const auto keys = commands.manager.getKeyMappings()->getKeyPressesAssignedToCommand(AppCommands::Duplicate);
+            if (!keys.isEmpty())
+                peer.getPeer()->handleKeyPress(keys[0]);
+            root.frame();
+            check(clips() == 2, ("SC-681: the Duplicate key repeats the clip from " + what).c_str());
+            while (clips() > 0 && clips() < 3 && root.command(AppCommands::Undo))
+                root.frame();
+        };
+        const auto names = [](const std::filesystem::path &file) { return juce::StringArray{juce::String(media::pathUtf8(file))}; };
+        dropped(3, "a MIDI file dropped on a lane", [&] {
+            arrangement.canvas.filesDropped(names(midi), static_cast<int>(arrangement.geometry.x(0)) + 2, laneTop(root, 3) + 10);
+        });
+        dropped(4, "a sample dropped on a track header", [&] {
+            arrangement.headers.filesDropped(names(wav), 42, laneTop(root, 4) + 9);
+        });
+        check(songKept(), "SC-681: Undo takes the dropped clips back");
+    }
     // ADI's own windows pass no Delete on to the song: the single-channel Analysis window, and the
     // Analysers window that a double-click on the Info spectrum opens.
     FloatingHost host(root, commands, document->views(), document->view(), [](std::int64_t) { return true; }, false);
@@ -20799,6 +21025,43 @@ void clipViewPlayFromMarker(AppCommands &commands, const std::filesystem::path &
     check(!transport.playing() && transport.position() == 96000, "Space stops at the current playhead without seeking");
     check(editor.keyPressed(space) && editor.keyPressed(space) && !mailbox.desiredPlaying(),
           "two Space presses before the next driver block cancel the pending start");
+    mailbox.drain(transport);
+
+    UiPeerRoot peer;
+    peer.setSize(root.getWidth(), root.getHeight());
+    peer.addAndMakeVisible(root);
+    peer.setVisible(true);
+    peer.addToDesktop(0);
+    commands.activate(root);
+    const auto later = click.withX(static_cast<float>(area.getX() + editor.time.x(5 * beat) + 2));
+    editor.mouseDown(pressAt(editor, later));
+    editor.mouseUp(pressAt(editor, later));
+    editor.grabKeyboardFocus();
+    auto *keys = commands.manager.getKeyMappings();
+    const juce::KeyPress bound(juce::KeyPress::F12Key, juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+    check(editor.hasKeyboardFocus(true) && editor.insertMarker() == 5 * beat &&
+              keys->findCommandForKeyPress(space) == AppCommands::PlayStop && !keys->findCommandForKeyPress(bound),
+          "SC-54: a focused marker and a free replacement for Space");
+    keys->removeKeyPress(space);
+    keys->addKeyPress(AppCommands::PlayStop, bound);
+    peer.getPeer()->handleKeyPress(space);
+    mailbox.drain(transport);
+    check(!transport.playing(), "SC-54: the old key is free after remapping Play/Stop");
+    if (transport.playing()) {
+        root.command(AppCommands::Stop);
+        mailbox.drain(transport);
+    }
+    peer.getPeer()->handleKeyPress(bound);
+    mailbox.drain(transport);
+    transport.advance(64);
+    check(transport.playing() && transport.position() == 120000 + 64 && root.arrangement.geometry.selection.insert == beat,
+          "SC-54: remapped Play/Stop rolls from the clicked Note Editor beat and preserves the Arrangement marker");
+    peer.getPeer()->handleKeyPress(bound);
+    mailbox.drain(transport);
+    check(!transport.playing() && transport.position() == 120000 + 64, "SC-54: the remapped key stops without seeking");
+    keys->removeKeyPress(bound);
+    keys->addKeyPress(AppCommands::PlayStop, space);
+    commands.detach(root);
 }
 void clipViewScrubArea(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -22047,6 +22310,9 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
         commands.activate(root);
         check(editor.chooseLane(mod.id), "SC-226: switch back to the mod wheel lane with a peer");
         root.frame();
+        root.arrangement.canvas.grabKeyboardFocus();
+        check(root.command(AppCommands::Copy) && !commands.clipClipboard().empty(),
+              "SC-681: a copied clip is available before the MIDI envelope editor gets focus");
 
         const auto clipKept = [&] {
             return document->store().db().execAndGet("SELECT COUNT(*) FROM clips WHERE id=" + std::to_string(clip)).getInt() == 1;
@@ -22067,8 +22333,10 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
         editor.grabKeyboardFocus();
         check(editor.hasKeyboardFocus(true) && deleteMenuActive(),
               "SC-226: Edit > Delete is active while a controller breakpoint is selected");
+        checkPanelClipboard(commands, root, peer, "the MIDI envelope editor with a breakpoint selected");
         check(editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !deleteMenuActive(),
               "SC-226: Escape clears the selected controller breakpoint and disables Edit > Delete");
+        checkPanelClipboard(commands, root, peer, "the MIDI envelope editor without a breakpoint selected");
         const auto headAfterEsc = OpJournal(document->store()).headSeq();
         root.command(AppCommands::DeleteTrack);
         root.frame();
@@ -22795,6 +23063,37 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                       tools->low.getValue() == 1. && engine::readClipDetails(*store, 11).clip.has_value(),
                   "SC-243: Backspace resets Maximum Velocity and keeps the clip");
             if (head() != before) return;
+            const auto deleteEnabled = [&] {
+                juce::ApplicationCommandInfo info(AppCommands::DeleteTrack);
+                commands.getCommandInfo(AppCommands::DeleteTrack, info);
+                return (info.flags & juce::ApplicationCommandInfo::isDisabled) == 0;
+            };
+            tools->accept.grabKeyboardFocus();
+            check(tools->accept.hasKeyboardFocus(false) && !deleteEnabled(),
+                  "SC-243: Edit > Delete is disabled on the Apply button");
+            auto *mappings = commands.manager.getKeyMappings();
+            const juce::KeyPress remapped(juce::KeyPress::F12Key,
+                                          juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
+            if (peer && mappings->findCommandForKeyPress(remapped) == 0) {
+                mappings->addKeyPress(AppCommands::DeleteTrack, remapped);
+                peer->handleKeyPress(remapped);
+                mappings->removeKeyPress(remapped);
+                root.frame();
+                check(head() == before && engine::readClipDetails(*store, 11).clip.has_value(),
+                      "SC-243: remapped Delete on Apply leaves the open clip alone");
+                if (head() != before) return;
+            } else check(false, "SC-243: a peer and a free key for remapped Delete");
+            ed.select({1});
+            tools->division.grabKeyboardFocus();
+            const bool menuBlocked = tools->division.hasKeyboardFocus(true) && !deleteEnabled();
+            const bool deleted = root.command(AppCommands::DeleteTrack);
+            check(menuBlocked && !deleted && head() == before && ed.selected() == std::vector<std::uint64_t>{1},
+                  "SC-243: menu Delete on Division leaves the clip and selected note alone");
+            if (head() != before) return;
+            ed.select({});
+            canvas.grabKeyboardFocus();
+            check(canvas.hasKeyboardFocus(true) && deleteEnabled(),
+                  "SC-243: Delete is available again after leaving MIDI Tools for the Arrangement");
         }
         panel.setToolsTab(0);
     }
@@ -27686,6 +27985,34 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
     check(before && afterCancel && before->txnId == afterCancel->txnId && root.reader().findTrack(1)->clips.size() == 2,
           "SC-372: releasing a cancelled drag creates no track or edit");
 
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseUp(dragAt(canvas, from, to));
+    root.frame();
+    check(root.current()->tracks.size() == 5 && geo.selection.track > 4 && geo.selection.clip == 11 &&
+              scalar("SELECT pos_ticks FROM clips WHERE id=?", 11) == 2 * bar,
+          "SC-189: a quick release below the lanes drops the clip without a preview");
+    if (root.current()->tracks.size() == 5) {
+        check(root.command(AppCommands::Undo), "SC-189: undo the quick drop");
+        root.frame();
+    }
+
+    canvas.mouseDown(pressAt(canvas, from));
+    canvas.mouseDrag(dragAt(canvas, from, to));
+    const auto leftBeforeDrop = geo.left;
+    geo.resizeTrack(2, 96);
+    geo.left += 4.;
+    canvas.mouseUp(dragAt(canvas, from, to));
+    geo.left = leftBeforeDrop;
+    geo.resizeTrack(2, 48);
+    root.frame();
+    check(root.current()->tracks.size() == 5 && geo.selection.track > 4 && geo.selection.clip == 11 &&
+              scalar("SELECT pos_ticks FROM clips WHERE id=?", 11) == 2 * bar,
+          "SC-189: a stationary release keeps the new-track preview when lanes and time move underneath it");
+    if (before && submitter.nextUndo() && submitter.nextUndo()->txnId != before->txnId) {
+        check(root.command(AppCommands::Undo), "SC-189: undo the stationary drop after the view changed");
+        root.frame();
+    }
+
     for (const bool copy : {false, true}) {
 #if JUCE_MAC
         const juce::ModifierKeys modifier(copy ? juce::ModifierKeys::altModifier : 0);
@@ -27703,6 +28030,7 @@ void clipToNewTrack(AppCommands &commands, const std::filesystem::path &dir) {
         // The clip itself is drawn in the empty area where it will land, and no outline box.
         check(!canvas.dropPreviewShown() && renderedPixel(canvas, probe) != emptyThere,
               "SC-189: the dragged clip is drawn below the last track, with no drop outline");
+        canvas.mouseDrag(dragAt(canvas, from, {x(3 * bar), to.y}, modifier));
         canvas.mouseUp(dragAt(canvas, from, to, modifier));
         root.frame();
         const auto destination = geo.selection.track;
@@ -28607,6 +28935,16 @@ void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, c
     const auto selection = geo.selection;
     canvas.mouseDown(pressAt(canvas, title));
     canvas.mouseDrag(dragAt(canvas, title, drop));
+    canvas.mouseUp(dragAt(canvas, title, title));
+    check(geo.selection == selection && submitter.nextUndo()->txnId == before,
+          "SC-181: a return on release keeps the original range without an edit");
+    if (submitter.nextUndo()->txnId != before) {
+        check(root.command(AppCommands::Undo), "restore the range after an unexpected move");
+        root.frame();
+        selectRange();
+    }
+    canvas.mouseDown(pressAt(canvas, title));
+    canvas.mouseDrag(dragAt(canvas, title, drop));
     canvas.mouseDrag(dragAt(canvas, title, title));
     canvas.mouseUp(dragAt(canvas, title, title));
     check(geo.selection == selection && submitter.nextUndo()->txnId == before,
@@ -28654,8 +28992,10 @@ void dragTimeSelection(AppCommands &commands, settings::AppSettings &settings, c
     check(submitter.nextUndo()->txnId == beforeMove && geo.selection.clip == 0 && geo.selection.toTrack == 3 &&
               brace() == selectedBrace,
           "dragging a title inside the range keeps the three-track selection and previews without an edit");
+    canvas.mouseDrag(dragAt(canvas, title, {x(4 * bar) + 6.f, title.y}));
     canvas.mouseUp(dragAt(canvas, title, drop));
     root.frame();
+    check(geo.selection.start == 5 * bar, "SC-181: the selected material lands at release beyond the last preview");
 
     using Span = std::pair<std::int64_t, std::int64_t>;
     const auto spans = [&](std::int64_t track) {
@@ -58694,6 +59034,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--info-text-only") {
         objectInfoText(commands, temp.path());
         std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--editor-play-only") {
+        clipViewPlayFromMarker(commands, temp.path());
+        std::printf("%d checks, %d failures (Note Editor playback)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--browser-edge-only") {

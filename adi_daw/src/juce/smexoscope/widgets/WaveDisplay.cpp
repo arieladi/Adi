@@ -38,6 +38,7 @@ WaveDisplay::WaveDisplay(Smexoscope& smexoscope, juce::Image heads, juce::Image 
 
 void WaveDisplay::mouseDown(const juce::MouseEvent& event)
 {
+    pressMods = event.mods;
     if (event.mods.isLeftButtonDown() && event.originalComponent == this) {
         where = event.getPosition();
         repaint();
@@ -46,7 +47,7 @@ void WaveDisplay::mouseDown(const juce::MouseEvent& event)
 
 void WaveDisplay::mouseDrag(const juce::MouseEvent& event)
 {
-    if (event.mods.isLeftButtonDown() && event.originalComponent == this) {
+    if (pressMods.isLeftButtonDown() && event.originalComponent == this) {
         where = event.getPosition();
 
         repaint();
@@ -55,12 +56,12 @@ void WaveDisplay::mouseDrag(const juce::MouseEvent& event)
         auto bounds = getLocalBounds();
         if (event.getPosition().x < 0) {
             where.setX(0);
-        } else if (event.getPosition().x > bounds.getWidth()) {
+        } else if (event.getPosition().x >= bounds.getWidth()) {
             where.setX(bounds.getWidth() - 1);
         }
         if (event.getPosition().y < 0) {
             where.setY(0);
-        } else if (event.getPosition().y > bounds.getHeight()) {
+        } else if (event.getPosition().y >= bounds.getHeight()) {
             where.setY(bounds.getHeight() - 1);
         }
     }
@@ -69,10 +70,13 @@ void WaveDisplay::mouseDrag(const juce::MouseEvent& event)
 void WaveDisplay::mouseUp(const juce::MouseEvent& event)
 {
     // Crosshairs "stick" until you right-click.
-    if (event.mods.isRightButtonDown() && event.originalComponent == this) {
+    if ((pressMods.isRightButtonDown() || event.mods.isRightButtonDown()) && event.originalComponent == this) {
         where.x = -1;
         repaint();
+    } else {
+        mouseDrag(event);
     }
+    pressMods = {};
 }
 
 void WaveDisplay::paint(juce::Graphics& g)
