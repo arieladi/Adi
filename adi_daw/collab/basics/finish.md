@@ -3464,3 +3464,17 @@ CLAIMED SC-891, core-2, 30 December 2026. MIDI chooser extensions. Plan 3 source
 ## Very large songs · core-3 · 2026-12-30
 
 CLAIMED K05, core-3, 2026-12-30 · Seeded song maker and document timings with SQL work counts. Plan 380 lines.
+
+## Mixer repairs · core-1 · 30 December 2026
+
+CLAIMED SC-800, core-1, 30 December 2026. Plan 205 lines on codex/mixer-day.
+CLAIMED SC-801, core-1, 30 December 2026. Plan 270 lines on codex/mixer-day.
+CLAIMED SC-802, core-1, 30 December 2026. Plan 175 lines on codex/mixer-day.
+CLAIMED SC-803, core-1, 30 December 2026. Plan 90 lines on codex/mixer-day.
+CLAIMED SC-804, core-1, 30 December 2026. Plan 125 lines on codex/mixer-day.
+CLAIMED SC-805, core-1, 30 December 2026. Plan 140 lines on codex/mixer-day.
+CLAIMED SC-806, core-1, 30 December 2026. Plan 215 lines on codex/mixer-day.
+CLAIMED SC-807, core-1, 30 December 2026. Plan 60 lines on codex/mixer-day.
+CLAIMED SC-808, core-1, 30 December 2026. Plan 20 lines on codex/mixer-day.
+CLAIMED SC-809, core-1, 30 December 2026. Plan 110 lines on codex/mixer-day.
+CLAIMED SC-810, core-1, 30 December 2026. Plan 190 lines on codex/mixer-day.
