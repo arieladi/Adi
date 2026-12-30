@@ -82,6 +82,17 @@ function(adi_isolate_tests)
             set_property(TEST "${_adi_test}" APPEND PROPERTY RESOURCE_LOCK adi_link_network)
         endif()
     endforeach()
+    # In the eight-worker macOS trial these three failed their timing
+    # checks beside other tests and passed by themselves (PR 917).
+    # The background render budget already runs by itself on every OS.
+    if(APPLE)
+        foreach(_adi_test IN ITEMS adi_scan_self_test_tests adi_native_plugin_host_tests
+                                   adi_metronome_clicks_tests)
+            if(_adi_test IN_LIST _adi_tests)
+                set_property(TEST "${_adi_test}" PROPERTY RUN_SERIAL TRUE)
+            endif()
+        endforeach()
+    endif()
     # Longest first. A CI runner is fresh, so ctest has no timings from a
     # previous run and would start suites in registration order, leaving the
     # heaviest to start late and finish alone. COST is in seconds; only the
@@ -2488,7 +2499,10 @@ add_test(NAME adi_library_tests COMMAND adi_library_tests)
 # took 137 s instead of 2 s and passed, so a parallel ctest timed it out.
 # Keep a hang guard above the observed background-I/O delay. Hash start and
 # cancellation are signalled by the worker, independent of this outer cap.
-set_tests_properties(adi_library_tests PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+set_tests_properties(adi_library_tests PROPERTIES TIMEOUT 600)
+if(NOT APPLE)
+    set_tests_properties(adi_library_tests PROPERTIES RUN_SERIAL TRUE)
+endif()
 
 # ADR-0226's fixed-rate worker. Only the selected upstream sources build.
 include(cmake/warp_tracker.cmake)
@@ -2523,7 +2537,9 @@ target_link_libraries(adi_sample_swap_tests PRIVATE adi_settings adi_warnings Th
 add_test(NAME adi_sample_swap_tests COMMAND adi_sample_swap_tests)
 # Keep the same isolation as adi_library_tests while this fixture exercises
 # the background-priority index worker.
-set_tests_properties(adi_sample_swap_tests PROPERTIES RUN_SERIAL TRUE)
+if(NOT APPLE)
+    set_tests_properties(adi_sample_swap_tests PROPERTIES RUN_SERIAL TRUE)
+endif()
 
 # ADR-0151: worker-only clip conversion. Keep upstream tests/examples out of
 # our suite count and leave the parent BUILD_TESTING value untouched.

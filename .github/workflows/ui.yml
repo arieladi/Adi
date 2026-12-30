@@ -2,9 +2,9 @@
 name: Step 7 UI
 on:
   pull_request:
-    # GitHub's default three, plus ready_for_review: a draft runs nothing (the
-    # `if` on `changes`), so marking it ready is what builds it.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # A close acquires the same concurrency group, with no work to run.
+    # Marking a draft ready starts the checks as usual.
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     paths: ['adi_daw/**', '!adi_daw/collab/**', '.github/workflows/ui.yml', '.github/scripts/markdown_only.sh', '.github/scripts/already_proven.py']
   push:
     branches: [main]
@@ -15,7 +15,7 @@ permissions:
 # A pull request's run is cancelled by its next push; main's never is, so every
 # merge burst still ends in a finished run on main. The reasoning is in ci.yml.
 concurrency:
-  group: ui-${{ github.ref }}
+  group: ui-${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # Whether the shell builds at all: not on a draft, not for a pull request
@@ -32,7 +32,7 @@ jobs:
     name: 'ui: which jobs run'
     runs-on: ubuntu-latest
     timeout-minutes: 15   # the longest took 0.3
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && github.event.action != 'closed' }}
     permissions:
       contents: read
       actions: read
