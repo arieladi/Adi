@@ -3214,3 +3214,8 @@ For win: codex/clip-window-2 at 30fe192e3 is ready against b7f72dcc8. Contains c
 ## Escape during a drag · Codex Pro inspector · 2026-12-30
 
 CLAIMED ADR-0216 follow-up, inspector, 2026-12-30 · codex/escape-cancels on codex/clip-window-2. Test Escape during a pull and a later release, keeping the value and Undo history unchanged. Mix View scalar, built-in graph, Device View knob, mixer delay, cue and new sends, Arrangement brace, locator, signature and track header, Note Editor gestures, Clip View fields and Control Bar. Marker cancellation already covered by the base. Plan about 300 source and 300 test lines, separate commits per area.
+
+## Export options · core-3 · 2026-12-30
+
+CLAIMED J13-4, core-3, 2026-12-30 · Reject unsupported WAV and AIFF rates before rendering, plan 45 lines.
+CLAIMED J13-5, core-3, 2026-12-30 · Preserve the chosen Loudness target and True Peak ceiling on reopening, plan 40 lines.
