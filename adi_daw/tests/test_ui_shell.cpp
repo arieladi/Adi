@@ -17562,6 +17562,20 @@ void midiDeviceLearn(const std::filesystem::path &dir) {
     check(begins == 1 && ends == 1 && std::abs(root.automationCurrent(*chosen) - raw / 127.) < .001 &&
               History(doc->store()).head() != head && doc->ops().undo().ok && History(doc->store()).head() == head,
           "SC-59: with its view closed a device still receives one turn on the correct native parameter");
+    // A controller message that failed to acquire a mouse-held parameter must leave its envelope playing.
+    const auto lane = automationLaneSpec(*chosen, original, 41);
+    check(doc->ops().submit(automation::createLane(lane)).ok && doc->synchronise(), "a mapped device envelope");
+    root.overrideLane = [&](std::int64_t laneId) { return doc->overrideAutomationLane(laneId); };
+    const auto beforeBump = History(doc->store()).head();
+    using Message = engine::ParamEventKind;
+    check(doc->parameterGesture(id, chosen->nativeParamId, Message::Begin, original), "mouse owns the mapped knob");
+    input(raw == 110 ? 100 : 22);
+    root.settleRemoteMidi();
+    check(begins == 1 && ends == 1 && !doc->session().automationOverridden() &&
+              History(doc->store()).head() == beforeBump,
+          "a rejected MIDI turn never opens, overrides automation or settles the mouse drag");
+    check(doc->parameterGesture(id, chosen->nativeParamId, Message::Cancel, original),
+          "the mouse can still cancel its own gesture");
 }
 // Compare, a chain preset and a track default act at once, without the 250 ms a mapped knob rests before
 // its turn is written. The turn stays on the side it was made on, and the saved values are the heard ones.
@@ -18633,6 +18647,19 @@ void midiLearnModes(const std::filesystem::path &dir) {
     const bool volumeEnded = document->endMixerDrag(902);
     document->stopRecording();
     check(volumeEnded && steps(mark) == 2, "SC-59: two recorded bound drags give one Undo step each");
+    // A refused bound preview must leave the lane playing, just like a refused device Begin.
+    check(document->ops().submit(automation::createLane(automationLaneSpec(panTarget(40), pan(), 91))).ok &&
+              document->synchronise(), "pan lane for a refused MIDI turn");
+    root.overrideLane = [&](std::int64_t laneId) { return document->overrideAutomationLane(laneId); };
+    int refused = 0;
+    root.beginBoundDrag = [&](std::int64_t, const gesture::RelativeScalarSelection &, const std::string &) {
+        ++refused;
+        return false;
+    };
+    input(32, pan() < 0 ? 110 : 17);
+    root.settleRemoteMidi();
+    check(refused == 1 && !document->session().overriddenLanes().contains(91),
+          "refusing the bound drag does not override the mapped mixer lane");
     root.beginMixerDrag = {};
     root.mixerDrag = {};
     root.endMixerDrag = {};
@@ -59670,6 +59697,10 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--escape-drags-only") {
+#if ADI_WITH_PD
+        midiDeviceLearn(temp.path());
+#endif
+        midiLearnModes(temp.path());
         groupTracks(commands, temp.path());
         arrangementScrubEdgeScroll(commands, temp.path());
         controlBarAdjustments(commands, temp.path());

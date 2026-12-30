@@ -5454,6 +5454,18 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
     const auto before = kind == engine::ParamEventKind::Begin
                             ? parameterOps_.pendingGestures()
                             : std::vector<engine::PendingParameterGesture>{};
+    if (kind == engine::ParamEventKind::Begin) {
+        if (const auto held = surfaceGestures_.find({id, param}); held != surfaceGestures_.end()) {
+            const bool stillPending = std::any_of(before.begin(), before.end(), [&](const auto &pending) {
+                return pending.owner && held->second.owner && pending.owner->sameOwner(*held->second.owner);
+            });
+            if (stillPending) {
+                error_ = "Another editor is still editing that parameter.";
+                return false;
+            }
+            surfaceGestures_.erase(held);
+        }
+    }
     // Explicit configuration uses this same owner, transaction and exact-runtime
     // path without treating the setting as automatable. Other non-automatable
     // parameters remain read-only.

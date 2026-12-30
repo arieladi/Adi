@@ -5972,6 +5972,77 @@ void captureDuringAutomation(const std::filesystem::path &dir) {
     }
 }
 
+void cancelDeviceSurface(const std::filesystem::path &dir) {
+    using Event = engine::ParamEventKind;
+    const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == test::kKnobsUid
+            ? std::make_unique<test::Knobs>("7", "vst3", "8") : nullptr;
+    };
+    struct Case { const char *name; };
+    for (const auto &testCase : {Case{"knob"}}) {
+        const auto verify = [&](bool ok, const char *message) {
+            check(ok, (std::string(testCase.name) + " - " + message).c_str());
+        };
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / (std::string("escape-") + testCase.name + ".adi"), true, loader, error);
+        verify(doc != nullptr, "open project");
+        if (!doc) continue;
+        doc->prepare(48000, 64);
+        rows::PluginRef plugin;
+        plugin.format = "vst3";
+        plugin.uid = test::kKnobsUid;
+        plugin.name = "UI knobs";
+        plugin.subtype = "effect";
+        verify(doc->insertPlugin(plugin, 4), "insert device");
+        const auto devices = doc->parameterFeed().current();
+        const auto target = std::find_if(devices->begin(), devices->end(), [](const auto &entry) {
+            return entry.uid == test::kKnobsUid && entry.available;
+        });
+        verify(target != devices->end(), "device has a guarded target");
+        if (target == devices->end()) continue;
+        const auto id = target->id;
+        doc->setParameterDemand(doc.get(), {id});
+        automation::LaneSpec lane;
+        lane.ownerKind = "device";
+        lane.ownerId = id;
+        std::vector<OpRequest> lanes;
+        for (int axis = 0; axis < 2; ++axis) {
+            lane.id = axis + 1;
+            lane.paramRef = axis == 0 ? "7" : "8";
+            lane.paramName = axis == 0 ? "Cutoff" : "Gain";
+            lane.defaultValue = axis == 0 ? .5 : .25;
+            lanes.push_back(automation::createLane(lane));
+        }
+        verify(doc->ops().submit(std::move(lanes)).ok && doc->synchronise(), "install both lanes");
+        doc->tick(0);
+        auto *knobs = dynamic_cast<test::Knobs *>(doc->session().instanceFor(id));
+        verify(knobs != nullptr, "live test device");
+        if (!knobs) continue;
+        const auto scalar = [&](Event event, double value) {
+            return doc->parameterGestureExpected(id, "7", event, value, target->runtime, target->instance);
+        };
+        const auto head = [&] { return OpJournal(doc->store()).headSeq(); };
+        if (std::string_view(testCase.name) == "knob") {
+            const auto before = head();
+            for (bool mouseFirst : {true, false}) {
+                const auto offer = [&](bool mouse, Event kind, double value) {
+                    return mouse ? scalar(kind, value) : doc->parameterGesture(id, "7", kind, value);
+                };
+                verify(offer(mouseFirst, Event::Begin, .5), "first surface owns the knob");
+                const bool accepted = offer(!mouseFirst, Event::Begin, .5);
+                verify(!accepted, mouseFirst ? "MIDI cannot join the mouse drag" : "mouse cannot join the MIDI turn");
+                if (accepted) {
+                    (void)offer(!mouseFirst, Event::Value, .93);
+                    (void)offer(!mouseFirst, Event::End, .93);
+                }
+                verify(offer(mouseFirst, Event::Cancel, .5) && head() == before &&
+                           knobs->getParam("7").normalized == .5, "only the original surface can release the gesture");
+            }
+        }
+        doc->release();
+    }
+}
+
 void arrangementAutomation(const std::filesystem::path &dir) {
     std::string error;
     auto doc=ui::ProjectDocument::open(dir/"automation-record.adi",true,test::knobsLoader("7"),error);
@@ -14463,6 +14534,7 @@ int main(int argc, char **argv) {
     }
     {
         test::TempDirectory automationDir("ui_document", "automation-record");
+        cancelDeviceSurface(automationDir.path());
         arrangementAutomation(automationDir.path());
         recordedAutomationLinear(automationDir.path());
         recordedAutomationHoldsWhileStationary(automationDir.path());
