@@ -3059,3 +3059,7 @@ For win: codex/sc681-analysis-shortcuts at 5155930cd is ready against #1019 (a19
 
 CLAIMED SC-105, repairs, 2026-12-30 · Assigned follow-up to landing 37 on codex/focus-leftovers. Live 12 §§4.10, 41.2 and 41.22 give the track and shortcut but leave subsequent focus unspecified. After double-click or Enter inserts a clip, give the Arrangement focus as after a drop. Test Copy and Duplicate without a further click and keep failed loads in the Browser. Plan 20 source and 75 test lines.
 CLAIMED SC-243, repairs, 2026-12-30 · Assigned second part on the same branch. Check Cut, Copy, Paste and Duplicate with MIDI Tools focused via menu, default and reassigned keys. Preserve local field editing. Plan 5 source and 20 test lines in addition to the existing SC-681 checks.
+
+## Joined keyboard review · repairs · 2026-12-30
+
+CLAIMED SC-681, SC-682, SC-72, SC-105, SC-243 and SC-240, repairs, 2026-12-30 · J98 and its check, assigned by win for codex/keyboard-focus-2. Combine the reviewed analysis, audio Clip View and marker-key changes with the two focus follow-ups on #1020. Reproduce the remaining panel, floating frame, drop and empty-header cases, time edits and Shift-arrow extension before changing them. Plan about 100 additional source and 210 test lines. No design or storage change.
