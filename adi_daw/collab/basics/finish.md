@@ -3355,3 +3355,11 @@ J143 01 · 3dbdbaad9 · adi_editing_day, planned 90, final +101/-21 including th
 Main 8492db653 included. Linux warnings as errors, adi_project_files_tests passed 255 checks in 10.77 s. Short passed in 25.39 and 25.38 s, two seeds, 24 edits, five paired pastes, two save checks. Explicit four-step replay passed in 6.31 s. Only the test, its registration and guide changed. Full check left to the Windows gate per the K01 note. Try a non-ASCII temporary directory in Debug. Review checks 02 and 03 remain with the corresponding engine fixes.
 
 For win: codex/editing-day at 3dbdbaad9 is ready
+
+## Escape while holding a control · core-3 · 2026-12-30
+
+CLAIMED J144-1, core-3, 2026-12-30 · Isolate mouse and MIDI turns and refuse without overriding automation. Plan 100 lines.
+CLAIMED J144-2, core-3, 2026-12-30 · Restore automation on single and paired Cancel including busy retries and Stop. Plan 220 lines.
+CLAIMED J144-3, core-3, 2026-12-30 · Give the held scrub gesture precedence. Plan 35 lines.
+CLAIMED J144-4, core-3, 2026-12-30 · Release mixer and rack controls, including live and refused previews. Plan 150 lines.
+CLAIMED J144-5, core-3, 2026-12-30 · EQ, XY, device panel teardown and remaining song controls. Plan 300 lines plus 400 for the Escape test table and inventory.
