@@ -341,6 +341,18 @@ void timeClipboardGuards() {
     check(OpJournal(*p.store).commit(rename).ok,"intervening native edit changes the clipboard preparation's expected head");
     const auto before=digestProject(*p.store).text;
     check(!clip_edit::commitPrepared(*p.store,stale).ok && digestProject(*p.store).text==before,"stale Paste Time refuses every material/map/automation write atomically");
+    db.exec("UPDATE automation_lanes SET visible=1,height=96 WHERE id=91");
+    const auto displayed=digestProject(*p.store).text;
+    const auto resized=clip_edit::preparePasteTime(*p.store,copy,4*q,48000);
+    check(resized.ok,
+          "showing or resizing an automation lane after Copy Time does not block Paste Time");
+    if(resized.ok) {
+        check(p.commit(resized) && p.integer("SELECT count(*) FROM automation_lanes WHERE id=91 AND visible=1 AND height=96")==1,
+              "SC-829: Paste Time leaves the destination lane visible at its new height");
+        check(History(*p.store).undo().ok && digestProject(*p.store).text==displayed,
+              "SC-829: Undo restores the music and retains the lane display");
+    }
+    db.exec("UPDATE automation_lanes SET visible=0,height=0 WHERE id=91");
     db.exec("UPDATE automation_lanes SET param_ref='volume' WHERE id=91");
     const auto ownerChanged=digestProject(*p.store).text;const auto refused=clip_edit::preparePasteTime(*p.store,copy,4*q,48000);
     check(!refused.ok && refused.error.find("lane changed")!=std::string::npos && digestProject(*p.store).text==ownerChanged,"copied automation cannot silently bind to a reused lane or another parameter");
