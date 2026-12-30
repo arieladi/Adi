@@ -125,6 +125,9 @@ public:
     /// A live session stopped reading a file playable() returned. Pins count:
     /// each playable() needs its own release before the file can be evicted.
     void release(const std::filesystem::path& cached);
+    /// Replaces the checkpoint for subsequent cache misses. In-flight decodes
+    /// retain their callback copy. Call only off the audio thread.
+    std::function<void()> exchangeCheckpoint(std::function<void()>);
 
     void setLimits(DecodeCacheLimits);
     [[nodiscard]] DecodeCacheLimits limits() const;

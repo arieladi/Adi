@@ -33,6 +33,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #if defined(_WIN32)
 #include <share.h>
 #endif
@@ -781,6 +782,7 @@ fs::path DecodeCache::playable(const fs::path& source,std::stop_token stop) {
     if (!hash) throw DecodeError(DecodeProblem::Unreadable, display(source) + ": cannot be hashed");
     const auto target = fileFor(hash.hex);
 
+    std::function<void()> checkpoint;
     {
         std::lock_guard lock(mutex_);
         std::error_code ec;
@@ -799,6 +801,7 @@ fs::path DecodeCache::playable(const fs::path& source,std::stop_token stop) {
             saveIndex();
             return target;
         }
+        checkpoint = hooks_.checkpoint;
     }
 
     std::error_code ec;
@@ -810,7 +813,7 @@ fs::path DecodeCache::playable(const fs::path& source,std::stop_token stop) {
         decodeTo(source, format, partial, [&](std::uint64_t estimate) {
             std::lock_guard lock(mutex_);
             admitSpace(estimate,hash.hex);
-        },stop,hooks_.checkpoint);
+        },stop,checkpoint);
         cancelled(stop);const auto after=media::blake3File(source,stop);cancelled(stop);
         if(!after || after.hex!=hash.hex)throw DecodeError(DecodeProblem::Unreadable,"source changed during decoding");
         const auto published = media::publishFile(partial, target, {},
@@ -848,6 +851,11 @@ void DecodeCache::release(const fs::path& cached) {
     std::lock_guard lock(mutex_);
     const auto it = items_.find(display(cached.stem()));
     if (it != items_.end() && it->second.pins > 0 && cached.parent_path() == folder_) --it->second.pins;
+}
+
+std::function<void()> DecodeCache::exchangeCheckpoint(std::function<void()> next) {
+    std::lock_guard lock(mutex_);
+    return std::exchange(hooks_.checkpoint, std::move(next));
 }
 
 void DecodeCache::setLimits(DecodeCacheLimits l) {
