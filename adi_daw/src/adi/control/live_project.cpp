@@ -23,7 +23,18 @@ std::shared_ptr<LiveProject> LiveProject::open(ui::ProjectDocument& document, st
         error = "the project reader found a different project";
         return nullptr;
     }
-    return std::shared_ptr<LiveProject>(new LiveProject(document, std::move(reader)));
+    auto live = std::shared_ptr<LiveProject>(new LiveProject(document, std::move(reader)));
+    live->publishArms(document);
+    return live;
+}
+
+// The arm each track's Arm button shows (the lead's answer of 29 December): the Session's arm, which
+// puts the Arm switch over the stored arm and adds Auto-arm's arm of the selected track.
+void LiveProject::publishArms(ui::ProjectDocument& document) {
+    auto shown = std::make_shared<std::map<std::int64_t, bool>>();
+    for (const auto& [track, state] : document.recordStates()) (*shown)[track] = state.armed;
+    std::lock_guard lock(armMutex_);
+    if (!armShown_ || *armShown_ != *shown) armShown_ = std::move(shown);
 }
 
 ui::ProjectDocument* LiveProject::ownerDocument() const {
@@ -45,9 +56,20 @@ std::string LiveProject::projectUuid() const { return reader_->projectUuid(); }
 std::string LiveProject::label() const { return live() ? reader_->label() : "Closed project"; }
 
 ReadSnapshot LiveProject::read(std::string& error) {
-    if (live()) return reader_->read(error);
-    error = kClosed;
-    return {};
+    if (!live()) {
+        error = kClosed;
+        return {};
+    }
+    auto snapshot = reader_->read(error);
+    std::shared_ptr<const std::map<std::int64_t, bool>> shown;
+    {
+        std::lock_guard lock(armMutex_);
+        shown = armShown_;
+    }
+    if (shown)
+        for (auto& [track, armed] : snapshot.armShown)
+            if (const auto it = shown->find(track); it != shown->end()) armed = it->second;
+    return snapshot;
 }
 
 std::optional<std::int64_t> LiveProject::head(std::string& error) {
@@ -111,6 +133,7 @@ std::string LiveProject::applyHint() const { return "Review this changeset in AD
 void LiveProject::publishTelemetry(std::int64_t nowMs) {
     auto* document = ownerDocument();
     if (!document) return;
+    publishArms(*document);
     const auto& session = document->session();
     auto& transport = document->mailbox();
     MeterTaps taps;

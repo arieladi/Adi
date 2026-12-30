@@ -1228,6 +1228,48 @@ void testTwoProjects() {
     check(fileBytes(fa.path) == bytesA, "A's bytes are unchanged");
 }
 
+
+// The lead's answer of 29 December: the agent's view of a track reports the arm the Arm button shows as
+// its own item. Read from the file, that is the Arm switch the song keeps over its stored arm, and never
+// a frozen track's.
+void testArmShownFromFile() {
+    section("29 December: armShown, the arm the button shows, beside the stored arm");
+    ProjectFile f("arm_shown");
+    {
+        StoreError e = StoreError::Ok;
+        auto s = Store::open(f.path, e);
+        OpJournal j(*s);
+        // Kick stored armed, its button clicked off; Snare stored off, its button clicked on; Bass stored
+        // armed and frozen.
+        for (auto [type, payload] : std::vector<std::pair<const char*, Payload>>{
+                 {"track.setArm", {{"id", 1}, {"armed", true}}},
+                 {"session.setTrackArm", {{"id", 1}, {"armed", false}}},
+                 {"session.setTrackArm", {{"id", 2}, {"armed", true}}},
+                 {"track.setArm", {{"id", 3}, {"armed", true}}}}) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            check(j.commit(r).ok, std::string("fixture: ") + type);
+        }
+        s->db().exec("UPDATE tracks SET frozen=1 WHERE id=3");
+        s->close();
+    }
+    Bridge b(openHeadless(f.path));
+    b.initialize();
+    const Json l0 = b.tool("project_read", Json::object()).at("structuredContent");
+    const auto row = [&](std::int64_t id) {
+        for (const auto& t : l0.at("tracks"))
+            if (t.value("id", 0) == id) return t;
+        return Json::object();
+    };
+    check(row(1).value("armed", false) && !row(1).value("armShown", true),
+          "Kick: stored armed, and the button clicked off shows no arm: " + row(1).dump());
+    check(!row(2).value("armed", true) && row(2).value("armShown", false),
+          "Snare: stored off, and the button clicked on shows the arm: " + row(2).dump());
+    check(row(3).value("armed", false) && !row(3).value("armShown", true),
+          "Bass: stored armed but frozen, so the button shows no arm: " + row(3).dump());
+}
+
 void testProjectionDetails() {
     section("the projection: devices inside racks, key events, the next free ids");
     ProjectFile f("racks");
@@ -1640,6 +1682,7 @@ int runAll() {
     testJobTools();
     testApplyBoundary();
     testRefusals();
+    testArmShownFromFile();
     testEchoesAreClipped();
     testExpectHead();
     testFreshSnapshot();

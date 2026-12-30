@@ -524,7 +524,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                 return Outcome::fail(errc::Internal, call.meta.readDestination ? "cannot read the project"
                                                                                : "cannot read the project: " + err);
             auto result = projectLevel(snapshot.model, static_cast<int>(level.value_or(0)), scope,
-                                       snapshot.head, project->handle());
+                                       snapshot.head, project->handle(), &snapshot.armShown);
             if (auto denied = requireReadConsent(ctx, call, *project, result)) return std::move(*denied);
             if (result.contains("remarks") && !result.at("remarks").empty())
                 recordRemarkRead(ctx, call);

@@ -403,6 +403,10 @@ when both are given. The schema's `level` runs from 0 to 2.
   - every track: its id, kind, name, parent, mute, solo and arm state, volume and pan, and its
     devices with ids, including the devices inside racks (marked `inRack`); each device gives
     its plug-in reference's id as `ref`;
+  - per track, `armed` is the arm stored in the song, and `armShown`, an item of its own, is the
+    arm the track's Arm button shows: the Arm switch the user clicked, or in an open window
+    Auto-arm's arm of the selected track; a frozen track shows none. A song read from its file
+    gives the switch the song keeps. *[29 December 2026: added at the lead's answer of that day.]*
   - `pluginRefs`: the project's plug-in references `{id, format, uid, vendor, name, version,
     subtype}`, so `device.insert` can insert another instance of a plug-in already in the project;
   - every routing row: its id, kind, source, destination, gain, pre-fader flag and enabled flag;
