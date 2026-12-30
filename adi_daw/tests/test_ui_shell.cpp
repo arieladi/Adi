@@ -23081,6 +23081,12 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             check(shape == original && !tools->image() && note(1).velocity == 100 && head() == before,
                   "SC-243: cancelling the preview and resetting leaves the original notes and history");
         }
+        test::escapeSliders(*store, nullptr, check, {
+            {"Velocity minimum", &tools->low, &tools->low}, {"Velocity maximum", &tools->high, &tools->high},
+            {"Velocity loop", &tools->amount, &tools->amount}, {"Velocity rotate", &tools->offset, &tools->offset},
+        });
+        check(!tools->image() && note(1).velocity == 100 && head() == before,
+              "a released Shaper field cannot recreate a cancelled note preview");
         check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
         root.frame();
         const auto renamed = head();
@@ -23151,6 +23157,12 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         check(tools->amount.getMinimum() == 2. && tools->amount.getMaximum() == 16. &&
                   tools->offset.getMinimum() == 1. && tools->offset.getMaximum() == 16.,
               "SC-243: Steps and Density limits");
+        test::escapeSliders(*store, nullptr, check, {
+            {"Euclidean steps", &tools->amount, &tools->amount}, {"Euclidean density", &tools->offset, &tools->offset},
+        });
+        for (auto &turn : tools->rotation)
+            test::escapeSliders(*store, nullptr, check, {{"Euclidean rotation", &turn, &turn}});
+        check(!tools->image(), "cancelled pattern fields leave no pending generated notes");
         tools->amount.setValue(6, juce::sendNotificationSync);
         tools->offset.setValue(16, juce::sendNotificationSync);
         check(tools->offset.isEnabled() && tools->offset.getValue() == 16. &&
@@ -23220,6 +23232,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         tools->reset.onClick();
         tools->voices.onClick();
         for (std::size_t i = 0; i < tools->pitch.size(); ++i) {
+            test::escapeSliders(*store, nullptr, check, {
+                {"Voice pitch", &tools->pitch[i], &tools->pitch[i]},
+                {"Voice velocity", &tools->velocity[i], &tools->velocity[i]},
+            });
             check(tools->pitch[i].getValue() == 39. - static_cast<double>(i) &&
                       tools->pitch[i].keyPressed(eraseValue) && tools->pitch[i].getValue() == 36.,
                   "SC-243: each opening pitch resets to C1 on Delete");
