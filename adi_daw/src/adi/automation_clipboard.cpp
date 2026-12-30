@@ -190,12 +190,9 @@ std::vector<Payload> ownerLanes(SQLite::Database& db,const AutomationOwner& owne
 std::int64_t nativePosition(clip_edit::TimePoint point,int base,const TimeMap& time) {
     return point.base==base?point.value:(base==0?time.ticks(point.value):time.nanos(point.value));
 }
-bool hasGlobalEnvelope(SQLite::Database& db,const Payload& staged,std::int64_t lane) {
-    for(const auto& change:staged) {
-        if(change.at("table")!="automation_data")continue;
-        const auto& row=change.at("after");
-        if(!row.is_null() && row.at("lane_id")==lane && row.at("clip_id").is_null())return true;
-    }
+using GlobalLanes = std::set<std::int64_t>;
+bool hasGlobalEnvelope(SQLite::Database& db,const GlobalLanes& staged,std::int64_t lane) {
+    if (staged.contains(lane)) return true;
     SQLite::Statement query(db,"SELECT 1 FROM automation_data WHERE lane_id=? AND clip_id IS NULL");
     query.bind(1,lane);
     return query.executeStep();
@@ -267,7 +264,7 @@ double pastedValue(double value,const Payload& source,const Payload& destination
 }
 
 bool placeLane(Store& store,RowEdits& rows,clip_edit::CopyIds& ids,const TimeMap& time,
-               const Payload& staged,const Payload& lane,const Payload* source,clip_edit::TimePoint first,
+               const GlobalLanes& staged,const Payload& lane,const Payload* source,clip_edit::TimePoint first,
                clip_edit::TimePoint last,double rate,bool crossParameter=false,
                automation::ClipMove move=automation::ClipMove::None,bool deleteRange=false) {
     const auto base=static_cast<int>(detail::signedInteger(lane.at("time_base")));
@@ -461,12 +458,12 @@ clip_edit::PreparedEdit prepareLaneRange(Store& store,std::span<const automation
             auto lane=rangeLane(db,targets[i]);
             if(!lane && !copy)continue;
             const auto* source=copy?&copy->envelopes[i]:nullptr;
-            if(lane)placeLane(store,rows,ids,time,Payload::array(),*lane,source,{0,begin},{0,end},rate,copy!=nullptr,automation::ClipMove::None,!copy);
+            if(lane)placeLane(store,rows,ids,time,{},*lane,source,{0,begin},{0,end},rate,copy!=nullptr,automation::ClipMove::None,!copy);
             else {
                 const auto id=ids.next("automation_lanes");
                 lane=newRangeLane(db,targets[i],id);
                 stageNewLane(db,rows,ids,*lane);
-                if(!placeLane(store,rows,ids,time,Payload::array(),*lane,source,{0,begin},{0,end},rate,true))
+                if(!placeLane(store,rows,ids,time,{},*lane,source,{0,begin},{0,end},rate,true))
                     rows.set("automation_lanes",id,std::nullopt);
             }
         }
@@ -963,14 +960,21 @@ void placeAutomationMaterial(Store& store,RowEdits& rows,clip_edit::CopyIds& ids
                              std::int64_t track,clip_edit::TimePoint first,clip_edit::TimePoint last,
                              const Payload& copied,double rate,automation::ClipMove move,bool deleteRange) {
     const auto owners=trackOwners(store.db(),track);
-    const auto staged=rows.changes();
+    // Snapshot just the new controls and global stream identities. Later
+    // placements in this call must not change the initial owner matching.
+    GlobalLanes staged;
+    rows.visitChanges("automation_data", [&](const Payload&,const Payload&,const Payload& row) {
+        if (!row.is_null() && row.at("clip_id").is_null())
+            staged.insert(detail::signedInteger(row.at("lane_id")));
+    });
+    std::vector<Payload> added;
+    rows.visitChanges("automation_lanes", [&](const Payload&,const Payload& before,const Payload& lane) {
+        if (before.is_null() && !lane.is_null()) added.push_back(lane);
+    });
     for(const auto& owner:owners) {
         auto lanes=ownerLanes(store.db(),owner);
-        for(const auto& change:staged) {
-            if(change.at("table")!="automation_lanes" || !change.at("before").is_null())continue;
-            const auto& lane=change.at("after");
-            if(!lane.is_null() && lane.at("owner_kind")==owner.kind && lane.at("owner_id")==owner.id)lanes.push_back(lane);
-        }
+        for(const auto& lane:added)
+            if(lane.at("owner_kind")==owner.kind && lane.at("owner_id")==owner.id)lanes.push_back(lane);
         std::vector<const Payload*> matching;
         for(const auto& envelope:copied) {
             const auto& source=envelope.at("lane");
