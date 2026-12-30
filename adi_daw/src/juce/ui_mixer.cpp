@@ -422,24 +422,28 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     // commits on release, as before.
     volume.onDragStart = [this] {
         dragging_ = true;
-        if (!volume.isDiscreteEdit())
+        if (!volume.isDiscreteEdit()) {
+            focusIfShowing(*this);
             beginLive(volume, gesture::ScalarKind::TrackVolume, track_, {kFloorDb, kTopDb, kSilenceDb},
                       "Change \"Track Volume\"");
+        }
     };
     pan.onDragStart = [this] {
         dragging_ = true;
-        if (!pan.isDiscreteEdit())
+        if (!pan.isDiscreteEdit()) {
+            focusIfShowing(*this);
             beginLive(pan, gesture::ScalarKind::TrackPan, track_, {-1, 1, std::nullopt}, "Change \"Track Panning\"");
+        }
     };
     volume.onDragEnd = [this] {
         dragging_ = false;
-        if (volume.isDiscreteEdit() || !endLive())
+        if (!volume.isCancellingDrag() && (volume.isDiscreteEdit() || !endLive()))
             panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
                           "Change \"Track Volume\"");
     };
     pan.onDragEnd = [this] {
         dragging_ = false;
-        if (pan.isDiscreteEdit() || !endLive())
+        if (!pan.isCancellingDrag() && (pan.isDiscreteEdit() || !endLive()))
             panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
     };
     volume.onValueChange = [this] {
@@ -2684,19 +2688,28 @@ bool MixerStrip::keyPressed(const juce::KeyPress &key) {
     if (key == juce::KeyPress::escapeKey && cancelTitleDrag())
         return true;
     // Esc during a drag puts every value back (MX-23).
-    if (key == juce::KeyPress::escapeKey && live_) {
-        live_ = false;
-        cancelled_ = true;
-        if (panel_.root.cancelMixerDrag)
-            panel_.root.cancelMixerDrag();
-        return true;
-    }
-    if (key == juce::KeyPress::escapeKey && (dragging_ || cueDragging_)) {
-        if (delay.cancelValueDrag() || cueVolume.cancelValueDrag())
-            return true;
-        for (auto &send : sends_)
-            if (auto *knob = dynamic_cast<ValueSlider *>(send.get()); knob && knob->cancelValueDrag())
+    if (key == juce::KeyPress::escapeKey) {
+        const juce::Component::SafePointer<MixerStrip> alive(this);
+        const bool wasLive = std::exchange(live_, false);
+        if (wasLive) {
+            cancelled_ = false;
+            if (panel_.root.cancelMixerDrag)
+                panel_.root.cancelMixerDrag();
+            if (!alive)
                 return true;
+        }
+        bool stopped = volume.cancelValueDrag() || pan.cancelValueDrag() || delay.cancelValueDrag() ||
+                       cueVolume.cancelValueDrag();
+        for (auto &send : sends_)
+            if (!stopped)
+                if (auto *knob = dynamic_cast<ValueSlider *>(send.get()); knob && knob->cancelValueDrag())
+                    stopped = true;
+        if (wasLive && !stopped)
+            cancelled_ = true;
+        if (wasLive && alive)
+            frame(true);
+        if (wasLive || stopped)
+            return true;
     }
     return false;
 }
@@ -3396,6 +3409,7 @@ RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel),
             dragging_ = true;
             live_ = cancelled_ = false;
             origin_ = control->getValue();
+            if (!control->isDiscreteEdit()) focusIfShowing(*this);
             auto &root = panel_.root;
             if (control->isDiscreteEdit() || !root.beginMixerDrag || !root.mixerDrag || !root.endMixerDrag) return;
             const bool level = control == &volume;
@@ -3404,10 +3418,10 @@ RackMixerStrip::RackMixerStrip(MixerPanel &panel, bool compact) : panel_(panel),
                                       : gesture::ScalarControlDomain{-1, 1, std::nullopt};
             live_ = root.beginMixerDrag({kind, chain_, {}, domain}, std::nullopt,
                                         level ? "Change Chain Volume" : "Change Chain Panning");
-            if (live_) focusIfShowing(*this);
         };
         control->onDragEnd = [this, control, write] {
             dragging_ = false;
+            if (control->isCancellingDrag()) return;
             if (std::exchange(cancelled_, false))
                 control->setValue(origin_, juce::dontSendNotification);
             else if (std::exchange(live_, false))
@@ -3467,11 +3481,20 @@ void RackMixerStrip::mouseDrag(const juce::MouseEvent &e) {
                                  &e.source);
 }
 bool RackMixerStrip::keyPressed(const juce::KeyPress &key) {
-    if (key != juce::KeyPress::escapeKey || !live_ || !panel_.root.cancelMixerDrag) return false;
-    live_ = false;
-    cancelled_ = true;
-    panel_.root.cancelMixerDrag();
-    return true;
+    if (key != juce::KeyPress::escapeKey) return false;
+    const juce::Component::SafePointer<RackMixerStrip> alive(this);
+    const bool wasLive = std::exchange(live_, false);
+    if (wasLive) {
+        cancelled_ = false;
+        if (panel_.root.cancelMixerDrag)
+            panel_.root.cancelMixerDrag();
+        if (!alive)
+            return true;
+    }
+    const bool stopped = volume.cancelValueDrag() || pan.cancelValueDrag();
+    if (wasLive && !stopped)
+        cancelled_ = true;
+    return wasLive || stopped;
 }
 void RackMixerStrip::bind(std::int64_t track, const engine::RackChainNode &node, int number, bool foldable,
                           bool showDrumIO, const DevicePanelData *routing) {

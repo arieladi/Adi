@@ -20,6 +20,7 @@
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
+#include "ui_escape_drag.hpp"
 #include "../src/juce/ui_groove_file.hpp"
 #include "../src/juce/ui_midi_tools.hpp"
 #include "../src/juce/ui_midi_layout.hpp"
@@ -4329,6 +4330,10 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         check(History(*store).head() == prior && std::abs(slider.getValue() - level) < 1.e-8,
               "continued movement after Escape leaves the mixer control and Undo alone");
     };
+    test::escapeSliders(*store, nullptr, check, {
+        {"Track volume without preview", &audio->volume, audio},
+        {"Track pan without preview", &audio->pan, audio},
+    });
     escapeMixerDrag(*audio, a, -35.f);
     check(!findSend(root.reader().sends(), 3, 5), "Escape cancels a first send drag without creating a send");
     if (findSend(root.reader().sends(), 3, 5)) {
@@ -4353,6 +4358,35 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Redo), "redo");
     root.frame();
     check(a.getTextFromValue(a.getValue()) == "-12", "and back at -12 dB");
+    {
+        int started = 0, released = 0, cancelled = 0;
+        root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &, std::optional<double>, const std::string &) {
+            ++started;
+            return true;
+        };
+        root.mixerDrag = [](double) { return true; };
+        root.endMixerDrag = [&] { ++released; return true; };
+        root.cancelMixerDrag = [&] { ++cancelled; };
+        test::escapeSliders(*store, nullptr, check, {{"Existing send", &a, audio, true, true}});
+        check(started == 1 && cancelled == 1 && released == 0 && !audio->dragging(),
+              "two Escapes close a single send preview exactly once");
+        root.beginMixerDrag = {};
+        root.mixerDrag = {};
+        root.endMixerDrag = {};
+        root.cancelMixerDrag = {};
+        const auto prior = History(*store).head();
+        const auto start = b.getLocalBounds().getCentre().toFloat();
+        const auto raised = start.translated(0.f, -36.f);
+        const auto left = juce::ModifierKeys::leftButtonModifier;
+        b.mouseDown(pressAt(b, start, left));
+        b.mouseDrag(dragAt(b, start, raised, left));
+        b.mouseUp(dragAt(b, start, raised, left));
+        root.frame();
+        check(findSend(root.reader().sends(), 3, 6) && History(*store).head() != prior,
+              "a new send still commits after cancelling another send twice");
+        if (History(*store).head() != prior) check(root.command(AppCommands::Undo), "undo the new send");
+        root.frame();
+    }
 
     const auto buttonFill = [](juce::TextButton &button) {
         const int width = std::max(1, button.getWidth()), height = std::max(1, button.getHeight());
@@ -7470,6 +7504,19 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
     root.mixerDrag = [&](double coordinate) { return document->mixerDrag(coordinate); };
     root.endMixerDrag = [&] { return document->endMixerDrag(); };
     root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    const auto rackBegin = root.beginMixerDrag;
+    for (const bool livePreview : {false, true}) {
+        if (!livePreview) root.beginMixerDrag = {};
+        else root.beginMixerDrag = rackBegin;
+        auto *held = chain(75);
+        test::escapeSliders(store, document.get(), check, {
+            {"Chain volume", &held->volume, held, livePreview},
+            {"Chain pan", &held->pan, held, livePreview},
+        });
+        refresh();
+        check(!held->dragging() && db.execAndGet("SELECT count(*) FROM rack_chain_mix").getInt() == 0,
+              "no chain mix rows on Escape with or without a live preview");
+    }
     auto &fader = chain(75)->volume;
     fader.onDragStart();
     fader.setValue(-14., juce::sendNotificationSync);
@@ -48112,6 +48159,12 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     };
     const auto opCount = [&] { return document->store().db().execAndGet("SELECT count(*) FROM ops").getInt(); };
     const auto before = opCount();
+    test::escapeSliders(document->store(), document.get(), check, {
+        {"Live track volume", &three->volume, three, true},
+        {"Live track pan", &three->pan, three, true},
+    });
+    check(!three->dragging() && volumeOf(4) == 0 && root.reader().findTrack(4)->pan == 0,
+          "track controls release and restore their original mix");
     // A drag: start, three moves, release.
     press();
     three->volume.onDragStart();
@@ -59700,6 +59753,8 @@ int main(int argc, char **argv) {
 #if ADI_WITH_PD
         midiDeviceLearn(temp.path());
 #endif
+        mixerDragLive(commands, temp.path());
+        rackMixer(commands, temp.path(), true);
         midiLearnModes(temp.path());
         groupTracks(commands, temp.path());
         arrangementScrubEdgeScroll(commands, temp.path());
