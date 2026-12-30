@@ -9,6 +9,7 @@
 #include <tuple>
 #include "adi/render/admitted_render.hpp"
 #include "adi/edit_time.hpp"
+#include "adi/engine/plan.hpp"
 #include "adi/engine/timeline_clip_sql.hpp"
 #include "adi/freeze_commands.hpp"
 #include "adi/freeze_groups.hpp"
@@ -541,21 +542,40 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
                         "Bounce in Place range must include every clip and the requested tail; use the "
                         "range-bounce producer for material edits");
             }
-            SQLite::Statement devices(store.db(),
-                                      "SELECT d.id,d.enabled FROM devices d JOIN device_chains c ON c.id=d.chain_id "
-                                      "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id");
+            bool bakesAudioProcessing = false;
+            SQLite::Statement devices(
+                store.db(),
+                "SELECT d.id,d.enabled,COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') "
+                "FROM devices d JOIN device_chains c ON c.id=d.chain_id "
+                "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id");
             devices.bind(1, options.sourceTrack);
             while (devices.executeStep()) {
                 const auto id = devices.getColumn(0).getInt64();
+                const bool enabled = devices.getColumn(1).getInt() != 0;
+                const auto subtype = devices.getColumn(2).getString();
+                if (enabled && subtype != "instrument" && subtype != "drum" && subtype != "midi_effect")
+                    bakesAudioProcessing = true;
                 if (options.replaceDevices)
                     add(devicesAfterBounce, "device.remove", {{"id", id}});
-                else if (devices.getColumn(1).getInt() != 0)
+                else if (enabled)
                     add(devicesAfterBounce, "device.setEnabled", {{"id", id}, {"enabled", false}});
             }
             SQLite::Statement gain(store.db(), "SELECT input_gain_db FROM mixer_strip WHERE track_id=?");
             gain.bind(1, options.sourceTrack);
-            if (gain.executeStep() && gain.getColumn(0).getDouble() != 0)
+            if (gain.executeStep() && gain.getColumn(0).getDouble() != 0) {
+                bakesAudioProcessing = true;
                 add(devicesAfterBounce, "mixer.setInputGain", {{"id", options.sourceTrack}, {"db", 0.0}});
+            }
+            if (bakesAudioProcessing) {
+                const auto plan = engine::planGraph(rows::readModel(store));
+                if (std::ranges::any_of(plan.edges, [&](const auto &edge) {
+                        return edge.tap == engine::Tap::PreFx && edge.from < plan.nodes.size() &&
+                               plan.nodes[edge.from].trackId == options.sourceTrack;
+                    }))
+                    throw std::runtime_error(
+                        "Bounce in Place would change a Pre FX send or sidechain. Change its tap first.");
+            }
             if (track.getColumn(4).getInt() != 0)
                 add(devicesAfterBounce, "track.setArm", {{"id", options.sourceTrack}, {"armed", false}});
             add(devicesAfterBounce, "session.clearTrackArmOverrides",

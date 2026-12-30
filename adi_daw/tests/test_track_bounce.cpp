@@ -36,6 +36,7 @@ struct Multiply : device::DeviceInstance {
     bool loaded() const noexcept override {
         return true;
     }
+    std::int32_t sidechainInputChannels() const noexcept override { return 2; }
     bool processesDouble() const noexcept override {
         return true;
     }
@@ -630,6 +631,65 @@ void inPlaceManualArm() {
           "one Undo restores the source without replaying its manual Arm switch");
     check(arm() && history.redo().ok && armed(), "Redo keeps a newer manual Arm switch");
 }
+void inPlaceRefusesPreFxTap() {
+    auto makeOptions = [](const Project &p, bool replaceDevices) {
+        clip_edit::InPlaceBounceOptions options;
+        options.sourceTrack = 21;
+        options.clipId = 31;
+        options.mediaId = 32;
+        options.documentGeneration = 7;
+        options.replaceDevices = replaceDevices;
+        options.job = p.options().job;
+        options.job.beginSample = 0;
+        options.job.endSample = 1024;
+        return options;
+    };
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(42,'return','Return',3);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,ord,gain_db,pan,pre_fader,enabled) "
+                "VALUES(82,'track',21,'track',42,'send',0,0,0,1,1);"
+                "INSERT INTO routing_send_taps(routing_id,tap) VALUES(82,'pre_fx');");
+        const auto state = digestProject(store).text;
+        const auto refusedReplace = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        const auto refusedPark = clip_edit::prepareBounceInPlace(store, makeOptions(p, false), loader());
+        check(!refusedReplace.ready() && refusedReplace.error().find("Pre FX") != std::string::npos &&
+                  !refusedPark.ready() && refusedPark.error().find("Pre FX") != std::string::npos &&
+                  digestProject(store).text == state,
+              "Bounce in Place refuses when an enabled insert would turn a Pre FX send wet");
+        db.exec("UPDATE devices SET enabled=0 WHERE id=1; UPDATE mixer_strip SET input_gain_db=6 WHERE track_id=21;");
+        const auto refusedGain = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(!refusedGain.ready() && refusedGain.error().find("Pre FX") != std::string::npos,
+              "Bounce in Place refuses when nonzero input gain would alter a Pre FX send");
+        db.exec("UPDATE mixer_strip SET input_gain_db=0 WHERE track_id=21;");
+        const auto allowedDry = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(allowedDry.ready(),
+              allowedDry.error().empty() ? "Bounce in Place succeeds with Pre FX send when nothing post-PreFX is baked"
+                                         : allowedDry.error().c_str());
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("INSERT INTO device_chains(id,track_id) VALUES(2,22);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,2,0,1,'KeyTarget');"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,ord,gain_db,pan,pre_fader,enabled) "
+                "VALUES(83,'track',21,'device',2,'sidechain',0,0,0,1,1);"
+                "INSERT INTO routing_key_taps(routing_id,tap) VALUES(83,'pre_fx');");
+        const auto state = digestProject(store).text;
+        const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos &&
+                  digestProject(store).text == state,
+              "Bounce in Place refuses when an enabled insert would turn a Pre FX sidechain wet");
+        db.exec("UPDATE routing_key_taps SET tap='post_fx' WHERE routing_id=83;");
+        const auto allowed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(allowed.ready(),
+              allowed.error().empty() ? "changing sidechain tap to Post FX allows Bounce in Place"
+                                      : allowed.error().c_str());
+    }
+}
 void failureRecovery() {
     Project p;
     auto options = p.options();
@@ -683,6 +743,7 @@ int main() {
         nestedFrozenGroupBounce();
         inPlace();
         inPlaceManualArm();
+        inPlaceRefusesPreFxTap();
         failureRecovery();
     } catch (const std::exception &error) {
         check(false, error.what());
