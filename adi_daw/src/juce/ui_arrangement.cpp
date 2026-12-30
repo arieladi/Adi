@@ -5063,20 +5063,28 @@ void TimelineRuler::paintTempos(juce::Graphics &g) const {
 }
 std::int64_t TimelineRuler::tempoPosition(const juce::MouseEvent &e) const {
     const auto &geometry = view.geometry;
-    if (const auto *tempo = view.reader().tempo(); tempo && e.getPosition().y >= getHeight() - kTempoRowHeight) {
+    if (const auto *tempo = view.reader().tempo();
+        tempo && tempo->events.size() >= 2 && getWidth() > 0 &&
+        e.position.y >= static_cast<float>(getHeight() - kTempoRowHeight)) {
         // Use the same visible ticks and pixel positions as paintTempos. Hit areas can overlap.
         const auto from = geometry.tick(0.), to = geometry.tick(getWidth());
-        const int click = e.getPosition().x;
+        const int click = static_cast<int>(std::floor(e.position.x));
         std::optional<std::int64_t> nearest;
-        int best = 4;
+        float best = 4.f;
+        int bestX = -1;
         for (const auto &event : tempo->events) {
             if (event.posTicks < from) continue;
             if (event.posTicks > to) break;
-            const int x = juce::roundToInt(geometry.x(event.posTicks));
+            const int x = juce::roundToInt(std::clamp(geometry.x(event.posTicks), 0., static_cast<double>(getWidth())));
             if (x >= getWidth()) break;
-            if (const int distance = std::abs(x - click); distance < best) {
+            if (std::abs(x - click) > 3) continue;
+            // A bar owns its whole column. Between bars use the actual pointer, and on
+            // coincident bars take the last painted event, the one with the label.
+            const float distance = x == click ? 0.f : std::abs(static_cast<float>(x) + .5f - e.position.x);
+            if (distance < best || (distance == best && x == bestX)) {
                 nearest = event.posTicks;
                 best = distance;
+                bestX = x;
             }
         }
         if (nearest) return *nearest;

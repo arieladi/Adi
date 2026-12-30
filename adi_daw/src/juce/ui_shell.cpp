@@ -3057,6 +3057,7 @@ void AdiRootComponent::refreshHistoryControls() {
                                     clipView.hasMarkerDrag()};
     if (historyControlState_ == state)
         return;
+    const bool markerChanged = state.markerDrag != (historyControlState_ && historyControlState_->markerDrag);
     historyControlState_ = state;
     const auto present = [&](BarItem &button, bool redo) {
         const auto [title, enabled] = historyCommandInfo(redo);
@@ -3072,6 +3073,8 @@ void AdiRootComponent::refreshHistoryControls() {
     };
     present(transport.undo, false);
     present(transport.redo, true);
+    if (markerChanged)
+        commands_.manager.commandStatusChanged();
 }
 std::int64_t AdiRootComponent::timelineTick() const noexcept {
     const auto *tempo = reader_->tempo();
@@ -3520,6 +3523,8 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
         return true;
     if (midiMapMode() && midiMapKey(key))
+        return true;
+    if (key == juce::KeyPress(juce::KeyPress::escapeKey) && clipView.cancelMarkerDrag())
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -8111,6 +8116,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
         return true;
     if (!result.ok)
         return fail(result.error.empty() ? "That step could not be restored." : result.error);
+    clipView.cancelMarkerDrag();
     arrangement.followPaused = true; // as an undo pauses it
     if (afterEdit)
         afterEdit();

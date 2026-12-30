@@ -21,7 +21,8 @@ public:
     ~AudioEnvelopeEditor() override;
     void sync();
     bool dragCurrent() const noexcept;
-    void visibilityChanged() override { if(!isVisible())dragging_=false; }
+    void cancelDrag();
+    void visibilityChanged() override { if(!isVisible())cancelDrag(); }
     bool choose(clip_mod::Lane);
     bool toggleLink();
     bool toggleLoop();
