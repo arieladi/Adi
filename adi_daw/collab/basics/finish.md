@@ -3185,3 +3185,7 @@ For win: codex/mixed-take-capture at 566393956 is ready
 
 ## Global Groove Amount follow-up · Codex Pro recorder · 30 December 2026
 CLAIMED DF-W83, recorder, 2026-12-30 · win assigned J100 on codex/groove-amount-playback after def209517. Test override and re-enable, sample-rate changes, frozen tracks, varying amounts across warped loops including Beats, prepared and R3 playback, short loops, the disabled menu and launched clips. Planned +700 / -130 including tests.
+
+## MIDI Tool preview and Undo · repairs · 2026-12-30
+
+CLAIMED SC-243, repairs, 2026-12-30 · Assigned J11 finding 4 on codex/midi-tool-preview. Test pending Auto Apply before Reset, transport, recording, rendering, file commands, external edits and Edit menu commands in clipViewTools. Keep Undo steps distinct. Plan about 45 source and 155 test lines. No storage change.
