@@ -2742,6 +2742,22 @@ FadeEditorPanel::FadeEditorPanel(AdiRootComponent &root, std::vector<std::int64_
     // stretch's bend, any other by raising or lowering every point between its fixed ends alike. Each move
     // bends the curve the slider's gesture started from, so the slider back at its start gives that curve back
     // exactly, and a curve given back is not chosen by it.
+    bendSlider.enableDragEscape();
+    bendSlider.onDragStart = [this] {
+        shapeAtPress_ = held();
+        if (crossfade_) otherAtPress_ = outInHand_ ? crossIn_ : crossOut_;
+        chosenAtPress_ = shapeChosen_;
+        touchedAtPress_ = crossTouched_;
+    };
+    bendSlider.onDragEnd = [this] {
+        if (!bendSlider.isCancellingDrag()) return;
+        held() = shapeAtPress_;
+        if (crossfade_) (outInHand_ ? crossIn_ : crossOut_) = otherAtPress_;
+        shapeChosen_ = chosenAtPress_;
+        crossTouched_ = touchedAtPress_;
+        bend_ = bendSlider.getValue();
+        repaint();
+    };
     bendSlider.onValueChange = [this] {
         auto &curve = held();
         const double wanted = bendSlider.getValue();
@@ -3484,6 +3500,7 @@ void FadeEditorPanel::mouseUp(const juce::MouseEvent &e) {
     pastSlop_ = false;
 }
 bool FadeEditorPanel::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey && bendSlider.cancelValueDrag()) return true;
     // Escape puts back what a drag in hand changed; the drag goes on doing nothing until the button is up.
     if (key != juce::KeyPress(juce::KeyPress::escapeKey) || (!dragging_ && !slidingFrom_))
         return false;

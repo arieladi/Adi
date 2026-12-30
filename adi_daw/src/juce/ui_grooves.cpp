@@ -48,8 +48,7 @@ void GroovePoolView::enable() {
         slider->setTextValueSuffix("%");
         setSliderRange(*slider, 0, 130, .1);
         slider->setValue(100,juce::dontSendNotification);
-        slider->setChangeNotificationOnlyOnRelease(true);
-        slider->onValueChange = [this,slider] { setAmount(slider->getValue()); };
+        slider->commitOnRelease([this,slider] { setAmount(slider->getValue()); });
     }
 }
 void GroovePoolView::frame() {
@@ -215,6 +214,11 @@ void GroovePoolView::Table::mouseUp(const juce::MouseEvent& e) {
         panel.write(selected,preview);
 }
 bool GroovePoolView::Table::keyPressed(const juce::KeyPress& key) {
+    if (key == juce::KeyPress::escapeKey && field > 0 && field < columns) {
+        field = -1;
+        repaint();
+        return true;
+    }
     if (key != juce::KeyPress::deleteKey && key != juce::KeyPress::backspaceKey) return false;
     panel.remove(selected);
     return true;

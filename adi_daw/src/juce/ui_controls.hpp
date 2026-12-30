@@ -80,6 +80,7 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     // Opt in when onDragEnd can discard the preview. Mixer strips route Escape themselves.
     void enableDragEscape() noexcept { dragEscape_ = true; }
     bool cancelValueDrag();
+    void commitOnRelease(std::function<void()>);
     bool isCancellingDrag() const noexcept { return cancellingDrag_; }
     bool isPointerDrag() const noexcept { return pressed_ && moved_; }
     static double fineScale(const juce::ModifierKeys &mods) noexcept { return mods.isShiftDown() ? .1 : 1.; }

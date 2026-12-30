@@ -7226,6 +7226,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
               choke()->getNumItems()==17, "SC-295: the note chooser includes the GM name, pitch and number");
     receive()->setSelectedId(37, juce::sendNotificationSync);
     refresh();
+    test::escapeSliders(store, document.get(), check, {{"Drum play note", play(), play()}});
     play()->setValue(60., juce::sendNotificationSync);
     refresh();
     choke()->setSelectedId(17, juce::sendNotificationSync);
@@ -7270,6 +7271,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
               send() && send()->getValue()==-150. && !send()->getBounds().isEmpty(),
           "SC-295: send A starts off and the return below the chains feeds the rack");
     if (!send() || !output()) return;
+    test::escapeSliders(store, document.get(), check, {{"Drum return send", send(), send()}});
     check(send()->getNormalisableRange().snapToLegalValue(-9.1) == -9.1,
           "SC-295: the rack send snaps to a single decimal before its change callback");
     send()->setValue(-9., juce::sendNotificationSync);
@@ -34326,6 +34328,22 @@ void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId) {
     const auto original = percentages();
     const auto head = [&] { return OpJournal(root.editStore()).headSeq(); };
     const auto before = head();
+    test::escapeSliders(root.editStore(), nullptr, check, {
+        {"Groove Pool amount", &root.grooves.amount, &root.grooves.amount},
+        {"Transport groove amount", &root.transport.grooveAmount, &root.transport.grooveAmount},
+    });
+    for (int column = 0; column < 4; ++column) {
+        const juce::Point<float> down{132.f + (static_cast<float>(column) + 1.5f) * 62.f, 31.f};
+        const auto left = juce::ModifierKeys::leftButtonModifier;
+        table->mouseDown(pressAt(*table, down, left));
+        table->mouseDrag(dragAt(*table, down, down.translated(0.f, -10.f), left));
+        check(table->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "Escape cancels a groove percentage");
+        table->mouseDrag(dragAt(*table, down, down.translated(0.f, -12.f), left));
+        table->mouseUp(dragAt(*table, down, down.translated(0.f, -14.f), left));
+        root.frame();
+        check(head() == before && percentages() == original && root.grooves.pool().amount == 65.,
+              "the groove remains unchanged after release");
+    }
     const auto gesture = [&](int column, int previewY, int releaseY, bool fine, double value, const char *why,
                              bool changeShift = false) {
         // The first pattern starts below the heading. Base precedes the four percentages.
@@ -37100,6 +37118,10 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         if (editor) {
             const auto beforeBend = head();
             const auto startCurve = editor->shape();
+            test::escapeSliders(store, document.get(), check, {
+                {"Fade curve bend", &editor->bendSlider, &editor->bendSlider},
+            });
+            check(editor->shape() == startCurve && head() == beforeBend, "Escape restores the exact fade shape");
             for (const double bendTo : {37., -53., 11., 0.})
                 editor->bendSlider.setValue(bendTo, juce::sendNotificationSync);
             check(startCurve.size() > 2 && editor->shape() == startCurve && editor->done() && head() == beforeBend,
@@ -59828,6 +59850,9 @@ int main(int argc, char **argv) {
         loopMetronome(commands, settings, temp.path());
         colorCabTile(commands, temp.path());
         hostedPanelXY(commands, temp.path());
+        drumEditor(commands, temp.path());
+        clipWarpSwitch(commands, temp.path());
+        clipVolumeCurveVisibility(commands, temp.path());
         midiLearnModes(temp.path());
         groupTracks(commands, temp.path());
         arrangementScrubEdgeScroll(commands, temp.path());

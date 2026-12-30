@@ -3196,7 +3196,7 @@ struct RackMixerStrip::DrumIO {
     RackMixerStrip &owner;
     juce::TextButton preview{">"};
     juce::ComboBox receive, choke;
-    juce::Slider play{juce::Slider::LinearBar, juce::Slider::TextBoxLeft};
+    ValueSlider play;
     rack::DrumMapping mapping;
     std::uint64_t generation = 0;
     bool updating = false;
@@ -3220,7 +3220,7 @@ struct RackMixerStrip::DrumIO {
         }
         setSliderRange(play, 0., 127., 1.);
         play.setTextBoxStyle(juce::Slider::TextBoxLeft, true, 40, 16);
-        play.setChangeNotificationOnlyOnRelease(true);
+        play.setSliderStyle(juce::Slider::LinearBar);
         play.textFromValueFunction = [](double v) { return juce::String(noteName(static_cast<int>(v))); };
         choke.addItem("None", 1);
         for (int group = 1; group <= 16; ++group) choke.addItem(juce::String(group), group+1);
@@ -3235,12 +3235,12 @@ struct RackMixerStrip::DrumIO {
             else next.receive = receive.getSelectedId()-1;
             write(next, "Change Receive Note");
         };
-        play.onValueChange = [this] {
+        play.commitOnRelease([this] {
             if (updating || !play.isEnabled()) return;
             auto next = mapping;
             next.play = static_cast<int>(play.getValue());
             write(next, "Change Play Note");
-        };
+        });
         choke.onChange = [this] {
             if (updating || !choke.isEnabled()) return;
             auto next = mapping;
@@ -3259,7 +3259,8 @@ struct RackMixerStrip::DrumIO {
         mapping = next;
         generation = owner.panel_.root.projectViewGeneration();
         receive.setSelectedId(static_cast<int>(mapping.receive.value_or(128))+1, juce::dontSendNotification);
-        play.setValue(static_cast<double>(mapping.play.value_or(mapping.receive.value_or(60))), juce::dontSendNotification);
+        if (!play.isValueDragging())
+            play.setValue(static_cast<double>(mapping.play.value_or(mapping.receive.value_or(60))), juce::dontSendNotification);
         choke.setSelectedId(static_cast<int>(mapping.choke.value_or(0))+1, juce::dontSendNotification);
         receive.setEnabled(editable);
         play.setEnabled(editable && mapping.receive.has_value());
@@ -3285,7 +3286,7 @@ struct RackMixerStrip::DrumIO {
 struct RackMixerStrip::DrumRoutes {
     RackMixerStrip &owner;
     struct Send {
-        juce::Slider level{juce::Slider::LinearBar, juce::Slider::TextBoxLeft};
+        ValueSlider level;
         std::int64_t id = 0, target = 0;
     };
     std::vector<std::unique_ptr<Send>> controls;
@@ -3353,12 +3354,12 @@ struct RackMixerStrip::DrumRoutes {
                 send.level.textFromValueFunction = [](double v) {
                     return v<=-150. ? juce::String("-inf") : juce::String(v,1);
                 };
-                send.level.setChangeNotificationOnlyOnRelease(true);
-                send.level.onValueChange = [this, &send] {
+                send.level.setSliderStyle(juce::Slider::LinearBar);
+                send.level.commitOnRelease([this, &send] {
                     if (!send.level.isEnabled()) return;
                     const double db = send.level.getValue();
                     write(send.id, db<=-150. ? 0 : send.target, db, false);
-                };
+                });
                 owner.addAndMakeVisible(send.level);
             }
             auto &send = *controls[i++];
@@ -3367,7 +3368,7 @@ struct RackMixerStrip::DrumRoutes {
             send.target = dest.id;
             send.level.setEnabled(editable);
             send.level.setTooltip(send.level.getTitle() + "  " + juce::String(dest.name) + " (dB)");
-            if (!send.level.isMouseButtonDown())
+            if (!send.level.isMouseButtonDown() && !send.level.isValueDragging())
                 send.level.setValue(send.id ? saved->gainDb : -150., juce::dontSendNotification);
         }
         controls.resize(i);

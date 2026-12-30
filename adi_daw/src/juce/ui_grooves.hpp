@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #pragma once
 #include "adi/groove.hpp"
+#include "ui_controls.hpp"
 #include <juce_gui_basics/juce_gui_basics.h>
 namespace adi::ui {
 class AdiRootComponent;
@@ -26,7 +27,7 @@ public:
     bool setAmount(double);
     std::optional<groove::Pattern> patternFor(Id key) const;
     const groove::Pool& pool() const { return pool_; }
-    juce::Slider amount;
+    ValueSlider amount;
 private:
     struct Table final : juce::Component {
         explicit Table(GroovePoolView& p) : panel(p) {}

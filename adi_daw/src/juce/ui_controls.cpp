@@ -364,6 +364,19 @@ bool ValueSlider::cancelValueDrag() {
     }
     return true;
 }
+void ValueSlider::commitOnRelease(std::function<void()> commit) {
+    enableDragEscape();
+    setWantsKeyboardFocus(true);
+    onValueFocus = [this] { focusIfShowing(*this); };
+    // Pointer moves only change the display. Text and programmatic edits
+    // still arrive as one value change without a pointer boundary.
+    onValueChange = [this, commit] {
+        if (!isValueDragging() && !isDiscreteEdit()) commit();
+    };
+    onDragEnd = [this, commit] {
+        if (!isCancellingDrag() && (isDiscreteEdit() || getValue() != dragStartValue_)) commit();
+    };
+}
 void ValueSlider::applyDragProportion(double next) {
     proportion_ = std::clamp(next, 0., 1.);
     const auto value = snapValue(proportionOfLengthToValue(proportion_), absoluteDrag);
