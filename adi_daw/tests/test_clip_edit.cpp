@@ -172,6 +172,33 @@ void authoredManualFadeShapes() {
           history.undo().ok && clip_fade_shapes::read(db,7)[0].empty() &&
           history.redo().ok && pin()==oldPin && clip_fade_shapes::read(db,7)[0]==authored,
           "the snapshot publishes custom fade points with exact Undo and Redo");
+    // A pure curve/tension bend (without ticks, startTicks, source, or shape) must keep pinned fade clocks.
+    {
+        Project bendFixture;
+        auto& bstore=*bendFixture.store;
+        auto& bdb=bstore.db();
+        bdb.exec("DELETE FROM tempo_map;INSERT INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,120,0);"
+                 "INSERT INTO media_files(id,hash_blake3,sample_rate,frames) VALUES(71,'bend-pin',48000,192000);"
+                 "INSERT INTO audio_clips(clip_id,media_id,src_len_frames) VALUES(7,71,192000);"
+                 "UPDATE clips SET length_ticks=4*5765760 WHERE id=7");
+        check(bendFixture.fade({{"id",7},{"in",{{"ticks",2*quarter},{"source",{{"base",1},{"begin",0},{"end",1000000000}}}}}}),
+              "pin a 1.0 s fade-in at 120 BPM");
+        bdb.exec("UPDATE tempo_map SET bpm=240 WHERE pos_ticks=0");
+        const auto beforeBend=SnapshotBuilder::fromStore(bstore);
+        check(bendFixture.clip(*beforeBend).fadeInHandles==ClipFadeHandles{0,4*quarter},
+              "pinned fade expands to 4 beats at 240 BPM before curve bend");
+        check(bendFixture.fade({{"id",7},{"in",{{"curve",5},{"tension",0.4}}}}),
+              "bend fade curve with curve and tension only");
+        const auto afterBend=SnapshotBuilder::fromStore(bstore);
+        check(bdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1000000000").getInt()==1 &&
+              bendFixture.clip(*afterBend).fadeInHandles==ClipFadeHandles{0,4*quarter} &&
+              bendFixture.clip(*afterBend).fadeInTension==0.4,
+              "curve/tension-only fade bend preserves pinned source nanoseconds and 4-beat handle length");
+        check(History(bstore).undo().ok &&
+              bdb.execAndGet("SELECT count(*) FROM clip_playback_details WHERE clip_id=7 AND in_begin_ns=0 AND in_end_ns=1000000000").getInt()==1 &&
+              !bendFixture.clip(*SnapshotBuilder::fromStore(bstore)).fadeInTension,
+              "undoing the bend restores prior tension while keeping the pinned source clock");
+    }
     auto bent=authored;
     bent[1].tension=0.9;
     const std::array<std::int64_t,1> selected{7};
