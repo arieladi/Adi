@@ -81,6 +81,8 @@ struct FileRevisionDigest {
 // EINVAL, ENOTTY, ENOSYS; Windows invalid function / not supported), not a
 // failed write. Publication goes ahead with a warning rather than refusing.
 [[nodiscard]] bool syncUnsupported(const std::error_code&) noexcept;
+// The disk is full, or this person's quota on it is used up.
+[[nodiscard]] bool outOfDiskSpace(const std::error_code&) noexcept;
 // Test support, for the calling thread: make the full file flush (F_FULLFSYNC
 // on macOS) and its plain fallback (fsync) fail with these errors. Empty
 // codes use the real OS; default-constructed faults restore it.
@@ -93,6 +95,8 @@ void injectSyncFaultsForTest(SyncFaults) noexcept;
 // an authoritative replacement alone takes an exclusive lease. POSIX uses a
 // private per-user lease inode keyed by database identity, never an extra DB
 // descriptor whose close could drop SQLite's process record locks. No session row.
+// On Linux the lease also pins the file's inode (O_PATH, which drops no locks), so
+// a file made after this one was deleted never meets this lease on its number.
 class ProjectFileLease final {
 public:
     ~ProjectFileLease();
@@ -128,6 +132,7 @@ struct PublishResult {
     bool durabilityConfirmed = false;
     std::string digest{}; // BLAKE3 hex when supplied or captured at publication.
     bool flushUnsupported = false; // Unconfirmed only because this volume cannot flush.
+    bool diskFull = false; // Failed or unconfirmed because the disk or the quota is full (publishFile).
 };
 // CheckedRenameFallback is for a private file returning to a name it left
 // moments ago (an export rollback on exFAT, FAT32 or SMB), or taking a name
