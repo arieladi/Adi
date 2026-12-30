@@ -3024,6 +3024,19 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     const juce::Point<float> twoLater{grab.x + static_cast<float>(lanes.x(bar3 + 2 * q) - lanes.x(bar3)) + 7.f, 10.f};
     scrub.mouseDown(pressAt(scrub, grab));
     scrub.mouseDrag(dragAt(scrub, grab, twoLater));
+    check(scrub.movingTo() == bar3 + 2 * q && lanesView.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+              scrub.movingTo() == -1, "Escape drops the time signature preview");
+    scrub.mouseDrag(dragAt(scrub, grab, twoLater.translated(5.f, 0.f)));
+    scrub.mouseUp(dragAt(scrub, grab, twoLater));
+    root.frame();
+    check(meterOf(bar3) == "5/4" && submitter.nextUndo()->txnId == stepsBefore,
+          "after Escape the time signature stays put without a new Undo step");
+    if (submitter.nextUndo()->txnId != stepsBefore) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
+    scrub.mouseDown(pressAt(scrub, grab));
+    scrub.mouseDrag(dragAt(scrub, grab, twoLater));
     scrub.mouseUp(dragAt(scrub, grab, grab));
     root.frame();
     check(meterOf(bar3) == "5/4" && submitter.nextUndo()->txnId == stepsBefore,
@@ -21617,6 +21630,31 @@ void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::pa
     check(scrub.locatorAt(from.x) == locator.front().id, "the locator is hit off-centre");
     const auto grab = geometry.tick(from.x) - beat;
     const auto quick = from.translated(80.f, 0.f);
+    const auto cancelScrub = [&](juce::Point<float> start, const auto &previewing, const auto &unchanged) {
+        const auto beforeDrag = History(document->store()).head();
+        const auto to = start.translated(80.f, 0.f);
+        scrub.mouseDown(pressAt(scrub, start));
+        scrub.mouseDrag(dragAt(scrub, start, to));
+        check(previewing(), "the scrub marker or brace is being dragged");
+        check(arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !previewing(),
+              "Escape on the lanes clears the scrub preview");
+        scrub.mouseDrag(dragAt(scrub, start, to.translated(5.f, 0.f)));
+        scrub.mouseUp(dragAt(scrub, start, to));
+        root.frame();
+        check(unchanged() && History(document->store()).head() == beforeDrag,
+              "after Escape even further movement and release leave the scrub position and Undo alone");
+        if (History(document->store()).head() != beforeDrag) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+    };
+    cancelScrub(from, [&] { return scrub.locatorMovingTo() >= 0; },
+                [&] { return locatorsOf(*root.reader().get()).front().pos == beat; });
+    for (const auto point : {leftEnd, box.getCentre(), juce::Point<float>(box.getRight(), box.getCentreY())})
+        cancelScrub(point, [&] { return scrub.braceMoving().has_value(); }, [&] {
+            const auto loop = loopOf(root.reader().transport());
+            return loop.start == 2 * beat && loop.end == 4 * beat;
+        });
     const auto beforeMove = History(document->store()).head();
     scrub.mouseDown(pressAt(scrub, from));
     scrub.mouseUp(dragAt(scrub, from, quick));
@@ -59423,6 +59461,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--info-text-only") {
         objectInfoText(commands, temp.path());
         std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--escape-drags-only") {
+        groupTracks(commands, temp.path());
+        arrangementScrubEdgeScroll(commands, temp.path());
+        std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--clip-window-only") {
