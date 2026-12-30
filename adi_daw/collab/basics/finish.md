@@ -3228,6 +3228,15 @@ CLAIMED J13-5, core-3, 2026-12-30 · Preserve the chosen Loudness target and Tru
 CLAIMED SC-714, core-3, 2026-12-30 · Existing J13-4 claim above, now numbered in the register.
 CLAIMED SC-715, core-3, 2026-12-30 · Existing J13-5 claim above, now numbered in the register.
 
+SC-714 / J13-4 · eaad90904 · exportRateAdmission · planned 45, final +42/-4. Block WAV and AIFF below 44100 Hz in both menus, preflight and render admission.
+SC-715 / J13-5 · 83eef099f · exportLoudnessPreferences · planned 40, final +37/-2. Keep the dialog level choice until Settings changes.
+
+Both reproduced twice. The two focused suites passed 624 and 402 checks in 16.00 s with warnings as errors. 83eef099f full Linux build and tests in 3,224.47 s. 395 passed and the loudness comparison skipped. Only adi_library_tests failed on worker priority (0.41 s), then identically alone (0.40, 0.28, 0.31 s). Same failure on unchanged b7f72dcc8 4/4. After the records-only merge of 8492db653 the build found no changes. All 397 suites ran again on 59b0e348a in 3,619.08 s, same 395 passes, skip and library failure (0.35 s, then 0.55, 0.49 and 0.48 s alone).
+
+Windows gate pending for ui_export.cpp. Check both WAV and AIFF menus, a low-rate preset, project rate, 44.1 and 48 kHz exports, and closing and reopening with changed or unchanged loudness defaults. The existing behavior on opening the page is unchanged.
+
+For win: codex/export-options at 59b0e348a is ready
+
 ## Mix View time commands · repairs · 2026-12-30
 
 SC-681 · checkMixTimeCommands in mixChannelNavigation and mixViewShell. J108 K1 and the device tile follow-up. Planned 10 source and 70 test lines, final +7/−3 source and +78 tests since b540059c1. On test-only d7c9dfbac, 50 checks failed with channel search, channel list, Main meter, Stack toolbar or device tile focused. The tile handled shifted time shortcuts as device edits both directly and through the software peer. Time commands are now disabled and refused in those contexts. Ordinary device Cut and Delete and detached Mix View window commands still work.
