@@ -7171,7 +7171,8 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
 // stays in the recording folder. The played notes are still added where they were played, and the
 // message says so. Both the plain take and the loop take. With nothing played, the plain take adds an
 // empty MIDI clip, as a take whose audio is added does, and the loop take is refused as before.
-void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool played = true) {
+void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool played = true,
+                              bool refuseMidi = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
     check(doc != nullptr, "SC-679: a project for a mixed take whose audio cannot be added");
@@ -7228,9 +7229,15 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
     io.unmeasuredInputGap = false;
     for (int i = 0; i < (loop ? 5 : 1); ++i)
         block();
+    // The WAV cannot be published. Fail the fallback MIDI write as well, without
+    // changing which tracks are armed or what the running input has heard.
+    if (refuseMidi)
+        doc->store().db().exec("CREATE TEMP TRIGGER refuse_midi BEFORE INSERT ON main.clips "
+                               "WHEN NEW.kind='midi' BEGIN SELECT RAISE(ABORT,'MIDI write refused'); END");
     doc->stopRecording();
     block();
-    doc->release();
+    if (!refuseMidi)
+        doc->release();
     check(doc->settleRecording(), "SC-679: the mixed take settles");
     std::filesystem::path capture;
     for (const auto &entry : std::filesystem::directory_iterator(recovery))
@@ -7246,6 +7253,17 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
     check(landed && landed->warns() &&
               landed->message.find("64 frames of audio lost at take frame") != std::string::npos,
           "SC-679: the window is told to show the message, and it names the silence in the kept WAV");
+    if (refuseMidi) {
+        db.exec("DROP TRIGGER refuse_midi");
+        check(landed && !landed->ok && midiClips() == 0 && !capture.empty() &&
+                  landed->message.find(media::pathUtf8(capture)) != std::string::npos &&
+                  landed->message.find("The MIDI could not be added") != std::string::npos &&
+                  landed->message.find("MIDI write refused") != std::string::npos &&
+                  landed->message.find("The MIDI was added") == std::string::npos,
+              "SC-679: refusing both keeps the audio location and explains the MIDI refusal");
+        doc->release();
+        return;
+    }
     if (!played) {
         if (loop)
             check(landed && !landed->ok && landed->message.starts_with("Could not add the recorded take. ") &&
@@ -14275,6 +14293,10 @@ int main(int argc, char **argv) {
             test::TempDirectory loopedSilent("ui_document", "loop-publication-refused-silent-midi");
             refusedRecordingKeepsMidi(silent.path(), false, false);
             refusedRecordingKeepsMidi(loopedSilent.path(), true, false);
+            test::TempDirectory both("ui_document", "mixed-refuse-both");
+            test::TempDirectory bothLoop("ui_document", "mixed-refuse-both-loop");
+            refusedRecordingKeepsMidi(both.path(), false, true, true);
+            refusedRecordingKeepsMidi(bothLoop.path(), true, true, true);
             test::TempDirectory punched("ui_document", "mixed-punch-outside");
             mixedPunchKeepsMidi(punched.path());
             test::TempDirectory partlyPunched("ui_document", "mixed-punch-partly-outside");
@@ -14559,6 +14581,10 @@ int main(int argc, char **argv) {
         refusedRecordingKeepsMidi(refusedLoopMidiDir.path(), true);
         test::TempDirectory refusedLoopSilentMidiDir("ui_document", "loop-publication-refused-silent-midi");
         refusedRecordingKeepsMidi(refusedLoopSilentMidiDir.path(), true, false);
+        test::TempDirectory bothRefusedDir("ui_document", "mixed-refuse-both");
+        test::TempDirectory bothLoopRefusedDir("ui_document", "mixed-refuse-both-loop");
+        refusedRecordingKeepsMidi(bothRefusedDir.path(), false, true, true);
+        refusedRecordingKeepsMidi(bothLoopRefusedDir.path(), true, true, true);
         test::TempDirectory countInDir("ui_document", "count-in");
         countInPositionFeedback(countInDir.path());
         test::TempDirectory guardDir("ui_document", "guard");

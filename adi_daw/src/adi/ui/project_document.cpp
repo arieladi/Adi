@@ -6776,8 +6776,11 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
         outcome.message += " Record Quantize could not be applied: " + problem + ".";
 }
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
-                                                            const std::string &audioLocation) {
+                                                            const std::string &audioLocation,
+                                                            std::string *midiRefusal) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
+        if (midiRefusal)
+            *midiRefusal = why;
         return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation, false};
     };
     TakeLanded outcome;
@@ -6830,9 +6833,14 @@ ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording 
                                                                   const engine::AudioRecordingResult &recorded,
                                                                   const std::string &reason) {
     const auto location = retainedCaptureLocation(recorded);
-    auto outcome = commitMidiTake(midi, {}, location);
-    if (!outcome.ok)
-        return {false, {}, attachmentFailure(recorded, reason), false};
+    std::string midiRefusal;
+    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
+    if (!outcome.ok) {
+        outcome.message = attachmentFailure(recorded, reason);
+        if (!midiRefusal.empty())
+            outcome.message += " The MIDI could not be added. " + midiRefusal + ".";
+        return outcome;
+    }
     outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
                        recordingGapNotice(recorded) + recordingGaps(recorded) + location;
     outcome.audioRefused = true;
