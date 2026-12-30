@@ -2547,7 +2547,8 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         attachedPtr->outsideRetry = owner.outsideBusy(id, *attachedPtr);
         if (attachedPtr->outsideRetry) continue;
         ParameterImage live;
-        if (attachedPtr->inst->identity().format != "internal") {
+        const bool internal = attachedPtr->inst->identity().format == "internal";
+        if (!internal) {
             if (!owner.readSnapshotImage(*attachedPtr, live).ok()) continue;
             if (!owner.sameControls(live, attachedPtr->committed)) continue;
             if (live.roles != attachedPtr->committed.roles) {
@@ -2605,10 +2606,13 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         for (const auto& [key, value] : attached.committed.parameters)
             if (!attached.recorded.parameters.contains(key) && saved.parameters.contains(key))
                 knobs[key] = value;
-        for (const auto& [role, bytes] : live.roles)
+        // Internal devices skip the live snapshot above. Their committed
+        // image includes the opening bytes of empty sample slots.
+        for (const auto& [role, bytes] : internal ? attached.committed.roles : live.roles)
             if (!attached.recorded.stateRoles.contains(role) && saved.stateRoles.contains(role))
                 states[role] = bytes;
         bool accepted = true;
+        // Replacing a built-in sample leaves the knobs untouched.
         bool stateLoaded = false;
         for (const auto& [role, bytes] : states) {
             if (saved.stateRoles.contains(role)) continue;
@@ -2616,7 +2620,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
             (void)owner.appliedStateBytes({{"dev", id}, {"role", role}, {"liveHash", bytesHash(bytes)}},
                                           bytes, true, nowMs, true);
             if (owner.stats_.statesRefused != refused) { accepted = false; break; }
-            stateLoaded = true;
+            if (!internal || !role.starts_with("sample:")) stateLoaded = true;
         }
         if (!accepted) continue;
         for (const auto& [role, hash] : saved.stateRoles) {
@@ -2627,7 +2631,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
             const auto refused = owner.stats_.statesRefused;
             (void)owner.appliedStateBytes({{"dev", id}, {"role", role}, {"hash", hash}}, *bytes, true, nowMs);
             if (owner.stats_.statesRefused != refused) { accepted = false; break; }
-            stateLoaded = true;
+            if (!internal || !role.starts_with("sample:")) stateLoaded = true;
         }
         if (!accepted) continue;
         for (const auto& [key, value] : knobs) {

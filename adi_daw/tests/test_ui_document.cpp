@@ -13964,6 +13964,53 @@ void outsideWhenQuiet(const std::filesystem::path &dir) {
     }
 }
 
+void outsideBuiltinSample(const std::filesystem::path &dir) {
+#if ADI_WITH_PD
+    const auto path = dir / "shared-cab.adi";
+    const auto wave = dir / "shared-cab.wav";
+    std::array<float, 1024> impulse{};
+    impulse[0] = 0.5f;
+    audio::WavWriter writer(wave, 48000, 1, audio::WavFormat::Float32);
+    writer.write(impulse.data(), static_cast<std::uint32_t>(impulse.size()));
+    writer.close();
+    std::string error;
+    auto first = ui::ProjectDocument::open(path, true, device::withBuiltinDevices(), error);
+    constexpr auto uid = "org.adidaw.builtin.color-cab";
+    if (!first || !first->insertBuiltin(uid, 4, {})) throw std::runtime_error("insert a shared Color Cab");
+    const auto shown = first->parameterFeed().current();
+    const auto row = std::ranges::find_if(*shown, [&](const auto &item) { return item.uid == uid; });
+    if (row == shown->end()) throw std::runtime_error("find the shared Color Cab");
+    const auto id = row->id;
+    auto other = ui::ProjectDocument::open(path, false, device::withBuiltinDevices(), error);
+    auto *cab = first->session().instanceFor(id);
+    if (!other || !cab || !cab->paramAt(0)) throw std::runtime_error("open a shared Color Cab");
+    const auto empty = cab->saveState("sample:1");
+    const auto key = cab->paramAt(0)->id;
+    const auto opening = cab->getParam(key).normalized;
+    const auto changed = opening < 0.5 ? 1.0 : 0.0;
+    using K = engine::ParamEventKind;
+    const auto start = History(other->store()).head();
+    check(other->parameterGesture(id, key, K::Begin, opening) &&
+              other->parameterGesture(id, key, K::Value, changed) &&
+              other->parameterGesture(id, key, K::End, changed), "change a built-in knob for the first time");
+    first->tick(100);
+    check(cab->getParam(key).normalized == changed, "follow the first built-in knob edit");
+    check(cab->setParam(key, device::ParamValue::fromNormalized(opening)), "move a live knob independently");
+    check(other->assignSample(id, 1, wave, 7), "the second window assigns a sample");
+    first->tick(200);
+    check(cab->saveState("sample:1") != empty, "the sample reaches the first window");
+    check(cab->getParam(key).normalized == opening, "a sample alone must not replay an unchanged knob");
+    check(cab->setParam(key, device::ParamValue::fromNormalized(changed)), "return to the authored knob");
+    check(other->ops().restoreHistoryHead(start, 300).ok && other->synchronise(), "undo both sample and knob");
+    first->tick(400);
+    check(cab->saveState("sample:1") == empty, "outside Undo returns the built-in slot to empty");
+    check(cab->getParam(key).normalized == opening, "restoring an empty slot also undoes the knob");
+    check(first->requirePluginState(), "built-in state can be saved after outside Undo");
+#else
+    (void)dir;
+#endif
+}
+
 void outsideFirstUndo(const std::filesystem::path &dir) {
     for (const bool patch : {false, true}) {
         SharedWindows pair(dir / (patch ? "patch-undo.adi" : "knob-undo.adi"));
@@ -14978,6 +15025,7 @@ int main(int argc, char **argv) {
         outsideAfterLocalKnob(daily.path());
         outsideDeferredKnob(daily.path());
         outsideWhenQuiet(daily.path());
+        outsideBuiltinSample(daily.path());
         outsideFirstUndo(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
