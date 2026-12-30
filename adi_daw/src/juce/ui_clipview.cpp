@@ -850,7 +850,11 @@ bool NoteEditor::paste() {
         repaint();
         return true;
     }
-    return commit(pasteNotes(*clip, panel.noteClipboard, window.toSource(marker)));
+    if (!commit(pasteNotes(*clip, panel.noteClipboard, window.toSource(marker))))
+        return false;
+    otherSelected_.clear();
+    repaint();
+    return true;
 }
 bool NoteEditor::duplicate() {
     const auto *clip = panel.details();
@@ -1578,7 +1582,7 @@ std::vector<const engine::ClipNote*> NoteEditor::chanceTargets(bool allIfEmpty) 
     for (const auto& n : clip->notes)
         if (isSelected(n.id) && n.variation.group) groups.insert(n.variation.group);
     for (const auto& n : clip->notes)
-        if (isSelected(n.id) || groups.contains(n.variation.group) || (allIfEmpty && selected_.empty()))
+        if (isSelected(n.id) || groups.contains(n.variation.group) || (allIfEmpty && !anySelected()))
             result.push_back(&n);
     return result;
 }
@@ -1602,10 +1606,31 @@ bool NoteEditor::applyVariation(const VariationValues& values, bool chance) {
     return commit(std::move(edit));
 }
 void NoteEditor::changeChance(int value, bool relative) {
-    VariationValues values;
-    for (const auto* n : chanceTargets())
-        values.emplace_back(n->id, value*100 + (relative ? n->probability : 0));
-    applyVariation(values,true);
+    applyAcross([value, relative](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+        NoteEdit edit;
+        edit.refusal = note_edits_detail::closed(of);
+        if (!edit.refusal.empty() || ids.empty())
+            return edit;
+        edit.select = ids;
+        std::unordered_set<std::int64_t> groups;
+        for (const auto *n : note_edits_detail::pick(of, ids))
+            if (n->variation.group)
+                groups.insert(n->variation.group);
+        const std::unordered_set<std::uint64_t> targets(ids.begin(), ids.end());
+        auto entries = Payload::array();
+        for (const auto &n : of.notes) {
+            if (!targets.contains(n.id) && !groups.contains(n.variation.group))
+                continue;
+            const int next = std::clamp(value * 100 + (relative ? n.probability : 0), 0, 10000);
+            if (next != n.probability)
+                entries.push_back({{"note", n.id}, {"prob", next}});
+        }
+        if (!entries.empty())
+            edit.ops.push_back(note_edits_detail::op("note.setVariation",
+                                                     {{"clip", of.id}, {"notes", std::move(entries)}},
+                                                     "Change Chance"));
+        return edit;
+    });
 }
 juce::String NoteEditor::chanceReadout() const {
     if (chanceFocus_ && typedVelocity_.isNotEmpty()) return typedVelocity_ + "%";
@@ -1647,6 +1672,7 @@ const engine::ClipNote* NoteEditor::markerAt(juce::Point<int> at, bool chance) c
 void NoteEditor::beginVelocityDrag(bool byNote) {
     const auto *clip = panel.details();
     shapePreview_.clear();
+    otherShapePreview_.clear();
     velocityByNote_ = byNote;
     velocityLast_ = 0;
     if (clip == nullptr)
@@ -1654,6 +1680,16 @@ void NoteEditor::beginVelocityDrag(bool byNote) {
     for (const auto &n : clip->notes)
         if (isSelected(n.id))
             shapePreview_.emplace_back(n.id, static_cast<int>(n.velocity));
+    if (!panel.focus())
+        for (const auto &layer : panel.others()) {
+            const auto *selection = selectionFor(layer.details.id);
+            if (!selection || selection->empty())
+                continue;
+            auto &preview = otherShapePreview_[layer.details.id];
+            for (const auto &n : layer.details.notes)
+                if (selection->contains(n.id))
+                    preview.emplace_back(n.id, static_cast<int>(n.velocity));
+        }
     // In the lane the marker held goes to the pointer; on a note the drag counts from where it began.
     if (const auto *held = note_edits_detail::find(*clip, anchor_); held != nullptr && !byNote)
         velocityLast_ = held->velocity;
@@ -1672,13 +1708,17 @@ void NoteEditor::velocityDrag() {
     velocityLast_ = target;
     for (auto &entry : shapePreview_)
         entry.second = std::clamp(entry.second + step, 1, 127);
+    for (auto &[clipId, entries] : otherShapePreview_) {
+        (void)clipId;
+        for (auto &entry : entries)
+            entry.second = std::clamp(entry.second + step, 1, 127);
+    }
 }
 void NoteEditor::laneDrawStroke(const juce::ModifierKeys &mods) {
     const auto *clip = panel.details();
     const auto lane = velocityArea().withTrimmedTop(1);
     if (clip == nullptr || lane.isEmpty())
         return;
-    const auto window = ClipWindow::of(*clip);
     // From where the pointer last was to where it is, so a fast stroke misses no step: the value
     // at a place along it is the stroke's height there.
     const auto a = std::exchange(laneLast_, to_), b = to_;
@@ -1686,34 +1726,43 @@ void NoteEditor::laneDrawStroke(const juce::ModifierKeys &mods) {
         const double t = a.x == b.x ? 1. : std::clamp((x - a.x) / static_cast<double>(b.x - a.x), 0., 1.);
         return velocityAt(a.y + t * (b.y - a.y), lane.getY() + 5, lane.getHeight() - 10);
     };
-    const auto set = [&](std::uint64_t id, int value) {
-        for (auto &entry : shapePreview_)
-            if (entry.first == id) {
-                entry.second = value;
-                return;
-            }
-        shapePreview_.emplace_back(id, value);
-    };
-    const auto mine = [&](const engine::ClipNote &n) { return selected_.empty() || isSelected(n.id); };
     const int left = std::min(a.x, b.x), right = std::max(a.x, b.x);
-    if (snapping(mods)) {
-        // Every note that begins in a grid step the stroke crosses.
-        const auto from = time.snap(time.tick(static_cast<double>(std::max(0, left - lane.getX()))), false);
-        const auto to = time.nextGridLine(time.snap(time.tick(static_cast<double>(std::max(0, right - lane.getX()))), false), true);
-        for (const auto &n : clip->notes) {
-            const auto start = window.toArrangement(n.startTicks);
-            if (!mine(n) || start < from || start >= to)
-                continue;
-            // The step's value is the stroke's where it crosses the step, nearest its marker.
-            const double x = std::clamp(lane.getX() + time.x(start), static_cast<double>(left), static_cast<double>(right));
-            set(n.id, valueAt(x));
+    const bool snapped = snapping(mods);
+    const auto from = snapped ? time.snap(time.tick(static_cast<double>(std::max(0, left - lane.getX()))), false) : std::int64_t{0};
+    const auto to = snapped ? time.nextGridLine(time.snap(time.tick(static_cast<double>(std::max(0, right - lane.getX()))), false), true) : std::int64_t{0};
+    const auto strokeClip = [&](const engine::ClipDetails &of, bool allowAll, const Selection *selection,
+                                std::vector<std::pair<std::uint64_t, int>> &preview) {
+        const auto window = ClipWindow::of(of);
+        const auto set = [&](std::uint64_t id, int value) {
+            for (auto &entry : preview)
+                if (entry.first == id) {
+                    entry.second = value;
+                    return;
+                }
+            preview.emplace_back(id, value);
+        };
+        const auto include = [&](const engine::ClipNote &n) {
+            return allowAll || (selection != nullptr && selection->contains(n.id));
+        };
+        if (snapped) {
+            for (const auto &n : of.notes) {
+                const auto start = window.toArrangement(n.startTicks);
+                if (!include(n) || start < from || start >= to)
+                    continue;
+                const double x = std::clamp(lane.getX() + time.x(start), static_cast<double>(left), static_cast<double>(right));
+                set(n.id, valueAt(x));
+            }
+            return;
         }
-        return;
-    }
-    // Off the grid: the markers the stroke passes over, each alone.
-    for (const auto &n : clip->notes)
-        if (const double x = lane.getX() + time.x(window.toArrangement(n.startTicks)); mine(n) && x >= left - 5 && x <= right + 5)
-            set(n.id, valueAt(x));
+        for (const auto &n : of.notes)
+            if (const double x = lane.getX() + time.x(window.toArrangement(n.startTicks)); include(n) && x >= left - 5 && x <= right + 5)
+                set(n.id, valueAt(x));
+    };
+    strokeClip(*clip, !anySelected(), &selected_, shapePreview_);
+    if (!panel.focus())
+        for (const auto &layer : panel.others())
+            if (const auto *selection = selectionFor(layer.details.id); selection != nullptr && !selection->empty())
+                strokeClip(layer.details, false, selection, otherShapePreview_[layer.details.id]);
 }
 std::uint64_t NoteEditor::statusStamp() const noexcept {
     // The selection, the time selection and whatever a held drag is previewing.
@@ -1977,14 +2026,22 @@ bool NoteEditor::duplicateLoop() {
     return true;
 }
 // ---- MIDI Note Stretch (manual 10.5.6) ---------------------------------------------------------
+std::size_t NoteEditor::selectedNoteCount() const noexcept {
+    std::size_t count = selected_.size();
+    if (!panel.focus())
+        for (const auto &layer : panel.others())
+            if (const auto *selection = selectionFor(layer.details.id))
+                count += selection->size();
+    return count;
+}
 std::vector<std::uint64_t> NoteEditor::stretchTargets() const {
     const auto *clip = panel.details();
     if (clip == nullptr)
         return {};
-    if (selected_.size() >= 2)
+    if (selectedNoteCount() >= 2)
         return selected();
     std::vector<std::uint64_t> ids;
-    if (const auto span = timeSelection(); span && selected_.empty()) {
+    if (const auto span = timeSelection(); span && !anySelected()) {
         const auto window = ClipWindow::of(*clip);
         for (const auto &n : clip->notes)
             if (const auto at = window.toArrangement(n.startTicks); at >= span->first && at < span->second)
@@ -2001,17 +2058,10 @@ std::optional<std::pair<std::int64_t, std::int64_t>> NoteEditor::stretchSpan() c
         return stretchPart_ == StretchPart::Start ? std::pair{stretchNow_, stretchB_}
                : stretchPart_ == StretchPart::End ? std::pair{stretchA_, stretchNow_}
                                                   : std::pair{stretchA_, stretchB_};
+    if (selectedNoteCount() >= 2)
+        return selectedNoteSpan();
     const auto window = ClipWindow::of(*clip);
-    if (selected_.size() >= 2) {
-        std::int64_t from = std::numeric_limits<std::int64_t>::max(), to = std::numeric_limits<std::int64_t>::min();
-        for (const auto &n : clip->notes)
-            if (isSelected(n.id)) {
-                from = std::min(from, window.toArrangement(n.startTicks));
-                to = std::max(to, window.toArrangement(n.startTicks + n.durationTicks));
-            }
-        return from < to ? std::optional(std::pair{from, to}) : std::nullopt;
-    }
-    if (const auto span = timeSelection(); span && selected_.empty())
+    if (const auto span = timeSelection(); span && !anySelected())
         for (const auto &n : clip->notes)
             if (const auto at = window.toArrangement(n.startTicks); at >= span->first && at < span->second)
                 return span;
@@ -2391,9 +2441,40 @@ engine::ClipNote NoteEditor::shown(const engine::ClipNote &note) const noexcept 
     return dragged(note);
 }
 engine::ClipNote NoteEditor::shownIn(const engine::ClipNote &note, std::int64_t clip) const noexcept {
+    if (panel.focus())
+        return note;
+    if (drag_ == Drag::Stretch) {
+        const auto found = stretchOtherNotes_.find(clip);
+        if (found == stretchOtherNotes_.end() || !found->second.contains(note.id))
+            return note;
+        for (const auto &layer : panel.others())
+            if (layer.details.id == clip) {
+                auto out = note;
+                const auto window = ClipWindow::of(layer.details);
+                const auto a = window.toSource(stretchMap(window.toArrangement(note.startTicks)));
+                const auto b = window.toSource(stretchMap(window.toArrangement(note.startTicks + note.durationTicks)));
+                out.startTicks = std::min(a, b);
+                out.durationTicks = std::max(kShortestNote, std::abs(b - a));
+                return out;
+            }
+        return note;
+    }
+    if (drag_ == Drag::Velocity || drag_ == Drag::LaneDraw || drag_ == Drag::Chance) {
+        if (const auto found = otherShapePreview_.find(clip); found != otherShapePreview_.end())
+            for (const auto &[id, value] : found->second)
+                if (id == note.id) {
+                    auto out = note;
+                    if (drag_ == Drag::Chance)
+                        out.probability = static_cast<std::uint16_t>(value);
+                    else
+                        out.velocity = static_cast<std::uint8_t>(value);
+                    return out;
+                }
+        return note;
+    }
     const auto *selection = selectionFor(clip);
     const bool moving = drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End;
-    if (!moving || panel.focus() || !selection || !selection->contains(note.id))
+    if (!moving || !selection || !selection->contains(note.id))
         return note;
     return dragged(note);
 }
@@ -2689,6 +2770,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
                 anchor_ = marker->id;
                 drag_ = Drag::Chance;
                 shapePreview_.clear();
+                otherShapePreview_.clear();
             }
         }
         repaint();
@@ -2706,6 +2788,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
         if (drawMode_ && from_.x >= lane.getX()) {
             // Draw Mode in the lane (manual 10.5.12.1): the stroke sets the velocities it crosses.
             shapePreview_.clear();
+            otherShapePreview_.clear();
             laneLast_ = from_;
             drag_ = Drag::LaneDraw;
             laneDrawStroke(e.mods);
@@ -2763,6 +2846,11 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     if (const auto part = stretchPartAt(from_); part != StretchPart::None) {
         const auto span = *stretchSpan();
         stretchNotes_.set(stretchTargets());
+        stretchOtherNotes_.clear();
+        if (selectedNoteCount() >= 2 && !panel.focus())
+            for (const auto &layer : panel.others())
+                if (const auto *selection = selectionFor(layer.details.id); selection != nullptr && !selection->empty())
+                    stretchOtherNotes_[layer.details.id].set(selection->ids());
         stretchA_ = span.first;
         stretchB_ = span.second;
         // The place grabbed between the two, on the nearest grid line unless snapping is bypassed.
@@ -2944,11 +3032,26 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
         dragKeys_ = keyDelta;
     } else if (drag_ == Drag::Chance || drag_ == Drag::Deviation) {
         shapePreview_.clear();
+        otherShapePreview_.clear();
         if (const auto* held = note_edits_detail::find(*clip,anchor_)) {
             if (drag_ == Drag::Chance) {
                 const int delta = chanceAt(to_.y)*100-held->probability;
                 for (const auto* n : chanceTargets())
                     shapePreview_.emplace_back(n->id,std::clamp(n->probability+delta,0,10000));
+                if (!panel.focus())
+                    for (const auto &layer : panel.others()) {
+                        const auto *selection = selectionFor(layer.details.id);
+                        if (!selection || selection->empty())
+                            continue;
+                        std::unordered_set<std::int64_t> groups;
+                        for (const auto &n : layer.details.notes)
+                            if (selection->contains(n.id) && n.variation.group)
+                                groups.insert(n.variation.group);
+                        auto &preview = otherShapePreview_[layer.details.id];
+                        for (const auto &n : layer.details.notes)
+                            if (selection->contains(n.id) || groups.contains(n.variation.group))
+                                preview.emplace_back(n.id, std::clamp(n.probability + delta, 0, 10000));
+                    }
             } else {
                 const auto lane = velocityArea().withTrimmedTop(1);
                 const int delta = velocityAt(to_.y,lane.getY()+5,lane.getHeight()-10)-held->velocity;
@@ -3081,16 +3184,62 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
         commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return trimNotes(of, ids, ticks); }));
     else if (kind == Drag::End)
         commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return resizeNotes(of, ids, ticks); }));
-    else if (kind == Drag::Chance || kind == Drag::Deviation)
-        applyVariation(std::exchange(shapePreview_,{}),kind == Drag::Chance);
-    else if (kind == Drag::Velocity) {
+    else if (kind == Drag::Chance) {
         const auto values = std::exchange(shapePreview_, {});
-        commit(drawVelocities(*clip, values, "Change Velocity"));
-    } else if (kind == Drag::LaneDraw) {
+        const auto otherValues = std::exchange(otherShapePreview_, {});
+        MultiEdit multi;
+        multi.edit.select = selected();
+        const auto addChance = [&](const engine::ClipDetails &of, const VariationValues &changes) {
+            if (changes.empty())
+                return;
+            auto entries = Payload::array();
+            const std::map<std::uint64_t, int> map(changes.begin(), changes.end());
+            for (const auto &n : of.notes)
+                if (const auto it = map.find(n.id); it != map.end()) {
+                    const int v = std::clamp(it->second, 0, 10000);
+                    if (v != n.probability)
+                        entries.push_back({{"note", n.id}, {"prob", v}});
+                }
+            if (!entries.empty())
+                multi.edit.ops.push_back(note_edits_detail::op("note.setVariation",
+                                                               {{"clip", of.id}, {"notes", std::move(entries)}},
+                                                               "Change Chance"));
+        };
+        addChance(*clip, values);
+        for (const auto &layer : panel.others()) {
+            const auto found = otherValues.find(layer.details.id);
+            if (found != otherValues.end())
+                addChance(layer.details, found->second);
+            if (const auto *selection = selectionFor(layer.details.id); selection != nullptr && !selection->empty())
+                multi.otherSelect.emplace_back(layer.details.id, selection->ids());
+        }
+        commit(std::move(multi));
+    } else if (kind == Drag::Deviation) {
+        otherShapePreview_.clear();
+        applyVariation(std::exchange(shapePreview_, {}), false);
+    } else if (kind == Drag::Velocity || kind == Drag::LaneDraw) {
         const auto values = std::exchange(shapePreview_, {});
-        const auto keep = selected();
-        if (commit(drawVelocities(*clip, values)))
-            select(keep);
+        const auto otherValues = std::exchange(otherShapePreview_, {});
+        const char *label = kind == Drag::Velocity ? "Change Velocity" : "Draw Velocities";
+        MultiEdit multi;
+        multi.edit = drawVelocities(*clip, values, label);
+        multi.edit.select = selected();
+        for (const auto &layer : panel.others()) {
+            if (const auto found = otherValues.find(layer.details.id);
+                found != otherValues.end() && !found->second.empty() && multi.edit.refusal.empty()) {
+                auto part = drawVelocities(layer.details, found->second, label);
+                if (!part.refusal.empty()) {
+                    multi.edit.ops.clear();
+                    multi.edit.refusal = std::move(part.refusal);
+                    break;
+                }
+                for (auto &o : part.ops)
+                    multi.edit.ops.push_back(std::move(o));
+            }
+            if (const auto *selection = selectionFor(layer.details.id); selection != nullptr && !selection->empty())
+                multi.otherSelect.emplace_back(layer.details.id, selection->ids());
+        }
+        commit(std::move(multi));
     } else if (kind == Drag::Shape) {
         const auto values = std::exchange(shapePreview_, {});
         commit(drawVelocities(*clip, values));
@@ -3109,19 +3258,45 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     } else if (kind == Drag::LaneSize) {
         panel.keepSettings();
     } else if (kind == Drag::Stretch) {
-        const auto window = ClipWindow::of(*clip);
-        const auto timed = timeSelection().has_value() && selected_.empty();
+        const auto timed = timeSelection().has_value() && !anySelected();
         const auto part = stretchPart_;
-        auto stretched = remapNotes(*clip, stretchNotes_.ids(), [&](std::int64_t source) { return window.toSource(stretchMap(window.toArrangement(source))); });
+        const auto ownIds = stretchNotes_.ids();
+        const auto otherStretch = std::exchange(stretchOtherNotes_, {});
         stretchNotes_.clear();
         const auto a = part == StretchPart::Start ? stretchNow_ : stretchA_, b = part == StretchPart::End ? stretchNow_ : stretchB_;
+        MultiEdit multi;
+        if (!ownIds.empty()) {
+            const auto window = ClipWindow::of(*clip);
+            multi.edit = remapNotes(*clip, ownIds, [&](std::int64_t source) {
+                return window.toSource(stretchMap(window.toArrangement(source)));
+            });
+        }
+        if (!timed) {
+            multi.edit.select = selected();
+            for (const auto &layer : panel.others()) {
+                if (const auto found = otherStretch.find(layer.details.id);
+                    found != otherStretch.end() && !found->second.empty() && multi.edit.refusal.empty()) {
+                    const auto window = ClipWindow::of(layer.details);
+                    auto partEdit = remapNotes(layer.details, found->second.ids(), [&](std::int64_t source) {
+                        return window.toSource(stretchMap(window.toArrangement(source)));
+                    });
+                    if (!partEdit.refusal.empty()) {
+                        multi.edit.ops.clear();
+                        multi.edit.refusal = std::move(partEdit.refusal);
+                        break;
+                    }
+                    for (auto &o : partEdit.ops)
+                        multi.edit.ops.push_back(std::move(o));
+                    multi.otherSelect.emplace_back(layer.details.id, std::move(partEdit.select));
+                }
+            }
+        } else {
+            multi.edit.select.clear();
+        }
         stretchPart_ = StretchPart::None;
-        const auto keep = selected();
-        if (commit(std::move(stretched))) {
-            // The selection it began from stays: the notes, or the time, now as long as the pair.
-            select(keep);
-            if (timed)
-                selectTime(std::min(a, b), std::max(a, b));
+        if (commit(std::move(multi)) && timed) {
+            otherSelected_.clear();
+            selectTime(std::min(a, b), std::max(a, b));
         }
     } else if (kind == Drag::Ruler) {
         const auto part = std::exchange(rulerDrag_, RulerPart::None);
@@ -3192,7 +3367,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
     const auto mods = k.getModifiers();
     if ((code == 'G' || code == 'g') && mods.isCommandDown() && !mods.isAltDown() && clip->variationsAvailable)
         return groupNotes(mods.isShiftDown() ? kUngroupNotes : lastPlayOne_ ? kPlayOne : kPlayAll);
-    if (chanceFocus_ && !selected_.empty() && !mods.isCommandDown() && !mods.isAltDown() &&
+    if (chanceFocus_ && anySelected() && !mods.isCommandDown() && !mods.isAltDown() &&
         (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
         typedVelocity_.clear();
         changeChance((code == juce::KeyPress::upKey ? 1 : -1) * (mods.isShiftDown() ? 1 : 10), true);
@@ -3206,7 +3381,7 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         const int digit = code >= '0' && code <= '9'                                              ? code - '0'
                           : code >= juce::KeyPress::numberPad0 && code <= juce::KeyPress::numberPad9 ? code - juce::KeyPress::numberPad0
                                                                                                      : -1;
-        if (digit >= 0 && !mods.isAnyModifierKeyDown() && !selected_.empty() && (chanceFocus_ || digit != 0 || typedVelocity_.isNotEmpty())) {
+        if (digit >= 0 && !mods.isAnyModifierKeyDown() && anySelected() && (chanceFocus_ || digit != 0 || typedVelocity_.isNotEmpty())) {
             if (typedVelocity_.length() < 3)
                 typedVelocity_ << digit;
             repaint();
@@ -3217,10 +3392,14 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
             repaint();
             if (code == juce::KeyPress::returnKey) {
                 if (chanceFocus_) { changeChance(typed.getIntValue(),false); return true; }
-                std::vector<std::pair<std::uint64_t, int>> values;
-                for (const auto id : selected())
-                    values.emplace_back(id, typed.getIntValue());
-                commit(drawVelocities(*clip, values, "Set Velocity"));
+                const int level = typed.getIntValue();
+                applyAcross([level](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                    std::vector<std::pair<std::uint64_t, int>> values;
+                    values.reserve(ids.size());
+                    for (const auto id : ids)
+                        values.emplace_back(id, level);
+                    return drawVelocities(of, values, "Set Velocity");
+                });
                 return true;
             }
             if (code == juce::KeyPress::backspaceKey) {

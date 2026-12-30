@@ -27187,6 +27187,133 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         ed.select({});
     }
 
+    // Single-clip Paste, Stretch, Velocity lane Draw Mode, Velocity drag and Chance drag respect multi-clip selections.
+    {
+        const auto command = juce::ModifierKeys::commandModifier;
+        const auto foreignBox = *ed.boxOf(theirs(), panel.others()[0].details);
+        const juce::Point<float> onForeign(static_cast<float>(static_cast<int>(foreignBox.x + foreignBox.width / 2)),
+                                           static_cast<float>(foreignBox.y + foreignBox.height / 2));
+        // 1. Single-clip Paste clears any stale foreign-clip selection so a later Delete leaves the foreign clip alone.
+        ed.select({1});
+        check(ed.keyPressed(juce::KeyPress('c', command, 0)), "copy a single note from clip 11");
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        check(ed.selected().empty() && ed.selectedIn(12) == std::vector<std::uint64_t>{1},
+              "clip 12's note selected before single-clip Paste");
+        ed.selectTime(beat, beat);
+        check(ed.keyPressed(juce::KeyPress('v', command, 0)) && panel.details()->notes.size() == 2 &&
+                  ed.selectedIn(12).empty(),
+              "single-clip Paste clears foreign-clip selection");
+        check(ed.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && panel.details()->notes.size() == 1 &&
+                  panel.others()[0].details.notes.size() == 1,
+              "Delete after single-clip Paste removes only the pasted note and leaves clip 12 untouched");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo delete and paste");
+        root.frame();
+
+        // 2. Stretch ignores clip 11's time selection when only clip 12 is selected, and stretches both clips on Ctrl+A.
+        ed.select({});
+        ed.selectTime(0, 2 * bar);
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        check(ed.selected().empty() && ed.selectedIn(12).size() == 1 && !ed.stretchSpan().has_value(),
+              "Stretch does not expose clip 11's time-range marker while only clip 12's note is selected");
+        ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        check(ed.keyPressed(all), "select both clips' notes for multi-clip Stretch");
+        const auto span = ed.stretchSpan();
+        const auto mineDur0 = mine().durationTicks, theirStart0 = theirs().startTicks;
+        check(span.has_value() && span->first == 0 && span->second == bar + beat,
+              "Stretch spans both clips when notes are selected across them");
+        if (span) {
+            const auto strip = ed.stretchArea();
+            const juce::Point<float> endHandle(static_cast<float>(strip.getX() + static_cast<int>(ed.time.x(span->second))),
+                                               static_cast<float>(strip.getCentreY()));
+            const juce::Point<float> stretchedTo(static_cast<float>(strip.getX() + static_cast<int>(ed.time.x(2 * bar + 2 * beat))),
+                                                 endHandle.y);
+            ed.mouseDown(pressAt(ed, endHandle));
+            ed.mouseDrag(dragAt(ed, endHandle, stretchedTo));
+            ed.mouseUp(pressAt(ed, stretchedTo));
+            check(mine().durationTicks > mineDur0 && theirs().startTicks > theirStart0 && submitter.nextUndo()->opCount >= 2,
+                  "dragging the Stretch End marker stretches selected notes in both clips in one undo step");
+            check(root.command(AppCommands::Undo), "undo multi-clip Stretch");
+            root.frame();
+        }
+
+        // 3. Velocity lane Draw Mode with only clip 12 selected leaves clip 11 untouched; Velocity and Chance drags update both clips.
+        const auto vLane = ed.velocityArea().withTrimmedTop(1);
+        const int mineVel0 = mine().velocity, theirVel0 = theirs().velocity;
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        const auto beforeDraw = History(*store).head();
+        ed.setDrawMode(true);
+        const juce::Point<float> drawStart(static_cast<float>(vLane.getX() + static_cast<int>(ed.time.x(0))),
+                                           static_cast<float>(vLane.getBottom() - 6));
+        const juce::Point<float> drawEnd(drawStart.x + 12.f, drawStart.y);
+        ed.mouseDown(pressAt(ed, drawStart));
+        ed.mouseDrag(dragAt(ed, drawStart, drawEnd));
+        ed.mouseUp(pressAt(ed, drawEnd));
+        ed.setDrawMode(false);
+        check(mine().velocity == mineVel0 && History(*store).head() == beforeDraw,
+              "Velocity lane Draw Mode leaves unselected clip 11 untouched while only clip 12 is selected");
+        if (History(*store).head() != beforeDraw) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        const auto typedLevel = [&](int digit) {
+            return ed.keyPressed(juce::KeyPress(digit)) && ed.keyPressed(juce::KeyPress(digit)) &&
+                   ed.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        };
+        check(typedLevel('6') && theirs().velocity == 66 && mine().velocity == mineVel0 &&
+                  ed.selectedIn(12).size() == 1, "typed Velocity affects only the selected secondary note");
+        if (History(*store).head() != beforeDraw) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        check(ed.keyPressed(all), "select both clips for multi-clip Velocity drag");
+        const juce::Point<float> vMarker(static_cast<float>(vLane.getX() + static_cast<int>(ed.time.x(0))),
+                                         static_cast<float>(static_cast<int>(velocityY(mineVel0, vLane.getY() + 5, vLane.getHeight() - 10))));
+        const juce::Point<float> vDown(vMarker.x, static_cast<float>(vLane.getBottom() - 6));
+        ed.mouseDown(pressAt(ed, vMarker));
+        ed.mouseDrag(dragAt(ed, vMarker, vDown));
+        ed.mouseUp(pressAt(ed, vDown));
+        check(mine().velocity < mineVel0 && theirs().velocity < theirVel0 && submitter.nextUndo()->opCount == 2,
+              "dragging a Velocity lane marker with both clips selected updates both clips in one undo step");
+        check(root.command(AppCommands::Undo), "undo multi-clip Velocity drag");
+        root.frame();
+
+        ed.showNoteLanes(true, true);
+        root.frame();
+        const auto cLane = ed.chanceArea().withTrimmedTop(1);
+        const int mineProb0 = mine().probability, theirProb0 = theirs().probability;
+        check(!cLane.isEmpty() && ed.keyPressed(all), "show Chance lane and select both clips");
+        if (!cLane.isEmpty()) {
+            const juce::Point<float> cMarker(static_cast<float>(cLane.getX() + static_cast<int>(ed.time.x(0))),
+                                             static_cast<float>(cLane.getY() + 5));
+            const juce::Point<float> cDown(cMarker.x, static_cast<float>(cLane.getBottom() - 6));
+            ed.mouseDown(pressAt(ed, cMarker));
+            ed.mouseDrag(dragAt(ed, cMarker, cDown));
+            ed.mouseUp(pressAt(ed, cDown));
+            check(mine().probability < mineProb0 && theirs().probability < theirProb0 && submitter.nextUndo()->opCount == 2,
+                  "dragging a Chance lane marker with both clips selected updates both clips in one undo step");
+            check(root.command(AppCommands::Undo), "undo multi-clip Chance drag");
+            root.frame();
+            const auto beforeChance = History(*store).head();
+            check(ed.keyPressed(all) && typedLevel('5') && mine().probability == 5500 && theirs().probability == 5500,
+                  "typed Chance reaches selected notes in both clips");
+            check(ed.keyPressed(juce::KeyPress(juce::KeyPress::downKey)) && mine().probability == 4500 &&
+                      theirs().probability == 4500, "Chance Down steps both clips together");
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                      History(*store).head() == beforeChance, "two Undos take back the Chance key edits");
+            root.frame();
+        }
+        ed.showNoteLanes(true, false);
+        ed.select({});
+    }
+
     // The title bar's context menu (manual 8.1.1, 10.8): Rename and the colour, for every shown clip.
     {
         const auto edited = [&]() -> const engine::ClipDetails & { return *panel.details(); };

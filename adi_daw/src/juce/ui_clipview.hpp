@@ -378,6 +378,8 @@ class NoteEditor final : public juce::Component {
     StretchPart stretchPart_ = StretchPart::None;
     std::int64_t stretchA_ = 0, stretchB_ = 0, stretchP_ = 0, stretchNow_ = 0;
     Selection stretchNotes_;
+    std::map<std::int64_t, Selection> stretchOtherNotes_;
+    std::size_t selectedNoteCount() const noexcept;
     std::vector<std::uint64_t> stretchTargets() const;
     std::int64_t stretchMap(std::int64_t songTick) const noexcept;
     // A drag on the time ruler or the piano: where the pointer last was, and the zoom's count.
@@ -464,6 +466,7 @@ class NoteEditor final : public juce::Component {
     bool trimMode_ = false;
     std::vector<std::pair<std::uint64_t, std::int64_t>> trimPreview_;
     std::vector<std::pair<std::uint64_t, int>> shapePreview_;
+    std::map<std::int64_t, std::vector<std::pair<std::uint64_t, int>>> otherShapePreview_;
     juce::Point<int> from_, to_;
     // The press is anchored to the content while the edge under the pointer scrolls.
     double dragLeft_ = 0, dragScale_ = 1;
