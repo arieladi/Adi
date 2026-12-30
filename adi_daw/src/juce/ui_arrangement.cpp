@@ -12278,6 +12278,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         repaint();
         return true;
     }
+    if (takeKey == juce::KeyPress::escapeKey && view.scrub.cancelDrag())
+        return true;
     // The chooser beside the pointer (sheet fades-1, 2): with the button held, its number key picks a relation.
     if (fadeDrag_ && !fadeDragCancelled_ && !fadeDrag_->curve && fadeDragAudioClips_ >= 2 &&
         !takeMods.isCommandDown() && !takeMods.isAltDown() && !takeMods.isCtrlDown() && takeKey >= '1' &&
@@ -12434,8 +12436,6 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         repaint();
         return true;
     }
-    if (k == juce::KeyPress::escapeKey && view.scrub.cancelDrag())
-        return true;
     if (k == juce::KeyPress::escapeKey && view.headers.focusSelected()) {
         chosenPoint_.reset();
         selectedFade_.reset();
