@@ -1720,7 +1720,7 @@ add_test(NAME adi_textproj_store_tests COMMAND adi_textproj_store_tests)
 # The proposal and measurement limits are recorded in collab/linux.md.
 option(ADI_BUILD_BENCHMARKS "Build headless diagnostic benchmarks" OFF)
 if(ADI_BUILD_BENCHMARKS)
-    add_executable(adi_block_benchmark tools/benchmark_blocks.cpp)
+    add_executable(adi_block_benchmark tools/benchmark_blocks.cpp tools/benchmark_playback.cpp)
     target_link_libraries(adi_block_benchmark PRIVATE adi_core adi_settings adi_warnings)
     add_executable(adi_edit_placement_measure tools/measure_edit_placement.cpp)
     target_link_libraries(adi_edit_placement_measure PRIVATE adi_core adi_warnings Threads::Threads)

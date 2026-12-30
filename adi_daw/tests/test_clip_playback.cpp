@@ -39,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -743,7 +744,57 @@ void steadyToneJoin() {
           f.store->db().execAndGet("SELECT fade_out_curve FROM clips WHERE id=1").getInt() == 3,
           "a one-sided drag stops at the last source sample and respects Equal Power");
 }
+// A mono file's ordinary channel mapping must equal an explicit left-only
+// selection. The latter uses the general sample loop, including for overlaps.
+void monoChannelMapping() {
+    const auto play = [](Precision width, bool overlap, bool leftOnly) {
+        Fixture song(48000, 1);
+        song.add(1, 0, 20000, 13);
+        if (overlap) song.add(2, 0, 20000, 37);
+        song.store->db().exec("UPDATE clips SET gain_db=-3.7 WHERE id=1");
+        if (leftOnly) song.store->db().exec("UPDATE audio_clips SET channel_mode=1");
+        constexpr int frames = 257;
+        song.session.graph().setFadeFrames(0);
+        if (!song.session.load(*song.store, {}, SessionSpec{2, 48000, frames, width}))
+            throw std::runtime_error(song.session.error());
+        song.session.transport().play();
+        std::vector<double> result;
+        std::array<float, frames * 2> narrow{};
+        std::array<double, frames * 2> wide{};
+        float* out[]{narrow.data(), narrow.data() + frames};
+        double* out64[]{wide.data(), wide.data() + frames};
+        AudioIo io;
+        io.frames = frames;
+        io.numOut = 2;
+        if (width == Precision::Float64) io.out64 = out64;
+        else io.out = out;
+        // Cross the first reader page, then take the contiguous path again.
+        for (int n = 0; n < 34; ++n) {
+            if (!song.session.clips()->prime()) throw std::runtime_error("prime mono clip");
+            {
+                const audio::CallbackScope callback;
+                song.session.process(io);
+            }
+            if (width == Precision::Float32) std::copy(narrow.begin(), narrow.end(), wide.begin());
+            check(std::equal(wide.begin(), wide.begin() + frames, wide.begin() + frames),
+                  "mono is identical on both output channels");
+            result.insert(result.end(), wide.begin(), wide.end());
+        }
+        return result;
+    };
+    for (const auto width : {Precision::Float32, Precision::Float64}) {
+        for (const bool overlap : {false, true}) {
+            const auto normal = play(width, overlap, false);
+            const auto left = play(width, overlap, true);
+            check(normal.front() != 0 && normal.size() == left.size() &&
+                  std::memcmp(normal.data(), left.data(), left.size() * sizeof(double)) == 0,
+                  "mono page output equals the general loop byte for byte");
+        }
+    }
+}
+
 void properties() {
+    monoChannelMapping();
     Fixture f;f.add(1,0,500,10,1000);f.add(2,0,500,10,1000);f.add(3,0,500,10,1000);
     f.store->db().exec("UPDATE clips SET gain_db=-6.020599913279624 WHERE id=1; UPDATE clips SET muted=1 WHERE id=3; UPDATE audio_clips SET channel_mode=2 WHERE clip_id=2");
     f.load(512);auto o=f.render(512);
