@@ -193,15 +193,9 @@ struct ProjectDocument::MidiRecording {
         return next - seconds < seconds - tempo->ticksToSeconds(tick) ? tick + 1 : tick;
     }
 
-    bool monitorsAt(const Track &track, std::int64_t sample) const noexcept {
-        if (!track.monitor)
-            return false;
-        if (overdub)
-            return true;
-        const auto &ranges = track.monitor->blockedRanges;
-        const auto range = std::upper_bound(ranges.begin(), ranges.end(), sample,
-            [](std::int64_t at, const engine::MidiMonitorRange &span) { return at < span.end; });
-        return range == ranges.end() || sample < range->start;
+    bool monitorsAt(const Track &track) const noexcept {
+        // SC-245: armed Monitor Auto hears live input over existing clips during both overdub and replace.
+        return track.monitor.has_value();
     }
 
     // A key held across the loop end stays with the pass that recorded its onset and keeps its whole length.
@@ -318,6 +312,8 @@ struct ProjectDocument::MidiRecording {
             const auto end = loop && lastSample == loop->endSample ? loopEndTick
                 : punchWindow.out && lastSample == punchWindow.out->sample ? punchWindow.out->tick
                 : tickAt(lastSample);
+            if (!started && loop && start >= loopEndTick)
+                loop.reset();
             if (!started || wrapped)
                 capturedStart = start;
             capturedEnd = std::max(capturedStart + 1, end);
@@ -354,7 +350,7 @@ struct ProjectDocument::MidiRecording {
             const auto held = track.held.find(event.noteId);
             // Latch the onset's clock for its release and expression, even if the note spans a clip edge.
             const bool monitored = control || event.type == engine::EventType::NoteOn
-                ? monitorsAt(track, packet.timelineSample)
+                ? monitorsAt(track)
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
             const auto sample = monitored ? packet.timelineSample - track.monitor->instrumentArrival : playedSample;
@@ -491,6 +487,7 @@ struct ProjectDocument::MidiRecording {
                 }
                 break;
             case Kind::Wrap:
+                midi->closeHeldNotes();
                 for (std::size_t i = 0; i < midi->tracks.size(); ++i) {
                     auto &track = midi->tracks[i];
                     midi->quantizePass(track, midi->preview[i].start);
@@ -1126,12 +1123,12 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
 void ProjectDocument::AutomationPass::append(std::int64_t sample,double nextValue) {
     AutomationPoint point{};point.time=sample;point.value=nextValue;
     point.curve=static_cast<std::uint8_t>(stepped ? engine::CurveShape::Hold : engine::CurveShape::Linear);
-    auto &span=spans.back();
+    auto &span=spans.back().points;
     if(!span.empty() && span.back().time==sample)span.back()=point;
     else span.push_back(point);
 }
 void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
-    auto &span=spans.back();
+    auto &span=spans.back().points;
     if(span.empty() || sample<=span.back().time)return;
     if(span.size()>=2 && span[span.size()-2].value==held && span.back().value==held)
         span.back().time=sample;
@@ -1140,12 +1137,22 @@ void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
 }
 void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock,bool fromTick) {
     if(spans.empty() || !last.playing)return;
-    const double held=spans.back().back().value;
-    if(clock.revision!=last.revision || !clock.playing) {
+    const double held=spans.back().points.back().value;
+    if(clock.revision!=last.revision || clock.sampleRate!=last.sampleRate || !clock.playing) {
         append(last.sample,held);
         if(clock.playing) {
-            spans.emplace_back();
-            append(clock.sample,held);
+            spans.push_back({clock.sampleRate,{}});
+            // A rate change relocates the transport and clears its streamed
+            // frame count. If it continued at the same song time, cover the
+            // first block too, even when the owner observed it after render.
+            auto first=clock.sample;
+            if(clock.sampleRate!=last.sampleRate && last.sampleRate>0 && clock.sampleRate>0 &&
+               clock.sample>=clock.streamedFrames) {
+                const auto start=clock.sample-clock.streamedFrames;
+                const auto scaled=static_cast<long double>(last.sample)/last.sampleRate*clock.sampleRate;
+                if(std::abs(scaled-static_cast<long double>(start))<=0.5L)first=start;
+            }
+            append(first,held);
         }
         movedSinceTick=false;
     } else if(clock.loopEnd>clock.loopBegin &&
@@ -1153,11 +1160,11 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
         append(clock.loopEnd,held);
         const auto remaining=clock.streamedFrames-last.streamedFrames-(clock.loopEnd-last.sample);
         if(remaining>=clock.loopEnd-clock.loopBegin) {
-            spans.emplace_back();
+            spans.push_back({clock.sampleRate,{}});
             append(clock.loopBegin,held);
             append(clock.loopEnd,held);
         }
-        spans.emplace_back();
+        spans.push_back({clock.sampleRate,{}});
         append(clock.loopBegin,held);
         movedSinceTick=false;
     } else if(fromTick && clock.sample>last.sample) {
@@ -1170,8 +1177,8 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
 void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double nextValue) {
     advance(clock,false);
     if(!clock.playing)return;
-    if(spans.empty() || !last.playing)spans.emplace_back();
-    auto &span=spans.back();
+    if(spans.empty() || !last.playing)spans.push_back({clock.sampleRate,{}});
+    auto &span=spans.back().points;
     const bool changed=span.empty() || span.back().value!=nextValue;
     if(!stepped && span.size()>=2 && span[span.size()-2].value==span.back().value &&
        span.back().time==clock.sample && span.back().value!=nextValue) {
@@ -1188,8 +1195,8 @@ void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &
 void ProjectDocument::AutomationPass::close(const engine::Session::DriverClock &clock) {
     advance(clock,false);
     if(!spans.empty() && last.playing) {
-        if(!stepped)hold(last.sample,spans.back().back().value);
-        else append(last.sample,spans.back().back().value);
+        if(!stepped)hold(last.sample,spans.back().points.back().value);
+        else append(last.sample,spans.back().points.back().value);
     }
 }
 
@@ -5913,7 +5920,7 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                 !filter_scale::expanded(store_->db(), laneId, &rows)) {
                 // Decide once for the whole take, including earlier loop passes.
                 const bool dual = std::ranges::any_of(pass.spans, [](const auto& span) {
-                    return std::ranges::any_of(span, [](const auto& point) { return point.value >= .95; });
+                    return std::ranges::any_of(span.points, [](const auto& point) { return point.value >= .95; });
                 });
                 if (dual || (!previous && pass.target.defaultValue >= .95)) {
                     if (previous) filter_scale::promote(store_->db(), rows, laneId, ids.next("extensions"));
@@ -5924,21 +5931,22 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                         rows.set("automation_lanes", laneId, *lane);
                     }
                     for (auto& span : pass.spans)
-                        for (auto& point : span) point.value = filter_scale::previous(point.value);
+                        for (auto& point : span.points) point.value = filter_scale::previous(point.value);
                 }
             }
             const int base=lane->at("time_base");
-            auto native=[&](std::int64_t sample) {
-                const auto nanos=edit::nanosFromSeconds(static_cast<double>(sample)/engineRate_);
-                return base==0?time.ticks(nanos):nanos;
-            };
             for(auto &span:pass.spans) {
-                if(span.empty())continue;
+                if(span.points.empty())continue;
+                const double rate = span.sampleRate > 0 ? span.sampleRate : engineRate_;
+                auto native=[&](std::int64_t sample) {
+                    const auto nanos=edit::nanosFromSeconds(static_cast<double>(sample)/rate);
+                    return base==0?time.ticks(nanos):nanos;
+                };
                 std::vector<automation::NativeSpliceKnot> replacement;
-                const auto first=native(span.front().time);
-                const auto last=native(std::max(span.back().time,edit::addTime(span.front().time,1)));
+                const auto first=native(span.points.front().time);
+                const auto last=native(std::max(span.points.back().time,edit::addTime(span.points.front().time,1)));
                 if(first>=last)continue;
-                for(auto point:span) {
+                for(auto point:span.points) {
                     point.time=native(point.time);
                     if(!replacement.empty() && replacement.back().point.time==point.time)replacement.back().point=point;
                     else replacement.push_back({point,{}});
@@ -5946,7 +5954,7 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                 if(replacement.back().point.time<last) {
                     auto end=replacement.back();end.point.time=last;replacement.push_back(end);
                 }
-                automation::stageEnvelopeSplice(*store_,rows,ids,time,laneId,first,last,replacement,engineRate_);
+                automation::stageEnvelopeSplice(*store_,rows,ids,time,laneId,first,last,replacement,rate);
             }
         }
         auto changes=rows.changes();
@@ -6336,7 +6344,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             error_ = "Arm a track to record into it.";
             return false;
         }
-        if (deviceStopped_.load(std::memory_order_acquire)) {
+        if (deviceStopped_.load(std::memory_order_acquire) || !session_.live()) {
             error_ = "Recording needs an active audio device.";
             return false;
         }
@@ -6366,12 +6374,17 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         error_ = "The audio device has no inputs to record from. Choose an input device in the Settings' Audio page.";
         return false;
     }
-    if (deviceStopped_.load(std::memory_order_acquire)) {
+    if (deviceStopped_.load(std::memory_order_acquire) || !session_.live()) {
         error_ = "Recording needs an active audio device.";
         return false;
     }
     engine::AudioRecordingSpec spec;
-    const auto playingSample = playing ? std::optional{mailbox_.position()} : std::nullopt;
+    // Scrub and Continue prepare the writer before the driver gets Play.
+    // While stopped use the actual target, independent of the song start override.
+    std::optional<std::int64_t> playingSample;
+    if (playing)
+        playingSample = mailbox_.desiredPlaying() || !current->tempo ? mailbox_.position()
+            : TransportMailbox::locateSample(*current->tempo, insertTick, engineRate_);
     if (current->transport.loopEnabled && !session_.recordingStartsAfterLoop(insertTick, playingSample) &&
         !session_.configureArrangementLoopRecording(spec, error_))
         return false;
@@ -6424,6 +6437,7 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     // A loop pass is corrected too: it reads the shared file the round trip later (loopPassPlacement).
     // Delay compensation sends Main out the song's delay late (a slow device anywhere), and the player
     // plays to what they hear: the input arrives that much later too (SC-694).
+    const auto *realized = session_.graph().current();
     const auto *graph = session_.graph().currentGraph();
     const std::int64_t songDelay = (graph && graph->delayCompensation()) ? graph->latencySamples() : 0;
     spec.placementOffsetSamples = deviceLatencySamples + songDelay;
@@ -6435,7 +6449,10 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
     spec.ringFrames = std::max<std::uint32_t>(spec.sampleRate * 2, spec.maxFrames * 8);
     for (const auto id : armed.audio) {
         if (const auto* input = stagedAudioInput(id)) {
-            spec.targets.push_back({id, {0, 1}, 0, engine::RecordingSource::TrackTap, *input});
+            const auto tap = realized ? realized->recordingTapFor(id, *input) : engine::kInvalidNode;
+            const std::int64_t tapDelay = (graph && graph->delayCompensation() && tap != engine::kInvalidNode)
+                ? graph->outputLatencyOf(tap).value_or(std::int64_t{0}) : 0;
+            spec.targets.push_back({id, {0, 1}, tapDelay, engine::RecordingSource::TrackTap, *input});
             continue;
         }
         const auto *track = current->findTrack(id);
@@ -6650,7 +6667,12 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
         audioTake_ = session_.recording().poll(deviceStopped);
     const bool midiDone = !midiRecording_ || midiRecording_->finished();
     const bool audioDone = !recordingAudio_ || audioTake_.has_value();
-    if ((midiRecording_ && midiDone) || (recordingAudio_ && audioDone))
+    // MIDI completes at Punch Out. Delayed input may still belong to the
+    // punch, so let an active audio take collect its own compensated tail.
+    const bool collectingTail = !deviceStopped && recordingAudio_ && !audioDone && midiRecording_ &&
+        midiRecording_->state == engine::MidiCaptureState::Complete && midiRecording_->punchWindow.out &&
+        session_.recording().acceptedFrames() > 0;
+    if ((midiRecording_ && midiDone && !collectingTail) || (recordingAudio_ && audioDone))
         stopRecording();
     if (midiDone && audioDone) {
         captureReady_.store(false, std::memory_order_release);

@@ -138,12 +138,13 @@ void liveInputMonitoring() {
             return renderBlock(haveRight);
         };
         auto& recorder = f.session.recording();
-        auto startCapture = [&] {
+        auto startCapture = [&](std::int64_t offset = 0) {
             AudioRecordingSpec spec;
             spec.workFolder = f.dir.path();
             spec.sampleRate = 48000;
             spec.maxFrames = 64;
             spec.ringFrames = 4096;
+            spec.placementOffsetSamples = offset;
             spec.targets = {{1, {2, 0}}};
             std::string error;
             if (!f.session.startRecording(spec, error))
@@ -162,6 +163,16 @@ void liveInputMonitoring() {
             if (!closed)
                 throw std::runtime_error("recording writer did not finish, queued frames " +
                                          std::to_string(recorder.queuedFrames()));
+        };
+        // SC-738: record the delayed input after Punch Out while monitoring
+        // switches back at sample 39, exactly as it does with zero latency.
+        const auto checkTail = [&](const auto& reference, const char* message) {
+            startCapture(16);
+            check(render(true) == reference && f.session.transport().position() == 64, message);
+            (void)renderBlock();
+            (void)recorder.poll();
+            (void)renderBlock();
+            checkCapture(41, 23); // whole final driver slice, [23,64)
         };
         const auto unarmed = render(false);
         check(std::all_of(unarmed.begin(),unarmed.end(),[](double sample){return sample==0;}),
@@ -219,6 +230,7 @@ void liveInputMonitoring() {
         (void)recorder.poll(); // publish the automatic punch-out stop
         (void)renderBlock(); // the next callback acknowledges it
         checkCapture(16, 23);
+        checkTail(punched, "SC-738: Auto restores the old clip at Punch Out during compensated capture");
         change("transport.setPunch", {{"in",false},{"out",false}});
 
         f.session.transport().loop(5,41,true);
@@ -274,6 +286,7 @@ void liveInputMonitoring() {
         (void)recorder.poll();
         (void)renderBlock();
         checkCapture(16, 23);
+        checkTail(punchedOff, "SC-738: Off restores the old clip at Punch Out during compensated capture");
         change("transport.setPunch", {{"in",false},{"out",false}});
         check(f.session.setAudioMonitorInputs({}), "disconnect all runtime inputs");
     }

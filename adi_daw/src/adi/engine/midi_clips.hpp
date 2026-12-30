@@ -58,6 +58,8 @@ public:
     ~MidiClips();
     /// Owner-side wiring on an unpublished source generation.
     void attachLaunchPlayback(std::shared_ptr<const LaunchAudioRuntime>);
+    /// SC-245: silence arrangement MIDI on this track while it appears in `recordingTracks`.
+    void muteWhileRecording(std::int64_t track, const std::span<const std::int64_t>& recordingTracks) noexcept;
     std::vector<Node*> sourcesFor(std::int64_t track);
     // Owned by this generation. Includes empty clips and uses the same sample
     // boundaries as the note scheduler. Overlapping or touching spans merge.

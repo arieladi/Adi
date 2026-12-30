@@ -191,6 +191,129 @@ void unusableFormatSaid(const std::filesystem::path &dir) {
     document->release();
 }
 
+void unsupportedFormatWhileRecordingLandsTake(const std::filesystem::path &dir, bool releaseFirst) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / (releaseFirst ? "format-restart.adi" : "format-change.adi"), true, {}, error);
+    check(doc != nullptr, "SC-737: open a project for unsupported format switch while recording");
+    if (!doc)
+        return;
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    const bool armed = edit("track.setArm", {{"id", 4}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) && doc->synchronise();
+    check(armed, "SC-737: arm audio track");
+    if (!armed)
+        return;
+    constexpr int frames = 256, blocks = 4, bigFrames = 8192;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(0, 1, false);
+    check(started && doc->recording(), "SC-737: start recording at 48 kHz / 256 frames");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> in{}, outL{}, outR{};
+    in.fill(0.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    for (int block = 0; block < blocks; ++block) {
+        io.streamTimeSamples = static_cast<std::int64_t>(block) * frames;
+        doc->process(io);
+    }
+    // Both driver restart and in-place format changes stop the recorder.
+    // Oversized callbacks still arrive while the old graph cannot render.
+    if (releaseFirst)
+        doc->release();
+    doc->prepare(48000, bigFrames);
+    std::vector<float> bigL(static_cast<std::size_t>(bigFrames), 0.f);
+    std::vector<float> bigR(static_cast<std::size_t>(bigFrames), 0.f);
+    float *bigOutputs[]{bigL.data(), bigR.data()};
+    engine::AudioIo bigIo;
+    bigIo.out = bigOutputs;
+    bigIo.numOut = 2;
+    bigIo.frames = bigFrames;
+    std::optional<ui::ProjectDocument::TakeLanded> landed;
+    const auto deadline = Clock::now() + 5s;
+    for (std::int64_t step = 0; !landed && Clock::now() < deadline; ++step) {
+        bigIo.streamTimeSamples = static_cast<std::int64_t>(blocks) * frames + step * bigFrames;
+        doc->process(bigIo);
+        doc->tick(step + 1);
+        landed = doc->takeLanded();
+        if (!landed)
+            std::this_thread::sleep_for(1ms);
+    }
+    check(landed && landed->ok && landed->clips.size() == 1 && !doc->recording() && !doc->landingTake(),
+          "SC-737: switching to an unsupported buffer size still lands the recorded take without hanging");
+    if (landed && landed->ok && landed->clips.size() == 1) {
+        SQLite::Statement clip(doc->store().db(),
+                               "SELECT a.src_len_frames FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                               "WHERE c.id=?");
+        clip.bind(1, landed->clips.front());
+        check(clip.executeStep() && clip.getColumn(0).getInt64() == static_cast<std::int64_t>(blocks) * frames,
+              "SC-737: landed clip preserves all frames captured before the unsupported format switch");
+        check(doc->ops().undo().ok, "SC-737: Undo is unlocked after the take lands");
+        doc->release();
+        doc->prepare(48000, frames);
+        check(doc->synchronise() && doc->startRecording(0, 1, false),
+              "SC-737: recording is available again with a usable format");
+        doc->stopRecording();
+    }
+    doc->release();
+}
+
+void unsupportedFormatRefusesRecording(const std::filesystem::path &dir) {
+    const auto run = [&](const char *file, bool midi, bool restart, int rate, int frames) {
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / file, true, {}, error);
+        check(doc != nullptr, "SC-737: open a fresh format refusal fixture");
+        if (!doc) return;
+        if (midi) {
+            OpRequest arm;
+            arm.opType = "track.setArm";
+            arm.payload = {{"id", 2}, {"armed", true}};
+            check(doc->ops().submit(arm).ok && doc->synchronise(), "SC-737: arm a MIDI track before changing format");
+        }
+        doc->prepare(48000, 256);
+        if (restart) doc->release();
+        doc->prepare(rate, frames);
+        const bool started = doc->startRecording(0, 0, false);
+        check(!started && !doc->recording() && !doc->landingTake(), file);
+        if (started) {
+            doc->stopRecording();
+            doc->release();
+            (void)doc->settleRecording();
+            return;
+        }
+        if (midi) {
+            const std::array<std::int64_t, 1> tracks{2};
+            check(!doc->session().startMidiInputCapture(tracks, error),
+                  "SC-737: MIDI capture also refuses the stale graph directly");
+        }
+        doc->prepare(48000, 256);
+        check(doc->startRecording(0, 0, false) && doc->recording(),
+              "SC-737: a supported format allows recording again");
+        doc->stopRecording();
+        doc->release();
+        check(doc->settleRecording(), "SC-737: Stop settles after format recovery");
+    };
+    run("refuse-automation-32k.adi", false, true, 32000, 256);
+    run("refuse-midi-8192.adi", true, true, 48000, 8192);
+    run("refuse-midi-direct-32k.adi", true, false, 32000, 256);
+    run("refuse-automation-direct-8192.adi", false, false, 48000, 8192);
+}
+
 void deviceGraphWorkers(const std::filesystem::path &dir) {
     std::array<WorkerTone, 4> sources;
     std::vector<std::int64_t> tracks;
@@ -5730,6 +5853,169 @@ void resamplingRecording(const std::filesystem::path &dir) {
     }
 }
 
+void trackAudioInputRecordingCompensatesSourceLatency(const std::filesystem::path &dir) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    constexpr std::int32_t delay = 256;
+    class LatentDelay final : public device::DeviceInstance {
+      public:
+        explicit LatentDelay(std::int32_t latency)
+            : latency_(latency), ring_(static_cast<std::size_t>(latency) * 2, 0.f) {}
+        const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        std::int32_t latencySamples() const noexcept override { return latency_; }
+        void prepare(double, std::int32_t) override {
+            std::fill(ring_.begin(), ring_.end(), 0.f);
+            pos_ = 0;
+        }
+        void process(const engine::NodeIo &io) noexcept override {
+            for (std::int32_t i = 0; i < io.frames; ++i) {
+                const auto at = io.blockOffset + i;
+                for (std::int32_t ch = 0; ch < std::min<std::int32_t>(io.channels, 2); ++ch) {
+                    const auto slot = (pos_ * 2) + static_cast<std::size_t>(ch);
+                    const float inSample = (io.in && io.in[ch]) ? io.in[ch][at] : 0.f;
+                    const float delayed = ring_[slot];
+                    ring_[slot] = inSample;
+                    if (io.out && io.out[ch])
+                        io.out[ch][at] = delayed;
+                }
+                pos_ = (pos_ + 1) % static_cast<std::size_t>(latency_);
+            }
+        }
+      private:
+        device::DeviceIdentity identity_{"clap", "test.tap.delay", "LatentDelay", "", ""};
+        std::int32_t latency_;
+        std::vector<float> ring_;
+        std::size_t pos_ = 0;
+    };
+    class ImpulseSource final : public engine::Node {
+      public:
+        explicit ImpulseSource(const engine::Transport &transport) : transport_(transport) {}
+        void process(const engine::NodeIo &io) noexcept override {
+            for (std::int32_t i = 0; i < io.frames; ++i) {
+                const auto sample = transport_.playing() ? transport_.sampleAt(io.blockOffset + i) : -1;
+                const float value = (sample == 0 || sample == 600 || sample == 1100) ? 0.5f : 0.f;
+                for (std::int32_t ch = 0; ch < io.channels; ++ch)
+                    if (io.out && io.out[ch])
+                        io.out[ch][io.blockOffset + i] = value;
+            }
+        }
+        const char *name() const noexcept override { return "impulse source"; }
+      private:
+        const engine::Transport &transport_;
+    };
+
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "track-tap-latency.adi", true,
+        [&](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            return request.ref && request.ref->uid == "test.tap.delay" ? std::make_unique<LatentDelay>(delay) : nullptr;
+        }, error);
+    check(doc != nullptr, "Audio From: open project for latent Track Audio From recording");
+    if (!doc)
+        return;
+    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
+    if (!schema)
+        throw std::runtime_error("Cannot read staged Track Audio From schema");
+    const std::string sql{std::istreambuf_iterator<char>(schema), std::istreambuf_iterator<char>()};
+    auto &db = doc->store().db();
+    db.exec(sql);
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr std::int64_t song = 30, post = 31;
+    db.exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(30,'clap','test.tap.delay','LatentDelay')");
+    const bool setup = edit("track.create", {{"id", song}, {"kind", "audio"}, {"name", "Source"}}) &&
+                       edit("chain.create", {{"id", 30}, {"track", song}, {"ord", 0}, {"name", "Devices"}}) &&
+                       edit("device.insert", {{"id", 30}, {"chain", 30}, {"ord", 0}, {"ref", 30},
+                                              {"name", "LatentDelay"}, {"latency", delay}}) &&
+                       edit("track.create", {{"id", post}, {"kind", "audio"}, {"name", "Receiver"}}) &&
+                       edit("track.setArm", {{"id", post}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", post}, {"mode", 0}}) &&
+                       doc->ops().submit(setTrackAudioInput(post, rows::TrackAudioInput{song, engine::Tap::PostFx})).ok &&
+                       doc->synchronise();
+    check(setup, "Audio From: route Receiver Post FX from Source with 256-sample delay");
+    if (!setup)
+        return;
+    ImpulseSource source(doc->session().transport());
+    doc->session().setSourcesFor([&](std::int64_t track) {
+        return track == song ? std::vector<engine::Node *>{&source} : std::vector<engine::Node *>{};
+    });
+
+    // 1. Linear take from song 0: impulse at sample 0 must align to frame src_start_frames + 0.
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    check(doc->startRecording(0, 0, false), "Audio From: start linear TrackTap recording");
+    std::array<float, frames> outL{}, outR{};
+    float *outputs[]{outL.data(), outR.data()};
+    for (int block = 0; block < 16; ++block)
+        doc->process({outputs, nullptr, 2, 0, frames, static_cast<std::int64_t>(block) * frames});
+    doc->release();
+    check(doc->settleRecording(), "Audio From: settle linear TrackTap recording");
+    const auto linear = doc->takeLanded();
+    check(linear && linear->ok && linear->clips.size() == 1, "Audio From: linear TrackTap clip lands");
+    if (linear && linear->ok && linear->clips.size() == 1) {
+        SQLite::Statement clip(db,
+                               "SELECT c.pos_ticks, a.src_start_frames, a.src_len_frames, m.rel_path "
+                               "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                               "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+        clip.bind(1, linear->clips.front());
+        check(clip.executeStep() && clip.getColumn(0).getInt64() == 0 &&
+                  clip.getColumn(1).getInt64() == delay,
+              "Audio From: linear TrackTap advances sourceStartFrame by the source tap's 256-sample latency");
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(clip.getColumn(3).getString()));
+        std::vector<float> pcm(static_cast<std::size_t>(wav.frames()) * 2);
+        const auto start = static_cast<std::uint64_t>(clip.getColumn(1).getInt64());
+        check(wav.channels() == 2 && wav.frames() >= start + 601 &&
+                  wav.read(pcm.data(), static_cast<std::uint32_t>(wav.frames())) == wav.frames() &&
+                  std::abs(pcm[static_cast<std::size_t>(start) * 2] - 0.5f) < 1e-4f &&
+                  std::abs(pcm[static_cast<std::size_t>(start + 600) * 2] - 0.5f) < 1e-4f,
+              "Audio From: recorded impulses align to timeline samples 0 and 600 instead of 256 and 856");
+    }
+
+    // 2. Punched take [600, 1200) (exact ticks: kPPQ / 40 and kPPQ / 20 at 120 BPM / 48 kHz):
+    // must stay open through punchTail to capture impulse at 1100 (which emerges at callback 1356).
+    constexpr std::int64_t punchInTick = textproj::kPPQ / 40;
+    constexpr std::int64_t punchOutTick = textproj::kPPQ / 20;
+    check(edit("transport.setLoop", {{"on", false}, {"start", punchInTick}, {"end", punchOutTick}}) &&
+              edit("transport.setPunch", {{"in", true}, {"out", true}}) && doc->synchronise(),
+          "Audio From: set Punch-In/Out [600, 1200)");
+    doc->prepare(48000, frames);
+    check(doc->startRecording(0, 0, false), "Audio From: start punched TrackTap recording");
+    std::optional<ui::ProjectDocument::TakeLanded> punched;
+    const auto deadline = Clock::now() + 5s;
+    for (std::int64_t stream = 0; !punched && Clock::now() < deadline; stream += frames) {
+        doc->process({outputs, nullptr, 2, 0, frames, stream});
+        doc->tick(stream + frames);
+        punched = doc->takeLanded();
+        if (!punched && stream > 1200 + delay + 4 * frames)
+            std::this_thread::sleep_for(1ms);
+    }
+    check(punched && punched->ok && punched->clips.size() == 1, "Audio From: punched TrackTap clip lands");
+    if (punched && punched->ok && punched->clips.size() == 1) {
+        SQLite::Statement clip(db,
+                               "SELECT c.pos_ticks, c.length_ticks, a.src_start_frames, a.src_len_frames, m.rel_path "
+                               "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                               "JOIN media_files m ON m.id=a.media_id WHERE c.id=?");
+        clip.bind(1, punched->clips.front());
+        check(clip.executeStep() && clip.getColumn(0).getInt64() == punchInTick &&
+                  clip.getColumn(1).getInt64() == punchOutTick - punchInTick &&
+                  clip.getColumn(3).getInt64() == 600,
+              "Audio From: punched TrackTap keeps all 600 frames across Punch-Out");
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(clip.getColumn(4).getString()));
+        std::vector<float> pcm(static_cast<std::size_t>(wav.frames()) * 2);
+        const auto start = static_cast<std::uint64_t>(clip.getColumn(2).getInt64());
+        check(wav.channels() == 2 && wav.frames() >= start + 600 &&
+                  wav.read(pcm.data(), static_cast<std::uint32_t>(wav.frames())) == wav.frames() &&
+                  std::abs(pcm[static_cast<std::size_t>(start) * 2] - 0.5f) < 1e-4f &&
+                  std::abs(pcm[static_cast<std::size_t>(start + 500) * 2] - 0.5f) < 1e-4f,
+              "Audio From: punched TrackTap captures both sample 600 and sample 1100 (within the final 256-sample tail)");
+    }
+    doc->release();
+}
+
 void trackAudioInputRecording(const std::filesystem::path &dir) {
     class Half final : public device::DeviceInstance {
       public:
@@ -6106,6 +6392,81 @@ void arrangementAutomation(const std::filesystem::path &dir) {
     check(!doc->recording() && !doc->session().automationRecording() && !doc->landingTake(),
           "device release stops an automation-only recording without trying to land a take");
 }
+void recordedAutomationSurvivesSampleRateChange(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "automation-rate-switch.adi", true, {}, error);
+    check(doc != nullptr, "Rate switch: open project for automation sample-rate switch");
+    if (!doc)
+        return;
+    constexpr int frames = 128;
+    doc->prepare(96000, frames);
+    check(doc->startRecording(0, 0, false), "Rate switch: start automation recording at 96 kHz");
+    std::array<float, frames> outL{}, outR{};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    std::int64_t stream = 0;
+    const auto pump = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            io.streamTimeSamples = stream;
+            doc->process(io);
+            stream += frames;
+        }
+    };
+    // Advance to 2.0 s at 96 kHz (192000 samples = 1500 blocks of 128).
+    pump(1500);
+    const gesture::RelativeScalarSelection volume{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") && doc->mixerDrag(-6),
+          "Rate switch: record -6 dB at 2.0 s (96 kHz)");
+    // Advance to 3.0 s at 96 kHz (288000 samples = 750 more blocks).
+    pump(750);
+    check(doc->mixerDrag(-12), "Rate switch: record -12 dB at 3.0 s (96 kHz)");
+    // Switch device from 96 kHz to 48 kHz while the drag is still open, keep playing to 4.0 s, and move to -18 dB.
+    doc->release();
+    doc->prepare(48000, frames);
+    pump(1);
+    engine::Session::DriverClock observation;
+    check(doc->session().readDriverClock(observation) && observation.sampleRate == 48000 &&
+              observation.sample == 144128, "the published rate and position agree after the switch");
+    doc->tick(stream); // splits the new 48 kHz span cleanly from the 96 kHz span
+    pump(374);         // 375 blocks at 48 kHz = 48000 samples = 1.0 s (now at 4.0 s = 192000 @ 48 kHz)
+    check(doc->mixerDrag(-18), "Rate switch: record -18 dB at 4.0 s after switching to 48 kHz");
+    pump(1); // The outgoing guard at release belongs to the existing curve.
+    check(doc->endMixerDrag(), "Rate switch: release mixer drag after switching to 48 kHz");
+    doc->stopRecording();
+
+    const auto lane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' AND owner_id=4 AND param_ref='volume'").getInt64();
+    // At 120 BPM: 2.0 s = 4 * kPPQ, 3.0 s = 6 * kPPQ, 4.0 s = 8 * kPPQ.
+    // Without per-span sample rate, 96 kHz samples divided by 48 kHz would land at 8 * kPPQ .. 12 * kPPQ.
+    const auto program = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *laneProgram = program ? program->lane(lane) : nullptr;
+    const double at2s = laneProgram ? engine::valueAt(*laneProgram, 96000) : 0.0;   // 2.0 s @ 48 kHz
+    const double at2_5s = laneProgram ? engine::valueAt(*laneProgram, 120000) : 0.0; // 2.5 s @ 48 kHz
+    const double beforeSwitch = laneProgram ? engine::valueAt(*laneProgram, 143800) : 0.0;
+    const double afterSwitch = laneProgram ? engine::valueAt(*laneProgram, 144064) : 0.0;
+    const double at3s = laneProgram ? engine::valueAt(*laneProgram, 144000) : 0.0;   // 3.0 s @ 48 kHz
+    const double at3_5s = laneProgram ? engine::valueAt(*laneProgram, 168000) : 0.0; // 3.5 s @ 48 kHz
+    const double at4s = laneProgram ? engine::valueAt(*laneProgram, 192000) : 0.0;   // 4.0 s @ 48 kHz
+    bool noShiftedPoint = true;
+    if (const auto data = doc->store().getAutomationData(lane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i); pt && pt->time > 9 * textproj::kPPQ)
+                noShiftedPoint = false;
+    }
+    check(lane != 0 && std::abs(at2s + 6.0) < 0.05 && std::abs(at2_5s + 9.0) < 0.05 &&
+              std::abs(beforeSwitch + 12.0) < 0.05 && noShiftedPoint,
+          "Rate switch: the original 96 kHz span stays between 2 and 3 seconds");
+    check(std::abs(at3s + 12.0) < 0.05 && std::abs(afterSwitch + 12.0) < 0.05,
+          "Rate switch: the first 48 kHz block continues from the held value without a gap");
+    check(std::abs(at3_5s + 15.0) < 0.1 && std::abs(at4s + 18.0) < 0.05,
+          "Rate switch: automation continues to the final value at four seconds");
+    doc->release();
+}
+
 void recordedAutomationLinear(const std::filesystem::path &dir) {
     class ContinuousAndSwitch final : public device::DeviceInstance {
       public:
@@ -6651,6 +7012,79 @@ void arrangementRecord(const std::filesystem::path &dir) {
     }
     check(settled && settled->ok && !doc->recording() && !doc->landingTake(),
           "the document timer lands the take after device loss without another audio callback");
+}
+void pendingLoopStart(const std::filesystem::path &dir, bool past) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / (past ? "past.adi" : "inside.adi"), true, {}, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr auto beat = textproj::kPPQ;
+    if (!set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", beat / 4}}) || !doc->synchronise())
+        throw std::runtime_error("could not prepare loop recording");
+    doc->prepare(48000, 64);
+    std::array<float, 64> input{}, left{}, right{};
+    input.fill(.25f);
+    const float *channels[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, channels, 2, 1, 64, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    using Command = ui::TransportMailbox::Command;
+    auto &mail = doc->mailbox();
+    mail.post(Command::LocateMarker, past ? 0 : 24000);
+    block();
+    // A pending ruler start prepares the writer before posting Locate and Play.
+    check(!mail.playing() && mail.position() == (past ? 0 : 24000), "park on the other side of the loop");
+    check(doc->startRecording(past ? beat : beat / 8, 1, true), "prepare pending recording");
+    mail.post(Command::Locate, past ? 24000 : 3000);
+    mail.post(Command::Play);
+    for (int i = 0; i < 60; ++i) block();
+    check(doc->recording(), past ? "a pending start beyond the loop records linearly"
+                                 : "a pending start inside the loop records across the wrap");
+    doc->stopRecording();
+    mail.post(Command::Stop);
+    block();
+    const bool settled = doc->settleRecording();
+    const auto take = doc->takeLanded();
+    check(settled && take && take->ok && !take->clips.empty(), "the pending take lands");
+    if (!past)
+        check(doc->store().db().execAndGet("SELECT count(*) FROM lanes WHERE track_id=4 AND kind='take'").getInt() == 2,
+              "the wrap keeps both recorded passes in take lanes");
+    if (past && settled) {
+        const auto stopped = mail.position();
+        mail.post(Command::LocateMarker, 0);
+        block();
+        const auto &tempo = *doc->view().current()->tempo;
+        const auto resume = mail.continueTick(tempo, 48000);
+        check(mail.position() == 0 && mail.locateSample(tempo, resume, 48000) == stopped && stopped > 24000,
+              "Continue retains the stopped sample across a marker move");
+        check(set("track.setArm", {{"id", 2}, {"armed", true}}) && doc->synchronise() &&
+                  doc->startRecording(resume, 1, true), "prepare mixed recording at Continue");
+        mail.post(Command::Continue);
+        block();
+        const auto first = io.streamTimeSamples + 10;
+        check(doc->session().enqueueMidiInput(first, {0, engine::EventType::NoteOn, 0, 60, 11, 0, 1.}, first) &&
+                  doc->session().enqueueMidiInput(first + 30, {0, engine::EventType::NoteOff, 0, 60, 11, 0, 0.}, first + 30),
+              "play a note after Continue");
+        block();
+        block();
+        doc->stopRecording();
+        mail.post(Command::Stop);
+        block();
+        const bool ready = doc->settleRecording();
+        const auto mixed = doc->takeLanded();
+        check(ready && mixed && mixed->ok && mixed->clips.size() == 2, "Continue past the loop lands audio and MIDI");
+    }
+    doc->release();
 }
 void loopClockAdmission(const std::filesystem::path &dir) {
     std::string error;
@@ -9061,6 +9495,201 @@ void arrangementMidiLateReleaseAcrossWrap(const std::filesystem::path &path) {
     check(keeps(72, ticks(10), ticks(25), 32, 2.f),
           "SC-563: the second pass keeps its own note, release and bend");
 }
+void dropoutDuringMidiAndAudioRecordingContinues(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "midi-audio-dropout.adi", true, {}, error);
+    check(doc != nullptr, "SC-736: open a project for dropout during MIDI + Audio recording");
+    if (!doc)
+        return;
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    const bool armed = edit("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                       edit("track.setArm", {{"id", 4}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
+                       edit("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
+                       edit("track.setRecordQuantize", {{"id", 2}, {"on", false}}) && doc->synchronise();
+    check(armed, "SC-736: arm MIDI and Audio tracks");
+    if (!armed)
+        return;
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(0, 1, false);
+    check(started, "SC-736: start mixed recording");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> in{}, outL{}, outR{};
+    in.fill(0.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    std::int64_t stream = 0;
+    const auto block = [&] {
+        io.streamTimeSamples = stream;
+        doc->process(io);
+        stream += frames;
+        doc->tick(stream);
+    };
+    block();
+    check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1.0}, 80) &&
+              doc->session().enqueueMidiInput(120, {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.0}, 120),
+          "SC-736: enqueue MIDI note before dropout");
+    block();
+    block();
+    block(); // stream == 256
+    // Driver dropout covering [256, 320).
+    doc->processDropout(stream, frames);
+    stream += frames; // stream == 320
+    doc->tick(stream);
+    check(doc->session().enqueueMidiInput(350, {0, engine::EventType::NoteOn, 0, 64, 2, 0, 1.0}, 350) &&
+              doc->session().enqueueMidiInput(400, {0, engine::EventType::NoteOff, 0, 64, 2, 0, 0.0}, 400),
+          "SC-736: enqueue MIDI note after dropout");
+    block();
+    check(doc->recording(), "SC-736: recording stays active across an audio driver dropout");
+    block();
+    block();
+    block(); // stream == 576
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-736: settle mixed take after dropout");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2,
+          "SC-736: both Audio and MIDI clips land cleanly across the dropout");
+    if (landed && landed->ok && landed->clips.size() == 2) {
+        const auto midiClip = doc->store().db().execAndGet("SELECT id FROM clips WHERE track_id=2").getInt64();
+        const auto detail = engine::readClipDetails(doc->store(), midiClip, true, true);
+        check(detail.clip && detail.clip->notes.size() == 2 &&
+                  detail.clip->notes[0].key == 60 && detail.clip->notes[1].key == 64,
+              "SC-736: MIDI clip retains both the pre-dropout and post-dropout notes");
+        const auto audioFrames = doc->store().db().execAndGet(
+            "SELECT a.src_len_frames FROM clips c JOIN audio_clips a ON a.clip_id=c.id WHERE c.track_id=4").getInt64();
+        check(audioFrames == 576,
+              "SC-736: simultaneous audio clip continues past the dropout instead of aborting at sample 256");
+    }
+}
+
+void midiReplaceRecordingMutesOldClipAndMonitorsLive(const std::filesystem::path &dir) {
+    class NoteLogger final : public SurfaceKnobs {
+      public:
+        NoteLogger() : SurfaceKnobs(0, engine::EventFlow::Consume) {}
+        void process(const engine::NodeIo &io) noexcept override {
+            for (const auto &e : io.events) {
+                if (e.type == engine::EventType::NoteOn) {
+                    const auto idx = count.fetch_add(1, std::memory_order_relaxed);
+                    if (idx < static_cast<int>(keys.size()))
+                        keys[static_cast<std::size_t>(idx)].store(static_cast<int>(e.dim), std::memory_order_relaxed);
+                }
+            }
+        }
+        bool sawKey(int key) const noexcept {
+            const auto n = std::min(count.load(std::memory_order_relaxed), static_cast<int>(keys.size()));
+            for (int i = 0; i < n; ++i)
+                if (keys[static_cast<std::size_t>(i)].load(std::memory_order_relaxed) == key)
+                    return true;
+            return false;
+        }
+        void clear() noexcept { count.store(0, std::memory_order_relaxed); }
+        std::array<std::atomic<int>, 32> keys{};
+        std::atomic<int> count{0};
+    };
+
+    const auto runCase = [&](const char *name, int monitorMode, bool overdub,
+                             bool expectClipInPunch, bool expectLiveInPunch) {
+        NoteLogger *logger = nullptr;
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / (std::string(name) + ".adi"), true,
+            [&](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+                if (request.ref && request.ref->uid == "test.punch.logger") {
+                    auto inst = std::make_unique<NoteLogger>();
+                    logger = inst.get();
+                    return inst;
+                }
+                return nullptr;
+            }, error);
+        check(doc != nullptr, (std::string("MIDI monitoring ") + name + ": open project").c_str());
+        if (!doc)
+            return;
+        const auto edit = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return doc->ops().submit(request).ok;
+        };
+        const auto tick = [](int sample) {
+            return static_cast<std::int64_t>(std::llround(static_cast<double>(sample) * textproj::kPPQ / 24000.));
+        };
+        doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) "
+                               "VALUES(40,'clap','test.punch.logger','Logger','instrument')");
+        // Old MIDI clip covers [0, 384) with notes at samples 16 (before punch), 144 (inside punch), 272 (after punch).
+        const bool setup = edit("chain.create", {{"id", 40}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+                           edit("device.insert", {{"id", 40}, {"chain", 40}, {"ord", 0}, {"ref", 40},
+                                                  {"name", "Logger"}, {"latency", 0}}) &&
+                           edit("clip.create", {{"id", 100}, {"track", 2}, {"kind", "midi"},
+                                                {"pos", 0}, {"length", tick(384)}}) &&
+                           edit("note.insert", {{"clip", 100}, {"note", 1}, {"start", tick(16)},
+                                                {"dur", tick(32)}, {"key", 60}, {"vel", 100}}) &&
+                           edit("note.insert", {{"clip", 100}, {"note", 2}, {"start", tick(144)},
+                                                {"dur", tick(32)}, {"key", 62}, {"vel", 100}}) &&
+                           edit("note.insert", {{"clip", 100}, {"note", 3}, {"start", tick(272)},
+                                                {"dur", tick(32)}, {"key", 64}, {"vel", 100}}) &&
+                           edit("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                           edit("track.setMonitorMode", {{"id", 2}, {"mode", monitorMode}}) &&
+                           edit("transport.setLoop", {{"on", false}, {"start", tick(128)}, {"end", tick(256)}}) &&
+                           edit("transport.setPunch", {{"in", true}, {"out", true}}) && doc->synchronise();
+        check(setup && logger != nullptr, (std::string("MIDI monitoring ") + name + ": configure clip, punch, and logger").c_str());
+        if (!setup || !logger)
+            return;
+        constexpr int frames = 64;
+        doc->prepare(48000, frames);
+        check(doc->startRecording(0, 0, false, 0, {}, audio::WavFormat::Float32, overdub),
+              (std::string("MIDI monitoring ") + name + ": start MIDI recording").c_str());
+        std::array<float, frames> outL{}, outR{};
+        float *outputs[]{outL.data(), outR.data()};
+        engine::AudioIo io{outputs, nullptr, 2, 0, frames, 0};
+        const auto runBlock = [&] {
+            doc->process(io);
+            io.streamTimeSamples += frames;
+        };
+        // Before Punch-In [0, 128): old clip note 60 plays.
+        runBlock();
+        runBlock();
+        check(logger->sawKey(60), (std::string("MIDI monitoring ") + name + ": old clip plays before Punch-In").c_str());
+        logger->clear();
+        // Inside Punch [128, 256): enqueue live NoteOn key 72 at sample 160.
+        check(doc->session().enqueueMidiInput(160, {0, engine::EventType::NoteOn, 0, 72, 9, 0, 1.0}, 160) &&
+                  doc->session().enqueueMidiInput(200, {0, engine::EventType::NoteOff, 0, 72, 9, 0, 0.0}, 200),
+              (std::string("MIDI monitoring ") + name + ": enqueue live MIDI note inside punch").c_str());
+        runBlock();
+        runBlock();
+        check(logger->sawKey(62) == expectClipInPunch && logger->sawKey(72) == expectLiveInPunch,
+              (std::string("MIDI monitoring ") + name + ": punch monitoring matches SC-245 for old clip and live input").c_str());
+        logger->clear();
+        // After Punch-Out [256, 384): old clip note 64 resumes.
+        runBlock();
+        runBlock();
+        check(logger->sawKey(64), (std::string("MIDI monitoring ") + name + ": old clip resumes after Punch-Out").c_str());
+        doc->stopRecording();
+        runBlock();
+        doc->release();
+        check(doc->settleRecording(), (std::string("MIDI monitoring ") + name + ": settle take").c_str());
+    };
+
+    runCase("replace-auto", 2, false, false, true);
+    runCase("replace-off", 0, false, false, false);
+    runCase("overdub-auto", 2, true, true, true);
+}
+
 void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) {
     std::string error;
     constexpr int upstream = 16;
@@ -9117,19 +9746,19 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
               doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1}, 80) &&
               doc->session().enqueueMidiInput(144, {0, engine::EventType::NoteExpression, 1, pitch, 0, 0, 1.}, 116) &&
               doc->session().enqueueMidiInput(160, {0, engine::EventType::NoteOff, 1, 64, 9, 0, 0}, 128),
-          "record notes and channel controllers on both tracks across an Auto suppression boundary");
+          "record notes and channel controllers on both tracks across a clip boundary");
     block();
     block();
-    const auto expected = [&](std::int64_t track) {
-        const bool heard = track == 3 || overdub;
-        return std::pair{tick(heard ? 112 - upstream : 80), tick(heard ? 160 - upstream : 128)};
+    const auto expected = [&](std::int64_t) {
+        // SC-245: Monitor Auto monitors live input over existing clips during both replace and overdub.
+        return std::pair{tick(112 - upstream), tick(160 - upstream)};
     };
     const auto preview = doc->liveMidiTakes();
     check(preview.size() == 2 && std::all_of(preview.begin(), preview.end(), [&](const auto &take) {
         const auto [start, end] = expected(take.track);
         return take.notes.size() == 1 && take.notes.front().start == start && take.notes.front().end == end;
-    }), overdub ? "overdub bypasses Auto suppression for the armed tracks" :
-                  "Auto suppression uses raw onset and release while the other armed track uses heard time");
+    }), overdub ? "overdub monitors live input over existing clips on armed Auto tracks" :
+                  "SC-245: replace capture monitors live input over existing clips on armed Auto tracks");
     doc->stopRecording();
     block();
     doc->release();
@@ -9148,15 +9777,14 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
         check(*read.clip->posTicks + note.startTicks == start && note.durationTicks == end - start,
               "the landed note preserves both endpoints from its track's selected clock");
         const auto lanes = controllers::readLanes(doc->store(), id);
-        const bool heardMod = read.clip->trackId == 3 || overdub;
-        const auto modTime = tick(heardMod ? 108 - upstream : 76);
+        const auto modTime = tick(108 - upstream);
         check(lanes.ok && lanes.lanes.size() == 2 && lanes.lanes[0].controller == 1 &&
                   lanes.lanes[0].points.size() == 1 && lanes.lanes[0].points.front().value == mod &&
                   *read.clip->posTicks + lanes.lanes[0].points.front().timeTicks == modTime &&
                   lanes.lanes[1].controller == controllers::kPitchBend && lanes.lanes[1].points.size() == 1 &&
                   lanes.lanes[1].points.front().value == .75 &&
                   *read.clip->posTicks + lanes.lanes[1].points.front().timeTicks == tick(144 - upstream),
-              "CC retains its audible or raw time, and pitch follows monitoring when the clip ends under a held note");
+              "CC and pitch follow monitoring when the clip ends under a held note");
     }
 }
 // SC-50. Both tracks receive the same key. The release was played before the wrap but
@@ -9499,6 +10127,99 @@ void arrangementMidiRecordTriplets(const std::filesystem::path &dir, bool loop) 
     expect(late[1] == std::vector<std::int64_t>{13200 * beat / 24000},
            "straight 1/8: no line lies inside the take, so 0.55 stays where it was played");
 }
+void mixedPunchOutKeepsCompensatedAudioTail(const std::filesystem::path &dir) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "mixed-punch-tail.adi", true, {}, error);
+    check(doc != nullptr, "F2: open a project for mixed Audio+MIDI Punch-Out");
+    if (!doc)
+        return;
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    // At 120 BPM and 48 kHz: kPPQ / 5 = 0.1 s = 4800 samples, 2 * kPPQ / 5 = 0.2 s = 9600 samples.
+    constexpr std::int64_t punchInSample = 4800, punchOutSample = 9600, latency = 2400;
+    constexpr std::int64_t punchInTick = textproj::kPPQ / 5;
+    constexpr std::int64_t punchOutTick = (2 * textproj::kPPQ) / 5;
+    const bool ready = edit("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                       edit("track.setArm", {{"id", 4}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
+                       edit("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
+                       edit("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+                       edit("transport.setLoop", {{"on", false}, {"start", punchInTick}, {"end", punchOutTick}}) &&
+                       edit("transport.setPunch", {{"in", true}, {"out", true}}) && doc->synchronise();
+    check(ready, "F2: arm MIDI and Audio tracks with Punch-In/Out");
+    if (!ready)
+        return;
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(0, 1, false, latency);
+    check(started, "F2: start mixed recording with 2400-sample latency compensation");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> in{}, outL{}, outR{};
+    const float *inputs[]{in.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    bool midiQueued = false;
+    std::optional<ui::ProjectDocument::TakeLanded> landed;
+    const auto deadline = Clock::now() + 5s;
+    for (std::int64_t stream = 0; !landed && Clock::now() < deadline; stream += frames) {
+        if (!midiQueued && stream == punchInSample) {
+            midiQueued = doc->session().enqueueMidiInput(punchInSample + 100,
+                             {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1.0}, punchInSample + 100) &&
+                         doc->session().enqueueMidiInput(punchInSample + 1000,
+                             {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.0}, punchInSample + 1000);
+            check(midiQueued, "F2: enqueue MIDI note inside punch window");
+        }
+        for (int i = 0; i < frames; ++i) {
+            const auto at = stream + i;
+            in[static_cast<std::size_t>(i)] =
+                (at >= punchInSample + latency && at < punchOutSample + latency) ? 0.25f : 0.f;
+        }
+        io.streamTimeSamples = stream;
+        doc->process(io);
+        doc->tick(stream + frames);
+        landed = doc->takeLanded();
+        if (!landed && stream > punchOutSample + latency + 4 * frames)
+            std::this_thread::sleep_for(1ms);
+    }
+    check(landed && landed->ok && landed->clips.size() == 2,
+          "F2: both Audio and MIDI clips land automatically after Punch-Out");
+    if (landed && landed->ok && landed->clips.size() == 2) {
+        SQLite::Statement audio(doc->store().db(),
+                                "SELECT c.pos_ticks, c.length_ticks, a.src_start_frames, a.src_len_frames, m.rel_path "
+                                "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                "JOIN media_files m ON m.id=a.media_id WHERE c.track_id=4");
+        if (!audio.executeStep()) throw std::runtime_error("mixed punch has no audio clip");
+        check(audio.getColumn(0).getInt64() == punchInTick &&
+                  audio.getColumn(1).getInt64() == punchOutTick - punchInTick &&
+                  audio.getColumn(3).getInt64() == punchOutSample - punchInSample,
+              "F2: audio clip keeps the full [4800, 9600) punch length instead of cutting short at MIDI Punch-Out");
+        const auto startFrame = static_cast<std::uint64_t>(audio.getColumn(2).getInt64());
+        constexpr auto punchFrames = static_cast<std::uint64_t>(punchOutSample - punchInSample);
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(audio.getColumn(4).getString()));
+        std::vector<float> pcm(static_cast<std::size_t>(wav.frames()));
+        check(wav.channels() == 1 && wav.frames() >= startFrame + punchFrames &&
+                  wav.read(pcm.data(), static_cast<std::uint32_t>(wav.frames())) == wav.frames() &&
+                  pcm[static_cast<std::size_t>(startFrame)] == 0.25f &&
+                  pcm[static_cast<std::size_t>(startFrame + punchFrames - 1)] == 0.25f,
+              "F2: audio clip samples cover both the start and compensated end of the punch range");
+    }
+    doc->release();
+}
+
 void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false, bool refuseMidi = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "mixed-punch.adi", true, {}, error);
@@ -14867,7 +15588,9 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     }
     doc->enableRecordingRecovery();
     const bool mixed = mode == "mixed-linear";
-    const bool loop = mode == "midi-loop";
+    const bool liveReference = mode == "midi-loop-live";
+    const bool quantized = liveReference || mode == "midi-loop-quantized";
+    const bool loop = mode == "midi-loop" || quantized;
     const bool lateRelease = mode == "midi-drop";
     const auto set = [&](const char *type, Payload payload) {
         OpRequest req;
@@ -14879,6 +15602,8 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
                  set("track.setMonitorMode", {{"id", 2}, {"mode", lateRelease ? 0 : 1}});
     if (lateRelease)
         ready = ready && set("track.setRecordQuantize", {{"id", 2}, {"on", false}});
+    if (quantized)
+        ready = ready && set("track.setRecordQuantize", {{"id", 2}, {"on", true}, {"grid", "1/16"}});
     if (mixed)
         ready = ready && set("track.setArm", {{"id", 4}, {"armed", true}});
     if (loop) {
@@ -14928,6 +15653,13 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     (void)doc->session().enqueueMidiInput(176, {0, engine::EventType::NoteOn, 0, 67, 10, 0, 0.85}, 176, 0);
     block();
     if (loop) {
+        if (quantized) {
+            // On at 0.65 beats. The nearest grid point is 0.75, but the
+            // held note reaches the wrap, leaving only 0.5 available.
+            while (io.streamTimeSamples < 15552) block();
+            if (!doc->session().enqueueMidiInput(15600, {0, engine::EventType::NoteOn, 0, 60, 12, 0, .8}, 15600))
+                return 5;
+        }
         // Run past 1 beat (24000 samples at 48 kHz / 120 BPM) into pass 2, then play a note on pass 2.
         while (io.streamTimeSamples < 24128)
             block();
@@ -14942,6 +15674,20 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     } else {
         for (int b = 0; b < 4; ++b)
             block();
+    }
+    if (quantized) {
+        while (io.streamTimeSamples < 24960) block();
+        if (!doc->session().enqueueMidiInput(25000, {0, engine::EventType::NoteOff, 0, 60, 12, 0, .4}, 25000))
+            return 6;
+        while (io.streamTimeSamples < 25600) block();
+        if (liveReference) {
+            doc->stopRecording();
+            block();
+            doc->release();
+            if (!doc->settleRecording()) return 7;
+            const auto landed = doc->takeLanded();
+            return landed && landed->ok ? 0 : 8;
+        }
     }
     if (mixed) {
         // The audio writer runs on its own thread. Crash only once recorded frames are in the file: its header
@@ -15086,6 +15832,38 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         check(has64 && has67 && has72 && hasExpr && hasCc,
               loop ? "SC-680: recovered MIDI loop clip keeps notes from both passes, held note, expression and CC"
                    : "SC-680: recovered MIDI clip keeps released note, held note closed at crash, expression and CC");
+        if (std::string_view(mode) == "midi-loop-quantized") {
+            // A landed recording keeps a receipt even after Undo. Compare
+            // with a separate live take so this crash recovery is genuine.
+            const auto liveFile = dir / "live-reference.adi";
+            auto init = ui::ProjectDocument::open(liveFile, true, {}, error);
+            if (!init) {
+                check(false, "create a separate live recording for comparison");
+                return;
+            }
+            init.reset();
+            const auto live = scan::runProcess(exe, {"--crash-midi-take", "midi-loop-live",
+                media::pathUtf8(liveFile), media::pathUtf8(dir / "live-reference-work")});
+            check(live.status == scan::ProcessStatus::Exited && live.exitCode == 0,
+                  "finish a matching take normally");
+            auto reference = ui::ProjectDocument::open(liveFile, false, {}, error);
+            check(reference != nullptr, "open live MIDI reference");
+            if (!reference) return;
+            const auto id = reference->store().db().execAndGet(
+                "SELECT coalesce(max(id),0) FROM clips WHERE track_id=2 AND kind='midi'").getInt64();
+            const auto normal = engine::readClipDetails(reference->store(), id, true, true);
+            const auto held = [](const engine::ClipDetailsRead &read) {
+                if (read.clip)
+                    for (const auto &note : read.clip->notes)
+                        if (note.key == 60)
+                            return std::pair<std::int64_t, std::int64_t>{note.startTicks, note.durationTicks};
+                return std::pair<std::int64_t, std::int64_t>{-1, -1};
+            };
+            const auto expected = held(normal);
+            check(expected.first == textproj::kPPQ / 2 && expected.second > 0,
+                  "live quantization keeps the held note on the earlier grid line");
+            check(held(details) == expected, "loop recovery preserves the live quantized start and held duration");
+        }
         if (std::string_view(mode) == "midi-drop") {
             const auto ticks = [](std::int64_t frames) { return (frames * textproj::kPPQ + 12000) / 24000; };
             check(details.clip && details.clip->notes.size() == 2 &&
@@ -15115,6 +15893,22 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
+    runCase("midi-loop-quantized", "sc680-quantized", false, true, false);
+}
+
+void recordingBoundaries(const std::filesystem::path &dir) {
+    trackAudioInputRecordingCompensatesSourceLatency(dir);
+    unsupportedFormatRefusesRecording(dir);
+    recordedAutomationSurvivesSampleRateChange(dir);
+    midiReplaceRecordingMutesOldClipAndMonitorsLive(dir);
+    arrangementMidiAutoTiming(dir / "midi-auto.adi", false);
+    arrangementMidiAutoTiming(dir / "midi-auto-overdub.adi", true);
+    unsupportedFormatWhileRecordingLandsTake(dir, true);
+    unsupportedFormatWhileRecordingLandsTake(dir, false);
+    dropoutDuringMidiAndAudioRecordingContinues(dir);
+    mixedPunchOutKeepsCompensatedAudioTail(dir);
+    pendingLoopStart(dir, true);
+    pendingLoopStart(dir, false);
 }
 
 static bool documentLifetime(test::TempDirectory &temp);
@@ -15389,7 +16183,17 @@ int main(int argc, char **argv) {
         longTakeStopResponse(speedDir.path());
         return failures != 0;
     }
+    const auto checkBoundaries = [] {
+        test::TempDirectory boundaryDir("ui_document", "recording-boundaries");
+        recordingBoundaries(boundaryDir.path());
+    };
+    if (argc == 2 && std::string_view(argv[1]) == "--recording-boundaries-only") {
+        checkBoundaries();
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
     test::Groups groups(argc, argv, checks);
+    groups.run("record", "recording-boundaries", checkBoundaries);
     if (groups.begin("files", "waveforms-and-backup")) {
         {
             test::TempDirectory waveDir("ui_document", "wave-detail");
@@ -15452,8 +16256,6 @@ int main(int argc, char **argv) {
         arrangementMidiRecord(mixedRecordingDir.path() / "mixed.adi", true);
         test::TempDirectory quantizedRecordingDir("ui_document", "record-quantized-mixed");
         arrangementMidiRecord(quantizedRecordingDir.path() / "quantized-mixed.adi", true, true);
-        arrangementMidiAutoTiming(recordDir.path() / "midi-auto.adi", false);
-        arrangementMidiAutoTiming(recordDir.path() / "midi-auto-overdub.adi", true);
     }
     if (groups.begin("record", "midi-loop")) {
         test::TempDirectory midiLoopDir("ui_document", "midi-loop");

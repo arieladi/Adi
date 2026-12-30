@@ -333,6 +333,7 @@ public:
     struct DriverClock {
         std::int64_t sample = 0, streamedFrames = 0, loopBegin = 0, loopEnd = 0;
         std::uint64_t revision = 0;
+        double sampleRate = 0;
         bool playing = false;
         bool selectionPlayback = false;
     };
@@ -650,6 +651,7 @@ public:
     /// override or insert marker, like RenderBlock::startPlayback.
     [[nodiscard]] bool recordingStartsAfterLoop(std::int64_t insertTick,
                                                 std::optional<std::int64_t> playingSample) const noexcept;
+    [[nodiscard]] bool live() const noexcept { return live_; }
     bool startRecording(const AudioRecordingSpec&,std::string& error);
     [[nodiscard]] AudioInputRecorder& recording() noexcept;
     // Owner-only track focus. Wake the affected instruments without changing
@@ -791,6 +793,7 @@ private:
     // Borrowed from the recorder for one rendered slice. Graph workers join
     // before the driver clears it or acquires the next recorder snapshot.
     std::span<const std::int64_t> recordingAudioTracks_;
+    std::span<const std::int64_t> recordingMidiReplaceTracks_;
     std::string recordingProject_;
     struct MetronomeVoice {
         MetronomeSound sound = MetronomeSound::Classic;
@@ -863,7 +866,7 @@ private:
     };
     void prepareSourceReadiness(TimingView&, const ClipPlayback&);
     void prepareMidiHardware(TimingView&, const rows::Model&, const TimingView* previous);
-    void prepareMidiInput(TimingView&, const rows::Model&, const MidiClips&);
+    void prepareMidiInput(TimingView&, const rows::Model&, MidiClips&);
     void prepareMidiPreview(TimingView&, const rows::Model&);
     [[nodiscard]] const LiveMidiInput::PreviewRoute* midiPreviewRoute(std::int64_t track) const noexcept;
     void clearMidiPreviewDevice() noexcept;
@@ -923,6 +926,7 @@ private:
     void retryReaderSwap();
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};
     std::atomic<std::int64_t> driverSample_{0}, driverStreamed_{0}, driverLoopBegin_{0}, driverLoopEnd_{0};
+    std::atomic<double> driverSampleRate_{0};
     std::atomic<bool> driverPlaying_{false}, driverSelectionPlayback_{false};
     std::atomic<bool> recordingForDevices_{false}; // SC-333
     bool loopApplied_=false,loopOn_=false;

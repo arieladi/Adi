@@ -158,6 +158,17 @@ public:
     std::vector<LaunchMidiClip> launchClips;
     std::int64_t launchTrack = 0;
     std::uint16_t pitchChase = 0;
+    const std::span<const std::int64_t>* recordingTracks = nullptr;
+    [[nodiscard]] bool mutedForRecording() const noexcept {
+        if (!recordingTracks || recordingTracks->empty())
+            return false;
+        const auto* data = recordingTracks->data();
+        const auto count = recordingTracks->size();
+        for (std::size_t i = 0; i < count; ++i)
+            if (data[i] == launchTrack)
+                return true;
+        return false;
+    }
 
     [[nodiscard]] LaunchMidiRevision launchRevision() const noexcept {
         return {generation, controllerVersion->identity.route->generation};
@@ -775,6 +786,12 @@ public:
             state->expected = -1;
             return released;
         }
+        if (mutedForRecording()) {
+            pitchChase = 0;
+            const bool released = leaveArrangement(out, begin);
+            state->expected = -1;
+            return released;
+        }
         if (!sendStopChannels(out, begin)) return false;
         if(discontinuity) {
             const bool changedControls=state->controllerGeneration!=controllerGeneration;
@@ -1079,6 +1096,10 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
         source->monitorInputOnly = monitorInputOnly;
         source->launchTrack = track.id;
         source->launched = owned.launched;
+        if (previous) {
+            if (const auto old = previous->impl_->tracks.find(track.id); old != previous->impl_->tracks.end())
+                source->recordingTracks = old->second->recordingTracks;
+        }
         if (impl_->launchRuntime && impl_->launchRuntime->hasTrack(track.id) && !monitorInputOnly)
             source->launchRuntime = impl_->launchRuntime;
         impl_->tracks.emplace(track.id, std::move(source));
@@ -1405,6 +1426,11 @@ std::uint64_t MidiClips::droppedControllers() const noexcept {
         count += source->state->droppedControls.load(std::memory_order_relaxed);
     }
     return count;
+}
+void MidiClips::muteWhileRecording(std::int64_t track,
+                                   const std::span<const std::int64_t>& recordingTracks) noexcept {
+    if (const auto found = impl_->tracks.find(track); found != impl_->tracks.end())
+        found->second->recordingTracks = &recordingTracks;
 }
 std::vector<Node*> MidiClips::sourcesFor(std::int64_t id){const auto i=impl_->tracks.find(id);return i==impl_->tracks.end()?std::vector<Node*>{}:std::vector<Node*>{i->second.get()};}
 std::shared_ptr<std::uint16_t> MidiClips::pitchChaseFor(std::int64_t track) const noexcept {

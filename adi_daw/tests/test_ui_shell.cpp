@@ -45700,7 +45700,7 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     const auto scrubSample = static_cast<std::int64_t>(tempo->ticksToSeconds(3840) * mailbox.sampleRate());
     check(root.playFrom(3840), "scrub playback also consumes a waiting Record");
     block();
-    check(starts == 5 && document->recording() && mailbox.position() == scrubSample + io.frames,
+    check(starts == 5 && startedAt == 3840 && document->recording() && mailbox.position() == scrubSample + io.frames,
           "scrub playback records from the requested position");
     check(root.command(AppCommands::Stop), "stop recording from scrub playback");
     block();
@@ -45741,6 +45741,22 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     check(root.command(AppCommands::Stop), "stop the waiting Record's take");
     block();
     check(document->settleRecording(), "settle the waiting Record's take");
+
+    // Selection playback auditions a range without starting the waiting take.
+    selectRightToLeft();
+    auto &selection = root.arrangement.geometry.selection;
+    selection.insert = selection.start = 2 * textproj::kPPQ;
+    selection.end = textproj::kPPQ;
+    root.publishSelection();
+    record.clicked(shift);
+    block();
+    check(record.getToggleState() && starts == 7, "Record waits before Play Selection");
+    check(root.command(AppCommands::PlaySelection), "audition the selected beat");
+    block();
+    check(mailbox.playing() && !record.getToggleState() && !document->recording() && starts == 7,
+          "Play Selection clears the wait without starting a recording");
+    check(root.command(AppCommands::Stop), "stop selection playback");
+    block();
 
     check(root.armTrack(4, false), "disarm the last audio track before testing refused Record starts");
     document->setAutomationArmed(false); // SC-335 allows recording automation without an armed track.
