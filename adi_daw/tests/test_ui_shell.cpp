@@ -23164,6 +23164,131 @@ void cropMidiEnvelopes(AppCommands &commands, const std::filesystem::path &dir) 
           lanes.ok && lanes.lanes.size() == 1 && lanes.lanes.front().points.size() == 2 &&
           lanes.lanes.front().points.front().timeTicks == 0, ("SC-598: clamp a crop crossing the left edge to the clip " + root.error()).c_str());
 
+    // Duplicate Loop, Duplicate Time, Insert Time and Delete Time keep stepped and curved MIDI controller lanes in sync.
+    check(root.insertMidiClips({2}, 8 * beat, 12 * beat), "insert a looped clip for MIDI envelope time commands");
+    root.frame();
+    const auto thirdId = root.arrangement.geometry.selection.clip;
+    const auto *third = panel.details();
+    if (!third || third->id != thirdId) {
+        check(false, "open the third clip for MIDI envelope time commands");
+        return;
+    }
+    const std::array expRamp{controllers::Point{1, 0, 0.1, 0.6f, static_cast<std::uint8_t>(engine::CurveShape::Exp)},
+                             controllers::Point{2, 4 * beat, 0.9, 0.f, 0}};
+    const std::array sRamp{controllers::Point{1, 0, 0.1, 0.8f, static_cast<std::uint8_t>(engine::CurveShape::SCurve)},
+                           controllers::Point{2, 4 * beat, 0.9, 0.f, 0}};
+    const std::array bezRamp{controllers::Point{1, 0, 0.1, 0.7f, static_cast<std::uint8_t>(engine::CurveShape::Bezier)},
+                             controllers::Point{2, 4 * beat, 0.9, 0.f, 0}};
+    auto thirdSeed = addNote(*third, 0, 4 * beat, 64, 96);
+    thirdSeed.ops.push_back(controllers::writeRequest({250, thirdId, 3, 64}, pedal));
+    thirdSeed.ops.push_back(controllers::writeRequest({251, thirdId, 3, 1}, expRamp));
+    thirdSeed.ops.push_back(controllers::writeRequest({252, thirdId, 3, 11}, sRamp));
+    thirdSeed.ops.push_back(controllers::writeRequest({253, thirdId, 3, 74}, bezRamp));
+    check(root.submitEdits(std::move(thirdSeed.ops)), "seed sustain pedal and curved CC ramps on the looped clip");
+    root.frame();
+    panel.showEnvelopes(false);
+    const auto thirdBefore = controllers::readLanes(document->store(), thirdId);
+    const auto timeEditBase = History(document->store()).head();
+    const auto undoTimeEdit = [&](const char *label) {
+        const bool changed = History(document->store()).head() != timeEditBase;
+        check(changed && root.command(AppCommands::Undo) && History(document->store()).head() == timeEditBase &&
+                  controllers::readLanes(document->store(), thirdId).lanes == thirdBefore.lanes, label);
+        root.frame();
+    };
+    const auto readThirdLane = [&](int cc) {
+        const auto all = controllers::readLanes(document->store(), thirdId);
+        for (const auto &entry : all.lanes)
+            if (entry.controller == cc)
+                return entry.points;
+        return std::vector<controllers::Point>{};
+    };
+    const auto evalPoints = [](const std::vector<controllers::Point> &pts, std::int64_t tick) -> double {
+        if (pts.empty())
+            return -1.0;
+        const auto right = std::upper_bound(pts.begin(), pts.end(), tick,
+                                            [](std::int64_t t, const controllers::Point &p) { return t < p.timeTicks; });
+        if (right == pts.begin())
+            return pts.front().value;
+        const auto &left = *(right - 1);
+        if (right == pts.end() || left.timeTicks == tick || left.curve == 0)
+            return left.value;
+        const double x = static_cast<double>(tick - left.timeTicks) /
+                         static_cast<double>(right->timeTicks - left.timeTicks);
+        return engine::curveValue(left.value, right->value, x, left.curve, left.tension);
+    };
+    const auto evalSource = [&](const std::array<controllers::Point, 2> &src, std::int64_t tick) -> double {
+        const double x = std::clamp(static_cast<double>(tick) / static_cast<double>(4 * beat), 0.0, 1.0);
+        return engine::curveValue(src[0].value, src[1].value, x, src[0].curve, src[0].tension);
+    };
+
+    check(panel.notes.duplicateLoop(), "Duplicate Loop copies sustain pedal and curved ramps with notes");
+    const auto doubled = readThirdLane(64);
+    const auto doubledExp = readThirdLane(1);
+    check(doubled.size() == 4 && doubled[0].timeTicks == 0 && doubled[0].value == 1. &&
+              doubled[1].timeTicks == 3 * beat && doubled[1].value == 0. &&
+              doubled[2].timeTicks == 4 * beat && doubled[2].value == 1. &&
+              doubled[3].timeTicks == 7 * beat && doubled[3].value == 0.,
+          "Duplicate Loop copies the sustain pedal envelope into the second half of the doubled loop");
+    check(std::abs(evalPoints(doubledExp, 2 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(doubledExp, 6 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9,
+          "Duplicate Loop repeats an exponential CC ramp faithfully across both loop halves");
+    undoTimeEdit("one Undo restores the original loop and controller streams");
+
+    panel.notes.selectTime(9 * beat, 10 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Insert), "Insert Time splits ramps and shifts later release");
+    const auto inserted = readThirdLane(64);
+    const auto insertedExp = readThirdLane(1);
+    const auto insertedS = readThirdLane(11);
+    const auto insertedBez = readThirdLane(74);
+    check(inserted.size() == 2 && inserted[0].timeTicks == 0 && inserted[1].timeTicks == 4 * beat,
+          "Insert Time shifts controller breakpoints at or after the selection start");
+    check(std::abs(evalPoints(insertedExp, beat / 2) - evalSource(expRamp, beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(insertedExp, 3 * beat / 2) - evalSource(expRamp, beat)) < 1e-9 &&
+              std::abs(evalPoints(insertedExp, 3 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(insertedS, 3 * beat) - evalSource(sRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(insertedBez, 3 * beat) - evalSource(bezRamp, 2 * beat)) < 2e-3,
+          "Insert Time holds curved ramps across the inserted silence and preserves curve shape before and after");
+    undoTimeEdit("undo Insert Time");
+
+    panel.notes.selectTime(9 * beat, 11 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Delete), "Delete Time cuts curved ramps across both edges");
+    const auto deletedExp = readThirdLane(1);
+    const auto deletedS = readThirdLane(11);
+    const auto deletedBez = readThirdLane(74);
+    check(std::abs(evalPoints(deletedExp, beat / 2) - evalSource(expRamp, beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedExp, beat + beat / 2) - evalSource(expRamp, 3 * beat + beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedS, beat / 2) - evalSource(sRamp, beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedS, beat + beat / 2) - evalSource(sRamp, 3 * beat + beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedBez, beat / 2) - evalSource(bezRamp, beat / 2)) < 2e-3 &&
+              std::abs(evalPoints(deletedBez, beat + beat / 2) - evalSource(bezRamp, 3 * beat + beat / 2)) < 2e-3,
+          "Delete Time subdivides Exp, SCurve and Bezier ramps at both cut boundaries");
+    undoTimeEdit("undo Delete Time on curved ramps");
+
+    panel.notes.selectTime(10 * beat, 12 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Delete), "Delete Time removes sustain release in range without sticking pedal");
+    const auto afterCut = readThirdLane(64);
+    check(afterCut.size() == 2 && afterCut[0].timeTicks == 0 && afterCut[0].value == 1. &&
+              afterCut[1].timeTicks == 2 * beat && afterCut[1].value == 0.,
+          "Delete Time preserves the post-cut sustain release at the splice boundary");
+    undoTimeEdit("undo Delete Time");
+
+    panel.notes.selectTime(9 * beat, 11 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Duplicate), "Duplicate Time copies curved ramp interior across cuts");
+    const auto dupExp = readThirdLane(1);
+    const auto dupS = readThirdLane(11);
+    const auto dupBez = readThirdLane(74);
+    panel.showEnvelopes(true);
+    root.frame();
+    check(editor.isVisible() && editor.chooseLane(253) && editor.lane() && editor.lane()->points == dupBez,
+          "the visible controller lane shows the duplicated curve");
+    check(std::abs(evalPoints(dupExp, 2 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(dupExp, 4 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(dupExp, 5 * beat + beat / 2) - evalSource(expRamp, 3 * beat + beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(dupS, 4 * beat) - evalSource(sRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(dupBez, 4 * beat) - evalSource(bezRamp, 2 * beat)) < 2e-3,
+          "Duplicate Time preserves curved ramp shapes in the original, duplicated copy and shifted tail");
+    undoTimeEdit("one Undo restores all controller streams after Duplicate Time");
+
     // Arrangement Crop Clip (focus outside NoteEditor) on an unlooped MIDI clip must also crop
     // controller envelopes, move Start/End markers, and trim the Arrangement clip bounds.
     check(root.insertMidiClips({2}, 12 * beat, 16 * beat), "SC-598: insert unlooped Arrangement crop clip");
@@ -23177,8 +23302,8 @@ void cropMidiEnvelopes(AppCommands &commands, const std::filesystem::path &dir) 
         return;
     }
     auto arrSeed = addNote(*arrRead.clip, 0, 4 * beat, 64, 96);
-    arrSeed.ops.push_back(controllers::writeRequest({250, arrClip, 2, controllers::kPitchBend}, wheel));
-    arrSeed.ops.push_back(controllers::writeRequest({251, arrClip, 3, 64}, pedal));
+    arrSeed.ops.push_back(controllers::writeRequest({350, arrClip, 2, controllers::kPitchBend}, wheel));
+    arrSeed.ops.push_back(controllers::writeRequest({351, arrClip, 3, 64}, pedal));
     check(root.submitEdits(std::move(arrSeed.ops)), "SC-598: seed note, pitch ramp and sustain on Arrangement clip");
     root.frame();
     const auto arrBefore = controllers::readLanes(document->store(), arrClip);
@@ -23368,6 +23493,23 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
     check(editor.lane() && editor.lane()->channel == 15 && editor.lane()->controller == 128 &&
               editor.lane()->points.size() == 1 && std::abs(editor.lane()->points.front().value - .75) < .01,
           "SC-596: draw channel pressure separately from pitch bend and CC");
+    if (editor.lane() && !editor.lane()->points.empty()) {
+        // A single breakpoint after clip start is held leftward during playback and must be drawn there too.
+        const auto firstValue = editor.lane()->points.front().value;
+        const auto holdMid = editor.pointPosition({0, beat / 2, firstValue});
+        const auto holdAfter = editor.pointPosition({0, 3 * beat / 2, firstValue});
+        const auto snapshot = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+        const int px = juce::roundToInt(holdMid.x), afterX = juce::roundToInt(holdAfter.x);
+        const int py = std::clamp(juce::roundToInt(holdMid.y), 0, snapshot.getHeight() - 1);
+        bool drawnPrefix = false;
+        for (int dy = -1; dy <= 1; ++dy) {
+            const auto pixel = snapshot.getPixelAt(px, std::clamp(py + dy, 0, snapshot.getHeight() - 1));
+            if (pixel != look::lane && pixel != look::pianoLine && pixel != look::panel)
+                drawnPrefix = true;
+        }
+        check(drawnPrefix && snapshot.getPixelAt(px, py) == snapshot.getPixelAt(afterX, py),
+              "ClipControllerEditor draws the held prefix before the first breakpoint to match playback");
+    }
     const auto movedPressure = editor.pointPosition({0, 2 * beat, .25});
     editor.mouseDown(pressAt(editor, pressurePoint));
     editor.mouseDrag(dragAt(editor, pressurePoint, movedPressure));
@@ -25950,6 +26092,66 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(root.command(AppCommands::Undo), "undo");
         root.frame();
         check(details().scale.local && ed.scaleOn(), "Undo gives the clip its scale back");
+
+        // Fold to Scale and Fold to Notes move chords along visible folded rows for vertical drags and Up/Down arrows.
+        check(ed.keyPressed(key('g')) && ed.scaleFolded() && ed.keys.isFolded(), "enter Fold to Scale in C Major");
+        const int scaleRowsBefore = ed.keys.rowCount();
+        ed.select({2, 4}); // E3 (64) and G3 (67)
+        check(ed.keyPressed(key(juce::KeyPress::upKey)) && note(2).key == 65 && note(4).key == 69 &&
+                  ed.keys.rowCount() == scaleRowsBefore,
+              "Up arrow in Fold to Scale moves E3+G3 diatonically to F3+A3 without creating out-of-scale rows");
+        check(ed.keyPressed(key(juce::KeyPress::downKey)) && note(2).key == 64 && note(4).key == 67,
+              "Down arrow in Fold to Scale steps back to E3+G3");
+        const auto beforeOctave = History(*store).head();
+        check(ed.keyPressed(key(juce::KeyPress::upKey, shift)) && note(2).key == 76 && note(4).key == 79,
+              "Shift+Up still moves by an octave in Fold to Scale");
+        check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo), "undo folded octave");
+        root.frame();
+        ed.select({2, 4});
+        const auto eBox = *ed.boxOf(note(2));
+        const juce::Point<float> grabE(static_cast<float>(static_cast<int>(eBox.x + eBox.width / 2)),
+                                       static_cast<float>(eBox.y + eBox.height / 2));
+        const juce::Point<float> upOneRow(grabE.x, grabE.y - static_cast<float>(ed.keys.keyHeight));
+        ed.mouseDown(pressAt(ed, grabE));
+        ed.mouseDrag(dragAt(ed, grabE, upOneRow));
+        ed.mouseUp(pressAt(ed, upOneRow));
+        check(note(2).key == 65 && note(4).key == 69 && ed.keys.rowCount() == scaleRowsBefore,
+              "dragging a chord up one visible row in Fold to Scale keeps every note in scale");
+        check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo), "undo folded drag");
+        root.frame();
+        ed.select({2, 4});
+        const auto beforeCopyCount = details().notes.size();
+#if JUCE_MAC
+        const auto foldedCopy = juce::ModifierKeys::altModifier;
+#else
+        const auto foldedCopy = juce::ModifierKeys::ctrlModifier;
+#endif
+        ed.mouseDown(pressAt(ed, grabE));
+        ed.mouseDrag(dragAt(ed, grabE, upOneRow, foldedCopy));
+        ed.mouseUp(pressAt(ed, upOneRow, foldedCopy));
+        const auto copies = ed.selected();
+        check(details().notes.size() == beforeCopyCount + 2 && copies.size() == 2 &&
+                  note(2).key == 64 && note(4).key == 67 &&
+                  ((note(copies[0]).key == 65 && note(copies[1]).key == 69) ||
+                   (note(copies[1]).key == 65 && note(copies[0]).key == 69)),
+              "copy drag creates F3 and A3 one folded row above E3 and G3 and keeps the originals");
+        check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo) &&
+                  History(*store).head() == beforeOctave, "one Undo restores the notes before folded copy");
+        root.frame();
+        check(ed.keyPressed(key('f')) && ed.folded(), "enter Fold to Notes");
+        const int noteRowsBefore = ed.keys.rowCount();
+        ed.select({1}); // C3 (60)
+        check(ed.keyPressed(key(juce::KeyPress::upKey)) && note(1).key == 61 &&
+                  ed.keyPressed(key(juce::KeyPress::upKey)) && note(1).key == 64 &&
+                  ed.keys.rowCount() <= noteRowsBefore,
+              "Up arrow in Fold to Notes steps across visible folded rows without spawning new rows");
+        for (int i = 0; i < 2; ++i)
+            check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo), "undo a folded row step");
+        check(History(*store).head() == beforeOctave, "the two moves undo independently");
+        root.frame();
+        check(ed.keyPressed(key('f')) && !ed.folded() && ed.keyPressed(key('g')) && !ed.scaleFolded(),
+              "leave Fold to Notes and Fold to Scale");
+        ed.select({});
     }
 
     // The Status Bar reads the selected notes (manual 3.2; the text as measured on Live).
@@ -26164,6 +26366,49 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(panel.typeField(Field::QuantizeSwing, "0") && panel.chooseQuantize(1), "restore zero swing and the editing grid");
         root.frame();
         check(note(2).startTicks == beat, "and the note is back on its beat");
+        // Quantize removes same-pitch collisions and trims overlapping tails in one undoable step.
+        check(submitter.submit(std::vector<OpRequest>{
+                  op("note.insert", {{"clip", 11}, {"note", 81}, {"start", 7 * beat + beat / 8}, {"dur", beat}, {"key", 76}}, "Add Note"),
+                  op("note.insert", {{"clip", 11}, {"note", 82}, {"start", 7 * beat + beat / 4}, {"dur", beat}, {"key", 76}}, "Add Note")}).ok,
+              "insert two loose E4 notes that snap onto the same beat");
+        root.frame();
+        check(panel.chooseQuantize(2), "choose 1/4 quantize grid for collision check");
+        ed.select({81, 82});
+        const auto beforeCollision = previousEdit();
+        check(ed.quantize() && panel.details() != nullptr &&
+                  std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                                [](const engine::ClipNote &n) { return n.key == 76; }) == 1 &&
+                  submitter.nextUndo() && submitter.nextUndo()->txnId != beforeCollision &&
+                  submitter.nextUndo()->label == "Quantize Notes",
+              "NoteEditor::quantize deduplicates same-pitch notes snapping to one beat");
+        check(root.command(AppCommands::Undo), "undo colliding Quantize restores both notes");
+        root.frame();
+        check(std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                            [](const engine::ClipNote &n) { return n.key == 76; }) == 2,
+              "both loose E4 notes return after one Undo");
+        // Arrangement-level Quantize also cleans up overlaps in one undo step.
+        ed.select({});
+        ed.contextOverride = false;
+        root.selectClip(11);
+        root.frame();
+        const auto beforeArrangementSnap = previousEdit();
+        check(root.canQuantizeArrangement() && root.command(AppCommands::Quantize),
+              "Arrangement Quantize runs on the selected MIDI clip");
+        root.frame();
+        check(panel.details() != nullptr &&
+                  std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                                [](const engine::ClipNote &n) { return n.key == 76; }) == 1,
+              "Arrangement Quantize cleans up same-pitch collisions");
+        check(previousEdit() != beforeArrangementSnap && root.command(AppCommands::Undo) &&
+                  previousEdit() == beforeArrangementSnap, "one Undo takes back Arrangement Quantize");
+        ed.contextOverride.reset();
+        root.frame();
+        check(panel.details() != nullptr &&
+                  std::count_if(panel.details()->notes.begin(), panel.details()->notes.end(),
+                                [](const engine::ClipNote &n) { return n.key == 76; }) == 2 &&
+                  root.command(AppCommands::Undo) && panel.chooseQuantize(1),
+              "Arrangement Quantize Undo restores both E4 notes; cleanup removes them and restores the editing grid");
+        root.frame();
         ed.select({});
         panel.setToolsTab(0);
     }
@@ -27886,6 +28131,56 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
               "Time Range in the Duration chooser: Set Length fits the selected notes to the range");
         ed.select({});
     }
+
+    // A looped clip at bar 1 with Start past loopStart still exposes the earlier part of the loop and its ruler/bar lines.
+    {
+        check(submitter.submit(op("track.create", {{"id", 2}, {"kind", "midi"}, {"name", "LoopTrack"}, {"index", 1}}, "Create track")).ok &&
+                  submitter.submit(op("clip.create", {{"id", 12}, {"track", 2}, {"kind", "midi"}, {"name", "OffsetLoop"},
+                                                      {"pos", 0}, {"length", 4 * bar}}, "Create clip")).ok &&
+                  submitter.submit(op("clip.setLoop", {{"id", 12}, {"on", true}, {"start", 0}, {"length", 2 * bar}}, "Set Loop")).ok &&
+                  submitter.submit(op("clip.setStartMarker", {{"id", 12}, {"ticks", 6 * beat}}, "Set Clip Start")).ok &&
+                  submitter.submit(op("note.insert", {{"clip", 12}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 60}}, "Add Note")).ok,
+              "create a bar-1 looped clip whose Start marker lies six beats into a two-bar loop");
+        root.mark(DirtySet::All);
+        root.frame();
+        root.selectClip(12);
+        root.showClipView();
+        root.frame();
+        const auto *offsetClip = panel.details();
+        const auto firstBox = offsetClip && !offsetClip->notes.empty() ? ed.boxOf(offsetClip->notes.front()) : std::nullopt;
+        const auto playheadAtWrap = offsetClip ? noteEditorPlayheadTick(*offsetClip, 2 * beat) : std::int64_t{0};
+        ed.time.left = -2.0;
+        panel.selectorDrag(-0.5, 0);
+        const bool selectorKeptPreOrigin = ed.time.left <= -6.0;
+        ed.time.pan(-10000.);
+        ed.time.scale = 80.;
+        ed.time.grid.fixed = true;
+        ed.time.grid.fixedQuarters = 0.5;
+        int negativeSubdivisions = 0;
+        ed.time.forEachRulerSubdivision(-6 * beat, -1, root.reader().meters(),
+                                        [&](std::int64_t tick, const std::optional<BarPosition> &) {
+                                            if (tick < 0)
+                                                ++negativeSubdivisions;
+                                        });
+        const auto snapshot = ed.createComponentSnapshot(ed.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+        const auto preRuler = ed.rulerArea();
+        const auto area = ed.notesArea();
+        const int bar0X = area.getX() + static_cast<int>(ed.time.drawableX(-4 * beat));
+        const int gridOnlyX = area.getX() + static_cast<int>(ed.time.drawableX(-4 * beat + beat / 2));
+        bool drewBar0Ruler = false;
+        if (bar0X >= preRuler.getX() && bar0X < preRuler.getRight())
+            for (int y = preRuler.getY(); y < preRuler.getBottom(); ++y)
+                if (snapshot.getPixelAt(bar0X, y) != look::band)
+                    drewBar0Ruler = true;
+        const bool drewBar0Grid = bar0X >= area.getX() && bar0X < area.getRight() &&
+                                  gridOnlyX >= area.getX() && gridOnlyX < area.getRight() &&
+                                  snapshot.getPixelAt(bar0X, area.getY() + 2) != snapshot.getPixelAt(gridOnlyX, area.getY() + 2);
+        check(offsetClip && offsetClip->id == 12 && ed.time.minLeft <= -6.0 && ed.time.left <= -6.0 &&
+                  selectorKeptPreOrigin && firstBox && firstBox->x >= static_cast<double>(ed.notesArea().getX()) &&
+                  ed.time.tick(0.) == -6 * beat && playheadAtWrap == -6 * beat && ed.time.x(playheadAtWrap) >= 0. &&
+                  negativeSubdivisions > 0 && drewBar0Ruler && drewBar0Grid,
+              "notes, panning, selector drag, clicking, playhead, bar lines, bar numbers and ruler subdivisions all work before song tick 0");
+    }
 }
 
 void noteSelectionSpeed(AppCommands &commands, const std::filesystem::path &dir) {
@@ -28169,6 +28464,32 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     ed.mouseUp(pressAt(ed, onTheirs, shiftKey));
     check(panel.clip() == 11 && ed.selectedIn(12) == std::vector<std::uint64_t>{1} && ed.selected().empty(),
           "Shift and a click on the other clip's note selects it; the edited clip stays");
+    // A plain click on a note in the edited clip clears the foreign clip's selection before Delete.
+    ed.mouseDown(pressAt(ed, grab));
+    ed.mouseUp(pressAt(ed, grab));
+    check(ed.selected() == std::vector<std::uint64_t>{1} && ed.selectedIn(12).empty(),
+          "plain-clicking an unselected note in the edited clip clears foreign-clip selection");
+    check(ed.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && panel.details()->notes.empty() &&
+              panel.others()[0].details.notes.size() == 1,
+          "Delete after plain-clicking clip 11 leaves clip 12 untouched");
+    check(root.command(AppCommands::Undo), "restore notes after plain-click Delete in clip 11");
+    root.frame();
+    // Plain-clicking a note in clip 12 while clip 11's note is selected also clears clip 11's selection.
+    ed.mouseDown(pressAt(ed, grab));
+    ed.mouseUp(pressAt(ed, grab));
+    ed.mouseDown(pressAt(ed, onTheirs));
+    ed.mouseUp(pressAt(ed, onTheirs));
+    check(panel.clip() == 12 && ed.selected() == std::vector<std::uint64_t>{1} && ed.selectedIn(11).empty(),
+          "plain-clicking a note in another clip switches to it and clears the previous clip's selection");
+    check(ed.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && panel.details()->notes.empty() &&
+              panel.others()[0].details.notes.size() == 1,
+          "Delete after plain-clicking clip 12 leaves clip 11 untouched");
+    check(root.command(AppCommands::Undo), "restore notes after plain-click Delete in clip 12");
+    root.frame();
+    check(panel.activate(11), "return to clip 11");
+    ed.select({});
+    ed.mouseDown(pressAt(ed, onTheirs, shiftKey));
+    ed.mouseUp(pressAt(ed, onTheirs, shiftKey));
     ed.mouseDown(pressAt(ed, onTheirs, shiftKey));
     ed.mouseUp(pressAt(ed, onTheirs, shiftKey));
     check(ed.selectedIn(12).empty() && !ed.anySelected(), "and again takes it out");
@@ -28193,6 +28514,43 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
     ed.setFold(true);
     check(ed.keys.rowCount() == 2 && ed.keys.rowOf(60) == 0 && ed.keys.rowOf(53) == 1, "Fold keeps the key tracks any shown clip uses");
     ed.setFold(false);
+
+    // Tools and Duplicate respect secondary-clip selections and preserve them across commits.
+    {
+        const auto foreignBox = *ed.boxOf(theirs(), panel.others()[0].details);
+        const juce::Point<float> onForeign(static_cast<float>(static_cast<int>(foreignBox.x + foreignBox.width / 2)),
+                                           static_cast<float>(foreignBox.y + foreignBox.height / 2));
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        check(panel.clip() == 11 && ed.selected().empty() && ed.selectedIn(12) == std::vector<std::uint64_t>{1},
+              "select clip 12's note alone before testing tools and Duplicate");
+        check(panel.transpose(12) && mine().key == mineKey && theirs().key == theirKey + 12 &&
+                  ed.selected().empty() && ed.selectedIn(12) == std::vector<std::uint64_t>{1},
+              "Transpose with only another clip's note selected rewrites that clip and leaves the active clip untouched");
+        check(root.command(AppCommands::Undo), "undo multi-clip transpose");
+        root.frame();
+        const auto beforeDuplicateOther = History(*store).head();
+        check(ed.duplicate() && panel.details()->notes.size() == 1 && panel.others()[0].details.notes.size() == 2 &&
+                  ed.selected().empty() && ed.selectedIn(12).size() == 1 && ed.selectedIn(12).front() != 1,
+              "Duplicate with only another clip's note selected copies that note and selects the new copy");
+        check(History(*store).head() != beforeDuplicateOther && root.command(AppCommands::Undo) &&
+                  History(*store).head() == beforeDuplicateOther, "undo multi-clip duplicate");
+        root.frame();
+        // With notes selected in both clips, tools and Duplicate update both clips and advance both selections.
+        check(ed.keyPressed(all) && panel.runTool(ClipViewPanel::Tool::Double) &&
+                  mine().durationTicks == 2 * beat && theirs().durationTicks == 2 * beat && submitter.nextUndo()->opCount == 2,
+              "Double acts on selected notes in both clips in one undo step");
+        check(root.command(AppCommands::Undo), "undo multi-clip double");
+        root.frame();
+        check(ed.keyPressed(all) && ed.duplicate() && panel.details()->notes.size() == 2 &&
+                  panel.others()[0].details.notes.size() == 2 && ed.selected().size() == 1 && ed.selected().front() != 1 &&
+                  ed.selectedIn(12).size() == 1 && ed.selectedIn(12).front() != 1,
+              "Duplicate across two clips copies both and selects the new copies in each clip");
+        check(root.command(AppCommands::Undo), "undo multi-clip duplicate of both");
+        root.frame();
+        ed.select({});
+    }
 
     // The panels act on every shown clip; the title counts them; notes copied from several go back each into its own (manual 10.8).
     {
@@ -28272,6 +28630,133 @@ void clipViewMulti(AppCommands &commands, const std::filesystem::path &dir) {
         check(root.command(AppCommands::Undo), "undo");
         root.frame();
         check(panel.activate(firstClip) && edited().id == firstClip, "the first clip is the edited one again");
+        ed.select({});
+    }
+
+    // Single-clip Paste, Stretch, Velocity lane Draw Mode, Velocity drag and Chance drag respect multi-clip selections.
+    {
+        const auto command = juce::ModifierKeys::commandModifier;
+        const auto foreignBox = *ed.boxOf(theirs(), panel.others()[0].details);
+        const juce::Point<float> onForeign(static_cast<float>(static_cast<int>(foreignBox.x + foreignBox.width / 2)),
+                                           static_cast<float>(foreignBox.y + foreignBox.height / 2));
+        // 1. Single-clip Paste clears any stale foreign-clip selection so a later Delete leaves the foreign clip alone.
+        ed.select({1});
+        check(ed.keyPressed(juce::KeyPress('c', command, 0)), "copy a single note from clip 11");
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        check(ed.selected().empty() && ed.selectedIn(12) == std::vector<std::uint64_t>{1},
+              "clip 12's note selected before single-clip Paste");
+        ed.selectTime(beat, beat);
+        check(ed.keyPressed(juce::KeyPress('v', command, 0)) && panel.details()->notes.size() == 2 &&
+                  ed.selectedIn(12).empty(),
+              "single-clip Paste clears foreign-clip selection");
+        check(ed.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)) && panel.details()->notes.size() == 1 &&
+                  panel.others()[0].details.notes.size() == 1,
+              "Delete after single-clip Paste removes only the pasted note and leaves clip 12 untouched");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo), "undo delete and paste");
+        root.frame();
+
+        // 2. Stretch ignores clip 11's time selection when only clip 12 is selected, and stretches both clips on Ctrl+A.
+        ed.select({});
+        ed.selectTime(0, 2 * bar);
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        check(ed.selected().empty() && ed.selectedIn(12).size() == 1 && !ed.stretchSpan().has_value(),
+              "Stretch does not expose clip 11's time-range marker while only clip 12's note is selected");
+        ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        check(ed.keyPressed(all), "select both clips' notes for multi-clip Stretch");
+        const auto span = ed.stretchSpan();
+        const auto mineDur0 = mine().durationTicks, theirStart0 = theirs().startTicks;
+        check(span.has_value() && span->first == 0 && span->second == bar + beat,
+              "Stretch spans both clips when notes are selected across them");
+        if (span) {
+            const auto strip = ed.stretchArea();
+            const juce::Point<float> endHandle(static_cast<float>(strip.getX() + static_cast<int>(ed.time.x(span->second))),
+                                               static_cast<float>(strip.getCentreY()));
+            const juce::Point<float> stretchedTo(static_cast<float>(strip.getX() + static_cast<int>(ed.time.x(2 * bar + 2 * beat))),
+                                                 endHandle.y);
+            ed.mouseDown(pressAt(ed, endHandle));
+            ed.mouseDrag(dragAt(ed, endHandle, stretchedTo));
+            ed.mouseUp(pressAt(ed, stretchedTo));
+            check(mine().durationTicks > mineDur0 && theirs().startTicks > theirStart0 && submitter.nextUndo()->opCount >= 2,
+                  "dragging the Stretch End marker stretches selected notes in both clips in one undo step");
+            check(root.command(AppCommands::Undo), "undo multi-clip Stretch");
+            root.frame();
+        }
+
+        // 3. Velocity lane Draw Mode with only clip 12 selected leaves clip 11 untouched; Velocity and Chance drags update both clips.
+        const auto vLane = ed.velocityArea().withTrimmedTop(1);
+        const int mineVel0 = mine().velocity, theirVel0 = theirs().velocity;
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        const auto beforeDraw = History(*store).head();
+        ed.setDrawMode(true);
+        const juce::Point<float> drawStart(static_cast<float>(vLane.getX() + static_cast<int>(ed.time.x(0))),
+                                           static_cast<float>(vLane.getBottom() - 6));
+        const juce::Point<float> drawEnd(drawStart.x + 12.f, drawStart.y);
+        ed.mouseDown(pressAt(ed, drawStart));
+        ed.mouseDrag(dragAt(ed, drawStart, drawEnd));
+        ed.mouseUp(pressAt(ed, drawEnd));
+        ed.setDrawMode(false);
+        check(mine().velocity == mineVel0 && History(*store).head() == beforeDraw,
+              "Velocity lane Draw Mode leaves unselected clip 11 untouched while only clip 12 is selected");
+        if (History(*store).head() != beforeDraw) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        ed.select({});
+        ed.mouseDown(pressAt(ed, onForeign, shiftKey));
+        ed.mouseUp(pressAt(ed, onForeign, shiftKey));
+        const auto typedLevel = [&](int digit) {
+            return ed.keyPressed(juce::KeyPress(digit)) && ed.keyPressed(juce::KeyPress(digit)) &&
+                   ed.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        };
+        check(typedLevel('6') && theirs().velocity == 66 && mine().velocity == mineVel0 &&
+                  ed.selectedIn(12).size() == 1, "typed Velocity affects only the selected secondary note");
+        if (History(*store).head() != beforeDraw) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        check(ed.keyPressed(all), "select both clips for multi-clip Velocity drag");
+        const juce::Point<float> vMarker(static_cast<float>(vLane.getX() + static_cast<int>(ed.time.x(0))),
+                                         static_cast<float>(static_cast<int>(velocityY(mineVel0, vLane.getY() + 5, vLane.getHeight() - 10))));
+        const juce::Point<float> vDown(vMarker.x, static_cast<float>(vLane.getBottom() - 6));
+        ed.mouseDown(pressAt(ed, vMarker));
+        ed.mouseDrag(dragAt(ed, vMarker, vDown));
+        ed.mouseUp(pressAt(ed, vDown));
+        check(mine().velocity < mineVel0 && theirs().velocity < theirVel0 && submitter.nextUndo()->opCount == 2,
+              "dragging a Velocity lane marker with both clips selected updates both clips in one undo step");
+        check(root.command(AppCommands::Undo), "undo multi-clip Velocity drag");
+        root.frame();
+
+        ed.showNoteLanes(true, true);
+        root.frame();
+        const auto cLane = ed.chanceArea().withTrimmedTop(1);
+        const int mineProb0 = mine().probability, theirProb0 = theirs().probability;
+        check(!cLane.isEmpty() && ed.keyPressed(all), "show Chance lane and select both clips");
+        if (!cLane.isEmpty()) {
+            const juce::Point<float> cMarker(static_cast<float>(cLane.getX() + static_cast<int>(ed.time.x(0))),
+                                             static_cast<float>(cLane.getY() + 5));
+            const juce::Point<float> cDown(cMarker.x, static_cast<float>(cLane.getBottom() - 6));
+            ed.mouseDown(pressAt(ed, cMarker));
+            ed.mouseDrag(dragAt(ed, cMarker, cDown));
+            ed.mouseUp(pressAt(ed, cDown));
+            check(mine().probability < mineProb0 && theirs().probability < theirProb0 && submitter.nextUndo()->opCount == 2,
+                  "dragging a Chance lane marker with both clips selected updates both clips in one undo step");
+            check(root.command(AppCommands::Undo), "undo multi-clip Chance drag");
+            root.frame();
+            const auto beforeChance = History(*store).head();
+            check(ed.keyPressed(all) && typedLevel('5') && mine().probability == 5500 && theirs().probability == 5500,
+                  "typed Chance reaches selected notes in both clips");
+            check(ed.keyPressed(juce::KeyPress(juce::KeyPress::downKey)) && mine().probability == 4500 &&
+                      theirs().probability == 4500, "Chance Down steps both clips together");
+            check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                      History(*store).head() == beforeChance, "two Undos take back the Chance key edits");
+            root.frame();
+        }
+        ed.showNoteLanes(true, false);
         ed.select({});
     }
 
@@ -61693,6 +62178,7 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--clip-controller-only") {
+        cropMidiEnvelopes(commands, temp.path());
         clipControllerEnvelope(commands, temp.path());
         std::printf("%d checks, %d failures (MIDI clip controller envelopes)\n", checks, failures);
         return failures ? 1 : 0;

@@ -849,6 +849,66 @@ void metersCountBars() {
     ui::forEachBar(10 * q, 16 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
     check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{11 * q, 4}, {14 * q, 5}, {15 * q, 6}}),
           "only the bars in the range, still numbered from the start");
+    bars.clear();
+    ui::forEachBar(-6 * q, 4 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); });
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, 1}, {4 * q, 2}}),
+          "forEachBar keeps clamping negative ticks at zero by default");
+    bars.clear();
+    ui::forEachBar(-6 * q, 4 * q, meters, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); }, -6 * q);
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{-4 * q, 0}, {0, 1}, {4 * q, 2}}),
+          "forEachBar visits negative bars when minTick allows pre-origin clip coordinates");
+    ui::ArrangementGeometry negativeGeo;
+    negativeGeo.clipEditor = true;
+    negativeGeo.left = -2.;
+    negativeGeo.minLeft = -2.;
+    negativeGeo.scale = 120.;
+    negativeGeo.grid.fixed = true;
+    negativeGeo.grid.fixedQuarters = 0.5;
+    std::vector<std::pair<std::int64_t, ui::BarPosition>> subs;
+    negativeGeo.forEachRulerSubdivision(-2 * q, 0, meters, [&](std::int64_t tick, const std::optional<ui::BarPosition> &at) {
+        if (at)
+            subs.emplace_back(tick, *at);
+    });
+    check(!subs.empty() && subs.front().first == -2 * q + q / 2 && subs.front().second == ui::BarPosition{0, 3, 3},
+          "forEachRulerSubdivision labels sub-beat ticks before song tick zero when minLeft is negative");
+    const std::vector<Meter> threeFour{{0, 3, 4}, {12 * q, 4, 4}};
+    check(ui::meterAt(-q, threeFour).numerator == 3 && ui::meterAt(-q, threeFour).denominator == 4 &&
+              ui::barPosition(-q, threeFour) == ui::BarPosition{0, 3, 1} &&
+              ui::barPosition(-3 * q, threeFour) == ui::BarPosition{0, 1, 1} &&
+              ui::barPosition(-4 * q, threeFour) == ui::BarPosition{-1, 3, 1},
+          "negative ticks inherit the opening non-4/4 meter in meterAt and barPosition");
+    bars.clear();
+    ui::forEachBar(-6 * q, 3 * q, threeFour, [&bars](std::int64_t tick, std::int64_t bar) { bars.emplace_back(tick, bar); }, -6 * q);
+    check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{-6 * q, -1}, {-3 * q, 0}, {0, 1}, {3 * q, 2}}),
+          "forEachBar steps pre-origin bars in 3/4 using the opening meter");
+    ui::ArrangementGeometry threeFourGeo;
+    threeFourGeo.clipEditor = true;
+    threeFourGeo.meters = &threeFour;
+    threeFourGeo.left = -6.;
+    threeFourGeo.minLeft = -6.;
+    threeFourGeo.scale = 120.;
+    threeFourGeo.grid.fixed = true;
+    threeFourGeo.grid.fixedQuarters = 4.0;
+    check(threeFourGeo.snap(-q, false) == -3 * q && threeFourGeo.snap(-q, true) == 0 &&
+              threeFourGeo.snap(-4 * q, false) == -6 * q && threeFourGeo.snap(-4 * q, true) == -3 * q,
+          "1-bar grid snaps pre-origin ticks to 3/4 bar lines");
+    threeFourGeo.grid.triplet = true;
+    check(threeFourGeo.snap(-q, false) == -2 * q && threeFourGeo.snap(-q, true) == 0,
+          "triplet 1-bar grid snaps pre-origin ticks by two-thirds of a 3/4 bar");
+    threeFourGeo.grid.triplet = false;
+    threeFourGeo.grid.fixedQuarters = 2.0;
+    check(threeFourGeo.snap(-q / 2, false) == -q && threeFourGeo.snap(-q / 2, true) == 0 &&
+              threeFourGeo.snap(-2 * q, false) == -3 * q && threeFourGeo.snap(-2 * q, true) == -q,
+          "sub-bar grid aligns to pre-origin 3/4 bar starts and caps at bar 1");
+    threeFourGeo.grid.fixedQuarters = 0.5;
+    subs.clear();
+    threeFourGeo.forEachRulerSubdivision(-3 * q, 0, threeFour, [&](std::int64_t tick, const std::optional<ui::BarPosition> &at) {
+        if (at)
+            subs.emplace_back(tick, *at);
+    });
+    check(!subs.empty() && subs.front().first == -3 * q + q / 2 && subs.front().second == ui::BarPosition{0, 1, 3} &&
+              subs.back().first == -q / 2 && subs.back().second == ui::BarPosition{0, 3, 3},
+          "forEachRulerSubdivision labels pre-origin 3/4 subdivisions from bar 0 beat 1");
 }
 
 void soloReturnAudibility() {

@@ -123,7 +123,7 @@ Payload& ensurePlayback(Store& store,Payload& image) {
 }
 void retainDetails(edit::RowEdits& plan,const Payload& image) {
     const auto id=detail::signedInteger(image.at("id"));
-    for(const char* table:{"clip_playback_details","clip_warp_fade_domains",clip_volume::kTable})
+    for(const char* table:{"clip_playback_details","clip_warp_fade_domains","clip_properties",clip_volume::kTable})
         if(image.at("children").contains(table))
             for(const auto& row:image.at("children").at(table))plan.set(table,id,row);
 }
@@ -218,12 +218,18 @@ void packet(Store& store,PreparedEdit& result,const char* name,const char* label
     }
     result.sourceFile=filename(store);result.ok=true;
 }
+std::int64_t wrapCut(std::int64_t position, std::int64_t begin, std::int64_t end) {
+    if(begin>=0 && end>begin && position>=end)
+        return begin+(position-begin)%(end-begin);
+    return position;
+}
 struct ImageCut {
     const char* position=nullptr;
     const char* length=nullptr;
     std::int64_t first=0,last=0,cut=0,beforeTicks=0,afterTicks=0;
     std::int64_t fadeIn=0,fadeOut=0,rightOffsetTicks=0;
     std::optional<std::int64_t> rightOffsetNs;
+    std::optional<std::int64_t> rightEndMarkerTicks;
     bool rightBeforeEnd = true;
 };
 ImageCut calculateImageCut(Payload& image,TimePoint point,
@@ -249,6 +255,19 @@ ImageCut calculateImageCut(Payload& image,TimePoint point,
     if(result.fadeIn<0 || result.fadeOut<0)throw std::runtime_error("split needs valid existing fades");
     result.rightOffsetTicks=edit::addTime(detail::signedInteger(old.at("content_offset_ticks")),result.beforeTicks);
     const auto& children = image.at("children");
+    if (kind == "midi" && old.at("loop_enabled") != 0 && !old.at("loop_len_ticks").is_null()) {
+        const auto loopStart = detail::signedInteger(old.at("loop_start_ticks"));
+        const auto loopLen = detail::signedInteger(old.at("loop_len_ticks"));
+        if (loopStart >= 0 && loopLen > 0) {
+            const auto loopEnd = edit::addTime(loopStart, loopLen);
+            result.rightOffsetTicks = wrapCut(result.rightOffsetTicks, loopStart, loopEnd);
+            if (children.contains("clip_properties") && !children.at("clip_properties").empty()) {
+                const auto& marker = children.at("clip_properties").front().at("end_marker_ticks");
+                if (!marker.is_null() && detail::signedInteger(marker) <= result.rightOffsetTicks)
+                    result.rightEndMarkerTicks = loopEnd;
+            }
+        }
+    }
     std::optional<bool> beforePhysicalEnd;
     if(kind=="audio") {
         const auto* clock=playback(image);
@@ -292,6 +311,11 @@ void keepRight(Payload& image,const ImageCut& cut) {
     row[cut.position]=cut.cut;row[cut.length]=cut.last-cut.cut;row["fade_in_ticks"]=0;
     row["fade_out_ticks"]=std::min(cut.fadeOut,cut.afterTicks);
     row["content_offset_ticks"]=cut.rightOffsetTicks;
+    if (cut.rightEndMarkerTicks) {
+        auto& properties = image["children"]["clip_properties"];
+        if (properties.is_array() && !properties.empty())
+            properties.front()["end_marker_ticks"] = *cut.rightEndMarkerTicks;
+    }
     if(cut.rightOffsetNs) {
         auto* clock=playback(image);
         if(!clock)throw std::runtime_error("right clip lost its captured source clock");
@@ -299,11 +323,6 @@ void keepRight(Payload& image,const ImageCut& cut) {
     }
 }
 std::int64_t sourceSampleRate(Store& store,std::int64_t id);
-std::int64_t wrapCut(std::int64_t position, std::int64_t begin, std::int64_t end) {
-    if(begin>=0 && end>begin && position>=end)
-        return begin+(position-begin)%(end-begin);
-    return position;
-}
 std::optional<double> volumeCutFrame(Store& store, Payload& image, const ImageCut& cut) {
     const auto& sources=image.at("children").at("audio_clips");
     if(sources.empty())return std::nullopt;

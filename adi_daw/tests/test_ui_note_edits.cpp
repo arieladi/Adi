@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -782,6 +783,55 @@ void overlaps() {
     ClipDetails elsewhere = c;
     elsewhere.id = 8;
     check(withOverlaps(elsewhere, addNote(c, 28 * beat, 4 * beat, 60)).ops.size() == 1, "another clip's ops in the batch are not this clip's");
+    {
+        // Quantize follows the same overlap rule: unselected tails trim, same-start collisions deduplicate,
+        // and newly overlapping quantized tails are trimmed without adding ops when notes do not collide.
+        ClipDetails q;
+        q.id = 7;
+        q.kind = "midi";
+        q.notes = {note(1, 60, 0, 2 * beat), note(2, 60, beat + beat / 8, beat)};
+        const auto trimmed = withOverlaps(q, quantizeNotes(q, {2}, beat, 0));
+        check(trimmed.ops.size() == 2 && trimmed.ops[0].opType == "note.quantize" &&
+                  trimmed.ops[1].opType == "note.resize" && trimmed.ops[1].payload.at("note") == std::uint64_t{1} &&
+                  trimmed.ops[1].payload.at("dur") == beat,
+              "quantizing a note into an unselected earlier note on the same key trims the earlier tail");
+        q.notes = {note(1, 60, beat / 8, beat), note(2, 60, beat / 4, beat)};
+        const auto deduped = withOverlaps(q, quantizeNotes(q, {1, 2}, beat, 0));
+        check(deduped.ops.size() == 2 && deduped.ops[0].opType == "note.quantize" &&
+                  deduped.ops[1].opType == "note.delete" && deduped.ops[1].payload.at("note") == std::uint64_t{2} &&
+                  deduped.select == std::vector<std::uint64_t>{1},
+              "quantizing two same-pitch notes onto the same start deduplicates them");
+        q.notes = {note(1, 60, 3 * beat / 10, 9 * beat / 10), note(2, 60, 12 * beat / 10, beat / 2)};
+        const auto crossTrim = withOverlaps(q, quantizeNotes(q, {1, 2}, beat / 2, 0));
+        check(crossTrim.ops.size() == 2 && crossTrim.ops[0].opType == "note.quantize" &&
+                  crossTrim.ops[1].opType == "note.resize" && crossTrim.ops[1].payload.at("note") == std::uint64_t{1} &&
+                  crossTrim.ops[1].payload.at("dur") == beat / 2,
+              "quantizing non-overlapping notes whose snapped positions overlap trims the earlier note");
+        q.notes = {note(1, 60, beat / 4, 2 * beat), note(2, 60, beat, beat)};
+        const auto overOnGrid = withOverlaps(q, quantizeNotes(q, {}, beat, 0));
+        check(overOnGrid.ops.size() == 2 && overOnGrid.ops[0].opType == "note.quantize" &&
+                  overOnGrid.ops[1].opType == "note.resize" && overOnGrid.ops[1].payload.at("note") == std::uint64_t{1} &&
+                  overOnGrid.ops[1].payload.at("dur") == beat,
+              "whole-clip quantize trims an earlier moved note instead of deleting a targeted on-grid note");
+        q.notes = {note(1, 60, 0, 2 * beat), note(2, 60, beat + beat / 8, beat)};
+        const auto intoOnGrid = withOverlaps(q, quantizeNotes(q, {}, beat, 0));
+        check(intoOnGrid.ops.size() == 2 && intoOnGrid.ops[0].opType == "note.quantize" &&
+                  intoOnGrid.ops[1].opType == "note.resize" && intoOnGrid.ops[1].payload.at("note") == std::uint64_t{1} &&
+                  intoOnGrid.ops[1].payload.at("dur") == beat,
+              "whole-clip quantize trims a targeted on-grid earlier note when a later note snaps into its tail");
+        q.notes = {note(1, 60, beat - beat / 8, beat), note(2, 60, beat, beat)};
+        const auto ontoOnGrid = withOverlaps(q, quantizeNotes(q, {}, beat, 0));
+        check(ontoOnGrid.ops.size() == 2 && ontoOnGrid.ops[0].opType == "note.quantize" &&
+                  ontoOnGrid.ops[1].opType == "note.delete" && ontoOnGrid.ops[1].payload.at("note") == std::uint64_t{2},
+              "whole-clip quantize deduplicates a moved note that lands on the start of a targeted on-grid note");
+        q.notes = {note(1, 60, beat / 8, beat), note(2, 60, 2 * beat + beat / 8, beat)};
+        check(withOverlaps(q, quantizeNotes(q, {1, 2}, beat, 0)).ops.size() == 1,
+              "non-overlapping quantized notes emit only the single note.quantize op");
+        q.notes = {note(1, 60, std::numeric_limits<std::int64_t>::max() - 1, 1)};
+        const auto tooLate = withOverlaps(q, quantizeNotes(q, {1}, 4, 0));
+        check(!tooLate.refusal.empty() && tooLate.ops.empty(),
+              "quantize refuses a snap past the last representable tick before comparing tails");
+    }
 }
 
 void quantizeSplitJoin() {
