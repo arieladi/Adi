@@ -66,9 +66,9 @@ constexpr bool ownerConfiguration(std::size_t i) noexcept {
         i==clipIndex(c::offline) || i==ExportOversampling;
 }
 constexpr bool listeningOnly(std::size_t i) noexcept {
-    // ADR-0272 d7: Limiter Gain Compensation / Removed Signal and Clip
-    // Removed Signal / Band 1..4 Solo are heard live only, never saved or rendered.
-    return i==Unity || i==Audition || i==clipIndex(c::delta) ||
+    // Limiter Removed Signal and Clip Removed Signal / Band 1..4 Solo are
+    // heard live only; Gain Compensation changes output level and stays authored.
+    return i==Audition || i==clipIndex(c::delta) ||
         (i>=clipIndex(c::solo) && i<clipIndex(c::solo)+4);
 }
 float physical(std::size_t i, double n) noexcept {
@@ -112,7 +112,7 @@ Settings settings(const Values& v,bool exporting,bool suppressListening) noexcep
     s.transientLink=v[TransientLink]/200.0f; s.releaseLink=v[ReleaseLink]/200.0f;
     s.oversampling=1<<static_cast<int>(v[Oversampling]); s.truePeak=v[TruePeak]!=0;
     s.dcRemoval=v[Dc]!=0; s.externalSidechain=v[Sidechain]!=0;
-    s.unity=!suppressListening&&v[Unity]!=0;
+    s.unity=v[Unity]!=0;
     s.audition=!suppressListening&&v[Audition]!=0;
     s.bypass=v[Bypass]!=0;
     s.ditherBits=bits[static_cast<std::size_t>(v[Dither])]; s.noiseShape=static_cast<int>(v[NoiseShape]);
@@ -253,8 +253,8 @@ public:
             d.groupId=i>=ClipEnable&&i<ExportOversampling?"clip":"limiter";
             d.groupName=d.groupId=="clip"?"Clip":"Limiter";
             d.groupEnableControl=i==LimiterEnable||i==ClipEnable;
-            d.automatable=!ownerConfiguration(i);
-            d.configurable=!d.automatable;
+            d.automatable=!ownerConfiguration(i)&&!listeningOnly(i);
+            d.configurable=ownerConfiguration(i);
             for(std::int32_t step=0;step<d.stepCount;++step)
                 d.choiceLabels.push_back(paramText(d.id,static_cast<double>(step)/(d.stepCount-1)));
         }
@@ -392,7 +392,8 @@ public:
         values_[i].store(next,std::memory_order_release); return true;
     }
     bool listeningOnlyParam(const std::string& id) const noexcept override {
-        const auto i=indexFor(id); return availableIndex(i)&&listeningOnly(i);
+        // Older songs and presets may mention Clip on a limiter-only host.
+        const auto i=indexFor(id); return i<Count&&listeningOnly(i);
     }
     std::string paramText(const std::string& id,double n) const override {
         const auto i=indexFor(id); if(!availableIndex(i)||!std::isfinite(n)||n<0||n>1)return {};

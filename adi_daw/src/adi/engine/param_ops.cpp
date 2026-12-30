@@ -66,6 +66,7 @@ struct ParameterImage {
     }
     DeviceRuntimeToken token;
     std::map<std::string,double> parameters;
+    std::set<std::string> listeningOnly;
     std::map<std::string,device::ParamDescriptor> declarations;
     std::map<std::string,std::vector<std::byte>> roles;
 };
@@ -408,6 +409,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                 if(writeUnauthoredParameters) {
                     const auto values = editorState ? editorParameters(value->image) : value->image.parameters;
                     for(const auto& [id,wanted]:values) {
+                        if (value->image.listeningOnly.contains(id) || baseline.listeningOnly.contains(id)) continue;
                         const auto existing=std::find_if(parameters.begin(),parameters.end(),[&wantId=id](const auto& row){return row.at("param_id")==wantId;});
                         if (editorState && !value->image.roles.empty() && existing != parameters.end())
                             continue;
@@ -420,6 +422,7 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                 for(const auto& row:parameters) {
                     if(value->image.roles.empty())break;
                     const auto id=row.at("param_id").get<std::string>();
+                    if (value->image.listeningOnly.contains(id) || baseline.listeningOnly.contains(id)) continue;
                     const auto found=value->image.parameters.find(id);
                     if(found==value->image.parameters.end())throw std::runtime_error("whole state snapshot omitted a stored parameter");
                     if(storedPosition(row)!=found->second)appendParameter(id,found->second);
@@ -717,7 +720,7 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
                 }
             }
             for(const auto& [parameter,value]:image.parameters) {
-                if(!task->contains(parameter))continue;
+                if(!task->contains(parameter) || instance->listeningOnlyParam(parameter))continue;
                 if(newer(parameter))continue;
                 const auto index=Runtime::indexOf(*instance,parameter);
                 if(index<0)return result(gesture::PresentationState::Refused,"captured parameter no longer exists");
@@ -1084,6 +1087,10 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
                 return false;
             }
         }
+        // A legacy listening row can outlive the optional control declaration.
+        if (rec)
+            for (const auto& id : rec->paramIds)
+                if (inst.listeningOnlyParam(id)) a.committed.listeningOnly.insert(id);
         for (const auto& [role, bytes] : a.committed.roles) {
             Role capture;
             capture.recorded = rec && rec->stateRoles.contains(role);
@@ -2408,6 +2415,7 @@ bool ParamOps::Runtime::appliedImpl(const Payload& payload, std::int64_t nowMs, 
     Attached& a = it->second;
     const std::int32_t i = indexOf(*a.inst, paramId);
     if (i < 0) { ++stats_.unknownParam; return false; }
+    if (a.inst->listeningOnlyParam(paramId)) return false;
     const device::ParamDescriptor* d = a.inst->paramAt(i);
     if (!fromUi) cancelUi(deviceId,a,i);
     if (paramId == "1" && a.inst->identity().format == "internal" &&
@@ -2549,11 +2557,13 @@ bool ParamOps::Runtime::readImage(Attached& attached,ParameterImage& image,Image
     image.name=attached.name;image.format=instance->identity().format;
     for(std::int32_t index=0;index<instance->paramCount();++index) {
         const auto* descriptor=instance->paramAt(index);if(!descriptor)continue;
+        const bool listening = instance->listeningOnlyParam(descriptor->id);
         if (purpose == ImagePurpose::Preset &&
-            (descriptor->missing || (!descriptor->automatable && !descriptor->configurable))) continue;
+            (descriptor->missing || listening || (!descriptor->automatable && !descriptor->configurable))) continue;
         const auto value=instance->getParam(descriptor->id).normalized;
         if(!std::isfinite(value) || value<0 || value>1)return false;
         image.parameters.emplace(descriptor->id,value);
+        if (listening) image.listeningOnly.insert(descriptor->id);
         if (purpose == ImagePurpose::Snapshot) image.declarations.emplace(descriptor->id,*descriptor);
     }
     for(const auto& role:instance->stateRoles()) {

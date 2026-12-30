@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/automation_mode.hpp"
+#include "adi/blob.hpp"
 #include "adi/builtin_catalog.hpp"
 #include "adi/row_capture.hpp"
 #include "juce/builtin_host.hpp"
@@ -33,27 +35,133 @@ void listeningSwitchHistory() {
     const auto row=std::ranges::find_if(*shown,[](const auto& d){return d.uid=="org.adidaw.mix.limiter";});
     if(row==shown->end()) {check(false,"locate the limiter");return;}
     const auto id=row->id;
+    doc->setParameterDemand(doc.get(), {id});
+    const auto demanded=doc->parameterFeed().current();
+    const auto demandedRow=std::ranges::find_if(*demanded,[&](const auto& d){return d.id==id;});
+    if(demandedRow==demanded->end()) {check(false,"demand limiter parameters");return;}
     const auto head=OpJournal(doc->store()).headSeq();
+    const auto findParam=[&](const auto& pub, std::string_view key) -> const panel::Record* {
+        const auto dev=std::ranges::find_if(*pub,[&](const auto& d){return d.id==id;});
+        if(dev==pub->end()) return nullptr;
+        const auto found=std::ranges::find_if(dev->parameters(),[&](const auto& p){return p.id==key;});
+        return found==dev->parameters().end() ? nullptr : &*found;
+    };
     using K=engine::ParamEventKind;
-    for(const auto* key:{"11","12"}) {
+    for(const auto* key:{"12"}) {
+        const auto declared=std::ranges::find_if(demandedRow->declarations(),[&](const auto& d){return d.id==key;});
+        check(declared!=demandedRow->declarations().end() && declared->modifiable && !declared->automatable &&
+              !ui::deviceTarget(*demandedRow,*declared),
+              "listening-only switch stays editable on the panel without advertising automation");
         for(const auto kind:{K::Begin,K::Value,K::End})
-            check(doc->parameterGestureExpected(id,key,kind,kind==K::Begin?0.0:1.0,row->runtime,row->instance),
+            check(doc->parameterGestureExpected(id,key,kind,kind==K::Begin?0.0:1.0,demandedRow->runtime,demandedRow->instance),
                   "edit an audition switch through the device panel");
         check(doc->session().instanceFor(id)->getParam(key).normalized==1,"the live switch stays on");
+        const auto updated=doc->parameterFeed().current();
+        const auto* param=findParam(updated, key);
+        check(param && param->playing==1.0 && !param->driven && !param->automated,
+              "device feed reflects live listening switch immediately without automation or driven state");
     }
     doc->tick(50);
     auto& db=doc->store().db();
     check(doc->requirePluginState(),"save after audition");
     check(OpJournal(doc->store()).headSeq()==head,"audition adds no Undo step on save");
-    check(db.execAndGet("SELECT count(*) FROM plugin_params WHERE param_id IN ('11','12')").getInt()==0,
+    check(db.execAndGet("SELECT count(*) FROM plugin_params WHERE param_id='12'").getInt()==0,
           "audition adds no parameter row on save");
-    db.exec("INSERT OR REPLACE INTO plugin_params(device_id,param_id,normalized_value) VALUES("+
-            std::to_string(id)+",'12',1)");
+    std::filesystem::path saved;
+    std::optional<preset::Preset> captured;
+    if (doc->saveDevicePreset(*row,temp.path()/"library","Audition",saved))
+        captured=preset::read(saved);
+    check(captured && captured->parameters.contains("11") && !captured->parameters.contains("12") &&
+          !captured->parameters.contains("57") && !captured->parameters.contains("63"),
+          "presets keep Gain Compensation and omit live listening switches");
+    for(const auto kind:{K::Begin,K::Value,K::End})
+        check(doc->parameterGestureExpected(id,"11",kind,kind==K::Begin?0.0:1.0,demandedRow->runtime,demandedRow->instance),
+              "change Gain Compensation");
+    doc->tick(60);
+    const auto gainEdited=OpJournal(doc->store()).headSeq()!=head;
+    check(gainEdited && doc->session().instanceFor(id)->getParam("11").normalized==1,
+          "Gain Compensation has an Undo step");
+    if(gainEdited) {
+        const bool undone=doc->ops().undo().ok && doc->synchronise();
+        doc->tick(61); // Deliver the applied parameter receipt to the live device.
+        check(undone && doc->session().instanceFor(id)->getParam("11").normalized==0,
+              "Undo restores Gain Compensation");
+    }
+    automation::LaneSpec legacyLane;
+    legacyLane.id=91;
+    legacyLane.ownerKind="device";
+    legacyLane.ownerId=id;
+    legacyLane.paramRef="12";
+    legacyLane.paramName="Removed Signal";
+    legacyLane.timeBase=1;
+    legacyLane.valueDomain="normalized";
+    legacyLane.defaultValue=1.0;
+    check(doc->ops().submit(automation::createLane(legacyLane)).ok && doc->synchronise(),
+          "insert a legacy Removed Signal automation lane");
+    AutomationPoint pt{};
+    pt.point_id=1;
+    pt.time=0;
+    pt.value=1.0;
+    pt.curve=1;
+    const auto laneBlob=writeStream<AutomationPoint>(
+        FourCC::Automation,std::span<const AutomationPoint>(&pt,1),1,
+        StreamFlags::SortedByTime|StreamFlags::TimeIsNanos);
+    check(doc->store().putAutomationData(91,std::nullopt,laneBlob) && doc->session().refresh(doc->store()),
+          "populate legacy Removed Signal lane");
+    check(!doc->session().deviceAutomation() || !doc->session().deviceAutomation()->byDevice.contains(id),
+          "legacy listening-only automation lane is never bound to audio");
+    for(const auto kind:{K::Begin,K::Value,K::End})
+        check(doc->parameterGestureExpected(id,"12",kind,kind==K::Begin?1.0:0.0,demandedRow->runtime,demandedRow->instance),
+              "switch Removed Signal off while legacy lane exists");
+    doc->tick(75);
+    const auto afterLegacy=doc->parameterFeed().current();
+    const auto* removed=findParam(afterLegacy, "12");
+    check(removed && removed->playing==0.0 && !removed->automated,
+          "screen matches off DSP even when a legacy automation lane holds 1.0");
+    if (captured) {
+        auto legacy=*captured;
+        for(const auto* control:{"12","57","63","64","65","66"})
+            legacy.parameters[control]=1.0;
+        legacy.parameters["11"]=1.0;
+        const auto recalled=[&](std::int64_t target) {
+            auto* instance=doc->session().instanceFor(target);
+            return instance && instance->getParam("12").normalized==0 &&
+                   instance->getParam("11").normalized==1 &&
+                   db.execAndGet("SELECT count(*) FROM plugin_params WHERE device_id="+std::to_string(target)+
+                                 " AND param_id IN ('12','57','63','64','65','66')").getInt()==0;
+        };
+        check(doc->hotSwapPreset(*row,legacy)!=0 && recalled(id),
+              "hot swap of an older preset keeps only the authored switch");
+        // Mix functions aren't Browser devices. Only in-place recall is available.
+        const auto beforeInsert=OpJournal(doc->store()).headSeq();
+        check(doc->loadDevicePreset(legacy,2,{})==0 && OpJournal(doc->store()).headSeq()==beforeInsert &&
+              recalled(id),"an older mix preset cannot insert a second limiter through the Browser");
+    }
+    check(doc->requirePluginState(),"capture authored preset changes before introducing the legacy row");
+    for(const auto* control:{"12","57","63","64","65","66"})
+        db.exec("INSERT OR REPLACE INTO plugin_params(device_id,param_id,normalized_value) VALUES("+
+                std::to_string(id)+",'"+control+"',1)");
     doc.reset();
     doc=ui::ProjectDocument::open(path,false,device::withBuiltinDevices(),error);
     auto* restored=doc?doc->session().instanceFor(id):nullptr;
     check(restored && restored->getParam("12").normalized==0,
           "opening an older song ignores a stored Removed Signal switch");
+    if (!restored) return;
+    const auto reopenedHead=OpJournal(doc->store()).headSeq();
+    check(doc->requirePluginState() && OpJournal(doc->store()).headSeq()==reopenedHead,
+          "saving an older song with a legacy listening row adds no Undo step");
+    doc->tick(0);
+    const auto refreshed=doc->parameterFeed().current();
+    const auto target=std::ranges::find_if(*refreshed,[&](const auto& d){return d.id==id;});
+    if (target==refreshed->end()) {check(false,"locate the reopened limiter");return;}
+    for(const auto kind:{K::Begin,K::Value,K::End})
+        check(doc->parameterGestureExpected(id,"12",kind,kind==K::Begin?0.0:1.0,target->runtime,target->instance),
+              "toggle Removed Signal on an older song");
+    check(doc->requirePluginState() && OpJournal(doc->store()).headSeq()==reopenedHead &&
+          doc->store().db().execAndGet("SELECT count(*) FROM plugin_params WHERE device_id="+
+                                       std::to_string(id)+" AND normalized_value=1 AND param_id IN "
+                                       "('12','57','63','64','65','66')").getInt()==6,
+          "saving after live audition preserves old storage and history");
 }
 void observeLimiterReduction() {
     test::TempDirectory temp("mix_document", "limiter-reduction");
