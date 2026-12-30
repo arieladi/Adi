@@ -3591,3 +3591,7 @@ CLAIMED SC-1050, core-1, 30 December 2026. Plan 55 lines on codex/control-day.
 ## Export matches playback · core-2 · 30 December 2026
 
 CLAIMED SC-1105, core-2, 30 December 2026. Export, Freeze, Bounce and recombined tracks compared against live audio across generated songs. Plan 480 test lines and 6 build lines.
+
+## Phase Nudge during playback · core-1 · 30 December 2026
+
+CLAIMED SC-1540, core-1, 30 December 2026. Plan 45 lines on codex/nudge-thread.
