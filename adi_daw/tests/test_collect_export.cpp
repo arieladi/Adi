@@ -261,6 +261,22 @@ void networkSourceAliases() {
               media::networkMediaAction(mapped, physical, foreign, local) == Action::Refuse,
           "the destination cannot authorize a source link to another share");
 }
+void networkMissingFile() {
+#if defined(__linux__)
+    Fixture f;
+    test::TempDirectory local{"collect_export", "missing"};
+    f.add("audio/take.wav", "a take", 1);
+    const auto take = f.temp.path() / "audio" / "take.wav";
+    fs::remove(take);
+    fs::create_symlink(take.filename(), take);
+    struct Reset { ~Reset() { media::detail::testNetworkMount.clear(); } } reset;
+    media::detail::testNetworkMount = media::pathUtf8(fs::canonical(f.temp.path()));
+    const auto target = local.path() / "Copy.adi";
+    const auto result = f.store->saveCopy(target);
+    check(result.ok && fs::is_regular_file(target) && fs::is_symlink(take),
+          "a looping link to missing media does not prevent saving the rest of a network project");
+#endif
+}
 void networkSongToLocal() {
 #if defined(__linux__)
     Fixture f;
@@ -938,6 +954,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         networkSourceAliases();
+        networkMissingFile();
         networkSongToLocal();
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);

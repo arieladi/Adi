@@ -383,7 +383,7 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         // the copy. Capture the bytes while the source still authorizes them.
         std::string pathError;
         if(untitled && oldIsNetwork && !media::pathAllowedFromProject(newFolder,primary,primaryRaw,pathError) &&
-           fs::is_regular_file(primary) && matchesHash(primary)) {
+           fs::is_regular_file(primary, ec) && !ec && matchesHash(primary)) {
             const auto physicalSource = fs::canonical(primary);
             const auto action = media::networkMediaAction(oldFolder, untitled->canonicalSource, physicalSource, newFolder);
             if (action == media::NetworkMediaAction::Refuse)
