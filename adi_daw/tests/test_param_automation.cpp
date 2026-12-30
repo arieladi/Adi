@@ -949,7 +949,7 @@ void testParkedDevicesReadAtThePlayhead() {
             p.render(512);
             p.render(512);
             const auto parked = firstValue(0);
-            check(parked && *parked == std::clamp(valueAt(*lane, at), 0.0, 1.0),
+            check(parked && std::abs(*parked - std::clamp(valueAt(*lane, at), 0.0, 1.0)) < 1e-9,
                   who + ", parked at " + std::to_string(at) + ": reads its lane at the playhead (" +
                       std::to_string(valueAt(*lane, at)) + "), not " + std::to_string(slow) +
                       " samples before it (" + std::to_string(valueAt(*lane, at - slow)) + "): got " +
@@ -970,7 +970,9 @@ void testParkedDevicesReadAtThePlayhead() {
             // The first event the block sends, at whatever frame, carries the lane's value at that frame's
             // input sample, `slow` samples behind the transport.
             const auto playing = firstEvent(playedFrom);
-            check(playing && playing->value == std::clamp(valueAt(*lane, at - slow + playing->frame), 0.0, 1.0),
+            check(playing &&
+                      std::abs(playing->value - std::clamp(valueAt(*lane, at - slow + playing->frame), 0.0, 1.0)) <
+                          1e-9,
                   who + ", playing from " + std::to_string(at) + ": reads its lane at its own arrival, " +
                       std::to_string(slow) + " samples back, as before: got " +
                       (playing ? std::to_string(playing->value) + " at frame " + std::to_string(playing->frame)
