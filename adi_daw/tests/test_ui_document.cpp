@@ -15749,6 +15749,43 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: recording child crashed mid-take before Stop");
         if (child.status != scan::ProcessStatus::Exited || child.exitCode != 37)
             return;
+        if (corruptTail && !loop) {
+            const auto live = findTakeIn(workFolder);
+            check(live.has_value(), "SC-1403: the flushed take is discoverable");
+            if (!live) return;
+            const auto parsed = engine::recording_recovery::readMidiJournal(live->directory, live->recordingId);
+            using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
+            std::int64_t start = 0, end = 0;
+            bool covered = true;
+            for (const auto &rec : parsed.records) {
+                if (rec.kind == Kind::Span && !rec.span.starts.empty()) {
+                    start = rec.span.starts.front();
+                    end = rec.span.capturedEnd;
+                } else if (rec.kind == Kind::NoteOn) {
+                    covered = covered && start + rec.note.startTicks < end;
+                } else if (rec.kind == Kind::Controller) {
+                    covered = covered && start + rec.cc.timeTicks < end;
+                }
+            }
+            check(covered, "SC-1403: a span covers each event before that event reaches disk");
+
+            // Recreate an older journal that lost the last write. Only the first
+            // block's span survived with the events from the following blocks.
+            const auto journal = live->directory / "midi.jsonl";
+            std::ifstream in(journal, std::ios::binary);
+            std::string payload;
+            std::size_t spans = 0;
+            for (std::string line; std::getline(in, line);) {
+                if (line.find("\"kind\":\"span\"") != std::string::npos && ++spans > 1) continue;
+                payload += line + '\n';
+            }
+            in.close();
+            check(spans > 1, "SC-1403: truncated fixture removes the later spans");
+            std::ofstream out(journal, std::ios::binary | std::ios::trunc);
+            out << payload;
+            out.close();
+            check(out.good(), "SC-1403: the earlier span and recorded events are on disk");
+        }
         if (corruptTail && fs::is_directory(workFolder)) {
             for (const auto &entry : fs::directory_iterator(workFolder)) {
                 const auto journal = entry.path() / "midi.jsonl";
@@ -15889,6 +15926,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
               "SC-680: launch discovery no longer offers an already-recovered MIDI take");
     };
     runCase("midi-linear", "sc680-midi-linear", false, false, false);
+    runCase("midi-linear", "sc1403-stale-span", false, false, true);
     runCase("midi-drop", "sc680-midi-drop", false, false, false);
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);

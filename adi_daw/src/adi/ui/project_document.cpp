@@ -164,7 +164,14 @@ struct ProjectDocument::MidiRecording {
             rec.span.starts.push_back(take.start);
             rec.span.ends.push_back(take.end);
         }
-        pendingJournal.push_back(std::move(rec));
+        // A crash can leave any prefix on disk. Put this pass's covering
+        // span ahead of its events, including when the pass ends at a wrap.
+        using Kind = engine::recording_recovery::MidiJournalRecord::Kind;
+        auto first = pendingJournal.end();
+        while (first != pendingJournal.begin() && (first - 1)->kind != Kind::Wrap &&
+               (first - 1)->kind != Kind::Span)
+            --first;
+        pendingJournal.insert(first, std::move(rec));
         journaledEnd = capturedEnd;
     }
     void flushJournal() {
@@ -578,6 +585,37 @@ struct ProjectDocument::MidiRecording {
                     }
                 }
                 break;
+            }
+        }
+        // Older journals wrote events before the span covering them. Recover
+        // the shortest interval that still includes all surviving material.
+        if (midi->started) {
+            auto requiredEnd = midi->capturedEnd;
+            for (std::size_t i = 0; i < midi->tracks.size(); ++i) {
+                const auto &material = midi->tracks[i].capture;
+                const auto start = midi->preview[i].start;
+                const auto cover = [&](std::int64_t offset, std::int64_t length) {
+                    constexpr auto limit = (std::numeric_limits<std::int64_t>::max)();
+                    if (offset > limit - start || start + offset > limit - length) return;
+                    requiredEnd = std::max(requiredEnd, start + offset + length);
+                };
+                for (const auto &note : material.notes)
+                    cover(note.start, note.duration);
+                for (const auto &[key, points] : material.expression) {
+                    if (points.empty() || key.first == 0 || key.first > material.notes.size()) continue;
+                    const auto &note = material.notes[static_cast<std::size_t>(key.first - 1)];
+                    cover(note.start, points.back().time_ticks);
+                }
+                for (const auto &lane : material.controllerPoints)
+                    for (const auto &point : lane.second)
+                        cover(point.timeTicks, 1);
+            }
+            if (midi->loop)
+                requiredEnd = std::min(requiredEnd, midi->loopEndTick);
+            if (requiredEnd > midi->capturedEnd) {
+                midi->capturedEnd = requiredEnd;
+                for (auto &take : midi->preview)
+                    take.end = midi->loop ? midi->loopEndTick : std::max(take.end, requiredEnd);
             }
         }
         midi->closeHeldNotes();
