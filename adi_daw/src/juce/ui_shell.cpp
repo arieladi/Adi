@@ -8279,7 +8279,7 @@ std::int64_t AdiRootComponent::arrangementEnd() const {
         return end;
     for (const auto &t : current->tracks)
         for (const auto &c : t->clips)
-            end = std::max(end, c->posTicks + c->lengthTicks);
+            end = std::max(end, arrangementClipEnd(*c, current->tempo.get()));
     for (const auto &l : locatorsOf(*current))
         end = std::max(end, l.pos);
     return end;

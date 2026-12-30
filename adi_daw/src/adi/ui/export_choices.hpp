@@ -270,6 +270,18 @@ inline std::optional<std::int64_t> parseExportLength(std::string_view text, std:
     const auto beatTicks = textproj::kWhole / static_cast<std::int64_t>(m.denominator);
     return parts[0] * m.barTicks() + parts[1] * beatTicks + parts[2] * (textproj::kWhole / 16);
 }
+// The timeline projects linear audio down to a tick. Whole Song must cover
+// the final sample even when that tick falls just before a sample boundary.
+inline std::int64_t arrangementClipEnd(const engine::ClipNode &clip, const engine::TempoMap *tempo) noexcept {
+    auto end = clip.posTicks + clip.lengthTicks;
+    if (clip.timeBase == 1 && clip.posNs && clip.lengthNs && *clip.posNs >= 0 && *clip.lengthNs > 0 &&
+        *clip.lengthNs <= std::numeric_limits<std::int64_t>::max() - *clip.posNs &&
+        tempo != nullptr && end < std::numeric_limits<std::int64_t>::max() &&
+        static_cast<long double>(tempo->ticksToSeconds(end)) * 1e9L + 0.5L <
+            static_cast<long double>(*clip.posNs + *clip.lengthNs))
+        ++end;
+    return end;
+}
 // A tick on the project's tempo map as a sample at `rate`.
 inline std::int64_t exportSample(const engine::TempoMap &tempo, std::int64_t ticks, double rate) {
     const double s = tempo.ticksToSeconds(ticks) * rate;

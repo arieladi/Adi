@@ -8,6 +8,7 @@
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
+#include "adi/ui/export_choices.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <algorithm>
@@ -434,6 +435,92 @@ void frozenWetCopy() {
           "SC-532: silence the frozen track without editing its clips or rerunning its effect");
     check(History(store).undo().ok && digestProject(store).text == state, "one Undo restores the frozen selection");
 }
+void linearClipRoundedEndBounce() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    db.exec("INSERT OR REPLACE INTO tempo_map(id,pos_ticks,bpm,curve) VALUES(1,0,60,0)");
+    const auto linearWav = p.projectDirectory / "linear44117.wav";
+    {
+        std::vector<float> pcm(std::size_t{44117} * 2, 0.25f);
+        pcm[pcm.size() - 2] = 0.75f;
+        pcm[pcm.size() - 1] = 0.75f;
+        audio::WavWriter writer(linearWav, 44100, 2, audio::WavFormat::Float32);
+        writer.write(pcm.data(), 44117u);
+        writer.close();
+    }
+    clip_edit::ImportOptions imp;
+    imp.source = linearWav;
+    imp.track = 22;
+    imp.clipId = 15;
+    imp.mediaId = 16;
+    imp.at = {1, 0};
+    imp.copyIn = true;
+    imp.warp = false;
+    auto imported = clip_edit::prepareImportAudio(store, imp, 48000.0);
+    if (!clip_edit::commitMaterial(store, imported).ok)
+        throw std::runtime_error("linear clip fixture");
+    const auto snap = engine::SnapshotBuilder::fromStore(store);
+    const auto *track = snap ? snap->findTrack(22) : nullptr;
+    const auto *clip = track && !track->clips.empty() ? track->clips.front().get() : nullptr;
+    check(clip && clip->timeBase == 1 && clip->posNs && *clip->posNs == 0 &&
+              clip->lengthNs && *clip->lengthNs == 1000385488 &&
+              clip->posTicks + clip->lengthTicks == 5767982,
+          "snapshot floors 44117-frame 44.1 kHz linear clip end to tick 5767982");
+    if (!clip)
+        return;
+    auto whole = p.options().job;
+    whole.beginSample = 0;
+    whole.endSample = ui::exportSample(*snap->tempo, ui::arrangementClipEnd(*clip, snap->tempo.get()), 48000);
+    const auto exportAudio = hear(p, "linear-end", engine::Precision::Float32, &whole);
+    check(exportAudio.size() == 48019u * 2, "Whole Song includes the last sample of a linear clip");
+    const clip_edit::RangeSelection floored{{22}, {0, clip->posTicks}, {0, clip->posTicks + clip->lengthTicks}};
+    const std::array<std::int64_t, 1> picked{15};
+    {
+        const auto before = digestProject(store).text;
+        auto bounced = clip_edit::prepareBounceSelection(store, p.options(), floored, picked, loader());
+        check(bounced.ready(), bounced.error().empty() ? "unfrozen picked linear clip bounce prepares"
+                                                       : bounced.error().c_str());
+        if (bounced.ready()) {
+            const auto committed = clip_edit::commitTrackBounce(store, bounced, 7);
+            check(committed.ok, committed.error.empty() ? "commit unfrozen picked linear clip bounce"
+                                                        : committed.error.c_str());
+            if (committed.ok) {
+                check(db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22").getInt() == 1 &&
+                          db.execAndGet("SELECT muted FROM clips WHERE id=15").getInt() == 1,
+                      "unfrozen picked linear clip is muted whole with no 1-sample sliver");
+                check(db.execAndGet("SELECT a.src_len_frames FROM audio_clips a JOIN clips c ON c.id=a.clip_id "
+                                    "JOIN tracks t ON t.id=c.track_id WHERE t.name='Sibling (Bounce)'").getInt64() == 48019 &&
+                          db.execAndGet("SELECT c.length_ns FROM clips c JOIN tracks t ON t.id=c.track_id "
+                                        "WHERE t.name='Sibling (Bounce)'").getInt64() == 1000385488,
+                      "unfrozen picked linear clip bounce renders all 48019 samples");
+                check(History(store).undo().ok && digestProject(store).text == before,
+                      "one Undo restores unfrozen linear clip bounce");
+            }
+        }
+    }
+    freezeSource(p, 22, 48019);
+    {
+        const auto before = digestProject(store).text;
+        auto bounced = clip_edit::prepareBounceSelection(store, p.options(), floored, picked, loader());
+        check(bounced.ready(), bounced.error().empty() ? "frozen picked linear clip bounce does not refuse"
+                                                       : bounced.error().c_str());
+        if (bounced.ready()) {
+            const auto committed = clip_edit::commitTrackBounce(store, bounced, 7);
+            check(committed.ok, committed.error.empty() ? "commit frozen picked linear clip bounce"
+                                                        : committed.error.c_str());
+            if (committed.ok) {
+                check(db.execAndGet("SELECT muted FROM tracks WHERE id=22").getInt() == 1 &&
+                          db.execAndGet("SELECT muted FROM clips WHERE id=15").getInt() == 0 &&
+                          db.execAndGet("SELECT a.src_len_frames FROM audio_clips a JOIN clips c ON c.id=a.clip_id "
+                                        "JOIN tracks t ON t.id=c.track_id WHERE t.name='Sibling (Bounce)'").getInt64() == 48019,
+                      "frozen picked linear clip bounce renders all 48019 samples");
+                check(History(store).undo().ok && digestProject(store).text == before,
+                      "one Undo restores frozen linear clip bounce");
+            }
+        }
+    }
+}
 void frozenSelectionCoverage() {
     Project p(std::vector<float>(2400, 0.25f)); // 25 ms stereo at 48 kHz
     auto &store = *p.store;
@@ -739,6 +826,7 @@ int main() {
         groupMutedOrExternalSoloBounce();
         groupSelectionBounce();
         frozenWetCopy();
+        linearClipRoundedEndBounce();
         frozenSelectionCoverage();
         nestedFrozenGroupBounce();
         inPlace();

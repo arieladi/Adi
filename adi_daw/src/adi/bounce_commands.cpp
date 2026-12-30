@@ -260,8 +260,10 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         const auto sample = [rate](std::int64_t time) {
             return static_cast<std::int64_t>(std::llround(static_cast<double>(time)*rate/1.e9));
         };
-        const auto begin = ns(range.begin), end = ns(range.end);
-        if (!std::isfinite(rate) || rate<8000 || rate>768000 || begin<0 || end<=begin || sample(begin)>=sample(end))
+        const auto begin = ns(range.begin);
+        auto end = ns(range.end);
+        if (!std::isfinite(rate) || rate<8000 || rate>768000 || begin<0 || end<=begin ||
+            (picked.empty() && sample(begin)>=sample(end)))
             throw std::runtime_error("invalid Bounce selection");
 
         struct Piece {
@@ -303,6 +305,10 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             const auto start = clip.timeBase ? *clip.posNs : clock.nanos(*clip.posTicks);
             const auto last = clip.timeBase ? edit::addTime(start,*clip.lengthNs)
                                             : clock.nanos(edit::addTime(*clip.posTicks,*clip.lengthTicks));
+            // A whole clip pick carries its projected end tick. Recover the
+            // exact linear end without widening a user's time selection.
+            if (!selected.empty() && clip.timeBase && !range.end.base && last > end && clock.ticks(last) == range.end.value)
+                end = last;
             const bool left = sample(start)<sample(begin), right = sample(last)>sample(end);
             // Muting the cache also silences clips completely outside the selection.
             if (frozenSource && (left || right)) uncovered.insert(frozenSource);
