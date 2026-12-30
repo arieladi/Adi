@@ -820,13 +820,37 @@ PreparedEdit prepareWarpAsLoop(Store& store,std::int64_t clipId,std::optional<Wa
             plan.set("clip_properties",clipId,std::move(property));
             const auto& fades=children.at("clip_warp_fade_domains");
             if(shift!=0 && !fades.empty()) {
+                struct FadePair {const char* begin;const char* end;bool fadeIn;};
                 auto row=fades.front();
-                for(const auto* field:{"in_begin_ticks","in_end_ticks","out_begin_ticks","out_end_ticks"})
-                    if(!row.at(field).is_null()) {
-                        const auto tick=edit::addTime(integer(row,field),shift);
-                        if(tick<0)throw std::runtime_error("The new loop would put a retained fade before the source start.");
-                        row[field]=tick;
+                bool clearedFadeIn=false;
+                for(const FadePair pair:{
+                        FadePair{"in_begin_ticks","in_end_ticks",true},
+                        FadePair{"out_begin_ticks","out_end_ticks",false}}) {
+                    if(row.at(pair.begin).is_null() && row.at(pair.end).is_null())continue;
+                    if(row.at(pair.begin).is_null() || row.at(pair.end).is_null())
+                        throw std::runtime_error("The clip has an incomplete Warp fade domain.");
+                    const auto oldBegin=integer(row,pair.begin);
+                    const auto oldEndTick=integer(row,pair.end);
+                    const auto beginTick=edit::addTime(oldBegin,shift);
+                    const auto endTick=edit::addTime(oldEndTick,shift);
+                    if(beginTick<0) {
+                        // A split or left-trim retains a fade-in that already ended at or before
+                        // content_offset_ticks; it has no gain effect on this piece.
+                        if(pair.fadeIn && oldEndTick<=oldOffset) {
+                            row[pair.begin]=nullptr;
+                            row[pair.end]=nullptr;
+                            if(integer(root,"fade_in_ticks")!=0) {
+                                root["fade_in_ticks"]=0;
+                                clearedFadeIn=true;
+                            }
+                            continue;
+                        }
+                        throw std::runtime_error("The new loop would put a retained fade before the source start.");
                     }
+                    row[pair.begin]=beginTick;
+                    row[pair.end]=endTick;
+                }
+                if(clearedFadeIn)plan.set("clips",clipId,root);
                 plan.set("clip_warp_fade_domains",clipId,std::move(row));
             }
         });

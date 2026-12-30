@@ -552,6 +552,49 @@ void warpWholeSampleAsLoop() {
           history.redo().ok && clip_edit::captureImage(context,7)==after,
           "Undo and Redo restore both captured map and loop state");
 }
+void warpAsLoopClearsExpiredSplitFade() {
+    Fixture f(false);
+    auto& db=f.store->db();
+    auto warp=f.options();
+    warp.analysis.sourceBpm=120;
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,warp,48000),"warp clip before adding fade-in and splitting"))return;
+    OpRequest fade;
+    fade.opType="clip.setFades";
+    fade.payload={{"id",7},{"in",{{"ticks",q/2}}}};
+    check(OpJournal(*f.store).commit(fade).ok,"add a fade-in before splitting the warped clip");
+    if(!apply(f,clip_edit::prepareSplit(*f.store,7,11,{0,2*q},48000),"split past the fade-in"))return;
+    check(db.execAndGet("SELECT content_offset_ticks FROM clips WHERE id=11").getInt64()==q &&
+          db.execAndGet("SELECT fade_in_ticks FROM clips WHERE id=11").getInt64()==0,
+          "split piece starts at source tick q with zero visible fade-in");
+    {
+        SQLite::Statement dom(db,"SELECT in_begin_ticks,in_end_ticks FROM clip_warp_fade_domains WHERE clip_id=11");
+        check(dom.executeStep() && dom.getColumn(0).getInt64()==0 && dom.getColumn(1).getInt64()==q/2,
+              "split piece retains the expired fade-in domain from before the cut");
+    }
+    const auto before=digestProject(*f.store).text;
+    const auto loop=clip_edit::prepareWarpAsLoop(*f.store,11,std::nullopt,4*q,48000);
+    check(loop.ok,loop.ok?"Warp Sample as Loop accepts a split clip whose retained fade-in already ended":loop.error.c_str());
+    if(!loop.ok || !apply(f,loop,"commit Warp Sample as Loop on split piece"))return;
+    check(db.execAndGet("SELECT loop_enabled=1 AND loop_start_ticks=0 AND content_offset_ticks=0 FROM clips WHERE id=11").getInt()==1 &&
+          db.execAndGet("SELECT loop_len_ticks FROM clips WHERE id=11").getInt64()==4*q &&
+          db.execAndGet("SELECT in_begin_ticks IS NULL AND in_end_ticks IS NULL FROM clip_warp_fade_domains WHERE clip_id=11").getInt()!=0,
+          "Warp Sample as Loop clears the expired fade-in domain and creates the loop cleanly");
+    const auto after=digestProject(*f.store).text;
+    History history(*f.store);
+    check(history.undo().ok && digestProject(*f.store).text==before &&
+          history.redo().ok && digestProject(*f.store).text==after,
+          "Undo and Redo restore the split piece and its retained fade domain");
+
+    // A live fade-in that is still active past content_offset_ticks must still be refused.
+    if(!history.undo().ok)return;
+    {
+        SQLite::Statement live(db,"UPDATE clip_warp_fade_domains SET in_begin_ticks=0,in_end_ticks=? WHERE clip_id=11");
+        live.bind(1,3*q/2);
+        live.exec();
+    }
+    check(!clip_edit::prepareWarpAsLoop(*f.store,11,std::nullopt,4*q,48000).ok,
+          "Warp Sample as Loop still refuses when a live fade-in would shift before source start");
+}
 // 1.1.1 stays on its sound when an edit rescales the source map.
 void beatOriginFollowsTheMap() {
     Fixture f;auto& db=f.store->db();History history(*f.store);
@@ -628,6 +671,7 @@ int main() {
         modesAndGuards();
         futureMapRefusesRewrite();
         cancellationAndCaptureGuards();
+        warpAsLoopClearsExpiredSplitFade();
     } catch (const std::exception& e) {
         check(false, e.what());
     }
