@@ -2,6 +2,7 @@
 // Retained function controls and prepared drag targets, with a software peer only.
 // No native host, OS window, desktop input, capture or audio device is involved.
 #include "../src/juce/ui_shell.hpp"
+#include "ui_escape_drag.hpp"
 #include "../src/juce/ui_look.hpp"
 #include "../src/juce/ui_stack_picker.hpp"
 #include "adi/ui/project_document.hpp"
@@ -3063,6 +3064,9 @@ void externalPluginSidechainControls(AppCommands &commands, const std::filesyste
               listenBtn && listenBtn->isEnabled(),
           "SC-302: connecting sidechain enables Tap, S/C Gain, and S/C Listen on the external plug-in");
 
+    test::escapeSliders(document->store(), document.get(), check, {{"Sidechain gain", gainSlider, gainSlider}});
+    check(document->store().db().execAndGet("SELECT gain_db FROM routing WHERE kind='sidechain' AND dst_id=30")
+              .getDouble() == 0., "Escape leaves sidechain routing at unity");
     // Render at 0 dB: plug-in receives key = 0.50, outputs wet = 0.10.
     const float out0 = renderTrackPeak();
     const float key0 = liveProbe->lastKeyPeak.load();

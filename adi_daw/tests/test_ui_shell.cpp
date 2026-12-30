@@ -11847,6 +11847,12 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               editable[0]->getTitle() == "Gamma" && editable[1]->getTitle() == "Smoothing" &&
               editable[2]->getTitle() == "Pitch", "SC-504: Gamma, Smoothing and Pitch are labelled on the card");
     if (!editable[0]) return;
+    const auto beforeCancel = designRequests;
+    test::escapeSliders(document->store(), document.get(), check, {
+        {"Cab Gamma", editable[0], editable[0]}, {"Cab Smoothing", editable[1], editable[1]},
+        {"Cab Pitch", editable[2], editable[2]},
+    });
+    check(!pending && designRequests == beforeCancel, "no rebuild for cancelled cab knobs");
     editable[0]->setValue(.75, juce::sendNotificationSync);
     check(pending && pending->colorCabOptions && pending->colorCabOptions->gamma == .75 &&
               finishBuild(), "SC-504: turning a knob queues and commits a design rebuild");
@@ -39905,6 +39911,16 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     if (clickLevel && slider) {
         const auto clickRow = menuItem(volumeMenu, "Metronome").customComponent;
         const auto cueRow = menuItem(volumeMenu, "Cue Volume").customComponent;
+        if (clickRow && cueRow) {
+            clickRow->setSize(284, 30);
+            cueRow->setSize(284, 30);
+            test::escapeSliders(document->store(), document.get(), check, {
+                {"Metronome popup", clickLevel, clickRow.get()}, {"Cue popup", slider, cueRow.get()},
+            });
+            check(sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                      sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+                  "both levels keep their saved values after a cancelled popup drag");
+        }
         auto *clickEntry = entryOf(clickRow.get());
         check(clickRow && clickEntry && !clickEntry->isVisible(), "the click level's row holds its own entry field, hidden");
         // A single click is no typed entry: it opens nothing.
@@ -59755,6 +59771,8 @@ int main(int argc, char **argv) {
 #endif
         mixerDragLive(commands, temp.path());
         rackMixer(commands, temp.path(), true);
+        loopMetronome(commands, settings, temp.path());
+        colorCabTile(commands, temp.path());
         midiLearnModes(temp.path());
         groupTracks(commands, temp.path());
         arrangementScrubEdgeScroll(commands, temp.path());

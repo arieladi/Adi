@@ -1374,6 +1374,7 @@ void DevicePanelView::makeColorCabControls() {
         slider.setNumDecimalPlacesToDisplay(i == 2 ? 0 : 2);
         slider.setTextValueSuffix(setting.suffix);
         slider.enableValueEdits(dsp::ColorCabOptions{}.*setting.value, setting.step);
+        slider.enableDragEscape();
         slider.applyInputSettings(strip.root.commandSettings());
         slider.valueFromTextFunction = [&slider, suffix = juce::String(setting.suffix)](juce::String text) {
             text = text.trim();
@@ -1389,7 +1390,7 @@ void DevicePanelView::makeColorCabControls() {
         slider.onDragStart = [this, i] { colorCab_->dragging[i] = true; };
         slider.onDragEnd = [this, i, submit] {
             colorCab_->dragging[i] = false;
-            submit();
+            if (!colorCab_->design[i].isCancellingDrag()) submit();
         };
         slider.onValueChange = [this, i, submit] {
             if (!colorCab_->dragging[i]) submit();
@@ -3285,6 +3286,7 @@ void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
         keyGain_->setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
         keyGain_->setRange(-24.0, 24.0, 0.1);
         keyGain_->enableValueEdits(0.0, 0.1);
+        keyGain_->enableDragEscape();
         keyGain_->applyInputSettings(strip.root.commandSettings());
         keyGain_->onDragStart = [this] { keyGainDragging_ = true; };
         keyGain_->onValueChange = [this] {
@@ -3295,7 +3297,10 @@ void DevicePanelView::presentCompressorKey(const DevicePanelData &d) {
         };
         keyGain_->onDragEnd = [this] {
             keyGainDragging_ = false;
-            if (!keyGainSyncing_)
+            if (keyGain_->isCancellingDrag()) {
+                if (keyGainValue_)
+                    keyGainValue_->setText(formatKeyGainDb(keyGain_->getValue()), juce::dontSendNotification);
+            } else if (!keyGainSyncing_)
                 commitExternalKeyGain();
         };
         addChildComponent(*keyGain_);
