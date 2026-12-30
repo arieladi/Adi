@@ -588,6 +588,22 @@ void arpClock() {
     f.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 67, 2)}, 192);
     check(f.instrument.count == 4 && f.instrument.received[2].dim == 60,
           "Beat retrigger restarts the order at the quarter boundary");
+    // Chord Trigger (Style 14) with Repeats = 2 on a 3-note chord fires 2 chords (6 attacks), not 2 * 3 = 6 chords.
+    auto chordArp = load("arpeggiator");
+    if (chordArp) {
+        Fixture cf(*chordArp);
+        set(*chordArp, "Sync", 0);
+        set(*chordArp, "Time", 2);
+        set(*chordArp, "Style", 14);
+        set(*chordArp, "Repeats", 2);
+        cf.play({note(EventType::NoteOn, 0, 60, 1), note(EventType::NoteOn, 0, 64, 2),
+                 note(EventType::NoteOn, 0, 67, 3)}, 960);
+        int chordOns = 0;
+        for (int i = 0; i < cf.instrument.count; ++i)
+            if (cf.instrument.received[static_cast<std::size_t>(i)].type == EventType::NoteOn)
+                ++chordOns;
+        check(chordOns == 6, "Arpeggiator Chord Trigger with Repeats=2 plays 2 chords (6 notes), not 6 chords");
+    }
 }
 void ccControl() {
     auto d = load("cc-control");

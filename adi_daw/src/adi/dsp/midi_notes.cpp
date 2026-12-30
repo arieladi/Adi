@@ -698,7 +698,8 @@ void MidiNotes::arpUntil(int end) noexcept {
         const auto beat = std::floor((grid_ + static_cast<double>(tick - origin_)) * bpm_ / (60 * rate_));
         if (value(9) == 2 && beat != lastBeat_) step_ = 0;
         lastBeat_ = beat;
-        if (value(10) != 0.0 && step_ / total >= static_cast<std::size_t>(value(10))) continue;
+        const auto cycles = style == 14 ? step_ : step_ / total;
+        if (value(10) != 0.0 && cycles >= static_cast<std::size_t>(value(10))) continue;
         const auto play = [&](std::size_t index) {
             auto& voice = *order[index % held];
             auto on = voice.input;
