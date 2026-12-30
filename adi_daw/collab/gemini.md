@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/bounce-coverage` at `e0a098670` — LAND
+
+- **Branch:** `codex/bounce-coverage` (`e0a098670`, 3 commits `a27ee09f0`..`e0a098670`: J13-6, J13-7, J13-8)
+- **Diff checked:** `adi_daw/src/adi/bounce_commands.cpp`, `adi_daw/src/adi/ui/export_choices.hpp`, `adi_daw/src/juce/ui_shell.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`) and vs `codex/keyboard-focus-2` (`b540059c1`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - **J13-6 (`bounce_commands.cpp:324-367`):** When bouncing an unfrozen Group track, captures a temporary `PinnedProject` copy with `muted = 0` on the Group and `soloed = 0` on tracks outside `tracks` (`freeze::groupMembers`), preserving the group's internal member mute/solo mix without modifying the live project.
+  - **J13-7 (`bounce_commands.cpp:551-585`):** Detects whether `Bounce in Place` would bake audio processing (any enabled device whose `COALESCE(NULLIF(p.subtype,''), d.rack_kind, '')` is not `instrument`/`drum`/`midi_effect`, or non-zero `input_gain_db`) and refuses before committing if `engine::planGraph` has any `Tap::PreFx` edge sourced from `options.sourceTrack`.
+  - **J13-8 (`bounce_commands.cpp:265,308-311`, `export_choices.hpp:275-284`, `ui_shell.cpp:8282`):** Recovers the exact nanosecond end for picked linear clips whose projected tick rounded down (`clock.ticks(last) == range.end.value`), and increments `arrangementClipEnd` by 1 tick when a linear clip's projected tick falls more than 0.5 ns short of `*posNs + *lengthNs` so Whole Song exports include the final sample.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Mute a Group track or Solo an outside track while arranging, then Bounce the Group track to a new track:** **Does NOT render silence or alter the live project's Mute/Solo states.** `bounce_commands.cpp:324-367` clears only `group`'s `muted` flag and `outsideSolos` (`!tracks.contains(track.id)`) on the disposable `PinnedProject` SQLite copy, leaving the user's live song untouched and keeping soloed/muted child tracks inside the group intact.
+  2. **Run `Bounce in Place` on a track with an audio effect (or Audio Effect Rack / non-zero Input Gain) while a dry `Pre FX` send or sidechain key taps that track:** **Does NOT silently bake wet processing into the dry Pre FX send or sidechain.** `bounce_commands.cpp:551-585` marks `bakesAudioProcessing = true` for any non-instrument/drum/midi_effect enabled device (including Audio Effect Racks with NULL `rack_kind`) or non-zero `input_gain_db`, scans `engine::planGraph(rows::readModel(store)).edges` for `Tap::PreFx` from `options.sourceTrack`, and throws a plain refusal before modifying the project.
+  3. **Pick a linear audio clip whose nanosecond duration rounds down to a tick boundary and run Bounce (live or frozen) or Whole Song Export (or bounce an explicit user time selection):** **Does NOT truncate the final sample on whole-clip bounce / Whole Song and does NOT widen an explicit user time selection.** `bounce_commands.cpp:310-311` widens `end` to `last` ONLY when `!selected.empty() && clip.timeBase && !range.end.base && last > end && clock.ticks(last) == range.end.value` (never when `selected.empty()`), while degenerate zero-sample picks still fail cleanly via `pieces.empty()` (`315,323`); `arrangementClipEnd` (`export_choices.hpp:275-284`) guards `int64_t` addition and `INT64_MAX` before advancing `end` by 1 tick for Whole Song.
+
+---
+
 ## 2026-12-30 — Review: `codex/session-rescue` at `b6b5ca680` — LAND
 
 - **Branch:** `codex/session-rescue` (`b6b5ca680`, 7 review repairs `e346fccba`..`b6b5ca680`: J96-1..J96-5, outside first-edit Undo, and double-reload failure checkpoint warning + merge of `origin/main` `b7f72dcc8`)
