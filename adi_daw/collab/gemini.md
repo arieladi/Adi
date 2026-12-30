@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/mixed-take-capture` at `566393956` — LAND
+
+- **Branch:** `codex/mixed-take-capture` (`566393956`, 2 commits `48bf72cd7`..`566393956`: SC-679 + SC-58)
+- **Diff checked:** `adi_daw/src/adi/engine/{midi_memory.hpp,session.{hpp,cpp}}`, `adi_daw/src/adi/ui/project_document.{hpp,cpp}`, `adi_daw/tests/test_ui_document.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`), vs `codex/save-rescue` (`a20f254b4`), and vs `codex/session-rescue` (`b6b5ca680`).
+- **Verdict:** **LAND**
+- **Summary:** Adds per-track `Session::midiHistoryAvailable(std::int64_t track = 0)` (`midi_memory.hpp:55`, `session.cpp:5668-5675`) and `MidiRecording::canTryCapture` (`project_document.cpp:607-622`), passes optional `std::string *midiRefusal` out of `commitMidiTake` (`6797-6801`), and updates `keepMidiWithoutAudio` (`6853-6863`) so when both audio and MIDI fail to land in a mixed plain or loop take, the warning keeps the audio refusal, gap notice, and kept WAV path, adds the MIDI refusal reason, and suggests `Capture MIDI` only when the store is writable and a track with played material still has unconsumed live MIDI history.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Record a mixed audio+MIDI take (plain or looped) where audio cannot be added AND MIDI also fails to commit (with an input audio gap in the kept WAV):** **Does NOT hide the kept WAV path, drop the gap warning, or swallow the MIDI refusal.** `keepMidiWithoutAudio` (`project_document.cpp:6853-6862`) starts from `attachmentFailure(recorded, reason)` (preserving audio reason, gap notice, and WAV location) and appends `" The MIDI could not be added. " + midiRefusal + "."`, keeping `outcome.ok == false` so `warns()` surfaces the alert (`test_ui_document.cpp:7256-7263`).
+  2. **Clear the write obstruction after a double-refused mixed take and invoke `Capture MIDI` to recover the played performance:** **Does NOT lose the live MIDI buffer or suggest `Capture MIDI` on an unrelated/empty/read-only track.** `canTryCapture` (`607-622`) checks `!recoveredTake`, verifies the track actually had played notes or controller points, and checks `session.midiHistoryAvailable(preview[i].track)` (matching `input.history->memory.trackId() == track && hasEventsAfter(consumed)` in `session.cpp:5671-5673`) plus `!store_->readOnly()` (`6859`), and `refusedRecordingKeepsMidi` proves `captureRecentMidi` recovers the played note and consumes the history (`test_ui_document.cpp:7264-7278`).
+  3. **Record a mixed looped take where audio fails and NO MIDI notes were played:** **Does NOT fabricate a MIDI failure or promise a `Capture MIDI` recovery.** `commitMidiTake` returns early on `edit.requests.empty()` (`6814-6822`) without invoking `fail(...)`, leaving `midiRefusal` empty so `keepMidiWithoutAudio` returns only `attachmentFailure(recorded, reason)` with no `Capture MIDI` hint (`test_ui_document.cpp:7283-7288`).
+
+---
+
 ## 2026-12-30 — Review: `codex/keyboard-focus-2` at `b540059c1` — LAND
 
 - **Branch:** `codex/keyboard-focus-2` (`b540059c1`, J98 joined keyboard review on `#1020`: SC-681, SC-682, SC-72, SC-105/SC-403, SC-243, SC-240 — supersedes `codex/sc681-analysis-shortcuts`, `codex/sc682-audio-clipboard-focus`, and `codex/sc72-marker-keys`)
