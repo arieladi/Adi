@@ -7442,6 +7442,23 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
         }
     return target.defaultValue;
 }
+double AdiRootComponent::automationPlaying(const AutomationTarget &target) const {
+    const auto current = view_.current();
+    if (!current)
+        return target.minimum;
+    if (target.ownerKind == "track" || target.ownerKind == "routing") {
+        if (isSongTempo(target))
+            return current->tempo ? current->tempo->bpmAt(timelineTick()) : target.defaultValue;
+        if (const auto played = followedLane(*current, target.ownerKind, target.ownerId, target.paramRef, timelineTick());
+            played.value)
+            return *played.value;
+    } else if (target.paramRef == kDeviceActivatorParamRef) {
+        if (const auto published = devices.publication ? devices.publication() : nullptr)
+            if (const auto *d = publishedDevice(*published, target.ownerId))
+                return d->enabledNow() ? 1.0 : 0.0;
+    }
+    return automationCurrent(target);
+}
 // SC-547: Main displays the tempo map. Replace only touched rows and keep the row id on a move.
 // The projected point with id zero, if present, is the engine's implicit start, never a row to remove.
 bool AdiRootComponent::editSongTempo(std::vector<engine::AutomationPointNode> points,

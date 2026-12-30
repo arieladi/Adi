@@ -18543,6 +18543,163 @@ void midiLearnModes(const std::filesystem::path &dir) {
     const bool volumeEnded = document->endMixerDrag(902);
     document->stopRecording();
     check(volumeEnded && steps(mark) == 2, "SC-59: two recorded bound drags give one Undo step each");
+    // MIDI-mapped controls follow playing automation for before-value comparison and takeover.
+    {
+        root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
+        const auto seedLane = [&](std::int64_t id, const char *ownerKind, std::int64_t ownerId, const char *paramRef,
+                                  const char *paramName, const char *domain, double value) {
+            automation::LaneSpec spec;
+            spec.id = id;
+            spec.ownerKind = ownerKind;
+            spec.ownerId = ownerId;
+            spec.paramRef = paramRef;
+            spec.paramName = paramName;
+            spec.valueDomain = domain;
+            std::vector<OpRequest> ops;
+            ops.push_back(automation::createLane(spec));
+            ops.push_back(automation::writePoints(
+                id, id, nullptr,
+                Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", value}, {"curve", 0}, {"tension", 0.0}}})));
+            return document->ops().submit(std::move(ops)).ok && document->synchronise();
+        };
+        // 1. Automated-OFF Track Activator (saved Active, automated Muted): MIDI ON overrides instead of being dropped.
+        check(seedLane(951, "track", 40, "mute", "Track Activator", "enum", 1.0),
+              "MIDI map: seed automated-off Track Activator lane");
+        root.frame();
+        check(root.automationCurrent(activatorTarget(40)) == 0.0 && root.automationPlaying(activatorTarget(40)) == 1.0,
+              "MIDI map: automationPlaying reports automated Track Activator state");
+        check(root.armMidiMap(activatorTarget(40)), "MIDI map: arm Track Activator");
+        input(33, 0);
+        root.toggleMidiMap();
+        const auto opsBeforeMute = store.db().execAndGet("SELECT count(*) FROM ops").getInt();
+        input(33, 127);
+        root.frame();
+        check(document->session().overriddenLanes().contains(951) && !root.current()->findTrack(40)->muted &&
+                  store.db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeMute,
+              "MIDI map: sending ON to an automated-off Track Activator overrides its lane and restores Active");
+
+        // 2. Automated Pan (+1.0 while saved is -1.0): MIDI message returning to saved -1.0 overrides instead of being dropped.
+        check(root.submitEdit("mixer.setPan", {{"id", 40}, {"pan", -1.0}}, "Set Pan") &&
+                  seedLane(952, "track", 40, "pan", "Pan", "real", 1.0),
+              "MIDI map: seed automated +1.0 pan with saved -1.0 baseline");
+        root.frame();
+        check(root.armMidiMap(panTarget(40)), "MIDI map: arm pan for saved-value return");
+        input(34, 64);
+        root.toggleMidiMap();
+        input(34, 0);
+        root.settleRemoteMidi();
+        root.frame();
+        check(document->session().overriddenLanes().contains(952) && std::abs(pan() + 1.0) < 1e-6,
+              "MIDI map: restoring an automated pan to its saved value via MIDI overrides the lane");
+
+        // 3. Pickup takeover tracks sounding automated value (-1.0), not static saved value (0.0).
+        check(root.submitEdit("mixer.setPan", {{"id", 40}, {"pan", 0.0}}, "Center Pan") &&
+                  document->ops().submit(automation::writePoints(
+                      952, 952, nullptr,
+                      Payload::array({Payload{{"id", 2}, {"time", 0}, {"value", -1.0}, {"curve", 0}, {"tension", 0.0}}}))).ok &&
+                  document->synchronise() && document->reenableAutomation(),
+              "MIDI map: automate pan to -1.0 while saved pan is 0.0");
+        root.frame();
+        check(prefs.set("midi.takeoverMode", "pickup", {}, error), "MIDI map: switch to Pickup takeover");
+        check(root.armMidiMap(panTarget(40)), "MIDI map: arm pan with Pickup takeover");
+        input(35, 64);
+        root.toggleMidiMap();
+        input(35, 0);
+        input(35, 10);
+        root.settleRemoteMidi();
+        root.frame();
+        check(document->session().overriddenLanes().contains(952) && std::abs(pan() - (10. / 127. * 2. - 1.)) < .02,
+              "MIDI map: Pickup takeover catches the sounding automated value (-1.0) instead of static 0.0");
+        check(prefs.set("midi.takeoverMode", "none", {}, error), "MIDI map: restore jump takeover");
+
+        // 4. Automated-OFF Device Activator (saved enabled=true, playingEnabled=false):
+        // MIDI ON overrides and immediately publishes cleared playingEnabled so a same-frame MIDI OFF works without tick().
+        {
+            auto devDoc = ProjectDocument::open(dir / "midi-learn-dev-activator.adi", true,
+                                                test::knobsLoader("7", "vst3"), error);
+            check(devDoc != nullptr, "MIDI map: open project with loaded VST3 device");
+            if (devDoc) {
+                devDoc->store().db().exec(
+                    std::string("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(77,'vst3','") +
+                    test::kKnobsUid + "','Filter','effect')");
+                std::vector<OpRequest> addDev(2);
+                addDev[0].opType = "chain.create";
+                addDev[0].payload = {{"id", 77}, {"track", 4}, {"ord", 0}, {"name", "Devices"}};
+                addDev[1].opType = "device.insert";
+                addDev[1].payload = {
+                    {"id", 77}, {"chain", 77}, {"ord", 0}, {"ref", 77}, {"name", "Filter"}, {"latency", 0}};
+                check(devDoc->ops().submit(std::move(addDev)).ok && devDoc->synchronise(),
+                      "MIDI map: insert loaded VST3 device 77 on track 4");
+                {
+                    AdiRootComponent devRoot(devDoc->view(), devDoc->ops(), devDoc->mailbox(), commands, devDoc->views(),
+                                             devDoc->sessionState(), "midi-learn-dev-activator");
+                    devRoot.afterEdit = [&] { devDoc->synchronise(); };
+                    devRoot.devices.publication = [&] { return devDoc->parameterFeed().current(); };
+                    devRoot.overrideLane = [&](std::int64_t id) { return devDoc->overrideAutomationLane(id); };
+                    devRoot.setSize(1480, 920);
+                    devRoot.frame();
+                    automation::LaneSpec devSpec;
+                    devSpec.id = 953;
+                    devSpec.ownerKind = "device";
+                    devSpec.ownerId = 77;
+                    devSpec.paramRef = std::string(kDeviceActivatorParamRef);
+                    devSpec.paramName = "Device Activator";
+                    devSpec.valueDomain = "enum";
+                    std::vector<OpRequest> devOps;
+                    devOps.push_back(automation::createLane(devSpec));
+                    devOps.push_back(automation::writePoints(
+                        953, 953, nullptr,
+                        Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", 0.0}, {"curve", 0}, {"tension", 0.0}}})));
+                    check(devDoc->ops().submit(std::move(devOps)).ok && devDoc->synchronise(),
+                          "MIDI map: seed automated-off Device Activator lane");
+                    devDoc->prepare(48000, 64);
+                    engine::AudioIo devIo;
+                    devIo.frames = 64;
+                    devIo.numOut = 2;
+                    devIo.out = outputs;
+                    devDoc->process(devIo);
+                    devDoc->tick(1);
+                    devDoc->process(devIo);
+                    devDoc->tick(2);
+                    devRoot.frame();
+                    const auto pub = devDoc->parameterFeed().current();
+                    const auto *dev = pub ? publishedDevice(*pub, 77) : nullptr;
+                    check(dev != nullptr && dev->enabled && dev->playingEnabled == false,
+                          "MIDI map: live publication carries automated-off Device Activator beside saved enabled=true");
+                    if (dev) {
+                        const auto devTarget = deviceActivatorTarget(*dev);
+                        check(devRoot.automationCurrent(devTarget) == 1.0 && devRoot.automationPlaying(devTarget) == 0.0,
+                              "MIDI map: automationPlaying reports automated Device Activator state");
+                        check(devRoot.armMidiMap(devTarget), "MIDI map: arm Device Activator");
+                        const auto sendDev = [&](int raw) {
+                            devRoot.remoteMidi("Keys", 2, 36, raw, false, juce::Time::getMillisecondCounterHiRes());
+                        };
+                        sendDev(127);
+                        devRoot.toggleMidiMap();
+                        const auto opsBeforeDev = devDoc->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
+                        sendDev(127);
+                        const auto afterOn = devDoc->parameterFeed().current();
+                        const auto *devAfterOn = afterOn ? publishedDevice(*afterOn, 77) : nullptr;
+                        check(devDoc->session().overriddenLanes().contains(953) &&
+                                  devDoc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeDev &&
+                                  devAfterOn && !devAfterOn->playingEnabled.has_value() && devAfterOn->enabledNow() &&
+                                  devRoot.automationPlaying(devTarget) == 1.0,
+                              "MIDI map: MIDI ON overrides automated-off Device Activator and publishes enabledNow immediately");
+                        sendDev(0);
+                        check(devDoc->store().db().execAndGet("SELECT enabled FROM devices WHERE id=77").getInt() == 0,
+                              "MIDI map: immediate same-frame MIDI OFF after override turns the Device Activator off without tick()");
+                        devDoc->tick(3);
+                        const auto afterOff = devDoc->parameterFeed().current();
+                        const auto *devAfterOff = afterOff ? publishedDevice(*afterOff, 77) : nullptr;
+                        check(devAfterOff && !devAfterOff->enabledNow(),
+                              "MIDI map: publication reflects Device Activator turned off after same-frame MIDI OFF");
+                    }
+                }
+                devDoc->release();
+            }
+        }
+        root.overrideLane = {};
+    }
     root.beginMixerDrag = {};
     root.mixerDrag = {};
     root.endMixerDrag = {};

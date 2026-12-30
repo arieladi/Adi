@@ -2224,6 +2224,7 @@ bool ProjectDocument::overrideAutomationLane(std::int64_t laneId) {
     if (refuseDuringExport()) return false;
     const bool ok = session_.overrideAutomationLane(laneId);
     followOverrides();
+    feed_.publish(session_, realisedGeneration_);
     error_ = ok ? std::string{} : (session_.error().empty() ? "That automation lane is unavailable." : session_.error());
     return ok;
 }
