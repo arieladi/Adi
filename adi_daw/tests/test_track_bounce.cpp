@@ -1072,6 +1072,56 @@ void nestedDrumReturn() {
     check(std::ranges::all_of(silent, [](float value) { return value == 0; }),
           "the selected group's own mute envelope still plays");
 }
+void outsideSolo() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    test::installMidiTrackOutputs(store);
+    db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(81,'midi','Sender',3),(82,'audio','Other',4);"
+            "INSERT INTO midi_track_outputs VALUES(81,21,3);DELETE FROM routing WHERE id=80");
+    addTone(store, 81);
+    auto options = p.options();
+    options.job.beginSample = 0;
+    options.job.endSample = 1024;
+    options.muteOriginal = false;
+    options.copyMixerSettings = true;
+    const auto direct = [&] {
+        auto bounce = clip_edit::prepareBounceToNewTrack(store, options, loader());
+        return bouncePcm(p, bounce, options.newTrack);
+    };
+    const auto inPlace = [&] {
+        clip_edit::InPlaceBounceOptions replace;
+        replace.sourceTrack = 21;
+        replace.clipId = 31;
+        replace.mediaId = 32;
+        replace.documentGeneration = 7;
+        replace.job = options.job;
+        replace.replaceDevices = true;
+        auto bounce = clip_edit::prepareBounceInPlace(store, replace, loader());
+        return bouncePcm(p, bounce, 21);
+    };
+    const auto clean = direct();
+    check(clean[512] > 0 && inPlace() == clean, "both track commands print notes forwarded over MIDI To");
+    db.exec("UPDATE tracks SET soloed=1 WHERE id=82");
+    check(direct() == clean, "outside Solo leaves the MIDI To sender audible on a new track");
+    check(inPlace() == clean, "outside Solo leaves the MIDI To sender audible in place");
+    db.exec("INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(10,21,'midi',0,0,200000)");
+    auto selection = clip_edit::prepareBounceSelection(store, options, {{21}, {1, 0}, {1, 21333333}}, {}, loader());
+    check(bouncePcm(p, selection) == clean, "the selected receiver also keeps its forwarded notes");
+    db.exec("DELETE FROM clips WHERE id=10");
+    db.exec("UPDATE tracks SET muted=1 WHERE id=81");
+    const auto muted = direct();
+    check(std::ranges::all_of(muted, [](float value) { return value == 0; }), "a muted MIDI sender stays muted");
+    db.exec("UPDATE tracks SET muted=0 WHERE id=81; UPDATE tracks SET soloed=0 WHERE id=82");
+    options.sourceTrack = 10;
+    options.copyMixerSettings = false;
+    const auto bus = direct();
+    check(bus[512] > 0, "the direct group command prints the receiving instrument");
+    db.exec("UPDATE tracks SET soloed=1 WHERE id=82");
+    check(direct() == bus, "direct group bounce ignores outside Solo");
+    db.exec("UPDATE tracks SET soloed=0 WHERE id=82; UPDATE tracks SET muted=1 WHERE id=10");
+    check(direct() == bus, "direct group bounce ignores its static mute");
+}
 void failureRecovery() {
     Project p;
     auto options = p.options();
@@ -1129,6 +1179,7 @@ int main() {
         inPlaceRefusesPreFxTap();
         wholeSongRates();
         nestedDrumReturn();
+        outsideSolo();
         failureRecovery();
     } catch (const std::exception &error) {
         check(false, error.what());
