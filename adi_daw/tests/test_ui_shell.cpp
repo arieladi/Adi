@@ -59678,6 +59678,15 @@ int main(int argc, char **argv) {
         builtinPanelWithoutConfigure(commands, temp.path());
         stripParamUndo(commands, temp.path());
         mixViewShell(commands, temp.path(), true);
+#if JUCE_WINDOWS
+        // As at full shell shutdown, release dismissed menu peers before JUCE tears down.
+        check(juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0, "no active modal after Escape tests");
+        juce::ModalComponentManager::deleteInstance();
+        check(juce::ComponentPeer::getNumPeers() == 0, "no native peer survives the Escape tests");
+#endif
+#if JUCE_LOG_ASSERTIONS
+        check(assertions.count() == 0, ("no JUCE assertion during Escape tests: " + assertions.last().toStdString()).c_str());
+#endif
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
