@@ -8526,7 +8526,7 @@ void browserClipDrop(const std::filesystem::path &dir) {
     auto &model = *browser.list.getListBoxModel();
     bool opened = false;
     root.openProjectFile = [&](const juce::File &) { opened = true; };
-    const auto activateClip = [&](bool enter, std::int64_t target) {
+    const auto activateClip = [&](bool enter, std::int64_t target, bool searchAgain = false) {
         opened = false;
         const auto head = OpJournal(document->store()).headSeq();
         auto &selection = geo.selection;
@@ -8538,14 +8538,19 @@ void browserClipDrop(const std::filesystem::path &dir) {
             model.returnKeyPressed(0);
         else
             model.listBoxItemDoubleClicked(0, pressAt(browser.list, {45.f, 9.f}));
+        if (searchAgain)
+            browser.search.grabKeyboardFocus();
         wait([&] { return opened || OpJournal(document->store()).headSeq() != head; });
         const auto at = db.execAndGet("SELECT coalesce(max(track_id),0) FROM clips WHERE pos_ticks=" +
                                       std::to_string(12 * beat)).getInt64();
         check(!opened && (enter ? at == 2 : at != 0 && at != 2 && at != target),
               enter ? "SC-143: Enter inserts the library clip on the selected MIDI track"
                     : "SC-143: double-click over an audio selection inserts a MIDI track without opening a project");
-        check(canvas.hasKeyboardFocus(true) && selection.clip != 0 && root.command(AppCommands::Copy),
-              "SC-105: the saved clip gets the keyboard when the background transfer finishes");
+        if (searchAgain)
+            check(browser.search.hasKeyboardFocus(true), "SC-105: a transfer finishing leaves the keyboard in Search");
+        else
+            check(canvas.hasKeyboardFocus(true) && selection.clip != 0 && root.command(AppCommands::Copy),
+                  "SC-105: the saved clip gets the keyboard when the background transfer finishes");
         if (OpJournal(document->store()).headSeq() != head) {
             check(document->ops().undo().ok && OpJournal(document->store()).headSeq() == head,
                   "SC-143: one Undo removes the Browser insertion");
@@ -8557,6 +8562,7 @@ void browserClipDrop(const std::filesystem::path &dir) {
     if (model.getNumRows() == 1) {
         activateClip(true, 2);
         activateClip(false, 4);
+        activateClip(true, 2, true);
     }
     root.openProjectFile = {};
     if (!db.execAndGet("SELECT count(*) FROM tracks WHERE kind='return'").getInt()) {
@@ -12584,6 +12590,13 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
         std::vector<ImportChoices> asked;
         installMaterialImport(root, *document, commands, asked, false);
         settings.set("editing.importOptions", std::string("ask"), {}, error);
+        browser.list.grabKeyboardFocus();
+        activate(true, true);
+        if (auto *prompt = root.importPrompt())
+            prompt->answer(false);
+        root.frame();
+        check(browser.list.hasKeyboardFocus(true) && asked.empty() && trackOf(4) && trackOf(4)->clips.empty(),
+              "SC-105: cancelling the import returns the keyboard to the Browser");
         dropped(4, "a confirmed Browser import", [&] {
             activate(true, true);
             check(root.importPrompt() != nullptr, "SC-105: the audio import asks first");

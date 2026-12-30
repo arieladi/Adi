@@ -5934,6 +5934,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         selection.pickedClips.clear();
         arrangement.revealTrack = firstTrack;
         publishSelection();
+        browser.focusInsertedClip();
         return true;
     } catch (const std::exception &exception) {
         return fail(exception.what());
@@ -6052,12 +6053,16 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     if (importMaterial && importAsks(commands_.settings())) {
         importPrompt_ = std::make_unique<ImportPrompt>(
             files.size(), last,
-            [this, files, track, pos, separate, appendMidi](std::optional<ImportChoices> answer, bool stopAsking) {
+            [this, files, track, pos, separate, appendMidi, fromList = browser.list.hasKeyboardFocus(true)](
+                std::optional<ImportChoices> answer, bool stopAsking) {
                 // The prompt goes once it is answered (deleted after its own click returns); the drop
                 // goes on with its choices.
                 if (importPrompt_) {
+                    const bool returnToList = fromList && importPrompt_->hasKeyboardFocus(true);
                     removeChildComponent(importPrompt_.get());
                     juce::MessageManager::callAsync([prompt = std::shared_ptr<ImportPrompt>(importPrompt_.release())] {});
+                    if (returnToList)
+                        focusIfShowing(browser.list);
                 }
                 if (!answer) {
                     say("Nothing imported.");
@@ -6133,6 +6138,7 @@ void AdiRootComponent::finishImport(std::int64_t first, std::int64_t onTrack, co
                         sel.end = c->posTicks + c->lengthTicks;
                     }
         publishSelection();
+        browser.focusInsertedClip();
     }
     if (!message.empty())
         say(message);
@@ -6333,6 +6339,7 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                     sel.end = c->posTicks + c->lengthTicks;
                 }
     publishSelection();
+    browser.focusInsertedClip();
     return true;
 }
 bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
