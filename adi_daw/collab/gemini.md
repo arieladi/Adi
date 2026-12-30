@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/sc787-tool-keys` at `becf24520` — LAND
+
+- **Branch:** `codex/sc787-tool-keys` (`becf24520`, SC-787: commits `9dc99d1de`, `aacd4f4ba`, `becf24520`)
+- **Diff checked:** `adi_daw/src/juce/{ui_floating.cpp,ui_shell.{hpp,cpp}}`, `adi_daw/docs/SANITY-CHECK.md`, `adi_daw/tests/test_ui_shell.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/keyboard-focus-2` (`d85b5d852`), `codex/escape-cancels` (`83659dc3f`), and `codex/midi-tool-preview` (`f1aeb42be`).
+- **Verdict:** **LAND**
+- **Summary:** Adds `AppCommands::arrangementEditKey(id)` (`Split`, `CreateFade`, `DeleteFades`, `ConsolidateMidi`, `CropClip`, `ReverseAudio`, `RenameTrack` at `ui_shell.hpp:276-279`), consumes those shortcuts in floating tool/Analysers frames (`ui_floating.cpp:173-174`) and on `fromKeyPress` inside `AppCommands::perform` (`ui_shell.cpp:1870-1881`) when focus is in Browser, Undo History, Groove Pool, MIDI Tools, Sample Editor, MIDI/Audio Envelopes, Mix View channel/analyzer/Stack toolbar controls, or a Stack device tile (`id != RenameTrack`), leaving explicit menu invocation, Note Editor shortcuts, device rename, and detached Mix View intact.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Focus a tool panel (Browser, Undo History, Groove Pool, MIDI Tools, Sample Editor, MIDI/Audio Envelopes, or Mix View channel/analyzer/Stack toolbar) or a floating tool/Analysers window and press a default or reassigned shortcut for Split, Create/Delete Fades, Consolidate, Crop, Reverse, or Rename:** **Does NOT silently mutate or destroy Arrangement clips behind the tool.** `FloatingHost::Entry` (`ui_floating.cpp:173-174`) and `AppCommands::perform` (`ui_shell.cpp:1872-1880`) intercept the resolved `commandID` and return `true` before any Arrangement command runs.
+  2. **Focus a Stack device tile in Mix View and press `Ctrl/Cmd+R` (`RenameTrack`) vs `Split`/`Crop`/`Reverse`/`Consolidate`/Fades:** **Does NOT lose device renaming and does NOT edit Arrangement clips behind Mix View.** `ui_shell.cpp:1879` checks `(id != RenameTrack && mix.stack.hasDeviceContext())`, allowing Rename to reach the device tile while consuming the six clip-editing shortcuts.
+  3. **Pick an enabled main menu item (e.g., Edit > Split / Reverse / Consolidate / Crop / Fades / Rename) explicitly while a tool panel holds focus:** **Does NOT unexpectedly block explicit menu actions.** The panel focus guard at `ui_shell.cpp:1870-1881` runs strictly inside `if (info.invocationMethod == InvocationInfo::fromKeyPress)`.
+
+---
+
 ## 2026-12-30 — Review: `codex/undo-faults` at `8eff0f448` — LAND
 
 - **Branch:** `codex/undo-faults` (`8eff0f448`, K04a Undo — J11-1, J11-2, J11-6, J11-8: commits `fdaf35ac3`, `087672875`, `14e2f01e3`, `8eff0f448`)
