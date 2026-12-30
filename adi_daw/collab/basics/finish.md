@@ -3239,6 +3239,9 @@ For win: codex/keyboard-focus-2 at d85b5d852 is ready against #1020 (b7f72dcc8).
 ## Bounce coverage repairs · core-2 · 30 December 2026
 
 CLAIMED K03d, core-2, 30 December 2026. Review B1 to B5 and four gaps. Plan 160 source and 360 test lines.
+K03d, B1–B5 and gaps 1–4. Planned 160 source and 360 test lines, final +224/-78 source and +350/-2 tests since the main merge. adi_track_bounce_tests passed 241 checks including 960,000 export ends, 120,000 locator positions, Pre FX Audio From and key routing, Device Activator, nested drum returns and MIDI To with outside Solo. Six focused suites passed 1,568 checks. Full Linux core 395 passed, one optional loudness skip and one inherited library worker priority failure. Same failure in three background reruns and on main 8492db653, two ordinary-priority reruns passed. Windows GUI gate needed for Whole Song and Advanced export, rate changes, manual ranges and locator navigation.
+
+For win: codex/bounce-coverage at c38829eb2 is ready
 
 ## Render listening final review · core-1 · 30 December 2026
 
