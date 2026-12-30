@@ -1175,6 +1175,7 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
         result.mediaVerification.emplace();
         captureMedia(*session.clips(),*result.mediaVerification,control);
         const auto latency = endpoint->latency;
+        const auto nodeLatency = graph->outputLatencyOf(endpoint->node);
         auto& coalescer = session.devices().coalescer();
         coalescer.setQuietPeriodMs(0); // offline jobs must not outrun the live debounce
         const auto reports = coalescer.stats().reports;
@@ -1269,7 +1270,8 @@ Result detail::renderWavPrepared(Job job, engine::DeviceLoader loader, Control c
             // A shorter branch can change compensation without changing the
             // master's total latency. Any latency/shape report invalidates the run.
             if (coalescer.stats().reports != reports || session.graph().currentGraph() != graph ||
-                graph->outputLatencyOf(endpoint->node) != latency)
+                graph->outputLatencyOf(endpoint->node) != nodeLatency ||
+                graph->offlineOutputLatencyOf(endpoint->node) != latency)
                 throw std::runtime_error("device latency or topology changed during export; retry after it settles");
         };
         // Preroll from zero preserves instruments, effects and automation.

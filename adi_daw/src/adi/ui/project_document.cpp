@@ -2954,7 +2954,9 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         job.session.sampleRate = engineRate_;
         job.session.maxFrames = std::clamp(engineFrames_, 1, 4096);
         job.session.precision = session_.graph().precision();
-        job.session.delayCompensation = session_.graph().delayCompensation();
+        // Freeze and track bounces write permanent cached/timeline audio whose
+        // plug-ins are parked or removed, so always align plug-in latency.
+        job.session.delayCompensation = true;
         job.encoding.format = audio::WavFormat::Float32;
 
         // SC-697: a refusal names each track as its header shows it, not its stored template.

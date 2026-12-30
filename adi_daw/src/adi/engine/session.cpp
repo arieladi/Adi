@@ -1997,7 +1997,7 @@ std::optional<OfflineOutput> Session::offlineTapOutput(std::int64_t trackId, Tap
     auto &graph = realized->graph();
     Node *node = tapFor(trackId, point);
     const NodeId id = node ? graph.find(*node) : realized->inputFor(trackId);
-    const auto latency = graph.outputLatencyOf(id);
+    const auto latency = graph.offlineOutputLatencyOf(id);
     if (!latency)
         return std::nullopt;
     return OfflineOutput{id, *latency};

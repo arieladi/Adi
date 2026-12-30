@@ -21,6 +21,9 @@
 #include "adi/store.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
+#include "adi/bounce_commands.hpp"
+#include "adi/ui/project_document.hpp"
+#include "track_render_wait.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -196,6 +199,67 @@ void ranges() {
     check(matches(read(result,270),31,1,100),"positive track delay retains initial silence and heard placement");
     delayed.nameTemplate="all-silent"; delayed.beginSample=0; delayed.endSample=37;
     check(matches(read(renderMasterWav(delayed,{}),37),0,1,100),"a range entirely before delayed onset is exactly silence");
+}
+void useSourceHash(Fixture& f) {
+    SQLite::Statement update(f.store->db(),"UPDATE media_files SET hash_blake3=? WHERE id=1");
+    update.bind(1,media::blake3File(f.dir.path()/"audio.wav").hex);
+    update.exec();
+}
+void uncompensatedExportAndFreezeLatency() {
+    Fixture f;
+    f.effect();
+    f.parallel();
+    useSourceHash(f);
+    auto loader = [](const DeviceRequest&, std::string&) { return std::make_unique<Delay>(); };
+
+    auto offJob = f.job("pdc-off");
+    offJob.beginSample = 0;
+    offJob.endSample = 256;
+    offJob.session.delayCompensation = false;
+    const auto offSamples = read(renderMasterWav(offJob, loader), 256);
+    bool offExact = !offSamples.empty();
+    for (std::size_t i = 0; i < offSamples.size() / 2; ++i) {
+        const auto frame = static_cast<std::int64_t>(i);
+        for (int c = 0; c < 2; ++c) {
+            const float parallelDry = source(frame, c);
+            const float delayedTrack = frame >= 77 ? source(frame - 77, c) : 0.0f;
+            if (offSamples[2 * i + static_cast<std::size_t>(c)] != parallelDry + delayedTrack)
+                offExact = false;
+        }
+    }
+    check(offExact, "uncompensated Main export preserves frame 0 of zero-latency tracks and keeps plugin delay unshifted");
+
+    // Freezing a single latency-bearing track must still strip the track's own
+    // serial plug-in delay so preFx and postFx stay phase-locked at frame 0.
+    FreezeCaptureSpec freeze;
+    freeze.tracks = {1};
+    freeze.endSample = 256;
+    freeze.session = {2, 48000, 64};
+    freeze.session.delayCompensation = false;
+    const auto frozen = captureFreezeAudio(*f.store, freeze, loader);
+    check(frozen.ready() && frozen.streams().size() == 1 &&
+              frozen.streams()[0].preFxLatency == 0 && frozen.streams()[0].postFxLatency == 77,
+          "freeze capture strips serial track plug-in latency even when delayCompensation is false");
+    if (frozen.ready() && frozen.streams().size() == 1) {
+        const auto readStream = [](const fs::path& file) {
+            audio::WavReader wave(file);
+            std::vector<float> pcm(static_cast<std::size_t>(2 * wave.frames()));
+            const auto got = wave.read(pcm.data(), static_cast<std::uint32_t>(wave.frames()));
+            check(got == 256, "freeze stream has exact frame count");
+            return pcm;
+        };
+        const auto prePcm = readStream(frozen.streams()[0].preFx);
+        const auto postPcm = readStream(frozen.streams()[0].postFx);
+        check(matches(prePcm, 0, 1) && matches(postPcm, 0, 1),
+              "preFx and postFx freeze streams stay sample-aligned at frame 0 with zero baked-in silence");
+    }
+
+    auto onJob = f.job("pdc-on");
+    onJob.beginSample = 0;
+    onJob.endSample = 256;
+    onJob.session.delayCompensation = true;
+    check(matches(read(renderMasterWav(onJob, loader), 256), 0, 2),
+          "compensated Main export still aligns both tracks to frame 0");
 }
 void precisionAndIsolation() {
     Fixture f; f.effect();
@@ -953,6 +1017,235 @@ void addDevice(Fixture& f,int track,int id) {
     f.store->db().exec("INSERT INTO device_chains(id,track_id) VALUES("+std::to_string(id)+","+std::to_string(track)+");"
         "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES("+std::to_string(id)+","+std::to_string(id)+",0,1,'Effect');");
 }
+// The group combines a dry lane, a 2053-frame device, and a quarter-level
+// key from the delayed lane. Its unity send feeds a 13-frame quarter-level
+// return. Neither delay is divisible by the callback size.
+void groupLatencyParity(bool compensated) {
+    constexpr int delayFrames = 2053, returnFrames = 13, count = 6272;
+    Fixture f;
+    f.effect();
+    f.parallel();
+    f.store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+                      "(5,'group','Pair',3),(6,'return','Echo',4);"
+                      "UPDATE tracks SET parent_id=5 WHERE id IN(1,2);");
+    addDevice(f,2,2);
+    addDevice(f,6,6);
+    f.store->db().exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled) VALUES"
+                      "(51,'track',1,'device',2,'sidechain',0,1),(52,'track',5,'track',6,'send',0,1);"
+                      "INSERT INTO routing_key_taps(routing_id,tap) VALUES(51,'post_fx');");
+    const auto dry = [](int frame, int c) {
+        return frame >= 0 && frame < 4096 ? source(frame,c)*.125f : 0.f;
+    };
+    {
+        std::vector<float> audio(8192);
+        for(int i=0;i<4096;++i)
+            for(int c=0;c<2;++c)audio[static_cast<std::size_t>(2*i+c)]=dry(i,c);
+        audio::WavWriter writer(f.dir.path()/"audio.wav",48000,2,audio::WavFormat::Float32);
+        writer.write(audio.data(),4096);
+        writer.close();
+    }
+    useSourceHash(f);
+    struct RouteEffect final : device::DeviceInstance {
+        device::DeviceIdentity identity_{"vst3","test.delay","Delay","ADI","1"};
+        int latency = 0, cursor = 0;
+        bool keyed = false;
+        std::array<std::array<float,2053>,2> ring{};
+        const device::DeviceIdentity& identity() const noexcept override { return identity_; }
+        bool loaded() const noexcept override { return true; }
+        std::int32_t latencySamples() const noexcept override { return latency; }
+        std::int32_t sidechainInputChannels() const noexcept override { return keyed ? 2 : 0; }
+        std::int64_t tailSamples() const noexcept override { return latency; }
+        std::vector<std::uint8_t> saveState(const std::string&) const override { return {1}; }
+        bool loadState(const std::string&,const std::vector<std::uint8_t>& bytes) override {
+            return bytes.size()==1 && bytes.front()==1;
+        }
+        void process(const NodeIo& io) noexcept override {
+            for(int i=0;i<io.frames;++i) {
+                const int at=io.blockOffset+i;
+                for(int c=0;c<io.channels;++c) {
+                    const float input=io.in && io.in[c] ? io.in[c][at] : 0.f;
+                    if(keyed) {
+                        const float key=io.sidechain && io.sidechain[c] ? io.sidechain[c][at] : 0.f;
+                        io.out[c][at]=input+.25f*key;
+                    } else {
+                        auto& cell=ring[static_cast<std::size_t>(c)][static_cast<std::size_t>(cursor)];
+                        io.out[c][at]=cell*(latency==13 ? .25f : 1.f);
+                        cell=input;
+                    }
+                }
+                if(!keyed && ++cursor==latency)cursor=0;
+            }
+        }
+    };
+    const auto loader=[](const DeviceRequest& request,std::string&) {
+        auto effect=std::make_unique<RouteEffect>();
+        effect->keyed=request.device->id==2;
+        effect->latency=effect->keyed ? 0 : request.device->id==1 ? 2053 : 13;
+        return effect;
+    };
+    auto job=f.job("group");
+    job.beginSample=0;
+    job.endSample=count;
+    job.session.delayCompensation=compensated;
+    job.source.trackId=5;
+    const auto group=read(renderWav(job,loader),count);
+    job.nameTemplate="main";
+    job.source.trackId=0;
+    const auto main=read(renderMasterWav(job,loader),count);
+    const auto groupAt=[&](int frame,int channel) {
+        return dry(frame,channel)+1.25f*dry(frame-(compensated ? 0 : delayFrames),channel);
+    };
+    bool groupExact=group.size()==2*count, mainExact=main.size()==2*count;
+    for(int frame=0;frame<count;++frame) {
+        for(int c=0;c<2;++c) {
+            const auto i=static_cast<std::size_t>(2*frame+c);
+            const auto expected=groupAt(frame,c);
+            const auto mix=expected+.25f*groupAt(frame-(compensated ? 0 : returnFrames),c);
+            groupExact=groupExact && group[i]==expected;
+            mainExact=mainExact && main[i]==mix;
+        }
+    }
+    check(groupExact, "group export retains both lanes and its delayed sidechain at their exact samples");
+    check(mainExact, "Main export includes the return in time, from the opening sample through the tail");
+
+    // Compare raw live graph output after removing only the transport's
+    // compensated start-up delay. Neither comparison uses an offline tap's
+    // reported latency to align its expected samples.
+    {
+        Session session;
+        session.graph().setFadeFrames(0);
+        if(!session.load(*f.store,loader,job.session)) {
+            check(false,session.error().c_str());
+            return;
+        }
+        const auto endpoint=session.offlineOutput(5,OfflineTap::PostFader);
+        if(!endpoint || !session.clips()) {
+            check(false,"live session has a group output and clip reader");
+            return;
+        }
+        session.transport().play();
+        std::array<float,64> left{},right{},groupL{},groupR{};
+        float *outs[]{left.data(),right.data()}, *taps[]{groupL.data(),groupR.data()};
+        AudioIo live,copy;
+        live.out=outs;live.numOut=2;live.frames=64;
+        copy.out=taps;copy.numOut=2;copy.frames=64;
+        const int groupShift=compensated ? delayFrames : 0;
+        const int mainShift=compensated ? delayFrames+returnFrames : 0;
+        bool sameGroup=group.size()==2*count, sameMain=main.size()==2*count;
+        for(int start=0;start<count+mainShift;start+=64) {
+            if(!session.clips()->prime(std::chrono::seconds(10))) {
+                check(false,"prime live group playback");
+                return;
+            }
+            session.process(live);
+            if(!session.graph().currentGraph()->copyNodeOutput(endpoint->node,copy)) {
+                check(false,"capture the complete group output block");
+                return;
+            }
+            for(int k=0;k<64;++k) {
+                const auto gi=start+k-groupShift, mi=start+k-mainShift;
+                for(int c=0;c<2;++c) {
+                    if(gi>=0 && gi<count)
+                        sameGroup=sameGroup && taps[c][k]==group[static_cast<std::size_t>(2*gi+c)];
+                    if(mi>=0 && mi<count)
+                        sameMain=sameMain && outs[c][k]==main[static_cast<std::size_t>(2*mi+c)];
+                }
+            }
+        }
+        check(sameGroup && sameMain && session.clips()->underrunSamples()==0,
+              "live group and Main match their exports at each frame including the delayed return");
+    }
+    const auto matchesGroup=[&](const fs::path& file) {
+        audio::WavReader reader(file);
+        std::vector<float> pcm(2*count);
+        return reader.channels()==2 && reader.sampleRate()==48000 && reader.frames()==count &&
+               reader.read(pcm.data(),count)==count && pcm==group;
+    };
+    {
+        FreezeCaptureSpec freeze;
+        freeze.session=job.session;
+        freeze.tracks={5};
+        freeze.wholeGroups=true;
+        freeze.endSample=count;
+        const auto frozen=captureFreezeAudio(*f.store,freeze,loader);
+        check(frozen.ready(),frozen.ready()?"freeze group with internal sidechain":frozen.error().c_str());
+        if(frozen.ready())
+            check(frozen.streams().size()==1 && matchesGroup(frozen.streams().front().postFx),
+                  "group freeze equals live and exported group PCM before the external return");
+    }
+    clip_edit::TrackBounceOptions bounce;
+    bounce.job=job;
+    bounce.sourceTrack=5;bounce.newTrack=15;bounce.clipId=15;bounce.mediaId=15;
+    auto prepared=clip_edit::prepareBounceToNewTrack(*f.store,bounce,loader);
+    check(prepared.ready(),prepared.ready()?"prepare group bounce":prepared.error().c_str());
+    if(!prepared.ready())return;
+    const auto committed=clip_edit::commitTrackBounce(*f.store,prepared,0);
+    check(committed.ok,committed.ok?"commit group bounce":committed.error.c_str());
+    if(!committed.ok)return;
+    const auto path=f.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=15").getString();
+    check(matchesGroup(f.dir.path()/media::pathFromUtf8(path)),
+          "group bounce equals the same live, exported and frozen samples");
+    check(History(*f.store).undo().ok,"undo the comparison bounce");
+
+    // A permanent edit must be aligned even when monitoring is uncompensated.
+    // Compare the group and the keyed track against their compensated exports.
+    if(!compensated)return;
+    job.nameTemplate="serial";
+    job.source.trackId=1;
+    const auto serial=read(renderWav(job,loader),count);
+    job.nameTemplate="keyed";
+    job.source.trackId=2;
+    const auto keyed=read(renderWav(job,loader),count);
+    f.store.reset();
+    std::string error;
+    auto doc=ui::ProjectDocument::open(job.project,false,loader,error);
+    if(!doc) {
+        check(false,error.c_str());
+        return;
+    }
+    doc->prepare(48000,64);
+    doc->configureFreezeTail(0.);
+    check(doc->setDelayCompensation(false),"turn off live compensation before permanent edits");
+    std::int64_t now=0;
+    auto verify=[&](bool started,const char* expectedStatus,const char* query,
+                    const std::vector<float>& expected,const char* label) {
+        if(!started) {
+            check(false,doc->error().c_str());
+            return false;
+        }
+        auto outcome=test::waitWhileAdvancing([&]{return doc->trackRenderRunning();},
+            [&]{doc->tick(++now);},std::chrono::seconds(30),std::chrono::seconds(300));
+        const auto status=doc->takeTrackRenderStatus().value_or(doc->error());
+        if(!outcome.finished || status!=expectedStatus) {
+            check(false,status.c_str());
+            return false;
+        }
+        const auto rel=doc->store().db().execAndGet(query).getString();
+        {
+            audio::WavReader reader(f.dir.path()/media::pathFromUtf8(rel));
+            std::vector<float> pcm(2*count);
+            check(reader.channels()==2 && reader.sampleRate()==48000 && reader.frames()==48000 &&
+                      reader.read(pcm.data(),count)==count && pcm==expected,label);
+        }
+        const bool restored=doc->ops().undo().ok && doc->synchronise() && !doc->session().spec().delayCompensation;
+        check(restored,"one Undo restores the source and leaves live compensation disabled");
+        return restored;
+    };
+    if(verify(doc->bounceTrackToNewTrack(5),"Bounce to New Track complete.",
+              "SELECT m.rel_path FROM clips c JOIN audio_clips a ON c.id=a.clip_id "
+              "JOIN media_files m ON a.media_id=m.id WHERE c.track_id NOT IN(1,2)",
+              group,"document group bounce aligns both lanes and the sidechain with monitoring compensation off") &&
+       verify(doc->freezeTrack(1),"Freeze Track complete.",
+              "SELECT m.rel_path FROM frozen_renders f JOIN media_files m ON m.id=f.post_media_id WHERE f.track_id=1",
+              serial,"document Freeze removes the serial delay from the sidechain source"))
+        verify(doc->bounceTrackInPlace(2),"Bounce Track in Place complete.",
+               "SELECT m.rel_path FROM clips c JOIN audio_clips a ON c.id=a.clip_id "
+               "JOIN media_files m ON a.media_id=m.id WHERE c.track_id=2",
+               keyed,"document Bounce in Place aligns the dry input with its delayed key");
+    doc->release();
+}
+
+
 void backgroundBatchSnapshot() {
     Fixture f;
     f.parallel();
@@ -2649,7 +2942,11 @@ void mediaIdentities() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--export-speed-only") largeSongExportSpeed();
-        else if (argc == 2 && std::string_view(argv[1]) == "--staged-offline-devices-only") {
+        else if (argc == 2 && std::string_view(argv[1]) == "--offline-latency-only") {
+            uncompensatedExportAndFreezeLatency();
+            groupLatencyParity(false);
+            groupLatencyParity(true);
+        } else if (argc == 2 && std::string_view(argv[1]) == "--staged-offline-devices-only") {
             stagedOfflineDevices();
             sharedHeavyJobAdmission();
         } else if (argc == 2 && std::string_view(argv[1]) == "--foreground-realtime-admission-only") {
@@ -2673,7 +2970,7 @@ int main(int argc, char** argv) {
             backgroundBatchSnapshot();
         } else if (argc == 2 && std::string_view(argv[1]) == "--background-disk-only") {
             backgroundDiskAdmission();
-        } else {ranges(); largeSongExportSpeed(20); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); externalOutputExport(); returnStem(); invalidStemSources(); pcmExports(); flacExports(); cbrMp3Delivery(); encodedExportCancellation(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
+        } else {ranges(); uncompensatedExportAndFreezeLatency(); groupLatencyParity(false); groupLatencyParity(true); largeSongExportSpeed(20); precisionAndIsolation(); sampleRateConversion(); cancellationAndFailures(); missingSources(); offlineRouteAdmission(); foregroundRealtimeAdmission(); queueEdits(); queueStopsBeforeBatchCommit(); queueStopsBeforeBatchCommit(true); registryCancelsStandaloneWavWithCallerToken(); cancellationAtFinalPublication(); queueCancelDeliveryBoundary(); deferredStageKeepsOnlyFinalPcm(); latencyChanges(); coherentRevision(); queuedRevisionRegions(); revisionAfterUndo(); directStems(); groupStems(); multichannelStem(); regionStems(); externalOutputExport(); returnStem(); invalidStemSources(); pcmExports(); flacExports(); cbrMp3Delivery(); encodedExportCancellation(); aiffExports(); hostOwnerLifecycle(); stagedOfflineDevices(); sharedHeavyJobAdmission(); normalizedRenders(); backgroundDiskAdmission(); namesAndValidation(); finalNamesAndCaseCollisions(); singleWavDestination(); collisionModes(); foldedCollisionNames(); identityBoundReplace(); publicationResults(); stageCleanupResults(); runManifests(); mediaIdentities();}
     }
     catch(const std::exception& e) {check(false,e.what());}
     std::printf("%s -- %d checks, %d failure(s)\n",failures ? "FAIL" : "PASS",checks,failures);
