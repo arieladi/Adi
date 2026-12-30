@@ -3828,6 +3828,23 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     const auto q = textproj::kPPQ;
     const auto tempoMatches = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
 
+    for (auto *field : {&bar.tempo, &bar.signature, &bar.loopStart, &bar.loopLength}) {
+        const auto originalLoop = loopRange();
+        press(*field, 0);
+        drag(*field, 0, 16.f);
+        check(field->isValueDragging() && field->getValue() != 0., "the Control Bar field has moved");
+        check(field->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !field->isValueDragging(),
+              "Escape ends the Control Bar drag");
+        drag(*field, 0, 20.f);
+        release(*field, 0, 20.f);
+        check(!submitter.canUndo() && tempoMatches(bpm(), 120) && meter().numerator == 4 &&
+                  loopRange() == originalLoop && field->getValue() == 0. && bar.editing() == nullptr,
+              "after Escape the Control Bar field and song stay put with no Undo step");
+        if (submitter.canUndo())
+            root.command(AppCommands::Undo);
+        root.frame();
+    }
+
     // One drag can move through several steps without writing intermediate undo transactions.
     for (const int part : {0, 2}) {
         press(bar.tempo, part);
@@ -59483,6 +59500,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--escape-drags-only") {
         groupTracks(commands, temp.path());
         arrangementScrubEdgeScroll(commands, temp.path());
+        controlBarAdjustments(commands, temp.path());
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
