@@ -102,6 +102,7 @@ bool deviceOrTrackEditCommand(int id) noexcept {
 bool blocksSongClipboard(const AdiRootComponent &root, int id) noexcept {
     return clipboardCommand(id) &&
            ((root.browser.isShowing() && root.browser.hasKeyboardFocus(true)) ||
+            midiToolsFocused(root.clipView) ||
             (root.undoHistory.isShowing() && root.undoHistory.hasKeyboardFocus(true)) ||
             (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)));
 }
