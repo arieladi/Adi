@@ -251,6 +251,34 @@ void exportRateAdmission() {
             }
         }
     }
+    if (flacExportAvailable()) {
+        for (const int hz : {705600, 768000}) {
+            ui::ExportChoices flac;
+            flac.fileType = "FLAC";
+            flac.lengthTicks = 1000;
+            flac.sampleRate = hz;
+            ui::ExportFormat card;
+            card.container = "FLAC";
+            card.sampleRate = hz;
+            check(!ui::exportRefusals(flac).empty() && !ui::exportFormatRefusal(card).empty(),
+                  "FLAC refuses rates above 655350 Hz before export");
+            card.sampleRate = 0;
+            check(!ui::exportFormatRefusal(card, hz).empty(), "FLAC refuses project rates above 655350 Hz");
+            auto job = f.job("flac-high-rate");
+            job.container = PcmContainer::Flac;
+            job.session.sampleRate = hz;
+            job.encoding.format = audio::WavFormat::Pcm24;
+            Queue queue;
+            bool admitted = false;
+            try {
+                (void)queue.add(job);
+                admitted = true;
+            } catch (const std::invalid_argument&) {}
+            const auto result = renderWav(job, {});
+            check(!admitted && result.state == JobState::Failed && result.error.find("655350") != std::string::npos &&
+                      result.output.empty() && f.noStage(), "FLAC above 655350 Hz fails at admission without staging");
+        }
+    }
 }
 void sampleRateConversion() {
     Fixture f;

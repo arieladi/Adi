@@ -270,8 +270,8 @@ void validate(const Job& j) {
     if (j.encoding.dither != audio::WavDither::None && j.encoding.dither != audio::WavDither::Triangular && j.encoding.dither != audio::WavDither::Rectangular)
         throw std::invalid_argument("unsupported export dither");
     if (j.container == PcmContainer::Flac) {
-        if (j.session.channels > 8 || j.encoding.format == audio::WavFormat::Float32)
-            throw std::invalid_argument("FLAC requires 16 or 24 bit audio and at most eight channels.");
+        if (j.session.channels > 8 || j.encoding.format == audio::WavFormat::Float32 || j.session.sampleRate > 655350)
+            throw std::invalid_argument("FLAC requires 16 or 24 bit audio, at most eight channels and at most 655350 Hz.");
         if (!flacExportAvailable()) throw std::runtime_error("FLAC export requires the pinned libFLAC build");
     }
     if (j.container == PcmContainer::Mp3) {

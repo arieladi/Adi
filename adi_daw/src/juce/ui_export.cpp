@@ -871,11 +871,14 @@ void setExportEncodingChoices(OneOfChoice &depths, juce::ComboBox &rates, juce::
     dithers.setEnabled(setup && !mp3 && bits != 32);
     for (int i = 0; i < rates.getNumItems(); ++i) {
         const int hz = rates.getItemText(i).getIntValue();
-        rates.setItemEnabled(rates.getItemId(i), mp3 ? mp3Rate(hz ? hz : projectRate) : (hz ? hz : projectRate) >= 44100);
+        const int effective = hz ? hz : projectRate;
+        rates.setItemEnabled(rates.getItemId(i),
+                             mp3 ? mp3Rate(effective) : effective >= 44100 && effective <= (flac ? 655350 : 768000));
     }
     for (int i = 1; i < levels.getNumItems(); ++i)
         levels.setItemEnabled(levels.getItemId(i), !mp3);
-    rates.setTooltip(mp3 ? "MP3 needs 44100 or 48000 Hz." : flac ? "FLAC needs at least 44100 Hz." : "");
+    rates.setTooltip(mp3 ? "MP3 needs 44100 or 48000 Hz."
+                         : flac ? "FLAC needs 44100 to 655350 Hz." : "Export needs 44100 to 768000 Hz.");
     levels.setTooltip(mp3 ? "MP3 is encoded without normalization." : "");
     dithers.setTooltip(mp3 ? "MP3 has no PCM bit depth or dither." : "");
 }

@@ -226,12 +226,12 @@ inline std::string encoderRefusal(const std::string &type, int hz, int bits, boo
         if (normalize) return "Turn normalization off for MP3.";
     } else if (type == "FLAC") {
         if (!render::flacExportAvailable()) return "This build has no FLAC encoder.";
-        if (hz < 44100) return "FLAC needs a render rate of at least 44100 Hz.";
+        if (hz < 44100 || hz > 655350) return "FLAC needs a render rate from 44100 to 655350 Hz.";
         if (bits != 16 && bits != 24) return "FLAC needs 16 or 24 bit audio.";
     } else if (type != "WAV" && type != "AIFF") {
         return type + " export is unavailable. Choose WAV or AIFF.";
-    } else if (hz < 44100) {
-        return type + " needs a render rate of at least 44100 Hz.";
+    } else if (hz < 44100 || hz > 768000) {
+        return type + " needs a render rate from 44100 to 768000 Hz.";
     }
     return {};
 }
