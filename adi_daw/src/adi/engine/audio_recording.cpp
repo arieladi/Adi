@@ -1151,7 +1151,9 @@ std::span<const std::int64_t> AudioInputRecorder::capture(const AudioIo& io,cons
     if (const auto slice = job.prepareCapture(io, transport, punch, window, clock, clockGeneration)) {
         if(!slice->dropout)job.stagePhysical(*slice,io);
         job.publishCapture(*slice, io, transport, window);
-        return job.trackIds;
+        return punch == RecordingPunch::Within
+            ? std::span<const std::int64_t>(job.trackIds)
+            : std::span<const std::int64_t>{};
     }
     return {};
 }
@@ -1189,9 +1191,11 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
         return {render.process(render.context, {}, {}, nullptr), false};
     }
     const bool audibleCapture = punch == RecordingPunch::Within;
+    const std::span<const std::int64_t> activeTracks =
+        audibleCapture ? std::span<const std::int64_t>(job.trackIds) : std::span<const std::int64_t>{};
     if (slice->dropout) {
         job.publishCapture(*slice,io,transport,window);
-        return {render.process(render.context,job.trackIds,job.resamplingTracks,nullptr),audibleCapture};
+        return {render.process(render.context,activeTracks,job.resamplingTracks,nullptr),audibleCapture};
     }
     // Physical buffers may alias the device's outputs. Stage them before render
     // but publish nothing until every source for this slice has been copied.
@@ -1199,13 +1203,13 @@ AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const bool mainRequested = !job.resamplingTracks.empty();
     if (!mainRequested && job.trackTaps.empty()) {
         job.publishCapture(*slice, io, transport, window);
-        return {render.process(render.context, job.trackIds, {}, nullptr), audibleCapture};
+        return {render.process(render.context, activeTracks, {}, nullptr), audibleCapture};
     }
     AudioIo main;
     main.out = job.mainOutput.data();
     main.numOut = 2;
     main.frames = io.frames;
-    if (!render.process(render.context, job.trackIds, job.resamplingTracks, mainRequested ? &main : nullptr)) {
+    if (!render.process(render.context, activeTracks, job.resamplingTracks, mainRequested ? &main : nullptr)) {
         job.fail(RecordingFailure::MissingInput);
         return {false, false};
     }
