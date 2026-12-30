@@ -43346,6 +43346,24 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
                     update();
                 }
             }
+            {
+                const auto original = knobValue();
+                const auto headAtPress = History(document->store()).head();
+                const auto down = cutoff.getLocalBounds().getCentre().toFloat();
+                const auto move = down.translated(0.f, -36.f);
+                const auto button = juce::ModifierKeys::leftButtonModifier;
+                cutoff.mouseDown(pressAt(cutoff, down, button));
+                cutoff.mouseDrag(dragAt(cutoff, down, move, button));
+                check(cutoff.isValueDragging() && knobValue() != original, "hosted knob previews before fold");
+                root.devices.fold(3);
+                check(!cutoff.isValueDragging() && knobValue() == original, "fold releases the ordinary device knob");
+                cutoff.mouseDrag(dragAt(cutoff, down, move.translated(0.f, -8.f), button));
+                cutoff.mouseUp(dragAt(cutoff, down, move, button));
+                root.devices.fold(3);
+                update();
+                check(knobValue() == original && History(document->store()).head() == headAtPress,
+                      "continued movement after folding makes no edit");
+            }
             const auto previous = knobValue();
             const auto previousHead = OpJournal(document->store()).headSeq();
             mouse({}, 0);
@@ -56955,6 +56973,24 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
             held.onDragEnd();
             check(panelBegins == 1 && panelEnds == 1,
                   "panel End still reaches its original owner after target validation turns stale");
+        }
+        {
+            std::vector<engine::ParamEventKind> closing;
+            {
+                DevicePanelView temporary(gateway, expected);
+                temporary.parameterGesture = [&](const std::string &, engine::ParamEventKind event, double) {
+                    closing.push_back(event);
+                    return true;
+                };
+                if (!temporary.controls.empty()) {
+                    auto &slider = temporary.controls.front()->slider;
+                    slider.onDragStart();
+                    slider.setValue(.8, juce::sendNotificationSync);
+                }
+            }
+            check(closing == std::vector{engine::ParamEventKind::Begin, engine::ParamEventKind::Value,
+                                         engine::ParamEventKind::Cancel},
+                  "destroying the device panel cancels the original hosted control exactly once");
         }
         // A parameter shown as a menu (DF-W19): every item picked, by the mouse's way and the keyboard's,
         // reaches the plug-in as one gesture, though a frame shows the panel again before JUCE sends the

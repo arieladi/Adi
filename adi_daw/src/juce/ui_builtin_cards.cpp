@@ -364,7 +364,7 @@ void DevicePanelView::presentBuiltinCard() {
         const SafePointer<DevicePanelView> safe(this);
         endBuiltinGraph(true);
         if (!safe) return;
-        endFunctionParameter();
+        cancelHeldControls();
         if (!safe) return;
         builtinCard_.reset();
         for (auto &control : controls) control->setCardControl(nullptr);
@@ -388,7 +388,7 @@ bool DevicePanelView::setBuiltinCardOpened(bool requested) {
     const SafePointer<DevicePanelView> safe(this);
     endBuiltinGraph(true);
     if (!safe || !builtinCard_) return false;
-    endFunctionParameter();
+    cancelHeldControls();
     if (!safe || !builtinCard_) return false;
     builtinCard_->opened = requested;
     builtinCard_->expand.setButtonText(cardString(requested ? "\xe2\x86\x99" : "\xe2\x86\x97"));

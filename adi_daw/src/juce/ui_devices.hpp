@@ -46,6 +46,7 @@ class ParameterControl final : public juce::Component, public juce::SettableTool
     // Left and right still move between devices.
     bool keyPressed(const juce::KeyPress &) override;
     bool returnToDefault();
+    void cancelSliderGesture();
     // The parameter's automation commands, from the control or its labels.
     void mouseDown(const juce::MouseEvent &) override;
     void mouseDrag(const juce::MouseEvent &) override;
@@ -347,7 +348,8 @@ class DevicePanelView final : public juce::Component,
     bool canCompare() const;
     bool requestHotSwap(DevicePanelData expected, std::optional<std::int32_t> slot, std::uint64_t epoch);
     bool editFunctionParameter(const std::string &, engine::ParamEventKind, double);
-    void endFunctionParameter(engine::ParamEventKind = engine::ParamEventKind::End);
+    void cancelHeldControls();
+    void endFunctionParameter(engine::ParamEventKind);
     bool finishEqEdit(bool cancel);
     bool validTarget() const { return !targetValid || targetValid(); }
     const bool mixCard_;

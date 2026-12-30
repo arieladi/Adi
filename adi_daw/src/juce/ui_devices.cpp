@@ -80,8 +80,9 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
             sliderGestureOpen_ = accepted;
     };
     slider.onValueChange = [this] {
-        if (sliderGestureOpen_)
-            gesture(engine::ParamEventKind::Value, slider.getValue());
+        const SafePointer<ParameterControl> alive(this);
+        if (sliderGestureOpen_ && !gesture(engine::ParamEventKind::Value, slider.getValue()) && alive)
+            cancelSliderGesture();
     };
     slider.onDragEnd = [this] {
         if (std::exchange(sliderGestureOpen_, false))
@@ -124,6 +125,13 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
     present(r, defaultNormalized);
 }
 ParameterControl::~ParameterControl() = default;
+void ParameterControl::cancelSliderGesture() {
+    // Pointer gestures close through onDragEnd. A host may also have sent
+    // the same notification directly without a pointer capture.
+    if (slider.cancelValueDrag()) return;
+    if (std::exchange(sliderGestureOpen_, false))
+        gesture(engine::ParamEventKind::Cancel, slider.getValue());
+}
 bool ParameterControl::gesture(engine::ParamEventKind kind, double v) {
     if (kind != engine::ParamEventKind::End && kind != engine::ParamEventKind::Cancel && !isEnabled()) return false;
     const SafePointer<ParameterControl> alive(this);
@@ -1885,7 +1893,7 @@ DevicePanelView::~DevicePanelView() {
     if (hostedXY_) hostedXY_->finish(true);
     endBuiltinGraph(true);
     finishEqEdit(true);
-    endFunctionParameter();
+    cancelHeldControls();
     endInteraction(Interaction::Text);
     endInteraction(Interaction::Menu);
     // Slider/menu teardown may finish native interaction after this destructor body. Do not
@@ -1909,6 +1917,18 @@ void DevicePanelView::endInteraction(Interaction kind) {
     active = false;
     if (interactionEnd) interactionEnd(kind);
 }
+void DevicePanelView::cancelHeldControls() {
+    const SafePointer<DevicePanelView> safe(this);
+    const auto epoch = controlsEpoch_;
+    for (std::size_t i = 0; i < controls.size(); ++i) {
+        controls[i]->cancelSliderGesture();
+        if (!safe || epoch != controlsEpoch_) return;
+    }
+    if (keyGain_) keyGain_->cancelValueDrag();
+    if (colorCab_)
+        for (auto &slider : colorCab_->design) slider.cancelValueDrag();
+    endFunctionParameter(engine::ParamEventKind::Cancel);
+}
 void DevicePanelView::cancelInteractions() {
     // A native menu may complete after this panel was hidden and shown again. Its old action
     // and completion must neither mutate this target nor end a newly acquired capture.
@@ -1927,7 +1947,7 @@ void DevicePanelView::cancelInteractions() {
     if (eqPreview_) eqPreview_->hovered = -1;
     finishEqEdit(true);
     if (!safe) return;
-    endFunctionParameter();
+    cancelHeldControls();
     if (!safe) return;
     endRename(false);
     if (!safe) return;
@@ -1943,7 +1963,7 @@ bool DevicePanelView::beginFunctionDrag() {
     if (!nativeFunction() || !validTarget() || !data) return false;
     auto expected = *data;
     const auto safe = SafePointer<DevicePanelView>(this);
-    endFunctionParameter();
+    endFunctionParameter(engine::ParamEventKind::Cancel);
     if (!safe || !safe->validTarget()) return false;
     dragTarget_ = std::move(expected);
     ++dragEpoch_;
@@ -1980,17 +2000,17 @@ bool DevicePanelView::editFunctionParameter(const std::string &parameter, engine
     if (!parameterPages.empty() && kind == engine::ParamEventKind::Value &&
         (!editingBegan_ || editingParameter_ != parameter)) return false;
     if (kind == engine::ParamEventKind::Begin) {
-        endFunctionParameter();
+        endFunctionParameter(engine::ParamEventKind::Cancel);
         if (!safe) return false;
     }
-    if (!validTarget()) { endFunctionParameter(); return false; }
+    if (!validTarget()) { endFunctionParameter(engine::ParamEventKind::Cancel); return false; }
     const bool accepted = parameterGesture ? parameterGesture(parameter, kind, value) : strip.edit(id, parameter, kind, value);
     if (!safe) return false;
     if (kind == engine::ParamEventKind::Begin && accepted) {
         editingBegan_ = true; editingParameter_ = parameter; editingValue_ = value;
     } else if (kind == engine::ParamEventKind::Value && editingBegan_ && editingParameter_ == parameter) {
         if (accepted) editingValue_ = value;
-        else endFunctionParameter();
+        else endFunctionParameter(engine::ParamEventKind::Cancel);
     }
     return accepted;
 }
@@ -2177,7 +2197,7 @@ bool DevicePanelView::setParameterPageEnabled(const std::string &page, bool on) 
     const auto found = std::find_if(parameterPages.begin(), parameterPages.end(), [&](const auto &p) { return p.id == page; });
     if (found == parameterPages.end()) return false;
     const auto *record = pageEnableRecord(*found);
-    if (!record || !validTarget()) { endFunctionParameter(); return false; }
+    if (!record || !validTarget()) { endFunctionParameter(engine::ParamEventKind::Cancel); return false; }
     const auto parameter = found->enableParameter;
     const double before = record->playing, desired = on ? 1. : 0.;
     const auto safe = SafePointer<DevicePanelView>(this);
@@ -2269,7 +2289,7 @@ void DevicePanelView::visibilityChanged() {
     const auto safe = SafePointer<DevicePanelView>(this);
     endBuiltinGraph(true);
     if (!safe) return;
-    if (builtinCard_) endFunctionParameter();
+    cancelHeldControls();
     if (!safe) return;
     frameBuiltinCard({});
     if (configuring && data && data->plugin) closeConfigure();
@@ -2446,7 +2466,7 @@ void DevicePanelView::present(const DevicePanelData &d) {
     if (!same) {
         parameterReorder_.reset();
         const auto safe = SafePointer<DevicePanelView>(this);
-        endFunctionParameter();
+        cancelHeldControls();
         if (!safe) return;
         ++controlsEpoch_;
         for (auto &control : controls) {
@@ -4732,7 +4752,7 @@ void DeviceChainStrip::frame(std::int64_t track) {
                 break;
             }
     if (!same) {
-        // End can synchronously close this root or reconcile a newer publication.
+        // Cancel can synchronously close this root or reconcile a newer publication.
         // Keep panels under strip ownership during cancellation: if the strip
         // dies, its normal teardown owns every panel and no local survivor has
         // a dangling strip reference.
@@ -4944,10 +4964,13 @@ void DeviceChainStrip::paintOverChildren(juce::Graphics &g) {
     g.fillRect(x, 4, 2, std::max(0, getHeight() - 8));
 }
 void DeviceChainStrip::fold(std::int64_t id) {
+    const SafePointer<DeviceChainStrip> safe(this);
     for (auto &panel : panels)
-        if (panel->id == id && (panel->builtinCard_ || !panel->parameterPages.empty() ||
-                               (panel->configuring && panel->data && panel->data->plugin)))
+        if (panel->id == id) {
             panel->cancelInteractions();
+            if (!safe) return;
+            break;
+        }
     auto &set = root.state().foldedDevices;
     if (!set.erase(id))
         set.insert(id);
