@@ -3250,3 +3250,7 @@ DF-W83 · groovePlayback, songTempoEnvelope, grooveInputs, grooveLoopEdges and g
 Both sliders override the enabled lane and Re-Enable returns to the lane. Rate changes recompile from the authored data. Freeze follows global and lane edits for assigned clips. R3 checks later ratios and follows moving physical loop edges. Reversed and strongly transposed loops use prepared pages in song time and Beats reprojects the grid. Session clips still need launch-time evaluation of the same playing Main lane. Also left open in DF-W83 are prepared loops with separate pitch edits.
 After fixing a shadowed name, f828e43ca passed focused core and UI, all and all 27 GUI targets. Merged the four records from 8492db653. On f0433df11 warnings as errors, six validators, 395 core entries (optional FFmpeg skipped), four window, four export and four plug-in suites had no failures. All 24 remaining workflow targets passed and SC-506 native Save passed again.
 For win: codex/groove-amount-playback at f0433df11 is ready.
+
+
+## Mixed take recovery review · Codex Pro recorder · 30 December 2026
+CLAIMED SC-679 and SC-58, recorder · win assigned J107 M1 and M2 on codex/mixed-take-capture after 566393956. Check that remaining MIDI is capturable, preserve both reasons outside the compensated range and on unusable audio. Planned +120 / -20 with the document and MIDI tests.
