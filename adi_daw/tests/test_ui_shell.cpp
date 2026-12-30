@@ -8410,7 +8410,8 @@ void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, 
               db.execAndGet("SELECT count(*) FROM tracks t JOIN clips c ON t.id=c.track_id "
                             "WHERE t.name='Clarinet' AND c.name='Wood' AND c.pos_ticks=700").getInt() == 1,
           "SC-403: drop one track without replacing the current lane or moving the source clip");
-    check(canvas.hasKeyboardFocus(true), "SC-403: the dropped project track gets the keyboard in the lanes");
+    check(root.arrangement.headers.hasKeyboardFocus(true) && root.command(AppCommands::Copy),
+          "SC-403: the dropped project track gets the keyboard and Copy in the Arrangement");
     check(root.status.messageText().contains("Session clips were not brought along") &&
               db.execAndGet("SELECT count(*) FROM clips WHERE name='Slotted'").getInt() == 0,
           "importing a track tells that its Session clips stay behind");
@@ -8424,13 +8425,14 @@ void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, 
     headers.itemDropped(all);
     check(until(imported) && count() == 2 && db.execAndGet("SELECT count(*) FROM tracks WHERE name='Hall'").getInt() == 0,
           "SC-403: the project brings both source tracks without returns");
-    check(canvas.hasKeyboardFocus(true), "SC-403: a project dropped on the track headers gets the keyboard");
+    check(headers.hasKeyboardFocus(true) && root.command(AppCommands::Copy),
+          "SC-403: a project dropped on the track headers gets the keyboard and Copy");
     check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo removes both tracks");
     document.synchronise();
     root.frame();
     browser.list.grabKeyboardFocus();
     model.returnKeyPressed(1);
-    check(until(imported) && count() == 1 && canvas.hasKeyboardFocus(true),
+    check(until(imported) && count() == 1 && headers.hasKeyboardFocus(true) && root.command(AppCommands::Copy),
           "SC-403: Enter on an unfolded project track gives the Arrangement the keyboard");
     if (imported()) {
         check(document.ops().undo().ok && count() == 0, "SC-403: undo the unfolded track");

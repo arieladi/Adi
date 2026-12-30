@@ -274,6 +274,9 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     settings::Value userKeys() const;
     bool storeUserKeys(std::string &why);
     bool key(const juce::KeyPress &, AdiRootComponent &, bool allowComputerMidi = true);
+    static bool clipboardOrTimeCommand(int id) noexcept {
+        return (id >= Cut && id <= Duplicate) || (id >= CutTime && id <= InsertSilence);
+    }
     void activate(AdiRootComponent &);
     void detach(AdiRootComponent &);
     juce::ApplicationCommandTarget *getNextCommandTarget() override { return nullptr; }
