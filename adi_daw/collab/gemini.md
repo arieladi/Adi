@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/groove-amount-playback` at `f0433df11` — LAND
+
+- **Branch:** `codex/groove-amount-playback` (`f0433df11`, DF-W83 review repairs over `def209517`: commits `8cff5372e`, `f828e43ca`, merged with `origin/main` at `f0433df11`)
+- **Diff checked (delta over `def209517`):** `adi_daw/src/adi/freeze_fingerprint.cpp`, `adi_daw/src/adi/engine/{clip_playback.{hpp,cpp},gesture_preview.cpp,session.cpp,warp_clip_player.hpp,warp_r3_pages.{hpp,cpp}}`, `adi_daw/docs/DEFERRED.md`, `adi_daw/tests/{test_freeze_fingerprint.cpp,test_midi_clips.cpp,test_ui_shell.cpp,test_warp_playback.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/lighter-engine` (`49a0600be`), `codex/bounce-coverage` (`c38829eb2`), and `codex/render-listening` (`5fc6c99ee`).
+- **Verdict:** **LAND** (updates earlier review of `def209517`)
+- **Summary:**
+  - **Manual override, Re-Enable Automation & sample-rate reprojection (`clip_playback.{hpp,cpp}`, `session.cpp`, `gesture_preview.cpp`):** Tracks `grooveAmountLane` in `ClipProject`, recognizes it in `Session::rebuild()` (`2670,2678`) and `Session::hasAutomationLane()` (`4522`), triggers `detectGrooveOverride` (`clip_playback.cpp:211-218`) from both `Session::refresh` (`3631`) and `GestureRuntime` (`861,1047`) when the user moves either Global Groove Amount slider, and reprojects cleanly from authored `playbackModel` markers via `reprojectClipGrooves` (`clip_playback.cpp:219-231`) whenever override state or device sample rate changes (preventing double-swinging on restarts).
+  - **Freeze invalidation (`freeze_fingerprint.cpp:397-432`):** Includes `groove_global` and the Main `grooveAmount` automation lane/data/segment-ranges in the freeze fingerprint strictly when the frozen track/group has `clip_grooves` rows, invalidating stale frozen audio on groove edits without changing hashes of ungrooved tracks.
+  - **Changing Warp loops (`warp_clip_player.hpp`, `warp_r3_pages.{hpp,cpp}`, `clip_playback.cpp`):** Reprojects Beats Preserve grids per changed lap (`projectBeatGrid`), adds an `O(log n)` segment tree (`loopRanges_`/`changedLoopRange`) for short loops crossing many changed laps, validates per-lap R3 ratios (`lapR3Supported`) and tracks moving physical loop edges (`UnrolledLapSpan` across `unrolledSourceAt`, `foldSource`, `terminalInputFrame_`, and `readFrame` wrap-around), and adds coalesced song-time `PreparedLoopLap` rendering (with reverse-read bounds, `prepared`-before-`reader` destruction order, and `openedLaps` worker handoff) for reversed and strongly transposed loops.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Move either Global Groove Amount slider while an enabled Main groove lane exists, switch the audio device sample rate, and later click Re-Enable Automation:** **Does NOT ignore the manual slider, double-swing Warp markers on device restart, or fail to return to the lane.** `detectGrooveOverride` inserts `grooveAmountLane` into `overridden` (kept alive by `Session::rebuild:2670` and `hasAutomationLane:4522`), and `reprojectClipGrooves` (`clip_playback.cpp:219-231`) always copies authored `playbackModel` rows before calling `projectGrooves` at the new `rate` and `overridden` set.
+  2. **Freeze a track with a grooved clip, then edit Global Groove Amount or the Main `grooveAmount` automation lane:** **Does NOT keep serving stale frozen audio.** `freeze_fingerprint.cpp:397-432` hashes `groove_global` plus the Main `grooveAmount` `automation_lanes`, `automation_data`, and `automation_segment_ranges` whenever `clip_grooves` is present on the track/group, invalidating the freeze cache cleanly.
+  3. **Play or export a reversed, Beats-grid, or heavily transposed looped audio clip with automated groove changes across many short laps:** **Does NOT drop pages, wrap to wrong source frames, underflow reverse reads, or leak locked temporary WAVs on Windows.** `WarpClipPlayer::changedLoopRange` covers all interior changed laps in `O(log n)`, `WarpR3Pages::UnrolledLapSpan` tracks each lap's `[fileStart, fileLength)` and `terminalInputFrame_`, `readPreparedLaps` bounds `chunk <= span.available <= preparedLength - sourceFrame`, and `PreparedLoopLap` declares `prepared` before `reader` (`clip_playback.cpp:518-519`) so handles close before temp file removal.
+
+---
+
 ## 2026-12-30 — Review: `codex/bounce-coverage` at `c38829eb2` — LAND
 
 - **Branch:** `codex/bounce-coverage` (`c38829eb2`, K03d B1–B5 + gaps 1–4 over `e0a098670`: commits `1fb5b8e81`, `66265fa89`, `65f6b2f40`, `303e0e942`, `5b1527f6e`, `c38829eb2`)
