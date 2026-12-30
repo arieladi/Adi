@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/copy-samples-in` at `0a58051c8` — LAND
+
+- **Branch:** `codex/copy-samples-in` (`0a58051c8`, PD-17 review repair over `d4eb5b318`: commits `82bd34134`, `2f83e6d8e`, `424df6dc8` + merge of `origin/main` `b7f72dcc8`)
+- **Diff checked (delta over `d4eb5b318`):** `adi_daw/src/adi/{material_commands.cpp,project_files.cpp}`, `adi_daw/src/adi/media/owned_sample.hpp`, `adi_daw/tests/{test_material_commands.cpp,test_media_ops.cpp,test_ui_shell.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`), vs `codex/save-rescue` (`5d561a7c6`), and vs `codex/session-rescue` (`5792e2354`).
+- **Verdict:** **LAND** (updates earlier review of `d4eb5b318`)
+- **Summary:**
+  - `owned_sample.hpp` (`ownedSampleRelative`): resolves project-root aliases (`fs::canonical(folder)` / `fs::equivalent(current, base)`) while walking every component below the root with `symlink_status` so symlinks below the project root remain rejected.
+  - `project_files.cpp` (`noteInPlace`, `collectAllAndSave`): treats empty-string `rel_path` (`""`) as absent so a working `abs_path_hint` is still reported as external, compares against `weakly_canonical(folder)` for aliased project roots, and stores canonical `ownedSampleRelative` paths in `collectAllAndSave`.
+  - `material_commands.cpp` (`prepareAudio`, `planCopy`, `stageImportCopy`): reuses verified already-owned takes/samples without creating a staging copy or `audio/` folder (while preserving Consolidate's private staging folder when `exactMap` is set, guarding `~MaterialFiles` with `!directory.empty()`, and re-verifying BLAKE3 in `stageImportCopy`); `test_ui_shell.cpp` updates `colorCabTile` and `oneShotTile` for default copy-in.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Open a project through a symlink/junction/alias root, or hold an older row with blank `rel_path = ""` and a working external `abs_path_hint`, then move/share the song:** **Does NOT misclassify owned audio or hide external dependencies.** `ownedSampleRelative` (`owned_sample.hpp:9-40`) canonicalizes both root and target while rejecting any symlink below the root; `noteInPlace` (`project_files.cpp:484-515`) checks `!relative.empty()` before preferring `rel_path` over `abs_path_hint` and compares against `weakly_canonical(folder)` (`test_media_ops.cpp:76-92`).
+  2. **Drop a recorded take from `Samples/Recorded/` (even after Undo removed its `media_files` row) or re-import an already-owned sample onto a clip or slot when disk space is tight:** **Does NOT waste space on a duplicate staging copy or delete the existing file on cleanup.** `prepareAudio` (`material_commands.cpp:230-248`) and `stageImportCopy` (`462-476`) detect `ownedSampleRelative` / `ownedSample`, set `reuseOnly = true`, skip `reserveStage`, verify BLAKE3 (`474`), and guard `~MaterialFiles` (`92`) with `if (!directory.empty())`.
+  3. **Place a symlink inside `Samples/` or `audio/` pointing to an outside audio file and import or collect it:** **Does NOT treat the symlinked external file as safely owned inside the project.** `ownedSampleRelative` (`owned_sample.hpp:25-36`) walks from `fs::absolute(file)` up to `base` checking `symlink_status(current).type()` is strictly `regular` at the leaf and `directory` at every ancestor below `base`, rejecting symlinks (`test_material_commands.cpp:500-502`).
+
+---
+
 ## 2026-12-30 — Review: `codex/groove-amount-playback` at `def209517` — LAND
 
 - **Branch:** `codex/groove-amount-playback` (`def209517`, DF-W83 — supersedes `codex/groove-lane` `8882ea19a` and resolves every finding raised there)
