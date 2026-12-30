@@ -727,6 +727,7 @@ struct Store::CopyState : StoreFileResult {
     std::map<fs::path,media::FileIdentity> publishedMedia;
     bool durable=false;
     bool flushUnsupported=false; // not durable only because the volume cannot flush
+    bool diskFull=false; // failed, or not durable, because the disk or the quota is full
     CopyState(bool value,std::string why={},std::string note={},std::optional<media::FileIdentity> file={})
         :StoreFileResult{value,std::move(why),std::move(note)},identity(file){}
 };
@@ -1065,14 +1066,21 @@ void Store::copyBeforeMigration(SQLite::Database& source, int fromMinor, std::in
     const auto copied = writeFileCopy(backupPath, folder, sourceLease,
         0, StoreFileCollision::Fail, StoreSaveKind::copy, [&](SQLite::Database& destination) {
             checkSource(&reader);
-            SQLite::Backup backup(destination, reader);
-            if (backup.executeStep() != SQLITE_DONE)
-                throw std::runtime_error("pre-upgrade database snapshot was incomplete");
+            try {
+                SQLite::Backup backup(destination, reader);
+                if (backup.executeStep() != SQLITE_DONE)
+                    throw std::runtime_error("pre-upgrade database snapshot was incomplete");
+            } catch (const SQLite::Exception&) {
+                // SQLite calls a used-up quota an I/O error; the system's own code tells them apart.
+                safety.diskFull = media::outOfDiskSpace({sqlite3_system_errno(destination.getHandle()), std::system_category()});
+                throw;
+            }
             checkSource(&reader);
         }, {}, [&](StoreSaveProgress stage) {
             if (stage.phase == StoreSavePhase::publishing)
                 checkSource(&reader);
         }, nullptr, StoreCopyPolicy::preserve, false, nullptr, true);
+    safety.diskFull = safety.diskFull || copied.diskFull;
     if (!copied.ok) throw std::runtime_error("could not publish a safety copy: " + copied.error);
     safety.path = backupPath;
     safety.identity = copied.identity;
@@ -1842,7 +1850,11 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
             result=media::publishFile(staged,target,hooks,safetyCopy ? media::PublishPolicy::CheckedRenameFallback
                                                                      : media::PublishPolicy::AtomicOnly);
         }
-        if(result.status!=media::PublishStatus::published)return {false,"publish project: "+result.error,{}};
+        if(result.status!=media::PublishStatus::published){
+            CopyState refused{false,"publish project: "+result.error};
+            refused.diskFull=result.diskFull;
+            return refused;
+        }
         if(mediaToMove)mediaToMove->keepPublished=true;
         auto warning=major==kSchemaMajor?std::string{}:std::string("newer schema copied verbatim; media paths were not relocated");
         warning=joinedWarning(std::move(warning),result.warning);
@@ -1858,6 +1870,7 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
         CopyState copied{true,{},std::move(warning),result.identity};
         copied.digest=std::move(result.digest);
         copied.flushUnsupported=result.flushUnsupported;
+        copied.diskFull=result.diskFull;
         copied.durable=result.durabilityConfirmed && (!mediaToMove || mediaToMove->durable);
         if(firstSave && targetFolder.has_relative_path() &&
            media::syncPublishedDirectory(targetFolder.parent_path()))
@@ -1884,7 +1897,12 @@ Store::CopyState Store::writeFileCopy(const fs::path& output, const fs::path& so
     catch (const std::exception& e) {
         // SQLite interrupts the private staging statements on cancellation.
         checkSaveCancellation(stop);
-        return {false, e.what(), {}};
+        CopyState failed{false, e.what()};
+        if (const auto* database = dynamic_cast<const SQLite::Exception*>(&e))
+            failed.diskFull = (database->getErrorCode() & 0xff) == SQLITE_FULL;
+        else if (const auto* system = dynamic_cast<const std::system_error*>(&e))
+            failed.diskFull = media::outOfDiskSpace(system->code());
+        return failed;
     }
 }
 StoreFileResult Store::saveAs(const std::filesystem::path& output,StoreFileCollision collision,
@@ -2043,6 +2061,7 @@ StoreFileResult Store::switchToCopy(const fs::path& output, const CopyState& cop
     std::swap(synchronizedLocation_,replacement->synchronizedLocation_);
     upgradedFrom_.swap(replacement->upgradedFrom_);lastError_.clear();
     upgradeRefusal_.swap(replacement->upgradeRefusal_);
+    upgradeRefusalCause_.swap(replacement->upgradeRefusalCause_);
     if (cleanup) {
         untitledCleanupReady_ = false;
         untitledCleanup_ = std::move(cleanup);

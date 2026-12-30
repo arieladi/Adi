@@ -1359,7 +1359,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     // A newer minor is never touched (SPEC §11): `minor < kSchemaMinor` only.
     std::optional<int> upgradedFrom;
     SafetyCopy safetyCopy;
-    std::string upgradeRefusal;
+    std::string upgradeRefusal, upgradeRefusalCause;
     int openedMinor = minor;
     if (olderSupportedFormat && !effectiveReadOnly) {
         // Refuse a still-busy WAL before any schema writes can succeed and leave a
@@ -1408,12 +1408,18 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
             }
             db = std::move(reader);
             effectiveReadOnly = true;
-            upgradeRefusal = copying
-                ? "ADI could not save a safety copy of this project beside it, so the project was not upgraded and "
-                  "opened read-only. Free some space on this disk and open it again, or use Save As to save it on "
-                  "another disk."
-                : "This disk has too little space to upgrade this project, so it opened read-only. Free some space "
-                  "and open it again, or use Save As to save it on another disk.";
+            upgradeRefusalCause = std::move(why);
+            if (!copying)
+                upgradeRefusal = "This disk has too little space to upgrade this project, so it opened read-only. Free "
+                                 "some space and open it again, or use Save As to save it on another disk.";
+            else if (safetyCopy.diskFull)
+                upgradeRefusal = "ADI could not save a safety copy of this project beside it, so the project was not "
+                                 "upgraded and opened read-only. Free some space on this disk and open it again, or "
+                                 "use Save As to save it on another disk.";
+            else
+                upgradeRefusal = "ADI could not save a safety copy of this project beside it, so the project was not "
+                                 "changed and opened read-only. Open it again, or use Save As to save it in another "
+                                 "place.";
         }
     }
     if (olderSupportedFormat && effectiveReadOnly) {
@@ -1458,6 +1464,7 @@ std::unique_ptr<Store> Store::openWithLease(const std::filesystem::path& path, S
     }
     store->lastError_ = upgradeRefusal.empty() ? extensionProblem : upgradeRefusal;
     store->upgradeRefusal_ = std::move(upgradeRefusal);
+    store->upgradeRefusalCause_ = std::move(upgradeRefusalCause);
     err = result;
     return store;
 }

@@ -2814,6 +2814,29 @@ void classicScopeSurface() {
           "a left press places the sticky ruler independently of the waveform");
     if (wave) wave->mouseUp(mouse(*wave, {120.f, 102.f}, juce::ModifierKeys::rightButtonModifier));
     check(pixel(raster(), 120, 190) == before, "a right press clears the ruler");
+    if (wave) {
+        const auto primary = juce::ModifierKeys::leftButtonModifier;
+        const auto secondary = juce::ModifierKeys::rightButtonModifier;
+        const auto clear = raster();
+        wave->mouseDown(mouse(*wave, {120.f, 102.f}, primary));
+        wave->mouseDrag(mouse(*wave, {160.f, 130.f}, primary));
+        wave->mouseUp(mouse(*wave, {220.f, 170.f}, 0));
+        const auto released = raster();
+        check(pixel(released, 220, 190) == ruler && pixel(released, 450, 170) == ruler &&
+                  pixel(released, 160, 190) == pixel(clear, 160, 190) &&
+                  pixel(released, 450, 130) == pixel(clear, 450, 130),
+              "SC-464: both axes of the sticky ruler follow the release beyond the last preview");
+        wave->mouseDown(mouse(*wave, {120.f, 102.f}, primary));
+        wave->mouseUp(mouse(*wave, {240.f, 180.f}, 0));
+        const auto quick = raster();
+        check(pixel(quick, 240, 190) == ruler && pixel(quick, 450, 180) == ruler &&
+                  pixel(quick, 120, 190) == before,
+              "SC-464: a quick release places the crosshair even before the first drag event");
+        wave->mouseDown(mouse(*wave, {240.f, 180.f}, secondary));
+        wave->mouseUp(mouse(*wave, {240.f, 180.f}, 0));
+        check(pixel(raster(), 240, 190) == pixel(clear, 240, 190),
+              "SC-464: a secondary press clears the ruler when no button is down at release");
+    }
 
     Fixture f;
     Root root;
