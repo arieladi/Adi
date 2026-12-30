@@ -154,9 +154,14 @@ void testGuardrails() {
                                {{"table", "marker_details"}, {"id", 1},
                                 {"before", markerBefore}, {"after", markerAfter}}
                            })}});
+    const auto spliceDelete = op("arranger.splice",
+                                 {{"id", 0}, {"changes", Payload::array({
+                                     {{"table", "marker_details"}, {"id", 1},
+                                      {"before", markerBefore}, {"after", nullptr}}
+                                 })}});
     for (const auto& edit : {op("marker.setPrompt", {{"id", 1}, {"text", "New prompt"}}),
                             op("marker.create", {{"id", 2}, {"pos", 0}, {"prompt", "New prompt"}}),
-                            splice}) {
+                            splice, spliceDelete}) {
         auto markerEdit = begin(*f.store, "write a prompt", "m", kT0);
         markerEdit.ops.push_back(edit);
         check(preview(*f.store, markerEdit).refusal == Refusal::OpNotAllowed,
@@ -170,6 +175,14 @@ void testGuardrails() {
           "marker creation stays available while setting prompts is reserved for the user");
     check(edit::row(f.db(), "marker_details", 1) == markerBefore,
           "the user's prompt stays as written");
+    auto emptyPromptBefore = markerBefore;
+    emptyPromptBefore["prompt"] = "";
+    check(agentMayEmitPayload("arranger.splice",
+                              {{"id", 0}, {"changes", Payload::array({
+                                  {{"table", "marker_details"}, {"id", 1},
+                                   {"before", emptyPromptBefore}, {"after", nullptr}}
+                              })}}),
+          "deleting a marker_details row with an empty prompt remains allowed");
 
     for (const auto& internalEdit :
          {op("history.restoreState", {{"state_hash", "0000"}}),

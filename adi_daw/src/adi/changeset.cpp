@@ -393,14 +393,21 @@ bool agentMayEmitPayload(std::string_view opType, const Payload& payload) {
     const auto changes = payload.find("changes");
     if (changes == payload.end() || !changes->is_array()) return true;
     for (const auto& change : *changes) {
+        if (!change.is_object()) continue;
         const auto table = change.find("table");
+        if (table == change.end() || *table != "marker_details") continue;
+        const auto before = change.find("before");
         const auto after = change.find("after");
-        if (table == change.end() || *table != "marker_details" ||
-            after == change.end() || !after->is_object())
+        if (after == change.end()) continue;
+        if (!after->is_object()) {
+            if (!after->is_null()) continue;  // invalid row fails op validation
+            if (before == change.end() || !before->is_object()) return false;
+            const auto beforePrompt = before->find("prompt");
+            if (beforePrompt == before->end() || *beforePrompt != "") return false;
             continue;
+        }
         const auto prompt = after->find("prompt");
         if (prompt == after->end()) continue;  // incomplete row fails op validation
-        const auto before = change.find("before");
         if (before == change.end() || !before->is_object()) {
             if (*prompt != "") return false;
         } else if (!before->contains("prompt") || before->at("prompt") != *prompt) {
