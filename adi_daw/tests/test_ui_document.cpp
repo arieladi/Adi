@@ -13998,6 +13998,20 @@ void outsideBuiltinSample(const std::filesystem::path &dir) {
     const auto changed = opening < 0.5 ? 1.0 : 0.0;
     using K = engine::ParamEventKind;
     const auto start = History(other->store()).head();
+    // Sample delivery must not adopt a live value of a never-recorded control.
+    check(cab->setParam(key, device::ParamValue::fromNormalized(changed)) && other->assignSample(id, 1, wave, 7),
+          "move a live knob while the second window assigns a sample");
+    first->tick(10);
+    check(cab->getParam(key).normalized == changed && cab->saveState("sample:1") != empty,
+          "a sample arrives without disturbing the live knob");
+    check(other->parameterGesture(id, key, K::Begin, opening) &&
+              other->parameterGesture(id, key, K::Value, changed) &&
+              other->parameterGesture(id, key, K::End, changed), "first touch after sample assignment");
+    first->tick(20);
+    check(other->ops().restoreHistoryHead(start, 30).ok && other->synchronise(), "undo the first touch and sample");
+    first->tick(40);
+    check(cab->getParam(key).normalized == opening && cab->saveState("sample:1") == empty,
+          "a sample-only change keeps the unrecorded knob opening for outside Undo");
     check(other->parameterGesture(id, key, K::Begin, opening) &&
               other->parameterGesture(id, key, K::Value, changed) &&
               other->parameterGesture(id, key, K::End, changed), "change a built-in knob for the first time");
@@ -14694,6 +14708,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--outside-edits-only") {
         test::TempDirectory dir("ui_document", "outside-edits");
+        outsideBuiltinSample(dir.path());
         outsideUndoLocalFirstEdit(dir.path());
         outsideDeviceReplacement(dir.path());
         outsideProjectEdits(dir.path() / "outside.adi");

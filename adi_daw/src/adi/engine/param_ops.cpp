@@ -1708,15 +1708,18 @@ bool ParamOps::Runtime::uiEventImpl(std::int64_t id, const std::string& param, P
             auto image=a.committed;
             const auto current=a.inst->getParam(param).normalized;
             if(!std::isfinite(current))return false;
-            image.parameters[param]=current;
+            // After an outside recall, a native getter can still report
+            // automation on an untouched control. Keep its authored opening
+            // both for an empty gesture and for the first Undo step.
+            const bool keepOpening = a.recalledOutside && a.inst->identity().format == "internal" &&
+                                     !a.recorded.parameters.contains(param);
+            if (!keepOpening) image.parameters[param]=current;
             const bool earlierOwned=std::any_of(gestures_.begin(),gestures_.end(),[&](const auto& other) {
                 return !other->terminal() && other->deviceId==id && other->contains(param);
             });
-            // Automation can move a never-recorded parameter after attach.
-            // Its actual Begin value is the new origin. A queued younger
-            // gesture instead keeps the shared committed baseline, so cancel
-            // of its predecessor cannot turn an unheard SQL gap into .75.
-            if(!earlierOwned)a.committed.parameters[param]=current;
+            // A queued younger gesture keeps the shared committed baseline,
+            // so cancelling its predecessor cannot create an unheard opener.
+            if (!earlierOwned && !keepOpening) a.committed.parameters[param]=current;
             task=beginGesture(id,param,std::move(image),false);
             if(!task)return false;
             task->ui=true;task->lastInputMs=nowMs;
@@ -2717,13 +2720,18 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
             }
         }
         if (!accepted) continue;
+        // The accepted setters already updated the changed entries. On native
+        // devices a full read would also commit unrelated playback automation.
+        const bool refreshImage = !internal || stateLoaded;
         if (attached.inst->hasPendingParamChanges()) {
             attached.stateAcknowledgement = Runtime::Attached::StateAcknowledgement{
-                attached.inst->stateEpoch(), attached.mirror, true};
+                attached.inst->stateEpoch(), attached.mirror, refreshImage};
         } else {
             owner.acknowledgeState(attached, attached.inst->stateEpoch());
-            if (!owner.readSnapshotImage(attached, live).ok()) continue;
-            attached.committed = std::move(live);
+            if (refreshImage) {
+                if (!owner.readSnapshotImage(attached, live).ok()) continue;
+                attached.committed = std::move(live);
+            }
         }
         std::erase_if(knobs, [&](const auto& row) { return !saved.parameters.contains(row.first); });
         std::erase_if(states, [&](const auto& row) { return !saved.stateRoles.contains(row.first); });
@@ -2808,9 +2816,13 @@ bool ParamOps::Runtime::appliedStateBytes(const Payload& payload,std::span<const
     // follow it, and a signal the device could not mute -- it arrived on this
     // thread, during this call -- is ours, not the user's.
     rereadParams(deviceId, a);
-    for(std::int32_t index=0;index<a.inst->paramCount();++index) {
-        const auto* descriptor=a.inst->paramAt(index);
-        if(descriptor)a.committed.parameters[descriptor->id]=a.inst->getParam(descriptor->id).normalized;
+    // A native sample slot changes only its own role. Its other controls
+    // may be playing automation, just as on a parameter-only recall.
+    if (a.inst->identity().format != "internal" || !role.starts_with("sample:")) {
+        for (std::int32_t index = 0; index < a.inst->paramCount(); ++index) {
+            const auto* descriptor = a.inst->paramAt(index);
+            if (descriptor) a.committed.parameters[descriptor->id] = a.inst->getParam(descriptor->id).normalized;
+        }
     }
     a.seenEpoch = a.inst->stateEpoch();
     (void) nowMs;   // no guard to arm: decision 8 is the deferred echo's
