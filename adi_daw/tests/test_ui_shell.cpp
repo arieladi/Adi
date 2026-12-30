@@ -24464,19 +24464,19 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         }
         {
             const juce::Point<float> handle{xAt(12 * beat) - 1.f, foot};
-            const auto to = handle.withX(xAt(9 * beat));
+            const auto dragEndAt = handle.withX(xAt(9 * beat));
             drag(handle, handle);
             check(ed.rulerSelection() == Part::EndMarker, "SC-225: select the End marker before dragging");
-            drag(handle, to, false);
+            drag(handle, dragEndAt, false);
             ed.keyPressed(key(juce::KeyPress::escapeKey));
-            ed.mouseUp(dragAt(ed, handle, to));
+            ed.mouseUp(dragAt(ed, handle, dragEndAt));
             check(ed.rulerSelection() == Part::EndMarker, "SC-225: Escape keeps a previously selected marker");
             const auto prior = History(*store).head();
-            drag(handle, to, false);
+            drag(handle, dragEndAt, false);
             check(ed.keyPressed(key(left)) && endMarkerOf(details()) == 8 * beat - g,
                   "SC-225: the keyboard moves End once while the pointer is held");
             const auto nudged = History(*store).head();
-            ed.mouseUp(dragAt(ed, handle, to));
+            ed.mouseUp(dragAt(ed, handle, dragEndAt));
             root.frame();
             check(nudged != prior && History(*store).head() == nudged && endMarkerOf(details()) == 8 * beat - g,
                   "SC-225: releasing a stale ruler preview keeps the key edit and its single Undo step");
