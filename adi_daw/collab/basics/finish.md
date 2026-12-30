@@ -3531,3 +3531,14 @@ CLAIMED SC-1064, core-2, 30 December 2026. MIDI takes and slots on audio convers
 CLAIMED SC-1065, core-2, 30 December 2026. Record Quantize near take boundaries. Plan 7 source and 37 test lines.
 CLAIMED SC-1066, core-2, 30 December 2026. Portable sample state when copying. Plan 8 source and 19 test lines.
 CLAIMED SC-1067, core-2, 30 December 2026. Expired fades in Warp as Loop. Plan 29 source and 44 test lines.
+
+## Very large songs · core-3 · 2026-12-30 · results
+
+- K05 seeded song driver, adi_large_song · plan 380 lines, final +410/-0 including instructions. Compared three sizes twice and checked saved music.
+- SC-1100 underBudgetWork · plan 65, final +43/-0.
+- SC-1101 copySchemaWork · plan 100, final +133/-46.
+- SC-1102 copyLinkWork · plan 65, final +47/-5.
+- SC-1103 selectedTrackWork · plan 60, final +30/-3.
+- SC-1104 pasteWork · plan 115, final +74/-36.
+
+For win: codex/large-songs at 63ac37076 is ready for the Windows gate. Debug with warnings as errors, 395 passed, one optional loudness comparison skipped. The library worker priority assertion failed, also 3/3 isolated at background priority, passed 2/2 at normal priority. Same failure previously reproduced 4/4 on the base 8492db653. Please check the window suites and Save As with 2,000 samples at normal handle limits. No song format change.
