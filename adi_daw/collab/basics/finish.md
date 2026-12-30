@@ -3267,6 +3267,9 @@ For win: codex/escape-cancels at 83659dc3f is ready against 8492db653, containin
 ## Recording faults · core-2 · 30 December 2026
 
 CLAIMED K04a recording, core-2, 30 December 2026. J12 findings 7, 2, 3, 1, 5, 6, 8, staged 4 and checked recording follow-ups. Plan 360 source and 900 test lines. Separate from the refused-take work.
+CLAIMED SC-738, core-2, 30 December 2026. J12 2 and 6. Plan 20 source and 150 test lines for the mixed punch tail and monitoring.
+CLAIMED SC-736, core-2, 30 December 2026. J12 3. Plan 35 source and 90 test lines for dropout continuity.
+CLAIMED SC-737, core-2, 30 December 2026. J12 1 and format admission. Plan 45 source and 120 test lines.
 
 ## Undo and editing faults · core-2 · 30 December 2026
 
