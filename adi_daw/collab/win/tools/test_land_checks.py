@@ -345,6 +345,18 @@ def cases():
     yield "both workflows' builds of the same name passed", r, "LAND"
 
     yield "a draft's run is never a pass", draft_run(), "WAIT"
+    r = full_run(run=500, ui_run=600) + draft_run(run=800, ui_run=801)
+    yield "an open pull request with a newer skipped close run still waits", r, "WAIT"
+    yield "a merged pull request ignores its newer all-skipped close run", r, "LAND", {"merged": True}
+    yield "a merged pull request with only a skipped run still waits", draft_run(run=800, ui_run=801), "WAIT", {"merged": True}
+    green = full_run(run=500, ui_run=600)
+    incomplete = [check("gate", "SKIPPED", ADI, 800)]
+    yield "a lone skipped gate cannot reveal an older pass", green + incomplete, "WAIT", {"merged": True}
+    pending = r + [check("unfinished", None, ADI, 800)]
+    yield "close with another job pending", pending, "WAIT", {"merged": True}
+    red = full_run(run=650, ui_run=651, gate="FAILURE", **{LEGS[12]: "FAILURE"})
+    yield ("a merged pull request's close run does not hide a newer red run",
+           green + red + draft_run(run=800, ui_run=801), "FAILED", {"merged": True})
     r = draft_run() + [check("which legs run", None, ADI, 700, "2026-11-19T12:00:00Z")]
     yield "marked ready: the new run is the one that counts", r, "WAIT"
     r = draft_run() + full_run(run=700, ui_run=701)
