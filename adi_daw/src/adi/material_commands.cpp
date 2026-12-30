@@ -139,6 +139,18 @@ struct ImportedPlacement {
     edit_plan::ClearInterval range;
     std::int64_t endTicks = 0;
 };
+// Keep the pin until after the reader closes, including on cancellation.
+struct DecodedSource {
+    fs::path file;
+    bool pinned;
+    DecodedSource(const fs::path& input, std::stop_token stop)
+        : file(audio::playableFile(input, stop)), pinned(file != input) {}
+    ~DecodedSource() {
+        if (pinned) try { audio::defaultDecodeCache().release(file); } catch (...) {}
+    }
+    DecodedSource(const DecodedSource&) = delete;
+    DecodedSource& operator=(const DecodedSource&) = delete;
+};
 MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double referenceRate,
                           const library::Index* index, ImportedHashes* hashes = nullptr,
                           ImportedPlacement* placement = nullptr, const std::vector<WarpMarker>* exactMap = nullptr,
@@ -198,11 +210,7 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
                 warped=audio::autoWarpFromOnsets({},static_cast<std::uint64_t>(info.frames),
                     static_cast<std::uint32_t>(info.sampleRate),warpSettings,options.stop);
             } else {
-                struct Decoded {
-                    std::filesystem::path file;bool pinned=false;
-                    Decoded(const std::filesystem::path& input,std::stop_token stop):file(audio::playableFile(input,stop)),pinned(file!=input){}
-                    ~Decoded(){if(pinned)try{audio::defaultDecodeCache().release(file);}catch(...){}}
-                } decoded(source,options.stop);
+                DecodedSource decoded(source, options.stop);
                 audio::WavReader reader(decoded.file);
                 if(reader.frames()!=static_cast<std::uint64_t>(info.frames) || reader.sampleRate()!=static_cast<std::uint32_t>(info.sampleRate) || reader.channels()!=static_cast<std::uint16_t>(info.channels))
                     throw std::runtime_error("source dimensions changed during import");
@@ -1126,7 +1134,8 @@ MaterialEdit prepareAudioCrops(Store& store, std::span<const AudioCropTarget> ta
             std::error_code ec;
             const auto revision = media::readFileRevision(input, ec);
             if (!revision) throw std::runtime_error("Cannot verify the source audio.");
-            audio::WavReader reader(audio::playableFile(input));
+            DecodedSource decoded(input, stop);
+            audio::WavReader reader(decoded.file);
             const auto w = cropWindow(*clip, *source, time, targets[index].range, reader.sampleRate());
             const auto from = edit::addTime(source->srcStartFrames, w.sourceBegin);
             const auto count = w.sourceEnd - w.sourceBegin;

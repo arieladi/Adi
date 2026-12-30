@@ -2,9 +2,12 @@
 #include "session_schema_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "temp_directory.hpp"
+#include "decode_test_cache.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/check.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_volume.hpp"
@@ -393,6 +396,43 @@ void cropAudioPublication() {
               std::filesystem::is_regular_file(saved) && std::filesystem::is_regular_file(target) &&
               audio::WavReader(path()).frames() == 1024 && audio::WavReader(path()).channels() == 2,
           "SC-185: repeated crops leave both owned WAVs and the unrelated file in place");
+}
+void cropAudioReleasesDecodePin(bool cancel) {
+    Project p;
+    auto& store = *p.store;
+    const auto encoded = p.temporary.path() / "decoded-source-8bit.wav";
+    test::writeDecodeFixture(encoded, cancel ? 2048u : 1024u);
+    const auto hash = media::blake3File(encoded).hex;
+    auto opts = p.options();
+    opts.source = encoded;
+    opts.copyIn = false;
+    auto imported = clip_edit::prepareImportAudio(store, opts, 48000);
+    check(imported.edit.ok && clip_edit::commitMaterial(store, imported).ok,
+          "import a non-native WAV that decodes through DecodeCache");
+    if (!imported.edit.ok)
+        return;
+    auto pinsFor = [&] {
+        for (const auto& entry : audio::defaultDecodeCache().entries())
+            if (entry.hash == hash)
+                return entry.pins;
+        return -1;
+    };
+    const std::array targets{clip_edit::AudioCropTarget{7, std::nullopt}};
+    if (cancel) {
+        std::stop_source stop;
+        int checkpoints = 0;
+        test::ScopedCheckpoint guard([&] { ++checkpoints; stop.request_stop(); });
+        const auto cancelled = clip_edit::prepareAudioCrops(store, targets, stop.get_token());
+        check(!cancelled.edit.ok && checkpoints == 1 && pinsFor() == -1,
+              "cancelling Crop mid-decode leaves no cached file or pin");
+        return;
+    }
+    auto cropped = clip_edit::prepareAudioCrops(store, targets);
+    check(cropped.edit.ok && pinsFor() == 0,
+          "prepareAudioCrops releases its DecodeCache pin after reading a decoded source");
+    if (cropped.edit.ok)
+        check(clip_edit::commitMaterial(store, cropped).ok && History(store).undo().ok,
+              "cropped non-native audio commits and undoes cleanly");
 }
 void cropAudioBatch() {
     Project p;
@@ -1134,4 +1174,6 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){test::TempDirectory home{"material_commands","home"};
+    test::useDecodeTestHome(home.path());
+try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();cropAudioPublication();cropAudioBatch();cropAudioReleasesDecodePin(false);cropAudioReleasesDecodePin(true);cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
