@@ -22424,6 +22424,23 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
     check(editor.lane() && editor.lane()->channel == 15 && editor.lane()->controller == 128 &&
               editor.lane()->points.size() == 1 && std::abs(editor.lane()->points.front().value - .75) < .01,
           "SC-596: draw channel pressure separately from pitch bend and CC");
+    if (editor.lane() && !editor.lane()->points.empty()) {
+        // A single breakpoint after clip start is held leftward during playback and must be drawn there too.
+        const auto firstValue = editor.lane()->points.front().value;
+        const auto holdMid = editor.pointPosition({0, beat / 2, firstValue});
+        const auto holdAfter = editor.pointPosition({0, 3 * beat / 2, firstValue});
+        const auto snapshot = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+        const int px = juce::roundToInt(holdMid.x), afterX = juce::roundToInt(holdAfter.x);
+        const int py = std::clamp(juce::roundToInt(holdMid.y), 0, snapshot.getHeight() - 1);
+        bool drawnPrefix = false;
+        for (int dy = -1; dy <= 1; ++dy) {
+            const auto pixel = snapshot.getPixelAt(px, std::clamp(py + dy, 0, snapshot.getHeight() - 1));
+            if (pixel != look::lane && pixel != look::pianoLine && pixel != look::panel)
+                drawnPrefix = true;
+        }
+        check(drawnPrefix && snapshot.getPixelAt(px, py) == snapshot.getPixelAt(afterX, py),
+              "ClipControllerEditor draws the held prefix before the first breakpoint to match playback");
+    }
     const auto movedPressure = editor.pointPosition({0, 2 * beat, .25});
     editor.mouseDown(pressAt(editor, pressurePoint));
     editor.mouseDrag(dragAt(editor, pressurePoint, movedPressure));
