@@ -590,6 +590,20 @@ void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
     db.exec(upgraded ? "PRAGMA user_version=1001" : "PRAGMA user_version=1000");
     for (const auto& sql : mediaTriggers) db.exec(sql);
 }
+void extractAfterMove() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto folder = f.temp.path() / "Open";
+    fs::create_directory(folder);
+    if (!f.store->saveAs(folder / "Song.adi").ok) throw std::runtime_error("extraction fixture");
+    legacy(f, false);
+    const auto state = digestProject(*f.store).text;
+    fs::rename(folder, f.temp.path() / "Moved");
+    const auto result = media::extractMedia(*f.store);
+    check(!result.ok && !fs::exists(folder) && digestProject(*f.store).text == state,
+          "extracting embedded media cannot recreate a moved folder or remove its chunks");
+#endif
+}
 void extraction(bool upgraded) {
     Fixture f; legacy(f, upgraded);
     fs::create_directory(f.temp.path() / "audio"); write(f.temp.path() / "audio/same.wav", "keep existing");
@@ -982,6 +996,7 @@ int main() {
         networkMissingFile();
         networkFirstSave();
         networkSongToLocal();
+        extractAfterMove();
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
         resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();

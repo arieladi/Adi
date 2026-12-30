@@ -11,6 +11,9 @@ struct Item {
     std::vector<Payload> tracks;
     std::optional<std::int64_t> clip;
     std::filesystem::path folder;
+    // A save into Current Project can run after the naming prompt closes.
+    std::filesystem::path sourceProject;
+    std::optional<media::FileIdentity> sourceIdentity;
     std::map<std::int64_t, Payload> media, plugins;
     std::map<std::string, std::vector<std::byte>> states;
     bool omittedSessionClips = false; // clips in slots stay in their song, whose scenes they belong to

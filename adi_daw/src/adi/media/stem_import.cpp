@@ -126,6 +126,8 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
         const auto hash = blake3File(source, options.stop);
         if (!hash)
             throw std::runtime_error("cannot hash NI container");
+        if (store.projectFileMoved())
+            throw std::runtime_error(kProjectMoved);
         data->folder = reserve(projectFolder(store));
         const auto captured = data->folder / "original.stem.mp4";
         copyAsset(source, captured, [&] { tick(options); });
@@ -175,10 +177,12 @@ StemImport prepareStemImport(Store &store, const fs::path &input, const StemImpo
                 parent.getColumn(1).getInt() != 0)
                 throw std::runtime_error("NI import parent is missing, locked or not a group");
         }
+        if (store.projectFileMoved())
+            throw std::runtime_error(kProjectMoved);
         const auto audioFolder = projectFolder(store) / "audio";
         if (fs::is_symlink(fs::symlink_status(audioFolder)))
             throw std::runtime_error("NI import audio folder must not be a symlink");
-        fs::create_directories(audioFolder);
+        fs::create_directory(audioFolder);
         std::map<std::string, std::int64_t> byHash;
         std::vector<std::int64_t> mediaIds;
         for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -271,10 +275,18 @@ CommitResult commitStemImport(Store &store, StemImport &prepared, std::uint64_t 
             refused.error = "NI import belongs to a different document generation/project";
             return refused;
         }
+        if (store.projectFileMoved()) {
+            refused.error = kProjectMoved;
+            return refused;
+        }
         tick(data->options);
         CommitOptions options;
         options.expectHead.emplace(data->head);
-        options.beforeCommit = [data, extra](SQLite::Database &db, std::int64_t txn, std::string &error) {
+        options.beforeCommit = [&store, data, extra](SQLite::Database &db, std::int64_t txn, std::string &error) {
+            if (store.projectFileMoved()) {
+                error = kProjectMoved;
+                return false;
+            }
             for (auto &asset : data->assets) {
                 cancel(data->options);
                 if (!fs::is_directory(fs::symlink_status(asset.target.parent_path()))) {

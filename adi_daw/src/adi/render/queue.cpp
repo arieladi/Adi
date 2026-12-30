@@ -1384,6 +1384,7 @@ void sweepPinnedCopies(const fs::path& folder) noexcept {
 } // namespace
 
 std::shared_ptr<const PinnedProject> PinnedProject::capture(Store& live) {
+    if (live.projectFileMoved()) throw std::runtime_error(kProjectMoved);
     const auto folder = media::projectFolder(live);
     sweepPinnedCopies(folder);
     static std::atomic<std::uint64_t> sequence{0};

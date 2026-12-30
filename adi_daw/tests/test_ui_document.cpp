@@ -13917,6 +13917,29 @@ void automaticDailyVersions(const std::filesystem::path &path) {
               persisted.back().opSeq == closedHead && reopened->view().storeCurrent(reopened->store()),
           "SC-156: closing keeps the last edit and reopening without changes takes no new snapshot");
 }
+void midiRecoveryAfterMove() {
+#if !defined(_WIN32)
+    namespace fs = std::filesystem;
+    test::TempDirectory temp("ui_document", "moved-midi");
+    const auto folder = temp.path() / "Open";
+    fs::create_directory(folder);
+    std::string error;
+    auto doc = ui::ProjectDocument::open(folder / "Song.adi", true, {}, error);
+    OpRequest arm;
+    arm.opType = "track.setArm";
+    arm.payload = {{"id", 2}, {"armed", true}};
+    if (!doc || !doc->ops().submit(arm).ok || !doc->synchronise()) throw std::runtime_error("moved MIDI fixture");
+    doc->enableRecordingRecovery();
+    doc->prepare(48000, 64);
+    fs::rename(folder, temp.path() / "Moved");
+    fs::create_directory(folder);
+    const bool started = doc->startRecording(0, 0, false);
+    check(!started && doc->error() == kProjectMoved && fs::is_empty(folder),
+          "MIDI recovery cannot open take files in the replacement folder");
+    if (started) doc->settleRecording();
+    doc->release();
+#endif
+}
 int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &project,
                        const std::filesystem::path &workFolder) {
     std::string error;
@@ -14620,6 +14643,7 @@ int main(int argc, char **argv) {
         shownNameRefusals(exportBlocksDir.path());
         selectionArmRenders(exportBlocksDir.path());
     }
+    midiRecoveryAfterMove();
     test::TempDirectory temp("ui_document", "lifetime");
     std::string error;
     Tone tone;

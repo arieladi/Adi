@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/store.hpp"
 #include "adi/project_backup.hpp"
+#include "adi/render/queue.hpp"
+#include "adi/library_transfer.hpp"
 #include "adi/ops.hpp"
 #include "adi/history.hpp"
 #include "adi/history_compaction.hpp"
@@ -987,6 +989,34 @@ void sharedCopyPrivacy() {
           "sharing leaves the source request, authorization, and undo history intact");
 }
 
+void writesAfterFolderReplacement() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto path = f.target("Open");
+    if (!f.store->saveAs(path).ok) throw std::runtime_error("save moved project fixture");
+    fs::rename(path.parent_path(), f.temp.path() / "Moved");
+    fs::create_directory(path.parent_path());
+    StoreError error{};
+    auto replacement = Store::createNewProject(path, error);
+    if (!replacement || !replacement->close()) throw std::runtime_error("replacement project fixture");
+    const auto item = library::capture(*f.store, 1, std::nullopt);
+    const auto target = path.parent_path() / "Track.adi";
+    const auto saved = library::save(item, target);
+    check(!saved.ok && saved.error == kProjectMoved && !fs::exists(target),
+          "saving a track into Current Project must not write into a replacement folder");
+    bool refused = false;
+    try {
+        (void)render::PinnedProject::capture(*f.store);
+    } catch (const std::exception &e) {
+        refused = std::string(e.what()) == kProjectMoved;
+    }
+    check(refused, "a render cannot create a pinned copy in a replacement project folder");
+    backup::Job job;
+    const auto prepared = backup::prepare(*f.store, 1700000000000000LL, job);
+    check(!prepared.ok && prepared.error == kProjectMoved && !fs::exists(path.parent_path() / "Backup"),
+          "backup preparation refuses the replaced project before creating a backup directory");
+#endif
+}
 void collectAfterFolderMove() {
 #if !defined(_WIN32)
     Fixture f;
@@ -1520,6 +1550,7 @@ int main(int argc, char** argv) {
             sharedCopyPrivacy();
             namedSaveAsKeepsMediaReferences();
             collectAfterFolderMove();
+            writesAfterFolderReplacement();
             refusalsAndMissingMedia();
             readOnlySource();
             writeProtectedSource();

@@ -1586,6 +1586,7 @@ StoreFileResult prepare(Store& store, std::int64_t utcMicros, Job& job) {
         if (!admission) return {false, kExportFileSaveRefusal, {}};
         if (isBackup(store)) return {false, "this file is already a backup", {}};
         if (store.synchronizedLocation()) return {false, "synced projects use the incremental file backup", {}};
+        if (store.projectFileMoved()) return {false, kProjectMoved, {}};
         const auto source = fs::canonical(store.path());
         if (!fs::is_regular_file(source)) return {false, "backups need a saved project file", {}};
         const auto directory = directoryFor(source);
@@ -2099,6 +2100,11 @@ namespace adi {
 // with the usual collision and rollback rules.
 StoreFileResult library::save(const Item &item, const std::filesystem::path &destination) {
     try {
+        const auto moved = [&] {
+            return !item.sourceProject.empty() && localPath(destination.lexically_relative(item.folder)) &&
+                   (!item.sourceIdentity || !pathHasIdentity(item.sourceProject, *item.sourceIdentity));
+        };
+        if (moved()) return {false, kProjectMoved, {}};
         const Stage stage(destination.parent_path());
         StoreError error{};
         auto project = Store::create(stage.path / "library.adi", error);
@@ -2115,6 +2121,7 @@ StoreFileResult library::save(const Item &item, const std::filesystem::path &des
         const auto collected = project->collectAllAndSave();
         if (!collected.ok)
             return collected;
+        if (moved()) return {false, kProjectMoved, {}};
         return project->saveUntitledAs(destination, StoreFileCollision::ShareLibraryMedia);
     } catch (const std::exception &e) {
         return {false, e.what(), {}};

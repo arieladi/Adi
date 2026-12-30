@@ -6339,7 +6339,8 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
             timing.monitor = session_.midiRecordMonitor(track);
         }
     }
-    if (!armed.audio.empty() && store_->projectFileMoved()) {
+    if ((!armed.audio.empty() || (midi && recordingRecoveryEnabled_ && recordFolder.empty())) &&
+        store_->projectFileMoved()) {
         error_ = kProjectMoved;
         return false;
     }
