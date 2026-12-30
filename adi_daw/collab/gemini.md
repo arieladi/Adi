@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/render-listening` at `e1834ba51` — LAND
+
+- **Branch:** `codex/render-listening` (`e1834ba51`, K03e J119 findings 1–5 over `5fc6c99ee`: commits `74eccaee1`, `88bae31ea`, `e1834ba51`, merged with `origin/main` at `a28d1cefc`)
+- **Diff checked (delta over `5fc6c99ee`):** `adi_daw/src/adi/engine/{gain_stage.cpp,param_automation.hpp,param_ops.cpp}`, `adi_daw/src/adi/ui/{parameter_feed.cpp,project_document.cpp}`, `adi_daw/src/juce/mix_function_host.cpp`, `adi_daw/tests/{test_gain_stage.cpp,test_mix_document.cpp,test_mix_limiter.cpp,test_ui_document.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/bounce-coverage` (`c38829eb2`), `codex/groove-amount-playback` (`f0433df11`), and `codex/escape-cancels` (`83659dc3f`) (keep-both conflict vs `codex/session-rescue` `369826c44` in `param_ops.cpp`).
+- **Verdict:** **LAND** (updates earlier review of `5fc6c99ee`)
+- **Summary:**
+  - **Active automation excluded from state capture (`param_ops.cpp:1812-1912,2051-2078`, `param_automation.hpp:77-79`):** `restoreDrivenParameters` identifies parameters actively driven by un-overridden/non-writing device automation lanes (`hasLane`), restores `image.parameters` to `attached.committed`, and replays only those driven controls on a private clone (`withParameterReplay`, checking connection/sequence/device identity afterwards) so Export, Freeze, Bounce, and Save keep private editor state without baking live playhead automation values into `device_params` or `plugin_state`.
+  - **Auto Gain Stage (`gain_stage.cpp:86-88`):** Uses `copyRenderSettingsTo(offlineSpec)` with `offlineSpec.offline = true` so instrument Auto Gain Stage measurement honors live lane overrides identically to playback.
+  - **Gain Compensation authored + 6 audition switches isolated (`mix_function_host.cpp:71-72,115,256-257,396`, `param_ops.cpp`, `parameter_feed.cpp`, `project_document.cpp:4009-4012,5466-5476,5703`):** Keeps Limiter Gain Compensation (`Unity`) authored and active in offline renders while isolating the 6 live audition switches (Limiter Removed Signal, Clip Removed Signal, Clip Band 1–4 Solo) from automation (`d.automatable = !ownerConfiguration(i) && !listeningOnly(i)`), configuration, presets (stripping legacy rows on in-place load), snapshots, and Undo, while keeping them modifiable live via `ParameterFeed` and `ProjectDocument::parameterGesture` (clearing `error_` and republishing).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Edit a plug-in's private patch state while another parameter on that plug-in has active automation, then Export, Freeze, Bounce, or Save at a playhead where automation moved the knob:** **Does NOT bake the playhead's automated knob value into saved parameters or opaque plug-in state, and does NOT move live audio controls during capture.** `snapshotAll` (`param_ops.cpp:2055-2078`) restores actively driven lanes via `restoreDrivenParameters`, normalizes opaque `image.roles` on a private clone (`withParameterReplay`), and refuses with `Busy` if the device changed during clone loading.
+  2. **Enable Limiter Gain Compensation (`Unity`) to set output loudness, and/or toggle Removed Signal / Band Solo while mixing, then Save, Undo, load a legacy Mix preset, or Export:** **Does NOT strip Gain Compensation from the render, nor save/render/automate any of the 6 audition switches or fail on legacy preset rows.** `mix_function_host.cpp:71-72,115` keeps `s.unity` authored while suppressing `audition`/delta/solos on `suppressListening`; `param_ops.cpp:412,425,723,1091-1093,2418,2560-2566` and `project_document.cpp:4009-4012` filter all 6 out of saved state, presets, recall, and `appliedImpl` (even on limiter-only hosts).
+  3. **Override an instrument's automated lane manually and run Auto Gain Stage:** **Does NOT measure the overridden lane's old automation instead of what the user is hearing.** `Session::autoGainStage` (`gain_stage.cpp:86-88`) calls `copyRenderSettingsTo(offlineSpec)` before `offline.load(...)`, carrying live `overriddenAutomationLanes` into the measurement render.
+
+---
+
 ## 2026-12-30 — Review: `codex/session-rescue` at `369826c44` — LAND
 
 - **Branch:** `codex/session-rescue` (`369826c44`, J108 S1–S4 over `b6b5ca680`: commits `220f47b34`, `dc83511d8`, `11c406c9f`, `369826c44`, merged with `origin/main` at `9c93046af`)
