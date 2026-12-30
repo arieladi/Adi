@@ -22665,6 +22665,57 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
               "one Undo restores the local signature");
     }
 }
+void midiToolRender(AppCommands &commands, const std::filesystem::path &dir) {
+    for (const bool bounce : {false, true}) {
+        std::string error;
+        auto document = ProjectDocument::open(dir / (bounce ? "preview-bounce.adi" : "preview-freeze.adi"),
+                                              true, {}, error);
+        check(document != nullptr, "SC-243: open a document for a pending pattern");
+        if (!document) return;
+        auto content = std::make_unique<AdiRootComponent>(document->view(), document->ops(), document->mailbox(),
+            commands, document->views(), document->sessionState(), "pending-pattern");
+        AdiWindow window(std::move(content), commands, false);
+        window.setSize(1440, 900);
+        auto &root = window.root();
+        commands.activate(root);
+        root.attachTrackRendering(*document);
+        root.afterEdit = [&] { document->synchronise(); };
+        root.frame();
+        check(root.insertMidiClips({2}, 0, textproj::kWhole) && root.showClipView(), "SC-243: clip to render");
+        root.frame();
+        auto &panel = root.clipView;
+        if (!panel.details()) return;
+        const auto id = panel.details()->id;
+        panel.setToolsTab(4);
+        auto *tools = panel.midiTools();
+        if (!tools) return;
+        tools->reset.onClick();
+        tools->offset.setValue(4, juce::sendNotificationSync);
+        check(tools->image() && !tools->image()->notes.empty(), "SC-243: a pattern is pending before rendering");
+        const auto stored = [&] {
+            const auto saved = engine::readClipDetails(document->store(), id);
+            return !tools->image() && saved.clip && !saved.clip->notes.empty();
+        };
+        if (!bounce) {
+            bool closed = false;
+            window.onClose = [&] { closed = stored(); };
+            window.closeButtonPressed();
+            window.onClose = nullptr;
+            check(closed, "SC-243: window close sees the pattern before handing over to Quit");
+            tools->cancel();
+            if (stored()) root.command(AppCommands::Undo);
+            root.frame();
+            tools->offset.setValue(5, juce::sendNotificationSync);
+        }
+        check(tools->image() && root.command(bounce ? AppCommands::BounceToNewTrack : AppCommands::FreezeTrack) &&
+                  document->trackRenderRunning() && stored(),
+              bounce ? "SC-243: Bounce starts with the pending pattern" : "SC-243: Freeze starts with the pending pattern");
+        document->cancelTrackRender();
+        tools->cancel();
+        tools->reset.onClick();
+    }
+}
+
 // The Clip View's Pitch and Time panel and its Scale chooser (STEP-7-PLAN 7.7 step 4; manual 8.5, 8.2.5):
 // a MIDI clip has the panel beside the Main panel; Fit to Scale, Invert, Reverse, x2, /2 and Legato act on
 // the selected notes, or on all when none is selected, one undo step each; Transpose is dragged or typed;
@@ -22838,6 +22889,134 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         root.applicationCommand = nullptr;
         if (head() != before) root.command(AppCommands::Undo);
         root.frame();
+        {
+            using C = AppCommands;
+            const auto restore = [&] {
+                tools->cancel();
+                for (int n = 0; n < 3 && head() != before; ++n)
+                    if (!root.command(C::Undo)) break;
+                root.frame();
+                check(head() == before && storedVelocity() == 100, "SC-243: restore the notes before Auto Apply");
+            };
+            panel.setToolsTab(4);
+            tools->offset.setValue(4, juce::sendNotificationSync);
+            check(tools->image() && head() == before, "SC-243: pending pattern before Reset");
+            tools->reset.onClick();
+            tools->voices.onClick();
+            check(!tools->image() && head() == before, "SC-243: Reset retires the pattern before changing pages");
+            tools->pattern.onClick();
+            panel.setToolsTab(3);
+            check(head() == before && engine::readClipDetails(*store, 11).clip->notes.size() == 3,
+                  "SC-243: leaving Generate after Reset cannot write the default pattern");
+            restore();
+
+            int velocity = 60;
+            const auto preview = [&] {
+                ed.select({1});
+                tools->high.setValue(++velocity, juce::sendNotificationSync);
+                check(tools->image() && note(1).velocity == velocity && storedVelocity() == 100 && head() == before,
+                      "SC-243: Shaper changes only the preview");
+            };
+            const auto committed = [&] {
+                return !tools->image() && storedVelocity() == velocity && undoIs("Velocity Shaper", 1);
+            };
+            preview();
+            tools->reset.onClick();
+            check(!tools->image() && panel.finishTool() && head() == before && storedVelocity() == 100,
+                  "SC-243: Reset leaves the original velocities");
+            restore();
+
+            const auto fileAction = [&](int action, const char *message) {
+                preview();
+                root.applicationCommand = [&](int id) { return id == action && committed(); };
+                check(root.command(action), message);
+                root.applicationCommand = nullptr;
+                restore();
+            };
+            fileAction(C::ExportMidiClip, "SC-243: MIDI export reads the shown notes");
+            fileAction(C::SaveDefaultSet, "SC-243: Save Default Set reads the shown notes");
+            fileAction(C::SaveTemplate, "SC-243: Save Template reads the shown notes");
+            fileAction(C::NewProject, "SC-243: commit the preview before New");
+            fileAction(C::OpenProject, "SC-243: commit the preview before Open");
+            fileAction(C::OpenBackup, "SC-243: commit the preview before Open Backup");
+            fileAction(C::Quit, "SC-243: commit the preview before Quit");
+            preview();
+            bool exported = false;
+            root.exportAudio = [&](const ExportChoices &) { exported = committed(); };
+            check(root.command(C::ExportAudio) && exported, "SC-243: audio export reads the shown notes");
+            root.exportAudio = nullptr;
+            restore();
+
+            for (const bool batch : {false, true}) {
+                preview();
+                const Payload rename{{"id", 1}, {"name", "Keys2"}};
+                const bool ok = batch ? root.submitEdits({op("track.rename", rename, "Rename Track")})
+                                      : root.submitEdit("track.rename", rename, "Rename Track");
+                root.frame();
+                check(ok && undoIs("Rename Track", 1) && storedVelocity() == velocity &&
+                          root.command(C::Undo) && committed(),
+                      batch ? "SC-243: Undo batch leaves the Shaper edit" : "SC-243: Undo rename leaves the Shaper edit");
+                restore();
+            }
+            preview();
+            panel.showEnvelopes(true);
+            check(committed(), "SC-243: settle before an envelope edit captures the song version");
+            panel.showEnvelopes(false);
+            restore();
+
+            preview();
+            bool heard = false;
+            root.beginMixerDrag = [&](const auto &, auto, const auto &) { heard = committed(); return true; };
+            root.endMixerDrag = [] { return true; };
+            MixerStrip strip(root.mixerView);
+            strip.bind(1);
+            const auto modifiers = juce::ModifierKeys::currentModifiers;
+            juce::ModifierKeys::currentModifiers = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier);
+            strip.volume.onDragStart();
+            juce::ModifierKeys::currentModifiers = modifiers;
+            strip.volume.onDragEnd();
+            check(heard, "SC-243: live fader begins after the Shaper edit");
+            root.beginMixerDrag = nullptr;
+            root.endMixerDrag = nullptr;
+            restore();
+
+            ed.select({});
+            panel.setToolsTab(4);
+            const int grid = static_cast<int>(panel.quantizeValue()) + 1;
+            panel.chooseQuantize(2);
+            ed.contextOverride = true;
+            tools->offset.setValue(5, juce::sendNotificationSync);
+            check(root.noteEditorHasContext() && tools->image() && tools->image()->notes.size() > 3,
+                  "SC-243: generated notes in the Note Editor before Quantize");
+            check(root.command(C::Quantize) && !tools->image() && root.command(C::Undo) && undoIs("Euclidean", 1),
+                  "SC-243: Edit > Quantize targets committed notes and can be undone apart from Generate");
+            ed.contextOverride.reset();
+            panel.chooseQuantize(grid);
+            restore();
+            tools->reset.onClick();
+            panel.setToolsTab(3);
+
+            for (const auto stop : {C::PlayStop, C::Stop}) {
+                check(root.command(C::PlayStop) && mailbox.desiredPlaying(), "SC-243: start before shaping notes");
+                preview();
+                check(root.command(stop) && !mailbox.desiredPlaying() && committed(),
+                      stop == C::Stop ? "SC-243: Stop keeps the preview" : "SC-243: Space while playing keeps the preview");
+                restore();
+            }
+            preview();
+            bool recorded = false;
+            root.recording = [] { return false; };
+            root.startRecording = [&](std::int64_t, bool, bool) { recorded = committed(); return true; };
+            root.stopRecording = [] {};
+            root.capturingAudioTake = [] { return false; };
+            check(root.command(commands.startPlaybackWithRecord() ? C::ArrangementRecord : C::ArrangementRecordAlternate)
+                      && recorded, "SC-243: the recorder starts with the shown notes");
+            root.recording = root.capturingAudioTake = nullptr;
+            root.startRecording = nullptr;
+            root.stopRecording = nullptr;
+            restore();
+            tools->reset.onClick();
+        }
         ed.select({1});
         tools->high.setValue(68, juce::sendNotificationSync);
         check(head() == before && note(1).velocity == 68 && note(2).velocity == 100 &&
@@ -59277,6 +59456,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--midi-tools-only") {
         clipViewTools(commands, temp.path());
+        midiToolRender(commands, temp.path());
         clipViewClipTime(commands, temp.path());
         std::printf("%d checks, %d failures (MIDI tools)\n", checks, failures);
         return failures ? 1 : 0;
@@ -64013,6 +64193,7 @@ int main(int argc, char **argv) {
     trace("clipControllerEnvelope", [&] { clipControllerEnvelope(commands, temp.path()); });
     trace("clipViewFields", [&] { clipViewFields(commands, temp.path()); });
     trace("clipViewTools", [&] { clipViewTools(commands, temp.path()); });
+    trace("midiToolRender", [&] { midiToolRender(commands, temp.path()); });
     trace("clipViewMore", [&] { clipViewMore(commands, temp.path()); });
     trace("noteEditorThemeRows", [&] { noteEditorThemeRows(commands, temp.path()); });
     trace("clipViewTime", [&] { clipViewTime(commands, temp.path()); });
