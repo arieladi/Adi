@@ -14020,8 +14020,8 @@ void outsideBuiltinSample(const std::filesystem::path &dir) {
 }
 
 void outsideUndoLocalFirstEdit(const std::filesystem::path &dir) {
-    for (const bool patch : {false, true}) {
-        SharedWindows pair(dir / (patch ? "local-patch.adi" : "local-knob.adi"));
+    const auto exercise = [&](bool patch, bool queued) {
+        SharedWindows pair(dir / (std::string(queued ? "queued-" : "jump-") + (patch ? "patch.adi" : "knob.adi")));
         const auto start = History(pair.first->store()).head();
         if (patch) {
             pair.instance(*pair.first)->patch = 9;
@@ -14043,6 +14043,40 @@ void outsideUndoLocalFirstEdit(const std::filesystem::path &dir) {
         pair.first->tick(500);
         check((patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8)) && pair.savesCleanly(),
               "outside Redo of a local edit follows without resaving");
+        if (queued) {
+            // Two receipts arrive before the first one has been replayed.
+            History history(pair.first->store());
+            check(history.undo().ok && history.redo().ok && pair.first->synchronise(),
+                  "queue local Undo and Redo across the opening");
+        } else {
+            // Jumping across the opening between two local branches in one HistoryMove
+            // batch must retain the witnessed opening for a later outside Undo.
+            check(pair.first->ops().restoreHistoryHead(start, 600).ok && pair.first->synchronise(),
+                  "return locally to the opening before forking a second local branch");
+            if (patch) {
+                pair.instance(*pair.first)->patch = 7;
+                check(pair.first->capturePluginState(), "save a second local patch branch");
+            } else {
+                pair.turn(*pair.first, "gain", 0.6);
+            }
+            check(pair.first->ops().restoreHistoryHead(end, 700).ok && pair.first->synchronise(),
+                  "jump locally across the opening back to the first branch");
+        }
+        pair.first->tick(750); // Synchronising the graph alone does not drain applied receipts.
+        check(patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8),
+              "local history restored the first edit before outside Undo");
+        pair.other->tick(800);
+        check(pair.other->ops().restoreHistoryHead(start, 900).ok && pair.other->synchronise(),
+              "the other window undoes past the opening after local history replay");
+        pair.first->tick(1000);
+        check(pair.follows("gain", 0.25) && pair.instance(*pair.first)->patch == 1,
+              queued ? (patch ? "queued Undo/Redo kept the opening patch" : "queued Undo/Redo kept the opening knob")
+                     : (patch ? "branch jump kept the opening patch" : "branch jump kept the opening knob"));
+        check(pair.savesCleanly(), "outside Undo allows Save after local history replay");
+    };
+    for (const bool patch : {false, true}) {
+        exercise(patch, false);
+        exercise(patch, true);
     }
 }
 
@@ -14660,6 +14694,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--outside-edits-only") {
         test::TempDirectory dir("ui_document", "outside-edits");
+        outsideUndoLocalFirstEdit(dir.path());
+        outsideDeviceReplacement(dir.path());
         outsideProjectEdits(dir.path() / "outside.adi");
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
