@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/waveform-cancel` at `1ce400cc8` — LAND
+
+- **Branch:** `codex/waveform-cancel` (`1ce400cc8`, SC-192, SC-202, SC-225: cancel held Clip View marker, loop, Warp marker, and Note Editor ruler drags on Escape or Undo)
+- **Diff checked:** `adi_daw/src/juce/ui_clipview.{hpp,cpp}`, `adi_daw/src/juce/ui_shell.{hpp,cpp}`, `adi_daw/tests/test_ui_shell.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`).
+- **Verdict:** **LAND**
+- **Summary:** Adds `SampleEditor::hasMarkerDrag`/`cancelMarkerDrag` (covering Start, End, Loop, LoopStart, LoopEnd, and WarpMarker) and `NoteEditor::hasRulerDrag`/`cancelRulerDrag` (`ui_clipview.cpp:1427-1445,4607-4622`), exposes `ClipViewPanel::hasMarkerDrag`/`cancelMarkerDrag` on hide, envelope toggle, and clip switch (`5614,5625,5972`), and wires `clipView.hasMarkerDrag()` into `AdiRootComponent::canUndo`, `historyCommandInfo`, `refreshHistoryControls`, and `command(Undo/Redo)` (`ui_shell.hpp:707,1545`, `ui_shell.cpp:3057,5578,8839-8842`).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Drag a Sample Editor Start/End/Loop handle or Warp marker, press Undo (`Ctrl/Cmd+Z`) to abort the drag while holding the mouse button, then move and release the mouse:** **Does NOT undo the previous committed edit, wipe the Redo chain, or commit on release.** `AdiRootComponent::command` (`ui_shell.cpp:8839-8842`) intercepts Undo before touching `submitter_`, calls `clipView.cancelMarkerDrag()` which resets `drag_ = Drag::None`, and blocks Redo (`if (id == AppCommands::Redo) return false;`); subsequent `SampleEditor::mouseDrag` returns immediately on `drag_ == Drag::None` and `mouseUp` hits `default: break;` without committing (`test_ui_shell.cpp:34499-34523,35340-35370`).
+  2. **Press Escape while holding a Warp marker (even before the first pixel of movement) or dragging a Note Editor ruler loop/marker handle, then drag further and release:** **Does NOT leave a stale preview or commit a move on release.** `SampleEditor::keyPressed` (`ui_clipview.cpp:4621`) and `NoteEditor::rulerKey` (`1444`) clear `drag_ = Drag::None` (plus `rulerDrag_ = picked_ = RulerPart::None`, `loopPreview_.reset()`, `markerPreview_.reset()` in `NoteEditor`), so neither later `mouseDrag` nor `mouseUp` can restore the preview or commit an edit (`test_ui_shell.cpp:24425-24455,34502-34519`).
+  3. **Hide Clip View, switch to Envelopes, or switch to another clip while a Clip View marker or Note Editor ruler drag is held:** **Does NOT leak the drag preview onto the newly opened clip or commit on mouse release.** `ClipViewPanel::visibilityChanged` (`5614`), `showEnvelopes(true)` (`5625`), and `frame` on clip switch (`5972` + `sample.showClip()`) all clear held marker/ruler drags cleanly.
+
+---
+
 ## 2026-12-30 — Review: `codex/sc74-tempo-ruler-hit` at `ccf2e95aa` — LAND
 
 - **Branch:** `codex/sc74-tempo-ruler-hit` (`ccf2e95aa`, SC-74: choose closest visible tempo mark in beat ruler hit area)
