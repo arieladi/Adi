@@ -469,6 +469,12 @@ public:
     /// `getPluginDescription()` builds a description full of `String`s --
     /// answers once at construction and returns the cached value here.
     [[nodiscard]] virtual EventFlow eventFlow() const noexcept { return EventFlow::Through; }
+    /// Whether a note-producing node resets its own sounding notes on transport
+    /// stop or discontinuity (as MIDI effects do). Pass-through gates leave
+    /// live keyboard notes and loop-spanning clip notes alive.
+    [[nodiscard]] virtual bool resetsNotesOnTransportDiscontinuity() const noexcept {
+        return true;
+    }
 
     [[nodiscard]] virtual const char* name() const noexcept { return "node"; }
 

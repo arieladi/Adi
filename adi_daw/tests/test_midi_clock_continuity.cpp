@@ -936,6 +936,40 @@ void rackInput(Precision width) {
     f.render();
     check(both(EventType::NoteOn, 2) && both(EventType::NoteOff, 2),
           "each instrument receives the monitored pair once");
+
+    // Live keyboard notes held inside an Instrument Rack must survive transport Stop, Locate, and Loop wrap.
+    check(f.session.enqueueMidiInput(f.clock, {0, EventType::NoteOn, 1, 64, 9, 0, 1.}),
+          "start live chord note in Instrument Rack");
+    f.render();
+    check(both(EventType::NoteOn, 3) && both(EventType::NoteOff, 2),
+          "live note sounds in both rack chains before Stop");
+    f.session.transport().locate(4096);
+    f.render();
+    check(both(EventType::NoteOff, 2), "Locate while playing keeps the live note held");
+    f.session.transport().play(false);
+    f.render();
+    check(both(EventType::NoteOff, 2), "Stop does not cut off a live keyboard note held in an Instrument Rack");
+    f.session.transport().locate(0);
+    f.session.transport().loop(0, 256);
+    f.session.transport().play(true);
+    for (int i = 0; i < 4; ++i) f.render();
+    check(both(EventType::NoteOff, 2), "Locate and Loop wrap do not cut off a live note held in an Instrument Rack");
+    check(f.session.enqueueMidiInput(f.clock, {0, EventType::NoteOff, 1, 64, 9, 0, 0.}),
+          "release live note");
+    f.render();
+    check(both(EventType::NoteOff, 3), "live note releases only on actual key-up");
+
+    // Leave Monitor In so the clip can play. Its notes still end on Stop.
+    f.store->db().exec("UPDATE tracks SET monitor_mode=0 WHERE id=1");
+    f.refresh();
+    f.session.transport().loop(0, 256, false);
+    f.session.transport().locate(48000);
+    f.render();
+    check(both(EventType::NoteOn, 4) && both(EventType::NoteOff, 3),
+          "the authored clip note enters both rack chains");
+    f.session.transport().play(false);
+    f.render();
+    check(both(EventType::NoteOff, 4), "Stop still releases a clip note through each rack gate");
 }
 
 void audioRackNotes(Precision width) {

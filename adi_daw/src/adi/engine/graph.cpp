@@ -2588,9 +2588,10 @@ void Graph::processWithExcludedTracks(const AudioIo& io, std::span<const std::in
             s.node->noteRevision_ = io.transport->transportRevision;
         }
         const auto connected = [&](std::uint32_t owner) {
-            return !stopped && std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
+            return std::any_of(s.producers.begin(), s.producers.end(), [&](NodeId id) {
                 const auto& source = slots_[static_cast<std::size_t>(id)];
-                if (jumped && source.node->transformsNotes_) return false;
+                if ((stopped || (jumped && source.node->transformsNotes_)) &&
+                    source.node->resetsNotesOnTransportDiscontinuity()) return false;
                 return (source.output.owner | (source.bypassForBlock ? 0x80000000u : 0u)) == owner;
             });
         };
