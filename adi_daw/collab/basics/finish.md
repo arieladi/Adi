@@ -3425,3 +3425,15 @@ Before repairs, the tests alone on 75c575729 failed 14 checks across four core s
 Full Windows MSVC run on f57997d29 with warnings as errors passed all six validators, 394 core tests with the optional FFmpeg loudness test skipped, all four window checks, four export checks and four plug-in checks. The remaining 24 GUI targets passed on the same commit, covering all 27 GUI suites plus seams in total. The focused shell runs still printed the two 32-byte debug allocations. GCC and Clang were not run here.
 
 For win: codex/note-editor-day at f57997d29 is ready against 8492db653, including codex/clip-window-2 30fe192e3. Check SC-823 on codex/automation-day against SC-840 and keep one controller clock. Reconcile the Session start scan in codex/groove-amount-2 with SC-232, keeping the chase switch and the groove-adjusted times. Also check codex/escape-cancels and codex/midi-tool-preview in the Note Editor. Windows gate should exercise Shift-select across two clips, Delete, Duplicate, Stretch and Chance with Undo, look left of bar 1 and copy a folded chord, then check pedal and curve edits and a Session launch with Chase off and on.
+
+## Long sessions and large projects · core-3 · 2026-12-30
+
+CLAIMED SC-900, core-3, 2026-12-30 · Release retired graphs and samples when the device has stopped. Plan 301 lines.
+CLAIMED SC-901, core-3, 2026-12-30 · Limit open readers for distinct audio files. Plan 256 lines.
+CLAIMED SC-902, core-3, 2026-12-30 · Retire devices after detaching capture and draining all readers. Plan 421 lines.
+CLAIMED SC-903, core-3, 2026-12-30 · Index live clips and let idle paging workers sleep. Plan 445 lines.
+CLAIMED SC-904, core-3, 2026-12-30 · Reclaim devices beyond the available Undo history. Plan 183 lines.
+CLAIMED SC-905, core-3, 2026-12-30 · Index track lookups in the published view. Plan 93 lines.
+CLAIMED SC-906, core-3, 2026-12-30 · Build controller identity by track and clip. Plan 106 lines.
+CLAIMED SC-907, core-3, 2026-12-30 · Prune obsolete device comparison history. Plan 94 lines.
+SC-908 is design only. No implementation in this set.
