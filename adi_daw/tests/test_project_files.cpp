@@ -977,6 +977,8 @@ void namedSaveAsKeepsMediaReferences() {
     const auto originalTake = f.folder / recording;
     const auto saved = f.store->saveAs(target);
     check(saved.ok, "Save As switches an already named song to a new project folder");
+    check(saved.warning.find("Audio.wav") != std::string::npos,
+          "PD-17: Save As names a sample that still depends on the original project");
     if (!saved.ok) return;
 
     const auto resolvedTake = [&] {

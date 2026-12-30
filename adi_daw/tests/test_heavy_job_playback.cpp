@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/render/heavy_job.hpp"
 
+#include "track_render_wait.hpp"
+
 #include <barrier>
+#include <chrono>
 #include <cstdio>
 #include <thread>
 
@@ -115,6 +118,22 @@ int main() {
         if (retried) {
             retried->requestStop();
             check(!retried->gaveWay(), "a backup the user cancels is not taken for one that gave way");
+        }
+    }
+    // The owner can finish the job inside tick, even on the last poll.
+    // A zero guard models an owner waking up after its deadline.
+    {
+        using namespace std::chrono_literals;
+        auto job = tryStartHeavyJob("Final publication");
+        check(static_cast<bool>(job), "admit the last-tick render");
+        if (job) {
+            job->setStage(HeavyJobPhase::finalizing);
+            const auto running = [&] { return static_cast<bool>(job); };
+            const auto stuck = adi::test::waitWhileAdvancing(running, [] {}, 0ms, 30s);
+            check(!stuck.finished && stuck.stalled, "an unfinished render still trips the stall guard");
+            const auto completed = adi::test::waitWhileAdvancing(running, [&] { job.reset(); }, 0ms, 0ms);
+            check(completed.finished && !completed.stalled,
+                  "owner publication on the last tick wins over the hang guard");
         }
     }
     if (passed) std::puts("Heavy job stopped-transport admission passed, including 1100 races");

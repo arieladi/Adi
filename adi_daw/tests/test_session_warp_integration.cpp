@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "test_groups.hpp"
 #include "replace_operator_new.hpp"
 #include "temp_directory.hpp"
 
@@ -51,7 +52,9 @@ constexpr auto quarter = textproj::kPPQ;
 constexpr auto ticksPerFrame = quarter * 140 / (60 * rate) + 1;
 constexpr std::int64_t tempoSceneFrame = 2 * rate;
 
+int checks = 0;
 void require(bool pass, const char* message) {
+    ++checks;
     if (!pass) throw std::runtime_error(message);
 }
 
@@ -64,13 +67,33 @@ std::int64_t frameAfterTempoScene(int beats) {
     return tempoSceneFrame + std::llround(beats * (60.0 * rate / 140));
 }
 
+// The cases change clips, launch modes and tempo independently. Copy only
+// the closed, common two-scene song, never a live connection or its WAL.
+struct SceneSong {
+    test::TempDirectory scratch{"session_warp_integration", "seed"};
+    std::filesystem::path path = scratch.path() / "song.adi";
+
+    SceneSong() {
+        StoreError error{};
+        auto store = Store::createEmpty(path, error);
+        if (!store) throw std::runtime_error("create the Session Warp seed");
+        auto& db = store->db();
+        SQLite::Transaction seed(db);
+        db.exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Session Warp',48000);"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Slots',0),(9,'master','Main',1);"
+                "INSERT INTO scenes(id,ord) VALUES(10,0),(20,1);");
+        seed.commit();
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+};
+
 std::unique_ptr<Store> sceneProject(const std::filesystem::path& folder) {
+    static const SceneSong seed;
+    const auto path = folder / "song.adi";
+    std::filesystem::copy_file(seed.path, path);
     StoreError error{};
-    auto store = Store::createEmpty(folder/"song.adi", error);
-    require(static_cast<bool>(store), "create project");
-    store->db().exec("INSERT INTO project(id,name,sample_rate) VALUES(1,'Session Warp',48000);"
-        "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Slots',0),(9,'master','Main',1);"
-        "INSERT INTO scenes(id,ord) VALUES(10,0),(20,1);");
+    auto store = Store::open(path, error);
+    require(static_cast<bool>(store), "open private copy of Session Warp project");
     return store;
 }
 
@@ -2896,88 +2919,112 @@ int main(int argc, char** argv) {
             streamingLaunchClipPathSafety();
             return 0;
         }
-        beatsPreserveBarPaged();
-        if (argc > 1 && std::string_view(argv[1]) == "preserve-bar") return 0;
-        streamingLaunchClipPathSafety();
-        sessionClipVolumeEnvelope();
-        const auto resident = exercise();
-        require(exercise(false, 7) == resident,
-            "resident Re-Pitch follows the same ramp and Legato phase with a saved pitch edit");
-        require(exercise(true, 7) == resident,
-            "paged Re-Pitch follows the same ramp and Legato phase with a saved pitch edit");
-        preparedTempoScene(false);
-        preparedTempoScene(true);
-        continuingTempoScene(false);
-        continuingTempoScene(false, false, true);
-        continuingTempoScene(true);
-        continuingTempoScene(true, true);
-        mixedTempoScene(MixedScene::Retain);
-        mixedTempoScene(MixedScene::Legato);
-        mixedTempoScene(MixedScene::KeepFixed);
-        mixedTempoScene(MixedScene::ColdWarp);
-        mixedTempoScene(MixedScene::ChangeNativeGain);
-        absoluteWarpFallback();
-        physicalOneShotsFollowExternalTempo();
-        retainPagedOneShotOnSlotRefresh();
-        relaunchEditedPinnedOneShot();
-        pausedSupersessionReturnsToSameClock(false);
-        pausedSupersessionReturnsToSameClock(true);
-        pausedSupersessionAdoptsChangedClock(1.0f,false);
-        pausedSupersessionAdoptsChangedClock(.8f,true);
-        coldPagedOneShotOnAuthoredRamp();
-        physicalOneShotToWarpLegato();
-        physicalOneShotRetainedByTempoScene();
-        persistedPhysicalLoopTempo();
-        physicalLoopRetainedByTempoScene();
-        physicalLoopRegionRetainedByTempoScene();
-        physicalLoopFollowUsesTargetGrid();
-        for (const auto* action : {"stop","next","grid"})
-            for (const bool ram : {true,false})
-                for (const bool retime : {false,true})
-                    physicalOneShotLinkedFollow(action,ram,retime);
-        physicalFollowKeepsCoincidentGridSample();
-        laterFollowKeepsEarlierLegatoForecast();
-        for (const auto kind : {"end","start","loop"}) {
-            pinnedLiveRegionEdit(kind,false);
-            pinnedLiveRegionEdit(kind,true);
+        test::Groups groups(argc, argv, checks);
+        if (groups.begin("launch", "preserve-bar")) {
+            beatsPreserveBarPaged();
+            if (argc > 1 && std::string_view(argv[1]) == "preserve-bar") return 0;
         }
-        pinnedLiveRegionEdit("end",true,true);
-        physicalLegatoOneShotFollowsExternalTempo();
-        for (const bool ram : {true, false}) {
-            physicalLegatoRetainedByTempoScene(ram, false);
-            physicalLegatoRetainedByTempoScene(ram, true);
+        if (groups.begin("launch", "paths-and-volume")) {
+            streamingLaunchClipPathSafety();
+            sessionClipVolumeEnvelope();
         }
-        physicalLegatoTempoScene(false);
-        physicalLegatoTempoScene(true);
-        nativeWarpToPhysicalLegatoScene("re-pitch",false,true);
-        nativeWarpToPhysicalLegatoScene("re-pitch",true,true);
-        for (const auto* mode : {"re-pitch","beats","texture"}) {
-            nativeWarpToPhysicalLegatoScene(mode,false);
-            nativeWarpToPhysicalLegatoScene(mode,true);
+        if (groups.begin("launch", "pitch")) {
+            const auto resident = exercise();
+            require(exercise(false, 7) == resident,
+                "resident Re-Pitch follows the same ramp and Legato phase with a saved pitch edit");
+            require(exercise(true, 7) == resident,
+                "paged Re-Pitch follows the same ramp and Legato phase with a saved pitch edit");
         }
-        physicalLegatoRebasesItsCueOnLaterBank();
-        physicalLegatoLoopFollowsExternalTempo();
-        pinnedRepeatUsesItsLaunchClock();
-        longPagedRepeatKeepsStart();
-        physicalLegatoRepeat();
-        for (const auto stop : {false,true}) {
-            scheduledPhysicalPagedLegato(false,stop);
-            scheduledPhysicalPagedLegato(true,stop);
-            coldPhysicalPagedLegato(stop);
+        if (groups.begin("tempo", "tempo-scenes")) {
+            preparedTempoScene(false);
+            preparedTempoScene(true);
+            continuingTempoScene(false);
+            continuingTempoScene(false, false, true);
+            continuingTempoScene(true);
+            continuingTempoScene(true, true);
+            mixedTempoScene(MixedScene::Retain);
+            mixedTempoScene(MixedScene::Legato);
+            mixedTempoScene(MixedScene::KeepFixed);
+            mixedTempoScene(MixedScene::ColdWarp);
+            mixedTempoScene(MixedScene::ChangeNativeGain);
         }
-        linkedLongPagedLegato(false,LinkedPagedLegato::Follow);
-        linkedLongPagedLegato(true,LinkedPagedLegato::Follow);
-        linkedLongPagedLegato(true,LinkedPagedLegato::EarlierUser);
-        linkedLongPagedLegato(false,LinkedPagedLegato::CoincidentUser);
-        linkedLongPagedLegato(true,LinkedPagedLegato::CoincidentUser);
-        linkedLongPagedLegato(true,LinkedPagedLegato::Stop);
-        coldPhysicalPagedLegato(false,StalledLegato::Linked);
-        coldPhysicalPagedLegato(true,StalledLegato::Linked);
-        coldPhysicalPagedLegato(false,StalledLegato::TiedUser);
-        residentModeRamp("beats", 12);
-        // At 48 kHz allow 23 ms for the 65 ms grain's 25% fluctuation
-        // and for the overlap of grains while the tempo changes.
-        residentModeRamp("texture", 1100);
+        if (groups.begin("follow", "one-shots")) {
+            absoluteWarpFallback();
+            physicalOneShotsFollowExternalTempo();
+            retainPagedOneShotOnSlotRefresh();
+            relaunchEditedPinnedOneShot();
+            pausedSupersessionReturnsToSameClock(false);
+            pausedSupersessionReturnsToSameClock(true);
+            pausedSupersessionAdoptsChangedClock(1.0f,false);
+            pausedSupersessionAdoptsChangedClock(.8f,true);
+            coldPagedOneShotOnAuthoredRamp();
+            physicalOneShotToWarpLegato();
+            physicalOneShotRetainedByTempoScene();
+            persistedPhysicalLoopTempo();
+            physicalLoopRetainedByTempoScene();
+            physicalLoopRegionRetainedByTempoScene();
+            physicalLoopFollowUsesTargetGrid();
+        }
+        if (groups.begin("follow", "follow-actions")) {
+            for (const auto* action : {"stop","next","grid"})
+                for (const bool ram : {true,false})
+                    for (const bool retime : {false,true})
+                        physicalOneShotLinkedFollow(action,ram,retime);
+        }
+        if (groups.begin("follow", "regions")) {
+            physicalFollowKeepsCoincidentGridSample();
+            laterFollowKeepsEarlierLegatoForecast();
+            for (const auto kind : {"end","start","loop"}) {
+                pinnedLiveRegionEdit(kind,false);
+                pinnedLiveRegionEdit(kind,true);
+            }
+            pinnedLiveRegionEdit("end",true,true);
+        }
+        if (groups.begin("legato", "legato-scenes")) {
+            physicalLegatoOneShotFollowsExternalTempo();
+            for (const bool ram : {true, false}) {
+                physicalLegatoRetainedByTempoScene(ram, false);
+                physicalLegatoRetainedByTempoScene(ram, true);
+            }
+            physicalLegatoTempoScene(false);
+            physicalLegatoTempoScene(true);
+            nativeWarpToPhysicalLegatoScene("re-pitch",false,true);
+            nativeWarpToPhysicalLegatoScene("re-pitch",true,true);
+            for (const auto* mode : {"re-pitch","beats","texture"}) {
+                nativeWarpToPhysicalLegatoScene(mode,false);
+                nativeWarpToPhysicalLegatoScene(mode,true);
+            }
+        }
+        if (groups.begin("tempo", "paged-repeat")) {
+            physicalLegatoRebasesItsCueOnLaterBank();
+            physicalLegatoLoopFollowsExternalTempo();
+            pinnedRepeatUsesItsLaunchClock();
+            longPagedRepeatKeepsStart();
+            physicalLegatoRepeat();
+        }
+        if (groups.begin("follow", "paged-legato")) {
+            for (const auto stop : {false,true}) {
+                scheduledPhysicalPagedLegato(false,stop);
+                scheduledPhysicalPagedLegato(true,stop);
+                coldPhysicalPagedLegato(stop);
+            }
+            linkedLongPagedLegato(false,LinkedPagedLegato::Follow);
+            linkedLongPagedLegato(true,LinkedPagedLegato::Follow);
+            linkedLongPagedLegato(true,LinkedPagedLegato::EarlierUser);
+            linkedLongPagedLegato(false,LinkedPagedLegato::CoincidentUser);
+            linkedLongPagedLegato(true,LinkedPagedLegato::CoincidentUser);
+            linkedLongPagedLegato(true,LinkedPagedLegato::Stop);
+            coldPhysicalPagedLegato(false,StalledLegato::Linked);
+            coldPhysicalPagedLegato(true,StalledLegato::Linked);
+            coldPhysicalPagedLegato(false,StalledLegato::TiedUser);
+        }
+        if (groups.begin("launch", "ramp")) {
+            residentModeRamp("beats", 12);
+            // At 48 kHz allow 23 ms for the 65 ms grain's 25% fluctuation
+            // and for the overlap of grains while the tempo changes.
+            residentModeRamp("texture", 1100);
+        }
+        if (!groups.complete()) return 2;
     }
     catch (const std::exception& error) { std::fprintf(stderr, "FAIL -- %s\n", error.what()); return 1; }
 }

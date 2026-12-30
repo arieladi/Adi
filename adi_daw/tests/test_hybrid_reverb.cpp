@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "test_groups.hpp"
+#include <string>
 #include "adi/dsp/hybrid_reverb.hpp"
 #include <algorithm>
 #include <atomic>
@@ -147,7 +149,8 @@ void testDenseConvolution() {
         }
     }
 }
-int main() {
+int main(int argc, char **argv) {
+    adi::test::Groups groups(argc, argv, checks);
     HybridReverb d;
     d.set(HybridReverb::Mix, 100);
     d.set(HybridReverb::Route, 3);
@@ -161,129 +164,141 @@ int main() {
     source[0] = 1;
     source[13] = .4f;
     auto output = render(d, &ir, 32, source);
-    check(matchesConvolution(output, source, impulse),
-          "partitioned convolution matches direct time-domain oracle with no added latency");
-    check(!matchesConvolution(std::vector<float>(source.size()), source, impulse),
-          "plant: convolution oracle rejects silence");
-    check(!matchesConvolution(source, source, impulse),
-          "plant: convolution oracle rejects bypass");
-    auto wrongGain = output;
-    for (auto &sample : wrongGain)
-        sample *= .9f;
-    check(!matchesConvolution(wrongGain, source, impulse),
-          "plant: convolution oracle rejects wrong gain");
-    auto wrongTiming = output;
-    std::rotate(wrongTiming.begin(), wrongTiming.end() - 1, wrongTiming.end());
-    check(!matchesConvolution(wrongTiming, source, impulse),
-          "plant: convolution oracle rejects one-sample delay");
-    bool identical = true;
-    for (int block = 33; block <= 4096; ++block)
-        identical &= render(d, &ir, block, source) == output;
-    check(identical, "every block size 32..4096 gives identical samples");
-    d.set(HybridReverb::Mix, 0);
-    auto dry = render(d, &ir, 64, source);
-    check(HybridReverb::latency == 0 && dry == source,
-          "SC-604: Hybrid Reverb reports zero latency and the dry path passes every sample on time");
-    d.set(HybridReverb::Mix, 100);
-    d.set(HybridReverb::Predelay, 10);
-    auto delayed = render(d, &ir, 64, source);
-    check(std::abs(delayed[480] - .5f) < 1e-7 && std::abs(delayed[479]) < 1e-7,
-          "wet predelay is measured in ms");
-    d.set(HybridReverb::Sync, 1);
-    d.set(HybridReverb::Beats, .015625);
-    d.tempo(120);
-    delayed = render(d, &ir, 64, source);
-    check(std::abs(delayed[375] - .5f) < 1e-7 && std::abs(delayed[374]) < 1e-7,
-          "synced predelay uses host tempo");
-    d.set(HybridReverb::Sync, 0);
-    d.set(HybridReverb::Predelay, 0);
-    d.set(HybridReverb::Route, 2);
-    auto algorithm = render(d, &ir, 64, source);
-    d.set(HybridReverb::Route, 1);
-    d.set(HybridReverb::Blend, 100);
-    check(render(d, &ir, 127, source) == algorithm,
-          "Parallel fully algorithmic matches Algorithm-only");
-    d.set(HybridReverb::Blend, 0);
-    check(render(d, &ir, 127, source) == output,
-          "Parallel convolution endpoint matches Convolution-only");
-    d.set(HybridReverb::Route, 0);
-    check(render(d, &ir, 511, source) == output,
-          "Serial convolution endpoint matches Convolution-only");
-    d.set(HybridReverb::Blend, 100);
-    auto serial = render(d, &ir, 511, source);
-    check(serial != algorithm && serial != output,
-          "Serial feeds the actual convolution result into Surge reverb");
-    std::array<float, 1> identity{1};
-    const auto delta = prepareHybridImpulse(identity, 1, 48000);
-    check(render(d, &delta, 64, source) == render(d, &delta, 4096, source),
-          "Serial algorithm route is block invariant");
-    std::array<float, 2> stereo{1, .25f};
-    auto stereoIr = prepareHybridImpulse(stereo, 2, 48000);
-    d.set(HybridReverb::Route, 3);
-    d.prepare(48000);
-    std::array<float, 512> input{}, l{}, r{};
-    input[0] = 1;
-    d.process(input.data(), input.data(), l.data(), r.data(), 512, &stereoIr);
-    check(std::abs(l[0] - 1) < 1e-7 && std::abs(r[0] - .25f) < 1e-7,
-          "stereo IR channels stay independent");
-    bool refused = false;
-    try {
-        prepareHybridImpulse(identity, 0, 48000);
-    } catch (const std::invalid_argument &) {
-        refused = true;
+    if (groups.begin("routes", "convolution-oracle")) {
+        check(matchesConvolution(output, source, impulse),
+              "partitioned convolution matches direct time-domain oracle with no added latency");
+        check(!matchesConvolution(std::vector<float>(source.size()), source, impulse),
+              "plant: convolution oracle rejects silence");
+        check(!matchesConvolution(source, source, impulse),
+              "plant: convolution oracle rejects bypass");
+        auto wrongGain = output;
+        for (auto &sample : wrongGain)
+            sample *= .9f;
+        check(!matchesConvolution(wrongGain, source, impulse),
+              "plant: convolution oracle rejects wrong gain");
+        auto wrongTiming = output;
+        std::rotate(wrongTiming.begin(), wrongTiming.end() - 1, wrongTiming.end());
+        check(!matchesConvolution(wrongTiming, source, impulse),
+              "plant: convolution oracle rejects one-sample delay");
     }
-    check(refused, "invalid impulse refused before audio");
-    testDenseConvolution();
-    {
-        // DEV-22: Live 12.4's Hybrid Reverb at its default Dry/Wet 50 % puts the
-        // dry impulse out at 0.7071 (the research's default render): sin/cos.
-        // An IR that is silent at its start keeps the wet out of that sample.
-        std::vector<float> late(600);
-        late[500] = .5f;
-        const auto lateIr = prepareHybridImpulse(late, 1, 48000);
-        HybridReverb live;
-        live.set(HybridReverb::Route, 3);
-        std::vector<float> one(2048);
-        one[0] = 1;
-        const auto y = render(live, &lateIr, 64, one);
-        check(std::abs(y[0] - 0.7071078420) < 2e-6,
-              "Live default: the dry impulse comes out at 0.7071 (equal-power 50 %)");
+    // The reference uses 32 frames. Check every other size exactly once,
+    // retaining the comparison for sizes larger than the input itself.
+    constexpr int span = (4096 - 32) / 4;
+    for (int start = 33; start <= 4096; start += span) {
+        const auto part = std::to_string(start);
+        if (!groups.begin(part, "blocks-" + part)) continue;
+        bool identical = true;
+        for (int block = start; block < start + span; ++block)
+            identical &= render(d, &ir, block, source) == output;
+        check(identical, "every block size 32..4096 gives identical samples");
     }
-    {
-        // Mid-stream parameter and tempo updates stay bit-identical across block sizes.
-        std::vector<float> sig(1536);
-        for (std::size_t i = 0; i < sig.size(); ++i)
-            sig[i] = static_cast<float>(0.25 * std::sin(2.0 * 3.141592653589793 * 317.0 * static_cast<double>(i) / 48000.0));
-        auto run = [&](int block) {
-            HybridReverb h;
-            h.set(HybridReverb::Route, 1);
-            h.set(HybridReverb::Mix, 60);
-            h.set(HybridReverb::Blend, 40);
-            h.set(HybridReverb::Sync, 1);
-            h.tempo(120);
-            h.prepare(48000);
-            std::vector<float> l(sig.size()), r(sig.size());
-            for (std::size_t at = 0; at < sig.size(); at += static_cast<std::size_t>(block)) {
-                if (at == 512) {
-                    h.set(HybridReverb::Mix, 80);
-                    h.set(HybridReverb::Blend, 75);
-                    h.set(HybridReverb::Decay, 3.0);
-                    h.set(HybridReverb::Size, 140);
-                    h.tempo(140);
-                }
-                const auto n = std::min(static_cast<std::size_t>(block), sig.size() - at);
-                h.process(sig.data() + at, sig.data() + at, l.data() + at, r.data() + at, n, &ir);
-            }
-            return std::pair{l, r};
-        };
-        const auto [refL, refR] = run(1);
-        bool same = true;
-        for (int block : {16, 64, 256, 512}) {
-            const auto [gotL, gotR] = run(block);
-            same &= (gotL == refL && gotR == refR);
+    if (groups.begin("routes", "routes-and-automation")) {
+        d.set(HybridReverb::Mix, 0);
+        auto dry = render(d, &ir, 64, source);
+        check(HybridReverb::latency == 0 && dry == source,
+              "SC-604: Hybrid Reverb reports zero latency and the dry path passes every sample on time");
+        d.set(HybridReverb::Mix, 100);
+        d.set(HybridReverb::Predelay, 10);
+        auto delayed = render(d, &ir, 64, source);
+        check(std::abs(delayed[480] - .5f) < 1e-7 && std::abs(delayed[479]) < 1e-7,
+              "wet predelay is measured in ms");
+        d.set(HybridReverb::Sync, 1);
+        d.set(HybridReverb::Beats, .015625);
+        d.tempo(120);
+        delayed = render(d, &ir, 64, source);
+        check(std::abs(delayed[375] - .5f) < 1e-7 && std::abs(delayed[374]) < 1e-7,
+              "synced predelay uses host tempo");
+        d.set(HybridReverb::Sync, 0);
+        d.set(HybridReverb::Predelay, 0);
+        d.set(HybridReverb::Route, 2);
+        auto algorithm = render(d, &ir, 64, source);
+        d.set(HybridReverb::Route, 1);
+        d.set(HybridReverb::Blend, 100);
+        check(render(d, &ir, 127, source) == algorithm,
+              "Parallel fully algorithmic matches Algorithm-only");
+        d.set(HybridReverb::Blend, 0);
+        check(render(d, &ir, 127, source) == output,
+              "Parallel convolution endpoint matches Convolution-only");
+        d.set(HybridReverb::Route, 0);
+        check(render(d, &ir, 511, source) == output,
+              "Serial convolution endpoint matches Convolution-only");
+        d.set(HybridReverb::Blend, 100);
+        auto serial = render(d, &ir, 511, source);
+        check(serial != algorithm && serial != output,
+              "Serial feeds the actual convolution result into Surge reverb");
+        std::array<float, 1> identity{1};
+        const auto delta = prepareHybridImpulse(identity, 1, 48000);
+        check(render(d, &delta, 64, source) == render(d, &delta, 4096, source),
+              "Serial algorithm route is block invariant");
+        std::array<float, 2> stereo{1, .25f};
+        auto stereoIr = prepareHybridImpulse(stereo, 2, 48000);
+        d.set(HybridReverb::Route, 3);
+        d.prepare(48000);
+        std::array<float, 512> input{}, l{}, r{};
+        input[0] = 1;
+        d.process(input.data(), input.data(), l.data(), r.data(), 512, &stereoIr);
+        check(std::abs(l[0] - 1) < 1e-7 && std::abs(r[0] - .25f) < 1e-7,
+              "stereo IR channels stay independent");
+        bool refused = false;
+        try {
+            prepareHybridImpulse(identity, 0, 48000);
+        } catch (const std::invalid_argument &) {
+            refused = true;
         }
-        check(same, "HybridReverb stays bit-identical across block sizes and mid-stream parameter/tempo changes");
+        check(refused, "invalid impulse refused before audio");
+        testDenseConvolution();
+        {
+            // DEV-22: Live 12.4's Hybrid Reverb at its default Dry/Wet 50 % puts the
+            // dry impulse out at 0.7071 (the research's default render): sin/cos.
+            // An IR that is silent at its start keeps the wet out of that sample.
+            std::vector<float> late(600);
+            late[500] = .5f;
+            const auto lateIr = prepareHybridImpulse(late, 1, 48000);
+            HybridReverb live;
+            live.set(HybridReverb::Route, 3);
+            std::vector<float> one(2048);
+            one[0] = 1;
+            const auto y = render(live, &lateIr, 64, one);
+            check(std::abs(y[0] - 0.7071078420) < 2e-6,
+                  "Live default: the dry impulse comes out at 0.7071 (equal-power 50 %)");
+        }
+        {
+            // Mid-stream parameter and tempo updates stay bit-identical across block sizes.
+            std::vector<float> sig(1536);
+            for (std::size_t i = 0; i < sig.size(); ++i)
+                sig[i] = static_cast<float>(0.25 * std::sin(2.0 * 3.141592653589793 * 317.0 * static_cast<double>(i) / 48000.0));
+            auto run = [&](int block) {
+                HybridReverb h;
+                h.set(HybridReverb::Route, 1);
+                h.set(HybridReverb::Mix, 60);
+                h.set(HybridReverb::Blend, 40);
+                h.set(HybridReverb::Sync, 1);
+                h.tempo(120);
+                h.prepare(48000);
+                std::vector<float> l(sig.size()), r(sig.size());
+                for (std::size_t at = 0; at < sig.size(); at += static_cast<std::size_t>(block)) {
+                    if (at == 512) {
+                        h.set(HybridReverb::Mix, 80);
+                        h.set(HybridReverb::Blend, 75);
+                        h.set(HybridReverb::Decay, 3.0);
+                        h.set(HybridReverb::Size, 140);
+                        h.tempo(140);
+                    }
+                    const auto n = std::min(static_cast<std::size_t>(block), sig.size() - at);
+                    h.process(sig.data() + at, sig.data() + at, l.data() + at, r.data() + at, n, &ir);
+                }
+                return std::pair{l, r};
+            };
+            const auto [refL, refR] = run(1);
+            bool same = true;
+            for (int block : {16, 64, 256, 512}) {
+                const auto [gotL, gotR] = run(block);
+                same &= (gotL == refL && gotR == refR);
+            }
+            check(same, "HybridReverb stays bit-identical across block sizes and mid-stream parameter/tempo changes");
+        }
     }
+    if (!groups.complete()) return 2;
     check(allocations == 0, "zero allocations in convolution plus Surge processing");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

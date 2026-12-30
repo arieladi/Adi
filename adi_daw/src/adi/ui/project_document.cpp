@@ -4819,7 +4819,7 @@ bool ProjectDocument::loadDrumSamples(std::int64_t track, std::int64_t rack, int
                                       std::span<const std::filesystem::path> files, std::int64_t nowUtc, bool layer) {
     if (refuseDuringExport()) return false;
     return finishSampleInstrument(prepareDrumSamples(*store_, track, rack, key, files, engineRate_, nowUtc,
-                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer));
+                                                     &audio::defaultDecodeCache(), retainedDeviceId(), layer, copyImportedMedia()));
 }
 bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesystem::path &file,
                                            std::int64_t nowUtc) {
@@ -4832,7 +4832,8 @@ bool ProjectDocument::loadSampleInstrument(std::int64_t track, const std::filesy
         return false;
     }
     auto prepared = prepareSampleInstrument(*store_, track, file, engineRate_, nowUtc, &audio::defaultDecodeCache(),
-                                            retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot");
+                                            retainedDeviceId(), drop ? drop->device.uid : "org.adidaw.builtin.oneshot",
+                                            copyImportedMedia());
     if (!prepared.ok) {
         error_ = prepared.error.empty() ? "The sample instrument could not be loaded." : prepared.error;
         return false;
@@ -4879,7 +4880,7 @@ ProjectDocument::SampleAssignmentResult ProjectDocument::assignSampleWithIdentit
     std::string_view expectedHash) {
     // The decode cache takes every format the browser lists (AIFF, FLAC, MP3...), not WAV alone.
     auto prepared = prepareSampleAssignment(*store_, device, slot, file, engineRate_, nowUtc,
-                                            &audio::defaultDecodeCache(), expectedHash);
+                                            &audio::defaultDecodeCache(), expectedHash, copyImportedMedia());
     const bool sourceChanged = prepared.sourceChanged;
     if (commitSampleEdit(std::move(prepared)))
         return SampleAssignmentResult::Applied;
@@ -4890,7 +4891,7 @@ bool ProjectDocument::clearSample(std::int64_t device, std::int32_t slot) {
 }
 ProjectDocument::SampleEditJob ProjectDocument::sampleEditJob(std::int64_t device, std::int32_t slot,
                                                               const std::filesystem::path &file, std::int64_t nowUtc) const {
-    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}};
+    return {store_->path(), file, device, slot, nowUtc, engineRate_, OpJournal(*store_).headSeq(), {}, copyImportedMedia()};
 }
 ProjectDocument::SampleEditJob ProjectDocument::colorCabDesignJob(std::int64_t device, dsp::ColorCabOptions options) const {
     auto job = sampleEditJob(device, 1, {}, 0);
@@ -4911,7 +4912,7 @@ PreparedSampleAssignment ProjectDocument::captureSampleEdit(const SampleEditJob 
     }
     auto prepared = job.colorCabOptions ? prepareColorCabDesign(*store, job.device, *job.colorCabOptions, job.rate)
                                      : prepareSampleAssignment(*store, job.device, job.slot, job.file, job.rate,
-                                                               job.importedUtc, &audio::defaultDecodeCache());
+                                                               job.importedUtc, &audio::defaultDecodeCache(), {}, job.copyIn);
     if (prepared.ok && (!prepared.options.expectHead || *prepared.options.expectHead != job.head)) {
         refused.error = "The project changed while the sample edit was starting.";
         return refused;

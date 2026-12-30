@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "test_groups.hpp"
+#include "wait_for_event.hpp"
 #include "temp_directory.hpp"
 #include "clip_ram_fixture.hpp"
 #include "adi/engine/session.hpp"
@@ -147,18 +149,18 @@ void liveInputMonitoring() {
                 throw std::runtime_error(error);
         };
         auto checkCapture = [&](std::uint64_t frames, std::int64_t start) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (std::chrono::steady_clock::now() < deadline) {
-                if (auto result = recorder.poll()) {
-                    check(result->failure == RecordingFailure::None && result->hasAttachableAudio() &&
-                              result->frames == frames && result->startSample == start,
-                          "the take has the expected recorded interval");
-                    check(!result->discard(), "remove the test take after the writer closed it");
-                    return;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            throw std::runtime_error("recording writer did not finish");
+            const bool closed = test::waitForEvent("the recording writer to publish its closed take", [&] {
+                auto result = recorder.poll();
+                if (!result) return false;
+                check(result->failure == RecordingFailure::None && result->hasAttachableAudio() &&
+                          result->frames == frames && result->startSample == start,
+                      "the take has the expected recorded interval");
+                check(!result->discard(), "remove the test take after the writer closed it");
+                return true;
+            });
+            if (!closed)
+                throw std::runtime_error("recording writer did not finish, queued frames " +
+                                         std::to_string(recorder.queuedFrames()));
         };
         const auto unarmed = render(false);
         check(std::all_of(unarmed.begin(),unarmed.end(),[](double sample){return sample==0;}),
@@ -2788,44 +2790,45 @@ void smoothCompEdges() {
 int main(int argc,char** argv) {
     std::setvbuf(stdout,nullptr,_IONBF,0);
     const std::string only=argc>1?argv[1]:"all";
+    test::Groups groups(argc, argv, checks, only);
     test::TempDirectory home{"clip_playback","home"};setHome(home.path());
     try {
-        if(only=="all" || only=="placement")placement();
-        if(only=="all" || only=="loop-edit-warp")loopEditKeepsWarpReader();
-        if(only=="all" || only=="unwarped-tempo")unwarpedTempoChanges();
-        if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
-        if(only=="all" || only=="monitor-input")liveInputMonitoring();
-        if(only=="all" || only=="take-lanes"){takeLanePlayback();takeAuditionWhilePlaying();}
-        if(only=="all" || only=="join") existingFadeJoin();
-        if(only=="all" || only=="join") threeClipJoin();
-        if(only=="all" || only=="tone") steadyToneJoin();
-        if(only=="all" || only=="properties"){properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
-        if(only=="all" || only=="volume-envelope"){
+        if (groups.begin("edits", "placement")) placement();
+        if (groups.begin("media", "loop-edit-warp")) loopEditKeepsWarpReader();
+        if (groups.begin("edits", "unwarped-tempo")) unwarpedTempoChanges();
+        if (groups.begin("edits", "reverse")) {reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
+        if (groups.begin("edits", "monitor-input")) liveInputMonitoring();
+        if (groups.begin("edits", "take-lanes")) {takeLanePlayback();takeAuditionWhilePlaying();}
+        if (groups.begin("edits", "join")) {existingFadeJoin();threeClipJoin();}
+        if (groups.begin("edits", "tone")) steadyToneJoin();
+        if (groups.begin("edits", "properties")) {properties();legacyUnwarpedLoopPastSource();legacyUnwarpedLoopRetainsEnd();}
+        if (groups.begin("edits", "volume-envelope")) {
             volumeEnvelopePlayback();croppedVolumeEnvelopePlayback();warpedVolumeEnvelopePlayback();
             offlineVolumeEnvelopePlayback();
         }
-        if(only=="all" || only=="fades"){editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
-        if(only=="all" || only=="auto-fades")automaticFades();
-        if(only=="all" || only=="smooth-comp-edges")smoothCompEdges();
-        if(only=="all" || only=="split"){splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
-        if(only=="all" || only=="seeks"){seeksAndStalls();arrangementRamMode();}
-        if(only=="all" || only=="conversion"){conversion();stereoConversionMatchesSinc();}
+        if (groups.begin("edits", "fades")) {editedFades();manualShapePlayback();shortenedFade();resizeClampsFades();}
+        if (groups.begin("edits", "auto-fades")) automaticFades();
+        if (groups.begin("edits", "smooth-comp-edges")) smoothCompEdges();
+        if (groups.begin("split", "split")) {splitSourceClocks();splitInsideFades();twoPointSplitSourceClocks();twoPointSplitWarpFades();rangeSurvivorSourceClocks();silenceSourceClocks();deleteTimeSourceClocks();timeClipboardSourceClocks();}
+        if (groups.begin("media", "seeks")) {seeksAndStalls();arrangementRamMode();}
+        if (groups.begin("edits", "conversion")) {conversion();stereoConversionMatchesSinc();}
         if(only=="realtime-conversion")realtimeConversion();
-        if(only=="all" || only=="markers"){sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}
-        if(only=="all" || only=="refresh")refreshAndVariableBlocks();
-        if(only=="all" || only=="unsupported")unsupported();
-        if(only=="all" || only=="unplayed-media")missingMediaOnUnplayedClips();
-        if(only=="all" || only=="segments")segmentsAndCrop();
-        if(only=="all" || only=="ahead")readAhead();
-        if(only=="all" || only=="relative")relativeProject();
-        if(only=="all" || only=="endpoint"){fractionalEndpoint();anchoredTrimPlayback();trimAcrossTempoWithSourceEnd();signedPhysicalAudioOffset();pinnedMarkerOrderWitness();}
-        if(only=="all" || only=="highRates")highRates();
-        if(only=="all" || only=="shared-wav")sharedWavReaders();
+        if (groups.begin("media", "markers")) {sourceMarkers();editPinnedSourceMarkers();endSourceClocks();absoluteLinearEndSamples();}
+        if (groups.begin("media", "refresh")) refreshAndVariableBlocks();
+        if (groups.begin("media", "unsupported")) unsupported();
+        if (groups.begin("media", "unplayed-media")) missingMediaOnUnplayedClips();
+        if (groups.begin("media", "segments")) segmentsAndCrop();
+        if (groups.begin("media", "ahead")) readAhead();
+        if (groups.begin("edits", "relative")) relativeProject();
+        if (groups.begin("edits", "endpoint")) {fractionalEndpoint();anchoredTrimPlayback();trimAcrossTempoWithSourceEnd();signedPhysicalAudioOffset();pinnedMarkerOrderWitness();}
+        if (groups.begin("rates", "highRates")) highRates();
+        if (groups.begin("media", "shared-wav")) sharedWavReaders();
         if(only=="--large-clip-memory-only")largeClipMemory();
-        if(only=="all" || only=="pins")decodedPins();
-        if(only=="all" || only=="inputs")externalSourceSnapshots();
+        if (groups.begin("media", "pins")) decodedPins();
+        if (groups.begin("media", "inputs")) externalSourceSnapshots();
     }
     catch(const std::exception& e){check(false,e.what());}
+    if (!groups.complete()) return 2;
     check(callbackAllocations.load()==0,"callback allocates nothing");
     check(audio::callbackFileIo.load()==0,"no file I/O on the audio thread");
     std::printf("%s -- %d checks, %d failure(s)\n",failures?"FAIL":"PASS",checks,failures);

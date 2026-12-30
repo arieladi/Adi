@@ -151,6 +151,9 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         StoreError error;
         auto source = Store::open(fs::absolute(input), error, true);
         if (!source || error != StoreError::Ok) return {false, "cannot open source: " + pathUtf8(input) + ": " + toString(error)};
+        // Report the source locations before rebasing the private snapshot,
+        // where even a local sample would appear to be outside the project.
+        const auto outside = mediaUsedInPlace(*source, keepUndoHistory);
         Stage stage(target.parent_path());
         const auto project = stage.path / "project"; fs::create_directory(project);
         const auto filename = input.extension() == ".adi" ? safeName(pathUtf8(input.filename()), 0) : std::string("project.adi");
@@ -187,6 +190,14 @@ FileResult collectExport(const fs::path& input, const fs::path& output,
         advanceArchive(control, {ArchivePhase::Publish, entries});
         auto publication = publishFile(zipPath, target, {}, PublishPolicy::AtomicOnly);
         if (publication.status != PublishStatus::published) throw std::runtime_error("publish archive: " + publication.error);
+        if (!outside.empty()) {
+            if (!publication.warning.empty()) publication.warning += " ";
+            publication.warning += "Collected files used in place: ";
+            for (const auto& file : outside) {
+                if (&file != &outside.front()) publication.warning += ", ";
+                publication.warning += file;
+            }
+        }
         return {true, {}, std::move(publication.warning)};
     } catch (const ArchiveCancelled&) {
         return {false, "collection export cancelled", {}, true};

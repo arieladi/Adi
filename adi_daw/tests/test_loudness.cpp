@@ -16,6 +16,7 @@
 //   - 44.1, 48 and 96 kHz; any block size gives the same readings; process()
 //     allocates nothing; pause keeps a section out of I, LRA and the maxima.
 
+#include "test_groups.hpp"
 #include "adi/dsp/auto_gain.hpp"
 #include "adi/dsp/loudness.hpp"
 
@@ -613,13 +614,21 @@ void robustness() {
 
 }  // namespace
 
-int main() {
-    for (double rate : {44100.0, 48000.0, 96000.0}) integratedCases(rate, rate == 48000.0);
-    momentaryAndShortTerm();
-    truePeakCases();
-    for (double rate : {44100.0, 48000.0, 96000.0}) rangeCases(rate, rate == 48000.0);
-    invariants();
-    robustness();
+int main(int argc, char **argv) {
+    adi::test::Groups groups(argc, argv, checks);
+    for (double rate : {44100.0, 48000.0, 96000.0}) {
+        const auto part = std::to_string(static_cast<int>(rate));
+        if (groups.begin(part, "integrated-" + part)) integratedCases(rate, rate == 48000.0);
+    }
+    groups.run("windows", "momentaryAndShortTerm", momentaryAndShortTerm);
+    groups.run("windows", "truePeakCases", truePeakCases);
+    for (double rate : {44100.0, 48000.0, 96000.0}) {
+        const auto id = std::to_string(static_cast<int>(rate));
+        if (groups.begin("range", "range-" + id)) rangeCases(rate, rate == 48000.0);
+    }
+    groups.run("44100", "invariants", invariants);
+    groups.run("windows", "robustness", robustness);
+    if (!groups.complete()) return 2;
     std::printf("%s -- %d checks, %d failure(s)\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
