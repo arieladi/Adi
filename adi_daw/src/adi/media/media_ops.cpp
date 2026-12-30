@@ -4,6 +4,7 @@
 #include "publish_file.hpp"
 #include "adi/store.hpp"
 #include "adi/audio/decode.hpp"
+#include "adi/audio/pcm_stream.hpp"
 #include "adi/audio/progressive_decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -317,13 +318,17 @@ std::optional<AudioInfo> captureAudio(const fs::path& source, Payload& row, audi
         try {
             const auto metadata=audio::inspectPcm(source,stop);
             if(metadata.frames && *metadata.frames && *metadata.frames<=static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                AudioInfo info{metadata.sampleRate,metadata.channels,static_cast<std::int64_t>(*metadata.frames)};
-                constexpr std::int64_t billion=1000000000;
-                const auto seconds=info.frames/info.sampleRate;
-                if(seconds>(std::numeric_limits<std::int64_t>::max()-billion)/billion)throw std::runtime_error("audio duration exceeds the supported timeline");
-                row["sample_rate"]=info.sampleRate;row["channels"]=info.channels;row["frames"]=info.frames;
-                row["duration_ns"]=seconds*billion+(info.frames%info.sampleRate)*billion/info.sampleRate;
-                return info;
+                const bool complete = format==audio::SourceFormat::Mp4 || format==audio::SourceFormat::Adts ||
+                                      audio::checkPcmBounds(source,stop)==audio::PcmHeaderCheck::Valid;
+                if(complete) {
+                    AudioInfo info{metadata.sampleRate,metadata.channels,static_cast<std::int64_t>(*metadata.frames)};
+                    constexpr std::int64_t billion=1000000000;
+                    const auto seconds=info.frames/info.sampleRate;
+                    if(seconds>(std::numeric_limits<std::int64_t>::max()-billion)/billion)throw std::runtime_error("audio duration exceeds the supported timeline");
+                    row["sample_rate"]=info.sampleRate;row["channels"]=info.channels;row["frames"]=info.frames;
+                    row["duration_ns"]=seconds*billion+(info.frames%info.sampleRate)*billion/info.sampleRate;
+                    return info;
+                }
             }
         }catch(const audio::DecodeError& e) {
             if(format==audio::SourceFormat::Mp4 && e.problem()==audio::DecodeProblem::NoAudio){row["format"]="mp4";return std::nullopt;}

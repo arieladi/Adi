@@ -60,4 +60,10 @@ struct PcmOpenResult {
 // length mismatches are terminal. Unknown totals are counted as they stream;
 // EOF integrity then has the native decoder's own limits.
 [[nodiscard]] PcmOpenResult openPcmStream(const std::filesystem::path&,std::stop_token={});
+enum class PcmHeaderCheck { Valid, Truncated };
+// Checks that a non-AAC stream with a declared frame total decodes at least its
+// first and final declared frame. Throws DecodeError on callback misuse,
+// cancellation, unreadable files, or corrupt zero-frame payloads; returns
+// Truncated when audio decodes at the start but stops before the declared end.
+[[nodiscard]] PcmHeaderCheck checkPcmBounds(const std::filesystem::path&,std::stop_token={});
 } // namespace adi::audio
