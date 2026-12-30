@@ -3222,6 +3222,9 @@ CLAIMED ADR-0216 follow-up, inspector, 2026-12-30 · codex/escape-cancels on cod
 CLAIMED J13-4, core-3, 2026-12-30 · Reject unsupported WAV and AIFF rates before rendering, plan 45 lines.
 CLAIMED J13-5, core-3, 2026-12-30 · Preserve the chosen Loudness target and True Peak ceiling on reopening, plan 40 lines.
 
+CLAIMED SC-714, core-3, 2026-12-30 · Existing J13-4 claim above, now numbered in the register.
+CLAIMED SC-715, core-3, 2026-12-30 · Existing J13-5 claim above, now numbered in the register.
+
 ## Mix View time commands · repairs · 2026-12-30
 
 SC-681 · checkMixTimeCommands in mixChannelNavigation and mixViewShell. J108 K1 and the device tile follow-up. Planned 10 source and 70 test lines, final +7/−3 source and +78 tests since b540059c1. On test-only d7c9dfbac, 50 checks failed with channel search, channel list, Main meter, Stack toolbar or device tile focused. The tile handled shifted time shortcuts as device edits both directly and through the software peer. Time commands are now disabled and refused in those contexts. Ordinary device Cut and Delete and detached Mix View window commands still work.
