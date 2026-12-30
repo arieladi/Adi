@@ -3141,3 +3141,6 @@ For win: codex/sc217-keep-envelope-preview at 983caeb23 is ready
 ## Bounce and render checks · core-3 · 2026-12-30
 
 CLAIMED J13-6, core-3, 2026-12-30 · Group bounce through mute and outside Solo, plan 63 lines.
+
+CLAIMED J13-7, core-3, 2026-12-30 · Preserve dry Pre FX routing on Bounce in Place, plan 82 lines.
+CLAIMED J13-8, core-3, 2026-12-30 · Retain the final sample in linear clip bounces and Whole Song, plan 112 lines.
