@@ -2897,6 +2897,10 @@ if(TARGET FLAC::FLAC)
     target_compile_definitions(adi_render_queue_tests PRIVATE ADI_HAVE_FLAC=1)
 endif()
 add_test(NAME adi_render_queue_tests COMMAND adi_render_queue_tests)
+# SC-414 compares the time of two renders. Beside other suites the comparison
+# measures the neighbours: it failed that way on Linux and Windows and passed
+# by itself on the same commit.
+set_tests_properties(adi_render_queue_tests PROPERTIES RUN_SERIAL TRUE)
 
 target_sources(adi_core PRIVATE src/adi/ui/export_destination.cpp)
 add_executable(adi_export_destination_tests tests/test_export_destination.cpp)
