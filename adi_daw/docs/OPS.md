@@ -2062,101 +2062,17 @@ an external MIDI destination on a MIDI or instrument track. Use `dstKind`
 port identifier and its selected channel. Minor 1.28 also allows paired
 `mpeZone` (`lower` or `upper`) and `mpeMembers` (1–15) on the same hardware route.
 
-`routing.setTrackAudioInput {id, source, tap, device?, output?}` requires
-minor 1.31 (`track_inputs`). The input comes from another track at `pre_fx`,
-`post_fx`, or `post_mixer`, or from one output of a hosted instrument on it:
-`plugin_output` with `device` and `output`, the VST3 output bus index or the
-CLAP output port id (ADR-0292).
+`routing.setTrackAudioInput {id, source, tap}` requires staged minor 1.31.
+The input comes from another track at `pre_fx`, `post_fx`, or `post_mixer`.
 Clearing the source restores the track's usual input. The tap is used for
 recording and is captured before playback is suppressed on the receiver.
-Moving a hosted instrument off its source track, or into a rack chain, clears
-the Audio From that names it in the same Undo step. A bare `device.move` that
-would leave such a route behind is refused. A Browser import of a
-whole song keeps the Audio From and MIDI To between the tracks it brings and
-clears only those whose source stays behind. Bounce to New Track with the
-mixer copies the Audio To mode. Flatten refuses while an Audio From hears the
-track's Pre FX. Bounce in Place refuses while a plug-in output is heard on
-Monitor In.
-A route that would close a feedback loop is refused and nothing changes: the
-receiver may not hear a track that already hears it, through another Audio
-From, its group, a send, a device key, a drum return send or MIDI To.
 
-`routing.setTrackAudioOutputMode {id, mode, ref?}` requires minor 1.31
-(`track_outputs`). Only `ext_out` requires and accepts `ref`, a physical
-`ext:stereo:L` pair or `ext:mono:N` channel (SPEC §6.7, SC-615). Both `ext_out`
+`routing.setTrackAudioOutputMode {id, mode, ref?}` requires the staged
+`track_outputs` table. Only `ext_out` requires and accepts `ref`, a physical
+`ext:stereo:L` pair (SPEC §6.7). Mono edits wait for SC-615. Both `ext_out`
 and `sends_only` bypass the saved direct route. Sends, sidechain keys and
 hardware MIDI keep their routes. `normal` removes the optional row and
-restores the direct route. It is refused when that route would close a
-feedback loop, judged on the whole commit (below). Undo restores the prior
-mode and reference.
-
-Other edits can close a loop through an Audio From too. These ops refuse it
-with a sentence and change nothing:
-
-- `routing.setTrackAudioInput` (above).
-- `track.setParent`: a track moved into a group it hears. The window's drag
-  into a group commits the same op.
-- `routing.connect`: a main route or send between two tracks, and a device
-  key (`kind` `sidechain`) from a track.
-- `routing.setEnabled` switching a main route or a key on: it adds its edge.
-- `routing.setMidiTrackOutput`.
-
-Each of these is checked on the song it leaves, so the order of a batch can
-matter for them.
-
-Removing a route, or switching one off, can also close a loop: a track's main
-route gone brings back its edge into its group or the Main, and any route gone
-can let a send the plan had dropped play again. A track's output back to
-Normal brings back its edge into its group, or a main route that Sends Only or
-Ext. Out bypassed. `routing.disconnect`, `routing.setEnabled` switching off
-and `routing.setTrackAudioOutputMode` back to `normal` are judged on the whole
-commit instead, since a later op of it may route the track elsewhere. The
-window's Audio To switches the mode back to Normal and removes the old route,
-then connects the new one. So a grouped track that hears its group can still
-move from the Main, Sends Only or Ext. Out to another track in one edit. Such
-a commit is refused with the sentence of its first such op whose track is on
-the new loop: "This route would create a feedback loop." for a route (its
-source track), "This output would create a routing loop." for the mode. When
-another op closed the loop, the sentence is "This edit would create a
-feedback loop." The mode back to Normal is judged even in a song with no
-Audio From, since its bypassed route can close a loop of main routes alone.
-An agent's preview asks the same question as Apply, so the review shows the
-same refusal with the same sentence.
-
-The journal asks for the whole commit whenever it holds an op that can move
-an edge: a `routing.*` op, `track.create`, `track.delete`, `track.setParent`,
-`device.insert`, `device.remove`, `device.move`, `chain.create`,
-`chain.delete`, `chain.setDrum` or `chain.setDrumSend`. So a deleted track
-whose sender would play into a group it hears, a keyed device moved onto a
-track that hears the key's source, a track or a device brought back with an
-Audio From in its rows, and a batch whose steps each pass alone are refused
-with "This edit would create a feedback loop." In a song with no Audio From
-yet, the journal asks only when the commit stored one.
-
-No other op an agent can commit adds or brings back an edge the count takes.
-`track.setKind` turns only an empty audio track into a MIDI track or back,
-both one kind of node, after its routes are cleared. `track.reorder`,
-`track.setFreeze`, `group.setFreezeScope` and `device.setEnabled` leave the
-count as it is: it takes every track in id order, frozen or not, and every key
-whatever its device does. The send tap ops change a tap, and every tap counts
-the same. `track.setInput` names an external input or Resampling, which records
-the Main's output, and the plan joins no edge for either. A paste, a duplicate and a library track are
-`track.create` with contents. Undo and Redo are not checked: each returns to a
-state the song has held.
-
-The count takes device keys and drum return sends, which the realiser joins
-before any Audio From. A key counts as entering its whole track: the keyed
-device may be the instrument that a `pre_fx` tap follows, and the song does
-not say which devices play notes. So a track that keys a device on another
-track may not hear that track at any tap. A plug-in output tap counts as the
-end of its track. Keys alone that go round, with no Audio From, are left to
-the realiser as before, and a song without an Audio From is checked as
-before. The window offers in Audio From and Audio To only what the ops take.
-
-An edit adds a loop when it puts a track on one that was not on one before. A
-song that already holds a loop, from an older or edited file, still takes
-every edit that adds none, and the edit that clears it; a second loop
-elsewhere is refused.
+restores the direct route. Undo restores the prior mode and reference.
 
 Ordinary new routing.connect sends inherit an explicit choice on their return.
 A conflicting new per-edge routing.setPreFader edit refuses; the same value is
@@ -2452,8 +2368,6 @@ zero-based stereo pair (even 0..62); `cue.setVolume {db}` accepts -150..+6 dB.
 `cue.changeVolume {db}` uses the same range and captures the previous value for
 Undo when a focused value control is reset, stepped, or edited by typing.
 `mixer.setMainOutput {first}` selects Main's stereo pair using the same numbering.
-From minor 1.31 both also take `output_ref`, `ext:stereo:L` or `ext:mono:N`
-(ADR-0291, SPEC §8.4); an older song opened read-only keeps `first`.
 `cue.setReference {on,id?}` selects/engages exclusive reference audition. Omitted
 id retains the target (or the native reference role when present). Invalid or
 non-audio/Main targets fail. `mixer.setSoloInPlace {on}` controls return audibility
@@ -2798,11 +2712,8 @@ shape, then installs it. The inverse swaps the two captures. No filesystem or
 device loading occurs in apply. After a native batch, undo or redo, frozen
 source fingerprints and flags must remain valid; edits to baked source material
 require unfreezing first. Root fader, pan, width, phase, delay, mute, solo and
-outgoing sends stay live. So do the fader, pan, mute and Audio To of a track
-whose plug-in output a frozen track hears (ADR-0292). A live control on a
-track whose mix the freeze does hear, such as a key source after its mixer,
-takes the full check and is refused, so the song stays editable. Freeze
-preparation/publication is described in ENGINE-FREEZE.md.
+outgoing sends stay live. Freeze preparation/publication is described in
+ENGINE-FREEZE.md.
 
 Group freeze also uses group.setFreezeScope with id and closed before/after
 objects containing members (null, or captured id/armed pairs). Installation

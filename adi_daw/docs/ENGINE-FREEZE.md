@@ -90,8 +90,8 @@ FreezeCaptureSpec. This records each complete group bus once, including its
 child balances, internal sends/keys, console halves and group inserts. Children
 keep their original clips/state in the file but their sources, devices and
 audio routes are removed from the realized graph. The group fader, pan, sends
-and parent console remain live. Child audio routes to outside the group, and a
-child's Audio To Ext. Out, also stop until unfreeze: show this warning and set acknowledgeChildAudioRoutes=true
+and parent console remain live. Child audio routes to outside the group also
+stop until unfreeze: show this warning and set acknowledgeChildAudioRoutes=true
 only when the user chooses that operation. The saved routing rows are never
 rewritten. Source changes inside the parked subtree require unfreezing first.
 

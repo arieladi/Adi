@@ -6,7 +6,6 @@
 #include "adi/auto_filter_scale.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/textproj_store.hpp"
-#include "adi/track_audio_input.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
@@ -441,15 +440,8 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
             clipsBefore = db.execAndGet("SELECT COUNT(*) FROM main.clips").getInt64();
             trackClipWrites(db);
         }
-        std::vector<const OpDescriptor*> descs;
-        descs.reserve(cs.ops.size());
-        for (const auto& q : cs.ops) descs.push_back(OpRegistry::instance().find(q.opType));
-        // 1.31: the journal's last question about the whole commit, asked the
-        // same way, so the review refuses the feedback loop Apply refuses.
-        CommitLoopCheck loops(store, cs.ops, descs);
-        for (std::size_t i = 0; i < cs.ops.size(); ++i) {
-            const auto& q = cs.ops[i];
-            const auto* d = descs[i];
+        for (const auto& q : cs.ops) {
+            const auto* d = OpRegistry::instance().find(q.opType);
             std::optional<Payload> inverse;
             std::string err;
             if (d->buildInverse && !d->ephemeral) {
@@ -466,10 +458,8 @@ Preview preview(Store& store, const Changeset& cs, const Limits& limits) {
                 p.error = q.opType + ": " + err;
                 return p;
             }
-            loops.applied(q.opType, ctx);
             p.changes.push_back(describe(q, *d, inverse));
         }
-        loops.refuseAdded();
         rows::Model after = rows::readModel(store);
         dropReadTransactionNote(after);
         p.textAfter = textproj::project(textproj::buildTree(after)).text;
