@@ -273,6 +273,10 @@ class AppCommands final : public juce::ApplicationCommandTarget {
     // they differ from what it holds (false with why when the write fails).
     settings::Value userKeys() const;
     bool storeUserKeys(std::string &why);
+    static bool arrangementEditKey(int id) noexcept {
+        return id == Split || id == CreateFade || id == DeleteFades || id == ConsolidateMidi ||
+               id == CropClip || id == ReverseAudio || id == RenameTrack;
+    }
     bool key(const juce::KeyPress &, AdiRootComponent &, bool allowComputerMidi = true);
     static bool clipboardOrTimeCommand(int id) noexcept {
         return (id >= Cut && id <= Duplicate) || (id >= CutTime && id <= InsertSilence);

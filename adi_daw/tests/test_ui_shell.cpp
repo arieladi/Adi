@@ -13220,6 +13220,134 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
     root.pluginHost = nullptr;
     commands.detach(root);
 }
+// SC-787: leave explicit menu actions available, but keep unhandled keys in the focused tool.
+void toolEditKeys(AdiRootComponent &root, UiPeerRoot &peer, ProjectDocument &document, std::int64_t clip) {
+    using C = AppCommands;
+    auto &commands = root.commands();
+    auto &canvas = root.arrangement.canvas;
+    auto &sel = root.arrangement.geometry.selection;
+    auto *keys = commands.manager.getKeyMappings();
+    const auto head = [&] { return OpJournal(document.store()).headSeq(); };
+    bool midi = false;
+    const auto select = [&](int id) {
+        sel = {};
+        sel.track = midi ? 2 : 4;
+        sel.marked = true;
+        sel.end = textproj::kPPQ;
+        if (id == C::Split || id == C::RenameTrack || id == C::DeleteFades) {
+            sel.clip = midi ? 155 : clip;
+            sel.insert = textproj::kPPQ;
+        }
+        root.publishSelection();
+        root.frame();
+    };
+    const auto checkKey = [&](UiPeerRoot &surface, juce::Component &control, const char *where,
+                              int id, bool remap = false) {
+        select(id);
+        control.grabKeyboardFocus();
+        juce::ApplicationCommandInfo info(id);
+        commands.getCommandInfo(id, info);
+        const auto label = "SC-787: " + info.shortName.toStdString() + (remap ? " remapped in " : " in ") + where;
+        check(control.hasKeyboardFocus(true), (label + " has focus").c_str());
+        const juce::KeyPress spare(juce::KeyPress::F12Key, juce::ModifierKeys::altModifier | juce::ModifierKeys::shiftModifier, 0);
+        const auto defaults = keys->getKeyPressesAssignedToCommand(id);
+        if (defaults.isEmpty() || (remap && keys->findCommandForKeyPress(spare))) {
+            check(false, (label + " has a test shortcut").c_str());
+            return;
+        }
+        const auto before = head();
+        if (remap) keys->addKeyPress(id, spare);
+        surface.getPeer()->handleKeyPress(remap ? spare : defaults[0]);
+        if (remap) keys->removeKeyPress(spare);
+        root.frame();
+        check(head() == before && !canvas.renamingClip() && !root.arrangement.headers.renaming(),
+              (label + " leaves the Arrangement alone").c_str());
+        if (canvas.renamingClip()) canvas.clipEditor.onCancel();
+        if (head() != before)
+            check(root.command(C::Undo) && head() == before, "SC-787: restore the clip after a leaked key");
+        root.frame();
+    };
+    commands.activate(root);
+    check(root.submitEdit("clip.setFades", {{"id", clip}, {"in", {{"ticks", textproj::kPPQ / 4}}}},
+                          "Set Fade"), "SC-787: a clip with a fade to delete");
+    const auto edits = {C::Split, C::CreateFade, C::DeleteFades, C::ConsolidateMidi, C::CropClip, C::ReverseAudio, C::RenameTrack};
+    for (const auto id : edits)
+        checkKey(peer, root.clipView.sample, "Sample Editor", id);
+    root.clipView.showEnvelopes(true);
+    checkKey(peer, root.clipView.audioEnvelopes, "audio envelopes", C::Split);
+    root.clipView.showEnvelopes(false);
+    checkKey(peer, root.browser.list, "Browser", C::Split);
+    root.showUndoHistory();
+    checkKey(peer, root.undoHistory.list, "Undo History", C::Split, true);
+    root.undoHistory.setVisible(false);
+    check(root.command(C::ToggleGroovePool) && root.grooves.isShowing(), "SC-787: open the Groove Pool");
+    for (auto *child : root.grooves.getChildren())
+        if (auto *port = dynamic_cast<juce::Viewport *>(child))
+            if (auto *table = port->getViewedComponent())
+                checkKey(peer, *table, "Groove Pool", C::Split);
+    root.command(C::ToggleGroovePool);
+    check(root.setMixView(true, false), "SC-787: open Mix View");
+    root.frame();
+    checkKey(peer, root.mixViewPanel.channels.list, "Mix View channels", C::Split);
+    checkKey(peer, root.mixViewPanel.stack.channelScope, "Stack toolbar", C::Split);
+    root.setMixView(false, false);
+
+    FloatingHost host(root, commands, document.views(), document.view(), [](std::int64_t) { return true; }, false);
+    root.pluginHost = &host;
+    std::string error;
+    auto &prefs = commands.writableSettings();
+    const auto autoHide = prefs.get("plugins.autoHideWindows");
+    check(prefs.set("plugins.autoHideWindows", false, {}, error), "SC-787: keep the test frame visible");
+    commands.reload();
+    for (const std::string name : {"Analysis", "Analysers", "Project Files", "plugin:77"}) {
+        auto content = std::make_unique<juce::Component>();
+        content->setSize(400, 280);
+        check(host.openView(name, 0, std::move(content), {}, name != "plugin:77"), "SC-787: open the tool frame");
+        if (auto *window = host.window(name)) {
+            UiPeerRoot frame;
+            frame.setSize(900, 600);
+            frame.addAndMakeVisible(window);
+            frame.setVisible(true);
+            frame.addToDesktop(0);
+            for (const auto id : edits)
+                checkKey(frame, *window, name.c_str(), id);
+            checkKey(frame, *window, name.c_str(), C::Split, true);
+            frame.removeChildComponent(window);
+        }
+        host.close(name);
+    }
+    prefs.set("plugins.autoHideWindows", autoHide, {}, error);
+    commands.reload();
+    root.pluginHost = nullptr;
+
+    select(C::Split);
+    root.clipView.sample.grabKeyboardFocus();
+    juce::ApplicationCommandInfo split(C::Split);
+    commands.getCommandInfo(C::Split, split);
+    const auto before = head();
+    check((split.flags & juce::ApplicationCommandInfo::isDisabled) == 0 && root.command(C::Split) && head() != before,
+          "SC-787: choosing Split from the main menu still splits the selected clip");
+    if (head() != before) root.command(C::Undo);
+    select(C::Split);
+    canvas.grabKeyboardFocus();
+    peer.getPeer()->handleKeyPress(juce::KeyPress('e', juce::ModifierKeys::commandModifier, 0));
+    check(head() != before, "SC-787: Split still works from the Arrangement keyboard");
+    if (head() != before) root.command(C::Undo);
+
+    check(root.submitEdit("clip.create", {{"id", 155}, {"track", 2}, {"kind", "midi"},
+                                        {"pos", 0}, {"length", textproj::kWhole}}, "Add MIDI Clip"),
+          "SC-787: a clip for the MIDI panels");
+    midi = true;
+    select(C::Split);
+    root.showClipView();
+    root.frame();
+    root.clipView.setToolsTab(3);
+    if (auto *tools = root.clipView.midiTools())
+        checkKey(peer, tools->accept, "MIDI Tools", C::Split, true);
+    root.clipView.showEnvelopes(true);
+    checkKey(peer, root.clipView.envelopes, "MIDI envelopes", C::Split);
+}
+
 // SC-682. Delete in the Clip View's Sample Editor, or in an audio clip's envelopes, with nothing
 // chosen there, deletes nothing: the open clip stays in the song, as in the Note Editor.
 void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path &dir) {
@@ -13430,6 +13558,7 @@ void clipViewDeleteKeepsClip(AppCommands &commands, const std::filesystem::path 
               "SC-682: Cut in an audio envelope leaves the open clip");
     }
     panel.showEnvelopes(false);
+    toolEditKeys(root, peer, *document, id);
     settings.set("record.shortSampleMode", previousMode, {}, error);
     commands.detach(root);
     document->release();
