@@ -4312,6 +4312,30 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         check(findSend(root.reader().sends(), 3, 5) == nullptr && audio->sendOn(0), "undone: no row, the send reads on");
     }
 
+    const auto escapeMixerDrag = [&](MixerStrip &strip, juce::Slider &slider, float dy) {
+        const auto prior = History(*store).head();
+        const auto level = slider.getValue();
+        const auto start = slider.getLocalBounds().getCentre().toFloat();
+        const auto target = start.translated(0.f, dy);
+        const auto button = juce::ModifierKeys::leftButtonModifier;
+        slider.mouseDown(pressAt(slider, start, button));
+        slider.mouseDrag(dragAt(slider, start, target, button));
+        check(slider.getValue() != level, "the mixer control moved before Escape");
+        check(strip.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !strip.dragging() &&
+                  std::abs(slider.getValue() - level) < 1.e-8, "Escape restores the mixer control immediately");
+        slider.mouseDrag(dragAt(slider, start, target.translated(0.f, -4.f), button));
+        slider.mouseUp(dragAt(slider, start, target, button));
+        root.frame();
+        check(History(*store).head() == prior && std::abs(slider.getValue() - level) < 1.e-8,
+              "continued movement after Escape leaves the mixer control and Undo alone");
+    };
+    escapeMixerDrag(*audio, a, -35.f);
+    check(!findSend(root.reader().sends(), 3, 5), "Escape cancels a first send drag without creating a send");
+    if (findSend(root.reader().sends(), 3, 5)) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
+
     // A typed value commits at once: the row and its level, one undo step.
     audio->sendKnobs()[0]->setValue(-12, juce::sendNotificationSync);
     root.frame();
@@ -4710,6 +4734,10 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             check(std::abs(root.current()->cue.volumeDb + 12) < 1e-9 && root.undoTitle(false) == title,
                   "a direct Cue Volume set updates the project without an undo step");
             const auto head = [&] { return submitter.nextUndo() ? submitter.nextUndo()->txnId : 0; };
+            escapeMixerDrag(*mainStrip, cueVolume, 30.f);
+            check(std::abs(root.current()->cue.volumeDb + 12) < 1e-9, "Escape leaves the saved Cue Volume alone");
+            if (std::abs(root.current()->cue.volumeDb + 12) >= 1e-9)
+                cueVolume.setValue(-12, juce::sendNotificationSync);
             const auto beforeNudge = head();
             const bool nudged = cueVolume.keyPressed(juce::KeyPress(juce::KeyPress::upKey)) &&
                                std::abs(root.current()->cue.volumeDb + 11.9) < 1e-9 && head() != beforeNudge;
@@ -5122,6 +5150,12 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                   "10.01 ms typed is the same sample on the grid: nothing written, the box back at 10.00");
         }
         if (column != nullptr) {
+            escapeMixerDrag(*column, column->delay, -20.f);
+            check(root.reader().findTrack(3)->delaySamples == 441, "Escape leaves Track Delay unchanged");
+            if (submitter.nextUndo()->txnId != stepTen) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
             // The first pixel leaves the delay alone. Further motion changes whole milliseconds.
             const auto centre = column->delay.getLocalBounds().getCentre().toFloat();
             const auto up = centre.translated(0.f, -20.f);
@@ -59501,6 +59535,7 @@ int main(int argc, char **argv) {
         groupTracks(commands, temp.path());
         arrangementScrubEdgeScroll(commands, temp.path());
         controlBarAdjustments(commands, temp.path());
+        sendKnobs(commands, temp.path());
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
