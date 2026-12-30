@@ -732,6 +732,8 @@ class ArrangementCanvas final : public juce::Component,
         bool dragged = false;
     };
     std::optional<TakeGesture> takeGesture_;
+    void updateLaneDrag(const juce::MouseEvent &, bool scroll);
+    bool lanePress_ = false;
     bool draggingTimeRange_ = false;
     void simplifyAutomationEnvelope(const AutomationValueAddress &, std::int64_t begin,
                                     std::int64_t end, std::uint64_t generation);
