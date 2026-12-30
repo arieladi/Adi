@@ -128,14 +128,33 @@ std::vector<ExternalAudioInput> externalAudioInputsFor(const settings::ChannelCo
     }
     return inputs;
 }
+namespace {
+// DF-W51: a combined driver (such as ASIO) can supply active input channels without populating
+// setup.inputDeviceName. Resolve its device name unless the user explicitly chose No Device.
+juce::String effectiveInputDeviceName(juce::AudioDeviceManager &manager, const settings::AppSettings &store) {
+    const auto setup = manager.getAudioDeviceSetup();
+    if (setup.inputDeviceName.isNotEmpty())
+        return setup.inputDeviceName;
+    if (store.get("audio.inputDevice") == kNoInputDevice)
+        return {};
+    const auto *type = manager.getCurrentDeviceTypeObject();
+    auto *const device = manager.getCurrentAudioDevice();
+    if (type && !type->hasSeparateInputsAndOutputs() && device &&
+        !device->getInputChannelNames().isEmpty() && !device->getActiveInputChannels().isZero())
+        return device->getName();
+    return {};
+}
+} // namespace
 std::vector<ExternalAudioInput> readExternalAudioInputs(juce::AudioDeviceManager &manager,
                                                         const settings::AppSettings &store) {
     auto *device = manager.getCurrentAudioDevice();
     if (device == nullptr || !device->isOpen())
         return {};
-    const auto setup = manager.getAudioDeviceSetup();
+    const auto inputName = effectiveInputDeviceName(manager, store);
+    if (inputName.isEmpty() && store.get("audio.inputDevice") == kNoInputDevice)
+        return {};
     const int inputs = device->getInputChannelNames().size();
-    const auto config = channelConfigFor(store, setup.inputDeviceName.toStdString(), inputs,
+    const auto config = channelConfigFor(store, inputName.toStdString(), inputs,
                                          device->getOutputChannelNames().size());
     return externalAudioInputsFor(config, device->getActiveInputChannels(), inputs);
 }
@@ -191,16 +210,18 @@ bool keepChannelConfig(settings::AppSettings &store, const std::string &device, 
     }
     return settings::setChannelConfig(store, device, record, {}, why) && store.save(why);
 }
-juce::String useChannelConfig(juce::AudioDeviceManager &manager, const settings::AppSettings &store) {
+juce::String useChannelConfig(juce::AudioDeviceManager &manager, const settings::AppSettings &store, bool inputPermitted) {
     auto *device = manager.getCurrentAudioDevice();
     if (device == nullptr)
         return {};
     auto setup = manager.getAudioDeviceSetup();
+    const auto inputName = inputPermitted ? effectiveInputDeviceName(manager, store) : juce::String{};
     const int ins = device->getInputChannelNames().size(), outs = device->getOutputChannelNames().size();
-    const auto in = channelConfigFor(store, setup.inputDeviceName.toStdString(), ins, outs);
+    const auto in = channelConfigFor(store, inputName.toStdString(), ins, outs);
     const auto out = channelConfigFor(store, setup.outputDeviceName.toStdString(), ins, outs);
     setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
-    setup.inputChannels = setup.inputDeviceName.isEmpty() ? juce::BigInteger{} : channelBits(in.activeInputs(), ins);
+    setup.inputDeviceName = inputName;
+    setup.inputChannels = inputName.isEmpty() ? juce::BigInteger{} : channelBits(in.activeInputs(), ins);
     setup.outputChannels = setup.outputDeviceName.isEmpty() ? juce::BigInteger{} : channelBits(out.activeOutputs(), outs);
     if (setup == manager.getAudioDeviceSetup())
         return {};
@@ -356,7 +377,7 @@ juce::String openAudioDevice(juce::AudioDeviceManager &manager, const juce::Audi
                 return "The audio output could not run at a playable rate and buffer size.";
             }
         }
-        return useChannelConfig(manager, store);
+        return useChannelConfig(manager, store, inputPermitted);
     };
     const auto error = openOutput(requested);
     if (error.isEmpty())
@@ -475,7 +496,7 @@ juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &manager, const 
         back.inputChannels.setRange(0, 2, true);
     auto error = manager.setAudioDeviceSetup(back, true);
     if (error.isEmpty())
-        error = useChannelConfig(manager, store);
+        error = useChannelConfig(manager, store, inputPermitted);
     return error;
 }
 AudioDevicePage::ChannelButtons::ChannelButtons() {
@@ -570,7 +591,8 @@ AudioDevicePage::AudioDevicePage(juce::AudioDeviceManager &manager, settings::Ap
             return;
         }
         error_ = manager_.getCurrentAudioDevice() == nullptr ? driver_.getText() + " could not open a device."
-                                                             : useChannelConfig(manager_, settings_);
+                                                             : useChannelConfig(manager_, settings_,
+                                                                   microphoneHooks_.permission() == AudioInputPermission::granted);
         finishSetupChange();
     };
     input_.onChange = [this] {
@@ -748,7 +770,9 @@ void AudioDevicePage::openConfig(bool inputs) {
             page->apply([&target](auto &current) { current.inputDeviceName = target; });
             return;
         }
-        page->error_ = saved ? useChannelConfig(page->manager_, page->settings_) : juce::String::fromUTF8(why.c_str());
+        page->error_ = saved ? useChannelConfig(page->manager_, page->settings_,
+                                                 page->microphoneHooks_.permission() == AudioInputPermission::granted)
+                             : juce::String::fromUTF8(why.c_str());
         page->closeConfig();
         if (saved)
             page->finishSetupChange();
@@ -778,13 +802,18 @@ void AudioDevicePage::closeConfig() {
 }
 void AudioDevicePage::apply(const std::function<void(juce::AudioDeviceManager::AudioDeviceSetup &)> &change) {
     auto setup = manager_.getAudioDeviceSetup();
+    const bool inputPermitted = microphoneHooks_.permission() == AudioInputPermission::granted;
+    const auto previousOutput = setup.outputDeviceName;
+    const bool unnamedInput = setup.inputDeviceName.isEmpty();
     change(setup);
-    if (microphoneHooks_.permission() != AudioInputPermission::granted)
+    if (!inputPermitted)
         setup.inputDeviceName.clear();
+    else if (unnamedInput && setup.inputDeviceName.isEmpty() && setup.outputDeviceName == previousOutput)
+        setup.inputDeviceName = effectiveInputDeviceName(manager_, settings_);
     error_ = manager_.setAudioDeviceSetup(setup, true);
     // Another device opens with the channels its own record keeps in use (N20).
     if (error_.isEmpty())
-        error_ = useChannelConfig(manager_, settings_);
+        error_ = useChannelConfig(manager_, settings_, inputPermitted);
     finishSetupChange();
 }
 void AudioDevicePage::finishSetupChange() {

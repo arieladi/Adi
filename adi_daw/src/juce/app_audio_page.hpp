@@ -37,7 +37,7 @@ bool keepChannelConfig(settings::AppSettings &, const std::string &device, bool 
 // Opens the current device with the channels its records keep in use: the input device's record
 // for the inputs, the output device's for the outputs, Live's default where none is kept. The
 // device manager's error, empty when it opened or nothing changed.
-juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSettings &);
+juce::String useChannelConfig(juce::AudioDeviceManager &, const settings::AppSettings &, bool inputPermitted = true);
 // SC-08: remember only a device that we closed on focus loss. A device turned
 // off by the user or lost to a driver error must not be opened by a focus change.
 struct BackgroundAudio {

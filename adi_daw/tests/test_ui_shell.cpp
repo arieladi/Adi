@@ -58023,6 +58023,78 @@ void combinedAudioInputName(const std::filesystem::path &dir) {
               "DF-W51: Input Config saves under the displayed name and activates only channel two");
     }
 }
+void combinedDriverPreservesInputsAndConfig(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "combined-use-config.json");
+    auto custom = settings::defaultChannelConfig(2, 2);
+    custom.monoInputs[0] = {1, true, "Vocal"};
+    custom.monoInputs[1] = {2, false, ""};
+    custom.stereoInputs[0] = {1, false, ""};
+    std::string why;
+    check(keepChannelConfig(prefs, "Interface", true, custom, why),
+          "combined driver: save custom Input Config under device name");
+    juce::AudioDeviceManager manager;
+    auto driver = std::make_unique<ListedAudioType>(juce::StringArray{"Interface"}, 0);
+    driver->outs = juce::StringArray{"Interface"};
+    driver->reportsInactiveInputs = true;
+    driver->combinedDevice = true;
+    manager.addAudioDeviceType(std::move(driver));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty(),
+          "combined driver: open interface without separate inputDeviceName");
+    auto *combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(combined != nullptr && manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "combined driver: setup.inputDeviceName is empty");
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    const auto visible = readExternalAudioInputs(manager, prefs);
+    check(visible.size() == 1 && visible[0].label == "Vocal" && visible[0].channels == std::vector<std::uint32_t>{0},
+          "combined driver: readExternalAudioInputs resolves saved Input Config under device name");
+    check(useChannelConfig(manager, prefs).isEmpty(), "combined driver: useChannelConfig succeeds");
+    const auto *after = manager.getCurrentAudioDevice();
+    check(after != nullptr && manager.getAudioDeviceSetup().inputDeviceName == "Interface" &&
+              after->getActiveInputChannels().toInteger() == 1,
+          "combined driver: useChannelConfig binds the interface and preserves saved active inputs");
+    // Changing sample rate from an unnamed combined input must also keep the saved active inputs.
+    auto reset = manager.getAudioDeviceSetup();
+    reset.inputDeviceName.clear();
+    reset.inputChannels.clear();
+    check(manager.setAudioDeviceSetup(reset, true).isEmpty(),
+          "combined driver: return to unnamed combined input before rate change");
+    combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    AudioDevicePage page(manager, prefs);
+    AudioDevicePage::MicrophoneHooks hooks;
+    hooks.permission = [] { return AudioInputPermission::granted; };
+    page.setMicrophoneHooks(hooks);
+    juce::ComboBox *rateBox = nullptr;
+    for (auto *child : page.getChildren())
+        if (auto *box = dynamic_cast<juce::ComboBox *>(child); box && box->getTitle() == "In/Out Sample Rate")
+            rateBox = box;
+    check(rateBox != nullptr && rateBox->getItemText(1) == "44100",
+          "combined driver: locate Sample Rate chooser");
+    if (!rateBox) return;
+    rateBox->setSelectedId(2, juce::sendNotificationSync);
+    auto *afterRate = manager.getCurrentAudioDevice();
+    check(page.error().isEmpty() && afterRate != nullptr && afterRate->getCurrentSampleRate() == 44100. &&
+              afterRate->getActiveInputChannels().toInteger() == 1,
+          "combined driver: changing sample rate keeps saved active inputs instead of zeroing them");
+
+    check(manager.setAudioDeviceSetup(reset, true).isEmpty(), "SC-864: reset before checking No Device");
+    combined = dynamic_cast<ListedAudioType::Device *>(manager.getCurrentAudioDevice());
+    check(combined != nullptr, "SC-864: the combined device remains open");
+    if (!combined) return;
+    combined->activeIns.setRange(0, 2, true);
+    check(prefs.set("audio.inputDevice", kNoInputDevice, {}, why) &&
+              readExternalAudioInputs(manager, prefs).empty() && useChannelConfig(manager, prefs).isEmpty() &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "SC-864: explicit No Device hides even active unnamed inputs and prevents binding them");
+    check(prefs.set("audio.inputDevice", std::string{}, {}, why), "SC-864: allow the system input again");
+    hooks.permission = [] { return AudioInputPermission::denied; };
+    page.setMicrophoneHooks(hooks);
+    rateBox->setSelectedId(2, juce::sendNotificationSync);
+    check(manager.getAudioDeviceSetup().inputDeviceName.isEmpty(),
+          "SC-864: a rate change with denied permission cannot bind the combined input");
+}
 void releaseBackgroundAudio(const std::filesystem::path &dir) {
     settings::AppSettings store(appdata::App::Daw, dir / "background-audio.json");
     constexpr auto key = "audio.releaseDeviceInBackground";
@@ -64139,6 +64211,7 @@ int main(int argc, char **argv) {
     trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
     trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
     trace("combinedAudioInputName", [&] { combinedAudioInputName(temp.path()); });
+    trace("combinedDriverPreservesInputsAndConfig", [&] { combinedDriverPreservesInputsAndConfig(temp.path()); });
     trace("settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
     trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
     trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
