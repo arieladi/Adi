@@ -5901,18 +5901,29 @@ void echoReadouts(AppCommands &commands, const std::filesystem::path &dir) {
                document->parameterGesture(deviceId, id, engine::ParamEventKind::Value, value) &&
                document->parameterGesture(deviceId, id, engine::ParamEventKind::End, value);
     };
+    const auto control = [&](std::string_view id) -> ParameterControl * {
+        if (root.devices.panels.size() != 1) return nullptr;
+        const auto &panel = *root.devices.panels.front();
+        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
+                                     [id](const auto &item) { return item->parameter == id; });
+        return at == panel.controls.end() ? nullptr : at->get();
+    };
+    const auto *linkedTimeR = control("3");
+    const auto *linkedSyncR = control("5");
+    const auto *linkedModeR = control("9");
+    const auto *linkedOffsetR = control("12");
+    check(linkedTimeR && !linkedTimeR->isEnabled() && linkedSyncR && !linkedSyncR->isEnabled() &&
+              linkedModeR && !linkedModeR->isEnabled() && linkedOffsetR && linkedOffsetR->isEnabled(),
+          "Echo Stereo Link disables Time R, Sync R, and SyncMode R while keeping Offset R active");
     auto *instance = document->session().instanceFor(deviceId);
     if (!instance) return;
     const auto note = instance->paramValueFromText("6", "1/60");
     const bool edited = note.normalized && edit("10", 0.) && edit("4", 1.) && edit("6", *note.normalized);
     check(edited, "SC-505: set one side of Echo to sync and enter a 1/60 note division");
     refresh();
-    auto &panel = *root.devices.panels.front();
-    const auto control = [&](std::string_view id) -> ParameterControl * {
-        const auto at = std::find_if(panel.controls.begin(), panel.controls.end(),
-                                     [id](const auto &item) { return item->parameter == id; });
-        return at == panel.controls.end() ? nullptr : at->get();
-    };
+    check(control("3") && control("3")->isEnabled() && control("5") && control("5")->isEnabled() &&
+              control("9") && control("9")->isEnabled(),
+          "turning Echo Stereo Link off re-enables Time R, Sync R, and SyncMode R");
     const auto visible = [&](std::string_view id) {
         const auto *item = control(id);
         return item && item->isVisible();
