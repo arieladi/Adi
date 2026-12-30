@@ -22551,6 +22551,31 @@ class ClipFieldGesture {
     juce::Point<float> at_;
     ValueSlider *slider_;
 };
+void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
+    auto &panel = root.clipView;
+    const auto point = panel.fieldBox(field).getCentre().toFloat();
+    const ClipFieldGesture gesture(panel, point);
+    auto *slider = gesture.slider();
+    if (!slider) return;
+    const auto head = [&] { return ops.nextUndo() ? ops.nextUndo()->txnId : 0; };
+    const auto prior = head();
+    const auto text = slider->getTextFromValue(0.);
+    gesture.down();
+    gesture.drag(point.translated(0.f, delta));
+    check(slider->isValueDragging() && slider->getValue() != 0., "Clip View field drag started");
+    check(slider->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !slider->isValueDragging() &&
+              slider->getTextFromValue(0.) == text, "Escape removes the Clip View field preview");
+    const auto further = point.translated(0.f, 1.5f * delta);
+    gesture.drag(further);
+    gesture.up(further);
+    root.frame();
+    check(head() == prior && slider->getTextFromValue(0.) == text && panel.editing() == ClipViewPanel::Field::None,
+          "after Escape the field has its original value and no Undo step");
+    if (head() != prior) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
+}
 void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "clip-view-fields.adi", err);
@@ -22628,6 +22653,9 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
     panel.fieldEditor().onEscapeKey();
     check(panel.editing() == Field::None && panel.readings().end == "3. 1. 1" && submitter.nextUndo()->txnId == beforeEscape,
           "Esc closes it and leaves the field as it was");
+
+    for (const auto field : {Field::Start, Field::End, Field::Position, Field::Length})
+        escapeClipField(root, submitter, field, field == Field::End || field == Field::Length ? 8.f : -8.f);
 
     // Dragged: the bars part of Position, up two steps; it reads the new value while held and is one
     // step when let go.
@@ -23290,6 +23318,7 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
     // Transpose: dragged, it reads the semitones while held and moves the notes when let go; typed too.
     const auto semitones = panel.fieldBox(Field::Transpose);
     const juce::Point<float> grab(static_cast<float>(semitones.getCentreX()), static_cast<float>(semitones.getCentreY()));
+    escapeClipField(root, submitter, Field::Transpose);
     const ClipFieldGesture adjustTranspose(panel, grab);
     adjustTranspose.down();
     adjustTranspose.drag({grab.x, grab.y - 12.f});
@@ -39065,6 +39094,8 @@ void clipWaveforms(AppCommands &commands, const std::filesystem::path &dir) {
     };
     check(gainIs(-6.5) && undoIsGain(), "typed fractional gain applies in one undo step");
     const auto to = gain.translated(0.f, -8.f);
+    for (const auto field : {Field::Gain, Field::Pitch, Field::Detune})
+        escapeClipField(root, document->ops(), field);
     const ClipFieldGesture adjustGain(panel, gain);
     adjustGain.down();
     adjustGain.drag(to);
@@ -59536,6 +59567,9 @@ int main(int argc, char **argv) {
         arrangementScrubEdgeScroll(commands, temp.path());
         controlBarAdjustments(commands, temp.path());
         sendKnobs(commands, temp.path());
+        clipViewFields(commands, temp.path());
+        clipViewTools(commands, temp.path());
+        clipWaveforms(commands, temp.path());
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
