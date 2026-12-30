@@ -1004,6 +1004,17 @@ void writesAfterFolderReplacement() {
     const auto saved = library::save(item, target);
     check(!saved.ok && saved.error == kProjectMoved && !fs::exists(target),
           "saving a track into Current Project must not write into a replacement folder");
+    // The chosen destination can name the song's folder through a link, as
+    // /var does for /private/var on a Mac.
+    const auto alias = f.temp.path() / "Link";
+    fs::create_directory_symlink(f.temp.path(), alias);
+    const auto linked = alias / "Open" / "Linked track.adi";
+    const auto throughLink = library::save(item, linked);
+    check(!throughLink.ok && throughLink.error == kProjectMoved && !fs::exists(linked),
+          "a replacement folder named through a link is refused too");
+    const auto elsewhere = alias / "Moved" / "Kept track.adi";
+    check(library::save(item, elsewhere).ok && fs::exists(elsewhere),
+          "a folder outside the open song still takes the track");
     bool refused = false;
     try {
         (void)render::PinnedProject::capture(*f.store);
