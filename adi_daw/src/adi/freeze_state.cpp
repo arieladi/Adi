@@ -65,11 +65,9 @@ void validate(Store &store, bool source) {
             throw std::runtime_error("frozen track flags are inconsistent; unfreeze first");
         return;
     }
-    store.frozenLiveSources_.clear();
     validateGroups(store);
     const auto scopes = groups(store.db());
     std::vector<std::int64_t> staleTracks;
-    std::set<std::int64_t> liveSources;
     for (const auto &row : renders(store.db())) {
         const auto id = detail::signedInteger(row.at("track_id"));
         const auto flags = state(store.db(), id);
@@ -103,16 +101,13 @@ void validate(Store &store, bool source) {
         FingerprintSpec spec;
         spec.root = id;
         spec.subtree = wholeGroup;
-        const auto hashed = fingerprint(store, spec);
-        liveSources.insert(hashed.liveDependencies.begin(), hashed.liveDependencies.end());
-        const auto status = cacheMatch(row, hashed);
+        const auto status = cacheMatch(row, fingerprint(store, spec));
         if (status == CacheMatch::SourceChanged)
             throw std::runtime_error("frozen source changed; unfreeze before editing its material or devices");
         if (status == CacheMatch::VolumeStale)
             staleTracks.push_back(id);
     }
     store.frozenVolumeStaleTracks_ = std::move(staleTracks);
-    store.frozenLiveSources_.assign(liveSources.begin(), liveSources.end());
 }
 std::vector<std::int64_t> staleVolumeTracks(Store &store) {
     validate(store);
@@ -127,21 +122,6 @@ bool liveControlBatch(std::span<const OpRequest> requests) {
     for (const auto &request : requests)
         if (!live.contains(request.opType))
             return false;
-    return true;
-}
-bool liveControlsOutsideSources(Store &store, std::span<const OpRequest> requests) {
-    // A name or a colour is in no source hash. Every other live control on a dependency is, for
-    // the fader of a MIDI To source, a key source or a VCA. Without the full check such a move
-    // would commit and leave the freeze changed, and every later edit would be refused.
-    const auto &sources = store.frozenLiveSources_;
-    for (const auto &request : requests) {
-        if (request.opType == "track.rename" || request.opType == "track.setColor" ||
-            request.opType == "project.setName" || !request.payload.is_object() ||
-            !request.payload.contains("id") || !request.payload.at("id").is_number_integer())
-            continue;
-        if (std::binary_search(sources.begin(), sources.end(), detail::signedInteger(request.payload.at("id"))))
-            return false;
-    }
     return true;
 }
 namespace {

@@ -61,18 +61,12 @@ Checks, in order:
      marker org.adidaw.clip-warp/settings at minimum reader 1030, under id 0,
      which no allocator hands out and which leaves max(id) as it was. Its
      staged files in pending/ are gone.
-  9j. Schema 1.31 (SC-277, SC-331, ADR-0288 d7 to d9, ADR-0292) adds only
-     track_inputs, its source index and track_outputs over the frozen 1.30,
-     both STRICT, owned by the receiving track, a source and a device only
-     referenced, empty in a new song, with the essential project marker
-     org.adidaw.track-routing/audio_io at minimum reader 1031, under id
-     -1031, beside the 1.30 marker at 0, so max(id) stays as it was. Its
-     staged files in pending/ are gone.
+  9e. Reserved track routing 1.31 adds two owned tables, a source index and
+     an essential 1.31 reader marker while leaving the released minor intact.
   9h. Check 9 itself fails when a used lower minor has no frozen file or an
      empty number has one, and passes over only the six empty numbers. It
      removes the highest used frozen minor, here and again one used number
-     on. At 1.31 the highest used minor below is 1.30; one used number on
-     is 1.33, above the empty 1.32. The empty numbers are those the table
+     on. At 1.30 the highest used minor below is 1.28, above the empty 1.29. The empty numbers are those the table
      of collab/RESERVATIONS.md marks "stays empty (ADR-0318 d12)", and
      kEmptySchemaMinors in src/adi/store.hpp, which the migration passes over.
 """
@@ -87,7 +81,7 @@ import sys
 import tempfile
 
 SPEC_APPLICATION_ID = 1094994225  # 0x41444931 == 'ADI1'
-SPEC_USER_VERSION = 1031   # schema 1.31 (a track's Audio From and Audio To mode, SC-277, SC-331, ADR-0288); SPEC §3.1 and the DDL say the same
+SPEC_USER_VERSION = 1030   # schema 1.30 (a clip's beat origin and Warp settings, SC-210, SC-211, TM-WT-02); SPEC §3.1 and the DDL say the same
 ADI_PPQ = 5765760  # SPEC 4.2
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -898,8 +892,8 @@ def main() -> int:
     if accepted:
         fail(f"check 9 accepted a history without {accepted}")
     # The same proof one used number on, built from this history and the
-    # current schema. At 1.31 the second proof passes over the empty 1.32:
-    # the next used minor is 1.33.
+    # current schema. At 1.30 itself the first proof already passes over the
+    # empty 1.29: the highest used minor below is 1.28.
     next_minor = next(m for m in range(spec_minor + 1, 1000) if m not in EMPTY_MINORS)
     with tempfile.TemporaryDirectory() as scratch:
         ahead = pathlib.Path(scratch) / "ahead"
@@ -1247,124 +1241,91 @@ def main() -> int:
         ok("1.30 only adds a clip's beat origin and Warp settings over 1.28, owned by the clip, "
            "with the essential marker at 1030")
 
-    print("[9j] track routing 1.31")
-    before_routing = fail.count  # type: ignore[attr-defined]
-    routing_minor = 31
-    if spec_minor >= routing_minor:
-        for staged in ("track-routing-1.31.sql", "track-routing-1.31.md"):
-            if (SCHEMA.parent / "pending" / staged).exists():
-                fail(f"docs/format/pending/{staged} is back: since 1.31 schema.sql is its only home")
-        if frozen_minors(routing_minor)[-1] != 30:
-            fail("1.31 must follow 1.30 directly")
+    print("[9e] reserved track routing 1.31")
+    if spec_minor < 31:
+        before_routing = fail.count  # type: ignore[attr-defined]
+        staged_routing = sqlite3.connect(":memory:")
         try:
-            with sqlite3.connect(":memory:") as before_routing_db:
-                before_routing_db.executescript((history / "schema-1.30.sql").read_text(encoding="utf-8"))
-                before_objects = objects(before_routing_db)
-                before_markers = before_routing_db.execute(
-                    "SELECT id, ns, key FROM extensions ORDER BY id").fetchall()
-            released = SCHEMA if spec_minor == routing_minor else history / f"schema-1.{routing_minor}.sql"
-            staged_routing = sqlite3.connect(":memory:")
+            staged_routing.executescript(SCHEMA.read_text(encoding="utf-8"))
+            before = objects(staged_routing)
+            ddl = SCHEMA.parent / "pending" / "track-routing-1.31.sql"
+            staged_routing.executescript(ddl.read_text(encoding="utf-8"))
+            after = objects(staged_routing)
+            wanted = {"track_inputs", "track_inputs_source", "track_outputs"}
+            if not before <= after or {row[1] for row in after - before} != wanted:
+                fail("the reserved track-routing step must only add its two tables and source index")
+            if staged_routing.execute("PRAGMA user_version").fetchone()[0] != SPEC_USER_VERSION:
+                fail("staged track routing rewrote the production version")
+            marker_query = ("SELECT criticality, min_reader, scope_kind, scope_id FROM extensions "
+                            "WHERE ns='org.adidaw.track-routing' AND key='audio_io'")
+            if (current.execute(marker_query).fetchall() or
+                    staged_routing.execute(marker_query.replace("audio_io", "audio_routes")).fetchall() or
+                    staged_routing.execute(marker_query).fetchall() != [("essential", 1031, "project", None)]):
+                fail("1.31 must reserve its essential project marker for the staged schema")
+            staged_routing.executescript("""
+                INSERT INTO tracks(id, kind) VALUES (1, 'audio'), (2, 'midi');
+                INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 2, 'post_fx');
+                INSERT INTO track_outputs(track_id,mode) VALUES (1, 'sends_only');
+                INSERT INTO track_outputs(track_id,mode,output_ref) VALUES (2, 'ext_out', 'ext:mono:65');
+                UPDATE track_outputs SET output_ref='ext:stereo:4' WHERE track_id=2;
+            """)
             try:
-                staged_routing.executescript(released.read_text(encoding="utf-8"))
-                staged_routing.execute("PRAGMA foreign_keys = ON")
-                after_objects = objects(staged_routing)
-                wanted = {"track_inputs", "track_inputs_source", "track_outputs"}
-                added = {name for _type, name, _table, _sql in after_objects - before_objects
-                         if not name.startswith("sqlite_")}
-                if not before_objects <= after_objects or added != wanted:
-                    fail(f"schema 1.31 must only add {sorted(wanted)} over 1.30, not {sorted(added)}")
-                if ({obj for obj in after_objects if obj[1] in wanted}
-                        != {obj for obj in cur_objects if obj[1] in wanted}):
-                    fail("a later minor changed the objects that 1.31 released")
-                if staged_routing.execute("PRAGMA user_version").fetchone()[0] != 1000 + routing_minor:
-                    fail("the schema that releases track routing is not 1.31")
-                for table in ("track_inputs", "track_outputs"):
-                    info = staged_routing.execute(f"PRAGMA table_list({table})").fetchone()
-                    if info is None or info[5] != 1:
-                        fail(f"{table} is not STRICT")
-                    if staged_routing.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
-                        fail(f"the schema authors rows in {table}")
-                marker_query = ("SELECT id, criticality, min_reader, scope_kind, scope_id, data FROM extensions "
-                                "WHERE ns='org.adidaw.track-routing' AND key='audio_io'")
-                # Id -1031: the 1.30 marker holds 0, so max(id) stays where it
-                # was and a row inserted with no id still gets 1, as in 1.30.
-                if (before_markers != [(0, "org.adidaw.clip-warp", "settings")] or
-                        staged_routing.execute(marker_query.replace("audio_io", "audio_routes")).fetchall() or
-                        staged_routing.execute(marker_query).fetchall()
-                        != [(-1031, "essential", 1031, "project", None, None)]):
-                    fail("a new 1.31 song must carry the essential marker track-routing/audio_io at 1031 "
-                         f"under id -1031 beside the 1.30 marker: {staged_routing.execute(marker_query).fetchall()}")
-                if staged_routing.execute("SELECT id FROM extensions WHERE ns='org.adidaw.clip-warp'").fetchall() != [(0,)]:
-                    fail("1.31 moved the 1.30 marker away from id 0")
-                staged_routing.execute("INSERT INTO extensions(ns, key) VALUES ('org.test', 'next')")
-                if staged_routing.execute("SELECT id FROM extensions WHERE ns='org.test'").fetchone() != (1,):
-                    fail("in a new 1.31 song the first row inserted with no id must get id 1, as in 1.30")
-                staged_routing.execute("DELETE FROM extensions WHERE ns='org.test'")
-                staged_routing.executescript("""
-                    INSERT INTO tracks(id, kind) VALUES (1, 'audio'), (2, 'midi');
-                    INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 2, 'post_fx');
-                    INSERT INTO track_outputs(track_id,mode) VALUES (1, 'sends_only');
-                    INSERT INTO track_outputs(track_id,mode,output_ref) VALUES (2, 'ext_out', 'ext:mono:65');
-                    UPDATE track_outputs SET output_ref='ext:stereo:4' WHERE track_id=2;
-                """)
+                with staged_routing:
+                    staged_routing.execute("DELETE FROM tracks WHERE id=2")
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                fail("a source is a reference and must not own the listener's input row")
+            staged_routing.executescript("""
+                DELETE FROM track_inputs WHERE source_track_id=2;
+                DELETE FROM tracks WHERE id=2;
+            """)
+            if (staged_routing.execute("SELECT * FROM track_inputs").fetchall() or
+                    staged_routing.execute("SELECT * FROM track_outputs").fetchall() != [(1, "sends_only", None)] or
+                    staged_routing.execute("PRAGMA foreign_key_check").fetchall()):
+                fail("the captured deletion must clear the source's listeners and own output mode")
+            for sql in (
+                "INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 1, 'pre_fx')",
+                "INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 99, 'post_mixer')",
+                "UPDATE track_outputs SET mode='unknown' WHERE track_id=1",
+                "UPDATE track_outputs SET mode='no_output'",
+                "UPDATE track_outputs SET mode='ext_out'",
+                "UPDATE track_outputs SET output_ref='ext:mono:1'",
+                *("UPDATE track_outputs SET mode='ext_out', output_ref='" + ref + "'" for ref in
+                  ("ext:mono:0", "ext:stereo:", "ext:mono:03", "ext:mono:3x", "hw:1", "ext:stereo:-1")),
+                "UPDATE track_outputs SET mode='ext_out', output_ref='ext:stereo:3'||char(0)||'x'",
+            ):
                 try:
                     with staged_routing:
-                        staged_routing.execute("DELETE FROM tracks WHERE id=2")
+                        staged_routing.execute(sql)
                 except sqlite3.IntegrityError:
-                    pass
-                else:
-                    fail("a source is a reference and must not own the listener's input row")
-                staged_routing.executescript("""
-                    DELETE FROM track_inputs WHERE source_track_id=2;
-                    DELETE FROM tracks WHERE id=2;
-                """)
-                if (staged_routing.execute("SELECT * FROM track_inputs").fetchall() or
-                        staged_routing.execute("SELECT * FROM track_outputs").fetchall() != [(1, "sends_only", None)] or
-                        staged_routing.execute("PRAGMA foreign_key_check").fetchall()):
-                    fail("the captured deletion must clear the source's listeners and own output mode")
-                for sql in (
-                    "INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 1, 'pre_fx')",
-                    "INSERT INTO track_inputs(track_id, source_track_id, tap) VALUES (1, 99, 'post_mixer')",
-                    "UPDATE track_outputs SET mode='unknown' WHERE track_id=1",
-                    "UPDATE track_outputs SET mode='no_output'",
-                    "UPDATE track_outputs SET mode='ext_out'",
-                    "UPDATE track_outputs SET output_ref='ext:mono:1'",
-                    *("UPDATE track_outputs SET mode='ext_out', output_ref='" + ref + "'" for ref in
-                      ("ext:mono:0", "ext:stereo:", "ext:mono:03", "ext:mono:3x", "hw:1", "ext:stereo:-1")),
-                    "UPDATE track_outputs SET mode='ext_out', output_ref='ext:stereo:3'||char(0)||'x'",
-                ):
-                    try:
-                        with staged_routing:
-                            staged_routing.execute(sql)
-                    except sqlite3.IntegrityError:
-                        continue
-                    fail(f"track routing accepted an invalid write: {sql}")
-                staged_routing.executescript("""
-                    INSERT INTO tracks(id, kind) VALUES (2, 'midi');
-                    INSERT INTO plugin_refs(id, format, uid) VALUES (7, 'clap', 'multi');
-                    INSERT INTO device_chains(id, track_id) VALUES (8, 2);
-                    INSERT INTO devices(id, chain_id, plugin_ref_id) VALUES (9, 8, 7);
-                    INSERT INTO track_inputs(track_id, source_track_id, tap, source_device_id, output_index)
-                        VALUES (1, 2, 'plugin_output', 9, 37);
-                """)
-                for change in ("source_device_id=NULL", "output_index=NULL", "source_device_id=99",
-                               "output_index=-1", "output_index=4294967295", "tap='post_fx'"):
-                    try:
-                        with staged_routing:
-                            staged_routing.execute("UPDATE track_inputs SET " + change)
-                    except sqlite3.IntegrityError:
-                        continue
-                    fail(f"the plug-in output route accepted {change}")
-                staged_routing.execute("DELETE FROM devices WHERE id=9")
-                if staged_routing.execute("SELECT 1 FROM track_inputs").fetchone():
-                    fail("removing a plug-in must clear its output routes")
-            finally:
-                staged_routing.close()
+                    continue
+                fail(f"reserved track routing accepted an invalid write: {sql}")
+            staged_routing.executescript("""
+                INSERT INTO tracks(id, kind) VALUES (2, 'midi');
+                INSERT INTO plugin_refs(id, format, uid) VALUES (7, 'clap', 'multi');
+                INSERT INTO device_chains(id, track_id) VALUES (8, 2);
+                INSERT INTO devices(id, chain_id, plugin_ref_id) VALUES (9, 8, 7);
+                INSERT INTO track_inputs(track_id, source_track_id, tap, source_device_id, output_index)
+                    VALUES (1, 2, 'plugin_output', 9, 37);
+            """)
+            for change in ("source_device_id=NULL", "output_index=NULL", "source_device_id=99",
+                           "output_index=-1", "output_index=4294967295", "tap='post_fx'"):
+                try:
+                    with staged_routing:
+                        staged_routing.execute("UPDATE track_inputs SET " + change)
+                except sqlite3.IntegrityError:
+                    continue
+                fail(f"reserved plug-in output accepted {change}")
+            staged_routing.execute("DELETE FROM devices WHERE id=9")
+            if staged_routing.execute("SELECT 1 FROM track_inputs").fetchone():
+                fail("removing a plug-in must clear its output routes")
         except (OSError, sqlite3.Error) as exc:
-            fail(f"track routing schema could not be validated: {exc}")
-    if fail.count == before_routing:  # type: ignore[attr-defined]
-        ok("1.31 only adds Audio From and Audio To over 1.30, with non-owning sources, output_ref "
-           "and the audio_io marker at 1031 under id -1031")
+            fail(f"reserved track routing could not be validated: {exc}")
+        finally:
+            staged_routing.close()
+        if fail.count == before_routing:  # type: ignore[attr-defined]
+            ok("1.31 is staged with output_ref, non-owning input sources and the audio_io marker")
 
     print("[9f] reserved record quantize 1.32")
     if spec_minor < 32:

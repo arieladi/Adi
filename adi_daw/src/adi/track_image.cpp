@@ -14,13 +14,10 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <cctype>
-#include <iterator>
 #include <limits>
 #include <map>
-#include <memory>
 #include <optional>
 #include <set>
-#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -445,17 +442,11 @@ std::optional<Identity> referencedRow(const ForeignKey &foreign, const Payload &
     }
     return Identity{foreign.parent, key.dump()};
 }
-// The tracks and devices of the other images of one Browser import, and the
-// new ids they get. An Audio From or MIDI To between two of them follows both.
-struct CopyPeers {
-    std::set<Identity> rows;
-    CopyKeys keys;
-};
 class TrackCopyImage {
   public:
     TrackCopyImage(SQLite::Database &db, const Catalog &catalog, const Payload &capture, std::int64_t retainedDeviceId,
-                   bool foreignProject = false, RowIds *sharedIds = nullptr, const CopyPeers *peers = nullptr)
-        : originalRoot_(signedInteger(capture.at("root"))), foreignProject_(foreignProject), peers_(peers) {
+                   bool foreignProject = false, RowIds *sharedIds = nullptr)
+        : originalRoot_(signedInteger(capture.at("root"))), foreignProject_(foreignProject) {
         for (const auto &entry : capture.at("rows")) {
             if (!entry.at("after").is_null())
                 continue; // The deletion image can contain changes to surviving tracks.
@@ -490,9 +481,6 @@ class TrackCopyImage {
             return table.empty() || owned(table, id) ||
                    (!foreignProject_ && !current(db, catalog.get(table), Payload{{"id", id}}).is_null());
         };
-        const auto reachable = [&](const std::string &table, const Payload &id) {
-            return endpointExists(table, id) || (peers_ && peers_->rows.contains(identityOf(table, id)));
-        };
         for (const auto &[identity, row] : rows_) {
             const auto &values = row.before;
             if (row.table == "tracks" && values.at("kind") == "master")
@@ -508,13 +496,13 @@ class TrackCopyImage {
                     omitted.insert(identity);
             } else if (row.table == "midi_track_outputs") {
                 if (!owned("tracks", values.at("track_id")) ||
-                    !reachable("tracks", values.at("destination_track_id")))
+                    !endpointExists("tracks", values.at("destination_track_id")))
                     omitted.insert(identity);
             } else if (row.table == "track_inputs") {
                 // The input belongs to its receiver. The deletion image also contains tracks listening to us.
                 const auto device = values.find("source_device_id");
-                if (!owned("tracks", values.at("track_id")) || !reachable("tracks", values.at("source_track_id")) ||
-                    (device != values.end() && !device->is_null() && !reachable("devices", *device)))
+                if (!owned("tracks", values.at("track_id")) || !endpointExists("tracks", values.at("source_track_id")) ||
+                    (device != values.end() && !device->is_null() && !endpointExists("devices", *device)))
                     omitted.insert(identity);
             } else if (row.table == "frozen_renders" || row.table == "frozen_groups") {
                 // Cache fingerprints describe the original track identities.
@@ -616,8 +604,6 @@ class TrackCopyImage {
         return image.encode(id);
     }
 
-    const CopyKeys &keys() const { return keys_; }
-
     std::optional<std::int64_t> copiedId(const char *table, std::int64_t before) const {
         const auto found = keys_.find(identityOf(table, before));
         return found != keys_.end() ? std::optional(found->second) : std::nullopt;
@@ -645,16 +631,9 @@ class TrackCopyImage {
             for (const auto *foreign : links->second)
                 for (std::size_t i = 0; i < foreign->from.size(); ++i)
                     if (foreign->from[i] == column)
-                        if (const auto target = referencedRow(*foreign, row.before)) {
+                        if (const auto target = referencedRow(*foreign, row.before))
                             if (const auto found = rows_.find(*target); found != rows_.end())
                                 return remapCell(*target, found->second, foreign->to[i], depth + 1);
-                            if (peers_ && peers_->rows.contains(*target)) {
-                                const auto key = peers_->keys.find(*target);
-                                if (key == peers_->keys.end() || foreign->to[i] != "id")
-                                    throw std::runtime_error("An imported route lost the track it names.");
-                                return key->second;
-                            }
-                        }
         std::optional<Identity> polymorphic;
         if (row.table == "routing" && (column == "src_id" || column == "dst_id"))
             polymorphic = identityOf(endpointTable(row.before.at(column == "src_id" ? "src_kind" : "dst_kind")),
@@ -673,7 +652,6 @@ class TrackCopyImage {
     ForeignByChild links_;
     std::int64_t originalRoot_;
     bool foreignProject_;
-    const CopyPeers *peers_;
 };
 Payload captureCopyRows(SQLite::Database &db, std::int64_t track, std::optional<std::int64_t> clip, bool withoutSlots) {
     const Catalog catalog(db);
@@ -703,68 +681,6 @@ ClipDropTrack cloneLibraryRows(SQLite::Database &db, const Payload &capture, std
         result.clip = *copied;
     }
     return result;
-}
-std::vector<ClipDropTrack> cloneLibraryTracks(SQLite::Database &db, std::span<const Payload> captures,
-                                              std::span<const std::int64_t> indices, std::int64_t retainedDeviceId,
-                                              RowIds &ids) {
-    if (captures.size() != indices.size())
-        throw std::invalid_argument("Each imported track needs its own position.");
-    const Catalog catalog(db);
-    CopyPeers peers;
-    for (const auto &capture : captures)
-        for (const auto &entry : capture.at("rows")) {
-            const auto &table = entry.at("table");
-            if (entry.at("after").is_null() && (table == "tracks" || table == "devices"))
-                peers.rows.insert(identityOf(table.get<std::string>(), entry.at("before").at("id")));
-        }
-    std::vector<std::unique_ptr<TrackCopyImage>> images;
-    for (const auto &capture : captures) {
-        images.push_back(std::make_unique<TrackCopyImage>(db, catalog, capture, retainedDeviceId, true, &ids, &peers));
-        for (const auto &[identity, key] : images.back()->keys())
-            if (identity.first == "tracks" || identity.first == "devices")
-                peers.keys.emplace(identity, key);
-    }
-    std::vector<ClipDropTrack> copies(captures.size());
-    std::map<std::int64_t, std::size_t> copyOfTrack;
-    for (std::size_t i = 0; i < images.size(); ++i) {
-        copies[i].contents = images[i]->clone(db, catalog, 0, indices[i]);
-        copies[i].id = signedInteger(copies[i].contents.at("root"));
-        for (const auto &entry : copies[i].contents.at("rows"))
-            if (entry.at("table") == "tracks")
-                copyOfTrack.emplace(signedInteger(entry.at("before").at("id")), i);
-    }
-    // Each track.create checks that its rows are what the new track holds.
-    // A route that names a track made later belongs to that later image, as
-    // a deletion image holds the routes of the tracks listening to it.
-    bool moved = false;
-    for (std::size_t i = 0; i < copies.size(); ++i) {
-        auto &rows = copies[i].contents.at("rows");
-        auto kept = Payload::array();
-        for (auto &entry : rows) {
-            const auto &table = entry.at("table");
-            const char *column = table == "track_inputs" ? "source_track_id"
-                               : table == "midi_track_outputs" ? "destination_track_id" : nullptr;
-            const auto later = column ? copyOfTrack.find(signedInteger(entry.at("before").at(column)))
-                                      : copyOfTrack.end();
-            if (later != copyOfTrack.end() && later->second > i) {
-                copies[later->second].contents.at("rows").push_back(std::move(entry));
-                moved = true;
-            } else {
-                kept.push_back(std::move(entry));
-            }
-        }
-        rows = std::move(kept);
-    }
-    if (moved)
-        for (auto &copy : copies) {
-            auto &rows = copy.contents.at("rows");
-            std::vector<Payload> sorted(std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
-            std::ranges::sort(sorted, {}, [](const Payload &entry) {
-                return Identity{entry.at("table").get<std::string>(), entry.at("key").dump()};
-            });
-            rows = Payload(std::move(sorted));
-        }
-    return copies;
 }
 std::vector<Payload> takeLibraryDevices(SQLite::Database &db, Payload &rows) {
     // Reuse the copy's keys and ownership links. A nested rack belongs to

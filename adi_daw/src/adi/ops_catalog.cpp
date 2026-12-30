@@ -224,14 +224,6 @@ bool otherMainOutput(SQLite::Database& db, std::int64_t track, std::int64_t rout
     return other.executeStep();
 }
 
-// The track a route leaves from, or 0 for a device's. Removing or switching
-// off its route is what can bring that track's edge back into a loop.
-std::int64_t routeSourceTrack(SQLite::Database& db, std::int64_t route) {
-    SQLite::Statement source(db, "SELECT src_id FROM routing WHERE id=? AND src_kind='track'");
-    source.bind(1, route);
-    return source.executeStep() ? source.getColumn(0).getInt64() : 0;
-}
-
 // SC-567 (ADR-0283 d2): Live turns an empty audio track into a MIDI track, and an empty MIDI one
 // into an audio track, when content of the other kind lands on it. Undo and Redo restore any of the
 // three kinds exactly; a new submission makes only those two changes, and only on a track holding no
@@ -297,22 +289,6 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
             if (!c.replay && !(std::abs(p.at("semitones").get<double>()) <= 48.))
                 throw std::runtime_error("clip pitch must be between -48 and 48 semitones");
         }
-        // Switching a main route or a key on adds its edge again (the plan
-        // skips every switched-off row but a send), and switching a main route
-        // off brings back the track's default edge. Either can close a loop
-        // through an Audio From route (1.31), which the realiser drops. A
-        // route switched on is judged here. One switched off is judged on the
-        // whole commit, since a later op may route the track elsewhere.
-        std::optional<AudioLoopGuard> loops;
-        if constexpr (std::string_view(S.op) == "routing.setEnabled") {
-            if (!c.replay && storesTrackAudioInputs(c.store)) {
-                if (p.at("enabled").get<bool>()) loops.emplace(c.store, true);
-                else {
-                    c.loopRefusal = "This route would create a feedback loop.";
-                    c.loopRefusalTrack = routeSourceTrack(c.db, p.at("id").get<std::int64_t>());
-                }
-            }
-        }
         SQLite::Statement st(c.db, std::string("UPDATE ") + S.table + " SET " + S.col +
                                        " = ? WHERE " + S.idCol + " = ?");
         bindValue(st, 1, p.at(S.key), S.type);
@@ -320,7 +296,6 @@ bool scalarApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(2, rowId);
         const int changed = std::string_view(S.op) == "device.rename" ? renameDevice(c.db, rowId, st) : st.exec();
         if (changed == 0) { err = std::string("no such row in ") + S.table; return false; }
-        if (loops) loops->refuseAdded("This route would create a feedback loop.");
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -1225,8 +1200,6 @@ bool setMidiTrackOutput(OpContext& c, const Payload& p, std::string& error) {
         if (channel < 1 || channel > 16)
             throw std::runtime_error("Choose a MIDI channel from 1 to 16.");
         requireMidiSender(c, source);
-        const auto loopsBefore =
-            c.replay ? std::vector<std::int64_t>{} : engine::planGraph(rows::readModel(c.store)).loopTracks;
         SQLite::Statement write(c.db,
             "INSERT INTO midi_track_outputs(track_id,destination_track_id,channel) VALUES(?,?,?) "
             "ON CONFLICT(track_id) DO UPDATE SET destination_track_id=excluded.destination_track_id,channel=excluded.channel");
@@ -1239,10 +1212,7 @@ bool setMidiTrackOutput(OpContext& c, const Payload& p, std::string& error) {
             for (const auto& route : model.routing)
                 if (route.enabled && route.srcId == source && route.midiOutput)
                     throw std::runtime_error("Disconnect the hardware MIDI output first.");
-            // Audio From routes count too. A loop through one that was already
-            // stored does not block this edit, as with the Audio From op.
-            const auto plan = engine::planGraph(model);
-            if (plan.cycle || engine::addsLoopTrack(loopsBefore, plan))
+            if (engine::planGraph(model).cycle)
                 throw std::runtime_error("This MIDI destination would create a feedback loop.");
         }
         return true;
@@ -1302,16 +1272,6 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
         }
         const bool newTrackMain = !c.replay && p.at("kind") == "main" &&
                                   p.at("srcKind") == "track" && p.at("dstKind") == "track";
-        // A track's main route or send to another track, or a key from a
-        // track, can close a loop through an Audio From route (1.31), which the
-        // realiser then drops. Without one stored, the tree and the plan's own
-        // send rule decide, and the realiser places keys as before.
-        const AudioLoopGuard loops(c.store, !c.replay && p.at("srcKind") == "track" &&
-                                               ((p.at("dstKind") == "track" &&
-                                                 (p.at("kind") == "main" || p.at("kind") == "send")) ||
-                                                p.at("kind") == "sidechain") &&
-                                               storesTrackAudioInputs(c.store));
-        constexpr auto loopError = "This route would create a feedback loop.";
         if (!c.replay && p.at("kind") == "send" && p.at("srcKind") == "track")
             requireNewSendSourceTrack(c.db, detail::signedInteger(p.at("src")));
         if (p.at("kind") == "send" && p.at("srcKind") == "track" && p.at("dstKind") == "track" &&
@@ -1365,7 +1325,6 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
                 if (p.contains("keyTap"))
                     writeRoutingKeyTap(c.db, id, p.at("keyTap"));
             }
-            loops.refuseAdded(loopError);
             return true;
         }
         if (newTrackMain &&
@@ -1400,7 +1359,6 @@ bool routingConnectApply(OpContext& c, const Payload& p, std::string& err) {
         if(p.at("kind")=="sidechain" && p.at("dstKind")=="device")
             writeRoutingKeyTap(c.db,p.at("id").get<std::int64_t>(),p.value("keyTap",Payload{}));
         else if(p.contains("keyTap"))throw std::runtime_error("keyTap needs a device sidechain");
-        loops.refuseAdded(loopError);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -1418,16 +1376,6 @@ bool routingDisconnectApply(OpContext& c, const Payload& p, std::string& err) {
             if (recorded && detail::captureRouting(c.db, std::span{&id, 1}).front() !=
                             recorded->at("routingContents"))
                 throw std::runtime_error("recorded disconnect no longer matches its routing contents");
-            // Removing a track's main route brings back its default edge into
-            // its group or the Main, and removing any route can let a later
-            // send the plan had dropped play again. Either can close a loop
-            // through an Audio From route (1.31), which the realiser drops.
-            // The journal judges the whole commit, since a later op of it may
-            // route the track elsewhere (the window's Audio To does).
-            if (!c.replay && storesTrackAudioInputs(c.store)) {
-                c.loopRefusal = "This route would create a feedback loop.";
-                c.loopRefusalTrack = routeSourceTrack(c.db, id);
-            }
             detail::deleteRouting(c.db, std::span{&id, 1});
             return true;
         }
@@ -2304,10 +2252,6 @@ bool trackSetParentApply(OpContext& c, const Payload& p, std::string& err) {
             }
         }
 
-        // A track moved into a group plays into it, which can close a loop
-        // through an Audio From route (1.31). The window's drag commits this op
-        // too, so both get the same answer.
-        const AudioLoopGuard loops(c.store, !c.replay && storesTrackAudioInputs(c.store));
         const auto lostSends = disconnectedGroupSends(c, moves);
         const auto recorded = recordedRoutingInverse(c, "track.setParent");
         const bool recordedScope = recorded && recorded->contains("routingCaptureVersion");
@@ -2364,7 +2308,6 @@ bool trackSetParentApply(OpContext& c, const Payload& p, std::string& err) {
                 }
             }
         }
-        loops.refuseAdded("This would create a feedback loop.");
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
@@ -3342,17 +3285,6 @@ bool deviceMoveApply(OpContext& c, const Payload& p, std::string& err) {
         st.bind(2, p.at("ord").get<std::int64_t>());
         st.bind(3, id);
         if (st.exec() == 0) { err = "no such device"; return false; }
-        // ADR-0292: an Audio From names a device on the top level of its
-        // source track. The window clears it in the same edit; an agent's
-        // bare move must do the same first.
-        if (!c.replay && c.db.tableExists("track_inputs")) {
-            SQLite::Statement stale(c.db,
-                "SELECT 1 FROM track_inputs i WHERE i.source_device_id=? AND NOT EXISTS (SELECT 1 FROM devices d "
-                "JOIN device_chains ch ON ch.id=d.chain_id WHERE d.id=i.source_device_id AND ch.track_id=i.source_track_id)");
-            stale.bind(1, id);
-            if (stale.executeStep())
-                throw std::runtime_error("An Audio From hears this device. Clear it before moving the device off its track.");
-        }
         source.follow(c.db);
         if (source.track != destination.track) destination.follow(c.db);
         return true;

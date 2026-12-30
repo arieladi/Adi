@@ -4,10 +4,8 @@
 #include "adi/engine/plan.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
-#include "adi/store_rows.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
-#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -68,9 +66,6 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
 
         if (!payload.contains("source") || !payload.contains("tap"))
             throw std::runtime_error("An audio input route needs both a source and a tap");
-        // The window asks the session first. An agent's call reaches only the
-        // op, so the op refuses a loop by the same plan the MIDI To op uses.
-        const AudioLoopGuard loops(context.store, !context.replay);
         const auto source = detail::signedInteger(payload.at("source"));
         const auto tap = payload.at("tap").get<std::string>();
         if (!findTap(tap))
@@ -102,7 +97,6 @@ bool apply(OpContext& context, const Payload& payload, std::string& error) {
         write.bind(2, source);
         write.bind(3, tap);
         write.exec();
-        loops.refuseAdded("This Audio From source would create a feedback loop.");
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();
@@ -147,107 +141,6 @@ const std::array<OpDescriptor, 1> descriptors{{
 
 bool hasTrackAudioInputStorage(const Store& store) {
     return store.db().tableExists("track_inputs");
-}
-
-bool storesTrackAudioInputs(const Store& store) {
-    if (!hasTrackAudioInputStorage(store)) return false;
-    SQLite::Statement any(store.db(), "SELECT 1 FROM track_inputs LIMIT 1");
-    return any.executeStep();
-}
-
-AudioLoopGuard::AudioLoopGuard(const Store& store, bool active) : store_(store), active_(active) {
-    if (active_) before_ = engine::planGraph(rows::readModel(store_)).loopTracks;
-}
-
-void AudioLoopGuard::refuseAdded(const char* error) const {
-    if (active_ && engine::addsLoopTrack(before_, engine::planGraph(rows::readModel(store_))))
-        throw std::runtime_error(error);
-}
-
-namespace {
-std::vector<std::int64_t> added(std::span<const std::int64_t> before, const engine::GraphPlan& after) {
-    std::vector<std::int64_t> tracks;
-    for (const auto track : after.loopTracks)
-        if (std::ranges::find(before, track) == before.end()) tracks.push_back(track);
-    return tracks;
-}
-} // namespace
-
-std::vector<std::int64_t> AudioLoopGuard::addedLoopTracks() const {
-    if (!active_) return {};
-    return added(before_, engine::planGraph(rows::readModel(store_)));
-}
-
-std::vector<std::int64_t> firstAudioLoopTracks(const Store& store) {
-    auto model = rows::readModel(store);
-    const auto after = engine::planGraph(model);
-    if (after.loopTracks.empty()) return {};
-    for (auto& track : model.tracks) track.audioInput.reset();
-    return added(engine::planGraph(model).loopTracks, after);
-}
-
-void refuseFirstAudioLoop(const Store& store, const char* error) {
-    if (!firstAudioLoopTracks(store).empty()) throw std::runtime_error(error);
-}
-
-bool movesAudioEdges(std::string_view op) {
-    return op.starts_with("routing.") || op == "track.create" || op == "track.delete" || op == "track.setParent" ||
-           op == "device.insert" || op == "device.remove" || op == "device.move" || op == "chain.create" ||
-           op == "chain.delete" || op == "chain.setDrum" || op == "chain.setDrumSend";
-}
-
-namespace {
-/// A track's output back to Normal restores its edge into its group or the
-/// Main. Unlike a removed route, that can close a loop with no Audio From in
-/// it (the track's own main route, bypassed until now), so the batch is asked
-/// even in a song with no Audio From.
-bool restoresTrackOutput(const OpRequest& request) {
-    if (request.opType != "routing.setTrackAudioOutputMode") return false;
-    const auto mode = request.payload.find("mode");
-    return mode != request.payload.end() && mode->is_string() && mode->get<std::string>() == "normal";
-}
-} // namespace
-
-CommitLoopCheck::CommitLoopCheck(const Store& store, std::span<const OpRequest> requests,
-                                 std::span<const OpDescriptor* const> descs)
-    : store_(store) {
-    asks_ = hasTrackAudioInputStorage(store_) &&
-            std::ranges::any_of(descs, [](const OpDescriptor* d) { return !d->ephemeral && movesAudioEdges(d->name); });
-    // A song with no Audio From yet is asked at the end, only if the batch
-    // stored one, or switched a track's output back to Normal.
-    if (asks_ && (storesTrackAudioInputs(store_) || std::ranges::any_of(requests, restoresTrackOutput)))
-        loops_.emplace(store_, true);
-}
-
-void CommitLoopCheck::applied(std::string_view opType, OpContext& context) {
-    if (context.loopRefusal)
-        refusals_.push_back({std::string(opType) + ": " + context.loopRefusal, context.loopRefusalTrack});
-    context.loopRefusal = nullptr;
-    context.loopRefusalTrack = 0;
-}
-
-void CommitLoopCheck::refuseAdded() const {
-    if (!asks_) return;
-    const auto tracks = loops_ ? loops_->addedLoopTracks()
-                        : storesTrackAudioInputs(store_) ? firstAudioLoopTracks(store_)
-                                                         : std::vector<std::int64_t>{};
-    if (tracks.empty()) return;
-    // An op's sentence names what it did. Another op may have closed the loop,
-    // so the sentence is kept only when the track it touched is on the loop.
-    for (const auto& refusal : refusals_)
-        if (std::ranges::find(tracks, refusal.track) != tracks.end()) throw std::runtime_error(refusal.sentence);
-    throw std::runtime_error("This edit would create a feedback loop.");
-}
-
-bool audioInputAddsLoop(rows::Model& model, std::span<const std::int64_t> loopsBefore, std::int64_t receiver,
-                        std::int64_t source) {
-    const auto track = std::ranges::find(model.tracks, receiver, &rows::Track::id);
-    if (track == model.tracks.end()) return false;
-    const auto kept = track->audioInput;
-    track->audioInput = rows::TrackAudioInput{source, engine::Tap::PostFx};
-    const bool adds = engine::addsLoopTrack(loopsBefore, engine::planGraph(model));
-    track->audioInput = kept;
-    return adds;
 }
 
 bool supportsTrackAudioInputSource(std::string_view kind) noexcept {

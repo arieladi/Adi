@@ -210,8 +210,6 @@ std::span<const TableCoverage> coverage() {
         {"media_files", Coverage::Projected, "peaks excluded: regenerable, never authoritative"},
         {"routing", Coverage::Projected, ""},
         {"routing_key_taps", Coverage::Projected, "inlined on its key route"},
-        {"track_inputs", Coverage::Excluded, "a track's Audio From has no text syntax yet (schema 1.31, SC-277, SC-331)"},
-        {"track_outputs", Coverage::Excluded, "a track's Audio To mode has no text syntax yet (schema 1.31, SC-628)"},
         {"remarks", Coverage::Projected, "a child of the track or clip it is anchored to; a device's on its track (ADR-0139)"},
 
         // --- excluded by TEXT-PROJECTION 9: Layer 3 is not projected at all,

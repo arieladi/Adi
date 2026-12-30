@@ -45,12 +45,12 @@ class TrackBounce {
 // Wet render placed Warp off on an audio sibling with the source's parent,
 // color and explicit Main destination. copyMixerSettings renders post-FX,
 // pre-fader, including verified frozen wet audio, and copies live mixer and
-// send settings and the Audio To mode. The default renders post-fader without copying those settings.
+// send settings. The default renders post-fader without copying those settings.
 // The source may be muted in the same undo step.
 [[nodiscard]] TrackBounce prepareBounceToNewTrack(Store &, const TrackBounceOptions &,
                                                   engine::DeviceLoader = {}, render::Control = {});
 // Whole-chain in-place replacement: only regular tracks without incoming
-// main/send audio or a plug-in output heard on Monitor In. All their clips must fit the explicit [0,end) range. Effects
+// main/send audio. All their clips must fit the explicit [0,end) range. Effects
 // are parked bypassed by default. replaceDevices removes baked devices and
 // converts the track to audio. Baked input gain resets to zero; fader/pan stay live.
 [[nodiscard]] TrackBounce prepareBounceInPlace(Store &, const InPlaceBounceOptions &,

@@ -555,67 +555,6 @@ void inPlace() {
     check(!incoming.ready() && incoming.error().find("incoming") != std::string::npos,
           "live incoming main audio refuses a double-summed in-place replacement");
 }
-// SC-628: Bounce to New Track plays where the source played. A plug-in
-// output heard on Monitor In would play twice after Bounce in Place.
-void audioRoutingCopies() {
-    const auto request = [](const char *type, Payload payload) {
-        OpRequest q;
-        q.opType = type;
-        q.payload = std::move(payload);
-        return q;
-    };
-    for (const bool extOut : {true, false}) {
-        Project p;
-        auto &store = *p.store;
-        auto &db = store.db();
-        Payload mode{{"id", 21}, {"mode", extOut ? "ext_out" : "sends_only"}};
-        if (extOut) mode["ref"] = "ext:stereo:3";
-        const auto routed = OpJournal(store).commit(request("routing.setTrackAudioOutputMode", mode));
-        check(routed.ok, "SC-628: set the source's Audio To mode");
-        auto options = p.options();
-        options.copyMixerSettings = true;
-        options.job.beginSample = 0;
-        options.job.endSample = 1200;
-        const auto state = digestProject(store).text;
-        auto prepared = clip_edit::prepareBounceToNewTrack(store, options, loader());
-        const auto applied = prepared.ready() ? clip_edit::commitTrackBounce(store, prepared, 7) : CommitResult{};
-        check(applied.ok, applied.error.empty() ? "SC-628: bounce a source with an Audio To mode" : applied.error.c_str());
-        if (!applied.ok) continue;
-        check(db.execAndGet(extOut ? "SELECT count(*) FROM track_outputs WHERE track_id=30 AND mode='ext_out' "
-                                     "AND output_ref='ext:stereo:3'"
-                                   : "SELECT count(*) FROM track_outputs WHERE track_id=30 AND mode='sends_only' "
-                                     "AND output_ref IS NULL").getInt() == 1,
-              extOut ? "SC-628: the bounced track keeps the source's Ext. Out channel"
-                     : "SC-628: the bounced track keeps the source's Sends Only");
-        check(History(store).undo().ok && digestProject(store).text == state &&
-                  db.execAndGet("SELECT count(*) FROM track_outputs").getInt() == 1,
-              "SC-628: one Undo removes the bounced track with its Audio To mode");
-    }
-    Project p;
-    auto &store = *p.store;
-    auto &db = store.db();
-    db.exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'clap','multi','Multi','instrument');"
-            "INSERT INTO device_chains(id,track_id) VALUES(2,22);"
-            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,2,0,2,'Multi')");
-    const auto routed = OpJournal(store).commit(request("routing.setTrackAudioInput",
-        {{"id", 21}, {"source", 22}, {"tap", "plugin_output"}, {"device", 2}, {"output", 37}}));
-    check(routed.ok, "SC-331: route a plug-in output into the bounce source");
-    clip_edit::InPlaceBounceOptions options;
-    options.sourceTrack = 21;
-    options.clipId = 31;
-    options.mediaId = 32;
-    options.job = p.options().job;
-    options.job.beginSample = 0;
-    options.job.endSample = 1024;
-    db.exec("UPDATE tracks SET monitor_mode=1 WHERE id=21");
-    auto heard = clip_edit::prepareBounceInPlace(store, options, loader());
-    check(!heard.ready() && heard.error().find("incoming") != std::string::npos,
-          "SC-331: Bounce in Place refuses a plug-in output heard on Monitor In");
-    db.exec("UPDATE tracks SET monitor_mode=2 WHERE id=21");
-    auto unheard = clip_edit::prepareBounceInPlace(store, options, loader());
-    check(unheard.ready(), unheard.error().empty() ? "SC-331: Monitor Auto on an unarmed track bounces in place"
-                                                   : unheard.error().c_str());
-}
 void inPlaceManualArm() {
     Project p;
     auto &store = *p.store;
@@ -700,7 +639,6 @@ int main() {
         nestedFrozenGroupBounce();
         inPlace();
         inPlaceManualArm();
-        audioRoutingCopies();
         failureRecovery();
     } catch (const std::exception &error) {
         check(false, error.what());

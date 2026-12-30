@@ -8,6 +8,14 @@
 #include <string>
 #include <vector>
 namespace adi::library {
+// A clip's own Warp controls, one per column of `clip_warp_settings` (SC-211).
+// An empty field keeps the mode's measured default, as a NULL does there.
+struct SampleWarpControls {
+    std::optional<std::int64_t> preserve,loopMode,transientEnvelope;
+    std::optional<double> tonesGrain,textureGrain,fluctuation,formants;
+    std::optional<std::int64_t> envelope,seed;
+    friend bool operator==(const SampleWarpControls&,const SampleWarpControls&)=default;
+};
 // Authored per-sample defaults, never rebuildable analysis/cache data. Placement,
 // track/media/clip ids, device automation and project selection are not saved.
 struct SampleSettings {
@@ -25,6 +33,10 @@ struct SampleSettings {
     std::optional<std::int64_t> contentOffsetNs,loopBeginNs,loopEndNs,sourceEndNs;
     std::array<std::optional<std::int64_t>,4> fadeClockNs{},fadeClockTicks{};
     std::optional<std::int64_t> signatureNumerator,signatureDenominator;
+    // Format 1.30. A row of `clip_warp_settings`, and the source tick that reads
+    // 1.1.1 (`clip_beat_origins`). Empty means the clip had no row.
+    std::optional<SampleWarpControls> warpControls;
+    std::optional<std::int64_t> beatOriginTicks;
     friend bool operator==(const SampleSettings&,const SampleSettings&)=default;
 };
 enum class SampleSettingsProblem {None,Missing,Realtime,Invalid,Unsupported,Resource,Database};
@@ -38,6 +50,9 @@ inline constexpr std::size_t kMaxSampleWarpBytes=32*1024*1024;
 // Owner-worker only, no SQL/I/O. Exact JSON types/fields; no lossy number/string
 // coercion. The native AWRP parser validates coverage/order against sourceLength.
 // Unsupported version/fields refuse editing; a library keeps its original JSON.
+// Version 1 has 34 fields. Version 2 adds `clip_warp_settings` and
+// `beat_origin_ticks`; it is written only when one of them is present, so a
+// default without them keeps the version 1 shape.
 [[nodiscard]] SampleSettingsProblem validateSampleSettings(const SampleSettings&,std::string& error);
 [[nodiscard]] nlohmann::json encodeSampleSettings(const SampleSettings&);
 [[nodiscard]] SampleSettingsResult decodeSampleSettings(const nlohmann::json&);

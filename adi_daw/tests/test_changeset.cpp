@@ -696,89 +696,6 @@ void testDiffStaysBounded() {
           "ten thousand lines deleted in one block: exactly those, nothing re-inserted");
 }
 
-// 1.31: the journal asks once more, for the whole commit, whether it put a
-// track on a feedback loop through an Audio From. A route removed or switched
-// off, a track's output back to Normal, a deleted track and a moved device are
-// judged only there. The preview asks the same question, so the review shows
-// the refusal Apply gives, with the same sentence.
-void testPreviewRefusesAudioLoops() {
-    section("1.31: preview refuses the feedback loop Apply refuses, with its sentence");
-    Fixture f("audio_loops");
-    if (!f.store) return;
-    Store& s = *f.store;
-    OpJournal j(s);
-    const auto setUp = [&](const char* type, Payload payload) {
-        const auto r = j.commit(op(type, std::move(payload)));
-        check(r.ok, std::string(type) + ": " + r.error);
-    };
-    const auto mainRoute = [](std::int64_t id, std::int64_t from, std::int64_t to) {
-        return Payload{{"id", id}, {"srcKind", "track"}, {"src", from}, {"dstKind", "track"}, {"dst", to}, {"kind", "main"}};
-    };
-    for (auto [id, kind] : {std::pair<std::int64_t, const char*>{10, "master"}, {11, "group"}, {12, "audio"},
-                            {13, "audio"}, {14, "audio"}, {15, "audio"}, {16, "audio"}, {17, "audio"},
-                            {18, "audio"}})
-        setUp("track.create", {{"id", id}, {"kind", kind}, {"name", kind}});
-    // 12 Audio is in 11 Group, plays to the Main and hears its group.
-    setUp("track.setParent", {{"id", 12}, {"parent", 11}});
-    setUp("routing.connect", mainRoute(90, 12, 10));
-    setUp("routing.setTrackAudioInput", {{"id", 12}, {"source", 11}, {"tap", "post_mixer"}});
-    // 14 Audio is in the group too, plays into 15 Audio and hears the group.
-    setUp("track.setParent", {{"id", 14}, {"parent", 11}});
-    setUp("routing.connect", mainRoute(91, 14, 15));
-    setUp("routing.setTrackAudioInput", {{"id", 14}, {"source", 11}, {"tap", "post_mixer"}});
-    // 16 Audio is in the group too, plays Sends Only and hears the group.
-    setUp("track.setParent", {{"id", 16}, {"parent", 11}});
-    setUp("routing.setTrackAudioOutputMode", {{"id", 16}, {"mode", "sends_only"}});
-    setUp("routing.setTrackAudioInput", {{"id", 16}, {"source", 11}, {"tap", "post_mixer"}});
-    // 18 Audio keys a device on 17 Audio and hears 13 Audio.
-    s.db().exec("INSERT INTO plugin_refs(id,format,uid,name) VALUES(61,'vst3','loop-test','Keyed')");
-    s.db().exec("INSERT INTO device_chains(id,track_id) VALUES(62,17),(63,13)");
-    s.db().exec("INSERT INTO devices(id,chain_id,plugin_ref_id,name) VALUES(64,62,61,'Keyed')");
-    setUp("routing.connect", {{"id", 92}, {"srcKind", "track"}, {"src", 18}, {"dstKind", "device"}, {"dst", 64},
-                              {"kind", "sidechain"}});
-    setUp("routing.setTrackAudioInput", {{"id", 18}, {"source", 13}, {"tap", "post_fx"}});
-
-    const auto refused = [&](const std::vector<OpRequest>& ops, const std::string& sentence, const std::string& what) {
-        Changeset cs = begin(s, what, "adi-agent/test", kT0);
-        cs.ops = ops;
-        const auto digest = digestProject(s).text;
-        const auto opsBefore = count(s, "SELECT COUNT(*) FROM ops");
-        const auto p = preview(s, cs);
-        check(!p.ok && p.refusal == Refusal::Invalid && p.error == sentence && p.changes.empty(),
-              what + ": the preview refuses it: " + p.error);
-        const auto r = apply(s, cs);
-        check(!r.ok && r.refusal == Refusal::Invalid && r.error == sentence,
-              what + ": and Apply gives the same sentence: " + r.error);
-        check(digestProject(s).text == digest && count(s, "SELECT COUNT(*) FROM ops") == opsBefore,
-              what + ": nothing changed");
-    };
-    const std::string routeLoop = "This route would create a feedback loop.";
-    refused({op("routing.disconnect", {{"id", 90}})}, "routing.disconnect: " + routeLoop,
-            "removing 12 Audio's route sends it back into the group it hears");
-    refused({op("routing.setEnabled", {{"id", 90}, {"enabled", false}})}, "routing.setEnabled: " + routeLoop,
-            "and so does switching it off");
-    refused({op("routing.setTrackAudioOutputMode", {{"id", 16}, {"mode", "normal"}})},
-            "routing.setTrackAudioOutputMode: This output would create a routing loop.",
-            "16 Audio back to Normal plays into the group it hears");
-    refused({op("track.delete", {{"id", 15}})}, "This edit would create a feedback loop.",
-            "deleting 15 Audio sends 14 Audio back into the group it hears");
-    refused({op("device.move", {{"id", 64}, {"chain", 63}, {"ord", 0}})}, "This edit would create a feedback loop.",
-            "the keyed device cannot move onto 13 Audio, which 18 Audio hears");
-
-    // The window's order: the route removed, then the new one connected.
-    Changeset legal = begin(s, "12 Audio to 13 Audio", "adi-agent/test", kT0);
-    legal.ops = {op("routing.disconnect", {{"id", 90}}), op("routing.connect", mainRoute(93, 12, 13))};
-    const auto p = preview(s, legal);
-    check(p.ok && p.refusal == Refusal::None && p.changes.size() == 2, "a legal move previews clean: " + p.error);
-    check(apply(s, legal).ok && textproj::projectStore(s).text == p.textAfter, "and applies as previewed");
-    Changeset back = begin(s, "16 Audio to 13 Audio", "adi-agent/test", kT0);
-    back.ops = {op("routing.setTrackAudioOutputMode", {{"id", 16}, {"mode", "normal"}}),
-                op("routing.connect", mainRoute(94, 16, 13))};
-    const auto q = preview(s, back);
-    check(q.ok && q.changes.size() == 2, "back to Normal and on to 13 Audio previews clean: " + q.error);
-    check(apply(s, back).ok && textproj::projectStore(s).text == q.textAfter, "and applies as previewed");
-}
-
 int runAll() {
     std::printf("adi_changeset_tests -- ADR-0145 d9, AI-AGENT 6, ADR-0148\n\n");
     testGuardrails();
@@ -789,7 +706,6 @@ int runAll() {
     testStale();
     testRequestRowIsInTheTransaction();
     testMediaUnlinkLeavesTheFile();
-    testPreviewRefusesAudioLoops();
     testUnifiedDiff();
     testDiffStaysBounded();
     testJson();
