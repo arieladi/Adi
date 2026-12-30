@@ -200,9 +200,9 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             } else {
                 struct Decoded {
                     std::filesystem::path file;bool pinned=false;
-                    explicit Decoded(const std::filesystem::path& input):file(audio::playableFile(input)),pinned(file!=input){}
+                    Decoded(const std::filesystem::path& input,std::stop_token stop):file(audio::playableFile(input,stop)),pinned(file!=input){}
                     ~Decoded(){if(pinned)try{audio::defaultDecodeCache().release(file);}catch(...){}}
-                } decoded(source);
+                } decoded(source,options.stop);
                 audio::WavReader reader(decoded.file);
                 if(reader.frames()!=static_cast<std::uint64_t>(info.frames) || reader.sampleRate()!=static_cast<std::uint32_t>(info.sampleRate) || reader.channels()!=static_cast<std::uint16_t>(info.channels))
                     throw std::runtime_error("source dimensions changed during import");

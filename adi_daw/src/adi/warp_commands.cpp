@@ -29,7 +29,7 @@ struct Read {
 };
 struct Decoded {
     std::filesystem::path file;bool pinned=false;
-    explicit Decoded(const std::filesystem::path& input):file(audio::playableFile(input)),pinned(file!=input){}
+    Decoded(const std::filesystem::path& input,std::stop_token stop):file(audio::playableFile(input,stop)),pinned(file!=input){}
     ~Decoded(){if(pinned)try{audio::defaultDecodeCache().release(file);}catch(...){}}
 };
 void cancelled(std::stop_token stop){if(stop.stop_requested())throw std::runtime_error("Warp edit cancelled");}
@@ -147,7 +147,7 @@ PreparedEdit prepareWarpChange(Store& store,std::int64_t clipId,const WarpOption
             const auto hash=media::blake3File(file,options.stop);cancelled(options.stop);
             if(!hash)throw std::runtime_error("cannot verify Warp source");
             expectedHash=hash.hex;
-            decoded.emplace(file);
+            decoded.emplace(file,options.stop);
             reader.emplace(decoded->file);
             if(reader->frames()>0x7fffffff || start<0 || storedLength<0 || static_cast<std::uint64_t>(start)>=reader->frames())
                 throw std::runtime_error("Warp source window is outside supported bounds");

@@ -189,8 +189,8 @@ private:
 /// until the application applies its settings with setLimits.
 [[nodiscard]] DecodeCache& defaultDecodeCache();
 
-/// defaultDecodeCache().playable(source), except that a WAV the reader plays
+/// defaultDecodeCache().playable(source, stop), except that a WAV the reader plays
 /// is returned without constructing the cache: the clip worker's one call.
-[[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source);
+[[nodiscard]] std::filesystem::path playableFile(const std::filesystem::path& source, std::stop_token = {});
 
 }  // namespace adi::audio

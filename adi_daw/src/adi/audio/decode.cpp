@@ -905,7 +905,8 @@ DecodeCache& defaultDecodeCache() {
     return cache;
 }
 
-fs::path playableFile(const fs::path& source) {
+fs::path playableFile(const fs::path& source, std::stop_token stop) {
+    cancelled(stop);
     // A WAV the reader plays never touches the cache, so a session of plain
     // WAVs creates no cache folder at all.
     if (!onAudioThread && sniff(source) == SourceFormat::Riff) {
@@ -916,7 +917,7 @@ fs::path playableFile(const fs::path& source) {
             // refused: the cache decodes it
         }
     }
-    return defaultDecodeCache().playable(source);
+    return defaultDecodeCache().playable(source, stop);
 }
 
 }  // namespace adi::audio

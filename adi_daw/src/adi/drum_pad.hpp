@@ -24,5 +24,6 @@ inline constexpr char kPadLayersUid[] = "org.adidaw.rack.instrument";
 
 [[nodiscard]] PreparedSampleAssignment prepareDrumSamples(Store&, std::int64_t track, std::int64_t rack,
     int firstKey, std::span<const std::filesystem::path> files, double rate, std::int64_t utc,
-    audio::DecodeCache* = nullptr, std::int64_t retainedDeviceId = 0, bool layer = false);
+    audio::DecodeCache* = nullptr, std::int64_t retainedDeviceId = 0, bool layer = false,
+    std::stop_token = {});
 }
