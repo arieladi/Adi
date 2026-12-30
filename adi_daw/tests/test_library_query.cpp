@@ -199,7 +199,22 @@ void currentProjectAudio() {
     copyOpts.copyIn = true;
     auto copied = clip_edit::prepareImportAudio(*store, copyOpts, 48000);
     check(copied.edit.ok && clip_edit::commitMaterial(*store, copied).ok,
-          "SC-134: commit a Copy-In audio file whose extension sanitizes to .bin");
+          "SC-134: commit a Copy-In audio file with a custom extension");
+    const auto current = project.update(*store);
+    const auto &files = current->listing().files;
+    const auto owned = std::ranges::find_if(files, [](const LibraryFile &entry) {
+        return entry.isSample() && entry.name == "Loop.custom-ext" && entry.path.extension() == ".wav";
+    });
+    check(owned != files.end() && files.size() == 4,
+          "SC-890: a new copy uses the detected format and retains the source display name");
+    if (owned == files.end())
+        return;
+
+    // Before PD-17 the same WAV could have been stored under a sanitized
+    // suffix. Recreate that catalog and file, preserving the original bytes.
+    fs::copy_file(owned->path, legacy / "import-105-legacy.bin");
+    store->db().exec("UPDATE media_files SET rel_path='audio/import-105-legacy.bin' WHERE id=105");
+    project.invalidate();
     check(store->db().execAndGet("SELECT count(*) FROM media_files WHERE id=105 AND format='wav' AND rel_path LIKE '%.bin'").getInt()==1,
           "the catalog identifies copied WAV audio independently of its sanitized suffix");
     const auto nonAudio = legacy / "notes.bin";

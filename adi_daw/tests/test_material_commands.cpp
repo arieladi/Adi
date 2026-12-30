@@ -3,7 +3,6 @@
 #include "older_minor_fixture.hpp"
 #include "temp_directory.hpp"
 #include "decode_test_cache.hpp"
-#include "adi/media/blake3.hpp"
 #include "adi/check.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/audio/warp_map.hpp"
@@ -664,8 +663,16 @@ void imports() {
               "Copy-In import accepts valid audio files with non-ASCII extensions without path::string() failure");
         if (copied.edit.ok) {
             const auto rel = nonAscii.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString();
-            check(rel.ends_with(".bin") && History(*nonAscii.store).undo().ok,
-                  "Copy-In import sanitizes non-ASCII extensions to .bin and undoes cleanly");
+            const auto digest = media::blake3File(exotic);
+            const auto local = media::projectFolder(*nonAscii.store) / media::pathFromUtf8(rel);
+            const auto expected = std::filesystem::path("audio") / ("import-" + digest.hex + ".wav");
+            check(digest && media::pathFromUtf8(rel) == expected && media::blake3File(local).hex == digest.hex,
+                  "SC-889: Copy-In uses the detected WAV format and verified bytes for a non-ASCII extension");
+            check(History(*nonAscii.store).undo().ok &&
+                      nonAscii.store->db().execAndGet("SELECT count(*) FROM media_files WHERE id=8").getInt() == 0 &&
+                      std::filesystem::exists(local) && History(*nonAscii.store).redo().ok &&
+                      nonAscii.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString() == rel,
+                  "SC-889: Undo removes the media row and Redo reuses the verified copy");
         }
     }
 }
