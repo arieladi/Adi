@@ -421,6 +421,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
                                                                           : textproj::kWhole / 16;
                 result.length = std::max<std::int64_t>(0, from + steps * unit);
             }
+            result.songEnd = songEndFor(result.start, result.length);
             setRangeFields(result);
             changed();
             showRangeChoice();
@@ -429,7 +430,10 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
             if (position && lengthOk_) {
                 const auto at = parsePosition(start.getText().toStdString());
                 if (const auto tick = at ? tickOf(*at, meters_) : std::nullopt) {
-                    exactLength_ = choices_.lengthTicks;
+                    if (exactLength_ != choices_.lengthTicks) {
+                        exactLength_ = choices_.lengthTicks;
+                        exactSongEnd_ = songEndFor(exactStart_, exactLength_);
+                    }
                     shownLength_ = exportLengthText(*tick, exactLength_, meters_);
                     length.setText(shownLength_, false);
                 }
@@ -751,6 +755,12 @@ std::optional<ExportRange> ExportPage::rangeOf(int which) const {
     const auto &r = which == 0 ? around_.loop : which == 1 ? around_.selection : around_.song;
     return r && r->length > 0 ? r : std::nullopt;
 }
+SongEnd ExportPage::songEndFor(std::int64_t from, std::int64_t span) const {
+    for (int which = 0; which < 3; ++which)
+        if (const auto r = rangeOf(which); r && r->start == from && r->length == span)
+            return which == 2 ? r->songEnd : SongEnd{};
+    return {};
+}
 void ExportPage::fillRange(int which) {
     if (const auto chosen = rangeOf(which))
         setRangeFields(*chosen);
@@ -763,6 +773,7 @@ void ExportPage::setRangeFields(ExportRange value) {
     shownLength_ = length.getText();
     exactStart_ = value.start;
     exactLength_ = value.length;
+    exactSongEnd_ = value.songEnd;
     choices_.songEnd = value.songEnd;
 }
 void ExportPage::showRangeChoice() {
@@ -828,8 +839,10 @@ void ExportPage::read() {
         choices_.lengthTicks = exactLength_;
         lengthOk_ = true;
     }
-    if (start.getText() != shownStart_ || length.getText() != shownLength_)
-        choices_.songEnd = {};
+    choices_.songEnd = start.getText() == shownStart_ && length.getText() == shownLength_
+                           ? exactSongEnd_
+                           : startOk_ && lengthOk_ ? songEndFor(choices_.startTicks, choices_.lengthTicks)
+                                                   : SongEnd{};
     choices_.includeTail = includeTail.getToggleState();
     choices_.renderAsLoop = renderAsLoop.getToggleState();
     if (const int type = fileType.choice(); type == 3) {

@@ -47068,6 +47068,7 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         // A range chosen on the Range stays exact past the sixteenths its fields show; typing drops it.
         ExportSurroundings odd = around;
         odd.song = ExportRange{0, 11 * textproj::kWhole + 7};
+        odd.song->songEnd.ns = 22000000001LL;
         ExportPage exact(c, {{0, "Main"}}, root.reader().meters(), odd);
         exact.range.setChoice(2, juce::sendNotificationSync);
         check(exact.choices().lengthTicks == 11 * textproj::kWhole + 7 && exact.length.getText() == "11.0.0" &&
@@ -47077,6 +47078,31 @@ void exportPage(AppCommands &commands, const std::filesystem::path &dir) {
         exact.length.onTextChange();
         check(exact.choices().lengthTicks == 11 * textproj::kWhole + textproj::kWhole / 16 && exact.range.choice() == -1,
               "a length typed is the length typed");
+        check(exact.choices().songEnd.ns == 0, "a typed custom range drops the linear end");
+        exact.length.setText("11.0.0", false);
+        exact.length.onTextChange();
+        check(exact.range.choice() == 2 && exact.choices().songEnd == odd.song->songEnd,
+              "SC-718: typing back to Whole song restores its exact audio end");
+        exact.length.adjust(odd.song->length, 2, 1);
+        check(exact.range.choice() == -1 && exact.choices().songEnd.ns == 0, "a stepped custom range drops the linear end");
+        exact.length.adjust(exact.choices().lengthTicks, 2, -1);
+        check(exact.range.choice() == 2 && exact.choices().songEnd == odd.song->songEnd,
+              "SC-718: stepping back to Whole song restores its exact audio end");
+        const auto typeStart = [&](const char *value) {
+            exact.start.setText(value, false);
+            exact.start.onTextChange();
+        };
+        typeStart("1.2.1");
+        check(exact.choices().songEnd.ns == 0, "editing Start drops the linear end");
+        typeStart("1.1.1");
+        check(exact.range.choice() == 2 && exact.choices().songEnd == odd.song->songEnd,
+              "SC-718: returning Start restores the exact audio end");
+        exact.length.setText("10.0.0", false);
+        exact.length.onTextChange();
+        typeStart("1.2.1");
+        typeStart("1.1.1");
+        check(exact.range.choice() == -1 && exact.choices().songEnd.ns == 0,
+              "SC-718: restoring Start alone must not extend a shortened export to the song end");
         // The one-of answers the keyboard and the mouse, never on a choice the song lacks.
         exact.range.setChoice(1, juce::sendNotificationSync);
         check(exact.range.keyPressed(juce::KeyPress(juce::KeyPress::leftKey)) && exact.range.choice() == 1,
