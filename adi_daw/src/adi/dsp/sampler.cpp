@@ -280,7 +280,8 @@ void Sampler::playLayer(const engine::NodeIo &io, OneShot &engine, const Zone &z
         // onsets together so none of those onsets can get stuck.
         if (!events.push(e)) {
             if (e.type == engine::EventType::NoteOff ||
-                (e.type == engine::EventType::Controller && e.paramId == 64 && e.value < .5)) {
+                (e.type == engine::EventType::Controller &&
+                 ((e.paramId == 64 && e.value < .5) || e.paramId == 120 || e.paramId == 123))) {
                 engine.resetVoices();
                 return;
             }

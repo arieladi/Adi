@@ -461,6 +461,8 @@ void OneShot::rememberMidiControl(MidiChannels &channels, const engine::Event &e
     if (e.type == engine::EventType::Controller) {
         if (e.paramId == 64)
             channel.sustain = e.value >= .5;
+        else if (e.paramId == 120 || e.paramId == 123)
+            channel.sustain = false;
         else if (e.paramId == 1)
             channel.modulation = std::clamp(e.value, 0., 1.);
         else if (e.paramId == controllers::kPitchBend)
@@ -492,8 +494,10 @@ void OneShot::event(const engine::Event &e, const Sample *s,
     else if (e.type == engine::EventType::NoteOff) {
         for (auto &v : voices_)
             if (v.active && v.held && (e.noteId ? v.id == e.noteId : v.channel == e.channel && v.key == e.dim)) {
-                if (p[Mode] != 0 && p[Gate] == 0)
+                if (p[Mode] != 0 && p[Gate] == 0) {
+                    v.held = false;
                     continue;
+                }
                 if (midiChannels_[v.channel].sustain)
                     v.sustained = true;
                 else
@@ -507,10 +511,21 @@ void OneShot::event(const engine::Event &e, const Sample *s,
                 v.tuning = std::clamp(e.value, -96., 96.);
     } else {
         rememberMidiControl(midiChannels_, e);
-        if (e.type == engine::EventType::Controller && e.paramId == 64 && std::isfinite(e.value) && e.value < .5)
-            for (auto &v : voices_)
-                if (v.active && v.sustained && v.channel == e.channel)
-                    releaseVoice(v, p);
+        if (e.type == engine::EventType::Controller && std::isfinite(e.value)) {
+            if (e.paramId == 64 && e.value < .5) {
+                for (auto &v : voices_)
+                    if (v.active && v.sustained && v.channel == e.channel)
+                        releaseVoice(v, p);
+            } else if (e.paramId == 123) {
+                for (auto &v : voices_)
+                    if (v.active && v.channel == e.channel)
+                        releaseVoice(v, p);
+            } else if (e.paramId == 120) {
+                for (auto &v : voices_)
+                    if (v.active && v.channel == e.channel)
+                        v.active = false;
+            }
+        }
     }
 }
 void OneShot::process(const engine::NodeIo &io) noexcept {
