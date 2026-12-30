@@ -169,11 +169,17 @@ void modeSwitches() {
 }
 
 void lookahead() {
-    for (const double rate : {44100.0, 48000.0, 96000.0}) {
+    for (const double rate : {44100.0, 48000.0, 96000.0, 384000.0, 705600.0, 768000.0}) {
         C c;
         c.set(C::Lookahead, 2);
         c.prepare(rate);
-        check(c.latency() == static_cast<int>(std::lround(rate / 100)),
+        const int delay = static_cast<int>(std::lround(rate / 100));
+        std::vector<float> impulse(static_cast<std::size_t>(delay) + 1, 0.f);
+        impulse.front() = 0.05f;
+        const auto delayed = run(c, impulse);
+        check(delayed.back() == 0.05f && std::count(delayed.begin(), delayed.end(), 0.f) == delay,
+              "10 ms delays the impulse exactly at " + std::to_string(static_cast<int>(rate)));
+        check(c.latency() == delay,
               "10 ms of lookahead is " + std::to_string(c.latency()) + " samples at " + std::to_string(static_cast<int>(rate)));
     }
     C c;

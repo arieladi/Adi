@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "adi/dsp/overdrive.hpp"
+#include "high_rate_tone.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -231,6 +232,18 @@ int main() {
     liveControls();
     oversampling();
     measurements();
+    {
+        C od;
+        od.set(C::Frequency, 1000);
+        od.set(C::Bandwidth, 0.5);
+        od.set(C::Drive, 0);
+        od.set(C::Dynamics, 0);
+        od.prepare(768000);
+        const double at1k = adi::test::tailRms(render(od, adi::test::tone768(1000, 0.3)));
+        od.prepare(768000);
+        const double at2k = adi::test::tailRms(render(od, adi::test::tone768(2000, 0.3)));
+        check(at1k > at2k * 2.0, "Overdrive bandpass at 768 kHz peaks at 1 kHz instead of 2 kHz");
+    }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
