@@ -3625,3 +3625,20 @@ CLAIMED SC-924, checker, 2026-12-31 · reachable export and progress windows, pl
 CLAIMED SC-925, checker, 2026-12-31 · Settings ownership and fit, plan 65 lines.
 CLAIMED SC-926, checker, 2026-12-31 · hidden Info Text drafts, plan 90 lines.
 CLAIMED SC-927, checker, 2026-12-31 · second-launch activation and modal windows, plan 95 lines.
+
+## Built-in instruments and effects · core-3 · 31 December 2026
+
+- SC-1000 Delay timing, Echo measurements, echoReadouts, planned +145, final +136/-56.
+- SC-1001 instrumentSustainWithAutomation, planned +65, final +73/-1.
+- SC-1002 disarmFlushesThroughMidiEffect, planned +100, final +106/-2.
+- SC-1003 migratedBuiltinPresets, planned +140, final +168/-0.
+- SC-1004 rackInput, planned +40, final +45/-2.
+- SC-1005 OneShot and Sampler midiControllers, planned +60, final +86/-6.
+- SC-1006 extremeRates, planned +95, final +106/-3.
+- SC-1007 instrumentMpeMasterControls and liveHistoryConsumption, planned +650, final +637/-37.
+- SC-1008 shifterMidiBypassReset, planned +90, final +86/-3.
+- SC-1009 noteLength, planned +25, final +16/-1.
+- SC-1010 arpClock, planned +25, final +19/-1.
+- SC-1011 lookahead, Auto Filter, EQ Eight, Overdrive, Resonators, Vocoder and builtinPanelWithoutConfigure, planned +165, final +183/-17.
+
+For win: codex/instruments-day at add6b5763 is ready for the Windows gate. All 12 supplied rows covered. Linux full debug warnings as errors, 395 passed of 397, optional loudness comparison skipped, library worker priority failed as on main 8492db653. Isolated background 3/3 failed, normal 2/2 passed. Second compiler syntax and warning checks passed in 37 files. Windows needs the complete GUI set, especially adi_ui_shell_tests for echoReadouts (Time R, Sync R, SyncMode R and Offset R) and builtinPanelWithoutConfigure (Auto Filter and EQ Eight at 768 kHz, including EQ high quality).
