@@ -3145,6 +3145,14 @@ CLAIMED J13-6, core-3, 2026-12-30 · Group bounce through mute and outside Solo,
 CLAIMED J13-7, core-3, 2026-12-30 · Preserve dry Pre FX routing on Bounce in Place, plan 82 lines.
 CLAIMED J13-8, core-3, 2026-12-30 · Retain the final sample in linear clip bounces and Whole Song, plan 112 lines.
 
+J13-6 a27ee09f0 groupMutedOrExternalSoloBounce, plan 63, final +66/-1. The group bounce keeps its internal mix while ignoring the parent mute and outside Solo.
+J13-7 294ed83ba inPlaceRefusesPreFxTap, plan 82, final +86/-5. Stop Bounce in Place before baking processing into a dry send or key.
+J13-8 e0a098670 linearClipRoundedEndBounce, plan 112, final +109/-3. Keep all 48,019 samples of a linear clip in a frozen or live bounce and Whole Song.
+All nine failures reproduced twice. Linux warnings as errors on b7f72dcc8, all 174 track-bounce checks passed. Full core in 3,170.29 s with 395 passed, one external loudness comparison skipped and only adi_library_tests failing its worker priority assertion (0.48 s). Three isolated retries failed identically (0.29, 0.28 and 0.27 s). Unmodified b7f72dcc8 had the same failure 4/4.
+Windows gate pending for ui_shell.cpp. Exercise Ctrl+B with group mute or outside Solo and a picked linear clip before and after Freeze, Pre FX sends and keys in place, and Whole Song on both export pages.
+
+For win: codex/bounce-coverage at e0a098670 is ready
+
 ## Joined keyboard review · repairs · 2026-12-30
 
 J98 on #1020 includes the remaining audio, analysis, marker and focus changes. Shared guards and checks count once under SC-681. Counts below are added source/test lines. The follow-up budget was about 100/210 beyond the original plans. Combined diff +94/−27 source and +376/−5 tests. No design or format change.
