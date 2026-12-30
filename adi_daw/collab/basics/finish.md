@@ -3460,3 +3460,7 @@ CLAIMED SC-888, core-2, 30 December 2026. Track header and mixer drops. Plan 69 
 CLAIMED SC-889, core-2, 30 December 2026. Copy-In extension handling. Plan 2 source and 16 test lines.
 CLAIMED SC-890, core-2, 30 December 2026. Current Project audio names. Plan 15 source and 33 test lines.
 CLAIMED SC-891, core-2, 30 December 2026. MIDI chooser extensions. Plan 3 source and 6 test lines.
+
+## Very large songs · core-3 · 2026-12-30
+
+CLAIMED K05, core-3, 2026-12-30 · Seeded song maker and document timings with SQL work counts. Plan 380 lines.
