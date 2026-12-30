@@ -3287,3 +3287,7 @@ CLAIMED K04a Undo, core-2, 30 December 2026. J11 findings 1, 2, 6 and 8. Plan 16
 ## Open plug-in windows and Undo · checker · 30 December 2026
 
 CLAIMED J11 findings 3 and 5, checker, 2026-12-30 · codex/plugin-window-undo. Test pluginWindowStateUndo, trackClipboard and pluginWindows for pending patch edits before Redo, history and snapshot restores, Ungroup, and a displaced editor after same-ID replacement. Plan about 175 test and 40 source lines. No change to saved data.
+
+## MIDI clips and Note Editor · Codex Pro inspector · 2026-12-30
+
+CLAIMED SC-840 through SC-849 and SC-232 Session chase follow-up, inspector, 2026-12-30 · codex/note-editor-day on codex/clip-window-2 plus main. Controller tempo, looped cuts, multi-clip selection and tools, envelope time edits, quantize overlaps, negative ruler, folded pitches, Session chase and controller prefix paint. Plan eleven separate commits, about 1,500 source and 950 test lines in all, no song format change.
