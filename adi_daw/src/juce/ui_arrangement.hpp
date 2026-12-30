@@ -78,6 +78,7 @@ class ScrubArea final : public juce::Component, public juce::SettableTooltipClie
     // first grid line; let go, it moves there, one step (manual 6.5).
     void mouseDrag(const juce::MouseEvent &) override;
     void mouseUp(const juce::MouseEvent &) override;
+    bool cancelDrag();
     // While a marker is dragged: where it would land; else -1.
     std::int64_t movingTo() const noexcept { return dragged_ >= 0 ? movingTo_ : -1; }
     // Live's loop brace (manual 6.6) along the band's top, over the loop region, dark while the loop

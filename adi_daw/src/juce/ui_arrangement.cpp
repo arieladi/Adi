@@ -654,6 +654,17 @@ void ScrubArea::mouseDown(const juce::MouseEvent &e) {
     // View's launch settings (ADR-0203 d10), so nothing is quantized yet.
     view.root.playFrom(view.geometry.tick(e.position.x));
 }
+bool ScrubArea::cancelDrag() {
+    if (brace_ == BracePart::None && locatorDragged_ == 0 && dragged_ < 0)
+        return false;
+    brace_ = BracePart::None;
+    locatorDragged_ = 0;
+    locatorTo_ = -1;
+    locatorMoved_ = false;
+    dragged_ = movingTo_ = -1;
+    repaint();
+    return true;
+}
 void ScrubArea::mouseDrag(const juce::MouseEvent &e) {
     lastDragX_ = e.position.x;
     updateDrag(e, true);
@@ -12417,6 +12428,8 @@ bool ArrangementCanvas::keyPressed(const juce::KeyPress &pressed) {
         repaint();
         return true;
     }
+    if (k == juce::KeyPress::escapeKey && view.scrub.cancelDrag())
+        return true;
     if (k == juce::KeyPress::escapeKey && view.headers.focusSelected()) {
         chosenPoint_.reset();
         selectedFade_.reset();
