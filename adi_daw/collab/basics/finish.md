@@ -3380,3 +3380,7 @@ CLAIMED J144-5, core-3, 2026-12-30 · EQ, XY, device panel teardown and remainin
 ## Session groove playback · core-1 · 30 December 2026
 
 CLAIMED K03g, SC-547 and DF-W83, core-1, 30 December 2026. Plan ~1,400 lines including launch, render and timing tests on codex/groove-amount-2.
+
+## Session recovery follow-up · core-2 · 30 December 2026
+
+CLAIMED K03h, core-2, 30 December 2026. J171, first touches across a history jump and queued Undo, outside changes under mix automation, and a replacement during clone. Plan 90 source and 155 test lines on codex/session-rescue-2 from 369826c44.
