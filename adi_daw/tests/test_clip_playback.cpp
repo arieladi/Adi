@@ -27,6 +27,7 @@
 #include "adi/store_rows.hpp"
 #include "adi/ops.hpp"
 #include "adi/ui/audio_drop.hpp"
+#include "adi/ui/clip_edits.hpp"
 #include "adi/ui/tempo_edits.hpp"
 #include "adi/ui/loop_edits.hpp"
 #include "adi/transport_settings.hpp"
@@ -295,6 +296,37 @@ void placement() {
     f.store->db().exec("UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=576576,length_ticks=1153152; DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(576576,60,0)");
     f.load(4096);f.session.transport().locate(2300);const auto out=f.render(4096);
     check(out[99]==0 && out[100]==f.media[0] && out[101]==f.media[2],"tick placement integrates tempo map");
+}
+void dropAudioPastSessionSlotClip() {
+    Fixture f(48000, 2, 1000);
+    f.store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+                       "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Notes',2);"
+                       "INSERT INTO scenes(id,ord,name) VALUES(1,0,'Scene 1');"
+                       "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(1,1,'audio',0,576576);"
+                       "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(1,1,0,1000);"
+                       "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,1,1)");
+    const auto snapshot = SnapshotBuilder::fromStore(*f.store);
+    // Both commands start from the same song, with no Arrangement clip
+    // yet to reveal the highest ID in the Session grid.
+    const auto midi = ui::insertMidiClips(*snapshot, {2}, 0, textproj::kPPQ);
+    check(midi.refusal.empty() && midi.clip > 1 && !midi.ops.empty(),
+          "SC-880: Insert Empty MIDI Clip reserves the Session clip ID");
+    const auto drop = ui::dropAudio(*snapshot, 1, 0, "Dropped", ui::AudioImport{1, 48000, 1000, {}, 0});
+    const auto committed = OpJournal(*f.store).commit(drop.ops);
+    check(drop.refusal.empty() && drop.clip > 1 && committed.ok &&
+              f.store->db().execAndGet("SELECT count(*) FROM clips").getInt() == 2,
+          "SC-880: dropping audio on the Arrangement allocates a clip ID past existing Session slot clips");
+    check(f.store->db().execAndGet("SELECT clip_id FROM clip_slots WHERE track_id=1 AND scene_id=1").getInt64() == 1,
+          "SC-880: dropping on the Arrangement preserves the original slot");
+    f.store->db().exec("INSERT INTO scenes(id,ord,name) VALUES(2,1,'Scene 2');"
+                       "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks)"
+                       " VALUES(9223372036854775807,2,'midi',0,576576);"
+                       "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(2,2,9223372036854775807)");
+    const auto full = SnapshotBuilder::fromStore(*f.store);
+    const auto noMidi = ui::insertMidiClips(*full, {2}, 0, textproj::kPPQ);
+    const auto noDrop = ui::dropAudio(*full, 1, 0, "Dropped", ui::AudioImport{1, 48000, 1000, {}, 0});
+    check(!noMidi.refusal.empty() && noMidi.ops.empty() && !noDrop.refusal.empty() && noDrop.ops.empty(),
+          "SC-880: both commands refuse an exhausted clip ID range without writing a partial batch");
 }
 void unwarpedTempoChanges() {
     constexpr auto start = textproj::kPPQ;
@@ -2790,7 +2822,7 @@ int main(int argc,char** argv) {
     const std::string only=argc>1?argv[1]:"all";
     test::TempDirectory home{"clip_playback","home"};setHome(home.path());
     try {
-        if(only=="all" || only=="placement")placement();
+        if(only=="all" || only=="placement"){placement();dropAudioPastSessionSlotClip();}
         if(only=="all" || only=="loop-edit-warp")loopEditKeepsWarpReader();
         if(only=="all" || only=="unwarped-tempo")unwarpedTempoChanges();
         if(only=="all" || only=="reverse"){reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
