@@ -18,6 +18,43 @@ using namespace adi;
 namespace {
 int checks=0,failures=0;
 void check(bool ok,const char* label){++checks;if(!ok){++failures;std::printf("FAIL %s\n",label);}}
+void listeningSwitchHistory() {
+    test::TempDirectory temp("mix_document","audition");
+    const auto path=temp.path()/"mix.adi";
+    std::string error;
+    auto doc=ui::ProjectDocument::open(path,true,device::withBuiltinDevices(),error);
+    if(!doc || !doc->addMixFunction(mix::Function::Limiter,2)) {
+        check(false,"insert the limiter for audition");
+        return;
+    }
+    check(doc->requirePluginState(),"capture the initial limiter state before editing");
+    doc->tick(0);
+    const auto shown=doc->parameterFeed().current();
+    const auto row=std::ranges::find_if(*shown,[](const auto& d){return d.uid=="org.adidaw.mix.limiter";});
+    if(row==shown->end()) {check(false,"locate the limiter");return;}
+    const auto id=row->id;
+    const auto head=OpJournal(doc->store()).headSeq();
+    using K=engine::ParamEventKind;
+    for(const auto* key:{"11","12"}) {
+        for(const auto kind:{K::Begin,K::Value,K::End})
+            check(doc->parameterGestureExpected(id,key,kind,kind==K::Begin?0.0:1.0,row->runtime,row->instance),
+                  "edit an audition switch through the device panel");
+        check(doc->session().instanceFor(id)->getParam(key).normalized==1,"the live switch stays on");
+    }
+    doc->tick(50);
+    auto& db=doc->store().db();
+    check(doc->requirePluginState(),"save after audition");
+    check(OpJournal(doc->store()).headSeq()==head,"audition adds no Undo step on save");
+    check(db.execAndGet("SELECT count(*) FROM plugin_params WHERE param_id IN ('11','12')").getInt()==0,
+          "audition adds no parameter row on save");
+    db.exec("INSERT OR REPLACE INTO plugin_params(device_id,param_id,normalized_value) VALUES("+
+            std::to_string(id)+",'12',1)");
+    doc.reset();
+    doc=ui::ProjectDocument::open(path,false,device::withBuiltinDevices(),error);
+    auto* restored=doc?doc->session().instanceFor(id):nullptr;
+    check(restored && restored->getParam("12").normalized==0,
+          "opening an older song ignores a stored Removed Signal switch");
+}
 void observeLimiterReduction() {
     test::TempDirectory temp("mix_document", "limiter-reduction");
     std::string error;
@@ -757,6 +794,7 @@ void replacePluginReferenceAtSameId() {
 }
 int main() {
     replaceHighestFunction();
+    listeningSwitchHistory();
     observeLimiterReduction();
     replaceRetainedDeviceFromPicker();
     createAfterHighestRemoval(DeviceCreation::Paste, "paste-after-removal");

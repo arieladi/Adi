@@ -5456,7 +5456,14 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
     // Explicit configuration uses this same owner, transaction and exact-runtime
     // path without treating the setting as automatable. Other non-automatable
     // parameters remain read-only.
-    const auto *instance = session_.instanceFor(id);
+    auto *instance = session_.instanceFor(id);
+    if (instance && instance->listeningOnlyParam(param)) {
+        if (kind == engine::ParamEventKind::Begin || kind == engine::ParamEventKind::End)
+            return true;
+        if (kind != engine::ParamEventKind::Value || !std::isfinite(normalized) || normalized < 0 || normalized > 1)
+            return false;
+        return instance->setParam(param, device::ParamValue::fromNormalized(normalized));
+    }
     bool configuration = false;
     if (instance)
         for (std::int32_t i = 0; i < instance->paramCount(); ++i)

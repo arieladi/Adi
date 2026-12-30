@@ -65,6 +65,12 @@ constexpr bool ownerConfiguration(std::size_t i) noexcept {
         i==LimiterEnable || i==ClipEnable || i==clipIndex(c::online) ||
         i==clipIndex(c::offline) || i==ExportOversampling;
 }
+constexpr bool listeningOnly(std::size_t i) noexcept {
+    // ADR-0272 d7: Limiter Gain Compensation / Removed Signal and Clip
+    // Removed Signal / Band 1..4 Solo are heard live only, never saved or rendered.
+    return i==Unity || i==Audition || i==clipIndex(c::delta) ||
+        (i>=clipIndex(c::solo) && i<clipIndex(c::solo)+4);
+}
 float physical(std::size_t i, double n) noexcept {
     if(i==LimiterEnable||i==ClipEnable||i==ExportOversampling)return n>=.5?1.0f:0.0f;
     if(i>=ClipFirst&&i<ExportOversampling) {
@@ -99,19 +105,25 @@ Values defaults() noexcept {
     std::copy(clipDefaults.begin(),clipDefaults.end(),v.begin()+ClipFirst);
     return v;
 }
-Settings settings(const Values& v,bool offline) noexcept {
+Settings settings(const Values& v,bool exporting,bool suppressListening) noexcept {
     Settings all;auto& s=all.limiter;
     s.styleIndex=static_cast<int>(v[Style]); s.inputGainDb=v[Input]; s.outputGainDb=v[Output];
     s.lookaheadMs=v[Lookahead]; s.attackMs=v[Attack]; s.releaseMs=v[Release];
     s.transientLink=v[TransientLink]/200.0f; s.releaseLink=v[ReleaseLink]/200.0f;
     s.oversampling=1<<static_cast<int>(v[Oversampling]); s.truePeak=v[TruePeak]!=0;
-    s.dcRemoval=v[Dc]!=0; s.externalSidechain=v[Sidechain]!=0; s.unity=v[Unity]!=0;
-    s.audition=v[Audition]!=0; s.bypass=v[Bypass]!=0;
+    s.dcRemoval=v[Dc]!=0; s.externalSidechain=v[Sidechain]!=0;
+    s.unity=!suppressListening&&v[Unity]!=0;
+    s.audition=!suppressListening&&v[Audition]!=0;
+    s.bypass=v[Bypass]!=0;
     s.ditherBits=bits[static_cast<std::size_t>(v[Dither])]; s.noiseShape=static_cast<int>(v[NoiseShape]);
     s.centerLink=v[CenterLink]!=0; s.lfeLink=v[LfeLink]!=0;
-    if(offline&&v[ExportOversampling]!=0)s.oversampling=32;
+    if(exporting&&v[ExportOversampling]!=0)s.oversampling=32;
     std::copy_n(v.begin()+ClipFirst,c::count,all.clip.begin());
-    all.clipEnabled=v[ClipEnable]!=0;all.limiterEnabled=v[LimiterEnable]!=0;all.offline=offline;
+    if(suppressListening) {
+        all.clip[c::delta]=0.0f;
+        for(std::size_t band=0;band<4;++band)all.clip[c::solo+band]=0.0f;
+    }
+    all.clipEnabled=v[ClipEnable]!=0;all.limiterEnabled=v[LimiterEnable]!=0;all.offline=exporting;
     return all;
 }
 std::size_t indexFor(const std::string& id) noexcept {
@@ -216,8 +228,9 @@ private:
 };
 class LimiterDevice final : public DeviceInstance {
 public:
-    LimiterDevice(const rows::PluginRef& reference,int channels,bool offline,std::unique_ptr<mix::LProcessingBackend> backend)
-        : channels_(channels),offline_(offline),backend_(backend?std::move(backend):std::make_unique<PureLimiterBackend>()),
+    LimiterDevice(const rows::PluginRef& reference,int channels,bool exporting,bool offline,std::unique_ptr<mix::LProcessingBackend> backend)
+        : channels_(channels),exporting_(exporting),offlineRender_(offline||exporting),
+          backend_(backend?std::move(backend):std::make_unique<PureLimiterBackend>()),
           full_(backend_->supportsClip()) {
         identity_={reference.format,reference.uid,reference.name,reference.vendor,reference.version};
         baseName_=identity_.name;
@@ -264,12 +277,13 @@ public:
         if (maximum <= 0) throw std::invalid_argument("Invalid Limiter block capacity");
         for (int channel = 0; channel < channels_; ++channel)
             bypassScratch_[static_cast<std::size_t>(channel)].resize(static_cast<std::size_t>(maximum));
-        backend_->prepare(rate,maximum,channels_,settings(cached_,offline_));
-        reduction_->setPrepared(!offline_);
+        const bool suppressListening = exporting_ || offlineRender_.load(std::memory_order_acquire);
+        backend_->prepare(rate,maximum,channels_,settings(cached_,exporting_,suppressListening));
+        reduction_->setPrepared(!exporting_);
         const auto preparedLatency = backend_->advertisedLatency();
         // A fresh export graph reads its initial delay after preparing its nodes.
         // Reporting it as a change would invalidate that graph before it processes.
-        if (offline_ && !everPrepared_)
+        if (exporting_ && !everPrepared_)
             latency_.store(preparedLatency, std::memory_order_release);
         else
             publishLatency(preparedLatency);
@@ -277,6 +291,7 @@ public:
         maximum_ = maximum;
         prepared_ = everPrepared_ = true;
     }
+    void setOffline(bool offline) noexcept override { offlineRender_.store(offline, std::memory_order_release); }
     void release() override {
         const ReactivationGate::Hold hold(gate_);
         reduction_->setPrepared(false);
@@ -288,7 +303,8 @@ public:
     std::uint64_t preparationShapeEpoch() const noexcept override {return restartEpoch();}
     void pumpMainThread() override {
         if(!prepared_||!loaded())return;
-        backend_->pumpMainThread(settings(readValues(),offline_));publishLatency(backend_->advertisedLatency());
+        const bool suppressListening = exporting_ || offlineRender_.load(std::memory_order_acquire);
+        backend_->pumpMainThread(settings(readValues(),exporting_,suppressListening));publishLatency(backend_->advertisedLatency());
     }
     std::int32_t sidechainInputChannels() const noexcept override {return channels_;}
     void process(const engine::NodeIo& io) noexcept override { processAudio(io, false); }
@@ -313,6 +329,7 @@ private:
             const auto& event=io.events.first[e];
             if(event.type==engine::EventType::ParamValue && availableIndex(event.paramId)
                 && descriptors_[event.paramId].automatable
+                && !listeningOnly(event.paramId)
                 && std::isfinite(event.value) && event.value>=0 && event.value<=1) {
                 const auto i=static_cast<std::size_t>(event.paramId);
                 cached_[i]=physical(i,event.value); values_[i].store(cached_[i],std::memory_order_release);
@@ -330,9 +347,10 @@ private:
             }
             key[index] = io.sidechain && io.sidechain[c] ? io.sidechain[c] + io.blockOffset : nullptr;
         }
+        const bool suppressListening = io.exporting || offlineRender_.load(std::memory_order_acquire);
         const auto render = [&](l::BlockReduction* measured) {
             backend_->process(audio.data(), io.sidechain ? key.data() : nullptr, io.frames,
-                              settings(cached_, io.exporting), io.renderBlock, io.configuredLatency, measured);
+                              settings(cached_, io.exporting, suppressListening), io.renderBlock, io.configuredLatency, measured);
         };
         const auto observation = bypassTransition ? std::uint64_t{} : reduction_->observationEpoch();
         if (observation == 0 || io.exporting) {
@@ -373,6 +391,9 @@ public:
         if(ownerConfiguration(i)&&next!=values_[i].load(std::memory_order_acquire)&&backend_->configurationBusy())return false;
         values_[i].store(next,std::memory_order_release); return true;
     }
+    bool listeningOnlyParam(const std::string& id) const noexcept override {
+        const auto i=indexFor(id); return availableIndex(i)&&listeningOnly(i);
+    }
     std::string paramText(const std::string& id,double n) const override {
         const auto i=indexFor(id); if(!availableIndex(i)||!std::isfinite(n)||n<0||n>1)return {};
         const auto v=physical(i,n);
@@ -410,7 +431,7 @@ public:
         // Preserve authored values for future native presentation controls even
         // though those UI-only controls are not part of this basic page tier.
         for(std::size_t i=0;i<Count;++i)if(full_||availableIndex(i))
-            state["params"][std::to_string(i)]=normalized(i,values_[i].load(std::memory_order_acquire));
+            state["params"][std::to_string(i)]=listeningOnly(i)?0.0:normalized(i,values_[i].load(std::memory_order_acquire));
         state["continuation"]=Payload::binary(backend_->saveContinuation());
         return Payload::to_cbor(state);
     }
@@ -440,7 +461,7 @@ public:
                 const auto v=p->get<double>();if(!std::isfinite(v)||v<0||v>1)return false;
                 const auto i=indexFor(p.key());
                 if(i==Count||(version==1&&i>=LimiterCount)||(version==2&&!requestedFull&&i>=ClipEnable&&i!=ExportOversampling))return false;
-                pending[i]=physical(i,v);
+                pending[i]=listeningOnly(i)?0.0f:physical(i,v);
             }
             if(requestedFull&&!full_) {
                 if(continuation.size()!=2||continuation[0]!=1||!c::validContinuationWord(continuation[1]))return false;
@@ -496,7 +517,7 @@ private:
     void publishLatency(int value) noexcept {
         if(latency_.exchange(value,std::memory_order_acq_rel)!=value)latencyEpoch_.fetch_add(1,std::memory_order_release);
     }
-    int channels_;bool offline_;std::unique_ptr<mix::LProcessingBackend> backend_;bool full_;
+    int channels_;bool exporting_;std::atomic<bool> offlineRender_{false};std::unique_ptr<mix::LProcessingBackend> backend_;bool full_;
     DeviceIdentity identity_;std::string baseName_;ReactivationGate gate_;
     std::array<ParamDescriptor,Count> descriptors_;
     std::array<std::atomic<float>,Count> values_{}; Values cached_{};
@@ -534,7 +555,7 @@ std::unique_ptr<DeviceInstance> makeMixFunction(const engine::DeviceRequest& req
         const auto available=mixFunctionAvailability(info->kind);
         if(!available.ready){error=available.reason;return {};}
         if(request.channels!=1&&request.channels!=2) {error="Native Limiter currently supports explicit mono or stereo layouts";return {};}
-        error.clear();return std::make_unique<LimiterDevice>(*request.ref,request.channels,request.exporting,std::move(backend));
+        error.clear();return std::make_unique<LimiterDevice>(*request.ref,request.channels,request.exporting,request.offline,std::move(backend));
     } catch(const std::exception& e) {error=e.what();return {};}
 }
 } // namespace adi::device

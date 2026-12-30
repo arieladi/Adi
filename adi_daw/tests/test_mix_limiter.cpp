@@ -225,6 +225,56 @@ public:
     }
     mix::limit_chain::Settings last;int prepares=0,blocks=0,restores=0;bool busy=false;
 };
+void listeningControls() {
+    rows::PluginRef ref;
+    ref.format="internal";ref.uid="org.adidaw.mix.limiter";ref.name="Limiter";
+    engine::DeviceRequest request;request.ref=&ref;request.channels=2;
+    auto backend=std::make_unique<RecordingBackend>();
+    auto* recording=backend.get();
+    std::string error;
+    auto chain=device::makeMixFunction(request,error,std::move(backend));
+    check(chain!=nullptr,"load the full chain for audition");
+    if(!chain)return;
+    const auto before=chain->saveState("state");
+    auto old=Payload::from_cbor(before);
+    namespace clip=mix::clip;
+    const auto solo=21+static_cast<int>(clip::solo);
+    for (const int index : {11,12,21+static_cast<int>(clip::delta),solo,solo+1,solo+2,solo+3}) {
+        const auto key=std::to_string(index);
+        check(chain->setParam(key,device::ParamValue::fromNormalized(1)), "live listening switch works");
+        old["params"][key]=1.0;
+    }
+    check(chain->saveState("state")==before,"listening switches do not change saved state");
+    const auto heard=[&](bool on) {
+        const auto& s=recording->last;
+        if(s.limiter.unity!=on || s.limiter.audition!=on || (s.clip[clip::delta]!=0)!=on)return false;
+        for(std::size_t i=0;i<4;++i)
+            if((s.clip[clip::solo+i]!=0)!=on)return false;
+        return true;
+    };
+    std::array<std::vector<float>,2> audio{std::vector<float>(64),std::vector<float>(64)};
+    chain->prepare(48000,64);
+    process(*chain,audio,0,64,1);
+    check(heard(true),"Clip and Limiter audition reach the live processor");
+    process(*chain,audio,0,64,2,{},true);
+    check(heard(false),"export excludes the live listening switches");
+    chain->setOffline(true);
+    process(*chain,audio,0,64,3);
+    check(heard(false),"offline capture excludes audition even without export quality");
+    chain->setOffline(false);
+    process(*chain,audio,0,64,4);
+    check(heard(true),"returning to live playback restores the audition");
+    chain->release();
+    check(chain->loadState("state",Payload::to_cbor(old)) && chain->saveState("state")==before &&
+              chain->getParam("12").normalized==0,"legacy state cannot turn on audition on recall");
+    check(chain->loadState("state",before), "reset before testing the automation stream");
+    chain->prepare(48000,64);
+    engine::Event event{};
+    event.type=engine::EventType::ParamValue;event.paramId=12;event.value=1;
+    process(*chain,audio,0,64,5,{&event,1});
+    check(heard(false),"a legacy automation point cannot reactivate audition");
+    chain->release();
+}
 void capabilitiesAndPolicy() {
     auto pure=make();if(!pure)return;
     pure->setParam("19",device::ParamValue::fromNormalized(0));
@@ -570,6 +620,7 @@ void duplicatePrepareKeepsLimiterState() {
 }
 int main() {
     exactAdapter();loudnessDemand();loudnessMaximaFollowPublishedReadings();parametersAndState();capabilitiesAndPolicy();layouts();exportConfigurationAutomation();latencyHandoff();disableAtLatencyOffer();
+    listeningControls();
     duplicatePrepareKeepsLimiterState();
     std::printf("mix limiter: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }

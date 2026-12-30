@@ -945,6 +945,7 @@ void Session::restoreState(const Store& store, const rows::Device& row,
     }
     for (const rows::PluginParam& p : model_.pluginParams) {
         if (p.deviceId != row.id) continue;
+        if (inst.listeningOnlyParam(p.paramId)) continue;
         auto want = valueOf(p);
         if (p.paramId == "1" && inst.identity().format == "internal" &&
             inst.identity().uid == "org.adidaw.builtin.auto-filter") {
