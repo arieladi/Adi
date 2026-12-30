@@ -1195,8 +1195,8 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
         }
         // A legacy listening row can outlive the optional control declaration.
         if (rec)
-            for (const auto& id : rec->paramIds)
-                if (inst.listeningOnlyParam(id)) a.committed.listeningOnly.insert(id);
+            for (const auto& entry : rec->parameters)
+                if (inst.listeningOnlyParam(entry.first)) a.committed.listeningOnly.insert(entry.first);
         for (const auto& [role, bytes] : a.committed.roles) {
             Role capture;
             capture.recorded = rec && rec->stateRoles.contains(role);
