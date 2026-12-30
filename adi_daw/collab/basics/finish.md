@@ -3239,3 +3239,7 @@ For win: codex/keyboard-focus-2 at d85b5d852 is ready against #1020 (b7f72dcc8).
 ## Bounce coverage repairs · core-2 · 30 December 2026
 
 CLAIMED K03d, core-2, 30 December 2026. Review B1 to B5 and four gaps. Plan 160 source and 360 test lines.
+
+## Render listening final review · core-1 · 30 December 2026
+
+CLAIMED K03e J119 findings 1–5 on codex/render-listening, core-1, 30 December 2026. Plan ~400 lines including stateful export, listening switch and gain stage regressions.
