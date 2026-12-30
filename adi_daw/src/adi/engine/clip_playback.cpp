@@ -525,14 +525,14 @@ struct PreparedLoopLap {
     };
 
     [[nodiscard]] Span spanAt(std::int64_t time) const noexcept {
-        const auto limit = static_cast<std::int64_t>(preparedLength);
-        if (limit <= 0) return {0, 0};
+        const auto bufferEnd = static_cast<std::int64_t>(preparedLength);
+        if (bufferEnd <= 0) return {0, 0};
         if (exactLoopFrames > 0.0) {
             const auto entryFrame = static_cast<std::int64_t>(std::llround(exactLoopEntryFrame));
             if (time < entryFrame) {
-                const auto n = std::clamp(sourceOffset + (time - startFrame), std::int64_t{0}, limit - 1);
+                const auto n = std::clamp(sourceOffset + (time - startFrame), std::int64_t{0}, bufferEnd - 1);
                 const auto untilLoop = entryFrame - time;
-                const auto untilEnd = std::max<std::int64_t>(1, limit - n);
+                const auto untilEnd = std::max<std::int64_t>(1, bufferEnd - n);
                 return {n, std::min(untilLoop, untilEnd)};
             }
             auto lap = std::max(0.0, std::floor((static_cast<double>(time) + 0.5 - exactLoopEntryFrame) / exactLoopFrames));
@@ -542,15 +542,15 @@ struct PreparedLoopLap {
                 lapStart = static_cast<std::int64_t>(std::llround(exactLoopEntryFrame + lap * exactLoopFrames));
             }
             const auto nextLapStart = static_cast<std::int64_t>(std::llround(exactLoopEntryFrame + (lap + 1.0) * exactLoopFrames));
-            const auto upper = std::min(loopEnd, limit);
+            const auto upper = std::min(loopEnd, bufferEnd);
             if (upper <= loopBegin) return {0, 0};
             const auto n = std::clamp(loopBegin + (time - lapStart), loopBegin, upper - 1);
             const auto untilLapEnd = std::max<std::int64_t>(1, nextLapStart - time);
             const auto untilBufferEnd = std::max<std::int64_t>(1, upper - n);
             return {n, std::min(untilLapEnd, untilBufferEnd)};
         }
-        const auto n = std::clamp(sourceOffset + (time - startFrame), std::int64_t{0}, limit - 1);
-        return {n, std::max<std::int64_t>(1, limit - n)};
+        const auto n = std::clamp(sourceOffset + (time - startFrame), std::int64_t{0}, bufferEnd - 1);
+        return {n, std::max<std::int64_t>(1, bufferEnd - n)};
     }
 };
 
