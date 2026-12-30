@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/mixed-take-capture` at `0283b1971` — LAND
+
+- **Branch:** `codex/mixed-take-capture` (`0283b1971`, SC-58 + SC-679 J107 M1/M2 repairs over `566393956`: commit `ee251a52e`, merged with `origin/main` at `0283b1971`)
+- **Diff checked (delta over `566393956`):** `adi_daw/src/adi/midi_capture.hpp`, `adi_daw/src/adi/engine/{midi_memory.{hpp,cpp},session.cpp}`, `adi_daw/src/adi/ui/project_document.{hpp,cpp}`, `adi_daw/tests/{test_midi_capture.cpp,test_project_document.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/save-rescue` (`a20f254b4`), and `codex/session-rescue` (`b6b5ca680`).
+- **Verdict:** **LAND** (updates earlier review of `566393956`)
+- **Summary:**
+  - **Shared capturable-event rule (`midi_capture.hpp:9-12`, `midi_memory.{hpp,cpp}`, `session.cpp:5673`, `project_document.cpp:6893`):** Extracts `capture::canStartCapture(event)` (`NoteOn`, `Controller`, or `isChannelPitchWheel`), tracks `capturable_` / `publishedCapturable_` in `MidiMemory` (reset on `reset()`, checked as `publishedCapturable_.load() > std::max(serial, publishedFirst_.load())` so ring-buffer eviction and consumption both clear availability), and uses it identically in `Session::midiHistoryAvailable` and `ProjectDocument::captureRecentMidi`.
+  - **Both-reason preservation on punch/outside-range & unusable audio (`project_document.{hpp,cpp}`):** `commitMidiTake`'s `fail` path (`6799-6808`) now retains `audioProblem`, `audioLocation`, and `captureMidiHint` (when `!store_->readOnly() && midi.canTryCapture(session_)`), and `pollTakePublication`'s `keepPlaceableMidi` (`7167-7169`) delegates to `keepMidiWithoutAudio(..., true)` so outside-range audio plus a refused MIDI write keeps both refusal reasons, the kept WAV path, and the Capture MIDI hint.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Record a mixed audio+MIDI take where audio ends early (unusable/missing input) or falls before song start after latency compensation, AND the MIDI clip commit is also refused (e.g., locked track/store error):** **Does NOT drop either failure reason, hide the kept WAV path, or omit the Capture MIDI recovery path.** `commitMidiTake` (`project_document.cpp:6802-6807`) and `keepMidiWithoutAudio` (`6858-6876`, now also used by `keepPlaceableMidi` at `7168`) include both the audio problem/path and the MIDI refusal, and append `captureMidiHint` whenever the project is writable and `midi.canTryCapture(session_)` holds.
+  2. **Play only note-releases or per-note pitch expression (or have older notes pushed out of a small rolling MIDI buffer) during a refused take:** **Does NOT make a false Capture MIDI recovery promise.** `MidiMemory::push()` (`midi_memory.cpp:56`) only advances `capturable_` on `capture::canStartCapture(event)`, and `hasCapturableEventsAfter(serial)` (`midi_memory.hpp:62-64`) checks `publishedCapturable_ > std::max(serial, publishedFirst_)`, returning `false` both when only non-capturable events remain and when the ring buffer has evicted the last capturable event.
+  3. **Have a mixed take where audio falls outside the song range while MIDI succeeds (or where the project is read-only when both fail):** **Does NOT lose the recorded MIDI or suggest Capture MIDI on a read-only project.** `keepMidiWithoutAudio(..., true)` (`project_document.cpp:6871-6872`) commits the MIDI clip and reports the kept WAV folder, and both `commitMidiTake` (`6806`) and `keepMidiWithoutAudio` (`6866`) gate `captureMidiHint` on `!store_->readOnly()`.
+
+---
+
 ## 2026-12-30 — Review: `codex/midi-tool-preview` at `f1aeb42be` — LAND
 
 - **Branch:** `codex/midi-tool-preview` (`f1aeb42be`, SC-243: commits `8c37fa12b`, `5a4ec69d2`, `f1aeb42be`, merged with `origin/main` at `f4c8e9735`)
