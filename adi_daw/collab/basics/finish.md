@@ -3256,6 +3256,10 @@ For win: codex/bounce-coverage at c38829eb2 is ready
 
 CLAIMED K03e J119 findings 1–5 on codex/render-listening, core-1, 30 December 2026. Plan ~400 lines including stateful export, listening switch and gain stage regressions.
 
+K03e, core-1. Planned ~400 lines, final +413/-79 on top of the main merge. Stateful capture and later automation in Export, Freeze and Bounce (adi_ui_document_tests), instrument overrides (adi_gain_stage_tests), six live switches and authored Gain Compensation (adi_mix_limiter_tests and adi_mix_document_tests). Confirmed the faults twice and passed the focused runs.
+Linux Debug with warnings as errors, 397 tests in batches. 395 passed including discovery after its helper was built (first run missing dependency, then 3/3 isolated), one optional loudness comparison skipped. Only adi_library_tests failed worker priority on the first run and three retries at the runner's combined scheduling priority. Passed 3/3 each at default and intermediate priority. Same failure 4/4 on the previously tested b7f72dcc8 baseline, identical code to 8492db653. Windows gate still needs the GUI set, live panel and mapping, CLAP and VST3 state capture and actual render levels.
+For win: codex/render-listening at e1834ba51 is ready.
+
 
 ## Global Groove Amount review repairs · Codex Pro recorder · 30 December 2026
 DF-W83 · groovePlayback, songTempoEnvelope, grooveInputs, grooveLoopEdges and grooveLoopModes · planned +700 / -130, final +809 / -92 for the repairs. The extra lines include the two real slider paths and a bounded range lookup for changed loops inside a block. On the original engine with tests only (930a28fd3) the three freeze checks, four MIDI checks, eight Warp checks and both slider checks failed. The unavailable chooser explanation already passed. The short Main menu exits before the unrelated Show Automation entry, so I left it unchanged.
