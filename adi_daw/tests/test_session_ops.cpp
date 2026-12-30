@@ -2,18 +2,26 @@
 #include "temp_directory.hpp"
 #include "clip_ram_fixture.hpp"
 
+#include "adi/changeset.hpp"
+#include "adi/engine/launch_ops.hpp"
 #include "adi/history.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/ops.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/session_ops.hpp"
+#include "adi/session_performance_capture.hpp"
 #include "adi/store.hpp"
+#include "adi/track_image.hpp"
 
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace adi;
@@ -303,6 +311,121 @@ void genericDeletionUndo() {
     p.redo();
     require(p.rows() == deletedTrack,"generic track deletion Redo is exact");
 }
+
+// The lead's answer of 29 December: as long as ADI has no Session View, an agent may not send any
+// Session View op, and it is told so in one sentence. A song that already holds Session data, even
+// from an agent's earlier edit, still undoes, redoes, moves through its history, opens, saves,
+// collects and copies as before: none of those pass through the agent's screen.
+void agentsRefuseSessionView() {
+    std::vector<std::string> names;
+    for (const auto& op : sessionEditOps()) names.emplace_back(op.name);
+    for (const auto& op : engine::launchOperationDescriptors()) names.emplace_back(op.name);
+    for (const auto& op : sessionPerformanceOps()) names.emplace_back(op.name);
+    names.emplace_back("session.setFollowActionsEnabled");
+    require(names.size() == 22,"fourteen edits, six launches, Capture into a scene and the Follow Actions switch");
+    for (const auto& name : names)
+        require(OpRegistry::instance().find(name) != nullptr && agent::isSessionViewOp(name) &&
+                    !agent::agentMayEmit(name),
+                ("an agent may not emit " + name).c_str());
+    require(!agent::isSessionViewOp("session.setTrackArm") && !agent::isSessionViewOp("transport.setLaunchQuantization") &&
+                agent::agentMayEmit("track.rename") && agent::agentMayEmit("clip.delete"),
+            "the Arm switch, Global Quantization and Arrangement edits are not Session View ops");
+    require(agent::sessionViewRefusal("session.setSlotClip") ==
+                "'session.setSlotClip' is a Session View op. ADI has no Session View yet, so an agent may not use it.",
+            "the refusal is one plain sentence");
+
+    Project p;
+    // The pooled file on disk, under its real hash, so Collect All and Save below can verify it.
+    std::filesystem::create_directories(p.temp.path()/"Media");
+    {
+        std::FILE* file = std::fopen((p.temp.path()/"Media"/"A.wav").string().c_str(),"wb");
+        require(file != nullptr && std::fputs("session media",file) >= 0 && std::fclose(file) == 0,
+                "the pooled file is on disk");
+        const auto hash = media::blake3File(p.temp.path()/"Media"/"A.wav");
+        require(!hash.hex.empty(),"hash the pooled file");
+        SQLite::Statement update(p.db(),"UPDATE media_files SET hash_blake3=? WHERE id=91");
+        update.bind(1,hash.hex);
+        update.exec();
+    }
+    const auto before = p.rows();
+    const auto opsBefore = p.scalar("SELECT count(*) FROM ops");
+    const auto agentRequest = [](const char* name, Payload payload) {
+        auto result = request(name,std::move(payload));
+        result.actor = Actor::Agent;
+        return result;
+    };
+    for (const auto& [ops, refused] : std::vector<std::pair<std::vector<OpRequest>, std::string>>{
+             {{agentRequest("scene.create",{{"id",11},{"ord",0}})}, "scene.create"},
+             {{agentRequest("track.rename",{{"id",21},{"name","Renamed"}}),
+               agentRequest("session.setSlotClip",{{"track",21},{"scene",11},{"clip",41}})}, "session.setSlotClip"},
+             {{agentRequest("session.launchScene",{{"scene",11},{"incarnation",1}})}, "session.launchScene"},
+             {{agentRequest("session.setFollowActionsEnabled",{{"on",true}})}, "session.setFollowActionsEnabled"}}) {
+        auto changeset = agent::begin(*p.store, "Put Loop A in a scene", "mcp:test (cs-1)", 0);
+        changeset.ops = ops;
+        const auto preview = agent::preview(*p.store, changeset);
+        const auto applied = agent::apply(*p.store, changeset);
+        require(!preview.ok && preview.refusal == agent::Refusal::OpNotAllowed &&
+                    preview.error == agent::sessionViewRefusal(refused),
+                ("the agent's preview refuses " + refused + " with the sentence: " + preview.error).c_str());
+        require(!applied.ok && applied.refusal == agent::Refusal::OpNotAllowed &&
+                    applied.error == agent::sessionViewRefusal(refused),
+                ("the agent's apply refuses " + refused + " with the sentence: " + applied.error).c_str());
+        require(p.rows() == before && p.scalar("SELECT count(*) FROM ops") == opsBefore,
+                "a refused changeset writes nothing, not even its Arrangement edit");
+    }
+
+    // A journal that already holds Session ops from an agent, as an older build allowed.
+    const std::array edits{agentRequest("scene.create",{{"id",11},{"ord",0},{"name","Agent"}}),
+                           agentRequest("session.setStopButton",{{"track",21},{"scene",11},{"on",false}}),
+                           agentRequest("session.setSlotClip",{{"track",21},{"scene",11},{"clip",41}}),
+                           agentRequest("session.setLaunchMode",{{"clip",41},{"mode",2}})};
+    const auto root = OpJournal(*p.store).headSeq();
+    for (const auto& edit : edits)
+        require(OpJournal(*p.store).commit(edit).ok,"the journal takes an agent's Session op as it did before");
+    const auto slotted = p.rows();
+    const auto head = OpJournal(*p.store).headSeq();
+    require(p.scalar("SELECT count(*) FROM ops WHERE actor='agent'") == 4 &&
+                p.scalar("SELECT count(*) FROM clip_slots WHERE clip_id=41") == 1,
+            "four agent Session ops are in the journal, and Loop A is in its slot");
+    for (std::size_t i = 0; i < edits.size(); ++i) p.undo();
+    require(p.rows() == before,"Undo steps back over each agent Session op");
+    for (std::size_t i = 0; i < edits.size(); ++i) p.redo();
+    require(p.rows() == slotted,"Redo replays each agent Session op");
+    require(History(*p.store).moveTo(root).ok && p.rows() == before,"the history moves back to before them");
+    require(History(*p.store).moveTo(head).ok && p.rows() == slotted,"and forward to after them");
+
+    const auto copy = p.temp.path()/"session copy.adi";
+    const auto saved = p.store->saveCopy(copy);
+    require(saved.ok,("Save a Copy keeps working: " + saved.error).c_str());
+    {
+        StoreError error{};
+        auto opened = Store::open(copy,error);
+        require(opened != nullptr,"the copy opens");
+    }
+    const auto savedAs = p.store->saveAs(p.temp.path()/"session saved as.adi");
+    require(savedAs.ok && p.rows() == slotted,("Save As keeps the Session data: " + savedAs.error).c_str());
+    p.store.reset();
+    StoreError error{};
+    p.store = Store::open(p.temp.path()/"session saved as.adi",error);
+    require(p.store && p.rows() == slotted,"the saved song opens with its Session data");
+    p.undo();
+    require(p.scalar("SELECT count(*) FROM clip_launch WHERE clip_id=41") == 0,
+            "after opening, Undo still steps back over an agent Session op");
+    p.redo();
+    const auto collected = p.store->collectAllAndSave();
+    require(collected.ok && p.rows().at("clip_slots") == slotted.at("clip_slots") &&
+                p.rows().at("scenes") == slotted.at("scenes") && p.rows().at("clip_launch") == slotted.at("clip_launch"),
+            ("Collect All and Save leaves the Session data as it was: " + collected.error).c_str());
+
+    // Copy and paste of the track that owns the slot, as the window does it.
+    const auto capture = detail::captureTrackForCopy(p.db(),21);
+    auto contents = detail::copyTrackContents(p.db(),capture,0,3);
+    const auto copied = contents.at("root").get<std::int64_t>();
+    p.edit("track.create",{{"id",copied},{"kind","audio"},{"name","A copy"},{"contents",std::move(contents)}});
+    require(p.scalar("SELECT count(*) FROM clip_slots WHERE track_id=21 AND clip_id=41") == 1 &&
+                p.scalar("SELECT count(*) FROM tracks WHERE id=" + std::to_string(copied)) == 1,
+            "copying a track with Session data keeps working, and the source keeps its slot");
+}
 } // namespace
 
 int main() {
@@ -313,6 +436,7 @@ int main() {
         slotsAndReplacement();
         sceneDeletionAndAtomicFailure();
         genericDeletionUndo();
+        agentsRefuseSessionView();
         std::printf("Session edit journal: %d checks passed\n",checks);
         return 0;
     } catch (const std::exception& error) {

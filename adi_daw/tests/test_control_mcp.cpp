@@ -453,6 +453,15 @@ void testRefusals() {
     };
     check(refusalOf(propose({{{"op", "transport.play"}, {"payload", Json::object()}}})) == "op not allowed",
           "transport is the user's: op not allowed");
+    // The lead's answer of 29 December: no Session View op while ADI has no Session View, in one sentence.
+    const Json slot = propose({{{"op", "session.setSlotClip"}, {"payload", {{"track", 3}, {"scene", 1}, {"clip", 1}}}}});
+    check(refusalOf(slot) == "op not allowed" &&
+              slot.at("content").at(0).value("text", "").find(
+                  "'session.setSlotClip' is a Session View op. ADI has no Session View yet, so an agent may not use it.") !=
+                  std::string::npos,
+          "a Session View op is refused with one sentence: " + slot.dump().substr(0, 300));
+    const Json described = b.tool("ops_describe", {{"query", "scene"}});
+    check(described.at("structuredContent").at("ops").empty(), "ops_describe lists no Session View op");
     const Json bogus = propose({{{"op", "routing.connect"},
                                  {"payload", {{"id", 1}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "track"},
                                               {"dst", 3}, {"kind", "bogus"}}}}});

@@ -4,6 +4,9 @@
 
 #include "adi/store.hpp"
 #include "adi/auto_filter_scale.hpp"
+#include "adi/engine/launch_ops.hpp"
+#include "adi/session_ops.hpp"
+#include "adi/session_performance_capture.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/textproj_store.hpp"
 
@@ -14,6 +17,8 @@
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <span>
+#include <string>
 #include <utility>
 
 namespace adi::agent {
@@ -50,6 +55,10 @@ Refusal screen(const Changeset& cs, const Limits& limits, std::string& error) {
         return Refusal::TooManyOps;
     }
     for (const auto& q : cs.ops) {
+        if (isSessionViewOp(q.opType)) {
+            error = sessionViewRefusal(q.opType);
+            return Refusal::OpNotAllowed;
+        }
         if (!agentMayEmit(q.opType)) {
             error = "'" + q.opType + "' is not an op the agent may emit";
             return Refusal::OpNotAllowed;
@@ -357,9 +366,26 @@ const char* toString(Refusal r) {
     return "?";
 }
 
+bool isSessionViewOp(std::string_view opType) {
+    const auto named = [opType](std::span<const OpDescriptor> ops) {
+        return std::any_of(ops.begin(), ops.end(), [opType](const OpDescriptor& d) { return d.name == opType; });
+    };
+    return named(sessionEditOps()) || named(engine::launchOperationDescriptors()) ||
+           named(sessionPerformanceOps()) || opType == "session.setFollowActionsEnabled";
+}
+
+std::string sessionViewRefusal(std::string_view opType) {
+    return "'" + std::string(opType) + "' is a Session View op. ADI has no Session View yet, "
+           "so an agent may not use it.";
+}
+
 bool agentMayEmit(std::string_view opType) {
     const auto* d = OpRegistry::instance().find(opType);
     if (!d || !d->apply) return false;
+    // The lead's answer of 29 December: no Session View op while ADI has no Session View. A clip
+    // moved to a slot would leave the Arrangement for a place nobody can see. Undo, open, save and
+    // copy of a song that already holds such data do not pass through here.
+    if (isSessionViewOp(opType)) return false;
     // Project edits only: transport is performance and hardware is the user's
     // desk, and neither belongs in a changeset the user reviews as a diff.
     if (d->scope != Scope::Edit || d->ephemeral) return false;

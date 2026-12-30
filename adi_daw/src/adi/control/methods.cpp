@@ -211,6 +211,9 @@ std::optional<Outcome> screenProposal(const ControlContext& ctx, const RequestMe
             return refusal(errc::InvalidParams, at + ".op is an op name", "invalid", {{"index", index}});
         const auto& name = op->get_ref<const std::string&>();
         const auto* d = OpRegistry::instance().find(name);
+        if (d && agent::isSessionViewOp(name))
+            return refusal(errc::InvalidParams, agent::sessionViewRefusal(name), "op not allowed",
+                           {{"index", index}});
         if (!d || !agent::agentMayEmit(name))
             return refusal(errc::InvalidParams,
                            "'" + clipEcho(name) + "' is not an op a changeset may contain (ops.describe)",
@@ -699,7 +702,7 @@ void registerControlMethods(Service& service, ControlContext& ctx) {
                  {"notAvailable", notAllowed},
                  {"hint", "call again with names for each op's closed JSON Schema; a changeset may "
                           "contain only these ops (transport, hardware and file-touching media ops are "
-                          "the user's)"}});
+                          "the user's; Session View ops wait for a Session View)"}});
         };
         service.add(std::move(m));
     }
