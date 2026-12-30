@@ -23,6 +23,7 @@ private:
 
     // Position of the crosshairs.
     juce::Point<int> where;
+    juce::ModifierKeys pressMods;
 
     // Which head image to draw (randomly chosen).
     int headIndex = 0;
