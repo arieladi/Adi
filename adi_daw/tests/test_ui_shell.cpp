@@ -2539,6 +2539,23 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         check(splitCursor && headers.getMouseCursor() == juce::MouseCursor::NormalCursor,
               "the split line at a title's foot shows the resize cursor; the rest of the title does not");
         const int drumsTop = topOf(10);
+        {
+            const auto beforeReorder = submitter.nextUndo();
+            const auto titleFrom = at(14, 16), titleTo = at(10, 6);
+            headers.mouseDown(pressAt(headers, titleFrom));
+            headers.mouseDrag(dragAt(headers, titleFrom, titleTo));
+            check(headers.drop() && headers.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !headers.drop(),
+                  "Escape clears the track drop line");
+            headers.mouseDrag(dragAt(headers, titleFrom, at(10, 8)));
+            headers.mouseUp(dragAt(headers, titleFrom, titleTo));
+            root.frame();
+            const auto afterReorder = submitter.nextUndo();
+            check(order() == tree && (beforeReorder ? afterReorder && afterReorder->txnId == beforeReorder->txnId
+                                                   : !afterReorder),
+                  "a cancelled title drag leaves the track order and Undo unchanged");
+            if (order() != tree)
+                undo();
+        }
         auto shown = drag(14, at(10, 6));
         check(shown && shown->to.parent == 0 && shown->to.before == 10 && shown->y == drumsTop && shown->depth == 0 && lineShown &&
                   order() == bassFirst && root.undoTitle(false) == "Undo Move Track" && lanes.selection.track == 14,
