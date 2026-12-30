@@ -4,6 +4,7 @@
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/warp.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -39,6 +40,23 @@ std::optional<std::vector<std::byte>> markers(const Json& value){
     std::vector<std::byte> bytes(text.size()/2);for(std::size_t i=0;i<bytes.size();++i)bytes[i]=static_cast<std::byte>(nibble(text[2*i])*16+nibble(text[2*i+1]));return bytes;
 }
 SampleSettingsResult failure(SampleSettingsProblem p,std::string error={}){return {p,std::move(error),{}};}
+// The column names of `clip_warp_settings`, so the saved object reads as the row.
+constexpr std::array<const char*,9> warpFields{"preserve","loop_mode","transient_envelope","tones_grain","texture_grain","fluctuation","formants","envelope","seed"};
+Json encodeWarpControls(const SampleWarpControls& w) {
+    return {{warpFields[0],optional(w.preserve)},{warpFields[1],optional(w.loopMode)},{warpFields[2],optional(w.transientEnvelope)},
+        {warpFields[3],optional(w.tonesGrain)},{warpFields[4],optional(w.textureGrain)},{warpFields[5],optional(w.fluctuation)},
+        {warpFields[6],optional(w.formants)},{warpFields[7],optional(w.envelope)},{warpFields[8],optional(w.seed)}};
+}
+std::optional<SampleWarpControls> decodeWarpControls(const Json& value) {
+    if(value.is_null())return {};
+    if(!value.is_object() || value.size()!=warpFields.size())throw std::invalid_argument("sample Warp controls must name each control once");
+    for(const auto* field:warpFields)if(!value.contains(field))throw std::invalid_argument("sample Warp controls must name each control once");
+    SampleWarpControls w;
+    w.preserve=optionalInteger(value.at(warpFields[0]));w.loopMode=optionalInteger(value.at(warpFields[1]));w.transientEnvelope=optionalInteger(value.at(warpFields[2]));
+    w.tonesGrain=optionalReal(value.at(warpFields[3]));w.textureGrain=optionalReal(value.at(warpFields[4]));w.fluctuation=optionalReal(value.at(warpFields[5]));
+    w.formants=optionalReal(value.at(warpFields[6]));w.envelope=optionalInteger(value.at(warpFields[7]));w.seed=optionalInteger(value.at(warpFields[8]));
+    return w;
+}
 }
 SampleSettingsProblem validateSampleSettings(const SampleSettings& s,std::string& error) {
     if(audio::onAudioThread)return SampleSettingsProblem::Realtime;
@@ -53,6 +71,16 @@ SampleSettingsProblem validateSampleSettings(const SampleSettings& s,std::string
         if(s.signatureNumerator.has_value()!=s.signatureDenominator.has_value() || (s.signatureNumerator && (*s.signatureNumerator<1 || *s.signatureNumerator>255 || *s.signatureDenominator<1 || *s.signatureDenominator>128 || ((*s.signatureDenominator & (*s.signatureDenominator-1))!=0))))throw std::invalid_argument("invalid saved sample time signature");
         if(s.warpMarkers && (s.warpMarkers->size()>kMaxSampleWarpBytes || !audio::readWarpMap(*s.warpMarkers,s.sourceLength)))throw std::invalid_argument("invalid saved sample Warp map");
         if(s.warpEnabled && !s.warpMarkers)throw std::invalid_argument("saved sample Warp needs authored markers");
+        // The ranges are the CHECKs of `clip_warp_settings` and `clip_beat_origins`.
+        if(const auto& w=s.warpControls) {
+            const auto within=[](const std::optional<double>& v,double low,double high){return !v || (std::isfinite(*v) && *v>=low && *v<=high);};
+            const auto between=[](const std::optional<std::int64_t>& v,std::int64_t low,std::int64_t high){return !v || (*v>=low && *v<=high);};
+            const bool preserve=!w->preserve || *w->preserve==0 || (*w->preserve>=1 && *w->preserve<=32 && (*w->preserve & (*w->preserve-1))==0);
+            if(!preserve || !between(w->loopMode,0,2) || !between(w->transientEnvelope,0,100) || !within(w->tonesGrain,1,1000) || !within(w->textureGrain,1,1000) ||
+               !within(w->fluctuation,0,100) || !within(w->formants,0,100) || !between(w->envelope,8,256) || !between(w->seed,0,largest))
+                throw std::invalid_argument("invalid saved sample Warp controls");
+        }
+        if(s.beatOriginTicks && (*s.beatOriginTicks<0 || *s.beatOriginTicks>(std::int64_t{1}<<50)))throw std::invalid_argument("invalid saved sample 1.1.1 position");
         error.clear();return SampleSettingsProblem::None;
     }catch(const std::bad_alloc&){return SampleSettingsProblem::Resource;}
     catch(const std::exception& e){error=e.what();return SampleSettingsProblem::Invalid;}
@@ -60,13 +88,20 @@ SampleSettingsProblem validateSampleSettings(const SampleSettings& s,std::string
 Json encodeSampleSettings(const SampleSettings& s) {
     if(audio::onAudioThread)return {};
     std::string error;const auto valid=validateSampleSettings(s,error);if(valid==SampleSettingsProblem::Resource)throw std::bad_alloc();if(valid!=SampleSettingsProblem::None)throw std::invalid_argument(error.empty()?"invalid sample settings":error);
-    return {{"version",1},{"sample_rate",s.sampleRate},{"channels",s.channels},{"frames",s.frames},{"source_start",s.sourceStart},{"source_length",s.sourceLength},
+    Json out={{"version",1},{"sample_rate",s.sampleRate},{"channels",s.channels},{"frames",s.frames},{"source_start",s.sourceStart},{"source_length",s.sourceLength},
         {"warp_enabled",s.warpEnabled},{"warp_mode",s.warpMode},{"warp_markers",s.warpMarkers?Json(hex(*s.warpMarkers)):Json(nullptr)},
         {"transpose_semis",s.transposeSemis},{"formant_shift",s.formantShift},{"gain_db",s.gainDb},{"reverse",s.reverse},{"channel_mode",s.channelMode},
         {"loop_enabled",s.loopEnabled},{"muted",s.muted},{"content_offset_ticks",s.contentOffsetTicks},{"loop_start_ticks",s.loopStartTicks},{"loop_length_ticks",optional(s.loopLengthTicks)},{"end_marker_ticks",optional(s.endMarkerTicks)},
         {"fade_in_ticks",s.fadeInTicks},{"fade_out_ticks",s.fadeOutTicks},{"fade_in_curve",s.fadeInCurve},{"fade_out_curve",s.fadeOutCurve},{"fade_in_tension",optional(s.fadeInTension)},{"fade_out_tension",optional(s.fadeOutTension)},
         {"content_offset_ns",optional(s.contentOffsetNs)},{"loop_begin_ns",optional(s.loopBeginNs)},{"loop_end_ns",optional(s.loopEndNs)},{"source_end_ns",optional(s.sourceEndNs)},
         {"fade_clock_ns",encodeClock(s.fadeClockNs)},{"fade_clock_ticks",encodeClock(s.fadeClockTicks)},{"signature_numerator",optional(s.signatureNumerator)},{"signature_denominator",optional(s.signatureDenominator)}};
+    // A default without the 1.30 values keeps the version 1 shape, byte for byte.
+    if(s.warpControls || s.beatOriginTicks) {
+        out["version"]=2;
+        out["clip_warp_settings"]=s.warpControls?encodeWarpControls(*s.warpControls):Json(nullptr);
+        out["beat_origin_ticks"]=optional(s.beatOriginTicks);
+    }
+    return out;
 }
 SampleSettingsResult decodeSampleSettings(const Json& json) {
     // Not failure(): its error argument is a second string, which MSVC's Debug CRT
@@ -74,9 +109,11 @@ SampleSettingsResult decodeSampleSettings(const Json& json) {
     if(audio::onAudioThread)return {SampleSettingsProblem::Realtime,{},{}};
     try {
         if(!json.is_object() || !json.contains("version") || !json.at("version").is_number_integer())return failure(SampleSettingsProblem::Invalid,"invalid sample settings envelope");
-        if(json.at("version")!=1)return failure(SampleSettingsProblem::Unsupported,"unsupported sample settings version");
-        // Exact current shape. Unknown future fields are never silently lost.
-        if(json.size()!=34)return failure(SampleSettingsProblem::Unsupported,"unsupported sample settings fields");
+        const auto version=json.at("version");
+        if(version!=1 && version!=2)return failure(SampleSettingsProblem::Unsupported,"its saved default comes from a newer ADI");
+        // Exact shape of each version. Unknown future fields are never silently lost.
+        if(json.size()!=(version==1?34U:36U) || (version==2 && (!json.contains("clip_warp_settings") || !json.contains("beat_origin_ticks"))))
+            return failure(SampleSettingsProblem::Unsupported,"its saved default holds a setting this ADI does not know");
         SampleSettings s;
         const auto rate=integer(json.at("sample_rate")),channels=integer(json.at("channels")),frames=integer(json.at("frames")),first=integer(json.at("source_start")),length=integer(json.at("source_length"));
         if(rate<1 || rate>768000 || channels<1 || channels>64 || frames<1 || first<0 || length<1)return failure(SampleSettingsProblem::Invalid,"invalid saved sample dimensions");
@@ -87,6 +124,7 @@ SampleSettingsResult decodeSampleSettings(const Json& json) {
         s.fadeInTicks=integer(json.at("fade_in_ticks"));s.fadeOutTicks=integer(json.at("fade_out_ticks"));s.fadeInCurve=integer(json.at("fade_in_curve"));s.fadeOutCurve=integer(json.at("fade_out_curve"));s.fadeInTension=optionalReal(json.at("fade_in_tension"));s.fadeOutTension=optionalReal(json.at("fade_out_tension"));
         s.contentOffsetNs=optionalInteger(json.at("content_offset_ns"));s.loopBeginNs=optionalInteger(json.at("loop_begin_ns"));s.loopEndNs=optionalInteger(json.at("loop_end_ns"));s.sourceEndNs=optionalInteger(json.at("source_end_ns"));s.fadeClockNs=decodeClock(json.at("fade_clock_ns"));s.fadeClockTicks=decodeClock(json.at("fade_clock_ticks"));
         s.signatureNumerator=optionalInteger(json.at("signature_numerator"));s.signatureDenominator=optionalInteger(json.at("signature_denominator"));
+        if(version==2){s.warpControls=decodeWarpControls(json.at("clip_warp_settings"));s.beatOriginTicks=optionalInteger(json.at("beat_origin_ticks"));}
         std::string error;const auto valid=validateSampleSettings(s,error);if(valid!=SampleSettingsProblem::None)return failure(valid,error);return {SampleSettingsProblem::None,{},std::move(s)};
     }catch(const std::bad_alloc&){return failure(SampleSettingsProblem::Resource);}
     catch(const std::exception& e){return failure(SampleSettingsProblem::Invalid,e.what());}
