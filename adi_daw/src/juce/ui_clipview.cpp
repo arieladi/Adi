@@ -3146,6 +3146,25 @@ void NoteEditor::mouseDoubleClick(const juce::MouseEvent &e) {
         audition(track, *key);
 }
 bool NoteEditor::keyPressed(const juce::KeyPress &key) {
+    // Cancel the edit before ordinary Escape can clear the selection it acts on.
+    if (key == juce::KeyPress::escapeKey &&
+        (drag_ == Drag::Move || drag_ == Drag::Start || drag_ == Drag::End || drag_ == Drag::Draw ||
+         drag_ == Drag::Velocity || drag_ == Drag::LaneDraw || drag_ == Drag::Shape || drag_ == Drag::Handle ||
+         drag_ == Drag::Trim || drag_ == Drag::Stretch || drag_ == Drag::Chance || drag_ == Drag::Deviation)) {
+        drag_ = Drag::None;
+        dragTicks_ = 0;
+        dragKeys_ = 0;
+        copying_ = false;
+        shapePreview_.clear();
+        trimPreview_.clear();
+        handle_ = LaneHandle::None;
+        stretchNotes_.clear();
+        stretchPart_ = StretchPart::None;
+        melody_.clear();
+        releasePianoPreview();
+        repaint();
+        return true;
+    }
     if (panel.toolsTab() >= 3 && panel.midiTools() && panel.midiTools()->keyPressed(key)) return true;
     if (!panel.finishTool()) return true;
     if (panel.root.playComputerMidiKey(key))
@@ -4914,6 +4933,7 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
                 stepBy(part_, step);
             return true;
         };
+        enableDragEscape();
         onDragStart = [this] {
             if (isDiscreteEdit())
                 return;
@@ -4933,7 +4953,7 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
         onDragEnd = [this] {
             if (isDiscreteEdit() || owner_.pressed_ != field_)
                 return;
-            const double delta = owner_.dragAmount_;
+            const double delta = isCancellingDrag() ? 0. : owner_.dragAmount_;
             owner_.cancelFieldDrag();
             if (delta != 0. && owner_.details() && owner_.clip() == clipAtPress_ && owner_.fieldEnabled(field_)) {
                 const bool precise = takesFractions();

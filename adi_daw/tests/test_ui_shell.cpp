@@ -22,6 +22,7 @@
 #include "../src/juce/ui_floating.hpp"
 #include "../src/juce/ui_settings.hpp"
 #include "../src/juce/ui_shell.hpp"
+#include "ui_escape_drag.hpp"
 #include "../src/juce/ui_groove_file.hpp"
 #include "../src/juce/ui_midi_tools.hpp"
 #include "../src/juce/ui_midi_layout.hpp"
@@ -764,6 +765,21 @@ juce::MouseEvent dragAt(juce::Component &c, juce::Point<float> from, juce::Point
     const auto now = juce::Time::getCurrentTime();
     return {juce::Desktop::getInstance().getMainMouseSource(), at, mods, 1.f, 0.f, 0.f, 0.f, 0.f, &c, &c, now, from,
             now - juce::RelativeTime::milliseconds(heldMs), 1, true};
+}
+void escapeHeldEdit(AdiRootComponent &root, juce::Component &target, juce::Point<float> from,
+                    juce::Point<float> to, juce::ModifierKeys mods, const char *control) {
+    auto &store = root.editStore();
+    const auto before = digestProject(store).text;
+    const auto head = History(store).head();
+    const auto unchanged = [&] { return History(store).head() == head && digestProject(store).text == before; };
+    target.mouseDown(pressAt(target, from, mods));
+    target.mouseDrag(dragAt(target, from, to, mods));
+    check(target.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && unchanged(),
+          (std::string(control) + " cancels before release").c_str());
+    target.mouseDrag(dragAt(target, from, to.translated(3.f, 3.f), mods));
+    target.mouseUp(dragAt(target, from, to.translated(6.f, 6.f), mods));
+    root.frame();
+    check(unchanged(), (std::string(control) + " leaves the song and history intact after release").c_str());
 }
 void sharedValueSlider(const std::filesystem::path &dir) {
     // Test the arithmetic exactly, including the fused multiply-add result from the rack send.
@@ -2542,6 +2558,23 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
         check(splitCursor && headers.getMouseCursor() == juce::MouseCursor::NormalCursor,
               "the split line at a title's foot shows the resize cursor; the rest of the title does not");
         const int drumsTop = topOf(10);
+        {
+            const auto beforeReorder = submitter.nextUndo();
+            const auto titleFrom = at(14, 16), titleTo = at(10, 6);
+            headers.mouseDown(pressAt(headers, titleFrom));
+            headers.mouseDrag(dragAt(headers, titleFrom, titleTo));
+            check(headers.drop() && headers.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !headers.drop(),
+                  "Escape clears the track drop line");
+            headers.mouseDrag(dragAt(headers, titleFrom, at(10, 8)));
+            headers.mouseUp(dragAt(headers, titleFrom, titleTo));
+            root.frame();
+            const auto afterReorder = submitter.nextUndo();
+            check(order() == tree && (beforeReorder ? afterReorder && afterReorder->txnId == beforeReorder->txnId
+                                                   : !afterReorder),
+                  "a cancelled title drag leaves the track order and Undo unchanged");
+            if (order() != tree)
+                undo();
+        }
         auto shown = drag(14, at(10, 6));
         check(shown && shown->to.parent == 0 && shown->to.before == 10 && shown->y == drumsTop && shown->depth == 0 && lineShown &&
                   order() == bassFirst && root.undoTitle(false) == "Undo Move Track" && lanes.selection.track == 14,
@@ -3025,6 +3058,19 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
     const auto stepsBefore = submitter.nextUndo()->txnId;
     const juce::Point<float> grab{static_cast<float>(lanes.x(bar3)) + 6.f, 10.f};
     const juce::Point<float> twoLater{grab.x + static_cast<float>(lanes.x(bar3 + 2 * q) - lanes.x(bar3)) + 7.f, 10.f};
+    scrub.mouseDown(pressAt(scrub, grab));
+    scrub.mouseDrag(dragAt(scrub, grab, twoLater));
+    check(scrub.movingTo() == bar3 + 2 * q && lanesView.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) &&
+              scrub.movingTo() == -1, "Escape drops the time signature preview");
+    scrub.mouseDrag(dragAt(scrub, grab, twoLater.translated(5.f, 0.f)));
+    scrub.mouseUp(dragAt(scrub, grab, twoLater));
+    root.frame();
+    check(meterOf(bar3) == "5/4" && submitter.nextUndo()->txnId == stepsBefore,
+          "after Escape the time signature stays put without a new Undo step");
+    if (submitter.nextUndo()->txnId != stepsBefore) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
     scrub.mouseDown(pressAt(scrub, grab));
     scrub.mouseDrag(dragAt(scrub, grab, twoLater));
     scrub.mouseUp(dragAt(scrub, grab, grab));
@@ -3894,6 +3940,24 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     const auto q = textproj::kPPQ;
     const auto tempoMatches = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
 
+    for (auto *field : {&bar.tempo, &bar.signature, &bar.position, &bar.loopStart, &bar.loopLength}) {
+        const auto originalLoop = loopRange();
+        const auto originalInsert = insert();
+        press(*field, 0);
+        drag(*field, 0, 16.f);
+        check(field->isValueDragging() && field->getValue() != 0., "the Control Bar field has moved");
+        check(field->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !field->isValueDragging(),
+              "Escape ends the Control Bar drag");
+        drag(*field, 0, 20.f);
+        release(*field, 0, 20.f);
+        check(!submitter.canUndo() && tempoMatches(bpm(), 120) && meter().numerator == 4 &&
+                  loopRange() == originalLoop && insert() == originalInsert && field->getValue() == 0. && bar.editing() == nullptr,
+              "after Escape the Control Bar field and song stay put with no Undo step");
+        if (submitter.canUndo())
+            root.command(AppCommands::Undo);
+        root.frame();
+    }
+
     // One drag can move through several steps without writing intermediate undo transactions.
     for (const int part : {0, 2}) {
         press(bar.tempo, part);
@@ -4361,6 +4425,34 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
         check(findSend(root.reader().sends(), 3, 5) == nullptr && audio->sendOn(0), "undone: no row, the send reads on");
     }
 
+    const auto escapeMixerDrag = [&](MixerStrip &strip, juce::Slider &slider, float dy) {
+        const auto prior = History(*store).head();
+        const auto level = slider.getValue();
+        const auto start = slider.getLocalBounds().getCentre().toFloat();
+        const auto target = start.translated(0.f, dy);
+        const auto button = juce::ModifierKeys::leftButtonModifier;
+        slider.mouseDown(pressAt(slider, start, button));
+        slider.mouseDrag(dragAt(slider, start, target, button));
+        check(slider.getValue() != level, "the mixer control moved before Escape");
+        check(strip.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !strip.dragging() &&
+                  std::abs(slider.getValue() - level) < 1.e-8, "Escape restores the mixer control immediately");
+        slider.mouseDrag(dragAt(slider, start, target.translated(0.f, -4.f), button));
+        slider.mouseUp(dragAt(slider, start, target, button));
+        root.frame();
+        check(History(*store).head() == prior && std::abs(slider.getValue() - level) < 1.e-8,
+              "continued movement after Escape leaves the mixer control and Undo alone");
+    };
+    test::escapeSliders(*store, nullptr, check, {
+        {"Track volume without preview", &audio->volume, audio},
+        {"Track pan without preview", &audio->pan, audio},
+    });
+    escapeMixerDrag(*audio, a, -35.f);
+    check(!findSend(root.reader().sends(), 3, 5), "Escape cancels a first send drag without creating a send");
+    if (findSend(root.reader().sends(), 3, 5)) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
+
     // A typed value commits at once: the row and its level, one undo step.
     audio->sendKnobs()[0]->setValue(-12, juce::sendNotificationSync);
     root.frame();
@@ -4378,6 +4470,35 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.command(AppCommands::Redo), "redo");
     root.frame();
     check(a.getTextFromValue(a.getValue()) == "-12", "and back at -12 dB");
+    {
+        int started = 0, released = 0, cancelled = 0;
+        root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &, std::optional<double>, const std::string &) {
+            ++started;
+            return true;
+        };
+        root.mixerDrag = [](double) { return true; };
+        root.endMixerDrag = [&] { ++released; return true; };
+        root.cancelMixerDrag = [&] { ++cancelled; };
+        test::escapeSliders(*store, nullptr, check, {{"Existing send", &a, audio, true, true}});
+        check(started == 1 && cancelled == 1 && released == 0 && !audio->dragging(),
+              "two Escapes close a single send preview exactly once");
+        root.beginMixerDrag = {};
+        root.mixerDrag = {};
+        root.endMixerDrag = {};
+        root.cancelMixerDrag = {};
+        const auto prior = History(*store).head();
+        const auto start = b.getLocalBounds().getCentre().toFloat();
+        const auto raised = start.translated(0.f, -36.f);
+        const auto left = juce::ModifierKeys::leftButtonModifier;
+        b.mouseDown(pressAt(b, start, left));
+        b.mouseDrag(dragAt(b, start, raised, left));
+        b.mouseUp(dragAt(b, start, raised, left));
+        root.frame();
+        check(findSend(root.reader().sends(), 3, 6) && History(*store).head() != prior,
+              "a new send still commits after cancelling another send twice");
+        if (History(*store).head() != prior) check(root.command(AppCommands::Undo), "undo the new send");
+        root.frame();
+    }
 
     const auto buttonFill = [](juce::TextButton &button) {
         const int width = std::max(1, button.getWidth()), height = std::max(1, button.getHeight());
@@ -4866,6 +4987,10 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
             check(std::abs(root.current()->cue.volumeDb + 12) < 1e-9 && root.undoTitle(false) == title,
                   "a direct Cue Volume set updates the project without an undo step");
             const auto head = [&] { return submitter.nextUndo() ? submitter.nextUndo()->txnId : 0; };
+            escapeMixerDrag(*mainStrip, cueVolume, 30.f);
+            check(std::abs(root.current()->cue.volumeDb + 12) < 1e-9, "Escape leaves the saved Cue Volume alone");
+            if (std::abs(root.current()->cue.volumeDb + 12) >= 1e-9)
+                cueVolume.setValue(-12, juce::sendNotificationSync);
             const auto beforeNudge = head();
             const bool nudged = cueVolume.keyPressed(juce::KeyPress(juce::KeyPress::upKey)) &&
                                std::abs(root.current()->cue.volumeDb + 11.9) < 1e-9 && head() != beforeNudge;
@@ -5278,6 +5403,12 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
                   "10.01 ms typed is the same sample on the grid: nothing written, the box back at 10.00");
         }
         if (column != nullptr) {
+            escapeMixerDrag(*column, column->delay, -20.f);
+            check(root.reader().findTrack(3)->delaySamples == 441, "Escape leaves Track Delay unchanged");
+            if (submitter.nextUndo()->txnId != stepTen) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
             // The first pixel leaves the delay alone. Further motion changes whole milliseconds.
             const auto centre = column->delay.getLocalBounds().getCentre().toFloat();
             const auto up = centre.translated(0.f, -20.f);
@@ -7151,6 +7282,19 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
     const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
     const auto target = kick->getLocalPoint(hat, centre(*hat));
+    for (int flags : {0, layerModifier}) {
+        const auto atPress = OpJournal(store).headSeq();
+        const auto mods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | flags);
+        kick->mouseDown(pressAt(*kick, centre(*kick), mods));
+        kick->mouseDrag(dragAt(*kick, centre(*kick), target, mods));
+        check(advance(juce::KeyPress::escapeKey, flags), "Escape cancels either pad move or layer");
+        kick->mouseDrag(dragAt(*kick, centre(*kick), target.translated(2.f, 0.f), mods));
+        kick->mouseUp(dragAt(*kick, centre(*kick), target, mods));
+        refresh();
+        check(from == -1 && to == -1 && OpJournal(store).headSeq() == atPress &&
+                  kick->getName() == "Kick" && hat->getName() == "Hat",
+              "further pad movement and release keep both Receive notes and the history");
+    }
     kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
     advance(juce::KeyPress::upKey, 0);
@@ -7314,6 +7458,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
               choke()->getNumItems()==17, "SC-295: the note chooser includes the GM name, pitch and number");
     receive()->setSelectedId(37, juce::sendNotificationSync);
     refresh();
+    test::escapeSliders(store, document.get(), check, {{"Drum play note", play(), play()}});
     play()->setValue(60., juce::sendNotificationSync);
     refresh();
     choke()->setSelectedId(17, juce::sendNotificationSync);
@@ -7358,6 +7503,7 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
               send() && send()->getValue()==-150. && !send()->getBounds().isEmpty(),
           "SC-295: send A starts off and the return below the chains feeds the rack");
     if (!send() || !output()) return;
+    test::escapeSliders(store, document.get(), check, {{"Drum return send", send(), send()}});
     check(send()->getNormalisableRange().snapToLegalValue(-9.1) == -9.1,
           "SC-295: the rack send snaps to a single decimal before its change callback");
     send()->setValue(-9., juce::sendNotificationSync);
@@ -7592,6 +7738,19 @@ void rackMixer(AppCommands &commands, const std::filesystem::path &dir, bool sta
     root.mixerDrag = [&](double coordinate) { return document->mixerDrag(coordinate); };
     root.endMixerDrag = [&] { return document->endMixerDrag(); };
     root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    const auto rackBegin = root.beginMixerDrag;
+    for (const bool livePreview : {false, true}) {
+        if (!livePreview) root.beginMixerDrag = {};
+        else root.beginMixerDrag = rackBegin;
+        auto *held = chain(75);
+        test::escapeSliders(store, document.get(), check, {
+            {"Chain volume", &held->volume, held, livePreview},
+            {"Chain pan", &held->pan, held, livePreview},
+        });
+        refresh();
+        check(!held->dragging() && db.execAndGet("SELECT count(*) FROM rack_chain_mix").getInt() == 0,
+              "no chain mix rows on Escape with or without a live preview");
+    }
     auto &fader = chain(75)->volume;
     fader.onDragStart();
     fader.setValue(-14., juce::sendNotificationSync);
@@ -11955,6 +12114,12 @@ void colorCabTile(AppCommands &commands, const std::filesystem::path &dir) {
               editable[0]->getTitle() == "Gamma" && editable[1]->getTitle() == "Smoothing" &&
               editable[2]->getTitle() == "Pitch", "SC-504: Gamma, Smoothing and Pitch are labelled on the card");
     if (!editable[0]) return;
+    const auto beforeCancel = designRequests;
+    test::escapeSliders(document->store(), document.get(), check, {
+        {"Cab Gamma", editable[0], editable[0]}, {"Cab Smoothing", editable[1], editable[1]},
+        {"Cab Pitch", editable[2], editable[2]},
+    });
+    check(!pending && designRequests == beforeCancel, "no rebuild for cancelled cab knobs");
     editable[0]->setValue(.75, juce::sendNotificationSync);
     check(pending && pending->colorCabOptions && pending->colorCabOptions->gamma == .75 &&
               finishBuild(), "SC-504: turning a knob queues and commits a design rebuild");
@@ -12193,6 +12358,26 @@ void oneShotTile(AppCommands &commands, const std::filesystem::path &dir) {
         tile.mouseDrag(dragAt(tile, handle, slipped, left));
         tile.mouseUp(dragAt(tile, handle, slipped));
         check(events.empty(), "slipping one pixel on a sample trim handle emits no parameter gesture");
+        const auto trimHead = History(document->store()).head();
+        const auto songBeforeTrim = digestProject(document->store()).text;
+        for (const bool start : {true, false}) {
+            const auto point = start ? handle : handle.withX(static_cast<float>(bounds.getRight() - 1));
+            const auto target = point.translated(start ? 8.f : -8.f, 0.f);
+            for (const int mode : {0, 1, 2}) {
+                events.clear();
+                tile.mouseDown(pressAt(tile, point, left));
+                if (mode != 0) tile.mouseDrag(dragAt(tile, point, target, left));
+                if (mode == 2) panels[0]->cancelInteractions();
+                else check(tile.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "Escape consumes sample trim");
+                const auto expected = mode == 0 ? std::vector<Kind>{} : std::vector<Kind>{Kind::Begin, Kind::Value, Kind::Cancel};
+                check(events == expected, "each held sample edge closes exactly once");
+                tile.mouseDrag(dragAt(tile, point, target, left));
+                tile.mouseUp(dragAt(tile, point, target));
+                check(events == expected && History(document->store()).head() == trimHead &&
+                          digestProject(document->store()).text == songBeforeTrim, "no sample trim on late motion or release");
+            }
+        }
+        events.clear();
         const auto moved = handle.translated(4.f, 0.f);
         tile.mouseDown(pressAt(tile, handle, left));
         tile.mouseDrag(dragAt(tile, handle, moved, left));
@@ -18000,6 +18185,20 @@ void midiDeviceLearn(const std::filesystem::path &dir) {
     check(begins == 1 && ends == 1 && std::abs(root.automationCurrent(*chosen) - raw / 127.) < .001 &&
               History(doc->store()).head() != head && doc->ops().undo().ok && History(doc->store()).head() == head,
           "SC-59: with its view closed a device still receives one turn on the correct native parameter");
+    // A controller message that failed to acquire a mouse-held parameter must leave its envelope playing.
+    const auto lane = automationLaneSpec(*chosen, original, 41);
+    check(doc->ops().submit(automation::createLane(lane)).ok && doc->synchronise(), "a mapped device envelope");
+    root.overrideLane = [&](std::int64_t laneId) { return doc->overrideAutomationLane(laneId); };
+    const auto beforeBump = History(doc->store()).head();
+    using Message = engine::ParamEventKind;
+    check(doc->parameterGesture(id, chosen->nativeParamId, Message::Begin, original), "mouse owns the mapped knob");
+    input(raw == 110 ? 100 : 22);
+    root.settleRemoteMidi();
+    check(begins == 1 && ends == 1 && !doc->session().automationOverridden() &&
+              History(doc->store()).head() == beforeBump,
+          "a rejected MIDI turn never opens, overrides automation or settles the mouse drag");
+    check(doc->parameterGesture(id, chosen->nativeParamId, Message::Cancel, original),
+          "the mouse can still cancel its own gesture");
 }
 // Compare, a chain preset and a track default act at once, without the 250 ms a mapped knob rests before
 // its turn is written. The turn stays on the side it was made on, and the saved values are the heard ones.
@@ -19071,6 +19270,48 @@ void midiLearnModes(const std::filesystem::path &dir) {
     const bool volumeEnded = document->endMixerDrag(902);
     document->stopRecording();
     check(volumeEnded && steps(mark) == 2, "SC-59: two recorded bound drags give one Undo step each");
+    // A refused bound preview must leave the lane playing, just like a refused device Begin.
+    check(document->ops().submit(automation::createLane(automationLaneSpec(panTarget(40), pan(), 91))).ok &&
+              document->synchronise(), "pan lane for a refused MIDI turn");
+    root.overrideLane = [&](std::int64_t laneId) { return document->overrideAutomationLane(laneId); };
+    root.frame();
+    MixerStrip *mappedStrip = nullptr;
+    for (const auto &strip : root.mixer.strips())
+        if (strip->track() == 40) mappedStrip = strip.get();
+    check(mappedStrip != nullptr, "the mapped mixer strip is present");
+    if (mappedStrip) {
+        auto &control = mappedStrip->pan;
+        const auto savedPan = control.getValue();
+        const auto pressPoint = control.getLocalBounds().getCentre().toFloat();
+        const auto motion = pressPoint.translated(0.f, savedPan > 0. ? 28.f : -28.f);
+        const juce::ModifierKeys button(juce::ModifierKeys::leftButtonModifier);
+        const auto songBefore = digestProject(store).text;
+        const auto undoBefore = History(store).head();
+        control.mouseDown(pressAt(control, pressPoint, button));
+        control.mouseDrag(dragAt(control, pressPoint, motion, button));
+        const auto previewPan = control.getValue();
+        const int opened = begins;
+        input(32, previewPan < 0. ? 115 : 10);
+        check(previewPan != savedPan && mappedStrip->dragging() && document->mixerDragging() &&
+                  begins == opened && control.getValue() == previewPan && !document->session().overriddenLanes().contains(91),
+              "a MIDI turn cannot take over a held pan or its active lane");
+        check(mappedStrip->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "cancel the held pan");
+        control.mouseDrag(dragAt(control, pressPoint, motion.translated(0.f, 6.f), button));
+        control.mouseUp(dragAt(control, pressPoint, motion, button));
+        root.settleRemoteMidi();
+        check(!document->mixerDragging() && History(store).head() == undoBefore && digestProject(store).text == songBefore &&
+                  !document->session().overriddenLanes().contains(91) && std::abs(control.getValue() - savedPan) < 1.e-8,
+              "mouse release and MIDI settle leave the original pan, lane, song and history");
+    }
+    int refused = 0;
+    root.beginBoundDrag = [&](std::int64_t, const gesture::RelativeScalarSelection &, const std::string &) {
+        ++refused;
+        return false;
+    };
+    input(32, pan() < 0 ? 110 : 17);
+    root.settleRemoteMidi();
+    check(refused == 1 && !document->session().overriddenLanes().contains(91),
+          "refusing the bound drag does not override the mapped mixer lane");
     root.beginMixerDrag = {};
     root.mixerDrag = {};
     root.endMixerDrag = {};
@@ -21286,6 +21527,42 @@ void adaptiveSubQuarterGrid(AppCommands &commands, const std::filesystem::path &
 // on an empty MIDI lane, Insert Empty MIDI Clip(s) on a time selection), and its notes are added,
 // moved, resized, given velocities and deleted with the mouse and the keys, each gesture one undo
 // step, a drag previewed while it is held, and a refused op leaving the notes as they were.
+// Repeat an edit just before its normal release test, cancelling instead of committing.
+void escapeNoteDrag(AdiRootComponent &root, OpSubmitter &ops, juce::Point<float> start, juce::Point<float> end,
+                    const char *what, juce::ModifierKeys mods = {}) {
+    auto &ed = root.clipView.notes;
+    const auto head = [&] { return ops.nextUndo() ? ops.nextUndo()->txnId : 0; };
+    const auto prior = head();
+    const auto song = digestProject(root.editStore()).text;
+    ed.mouseDown(pressAt(ed, start, mods));
+    ed.mouseDrag(dragAt(ed, start, end, mods));
+    const auto chosen = ed.selected();
+    const auto clear = [&] {
+        for (const auto &note : root.clipView.details()->notes) {
+            const auto shown = ed.shown(note);
+            if (shown.startTicks != note.startTicks || shown.durationTicks != note.durationTicks ||
+                shown.velocity != note.velocity || shown.key != note.key || shown.probability != note.probability ||
+                shown.variation.deviation != note.variation.deviation)
+                return false;
+        }
+        return ed.drawnSteps().empty() && ed.shapedVelocities().empty() && ed.trimmedLengths().empty();
+    };
+    check(!clear(), (std::string(what) + " has a preview").c_str());
+    const bool handled = ed.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+    check(handled && clear() && ed.selected() == chosen && head() == prior && digestProject(root.editStore()).text == song,
+          (std::string("Escape drops only the preview for ") + what).c_str());
+    ed.mouseDrag(dragAt(ed, start, end.translated(1.f, 1.f), mods));
+    ed.mouseUp(dragAt(ed, start, end, mods));
+    root.frame();
+    check(clear() && head() == prior && ed.selected() == chosen && digestProject(root.editStore()).text == song,
+          (std::string("no edit on release for ") + what).c_str());
+    if (head() != prior) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
+    if (ed.selected() != chosen)
+        ed.select(chosen);
+}
 void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "clip-view-notes.adi", err);
@@ -21391,6 +21668,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
           "a double-click adds E3 on the second beat, a beat long, velocity 100, selected, one undo step");
 
     // Dragged by its body: a grid step later and two keys up, previewed while held, one step on release.
+    escapeNoteDrag(root, submitter, centre(0), centre(0).translated(static_cast<float>(step), 0.f), "note move");
     auto from = centre(0);
     ed.mouseDown(pressAt(ed, from));
     ed.mouseDrag(dragAt(ed, from, {from.x + static_cast<float>(step), from.y - static_cast<float>(2 * kh)}));
@@ -21405,6 +21683,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     // Its end edge dragged a step right: twice as long.
     auto box = *ed.boxOf(note(0));
     from = {static_cast<float>(static_cast<int>(box.x + box.width) - 2), static_cast<float>(box.y + box.height / 2)};
+    escapeNoteDrag(root, submitter, from, from.translated(static_cast<float>(step), 0.f), "note end");
     ed.mouseDown(pressAt(ed, from));
     ed.mouseDrag(dragAt(ed, from, {from.x + static_cast<float>(step), from.y}));
     ed.mouseUp(pressAt(ed, {from.x + static_cast<float>(step), from.y}));
@@ -21416,6 +21695,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     // takes both back.
     box = *ed.boxOf(note(0));
     from = {static_cast<float>(static_cast<int>(box.x) + 1), static_cast<float>(box.y + box.height / 2)};
+    escapeNoteDrag(root, submitter, from, from.translated(static_cast<float>(step), 0.f), "note start");
     ed.mouseDown(pressAt(ed, from));
     ed.mouseDrag(dragAt(ed, from, {from.x + static_cast<float>(step), from.y}));
     ed.mouseUp(pressAt(ed, {from.x + static_cast<float>(step), from.y}));
@@ -21432,6 +21712,7 @@ void clipViewNotes(AppCommands &commands, const std::filesystem::path &dir) {
     const float markerX = static_cast<float>(vel.getX() + static_cast<int>(ed.time.x(2 * bar + note(0).startTicks)));
     const int downTo = static_cast<int>(velocityY(50, vTop, vHeight));
     const juce::Point<float> marker(markerX, static_cast<float>(static_cast<int>(velocityY(100, vTop, vHeight))));
+    escapeNoteDrag(root, submitter, marker, {markerX, static_cast<float>(downTo)}, "velocity");
     ed.mouseDown(pressAt(ed, marker));
     ed.mouseDrag(dragAt(ed, marker, {markerX, static_cast<float>(downTo)}));
     ed.mouseUp(pressAt(ed, {markerX, static_cast<float>(downTo)}));
@@ -22144,6 +22425,39 @@ void arrangementScrubEdgeScroll(AppCommands &commands, const std::filesystem::pa
     check(scrub.locatorAt(from.x) == locator.front().id, "the locator is hit off-centre");
     const auto grab = geometry.tick(from.x) - beat;
     const auto quick = from.translated(80.f, 0.f);
+    const auto cancelScrub = [&](juce::Point<float> start, const auto &previewing, const auto &unchanged,
+                                 bool withSelection = false) {
+        const auto beforeDrag = History(document->store()).head();
+        const auto to = start.translated(80.f, 0.f);
+        scrub.mouseDown(pressAt(scrub, start));
+        scrub.mouseDrag(dragAt(scrub, start, to));
+        check(previewing(), "the scrub marker or brace is being dragged");
+        if (withSelection) arrangement.takeSelection = ArrangementView::TakeSelection{4, 1, 0, beat};
+        check(arrangement.canvas.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !previewing(),
+              "Escape on the lanes clears the scrub preview");
+        if (withSelection) {
+            check(arrangement.takeSelection.has_value(), "a held locator gets Escape before the take selection");
+            arrangement.takeSelection.reset();
+        }
+        scrub.mouseDrag(dragAt(scrub, start, to.translated(5.f, 0.f)));
+        scrub.mouseUp(dragAt(scrub, start, to));
+        root.frame();
+        check(unchanged() && History(document->store()).head() == beforeDrag,
+              "after Escape even further movement and release leave the scrub position and Undo alone");
+        if (History(document->store()).head() != beforeDrag) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+    };
+    cancelScrub(from, [&] { return scrub.locatorMovingTo() >= 0; },
+                [&] { return locatorsOf(*root.reader().get()).front().pos == beat; });
+    cancelScrub(from, [&] { return scrub.locatorMovingTo() >= 0; },
+                [&] { return locatorsOf(*root.reader().get()).front().pos == beat; }, true);
+    for (const auto point : {leftEnd, box.getCentre(), juce::Point<float>(box.getRight(), box.getCentreY())})
+        cancelScrub(point, [&] { return scrub.braceMoving().has_value(); }, [&] {
+            const auto loop = loopOf(root.reader().transport());
+            return loop.start == 2 * beat && loop.end == 4 * beat;
+        });
     const auto beforeMove = History(document->store()).head();
     scrub.mouseDown(pressAt(scrub, from));
     scrub.mouseUp(dragAt(scrub, from, quick));
@@ -22793,6 +23107,8 @@ void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &
     const auto initial = OpJournal(document->store()).headSeq();
     const auto from = editor.pointPosition(modPoints[0]);
     const auto to = editor.pointPosition({1, 2 * beat, 0.5});
+    escapeHeldEdit(root, editor, from, to, {}, "Controller breakpoint");
+    escapeHeldEdit(root, editor, to, to.translated(12.f, -12.f), {}, "New controller breakpoint");
     editor.mouseDown(pressAt(editor, from));
     editor.mouseDrag(dragAt(editor, from, to));
     check(OpJournal(document->store()).headSeq() == initial,
@@ -23032,6 +23348,34 @@ class ClipFieldGesture {
     juce::Point<float> at_;
     ValueSlider *slider_;
 };
+void escapeClipField(AdiRootComponent &root, OpSubmitter &ops, ClipViewPanel::Field field, float delta = -8.f) {
+    auto &panel = root.clipView;
+    const auto point = panel.fieldBox(field).getCentre().toFloat();
+    const ClipFieldGesture gesture(panel, point);
+    auto *slider = gesture.slider();
+    if (!slider) return;
+    const auto head = [&] { return ops.nextUndo() ? ops.nextUndo()->txnId : 0; };
+    const auto prior = head();
+    const auto song = digestProject(root.editStore()).text;
+    const auto text = slider->getTextFromValue(0.);
+    gesture.down();
+    gesture.drag(point.translated(0.f, delta));
+    check(slider->isValueDragging() && slider->getValue() != 0., "Clip View field drag started");
+    check(slider->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !slider->isValueDragging() &&
+              slider->getTextFromValue(0.) == text && head() == prior && digestProject(root.editStore()).text == song,
+          "Escape removes the Clip View field preview");
+    const auto further = point.translated(0.f, 1.5f * delta);
+    gesture.drag(further);
+    gesture.up(further);
+    root.frame();
+    check(head() == prior && digestProject(root.editStore()).text == song && slider->getTextFromValue(0.) == text &&
+              panel.editing() == ClipViewPanel::Field::None,
+          "after Escape the field has its original value and no Undo step");
+    if (head() != prior) {
+        root.command(AppCommands::Undo);
+        root.frame();
+    }
+}
 void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};
     auto store = Store::createEmpty(dir / "clip-view-fields.adi", err);
@@ -23110,6 +23454,9 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
     check(panel.editing() == Field::None && panel.readings().end == "3. 1. 1" && submitter.nextUndo()->txnId == beforeEscape,
           "Esc closes it and leaves the field as it was");
 
+    for (const auto field : {Field::Start, Field::End, Field::Position, Field::Length})
+        escapeClipField(root, submitter, field, field == Field::End || field == Field::Length ? 8.f : -8.f);
+
     // Dragged: the bars part of Position, up two steps; it reads the new value while held and is one
     // step when let go.
     const auto position = panel.fieldBox(Field::Position);
@@ -23179,6 +23526,7 @@ void clipViewFields(AppCommands &commands, const std::filesystem::path &dir) {
     check(panel.typeField(Field::Signature, "3/4") && panel.readings().signature == "3 / 4" && details().signature.local &&
               details().signature.numerator == 3 && undoIs("Change Clip Time Signature"),
           "the Signature typed as 3/4 is the clip's own, one undo step");
+    escapeClipField(root, submitter, Field::Signature);
     const auto signature = panel.fieldBox(Field::Signature);
     const juce::Point<float> denominator(static_cast<float>(signature.getRight() - 4), static_cast<float>(signature.getCentreY()));
     const ClipFieldGesture adjustSignature(panel, denominator);
@@ -23408,6 +23756,12 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             check(shape == original && !tools->image() && note(1).velocity == 100 && head() == before,
                   "SC-243: cancelling the preview and resetting leaves the original notes and history");
         }
+        test::escapeSliders(*store, nullptr, check, {
+            {"Velocity minimum", &tools->low, &tools->low}, {"Velocity maximum", &tools->high, &tools->high},
+            {"Velocity loop", &tools->amount, &tools->amount}, {"Velocity rotate", &tools->offset, &tools->offset},
+        });
+        check(!tools->image() && note(1).velocity == 100 && head() == before,
+              "a released Shaper field cannot recreate a cancelled note preview");
         check(root.submitEdit("track.rename", {{"id", 1}, {"name", "MyLead"}}, "Rename Track"), "edit before Auto Apply");
         root.frame();
         const auto renamed = head();
@@ -23478,6 +23832,12 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         check(tools->amount.getMinimum() == 2. && tools->amount.getMaximum() == 16. &&
                   tools->offset.getMinimum() == 1. && tools->offset.getMaximum() == 16.,
               "SC-243: Steps and Density limits");
+        test::escapeSliders(*store, nullptr, check, {
+            {"Euclidean steps", &tools->amount, &tools->amount}, {"Euclidean density", &tools->offset, &tools->offset},
+        });
+        for (auto &turn : tools->rotation)
+            test::escapeSliders(*store, nullptr, check, {{"Euclidean rotation", &turn, &turn}});
+        check(!tools->image(), "cancelled pattern fields leave no pending generated notes");
         tools->amount.setValue(6, juce::sendNotificationSync);
         tools->offset.setValue(16, juce::sendNotificationSync);
         check(tools->offset.isEnabled() && tools->offset.getValue() == 16. &&
@@ -23547,6 +23907,10 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
         tools->reset.onClick();
         tools->voices.onClick();
         for (std::size_t i = 0; i < tools->pitch.size(); ++i) {
+            test::escapeSliders(*store, nullptr, check, {
+                {"Voice pitch", &tools->pitch[i], &tools->pitch[i]},
+                {"Voice velocity", &tools->velocity[i], &tools->velocity[i]},
+            });
             check(tools->pitch[i].getValue() == 39. - static_cast<double>(i) &&
                       tools->pitch[i].keyPressed(eraseValue) && tools->pitch[i].getValue() == 36.,
                   "SC-243: each opening pitch resets to C1 on Delete");
@@ -23783,6 +24147,7 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
     // Transpose: dragged, it reads the semitones while held and moves the notes when let go; typed too.
     const auto semitones = panel.fieldBox(Field::Transpose);
     const juce::Point<float> grab(static_cast<float>(semitones.getCentreX()), static_cast<float>(semitones.getCentreY()));
+    escapeClipField(root, submitter, Field::Transpose);
     const ClipFieldGesture adjustTranspose(panel, grab);
     adjustTranspose.down();
     adjustTranspose.drag({grab.x, grab.y - 12.f});
@@ -23918,6 +24283,8 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             for (std::size_t j = i + 1; j < boxes.size(); ++j)
                 apart = apart && !boxes[i].isEmpty() && !boxes[i].intersects(boxes[j]) && panel.toolsArea().contains(boxes[j]);
         check(apart, "its five buttons and five fields each have their own place in the panel");
+        for (const auto field : {Field::VelocityAmount, Field::VelocityPercent, Field::VelocityLow, Field::VelocityHigh, Field::Voices})
+            escapeClipField(root, submitter, field, field == Field::VelocityHigh ? 8.f : -8.f);
     }
     for (const auto &n : std::vector<engine::ClipNote>(panel.details()->notes))
         check(submitter.submit(op("note.delete", {{"clip", 11}, {"note", n.id}}, "Delete Note")).ok, "the clip is cleared");
@@ -24162,6 +24529,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     const auto xAt = [&](std::int64_t tick) { return static_cast<float>(area.getX() + static_cast<int>(ed.time.x(tick))); };
     const auto yOf = [&](int key) { return static_cast<float>(area.getY() + *ed.keys.y(key) + kh / 2); };
     const auto countBefore = panel.details()->notes.size();
+    escapeNoteDrag(root, submitter, {xAt(4 * beat) + 5.f, yOf(67)}, {xAt(6 * beat) + 5.f, yOf(62)}, "draw notes");
     ed.mouseDown(pressAt(ed, {xAt(4 * beat) + 5.f, yOf(67)}));
     ed.mouseDrag(dragAt(ed, {xAt(4 * beat) + 5.f, yOf(67)}, {xAt(6 * beat) + 5.f, yOf(62)}));
     check(ed.drawnSteps() == std::vector<std::int64_t>({4 * beat, 5 * beat, 6 * beat}) && panel.details()->notes.size() == countBefore,
@@ -24370,6 +24738,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
         if (n.startTicks >= 0 && n.startTicks <= 6 * beat)
             ++under;
     const auto beforeStroke = submitter.nextUndo()->txnId;
+    escapeNoteDrag(root, submitter, strokeFrom, strokeTo, "velocity shape");
     ed.mouseDown(pressAt(ed, strokeFrom));
     ed.mouseDrag(dragAt(ed, strokeFrom, strokeTo));
     check(ed.shapedVelocities().size() == under && under >= 6 && submitter.nextUndo()->txnId == beforeStroke,
@@ -24415,6 +24784,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     panel.mouseUp(pressAt(panel, panel.trimBox().getCentre().toFloat()));
     check(ed.trimMode() && !ed.drawMode(), "the header's Trim switch turns the trim tool on");
     const juce::Point<float> cutFrom(xAt(2 * beat) + 3.f, yOf(60) - 3.f), cutTo(xAt(2 * beat) + 3.f, yOf(60) + 3.f);
+    escapeNoteDrag(root, submitter, cutFrom, cutTo, "trim");
     ed.mouseDown(pressAt(ed, cutFrom));
     ed.mouseDrag(dragAt(ed, cutFrom, cutTo));
     check(ed.trimmedLengths() == std::vector<std::pair<std::uint64_t, std::int64_t>>{{1, 2 * beat}} && note(1).durationTicks == 3 * beat &&
@@ -24438,6 +24808,7 @@ void clipViewMore(AppCommands &commands, const std::filesystem::path &dir) {
     const double hHeight = hLane.getHeight() - 10;
     const int v1 = note(1).velocity, v2 = note(2).velocity;
     const juce::Point<float> grabTilt = tilt.getCentre().toFloat();
+    escapeNoteDrag(root, submitter, grabTilt, grabTilt.translated(0.f, -8.f), "tilt handle");
     ed.mouseDown(pressAt(ed, grabTilt));
     ed.mouseDrag(dragAt(ed, grabTilt, {grabTilt.x, grabTilt.y - 8.f}));
     const int raised = std::clamp(static_cast<int>(std::lround(v2 + 8. * 127. / hHeight)), 1, 127);
@@ -24646,6 +25017,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         root.frame();
         const auto lower = marker.translated(0.f,12.f);
         const auto before = submitter.nextUndo()->txnId;
+        escapeNoteDrag(root, submitter, marker, lower, "deviation", juce::ModifierKeys(command));
         ed.mouseDown(pressAt(ed,marker,juce::ModifierKeys(command)));
         ed.mouseDrag(dragAt(ed,marker,lower,juce::ModifierKeys(command)));
         check(submitter.nextUndo()->txnId == before, "SC-230: deviation drag is only a preview until release");
@@ -24690,6 +25062,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.mouseUp(pressAt(ed,chance));
         check(note(2).probability == 5100, "SC-230: pressing and releasing the marker leaves Chance alone");
         markerSlip(chance, {}, "SC-230: a one-pixel slip leaves Chance and Undo alone");
+        escapeNoteDrag(root, submitter, chance, bottom, "chance");
         ed.mouseDown(pressAt(ed,chance));
         ed.mouseDrag(dragAt(ed,chance,bottom));
         check(ed.chanceReadout() == "0%" && note(2).probability == 5100,
@@ -24708,6 +25081,8 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
               submitter.nextUndo()->opCount == 1, "SC-230: Play One is a single shared group edit");
         ed.select({1});
         panel.randomOffset = [](int amount){return -amount;};
+        for (const auto field : {ClipViewPanel::Field::ChanceAmount, ClipViewPanel::Field::Deviation})
+            escapeClipField(root, submitter, field);
         check(panel.typeField(ClipViewPanel::Field::ChanceAmount,"25%") && note(1).probability == 7500 &&
               note(2).probability == 7500 && note(3).probability == 10000,
               "SC-230: one random change for all notes sharing the selected marker");
@@ -25259,6 +25634,7 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         ed.select({});
         ed.setDrawMode(true);
         const juce::Point<float> from1(mark(4 * beat, 30).x + 2.f, yOf(30)), to1(mark(6 * beat, 30).x + 2.f, yOf(30));
+        escapeNoteDrag(root, submitter, from1, to1, "velocity draw");
         ed.mouseDown(pressAt(ed, from1));
         ed.mouseDrag(dragAt(ed, from1, to1));
         ed.mouseUp(dragAt(ed, from1, to1));
@@ -25306,6 +25682,9 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
                                                       op("note.setVelocity", {{"clip", 11}, {"note", 4}, {"vel", 100}}, "Change Velocity")}).ok,
               "every note back at 100");
         root.frame();
+        ed.select({1, 2});
+        for (const auto field : {Field::RandomAmount, Field::RampStart, Field::RampEnd})
+            escapeClipField(root, submitter, field, field == Field::RampEnd ? 8.f : -8.f);
         // Randomize, with the randomness a test's own: up by the amount, then down, in turn.
         int turn = 0;
         panel.randomOffset = [&turn](int amount) { return ++turn % 2 == 1 ? amount : -amount; };
@@ -25491,6 +25870,8 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         // Time.
         letGo();
         check(panel.chooseFilter(2) && panel.typeField(Field::FilterA, "1") && found() == Ids({2}), "Time: from beat 1 of the clip, one beat long");
+        for (const auto field : {Field::FilterA, Field::FilterB, Field::FilterC})
+            escapeClipField(root, submitter, field);
         check(panel.typeField(Field::FilterB, "2") && found() == Ids({2, 3, 4}), "two beats long");
         check(panel.typeField(Field::FilterA, "0") && panel.typeField(Field::FilterB, "1") && panel.typeField(Field::FilterC, "2") &&
                   found() == Ids({1, 3, 4}),
@@ -25574,6 +25955,8 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(panel.quantizeValue() == 0 && panel.quantizeAmount == 100 && panel.quantizeSwing == 0 && panel.quantizeStarts && !panel.quantizeEnds &&
                   panel.quantizeGrid() == ed.gridTicks() && panel.quantizeMenu().getNumItems() == 10,
               "ten Quantize To values, defaulting to the editing grid and full adjustment of note starts");
+        escapeClipField(root, submitter, Field::QuantizeAmount, 8.f);
+        escapeClipField(root, submitter, Field::QuantizeSwing);
         // A note an eighth of a beat late.
         check(submitter.submit(op("note.insert", {{"clip", 11}, {"note", 80}, {"start", 6 * beat + beat / 8}, {"dur", beat}, {"key", 72}}, "Add Note")).ok,
               "a C4 an eighth of a beat after beat 6 of the clip");
@@ -26563,6 +26946,8 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
 
         // The Stretch control.
         ed.select({3});
+        for (const auto field : {Field::Interval, Field::Stretch})
+            escapeClipField(root, submitter, field);
         check(panel.typeField(Field::Stretch, "150") && note(3).durationTicks == 3 * beat && note(3).startTicks == 2 * beat && undoIs("Stretch Notes"),
               "Stretch typed as 150 makes the selected two-beat note three beats long");
         {
@@ -26622,6 +27007,7 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
               "with several notes selected a pair of markers stands at the selection's start and end, in their own strip between the ruler and the key tracks");
         // The End marker dragged from beat 4 to beat 6: half as long again. The F3 at 5 is not selected and stays.
         const auto unwritten = submitter.nextUndo()->txnId;
+        escapeNoteDrag(root, submitter, at(song(4 * beat)), at(song(6 * beat), 2.f), "stretch");
         ed.mouseDown(pressAt(ed, at(song(4 * beat))));
         ed.mouseDrag(dragAt(ed, at(song(4 * beat)), at(song(6 * beat), 2.f)));
         check(ed.stretchSpan() == Span({song(0), song(6 * beat)}) && submitter.nextUndo()->txnId == unwritten && note(3).startTicks == 2 * beat,
@@ -32060,6 +32446,9 @@ void clipGrabArea(AppCommands &commands, const std::filesystem::path &dir) {
     canvas.mouseMove(pressAt(canvas, {edge, at(40)}));
     check(resizeAtTop && canvas.getMouseCursor() == juce::MouseCursor::NormalCursor,
           "the edge's resize cursor shows in the grab area and not below it");
+    const juce::ModifierKeys held(juce::ModifierKeys::leftButtonModifier);
+    for (const float x : {static_cast<float>(geo.x(2 * bar) + 2), edge})
+        escapeHeldEdit(root, canvas, {x, at(15)}, {x + 24.f, at(15)}, held, "Clip resize");
 }
 // SC-508 (the director's "A, as Live"): Play starts at the insert marker or the start of the
 // selection (Live 12 manual 6.3, 6.6): a clip selected as a clip, at its start; several, at the
@@ -34722,6 +35111,22 @@ void groovePoolRelease(AdiRootComponent &root, std::int64_t grooveId, AppCommand
     const auto original = percentages();
     const auto head = [&] { return OpJournal(root.editStore()).headSeq(); };
     const auto before = head();
+    test::escapeSliders(root.editStore(), nullptr, check, {
+        {"Groove Pool amount", &root.grooves.amount, &root.grooves.amount},
+        {"Transport groove amount", &root.transport.grooveAmount, &root.transport.grooveAmount},
+    });
+    for (int column = 0; column < 4; ++column) {
+        const juce::Point<float> down{132.f + (static_cast<float>(column) + 1.5f) * 62.f, 31.f};
+        const auto left = juce::ModifierKeys::leftButtonModifier;
+        table->mouseDown(pressAt(*table, down, left));
+        table->mouseDrag(dragAt(*table, down, down.translated(0.f, -10.f), left));
+        check(table->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)), "Escape cancels a groove percentage");
+        table->mouseDrag(dragAt(*table, down, down.translated(0.f, -12.f), left));
+        table->mouseUp(dragAt(*table, down, down.translated(0.f, -14.f), left));
+        root.frame();
+        check(head() == before && percentages() == original && root.grooves.pool().amount == 65.,
+              "the groove remains unchanged after release");
+    }
     const auto gesture = [&](int column, int previewY, int releaseY, bool fine, double value, const char *why,
                              bool changeShift = false) {
         // The first pattern starts below the heading. Base precedes the four percentages.
@@ -35242,6 +35647,8 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                   panel.typeField(grain, "32.5") && panel.typeField(flux, "70"),
               "SC-211: Texture replaces the Beats controls with editable Grain Size and Flux");
         root.frame();
+        for (const auto field : {ClipViewPanel::Field::SourceTempo, grain, flux})
+            escapeClipField(root, document->ops(), field);
         const auto textureValues = panel.details()->warpSettings;
         check(textureValues && textureValues->textureGrain == 32.5 && textureValues->fluctuation == 70 &&
                   textureValues->transientEnvelope == 45, "SC-211: switching modes retains independent controls");
@@ -37529,6 +37936,10 @@ void clipVolumeCurveVisibility(AppCommands &commands, const std::filesystem::pat
         if (editor) {
             const auto beforeBend = head();
             const auto startCurve = editor->shape();
+            test::escapeSliders(store, document.get(), check, {
+                {"Fade curve bend", &editor->bendSlider, &editor->bendSlider},
+            });
+            check(editor->shape() == startCurve && head() == beforeBend, "Escape restores the exact fade shape");
             for (const double bendTo : {37., -53., 11., 0.})
                 editor->bendSlider.setValue(bendTo, juce::sendNotificationSync);
             check(startCurve.size() > 2 && editor->shape() == startCurve && editor->done() && head() == beforeBend,
@@ -39655,6 +40066,8 @@ void clipWaveforms(AppCommands &commands, const std::filesystem::path &dir) {
     };
     check(gainIs(-6.5) && undoIsGain(), "typed fractional gain applies in one undo step");
     const auto to = gain.translated(0.f, -8.f);
+    for (const auto field : {Field::Gain, Field::Pitch, Field::Detune})
+        escapeClipField(root, document->ops(), field);
     const ClipFieldGesture adjustGain(panel, gain);
     adjustGain.down();
     adjustGain.drag(to);
@@ -40338,6 +40751,16 @@ void loopMetronome(AppCommands &commands, settings::AppSettings &settings, const
     if (clickLevel && slider) {
         const auto clickRow = menuItem(volumeMenu, "Metronome").customComponent;
         const auto cueRow = menuItem(volumeMenu, "Cue Volume").customComponent;
+        if (clickRow && cueRow) {
+            clickRow->setSize(284, 30);
+            cueRow->setSize(284, 30);
+            test::escapeSliders(document->store(), document.get(), check, {
+                {"Metronome popup", clickLevel, clickRow.get()}, {"Cue popup", slider, cueRow.get()},
+            });
+            check(sameLevel(stored().metronomeOptions.levelDb, 0.) &&
+                      sameLevel(readCueSettings(document->store()).volumeDb, -12.),
+                  "both levels keep their saved values after a cancelled popup drag");
+        }
         auto *clickEntry = entryOf(clickRow.get());
         check(clickRow && clickEntry && !clickEntry->isVisible(), "the click level's row holds its own entry field, hidden");
         // A single click is no typed entry: it opens nothing.
@@ -42753,6 +43176,15 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         check(singleValues() == 1 && singleLog.back().kind == engine::ParamEventKind::End &&
                   std::abs(singleLog.back().value - .65) < .02,
               "SC-455: a stationary release on a single-axis built-in graph sends no duplicate movement");
+        singleLog.clear();
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        check(singleValues() == 1 && view.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+              "Escape handles a single-axis graph drag");
+        view.mouseDrag(dragAt(view, start, release, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, release));
+        check(singleLog.size() == 3 && singleValues() == 1 && singleLog.back().kind == engine::ParamEventKind::Cancel,
+              "a cancelled graph handle stops sending values and never commits on release");
     }
     DevicePanelData hosted;
     hosted.id = 17;
@@ -43022,10 +43454,13 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     root.devices.submit = [&](const std::string &op, Payload payload) {
         return document->deviceAction(op, std::move(payload));
     };
-    int xyUpdates = 0;
+    int xyUpdates = 0, xyBegins = 0, xyCancels = 0, xyEnds = 0;
     root.devices.guardedPairGesture = [&](auto dev, const auto &values, auto event, const auto &runtime,
                                           auto instance, auto &owner) {
         if (event == engine::ParameterPairEvent::Value) ++xyUpdates;
+        if (event == engine::ParameterPairEvent::Begin) ++xyBegins;
+        if (event == engine::ParameterPairEvent::Cancel) ++xyCancels;
+        if (event == engine::ParameterPairEvent::End) ++xyEnds;
         return document->parameterPairGestureExpected(dev, values, event, runtime, instance, owner);
     };
     std::int64_t now = 0;
@@ -43069,8 +43504,23 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     mouse(centre, {});
     mouse(centre, juce::ModifierKeys::leftButtonModifier);
     mouse(corner, juce::ModifierKeys::leftButtonModifier);
+    check(xyUpdates > 0 && knobs->getParam("gain").normalized > .85 &&
+              peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey)),
+          "Escape reaches the hosted pad while the pointer is still down");
+    const auto cancelledAt = xyUpdates;
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, {});
+    frame();
+    check(head() == before && xyBegins == 1 && xyCancels == 1 && !xyEnds && xyUpdates == cancelledAt &&
+              knobs->getParam("0000001f").normalized == .5 && knobs->getParam("gain").normalized == .25,
+          "the hosted pad restores both axes and closes once even on a later move and release");
+    xyUpdates = 0;
+    mouse(centre, {});
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, juce::ModifierKeys::leftButtonModifier);
     const int beforeRelease = xyUpdates;
     mouse(corner, {});
+    check(xyBegins == 2 && xyEnds == 1 && xyCancels == 1, "fresh X-Y drag gets one normal end");
     check(beforeRelease > 0 && xyUpdates == beforeRelease, "SC-326: no duplicate move on a stationary release");
     frame();
     check(knobs->getParam("0000001f").normalized > .85 && knobs->getParam("gain").normalized > .85 && head() != before,
@@ -43611,6 +44061,7 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
     make[1].opType = "device.insert";
     make[1].payload = {{"id", 3}, {"chain", 3}, {"ord", 0}, {"ref", 3}, {"name", "UI knobs"}, {"latency", 0}};
     check(document->ops().submit(std::move(make)).ok && document->synchronise(), "a device on 1 MIDI");
+    std::vector<engine::ParamEventKind> knobBoundaries;
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "strip");
     UiPeerRoot surfacePeer;
@@ -43625,6 +44076,8 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
     root.devices.gesture = [&](std::int64_t id, const std::string &param, engine::ParamEventKind kind,
                                double value) {
         const bool ok = document->parameterGesture(id, param, kind, value);
+        if (id == 3 && param == "cutoff" && kind != engine::ParamEventKind::Value)
+            knobBoundaries.push_back(kind);
         if (!ok)
             root.say(document->error());
         return ok;
@@ -43651,6 +44104,8 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
               root.undoTitle(false) == titleBefore && root.error().empty(),
           "while the mouse is down the knob moves the plug-in at once and nothing is written");
     cutoff.onDragEnd();
+    check(knobBoundaries == std::vector{engine::ParamEventKind::Begin, engine::ParamEventKind::End},
+          "ordinary parameter release delivers one End");
     document->tick(0);
     root.frame();
     check(root.undoTitle(false) == "Undo UI knobs: Cutoff" && root.error().empty() &&
@@ -43713,6 +44168,53 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
                 mouse(juce::ModifierKeys::leftButtonModifier, wait);
                 mouse({}, 20);
             };
+            {
+                root.arrangement.canvas.grabKeyboardFocus();
+                knobBoundaries.clear();
+                const auto original = knobValue();
+                const auto headAtPress = History(document->store()).head();
+                const auto centre = cutoff.getLocalBounds().getCentre().toFloat();
+                const auto lower = centre.translated(0.f, 32.f);
+                const auto button = juce::ModifierKeys::leftButtonModifier;
+                cutoff.mouseDown(pressAt(cutoff, centre, button));
+                cutoff.mouseDrag(dragAt(cutoff, centre, lower, button));
+                check(cutoff.isValueDragging() && knobValue() < original, "a device drag previews the parameter");
+                const bool cancelled = peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey));
+                check(cancelled && !cutoff.isValueDragging(), "Escape reaches the held device control");
+                cutoff.mouseDrag(dragAt(cutoff, centre, lower.translated(0.f, 7.f), button));
+                cutoff.mouseUp(dragAt(cutoff, centre, lower, button));
+                update();
+                check(knobBoundaries == std::vector{engine::ParamEventKind::Begin, engine::ParamEventKind::Cancel},
+                      "the host sees one cancellation and no late End");
+                check(History(document->store()).head() == headAtPress && std::abs(knobValue() - original) < 1e-9 &&
+                          std::abs(cutoff.getValue() - original) < 1e-9,
+                      "after Escape the device, display and Undo keep their pre-drag values");
+                if (History(document->store()).head() != headAtPress) {
+                    root.command(AppCommands::Undo);
+                    update();
+                }
+            }
+            {
+                knobBoundaries.clear();
+                const auto original = knobValue();
+                const auto headAtPress = History(document->store()).head();
+                const auto down = cutoff.getLocalBounds().getCentre().toFloat();
+                const auto move = down.translated(0.f, -36.f);
+                const auto button = juce::ModifierKeys::leftButtonModifier;
+                cutoff.mouseDown(pressAt(cutoff, down, button));
+                cutoff.mouseDrag(dragAt(cutoff, down, move, button));
+                check(cutoff.isValueDragging() && knobValue() != original, "hosted knob previews before fold");
+                root.devices.fold(3);
+                check(!cutoff.isValueDragging() && knobValue() == original, "fold releases the ordinary device knob");
+                cutoff.mouseDrag(dragAt(cutoff, down, move.translated(0.f, -8.f), button));
+                cutoff.mouseUp(dragAt(cutoff, down, move, button));
+                root.devices.fold(3);
+                update();
+                check(knobBoundaries == std::vector{engine::ParamEventKind::Begin, engine::ParamEventKind::Cancel},
+                      "the host sees one cancellation across fold and unfold");
+                check(knobValue() == original && History(document->store()).head() == headAtPress,
+                      "continued movement after folding makes no edit");
+            }
             const auto previous = knobValue();
             const auto previousHead = OpJournal(document->store()).headSeq();
             mouse({}, 0);
@@ -48665,6 +49167,12 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     };
     const auto opCount = [&] { return document->store().db().execAndGet("SELECT count(*) FROM ops").getInt(); };
     const auto before = opCount();
+    test::escapeSliders(document->store(), document.get(), check, {
+        {"Live track volume", &three->volume, three, true},
+        {"Live track pan", &three->pan, three, true},
+    });
+    check(!three->dragging() && volumeOf(4) == 0 && root.reader().findTrack(4)->pan == 0,
+          "track controls release and restore their original mix");
     // A drag: start, three moves, release.
     press();
     three->volume.onDragStart();
@@ -53875,6 +54383,7 @@ void automationCurveGestures(AppCommands &commands, const std::filesystem::path 
     };
     const juce::ModifierKeys bend(juce::ModifierKeys::altModifier | juce::ModifierKeys::leftButtonModifier);
     const auto start = position(0.), dragged = start.translated(0.f, 24.f);
+    escapeHeldEdit(root, canvas, start, dragged, bend, "Automation curve");
     canvas.mouseDown(pressAt(canvas, start, bend));
     canvas.mouseDrag(dragAt(canvas, start, dragged, bend));
     check(points() == original && undoStep() == beforeDrag, "Alt-drag previews the curve without writing a point or step");
@@ -54700,6 +55209,8 @@ void automationFaderTransforms(AppCommands &commands, const std::filesystem::pat
     // Stretch: the Top handle down to half the lane's height.
     check(select(), "a time selection over both Volume breakpoints");
     const juce::Point<float> topHandle{x(3 * bar / 2), body->top}, halfway{x(3 * bar / 2), yAt(.5)};
+    escapeHeldEdit(root, canvas, topHandle, halfway, left, "Automation stretch");
+    check(readPoints() == original && undoStep() == baseline, "cancelled stretch keeps all breakpoints");
     press(topHandle);
     drag(topHandle, halfway);
     check(renderedPixel(canvas, halfway.roundToInt()) == look::ink && undoStep() == baseline,
@@ -54916,6 +55427,7 @@ void automationFreehandCurve(AppCommands &commands, const std::filesystem::path 
     };
     const auto original = readPoints();
 
+    escapeHeldEdit(root, canvas, {xOf(0.), yOf(-.5)}, {xOf(.8), yOf(.5)}, plain, "Freehand envelope");
     stroke([](double fraction) { return fraction * fraction; });
     const auto curved = inStroke();
     check(curved.size() == 2 && curved[0].time == rawBegin && curved[0].curve == 5 &&
@@ -56703,11 +57215,12 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
             actual.devices.submit = [&](const std::string &op, Payload p) {
                 return document->deviceAction(op, std::move(p));
             };
-            int begins = 0, ends = 0;
+            int begins = 0, ends = 0, cancelledEdits = 0;
             actual.devices.guardedGesture = [&](std::int64_t id, const std::string &parameter,
                   engine::ParamEventKind kind, double v, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
                 if (kind == engine::ParamEventKind::Begin) ++begins;
                 if (kind == engine::ParamEventKind::End) ++ends;
+                if (kind == engine::ParamEventKind::Cancel) ++cancelledEdits;
                 return document->parameterGestureExpected(id, parameter, kind, v, token, stamp);
             };
             actual.devices.targetCurrent = [&](std::int64_t id, const engine::DeviceRuntimeToken &token,
@@ -57077,12 +57590,18 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 }
                 first = findPanel(30);
                 if (first && !first->controls.empty()) {
+                    const auto beforeClose = History(document->store()).head();
+                    const auto beforeValue = knobs ? knobs->getParam("cutoff").normalized : -1.;
                     first->controls[0]->slider.onDragStart();
                     first->controls[0]->slider.setValue(.6, juce::sendNotificationSync);
+                    check(knobs && knobs->getParam("cutoff").normalized == .6 && beforeValue != .6,
+                          "closing is tested with a live preview");
                     check(actual.setMixView(false, false), "close Mix View during a drag");
                     document->tick(40); actual.frame();
-                    check(!surface.model().capture() && begins == 2 && ends == 2,
-                          "closing commits/releases the held gesture exactly once");
+                    check(!surface.model().capture() && begins == 2 && ends == 1 && cancelledEdits == 1 &&
+                              knobs && knobs->getParam("cutoff").normalized == beforeValue &&
+                              History(document->store()).head() == beforeClose,
+                          "closing cancels the held gesture exactly once and restores sound and Undo");
                     actual.setMixView(true, false); actual.frame();
                     first = findPanel(30);
                     check(first && first->targetValid(), "reopen presents a current target");
@@ -57092,28 +57611,55 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                         held.setValue(.65, juce::sendNotificationSync);
                         knobs->refuse = true;
                         held.setValue(.7, juce::sendNotificationSync);
-                        check(!surface.model().capture() && begins == 3 && ends == 3 &&
+                        check(!surface.model().capture() && begins == 3 && ends == 1 && cancelledEdits == 2 &&
                                   std::abs(knobs->getParam("cutoff").normalized - .65) < 1e-9,
                               "a rejected value releases capture once and keeps the last accepted parameter value");
                         knobs->refuse = false;
                         held.onDragEnd();
-                        check(ends == 3, "late mouse-up after rejection cannot end a second gesture");
+                        check(ends == 1 && cancelledEdits == 2, "late mouse-up after rejection cannot end a second gesture");
                         document->tick(45); actual.frame();
+                        check(knobs->getParam("cutoff").normalized == beforeValue && History(document->store()).head() == beforeClose,
+                              "a busy knob restores its original sound once the refusal clears");
                         first = findPanel(30);
                     }
                     if (first && !first->controls.empty()) {
                         auto &held = first->controls[0]->slider;
-                        const int beganBefore = begins, endedBefore = ends;
+                        const int beganBefore = begins, endedBefore = ends, cancelledBefore = cancelledEdits;
                         held.onDragStart();
                         held.setValue(.66, juce::sendNotificationSync);
                         held.onDragStart(); // reset/new control begins before the old release arrives
                         held.setValue(.68, juce::sendNotificationSync);
                         held.onDragEnd();
-                        check(begins == beganBefore + 2 && ends == endedBefore + 2 && !surface.model().capture(),
+                        check(begins == beganBefore + 2 && ends == endedBefore + 1 &&
+                                  cancelledEdits == cancelledBefore + 1 && !surface.model().capture(),
                               "a second Begin ends the exact previous gesture before installing its new owner");
                         held.onDragEnd();
-                        check(ends == endedBefore + 2, "a late release after the superseded drag is ignored");
+                        check(ends == endedBefore + 1 && cancelledEdits == cancelledBefore + 1,
+                              "a late release after the superseded drag is ignored");
                         document->tick(46); actual.frame();
+                        first = findPanel(30);
+                    }
+                    if (first && knobs && !first->controls.empty()) {
+                        auto &held = first->controls[0]->slider;
+                        const auto saved = knobs->getParam("cutoff").normalized;
+                        const auto headAtPress = History(document->store()).head();
+                        const auto centre = held.getLocalBounds().getCentre().toFloat();
+                        const auto lower = centre.translated(0.f, 38.f);
+                        const auto button = juce::ModifierKeys::leftButtonModifier;
+                        held.mouseDown(pressAt(held, centre, button));
+                        held.mouseDrag(dragAt(held, centre, lower, button));
+                        check(surface.model().capture() && knobs->getParam("cutoff").normalized < saved,
+                              "the Mix View tile has captured and previewed the knob");
+                        const bool escaped = surface.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                        check(escaped && !surface.model().capture() && !held.isValueDragging(),
+                              "Escape releases both the Mix View capture and the slider");
+                        held.mouseDrag(dragAt(held, centre, lower.translated(0.f, 6.f), button));
+                        held.mouseUp(dragAt(held, centre, lower, button));
+                        document->tick(47);
+                        actual.frame();
+                        check(std::abs(knobs->getParam("cutoff").normalized - saved) < 1e-9 &&
+                                  History(document->store()).head() == headAtPress,
+                              "Escape during a Mix View scalar drag restores the value and adds no step");
                         first = findPanel(30);
                     }
                     if (first) {
@@ -57176,11 +57722,11 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 }
             }
             actual.mixViewPanel.stack.cancelInteractions();
-            // End can synchronously destroy or re-present the originating surface.
+            // Cancel can synchronously destroy or re-present the originating surface.
             // This fixture still uses only the document's headless Knobs devices and null peer.
             const auto savedPublication = actual.devices.publication;
             const auto savedGesture = actual.devices.guardedGesture;
-            for (int mode = 0; mode < 2; ++mode) {
+            for (int mode = 0; mode < 3; ++mode) {
                 std::unique_ptr<StackTab> transient = std::make_unique<StackTab>(actual);
                 actual.addAndMakeVisible(*transient);
                 transient->setBounds(surface.getBounds());
@@ -57204,7 +57750,11 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 actual.devices.guardedGesture = [&](std::int64_t id, const std::string &parameter,
                         engine::ParamEventKind kind, double v, const engine::DeviceRuntimeToken &token, std::uint64_t stamp) {
                     const bool accepted = savedGesture(id, parameter, kind, v, token, stamp);
-                    if (kind == engine::ParamEventKind::End && reenter) {
+                    if (mode == 2) {
+                        if (kind == engine::ParamEventKind::Begin && accepted) transient->cancelInteractions();
+                        if (kind == engine::ParamEventKind::Cancel) ++endCalls;
+                    }
+                    if (kind == engine::ParamEventKind::Cancel && reenter) {
                         reenter = false; ++endCalls;
                         if (mode == 0) transient.reset();
                         else {
@@ -57224,13 +57774,21 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                 };
                 const auto gesture = observedPanel ? observedPanel->parameterGesture : decltype(observedPanel->parameterGesture){};
                 const bool began = gesture && gesture("cutoff", engine::ParamEventKind::Begin, .5);
+                if (mode == 2) {
+                    check(gesture && !began && endCalls == 1 && !transient->model().capture(),
+                          "losing the row during Begin cancels its accepted parameter exactly once");
+                    transient.reset();
+                    actual.devices.guardedGesture = savedGesture;
+                    actual.devices.publication = savedPublication;
+                    continue;
+                }
                 auto changed = std::make_shared<ParameterPublication>(*supplied);
                 for (auto &device : *changed) if (device.id == 30) device.available = false;
                 supplied = changed; reenter = true;
                 if (transient) transient->frameAt(actual.reader(), time + 10);
                 check(began && endCalls == 1 && (mode == 0 ? !transient : transient && !transient->model().capture()),
-                      mode == 0 ? "End during row presentation can synchronously destroy the surface without resuming a dead walker"
-                                : "nested End presentation replaces the outer pose without committing a partial snapshot");
+                      mode == 0 ? "Cancel during row presentation can synchronously destroy the surface without resuming a dead walker"
+                                : "nested Cancel presentation replaces the outer pose without committing a partial snapshot");
                 if (mode == 1 && transient) {
                     auto *nested = find(find, *transient);
                     std::vector<std::int64_t> nestedOrder;
@@ -57732,6 +58290,24 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
             held.onDragEnd();
             check(panelBegins == 1 && panelEnds == 1,
                   "panel End still reaches its original owner after target validation turns stale");
+        }
+        {
+            std::vector<engine::ParamEventKind> closing;
+            {
+                DevicePanelView temporary(gateway, expected);
+                temporary.parameterGesture = [&](const std::string &, engine::ParamEventKind event, double) {
+                    closing.push_back(event);
+                    return true;
+                };
+                if (!temporary.controls.empty()) {
+                    auto &slider = temporary.controls.front()->slider;
+                    slider.onDragStart();
+                    slider.setValue(.8, juce::sendNotificationSync);
+                }
+            }
+            check(closing == std::vector{engine::ParamEventKind::Begin, engine::ParamEventKind::Value,
+                                         engine::ParamEventKind::Cancel},
+                  "destroying the device panel cancels the original hosted control exactly once");
         }
         // A parameter shown as a menu (DF-W19): every item picked, by the mouse's way and the keyboard's,
         // reaches the plug-in as one gesture, though a frame shows the panel again before JUCE sends the
@@ -60558,6 +61134,74 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--info-text-only") {
         objectInfoText(commands, temp.path());
         std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--escape-drags-only") {
+        struct EscapeCase {
+            const char *controls;
+            std::function<void()> exercise;
+        };
+        const EscapeCase cases[]{
+#if ADI_WITH_PD
+            {"Device knob with overlapping MIDI input", [&] { midiDeviceLearn(temp.path()); }},
+#endif
+            {"Live track volume and pan", [&] { mixerDragLive(commands, temp.path()); }},
+            {"Rack chain volume and pan", [&] { rackMixer(commands, temp.path(), true); }},
+            {"Cue and metronome popup level", [&] { loopMetronome(commands, settings, temp.path()); }},
+            {"Cab design knobs", [&] { colorCabTile(commands, temp.path()); }},
+            {"OneShot sample start and end", [&] { oneShotTile(commands, temp.path()); }},
+            {"Hosted XY pad", [&] { hostedPanelXY(commands, temp.path()); }},
+            {"Drum pad move, layer, play note and sends", [&] { drumEditor(commands, temp.path()); }},
+            {"Clip envelope, source BPM, grain, flux, groove table and both groove amounts", [&] { clipWarpSwitch(commands, temp.path()); }},
+            {"Clip volume envelope and fade curve editor", [&] { clipVolumeCurveVisibility(commands, temp.path()); }},
+            {"Mixer with overlapping MIDI input", [&] { midiLearnModes(temp.path()); }},
+            {"Track order and time signature marker", [&] { groupTracks(commands, temp.path()); }},
+            {"Locator, loop brace and both brace edges", [&] { arrangementScrubEdgeScroll(commands, temp.path()); }},
+            {"Tempo, signature, position, loop start and length", [&] { controlBarAdjustments(commands, temp.path()); }},
+            {"Volume, pan, sends, cue level, track delay and mixer track titles", [&] { sendKnobs(commands, temp.path()); }},
+            {"Start, end, loop position, length and signature", [&] { clipViewFields(commands, temp.path()); }},
+            {"Transpose, velocity controls, voices, Shaper and Euclidean fields", [&] { clipViewTools(commands, temp.path()); }},
+            {"Gain, pitch and detune", [&] { clipWaveforms(commands, temp.path()); }},
+            {"Note move, both edges and velocity", [&] { clipViewNotes(commands, temp.path()); }},
+            {"Draw, velocity shaping, trimming and tilt", [&] { clipViewMore(commands, temp.path()); }},
+            {"Velocity drawing, randomize, ramps, loop edges, filters and quantize", [&] { clipViewTime(commands, temp.path()); }},
+            {"Chance and deviation markers and amounts", [&] { clipViewTime(commands, temp.path(), true); }},
+            {"Interval, stretch and note stretch handles", [&] { clipViewClipTime(commands, temp.path()); }},
+            {"Sample start, end, loop and warp markers", [&] { sampleEditorMouse(commands, settings, temp.path()); }},
+            {"Built-in device graph", [&] { builtinPanelWithoutConfigure(commands, temp.path()); }},
+            {"Plug-in knob, fold and release", [&] { stripParamUndo(commands, temp.path()); }},
+            {"Mix View scalar controls", [&] { mixViewShell(commands, temp.path(), true); }},
+            {"Clip controller breakpoint move and insertion", [&] { clipControllerEnvelope(commands, temp.path()); }},
+            {"Both arrangement clip edges", [&] { clipGrabArea(commands, temp.path()); }},
+            {"Clip move to a new track", [&] { clipToNewTrack(commands, temp.path()); }},
+            {"Move time selection", [&] { dragTimeSelection(commands, settings, temp.path()); }},
+            {"Take lane comp swipe", [&] { arrangementAudioCompGestures(commands, temp.path()); }},
+            {"Volume curve handle", [&] { clipVolumeCurveShaping(commands, temp.path()); }},
+            {"Multiple curves and fade handles", [&] { clipVolumeCurveManyClips(commands, temp.path()); }},
+            {"Crossfade editor", [&] { fadeEditorCrossfades(commands, temp.path()); }},
+            {"Arrangement envelope breakpoints", [&] { automationMode(commands, temp.path()); }},
+            {"Tempo envelope", [&] { songTempoEnvelope(commands, temp.path()); }},
+            {"Envelope bend", [&] { automationCurveGestures(commands, temp.path()); }},
+            {"Envelope transforms and stretch", [&] { automationFaderTransforms(commands, temp.path()); }},
+            {"Freehand envelope drawing", [&] { automationFreehandCurve(commands, temp.path()); }},
+            {"Envelope floor line", [&] { automationFloorLine(commands, temp.path()); }},
+            {"Inactive envelope draft", [&] { automationInactiveDraft(commands, temp.path()); }},
+            {"Plug-in touch and assignment", [&] { pluginConfigureTouches(commands, temp.path()); }},
+        };
+        for (const auto &row : cases) {
+            std::printf("Escape during drag: %s\n", row.controls);
+            row.exercise();
+        }
+#if JUCE_WINDOWS
+        // As at full shell shutdown, release dismissed menu peers before JUCE tears down.
+        check(juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0, "no active modal after Escape tests");
+        juce::ModalComponentManager::deleteInstance();
+        check(juce::ComponentPeer::getNumPeers() == 0, "no native peer survives the Escape tests");
+#endif
+#if JUCE_LOG_ASSERTIONS
+        check(assertions.count() == 0, ("no JUCE assertion during Escape tests: " + assertions.last().toStdString()).c_str());
+#endif
+        std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--clip-window-only") {

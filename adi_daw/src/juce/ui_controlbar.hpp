@@ -106,7 +106,7 @@ class BarValue final : public ValueSlider {
 class TransportBar final : public juce::Component {
   public:
     explicit TransportBar(AdiRootComponent &);
-    juce::Slider grooveAmount;
+    ValueSlider grooveAmount;
     bool hasGroove = false;
     void paint(juce::Graphics &) override;
     void resized() override;

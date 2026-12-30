@@ -77,6 +77,11 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     bool resetting() const noexcept { return resetting_; }
     bool isDiscreteEdit() const noexcept { return discrete_; }
     bool isValueDragging() const noexcept { return drag_ != nullptr; }
+    // Opt in when onDragEnd can discard the preview. Mixer strips route Escape themselves.
+    void enableDragEscape() noexcept { dragEscape_ = true; }
+    bool cancelValueDrag();
+    void commitOnRelease(std::function<void()>);
+    bool isCancellingDrag() const noexcept { return cancellingDrag_; }
     bool isPointerDrag() const noexcept { return pressed_ && moved_; }
     static double fineScale(const juce::ModifierKeys &mods) noexcept { return mods.isShiftDown() ? .1 : 1.; }
 
@@ -123,7 +128,8 @@ class ValueSlider : public juce::Slider, private juce::Timer {
     std::optional<juce::MouseInputSource> unboundedMouse_;
     juce::Point<float> last_;
     DragAxis axis_ = DragAxis::Horizontal;
-    double step_ = 0., proportion_ = 0., rampFine_ = 1.;
+    double step_ = 0., proportion_ = 0., rampFine_ = 1., dragStartValue_ = 0.;
+    bool dragEscape_ = false, cancellingDrag_ = false;
     bool editsEnabled_ = false, entryOnClick_ = false;
     bool pressed_ = false, moved_ = false, touchAccepted_ = true, positionalDrag_ = false;
     bool clickEntry_ = false, labelEntry_ = false, focuslessClickEntry_ = false;

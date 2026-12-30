@@ -1236,6 +1236,22 @@ std::int64_t matchingLane(Store &store,const automation::LaneSpec &lane) {
     lookup.bind(1,lane.ownerKind);lookup.bind(2,lane.ownerId);lookup.bind(3,lane.paramRef);lookup.bind(4,lane.valueDomain);
     return lookup.executeStep()?lookup.getColumn(0).getInt64():0;
 }
+std::optional<std::int64_t> activeDeviceAutomationLane(Store &store, engine::Session &session,
+                                                       std::int64_t id, const std::string &param) {
+    const auto *instance = session.instanceFor(id);
+    if (!instance) return std::nullopt;
+    const auto ref = engine::automationParamRef(instance->identity().format, param);
+    if (!ref) return std::nullopt;
+    automation::LaneSpec target;
+    target.ownerKind = "device";
+    target.ownerId = id;
+    target.paramRef = *ref;
+    const auto lane = matchingLane(store, target);
+    if (lane <= 0 || session.overriddenLanes().contains(lane) ||
+        session.writingAutomationLanes().contains(lane))
+        return std::nullopt;
+    return lane;
+}
 bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
     return a.ownerKind==b.ownerKind && a.ownerId==b.ownerId && a.paramRef==b.paramRef;
 }
@@ -5468,14 +5484,18 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
             // End the exact common owner issued to this surface. Sending a numeric-ID End to
             // a replacement would be unsafe; cancellation can retire a detached presentation
             // without invoking that obsolete SDK. A newer surface's owner is never cancelled.
-            const auto cancelled = parameterOps_.cancelPending(*held->second.owner, captureNowMs());
-            if (cancelled.status.ok()) surfaceGestures_.erase(held);
+            (void)parameterGesture(id, param, engine::ParamEventKind::Cancel, value);
         }
         error_ = "That device changed while it was being edited. Start a new edit.";
         return false;
     }
     const auto key = std::make_pair(id, param);
-    if (kind == engine::ParamEventKind::Begin && !surfaceGestures_.contains(key)) {
+    const auto held = surfaceGestures_.find(key);
+    if (kind == engine::ParamEventKind::Cancel &&
+        (held == surfaceGestures_.end() || held->second.instance != stamp))
+        return false;
+    if (kind == engine::ParamEventKind::Begin &&
+        (held == surfaceGestures_.end() || held->second.instance != stamp)) {
         for (const auto &pending : parameterOps_.pendingGestures())
             if (pending.deviceId == id && (pending.parameterId == param || pending.pairedParameterId == param)) {
                 error_ = "Another editor is still editing that parameter.";
@@ -5483,14 +5503,9 @@ bool ProjectDocument::parameterGestureExpected(std::int64_t id, const std::strin
             }
     }
     const bool taken = parameterGesture(id, param, kind, value);
-    if (taken && kind == engine::ParamEventKind::Begin) {
-        for (const auto &pending : parameterOps_.pendingGestures())
-            if (pending.deviceId == id && pending.parameterId == param && pending.owner) {
-                surfaceGestures_[key] = {stamp, pending.owner};
-                break;
-            }
-    }
-    if (taken && kind == engine::ParamEventKind::End) surfaceGestures_.erase(key);
+    if (taken && kind == engine::ParamEventKind::Begin)
+        if (auto opened = surfaceGestures_.find(key); opened != surfaceGestures_.end())
+            opened->second.instance = stamp;
     return taken;
 }
 bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param,
@@ -5512,6 +5527,18 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
     const auto before = kind == engine::ParamEventKind::Begin
                             ? parameterOps_.pendingGestures()
                             : std::vector<engine::PendingParameterGesture>{};
+    if (kind == engine::ParamEventKind::Begin) {
+        if (const auto held = surfaceGestures_.find({id, param}); held != surfaceGestures_.end()) {
+            const bool stillPending = std::any_of(before.begin(), before.end(), [&](const auto &pending) {
+                return pending.owner && held->second.owner && pending.owner->sameOwner(*held->second.owner);
+            });
+            if (stillPending) {
+                error_ = "Another editor is still editing that parameter.";
+                return false;
+            }
+            surfaceGestures_.erase(held);
+        }
+    }
     // Explicit configuration uses this same owner, transaction and exact-runtime
     // path without treating the setting as automatable. Other non-automatable
     // parameters remain read-only.
@@ -5537,8 +5564,35 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
                 break;
             }
     const auto key=std::make_pair(id,param);
-    if(kind==engine::ParamEventKind::End && parameterWrites_.contains(key))
-        return commitParameterAutomation(id,param);
+    if (kind == engine::ParamEventKind::Cancel) {
+        // Cancel only the owner issued on Begin, even if a different edit now has this ID.
+        const auto held = surfaceGestures_.find(key);
+        if (held == surfaceGestures_.end()) return false;
+        const auto owner = held->second.owner;
+        // Stop and Save close every remaining write. Discard this one even
+        // if the device needs another frame to accept its original value.
+        const auto restoreLane = std::exchange(held->second.unoverriddenLane, std::nullopt);
+        const bool cancelled = releaseParameterPreview(owner);
+        if (cancelled) surfaceGestures_.erase(held);
+        if (const auto pass = parameterWrites_.find(key); pass != parameterWrites_.end() &&
+            pass->second.owner && owner->sameOwner(*pass->second.owner)) {
+            if (const auto lane = pass->second.suspendedLane)
+                session_.finishAutomationWrite(*lane, !pass->second.wasOverridden);
+            parameterWrites_.erase(pass);
+        }
+        if (restoreLane && session_.overriddenLanes().contains(*restoreLane))
+            (void)session_.reenableAutomation(*restoreLane);
+        followOverrides();
+        if (!cancelled) return false;
+        feed_.publish(session_, realisedGeneration_);
+        error_.clear();
+        return true;
+    }
+    if(kind==engine::ParamEventKind::End && parameterWrites_.contains(key)) {
+        const bool committed = commitParameterAutomation(id,param);
+        if (committed) surfaceGestures_.erase(key);
+        return committed;
+    }
     AutomationPass *write=nullptr;
     bool created=false;
     engine::Session::DriverClock clock;
@@ -5574,7 +5628,8 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
             pass.value(clock,std::clamp(normalized,0.0,1.0));
             pass.touched=true;
         } else if(found!=parameterWrites_.end() && created) {
-            if(const auto lane=found->second.suspendedLane)session_.finishAutomationWrite(*lane,false);
+            if(const auto lane=found->second.suspendedLane)
+                session_.finishAutomationWrite(*lane,!found->second.wasOverridden);
             parameterWrites_.erase(found);
         }
     }
@@ -5596,6 +5651,11 @@ bool ProjectDocument::parameterGesture(std::int64_t id, const std::string &param
         // untouched, and never send an End to an authored id's replacement.
         (void)parameterOps_.cancelPending(*newOwner, captureNowMs());
     }
+    if (committed && newOwner) {
+        const auto lane = configuration ? std::nullopt : activeDeviceAutomationLane(*store_, session_, id, param);
+        surfaceGestures_[key] = {0, newOwner, lane};
+    }
+    if (committed && taken && kind == engine::ParamEventKind::End) surfaceGestures_.erase(key);
     // A value taken overrode its lane with no op (ADR-0162): the snapshot says so before any
     // frame, so Re-Enable Automation lights with the knob's move.
     followOverrides();
@@ -5621,16 +5681,35 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
     const auto owns = [&](const AutomationPass &pass) {
         return owner && pass.owner && owner->sameOwner(*pass.owner);
     };
+    const auto forgetPair = [&] {
+        std::erase_if(pairAutomation_, [&](const PairAutomation &entry) {
+            const auto locked = entry.owner.lock();
+            return !locked || (owner && owner->sameOwner(*locked));
+        });
+    };
     const auto cancel = [&] {
         if (!owner) return true;
-        // Cancel can clear the token. Discard only the passes opened by this drag.
+        const auto heldOwner = owner;
+        const bool cancelled = parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
+        // A busy preview remains owned for retry. Its two recording passes
+        // must already be gone when Stop or Save next closes the writes.
         std::erase_if(parameterWrites_, [&](const auto &entry) {
-            if (!owns(entry.second)) return false;
+            if (!entry.second.owner || !heldOwner->sameOwner(*entry.second.owner)) return false;
             if (const auto lane = entry.second.suspendedLane)
-                session_.finishAutomationWrite(*lane, false);
+                session_.finishAutomationWrite(*lane, !entry.second.wasOverridden);
             return true;
         });
-        return parameterOps_.uiParameterPairEvent(id, values, Event::Cancel, now, owner, requests);
+        std::erase_if(pairAutomation_, [&](const PairAutomation &entry) {
+            const auto locked = entry.owner.lock();
+            if (!locked) return true;
+            if (!heldOwner->sameOwner(*locked)) return false;
+            for (const auto lane : {entry.firstLane, entry.secondLane})
+                if (lane && session_.overriddenLanes().contains(*lane))
+                    (void)session_.reenableAutomation(*lane);
+            return true;
+        });
+        followOverrides();
+        return cancelled;
     };
     if (event == Event::Cancel) {
         const bool cancelled = cancel();
@@ -5685,6 +5764,11 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
             }
         }
     }
+    std::optional<std::int64_t> firstLane, secondLane;
+    if (event == Event::Begin || resume) {
+        firstLane = activeDeviceAutomationLane(*store_, session_, id, values[0].first);
+        secondLane = activeDeviceAutomationLane(*store_, session_, id, values[1].first);
+    }
     const bool taken = (!resume || parameterOps_.uiParameterPairEvent(id, values, Event::Begin, now, owner, requests)) &&
                        parameterOps_.uiParameterPairEvent(id, values, event, now, owner, requests);
     const bool committed = commitCaptured(requests);
@@ -5694,6 +5778,10 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
         feed_.publish(session_, realisedGeneration_);
         if (committed) error_ = "The plug-in did not take the paired edit.";
         return false;
+    }
+    if ((event == Event::Begin || resume) && owner) {
+        std::erase_if(pairAutomation_, [](const PairAutomation &entry) { return entry.owner.expired(); });
+        pairAutomation_.push_back({owner, firstLane, secondLane});
     }
     if (writing) {
         for (std::size_t axis = 0; axis < values.size(); ++axis) {
@@ -5716,6 +5804,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
             const auto found = parameterWrites_.find({id, axis.first});
             if (found == parameterWrites_.end() || !owns(found->second)) continue;
             if (!commitParameterAutomation(id, axis.first)) return false;
+            forgetPair();
             owner.reset();
             return true;
         }
@@ -5732,6 +5821,7 @@ bool ProjectDocument::parameterPairGestureExpected(std::int64_t id, const engine
             error_ = result.error;
             return false;
         }
+        forgetPair();
         owner.reset();
         if (!synchronise()) return false;
         feed_.publish(session_, realisedGeneration_);
@@ -5998,8 +6088,12 @@ std::optional<ProjectDocument::AutomationPass> ProjectDocument::prepareParameter
 void ProjectDocument::suspendParameterAutomation(AutomationPass &pass) {
     if(pass.suspendedLane)return;
     if(const auto lane=matchingLane(*store_,pass.target);lane>0) {
+        const bool wasOverridden = session_.overriddenLanes().contains(lane);
         (void)session_.beginAutomationWrite(lane);
-        if(session_.writingAutomationLanes().contains(lane))pass.suspendedLane=lane;
+        if(session_.writingAutomationLanes().contains(lane)) {
+            pass.suspendedLane=lane;
+            pass.wasOverridden=wasOverridden;
+        }
     }
 }
 
