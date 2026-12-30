@@ -3349,3 +3349,9 @@ CLAIMED SC-860, SC-861, SC-862, SC-863, SC-864, SC-865, SC-866, SC-867, SC-868, 
 ## Editing day review · core-3 · 2026-12-30
 
 CLAIMED J143 patch 01, core-3, 2026-12-30 · codex/editing-day reducer, timeout, native journal path and per-clip frame checks, including both review gaps. Plan 90 lines. Leave patches 02 and 03 with the corresponding product repairs.
+
+J143 01 · 3dbdbaad9 · adi_editing_day, planned 90, final +101/-21 including the guide. The old 12-step reduction tried 309 candidates twice and twice missed a point beyond the media and a missing length. The four-step reproducer now takes 64 trials from 12 and 21 from 128. All phases share caps of 64 trials up to 32 steps and 256 above, with a 60 s limit on starting another trial. Check positive known media lengths per clip, preserve the native journal path and allow 240 s for the short gate.
+
+Main 8492db653 included. Linux warnings as errors, adi_project_files_tests passed 255 checks in 10.77 s. Short passed in 25.39 and 25.38 s, two seeds, 24 edits, five paired pastes, two save checks. Explicit four-step replay passed in 6.31 s. Only the test, its registration and guide changed. Full check left to the Windows gate per the K01 note. Try a non-ASCII temporary directory in Debug. Review checks 02 and 03 remain with the corresponding engine fixes.
+
+For win: codex/editing-day at 3dbdbaad9 is ready
