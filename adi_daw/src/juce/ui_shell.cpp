@@ -92,7 +92,7 @@ bool midiToolsFocused(const ClipViewPanel &panel) {
     return tools && tools->isShowing() && tools->hasKeyboardFocus(true);
 }
 bool deviceOrTrackEditCommand(int id) noexcept {
-    return (id >= AppCommands::Cut && id <= AppCommands::Duplicate) ||
+    return AppCommands::clipboardOrTimeCommand(id) ||
            id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
 }
 bool toolWindowFocused(const AdiRootComponent &root) {
@@ -100,6 +100,9 @@ bool toolWindowFocused(const AdiRootComponent &root) {
 }
 // SC-681: these panels handle their own edits. A shortcut they pass on must leave the song alone.
 bool blocksSongClipboard(const AdiRootComponent &root, int id) {
+    // A Stack tile owns device edits, but never the Arrangement's time selection.
+    if (id >= AppCommands::CutTime && id <= AppCommands::InsertSilence && root.mixViewPanel.stack.hasDeviceContext())
+        return true;
     return AppCommands::clipboardOrTimeCommand(id) &&
            ((root.browser.isShowing() && root.browser.hasKeyboardFocus(true)) ||
             (root.grooves.isShowing() && root.grooves.hasKeyboardFocus(true)) ||

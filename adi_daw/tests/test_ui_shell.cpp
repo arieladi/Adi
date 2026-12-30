@@ -55873,11 +55873,13 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     const auto submitDevice = actual.devices.submit;
                     const auto copyDevice = actual.devices.copy;
                     const auto pasteDevice = actual.devices.paste;
+                    const auto holdsDevice = actual.devices.holdsCopy;
                     const auto duplicateDevice = actual.devices.duplicate;
                     bool removed = false, cutDevice = false, usedDevice = false;
                     actual.devices.submit = [&](const std::string &, Payload) { removed = true; return false; };
                     actual.devices.copy = [&](std::int64_t, bool cut) { usedDevice = true; cutDevice = cut; return false; };
                     actual.devices.paste = [&](auto, auto) { usedDevice = true; return false; };
+                    actual.devices.holdsCopy = [] { return true; };
                     actual.devices.duplicate = [&](auto, auto, auto) { usedDevice = true; return false; };
                     const auto timeMods = juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier;
                     for (const int code : std::array<int, 6>{'x', 'c', 'v', 'd', juce::KeyPress::deleteKey, juce::KeyPress::backspaceKey}) {
@@ -55896,6 +55898,7 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                     actual.devices.submit = submitDevice;
                     actual.devices.copy = copyDevice;
                     actual.devices.paste = pasteDevice;
+                    actual.devices.holdsCopy = holdsDevice;
                     actual.devices.duplicate = duplicateDevice;
                     const auto toolbarUndo = actual.undoTitle(false);
                     const auto deviceCount = value(document->store(), "SELECT count(*) FROM devices");
