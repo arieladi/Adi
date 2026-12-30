@@ -3330,3 +3330,7 @@ CLAIMED SC-826, repairs, 2026-12-30 · Track Activator follows automation, 75/70
 CLAIMED SC-827, repairs, 2026-12-30 · MIDI mapping and automated controls, 51/157.
 CLAIMED SC-828, repairs, 2026-12-30 · Parked device activators and upstream latency, 5/50.
 CLAIMED SC-829, repairs, 2026-12-30 · Lane display changes between Copy Time and Paste Time, 4/4.
+
+
+## Sound cards and MIDI devices · Codex Pro recorder · 30 December 2026
+CLAIMED SC-860, SC-861, SC-862, SC-863, SC-864, SC-865, SC-866, SC-867, SC-868, SC-869, SC-870 and SC-871 · win assigned J138 on codex/sound-cards. Test format refusal and recovery, output grants, MIDI roles and port identity, device return, channel and format negotiation, transport detachment and no-device operation using simulated devices. Planned +1150 / -110 including tests and rows.
