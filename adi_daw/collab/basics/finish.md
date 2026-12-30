@@ -3642,3 +3642,26 @@ CLAIMED SC-927, checker, 2026-12-31 · second-launch activation and modal window
 - SC-1011 lookahead, Auto Filter, EQ Eight, Overdrive, Resonators, Vocoder and builtinPanelWithoutConfigure, planned +165, final +183/-17.
 
 For win: codex/instruments-day at add6b5763 is ready for the Windows gate. All 12 supplied rows covered. Linux full debug warnings as errors, 395 passed of 397, optional loudness comparison skipped, library worker priority failed as on main 8492db653. Isolated background 3/3 failed, normal 2/2 passed. Second compiler syntax and warning checks passed in 37 files. Windows needs the complete GUI set, especially adi_ui_shell_tests for echoReadouts (Time R, Sync R, SyncMode R and Offset R) and builtinPanelWithoutConfigure (Auto Filter and EQ Eight at 768 kHz, including EQ high quality).
+
+## Plug-ins and recovery · core-3 · 31 December 2026
+
+CLAIMED SC-1200, core-3, 2026-12-31 · Extreme latency. Plan 145 lines.
+CLAIMED SC-1400, core-3, 2026-12-31 · Project leases. Plan 50 lines.
+CLAIMED SC-1403, core-3, 2026-12-31 · MIDI journal tail. Plan 130 lines.
+CLAIMED SC-1404, core-3, 2026-12-31 · Mixed recovery receipts. Plan 90 lines.
+CLAIMED SC-1201, core-3, 2026-12-31 · Format change. Plan 85 lines.
+CLAIMED SC-1203, core-3, 2026-12-31 · Retired parameters. Plan 70 lines.
+CLAIMED SC-1405, core-3, 2026-12-31 · Decoded audio cache. Plan 80 lines.
+CLAIMED SC-1406, core-3, 2026-12-31 · Warp cache. Plan 60 lines.
+CLAIMED SC-1208, core-3, 2026-12-31 · Live cue timing. Plan 200 lines.
+CLAIMED SC-1408, core-3, 2026-12-31 · Backup dates. Plan 35 lines.
+CLAIMED SC-1409, core-3, 2026-12-31 · Scan dates. Plan 45 lines.
+CLAIMED SC-1410, core-3, 2026-12-31 · Session recovery dates. Plan 40 lines.
+CLAIMED SC-1401, core-3, 2026-12-31 · Crash holdoff (Windows). Plan 290 lines.
+CLAIMED SC-1402, core-3, 2026-12-31 · Startup marker (Windows). Plan 25 lines.
+CLAIMED SC-1202, core-3, 2026-12-31 · Parameter values (Windows). Plan 295 lines.
+CLAIMED SC-1204, core-3, 2026-12-31 · Preset writes (Windows). Plan 75 lines.
+CLAIMED SC-1205, core-3, 2026-12-31 · CLAP note release (Windows). Plan 290 lines.
+CLAIMED SC-1206, core-3, 2026-12-31 · VST3 note release (Windows). Plan 190 lines.
+CLAIMED SC-1207, core-3, 2026-12-31 · VST3 output parameters (Windows). Plan 55 lines.
+CLAIMED SC-1407, core-3, 2026-12-31 · Backup rotation (Windows). Plan 55 lines.
