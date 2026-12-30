@@ -35,6 +35,8 @@
 #include "adi/ui/send_edits.hpp"
 #include "adi/ui/tempo_edits.hpp"
 #include "adi/ui/track_edits.hpp"
+#include "adi/ui/routing_commit.hpp"
+#include "adi/ui/return_hearing.hpp"
 #include "adi/store.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/edit_rows.hpp"
@@ -3991,6 +3993,29 @@ bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops, const RackAutoSel
     ops.front().selBefore = session_.advisory();
     return edited(submitter_.submit(std::move(ops)), copiedRacks);
 }
+bool AdiRootComponent::checkSendPaths(const std::vector<std::int64_t> &ids) {
+    try {
+        const auto plan = trackRenderDocument_ ? engine::planGraph(trackRenderDocument_->session().model())
+                                               : engine::planGraph(rows::readModel(editStore()));
+        for (const auto id : ids)
+            if (!sendPlanned(plan, id))
+                return fail(missingSend);
+        return true;
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+}
+bool AdiRootComponent::submitRoutingEdits(std::vector<OpRequest> ops) {
+    if (ops.empty())
+        return true;
+    try {
+        filter_scale::prepare(submitter_.store(), ops);
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+    ops.front().selBefore = session_.advisory();
+    return edited(submitRoutingBatch(submitter_, std::move(ops), validateAudioRouting));
+}
 bool AdiRootComponent::writeControllerPoint(const controllers::Address &address, const controllers::Point &point,
                                             const std::optional<std::int64_t> &expectedHead) {
     const std::array points{point};
@@ -6404,11 +6429,8 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
         return fail(std::move(edit.refusal));
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
-    edit.ops.front().selBefore = session_.advisory();
-    const auto result = submitter_.submit(std::move(edit.ops));
-    if (!result)
-        return fail(result.error);
-    arrangement.followPaused = true;
+    if (!submitRoutingEdits(std::move(edit.ops)))
+        return false;
     arrangement.geometry.selection.track = edit.select;
     arrangement.geometry.selection.toTrack = 0;
     arrangement.geometry.selection.picked.clear();
@@ -6418,12 +6440,13 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     return true;
 }
 bool AdiRootComponent::returnHeardDuringSolo(const engine::TrackNode &track) const {
-    if (reader().soloInPlace() || !reader().anySoloed()) return true;
+    const auto *snapshot = reader().get();
+    if (!snapshot) return true;
     if (trackRenderDocument_) {
         if (const auto *strip = trackRenderDocument_->session().strips().stripFor(track.id))
             return strip->captureControls().audible;
     }
-    return track.soloed;
+    return returnHeard(*snapshot, track);
 }
 
 bool AdiRootComponent::soloTrack(std::int64_t id, bool add) {
@@ -8716,7 +8739,7 @@ bool AdiRootComponent::moveTracks(std::int64_t dragged, TrackDrop to) {
     auto edit = ::adi::ui::moveTracks(current->tracks, ids, to);
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
-    return edit.ops.empty() || submitEdits(std::move(edit.ops));
+    return submitRoutingEdits(std::move(edit.ops));
 }
 bool AdiRootComponent::nudgeSelectedTracks(bool down) {
     const auto current = view_.current();

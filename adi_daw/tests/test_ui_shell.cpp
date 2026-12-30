@@ -3360,6 +3360,99 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
           "down: bar 3's start again");
     check(submitter.nextUndo()->txnId == beforeField, "none of it an undo step");
 }
+void moveAndUngroupRoutingValidation(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "move-ungroup-routing-validation.adi", true, {}, error);
+    check(document != nullptr, "routing validation project opens");
+    if (!document)
+        return;
+    std::vector<OpRequest> setup;
+    const auto add = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        setup.push_back(std::move(request));
+    };
+    add("track.create", {{"id", 8}, {"kind", "group"}, {"name", "Group 1"}, {"index", 8}});
+    add("track.setParent", {{"id", 4}, {"parent", 8}});
+    add("track.create", {{"id", 9}, {"kind", "return"}, {"name", "A Reverb"}, {"index", 5}});
+    add("track.create", {{"id", 10}, {"kind", "audio"}, {"name", "Target"}, {"index", 10}});
+    add("track.create", {{"id", 12}, {"kind", "audio"}, {"name", "Return Target"}, {"index", 11}});
+    const bool seeded = document->ops().submit(std::move(setup)).ok && document->synchronise();
+    check(seeded, "seed group and target track for move/ungroup routing validation");
+    if (!seeded)
+        return;
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "move-ungroup-routing-validation");
+    int edits = 0;
+    root.afterEdit = [&] {
+        ++edits;
+        document->synchronise();
+    };
+    root.validateAudioRouting = [&](const rows::Model &model, std::string &why) {
+        return document->session().validateRouting(model, why);
+    };
+    root.setSize(1440, 1200);
+    root.frame();
+
+    // 1. Group 1 -> Audio To Track 10; dragging Track 10 into Group 1 would close a main cycle.
+    check(root.setTrackAudioOutput(8, 10), "route Group 1 Audio To Track 10");
+    root.frame();
+    const auto headBeforeMove = OpJournal(document->store()).headSeq();
+    check(!root.moveTracks(10, {8, 0}) && OpJournal(document->store()).headSeq() == headBeforeMove &&
+              root.current()->findTrack(10)->parent == 0 &&
+              !engine::planGraph(rows::readModel(document->store())).cycle && document->synchronise(),
+          "dragging a track into a group whose Audio To feeds it is refused before commit");
+
+    // 2. Nested Group 11 inside Group 8 with Audio To Main breaks the cycle; ungrouping Group 11 would close it.
+    std::vector<OpRequest> nested;
+    {
+        OpRequest create;
+        create.opType = "track.create";
+        create.payload = {{"id", 11}, {"kind", "group"}, {"name", "Nested"}, {"parent", 8}, {"index", 1}};
+        nested.push_back(std::move(create));
+    }
+    check(document->ops().submit(std::move(nested)).ok && document->synchronise(), "create nested group");
+    root.frame();
+    check(root.setTrackAudioOutput(11, 1) && root.moveTracks(10, {11, 0}),
+          "route Nested Group to Main and move Track 10 inside it");
+    root.frame();
+    const auto headBeforeUngroup = OpJournal(document->store()).headSeq();
+    check(!root.groupTracks(true, 11) && OpJournal(document->store()).headSeq() == headBeforeUngroup &&
+              root.current()->findTrack(11) != nullptr && root.current()->findTrack(10)->parent == 11 &&
+              !engine::planGraph(rows::readModel(document->store())).cycle && document->synchronise(),
+          "ungrouping a nested group is refused when it would close an Audio To cycle");
+
+    // 3. Clearing the cycle lets Ungroup succeed.
+    check(root.setTrackAudioOutput(8, 1), "restore Group 1 Audio To Main");
+    root.say("prior status");
+    const int editsBeforeUngroup = edits;
+    check(root.groupTracks(true, 11) && edits == editsBeforeUngroup + 1 && root.error().empty() &&
+              root.current()->findTrack(11) == nullptr && root.current()->findTrack(10)->parent == 8,
+          "valid Ungroup runs edited()/afterEdit immediately and clears prior status");
+    root.frame();
+
+    // 4. Top-level Return routed to Audio To Track 12 cannot be dragged into Group 8 with that route intact.
+    std::int64_t topReturn = 0;
+    for (const auto &t : root.current()->tracks)
+        if (t && t->kind == "return" && t->parent == 0) {
+            topReturn = t->id;
+            break;
+        }
+    check(topReturn == 9 && root.setTrackAudioOutput(topReturn, 12), "route top-level return Audio To Track 12");
+    root.frame();
+    if (topReturn != 0) {
+        const auto headBeforeReturn = OpJournal(document->store()).headSeq();
+        const auto *beforeReturn = root.current()->findTrack(topReturn);
+        check(beforeReturn != nullptr && !root.moveTracks(topReturn, {8, 0}) &&
+                  OpJournal(document->store()).headSeq() == headBeforeReturn &&
+                  root.current()->findTrack(topReturn) != nullptr &&
+                  root.current()->findTrack(topReturn)->parent == 0 && document->synchronise(),
+              "dragging a return with an external Audio To route into a group is refused");
+    }
+    document->release();
+}
 void groupCommandContext(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "group-command-context.adi", true, test::knobsLoader(), error);
@@ -4397,6 +4490,113 @@ void sendKnobs(AppCommands &commands, const std::filesystem::path &dir) {
           "restore Solo in Place and the original track solo states");
     root.frame();
     check(buttonFill(delay->active) == look::accent, "the return activator is lit again when the solo clears");
+    // With Solo in Place on, only returns reachable over planned (and automated) sends stay lit;
+    // unreachable returns and returns reached only by a dropped cyclic send paint grey, while
+    // automated sends rising above silence open their destination and Cue Switches keeps returns lit.
+    check(root.soloTrack(3, false), "solo 3 Audio with Solo in Place on");
+    root.frame();
+    check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::buttonRest,
+          "Solo in Place keeps a sent return lit and paints an unreachable return grey");
+    {
+        std::vector<OpRequest> cyclic;
+        const auto addOp = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            cyclic.push_back(std::move(r));
+        };
+        // Main route B Delay (6) -> 4 Audio (4) plus send 3 -> 4 at 0 dB opens 4 Audio, while send 4 -> 6
+        // involves a non-Return track and closes a loop, so planGraph drops routing#901 and B Delay stays grey.
+        addOp("routing.connect",
+              {{"id", 899}, {"srcKind", "track"}, {"src", 6}, {"dstKind", "track"}, {"dst", 4}, {"kind", "main"}});
+        addOp("routing.connect",
+              {{"id", 900}, {"srcKind", "track"}, {"src", 3}, {"dstKind", "track"}, {"dst", 4}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 900}, {"db", 0.0}});
+        addOp("routing.connect",
+              {{"id", 901}, {"srcKind", "track"}, {"src", 4}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 901}, {"db", 0.0}});
+        check(submitter.submit(std::move(cyclic)).ok, "seed stored non-return cyclic send");
+        root.frame();
+        check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::buttonRest,
+              "returnHeardDuringSolo ignores a stored non-return cyclic send dropped by planGraph");
+        check(root.command(AppCommands::Undo), "undo non-return cyclic send seed");
+        root.frame();
+    }
+    {
+        std::vector<OpRequest> feedback;
+        const auto addOp = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            feedback.push_back(std::move(r));
+        };
+        // SC-619: Return-to-Return feedback (6 -> 5 and 5 -> 6) stays planned as a feedback edge,
+        // so soloed 3 Audio -> A Reverb (5) -> B Delay (6) keeps B Delay audible during Solo in Place.
+        addOp("routing.connect",
+              {{"id", 900}, {"srcKind", "track"}, {"src", 6}, {"dstKind", "track"}, {"dst", 5}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 900}, {"db", kSendSilenceDb}});
+        addOp("routing.connect",
+              {{"id", 901}, {"srcKind", "track"}, {"src", 5}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 901}, {"db", 0.0}});
+        check(submitter.submit(std::move(feedback)).ok, "seed SC-619 return-to-return feedback send");
+        root.frame();
+        check(buttonFill(reverb->active) == look::accent && buttonFill(delay->active) == look::accent,
+              "SC-619 return-to-return feedback remains planned and lights B Delay during Solo in Place");
+        check(root.command(AppCommands::Undo), "undo return-to-return feedback seed");
+        root.frame();
+    }
+    {
+        // A non-return send (3 Audio -> 4 Audio) stored at -inf does not open 4 Audio -> B Delay
+        // until an enabled gain_db automation lane rises above silence.
+        std::vector<OpRequest> chain;
+        const auto addOp = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            chain.push_back(std::move(r));
+        };
+        addOp("routing.connect",
+              {{"id", 902}, {"srcKind", "track"}, {"src", 3}, {"dstKind", "track"}, {"dst", 4}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 902}, {"db", kSendSilenceDb}});
+        addOp("routing.connect",
+              {{"id", 903}, {"srcKind", "track"}, {"src", 4}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        addOp("routing.setGain", {{"id", 903}, {"db", kSendSilenceDb}});
+        check(submitter.submit(std::move(chain)).ok, "seed silent non-return send chain to B Delay");
+        root.frame();
+        check(buttonFill(delay->active) == look::buttonRest,
+              "a silent (-inf) non-return send does not open B Delay during Solo in Place");
+        automation::LaneSpec sendLane;
+        sendLane.id = 904;
+        sendLane.ownerKind = "routing";
+        sendLane.ownerId = 902;
+        sendLane.paramRef = "gain_db";
+        sendLane.paramName = "Send";
+        sendLane.valueDomain = "real";
+        sendLane.defaultValue = kSendSilenceDb;
+        sendLane.enabled = true;
+        auto points = automation::writePoints(
+            905, sendLane.id, nullptr,
+            Payload::array({{{"id", 1}, {"time", 0}, {"value", 0.0}, {"curve", 1}, {"tension", 0.0}}}));
+        check(submitter.submit(std::vector<OpRequest>{automation::createLane(sendLane), std::move(points)}).ok,
+              "automate non-return send above silence");
+        root.frame();
+        check(buttonFill(delay->active) == look::accent,
+              "an enabled send automation lane rising above silence opens downstream B Delay during Solo in Place");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo),
+              "undo send automation and non-return send chain");
+        root.frame();
+    }
+    check(root.command(AppCommands::SoloInPlace) &&
+              submitter.submit(cueModeEdit(*root.current(), true).ops).ok,
+          "enable Cue Switches with Solo in Place off and a hidden solo flag");
+    root.frame();
+    check(buttonFill(delay->active) == look::accent && buttonFill(reverb->active) == look::accent,
+          "Cue Switches disables Solo so returns stay lit regardless of hidden solo flags");
+    check(submitter.submit(cueModeEdit(*root.current(), false).ops).ok &&
+              root.command(AppCommands::SoloInPlace) && root.command(AppCommands::Undo),
+          "restore Cue Switches, Solo in Place, and unsolo 3 Audio");
+    root.frame();
+    check(buttonFill(delay->active) == look::accent, "return activator restored after Cue Switches check");
     // The right-click half of it: a press and release with the popup modifier on the Solo switch
     // opens its menu, never puts the switch down and solos nothing (JUCE's Button takes any
     // release after a press as a click), where a plain press and release still solos the track.
@@ -45378,6 +45578,67 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
     document->release();
 }
 
+void cyclicSendRefused(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "cyclic-send-refused.adi", error);
+    check(document != nullptr, "cyclic send project opens");
+    if (!document)
+        return;
+    {
+        OpRequest create;
+        create.opType = "track.create";
+        create.payload = {{"id", 10}, {"kind", "audio"}, {"name", "Loop Target"}, {"index", 10}};
+        check(document->ops().submit(std::move(create)).ok && document->synchronise(),
+              "create track with no default send rows");
+    }
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "cyclic-send-refused");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.validateAudioRouting = [&](const rows::Model &model, std::string &why) {
+        return document->session().validateRouting(model, why);
+    };
+    root.setSize(1440, 1200);
+    root.frame();
+
+    std::int64_t topReturn = 0;
+    for (const auto &t : root.current()->tracks)
+        if (t && t->kind == "return" && t->parent == 0) {
+            topReturn = t->id;
+            break;
+        }
+    check(topReturn == 6 && root.setTrackAudioOutput(topReturn, 10),
+          "route top-level return Audio To Track 10");
+    root.frame();
+
+    MixerStrip *strip10 = nullptr;
+    for (const auto &strip : root.mixer.strips())
+        if (strip && strip->track() == 10)
+            strip10 = strip.get();
+    check(strip10 != nullptr, "find MixerStrip for Track 10");
+    if (strip10) {
+        std::size_t sendIndex = strip10->sendKnobs().size();
+        for (std::size_t i = 0; i < strip10->sendKnobs().size(); ++i)
+            if (strip10->sendsTo(i) == topReturn) {
+                sendIndex = i;
+                break;
+            }
+        check(sendIndex < strip10->sendKnobs().size(), "Track 10 exposes Send knob for topReturn");
+        if (sendIndex < strip10->sendKnobs().size()) {
+            const auto headBefore = OpJournal(document->store()).headSeq();
+            strip10->sendKnobs()[sendIndex]->setValue(-6.0, juce::sendNotificationSync);
+            root.frame();
+            check(OpJournal(document->store()).headSeq() == headBefore &&
+                      findSend(root.current()->sends, 10, topReturn) == nullptr &&
+                      !root.error().empty() &&
+                      strip10->sendKnobs()[sendIndex]->getValue() == kSendFloorDb &&
+                      engine::planGraph(rows::readModel(document->store())).problems.empty(),
+                  "turning up a send that would loop back from a Return's Audio To is refused and reverts");
+        }
+    }
+    document->release();
+}
+
 void midiOutputBlockEpoch() {
     constexpr std::uint32_t first = 0x20903c7fu, retired = 0x2090407fu, fresh = 0x2090437fu;
     MidiOutputFeed feed;
@@ -48728,6 +48989,164 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     three->volume.onDragEnd();
     root.frame();
     check(std::abs(volumeOf(4) + 12) < 1e-6, "without the live gesture the release commits the value");
+    document->release();
+}
+void multiTrackSendDrag(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "multitrack-send-drag.adi", error);
+    check(document != nullptr, "open project for multi-track send drags");
+    if (!document)
+        return;
+    // Seed enabled Send A levels on 3 Audio (track 4) and 4 Audio (track 5), a hidden send level on
+    // 2 MIDI (track 3, no instrument / no audio mixer), and a disabled send on B Delay (track 7 -> 6).
+    {
+        std::vector<OpRequest> seed;
+        const auto add = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            seed.push_back(std::move(r));
+        };
+        const auto *s3 = findSend(document->view().current()->sends, 3, 6);
+        const auto *s4 = findSend(document->view().current()->sends, 4, 6);
+        const auto *s5 = findSend(document->view().current()->sends, 5, 6);
+        check(s3 != nullptr && s4 != nullptr && s5 != nullptr, "fixture has Send A rows for tracks 3, 4 and 5");
+        if (!s3 || !s4 || !s5) {
+            document->release();
+            return;
+        }
+        add("routing.setGain", {{"id", s3->id}, {"db", -10.0}});
+        add("routing.setGain", {{"id", s4->id}, {"db", -12.0}});
+        add("routing.setGain", {{"id", s5->id}, {"db", -18.0}});
+        const std::int64_t retSendId = document->view().current()->maxRoutingId + 1;
+        add("routing.connect",
+            {{"id", retSendId}, {"srcKind", "track"}, {"src", 7}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        add("routing.setGain", {{"id", retSendId}, {"db", -10.0}});
+        add("routing.setEnabled", {{"id", retSendId}, {"enabled", false}});
+        check(document->ops().submit(std::move(seed)).ok && document->synchronise(), "seed multi-track send levels");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "multitrack-send-drag");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> value,
+                              const std::string &label) {
+        return document->beginMixerDrag(selection, value, label);
+    };
+    root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
+    root.endMixerDrag = [&] { return document->endMixerDrag(); };
+    root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    UiPeerRoot surfacePeer;
+    surfacePeer.setSize(1600, 1000);
+    surfacePeer.addAndMakeVisible(root);
+    surfacePeer.setVisible(true);
+    surfacePeer.addToDesktop(0);
+    root.setSize(1440, 900);
+    root.frame();
+
+    MixerStrip *three = nullptr;
+    for (const auto &strip : root.mixer.strips())
+        if (strip && strip->track() == 4)
+            three = strip.get();
+    check(three != nullptr && !three->sendKnobs().empty() && three->sendsTo(0) == 6, "3 Audio has a Send A box");
+    if (!three || three->sendKnobs().empty() || three->sendsTo(0) != 6) {
+        document->release();
+        return;
+    }
+    auto &sendA = *three->sendKnobs()[0];
+    const auto press = [] { juce::ModifierKeys::currentModifiers = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier); };
+    const auto letGo = [] { juce::ModifierKeys::currentModifiers = juce::ModifierKeys(); };
+    const auto sendDb = [&](std::int64_t src) {
+        SQLite::Statement q(document->store().db(),
+                            "SELECT gain_db FROM routing WHERE kind='send' AND src_id=? AND dst_id=6");
+        q.bind(1, src);
+        return q.executeStep() ? q.getColumn(0).getDouble() : 999.0;
+    };
+    const auto previewDb = [&](std::int64_t src) {
+        const auto *s = findSend(root.current()->sends, src, 6);
+        return s ? s->gainDb : 999.0;
+    };
+
+    // 1. Two audio tracks selected: dragging 3 Audio's Send A moves both live and commits in one Undo step.
+    auto &sel = root.arrangement.geometry.selection;
+    sel.track = 4;
+    sel.toTrack = 5;
+    root.frame();
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-6.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    check(document->mixerDragging() && std::abs(previewDb(4) + 6.0) < 1e-6 && std::abs(previewDb(5) + 12.0) < 1e-6 &&
+              std::abs(sendDb(4) + 12.0) < 1e-6 && std::abs(sendDb(5) + 18.0) < 1e-6,
+          "multi-track send drag previews both selected audio sends live before commit");
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check(!document->mixerDragging() && std::abs(sendDb(4) + 6.0) < 1e-6 && std::abs(sendDb(5) + 12.0) < 1e-6 &&
+              document->ops().nextUndo() && document->ops().nextUndo()->opCount == 2,
+          "releasing multi-track send drag commits both tracks by +6 dB in one Undo step");
+    check(root.command(AppCommands::Undo) && std::abs(sendDb(4) + 12.0) < 1e-6 && std::abs(sendDb(5) + 18.0) < 1e-6,
+          "one Undo restores both selected sends");
+    root.frame();
+
+    // 2. Esc cancels the multi-track send drag and restores both tracks without writing an Undo step.
+    const auto stepBeforeEsc = document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0;
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-3.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    auto *focused = juce::Component::getCurrentlyFocusedComponent();
+    check(focused == three && focused->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !document->mixerDragging(),
+          "Esc cancels a multi-track send drag");
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check((document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0) == stepBeforeEsc &&
+              std::abs(sendDb(4) + 12.0) < 1e-6 && std::abs(sendDb(5) + 18.0) < 1e-6,
+          "cancelled multi-track send drag leaves both sends unchanged");
+
+    // 3. Mixed selection skips MIDI tracks without an audio mixer and disabled Return sends.
+    sel.track = 4;
+    sel.toTrack = 0;
+    sel.picked = {3, 5, 7};
+    root.frame();
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-18.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check(std::abs(sendDb(4) + 18.0) < 1e-6 && std::abs(sendDb(5) + 24.0) < 1e-6 &&
+              std::abs(sendDb(3) + 10.0) < 1e-6 && std::abs(sendDb(7) + 10.0) < 1e-6 &&
+              document->ops().nextUndo() && document->ops().nextUndo()->opCount == 2,
+          "multi-track send drag moves eligible audio peers while leaving MIDI-only and disabled Return sends untouched");
+
+    // 4. A floored (-inf) peer send stays parked while the dragged send rises, matching TrackVolume.
+    {
+        const auto *s5 = findSend(root.current()->sends, 5, 6);
+        check(s5 != nullptr, "track 5 Send A exists before flooring");
+        if (s5 != nullptr) {
+            OpRequest floorPeer;
+            floorPeer.opType = "routing.setGain";
+            floorPeer.payload = {{"id", s5->id}, {"db", kSendSilenceDb}};
+            check(document->ops().submit(std::move(floorPeer)).ok && document->synchronise(), "floor track 5 Send A");
+            root.frame();
+        }
+    }
+    sel.track = 4;
+    sel.toTrack = 5;
+    sel.picked.clear();
+    root.frame();
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-6.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check(std::abs(sendDb(4) + 6.0) < 1e-6 && sendDb(5) == kSendSilenceDb &&
+              document->ops().nextUndo() && document->ops().nextUndo()->opCount == 1,
+          "multi-track send drag keeps a floored (-inf) peer parked while raising the dragged send");
     document->release();
 }
 // An automated mixer control shows its automation (Live 12 manual 25.4; walk-A A13): the envelope's value
@@ -60323,6 +60742,7 @@ int main(int argc, char **argv) {
         mixedRoutingChoices(commands, temp.path());
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
+        moveAndUngroupRoutingValidation(commands, temp.path());
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -60412,6 +60832,7 @@ int main(int argc, char **argv) {
         runFixture("transport", "newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
         runFixture("transport", "tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
         runFixture("transport", "groupTracks", [&] { groupTracks(commands, temp.path()); });
+        runFixture("transport", "moveAndUngroupRoutingValidation", [&] { moveAndUngroupRoutingValidation(commands, temp.path()); });
         runFixture("transport", "groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
         runFixture("transport", "arrangementTakeLanes", [&] { arrangementTakeLanes(commands, temp.path()); });
         runFixture("transport", "arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
@@ -60458,6 +60879,7 @@ int main(int argc, char **argv) {
         runFixture("record", "exportPreferences", [&] { exportPreferences(temp.path()); });
         runFixture("automation", "midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
         runFixture("automation", "mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
+        runFixture("automation", "multiTrackSendDrag", [&] { multiTrackSendDrag(commands, temp.path()); });
         runFixture("automation", "mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
         runFixture("automation", "mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
         runFixture("automation", "readerNavigation", [&] { readerNavigation(commands, temp.path()); });
@@ -60497,6 +60919,7 @@ int main(int argc, char **argv) {
         runFixture("automation", "lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
         runFixture("automation", "sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
         runFixture("automation", "sendKnobs", [&] { sendKnobs(commands, temp.path()); });
+        runFixture("automation", "cyclicSendRefused", [&] { cyclicSendRefused(commands, temp.path()); });
         runFixture("automation", "mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
         runFixture("browser", "audioDrop", [&] { audioDrop(commands, temp.path()); });
         runFixture("browser", "deviceDropInstructions", [&] { deviceDropInstructions(commands, temp.path()); });

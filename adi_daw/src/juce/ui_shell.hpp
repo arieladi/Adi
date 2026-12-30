@@ -1121,6 +1121,8 @@ class AdiRootComponent final : public juce::Component,
     // Several ops as one undo step (a batch lands whole or not at all); a refusal goes to the
     // Status Bar.
     bool submitEdits(std::vector<OpRequest> ops, const RackAutoSelect::Switches *copiedRacks = nullptr);
+    bool submitRoutingEdits(std::vector<OpRequest> ops);
+    bool checkSendPaths(const std::vector<std::int64_t> &ids);
     bool commitNoteDiff(notes::PreparedDiff);
     // An engine edit prepared against the store (`clip_edit::prepareSplit`, `prepareDeleteRange`;
     // N17, #393) committed as one batch, with at most one op of the window's on its end: one undo

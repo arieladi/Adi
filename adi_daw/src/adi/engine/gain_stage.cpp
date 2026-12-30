@@ -119,6 +119,9 @@ GainStageResult Session::autoGainStage(Store& store, const GainStageOptions& opt
     std::vector<TrackMeter> meters;
     std::int64_t latency=0;
     for (const auto& track : offline.model_.tracks) if (track.kind=="audio" || track.kind=="midi") {
+        if (track.frozen || offline.frozenSources_.contains(track.id) ||
+            offline.frozenGroupChildren_.contains(track.id))
+            continue;
         if (track.kind=="midi") {
             bool hasClips=false, hasInstrument=false;
             for (const auto& clip : timelineClips(offline.model_))
@@ -133,6 +136,7 @@ GainStageResult Session::autoGainStage(Store& store, const GainStageOptions& opt
         GainStageTrack measurement; measurement.trackId=track.id;
         result.tracks.push_back(measurement);
     }
+    if (meters.empty()) { result.commit.ok=true; return result; }
     // This isolated renderer owns the callback boundaries. Adopt every meter's
     // latest tap plan before rendering any source samples or MIDI events.
     for (int attempt=0; attempt<4; ++attempt) {

@@ -5,6 +5,7 @@
 #include "adi/device_key_routes.hpp"
 #include "adi/device_copy.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/ui/routing_commit.hpp"
 #include "adi/row_capture.hpp"
 #include "adi/store.hpp"
 #include "juce/builtin_host.hpp"
@@ -699,6 +700,16 @@ void cyclicEdit(KeyEdit which) {
     } else if (which == KeyEdit::Group) {
         const auto group = doc->ops().submit(op("track.setParent", {{"id", 3}, {"parent", 5}}));
         check(!group.ok && unchanged(), "grouping under the key source refuses without advancing history");
+        // The mixer checks the track plan first. Device-key cycles can only
+        // be determined by the document's second hook on this transaction.
+        bool checkedPlan = false;
+        const auto grouped = ui::submitRoutingBatch(doc->ops(),
+            {op("track.rename", {{"id", 3}, {"name", "Changed"}}),
+             op("track.setParent", {{"id", 3}, {"parent", 5}})},
+            [&](const rows::Model&, std::string&) { checkedPlan = true; return true; });
+        check(checkedPlan && !grouped.ok && unchanged() &&
+                  doc->store().db().execAndGet("SELECT name FROM tracks WHERE id=3").getString() == "Programme",
+              "SC-800: both mixer and key checks run and the key cycle rolls back the full group edit");
     } else if (which == KeyEdit::Tap) {
         const auto id = doc->store().db().execAndGet("SELECT id FROM routing WHERE kind='sidechain'").getInt64();
         const auto batch = doc->ops().submit(std::vector<OpRequest>{
