@@ -3060,6 +3060,8 @@ For win: codex/session-rescue at b6b5ca680 is ready
 ## Playback costs · core-2 · 29 December 2026
 
 CLAIMED K04, core-2, 29 December 2026. Plan ~900 lines for adi_block_benchmark, deterministic render checks and measured engine changes.
+K04, core-2, 30 December 2026. Planned ~900 lines, final +934/-31 including all 270 playback rows. Five alternating pairs per row, median P50 change -18.90%, P99 lower in 245, worst lower in 204. Misses 48278 to 41012 of 216000. Dense automation tail varied. Both changes and merged build each matched all 200 renders byte for byte. adi_block_benchmark self-test, adi_clip_playback_tests, adi_streaming_warp_rates_tests and three more focused Release suites passed. Full Debug 395 passed, one optional skip, adi_library_tests priority failure repeated on unmodified main, fixed separately in K02. Nine merged Debug suites passed. Windows gate pending.
+For win: codex/lighter-engine at 49a0600be is ready
 
 ## Audio Clip View clipboard focus · repairs · 2026-12-29
 
