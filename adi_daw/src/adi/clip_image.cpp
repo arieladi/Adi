@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "adi/clip_image.hpp"
+#include "adi/edit_capture_schema.hpp"
 #include "adi/clip_fade_shapes.hpp"
 #include "adi/clip_property_ops.hpp"
 #include "adi/clip_volume.hpp"
@@ -51,7 +52,6 @@ void ownedRows(SQLite::Database& db,std::int64_t id,Payload& image) {
 // the mappings of its own clips (track_image.cpp). Carried only when there
 // are some, under its own key, so every other image stays as it was.
 void mappedRows(SQLite::Database& db,std::int64_t id,Payload& image) {
-    if(!tablePresent(db,"controller_maps"))return;
     Payload maps=Payload::array();
     SQLite::Statement mapped(db,"SELECT id FROM controller_maps WHERE target_kind='clip' AND target_id=? ORDER BY id");
     mapped.bind(1,id);
@@ -126,12 +126,15 @@ void deleteImage(edit::RowEdits& plan,const Payload& image) {
         }
     plan.set("clips",id,std::nullopt);
 }
-Payload captureImage(OpContext& context,std::int64_t id) {
+static Payload captureImageImpl(OpContext& context,std::int64_t id,const edit::CaptureSchema* schema) {
+    const auto has = [&](const char* table) {
+        return schema ? schema->present.contains(table) : tablePresent(context.db,table);
+    };
     const auto root=detail::captureRow(context.db,"clips","id",id);
     if(!root)throw std::runtime_error("no such clip");
     Payload result={{"id",id},{"row",*root},{"children",Payload::object()},{"alias_links",Payload::array()}};
     for(const auto& child:children) {
-        const bool present=tablePresent(context.db,child.table);
+        const bool present=has(child.table);
         const std::string_view table=child.table;
         if(table=="extensions") {
             if(present)
@@ -156,12 +159,18 @@ Payload captureImage(OpContext& context,std::int64_t id) {
     SQLite::Statement aliases(context.db,"SELECT id FROM clips WHERE alias_of=? ORDER BY id");aliases.bind(1,id);
     while(aliases.executeStep())result["alias_links"].push_back(aliases.getColumn(0).getInt64());
     ownedRows(context.db,id,result);
-    mappedRows(context.db,id,result);
+    if (has("controller_maps")) mappedRows(context.db,id,result);
     return result;
 }
+Payload captureImage(OpContext& context,std::int64_t id) {
+    return captureImageImpl(context,id,nullptr);
+}
 Payload captureDeleted(OpContext& context,std::int64_t id) {
-    auto result=captureImage(context,id);
-    if (tablePresent(context.db, "clip_slots")) {
+    return captureDeleted(context,id,nullptr);
+}
+Payload captureDeleted(OpContext& context,std::int64_t id,const edit::CaptureSchema* schema) {
+    auto result=captureImageImpl(context,id,schema);
+    if (schema ? schema->present.contains("clip_slots") : tablePresent(context.db, "clip_slots")) {
         SQLite::Statement slot(context.db, "SELECT * FROM clip_slots WHERE clip_id=?");
         slot.bind(1, id);
         if (slot.executeStep()) {
@@ -174,7 +183,7 @@ Payload captureDeleted(OpContext& context,std::int64_t id) {
     // detaches those rows before applying the normal Arrangement row patch.
     if (!result.contains("session_slot")) {
         edit::RowEdits removal(context.db);deleteImage(removal,result);std::string error;
-        if(!edit::validateRows(context,{{"changes",removal.changes()}},error))throw std::runtime_error(error);
+        if(!edit::validateCapture(context,{{"changes",removal.changes()}},error,schema))throw std::runtime_error(error);
     }
     return result;
 }

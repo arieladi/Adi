@@ -5,6 +5,7 @@
 #include "adi/audio/warp.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/clip_image.hpp"
+#include "adi/edit_capture_schema.hpp"
 #include "adi/clip_volume.hpp"
 #include "adi/automation_time_edit.hpp"
 #include "adi/automation_clipboard.hpp"
@@ -1456,6 +1457,7 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
         if(!compClock)storedClock.emplace(store.db());
         const auto& time=compClock?*compClock:*storedClock;
         CopyIds ids(store.db());OpContext context{store,store.db()};
+        std::optional<edit::CaptureSchema> schema;
         for(std::size_t track=0;track<selection.tracks.size();++track) {
             SQLite::Statement clips(store.db(),clipRangeQuery(store.db(), scope));clips.bind(1,selection.tracks[track]);
             if (lane)
@@ -1473,7 +1475,8 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 if(root.at(length).is_null())throw std::runtime_error("copy range needs finite clip extents");
                 const auto last=edit::addTime(first,detail::signedInteger(root.at(length)));
                 if(result.clearsRange && last<=begin)continue;
-                auto image=captureDeleted(context,id);
+                if (!schema) schema.emplace(store.db());
+                auto image=captureDeleted(context,id,&*schema);
                 if (purpose == RangeCapture::Move) {
                     if (!root.at("alias_of").is_null() || !image.at("alias_links").empty())
                         throw std::runtime_error("Moving a time selection with linked clips is not supported.");

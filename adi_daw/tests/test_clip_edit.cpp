@@ -1293,6 +1293,31 @@ void rangeCommands() {
     check(!bad.ok,"paste refuses a mismatched track mapping");
 }
 
+void copySchemaWork() {
+    Project project;
+    auto& store = *project.store;
+    auto& db = store.db();
+    db.exec("UPDATE tracks SET kind='midi'; UPDATE clips SET kind='midi',pos_ticks=(id-7)*5765760");
+    const clip_edit::RangeSelection range{{21},{0,0},{0,3*5765760}};
+    const std::array<std::int64_t,3> ids{7,8,9};
+    const auto tables = db.execAndGet("SELECT count(*) FROM sqlite_master WHERE type='table'").getInt();
+    int queries = 0;
+    sqlite3_trace_v2(db.getHandle(), SQLITE_TRACE_STMT, [](unsigned, void* out, void*, void* sql) {
+        if (std::string_view(static_cast<const char*>(sql)).find("pragma_foreign_key_list") != std::string_view::npos)
+            ++*static_cast<int*>(out);
+        return 0;
+    }, &queries);
+    const auto copied = clip_edit::copySelectedClips(store,range,ids,{});
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1101: %d foreign key queries for %d tables\n",queries,tables);
+    check(copied.ok && copied.images.size()==3 && queries<=tables,
+          "SC-1101: one schema walk covers the complete clip selection");
+    db.exec("CREATE TABLE future_child(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES clips(id) ON DELETE CASCADE);"
+            "INSERT INTO future_child VALUES(1,9)");
+    const auto blocked = clip_edit::copySelectedClips(store,range,ids,{});
+    check(!blocked.ok && blocked.error.find("future_child")!=std::string::npos,
+          "SC-1101: a new unknown cascade on the last selected clip still refuses");
+}
 void sparseClipboardAutomation() {
     Project project;
     auto& store=*project.store;
@@ -2749,4 +2774,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
