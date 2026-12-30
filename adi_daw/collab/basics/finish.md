@@ -3542,3 +3542,18 @@ CLAIMED SC-1067, core-2, 30 December 2026. Expired fades in Warp as Loop. Plan 2
 - SC-1104 pasteWork · plan 115, final +74/-36.
 
 For win: codex/large-songs at 63ac37076 is ready for the Windows gate. Debug with warnings as errors, 395 passed, one optional loudness comparison skipped. The library worker priority assertion failed, also 3/3 isolated at background priority, passed 2/2 at normal priority. Same failure previously reproduced 4/4 on the base 8492db653. Please check the window suites and Save As with 2,000 samples at normal handle limits. No song format change.
+
+## Built-in instruments and effects · core-3 · 2026-12-30
+
+CLAIMED SC-1000, core-3, 2026-12-30 · Delay and Echo link. Plan 145 lines.
+CLAIMED SC-1001, core-3, 2026-12-30 · Instrument bypass reset. Plan 65 lines.
+CLAIMED SC-1002, core-3, 2026-12-30 · MIDI effect flush. Plan 100 lines.
+CLAIMED SC-1003, core-3, 2026-12-30 · Old presets. Plan 140 lines.
+CLAIMED SC-1004, core-3, 2026-12-30 · Rack gates. Plan 40 lines.
+CLAIMED SC-1005, core-3, 2026-12-30 · Note termination. Plan 60 lines.
+CLAIMED SC-1006, core-3, 2026-12-30 · Crossover. Plan 95 lines.
+CLAIMED SC-1007, core-3, 2026-12-30 · MPE controls and pedal release. Plan 650 lines.
+CLAIMED SC-1008, core-3, 2026-12-30 · Shifter reset. Plan 90 lines.
+CLAIMED SC-1009, core-3, 2026-12-30 · Note Length latch. Plan 25 lines.
+CLAIMED SC-1010, core-3, 2026-12-30 · Arpeggiator repeats. Plan 25 lines.
+CLAIMED SC-1011, core-3, 2026-12-30 · High sample rates. Plan 165 lines.
