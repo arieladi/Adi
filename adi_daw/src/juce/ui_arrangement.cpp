@@ -6177,6 +6177,12 @@ void TrackHeaderList::focusLost(FocusChangeType) {
     repaint();
 }
 bool TrackHeaderList::keyPressed(const juce::KeyPress &key) {
+    if (key == juce::KeyPress::escapeKey && moveId_ != 0) {
+        moveId_ = selectOnUp_ = 0;
+        moving_ = false;
+        repaint();
+        return true;
+    }
     if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0))
         return view.selectionMenu(true);
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
