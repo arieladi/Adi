@@ -5504,6 +5504,10 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
         break;
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
+        // Unfrozen, the selected track is like any selected track: Auto-arm may arm it again (the
+        // lead's answer of 29 December), also when it was chosen while frozen.
+        if (ok)
+            refreshSelectionArming();
         break;
     case TrackRenderAction::BounceToNewTrack: {
         const auto range = renderSelection(true);
