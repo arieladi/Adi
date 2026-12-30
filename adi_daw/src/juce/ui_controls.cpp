@@ -196,6 +196,8 @@ bool ValueSlider::keyPressed(const juce::KeyPress &key) {
         return true;
     const auto mods = key.getModifiers();
     const auto code = key.getKeyCode();
+    if (dragEscape_ && code == juce::KeyPress::escapeKey && cancelValueDrag())
+        return true;
     const bool onlyShift = !mods.isAltDown() && !mods.isCtrlDown() && !mods.isCommandDown();
     if (editsEnabled_ && !pressed_ && onlyShift && (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)) {
         cancelClickAction();
@@ -256,6 +258,7 @@ void ValueSlider::mouseDown(const juce::MouseEvent &event) {
         return;
 
     pressed_ = true;
+    dragStartValue_ = getValue();
     moved_ = false;
     touchAccepted_ = true;
     positionalDrag_ = false;
@@ -333,8 +336,33 @@ void ValueSlider::startValueDrag() {
         return;
     const SafePointer<ValueSlider> alive(this);
     auto boundary = std::make_unique<DragNotification>(*this);
-    if (alive)
+    if (alive) {
         drag_ = std::move(boundary);
+        if (dragEscape_)
+            giveValueFocus();
+    }
+}
+bool ValueSlider::cancelValueDrag() {
+    if (!std::exchange(pressed_, false))
+        return false;
+    moved_ = false;
+    cancelClickAction();
+    jumpTo_.reset();
+    if (unboundedMouse_) {
+        unboundedMouse_->enableUnboundedMouseMovement(false);
+        unboundedMouse_.reset();
+    }
+    if (drag_) {
+        const SafePointer<ValueSlider> alive(this);
+        cancellingDrag_ = true;
+        setValue(dragStartValue_, juce::dontSendNotification);
+        // Balance JUCE's drag notification even when the edit is cancelled.
+        if (alive)
+            drag_.reset();
+        if (alive)
+            cancellingDrag_ = false;
+    }
+    return true;
 }
 void ValueSlider::applyDragProportion(double next) {
     proportion_ = std::clamp(next, 0., 1.);
