@@ -727,9 +727,16 @@ public:
                         return 0;
                     return owner.prefix | ++owner.serial;
                 }};
+                const LaunchMidiChase launchChase{
+                    !chaseFlags || chaseFlags->notes.load(std::memory_order_relaxed),
+                    !chaseFlags || chaseFlags->controllers.load(std::memory_order_relaxed),
+                    !chaseFlags || chaseFlags->pitchBend.load(std::memory_order_relaxed),
+                    !chaseFlags || chaseFlags->programChange.load(std::memory_order_relaxed),
+                };
                 const auto dropped = launched->droppedNotes();
                 if (!launched->render(range.block, range.section, range.baseOffset,
-                                      launchClip(range.section.clip), launchRevision(), ids, out, midiControls)) {
+                                      launchClip(range.section.clip), launchRevision(), ids, out, midiControls,
+                                      launchChase)) {
                     state->expected = -1;
                     return;
                 }
