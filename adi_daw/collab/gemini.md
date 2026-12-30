@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/keyboard-focus-2` at `d85b5d852` — LAND
+
+- **Branch:** `codex/keyboard-focus-2` (`d85b5d852`, J108 K1 + device tile follow-up over `b540059c1`: commits `d7c9dfbac`, `d85b5d852`)
+- **Diff checked (delta over `b540059c1`):** `adi_daw/src/juce/{ui_shell.cpp,ui_stack.cpp}`, `adi_daw/tests/test_ui_shell.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`) and vs `codex/clip-window-2` (`30fe192e3`).
+- **Verdict:** **LAND** (updates earlier review of `b540059c1`)
+- **Summary:** Extends `deviceOrTrackEditCommand` (`ui_shell.cpp:95`) to `AppCommands::clipboardOrTimeCommand(id)` so Mix View channel search, channel list, Main meter, and Stack toolbar disable and refuse `CutTime..InsertSilence`, adds `CutTime..InsertSilence` blocking in `blocksSongClipboard` when `mixViewPanel.stack.hasDeviceContext()` (`104-105`), and tightens `StackTab::keyPressed` (`ui_stack.cpp:1206,1224-1225`) so shifted time shortcuts (`Ctrl/Cmd+Shift+X/C/V/D/Delete/Backspace`) never edit or delete a focused device tile.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Focus a Stack device tile in Mix View while a time selection exists in the Arrangement, and press `Ctrl/Cmd+Shift+X/C/V/D` or `Ctrl/Cmd+Shift+Delete/Backspace` (or pick a Time command from Edit):** **Does NOT cut/delete the focused device tile or alter the Arrangement's time selection.** `StackTab::keyPressed` (`ui_stack.cpp:1206,1224-1225`) rejects Shift on command shortcuts and any modifier on Delete/Backspace, and `blocksSongClipboard` (`ui_shell.cpp:104-105`) disables and refuses `CutTime..InsertSilence` while `stack.hasDeviceContext()` holds (`test_ui_shell.cpp:55872-55893`).
+  2. **Focus Mix View's channel search, channel list, Main meter weighting box, or Stack toolbar and trigger a Time edit (`CutTime..InsertSilence`):** **Does NOT splice or insert silence into the Arrangement behind Mix View.** `deviceOrTrackEditCommand` (`ui_shell.cpp:95`) now includes `AppCommands::clipboardOrTimeCommand(id)`, so existing Mix View control-focus guards disable and refuse all six time commands (`test_ui_shell.cpp:54218-54260,54414,55910`).
+  3. **Press ordinary `Ctrl/Cmd+X/C/V/D` or unmodified `Delete`/`Backspace` on a focused Stack device tile (or use song commands in a detached Mix View):** **Does NOT break normal device editing or detached Mix View song commands.** `blocksSongClipboard` only blocks `CutTime..InsertSilence` (not `Cut..Duplicate`) on `hasDeviceContext()`, and `StackTab::keyPressed` still handles unmodified Delete/Backspace and unshifted `Cmd/Ctrl+X/C/V/D` (`test_ui_shell.cpp:55894-55897`).
+
+---
+
 ## 2026-12-30 — Review: `codex/clip-window-2` at `30fe192e3` — LAND
 
 - **Branch:** `codex/clip-window-2` (`30fe192e3`, SC-192, SC-202, SC-225, SC-74, SC-217 — supersedes `codex/waveform-cancel` `1ce400cc8`, `codex/sc74-tempo-ruler-hit` `ccf2e95aa`, and `codex/sc217-keep-envelope-preview` `983caeb23`)
