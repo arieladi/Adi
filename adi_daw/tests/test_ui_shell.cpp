@@ -45239,6 +45239,132 @@ void unfreezeSelectedTrackArms(AppCommands &commands, const std::filesystem::pat
     commands.reload();
     document->release();
 }
+void probeUnfreeze(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "probe-arm.adi", true, {}, error);
+    check(document != nullptr, "a project to freeze and unfreeze a selected track in");
+    if (!document)
+        return;
+    document->prepare(48000, 64);
+    // A clip on 3 Audio (id 4), so Freeze has material to render.
+    const auto wav = dir / "probe-arm.wav";
+    {
+        const std::vector<float> samples(4800, .25f);
+        audio::WavWriter writer(wav, 48000, 1, audio::WavFormat::Float32);
+        writer.write(samples.data(), static_cast<std::uint32_t>(samples.size()));
+    }
+    {
+        AudioImport import;
+        bool placed = document->prepareImport(media::pathUtf8(wav), 1'700'000'000'000'000, import);
+        if (placed) {
+            auto drop = dropAudio(*document->view().current(), 4, 0, "Source", import);
+            placed = drop.refusal.empty() && document->ops().submit(std::move(drop.ops)).ok && document->synchronise();
+        }
+        check(placed, "a clip on 3 Audio to freeze");
+        if (!placed)
+            return;
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "unfreeze-arm");
+    commands.activate(root);
+    root.attachTrackRendering(*document);
+    root.afterEdit = [&] { document->synchronise(); };
+    root.readRecordStates = [&] { return document->recordStates(); };
+    root.setSelectionArmedTrack = [&](std::int64_t track) { return document->session().setSelectionArmedTrack(track); };
+    std::int64_t now = 0;
+    const auto frame = [&] {
+        document->tick(++now);
+        root.setRecordStates(document->recordStates());
+        root.frame();
+    };
+    const auto select = [&](std::int64_t track) {
+        root.arrangement.geometry.selection.track = track;
+        root.publishSelection();
+        frame();
+    };
+    const auto shown = [&](std::int64_t track) { return root.recordState(track).armed && document->recordStates().at(track).armed; };
+    const auto stored = [&](std::int64_t track) {
+        return document->store().db().execAndGet("SELECT record_armed FROM tracks WHERE id=" + std::to_string(track)).getInt();
+    };
+    const auto frozen = [&](std::int64_t track) {
+        return document->store().db().execAndGet("SELECT frozen FROM tracks WHERE id=" + std::to_string(track)).getInt() == 1;
+    };
+    // The title menu's item, chosen as a click chooses it.
+    const auto choose = [&](std::int64_t track, const char *name) {
+        root.arrangement.geometry.selection.track = track;
+        const auto menu = root.arrangement.contextMenuItems(true);
+        for (juce::PopupMenu::MenuItemIterator item(menu); item.next();)
+            if (item.getItem().text == name && item.getItem().isEnabled && item.getItem().action) {
+                item.getItem().action();
+                return true;
+            }
+        return false;
+    };
+    const auto freeze = [&](std::int64_t track) {
+        if (!choose(track, "Freeze Track"))
+            return false;
+        const auto waited = test::waitWhileAdvancing([&] { return document->trackRenderRunning(); },
+                                                     [&] { document->tick(++now); }, std::chrono::seconds(30),
+                                                     std::chrono::seconds(300));
+        const auto told = document->takeTrackRenderStatus().value_or(waited.describe());
+        document->synchronise();
+        frame();
+        if (!frozen(track))
+            std::printf("Freeze did not finish: %s %s\n", told.c_str(), root.error().c_str());
+        return frozen(track);
+    };
+    const auto unfreeze = [&](std::int64_t track) {
+        const bool chosen = choose(track, "Unfreeze Track");
+        document->synchronise();
+        frame();
+        return chosen && !frozen(track);
+    };
+    auto &prefs = commands.writableSettings();
+    const auto saved = prefs.get("record.autoArmOnSelect");
+    check(prefs.set("record.autoArmOnSelect", std::string("all"), {}, error), "Auto-arm on select is set to All");
+    commands.reload();
+    frame();
+
+    const auto say = [&](const char *what) {
+        std::printf("UPROBE %s: shown4=%d shown5=%d frozen4=%d stored4=%d sel=%lld\n", what, (int)shown(4), (int)shown(5),
+                    (int)frozen(4), stored(4), (long long)root.session().selection().track);
+    };
+    select(4);
+    say("all, 4 selected");
+    check(freeze(4), "probe freeze");
+    select(5); select(4);
+    say("frozen 4 selected while frozen");
+    check(root.command(AppCommands::Undo), "probe undo freeze");
+    document->synchronise(); frame();
+    say("after Undo of Freeze (4 selected)");
+    check(root.command(AppCommands::Redo), "probe redo freeze");
+    document->synchronise(); frame();
+    say("after Redo of Freeze");
+    check(unfreeze(4), "probe unfreeze");
+    say("after Unfreeze");
+    check(root.command(AppCommands::Undo), "probe undo unfreeze");
+    document->synchronise(); frame();
+    say("after Undo of Unfreeze");
+    check(root.command(AppCommands::Redo), "probe redo unfreeze");
+    document->synchronise(); frame();
+    say("after Redo of Unfreeze");
+    // Flatten: frozen, selected while frozen, then Bounce Track in Place.
+    check(freeze(4), "probe freeze 2");
+    select(5); select(4);
+    say("frozen again, selected while frozen");
+    const bool flattened = choose(4, "Bounce Track in Place");
+    document->synchronise(); frame();
+    std::printf("UPROBE flatten chosen=%d err=%s\n", (int)flattened, root.error().c_str());
+    say("after Flatten");
+    // Auto-arm off
+    check(prefs.set("record.autoArmOnSelect", std::string("off"), {}, error), "probe off");
+    commands.reload(); frame();
+    select(5); select(4);
+    say("off, 4 selected");
+    prefs.set("record.autoArmOnSelect", saved, {}, error);
+    commands.reload();
+    document->release();
+}
 void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "arm-record.adi", true, {}, error);
@@ -59167,6 +59293,11 @@ int main(int argc, char **argv) {
         statusSaysThroughViewSave(commands, temp.path());
         takeKeepsBraceThroughTimeEdits(commands, settings, temp.path());
         std::printf("%d checks, %d failures (messages through a view save)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--probe-only") {
+        probeUnfreeze(commands, temp.path());
+        std::printf("%d checks, %d failures (probe)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--unfreeze-arm-only") {
