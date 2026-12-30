@@ -3182,3 +3182,6 @@ SC-58 · refusedRecordingKeepsMidi · planned +34 / -2, commit +46 / -6. Suggest
 On unmodified b7f72dcc8 with tests only (4347fed74), the four message checks failed, and Capture recovered both notes. On 566393956 all 100 focused checks and all five focused suites passed. Full run with warnings as errors passed six validators and every suite except the optional FFmpeg skip and one adi_library_tests timeout at 120.50 s. All 27 GUI targets and native export passed.
 Library alone on 566393956 passed in 108.05 s and timed out in 121.86 and 120.23 s. Its explicit 120 s limit takes precedence over CTest's command-line timeout. Same binary and test home directly, 77/77 each in 236.15, 30.64 and 114.66 s. Unmodified main b7f72dcc8 reproduced the timeout in the same slot, 12.97 s pass, 121.14 s timeout, 26.19 and 8.22 s pass. No test deadline changed.
 For win: codex/mixed-take-capture at 566393956 is ready
+
+## Global Groove Amount follow-up · Codex Pro recorder · 30 December 2026
+CLAIMED DF-W83, recorder, 2026-12-30 · win assigned J100 on codex/groove-amount-playback after def209517. Test override and re-enable, sample-rate changes, frozen tracks, varying amounts across warped loops including Beats, prepared and R3 playback, short loops, the disabled menu and launched clips. Planned +700 / -130 including tests.
