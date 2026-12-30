@@ -500,6 +500,22 @@ void imports() {
           "SC-538–542: both default fades use the S-curve");
     options.warp=true;auto unsupported=clip_edit::prepareImportAudio(*p.store,options,48000);
     check(!unsupported.edit.ok && unsupported.edit.error.find("source tempo")!=std::string::npos,"a short sample without a measured beat needs an explicit source tempo");
+    {
+        Project nonAscii;
+        const auto exotic = nonAscii.temporary.path() / media::pathFromUtf8("Loop.\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+        std::filesystem::copy_file(nonAscii.temporary.path() / "source.wav", exotic);
+        auto copyOptions = nonAscii.options();
+        copyOptions.source = exotic;
+        copyOptions.copyIn = true;
+        auto copied = clip_edit::prepareImportAudio(*nonAscii.store, copyOptions, 48000);
+        check(copied.edit.ok && clip_edit::commitMaterial(*nonAscii.store, copied).ok,
+              "Copy-In import accepts valid audio files with non-ASCII extensions without path::string() failure");
+        if (copied.edit.ok) {
+            const auto rel = nonAscii.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString();
+            check(rel.ends_with(".bin") && History(*nonAscii.store).undo().ok,
+                  "Copy-In import sanitizes non-ASCII extensions to .bin and undoes cleanly");
+        }
+    }
 }
 void refusalAndRollback() {
     Project p;auto options=p.options();auto& db=p.store->db();

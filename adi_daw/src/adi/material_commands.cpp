@@ -241,15 +241,17 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
             const auto folder=media::projectFolder(store)/"audio";
             if(fs::is_symlink(fs::symlink_status(folder)))throw std::runtime_error("audio directory must not be a symlink");
             fs::create_directories(folder);
-            auto extension=options.source.extension().string();
-            if(extension.size()>12 || !std::all_of(extension.begin(),extension.end(),[](unsigned char c){return std::isalnum(c)!=0 || c=='.';}))extension=".bin";
+            auto extension=media::pathUtf8(options.source.extension());
+            if(extension.size()>12 || !std::all_of(extension.begin(),extension.end(),[](unsigned char c){
+                return c=='.' || (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9');
+            }))extension=".bin";
             const auto hash=media::blake3File(source);
             if(!hash)throw std::runtime_error("cannot verify copied import");
             files->hash=hash.hex;files->target=folder/("import-"+std::to_string(imported.mediaId)+"-"+hash.hex.substr(0,16)+extension);
             // A damaged derivative may still belong to another undo branch.
             // Keep it intact and give the replacement a fresh publication path.
             if (exactMap && fs::exists(files->target) && media::blake3File(files->target,options.stop).hex!=files->hash)
-                files->target = folder/(files->directory.filename().string()+"-consolidated.wav");
+                files->target = folder/(media::pathUtf8(files->directory.filename())+"-consolidated.wav");
             if(imported.existing) {
                 mediaRequest.opType="media.relink";
                 mediaRequest.payload={{"id",imported.mediaId},{"hash",files->hash},{"paths",Payload::object()}};
