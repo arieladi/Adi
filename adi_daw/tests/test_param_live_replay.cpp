@@ -201,10 +201,17 @@ public:
     }
     Patch patch() const noexcept { return {values_[0].load(), values_[1].load(), patch_}; }
     void ownGesture(int index, double value) {
+        beginOwnGesture(index, value);
+        endOwnGesture(index);
+    }
+    void beginOwnGesture(int index, double value) {
         require(index >= 0 && index < 2, "fake gesture index");
         broadcastParam(index, ParamEventKind::Begin, 0);
         values_[static_cast<std::size_t>(index)].store(value);
         broadcastParam(index, ParamEventKind::Value, value);
+    }
+    void endOwnGesture(int index) {
+        require(index >= 0 && index < 2, "fake gesture index");
         broadcastParam(index, ParamEventKind::End, 0);
     }
     void preset(Patch value, bool broadcasts = true) {
@@ -1865,6 +1872,54 @@ void sessionAndCaptureLifetimes() {
           "Session then ParamOps destruction is safe without an intervening drain or explicit detach");
 }
 
+enum class PendingInput { Callback, Preset, EditorDrag };
+
+void pendingInputAcrossFormatChange(PendingInput kind) {
+    test::TempDirectory directory("param_live_replay", "format_callback");
+    StoreError fmtStatus{};
+    auto fmtStore = Store::createEmpty(directory.path() / "format_callback.adi", fmtStatus);
+    require(static_cast<bool>(fmtStore), "create format-callback fixture");
+    seedProject(*fmtStore);
+    fmtStore.reset();
+    auto fmtProbe = std::make_shared<Probe>();
+    RuntimeDevice* fmtDevice = nullptr;
+    std::string fmtError;
+    auto document = ui::ProjectDocument::open(directory.path() / "format_callback.adi", false,
+        [&](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+            auto instance = std::make_unique<RuntimeDevice>(fmtProbe);
+            fmtDevice = instance.get();
+            return instance;
+        }, fmtError);
+    require(document && fmtDevice, "open format-callback fixture: " + fmtError);
+    document->prepare(48000, 64);
+    document->tick(nowMs());
+
+    if (kind == PendingInput::Callback) {
+        fmtDevice->ownGesture(0, 0.75);
+        document->prepare(96000, 128);
+        document->tick(nowMs());
+        check(parameterRows(document->store()) > 0 && std::abs(storedGain(document->store()) - 0.75) < 1e-9 &&
+              document->capturePluginState() && document->ops().undo().ok && document->synchronise(),
+              "callback gesture pending during format change commits and leaves Save/Undo live");
+    } else if (kind == PendingInput::Preset) {
+        fmtDevice->preset({0.625, 0.125, 9});
+        document->prepare(48000, 256);
+        document->tick(nowMs());
+        check(stateRows(document->store()) == 1 && document->capturePluginState() &&
+              document->ops().undo().ok && document->synchronise(),
+              "state signal pending during format change commits and leaves Save/Undo live");
+    } else {
+        fmtDevice->beginOwnGesture(0, 0.875);
+        document->tick(nowMs());
+        document->prepare(96000, 256);
+        fmtDevice->endOwnGesture(0);
+        document->tick(nowMs());
+        check(parameterRows(document->store()) > 0 && std::abs(storedGain(document->store()) - 0.875) < 1e-9 &&
+              document->capturePluginState(),
+              "open plug-in-window drag across format change finishes without deadlocking capture");
+    }
+}
+
 void documentPath() {
     test::TempDirectory directory("param_live_replay", "document");
     StoreError status{}; auto store = Store::createEmpty(directory.path() / "document.adi", status);
@@ -1957,6 +2012,9 @@ int main() {
         rollbackDoesNotDeliver(); branchesAndSnapshot(); ownReceiptAcknowledgement(); pendingCaptureBoundary(); completeCaptureAcknowledgement(); capturedOwnershipAndResources(); concurrentCaptureBindings(); refusedCapturedFifo(); refusedParameterAndFifo(); refusedOpeners();
         refusedFinalProjection(); clearOnlyInverseBoundary(); attachmentAndRetirement();
         pinnedStateBytes(); sourceBoundaries(); sessionAndCaptureLifetimes(); documentPath();
+        pendingInputAcrossFormatChange(PendingInput::Callback);
+        pendingInputAcrossFormatChange(PendingInput::Preset);
+        pendingInputAcrossFormatChange(PendingInput::EditorDrag);
     } catch (const std::exception& exception) {
         check(false, std::string("unexpected fixture exception: ") + exception.what());
     }

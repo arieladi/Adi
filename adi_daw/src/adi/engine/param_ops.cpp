@@ -766,11 +766,13 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
     gesture::PresentationStatus apply(const ParameterImage& image,bool clearing) {
         const auto owner=runtime.lock();const auto task=gestureOwner.lock();
         if(!owner || !task || !owner->replay_->session || owner->replay_->life.expired())return result(gesture::PresentationState::Detached);
-        auto* instance=owner->replay_->session->resolveDevice(image.token);
-        if(!instance)return result(gesture::PresentationState::Detached,"captured instance was replaced");
         auto found=owner->devices_.find(task->deviceId);
         if(found==owner->devices_.end())return result(gesture::PresentationState::Detached);
         auto& attached=found->second;
+        auto* instance=owner->replay_->session->resolveDevice(image.token);
+        if(!instance && !task->ui && attached.runtimeToken.sameInstance(image.token))
+            instance=owner->replay_->session->resolveDevice(attached.runtimeToken);
+        if(!instance)return result(gesture::PresentationState::Detached,"captured instance was replaced");
         // All already-heard younger intentions retain their own lease and
         // ordinal, even when both came from one callback drain boundary.
         const auto newer=[&](const std::string& endpoint) {
@@ -3021,16 +3023,24 @@ bool ParamOps::Runtime::capturePending(std::int64_t nowMs, bool finishOpen) {
             if(attached.session->resolveDevice(attached.runtimeToken)!=attached.inst) {
                 const auto current=attached.session->deviceRuntimeToken(id);
                 const auto state=attached.stateFence?attached.stateFence->watermarks():gesture::detail::StateProducerFence::Watermarks{};
-                const bool owned=std::any_of(gestures_.begin(),gestures_.end(),[deviceId=id](const auto& task){return !task->terminal() && task->deviceId==deviceId;});
+                const bool uiOwned=std::any_of(gestures_.begin(),gestures_.end(),[deviceId=id](const auto& task){return !task->terminal() && task->deviceId==deviceId && task->ui;});
                 if(!current.sameInstance(attached.runtimeToken) || attached.session->resolveDevice(current)!=attached.inst ||
-                   owned || attached.capture->hasPendingEvents() ||
-                   attached.activityCursor!=attached.activities.size() || state.reserved!=state.consumed || state.fault) {
+                   uiOwned || state.fault) {
                     attached.captureBlocked=true;ready=false;continue;
                 }
-                // Same live instance, no captured input/preparation to restamp.
-                // A normal prepare/release cycle changes the runtime format
-                // admission while preserving its parameter/state baseline.
+                // Same live instance across a format or port-shape change: refresh the
+                // runtime token so pending plug-in callbacks, state signals, and
+                // plug-in-window gestures settle instead of deadlocking capture.
+                // Explicit UI surface drags still wait for their stale surface to cancel.
                 attached.runtimeToken=current;attached.committed.token=current;
+                if(attached.editor && attached.editor->opening.token.sameInstance(current))
+                    attached.editor->opening.token=current;
+                for(auto& task:gestures_) {
+                    if(task->deviceId!=id || (!task->terminal() && task->ui))continue;
+                    if(task->input.token.sameInstance(current))task->input.token=current;
+                    if(task->presentation && task->presentation->committed.token.sameInstance(current))
+                        task->presentation->committed.token=current;
+                }
             }
             settleStateAcknowledgement(attached);
             const auto epoch=attached.inst->stateEpoch();
