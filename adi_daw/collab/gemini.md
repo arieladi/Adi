@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/lighter-engine` at `49a0600be` — LAND
+
+- **Branch:** `codex/lighter-engine` (`49a0600be`, K04: commits `9da3f34ec`, `fdd1e3d83`, `d680b78b3`, `950122682`, merged with `origin/main` at `49a0600be`)
+- **Diff checked:** `adi_daw/src/adi/audio/streaming_warp.cpp`, `adi_daw/src/adi/engine/clip_playback.cpp`, `adi_daw/tests/{test_clip_playback.cpp,test_streaming_warp_rates.cpp}`, `adi_daw/CMakeLists.txt`, `adi_daw/tools/{benchmark_blocks.{hpp,cpp},benchmark_playback.cpp}`, `adi_daw/docs/{BENCHMARKS.md,playback-comparison.csv}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`) and vs `codex/groove-amount-playback` (`def209517`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - `streaming_warp.cpp:361-412` (`StreamingWarp::sincFrame`): keeps phase-to-index conversion in signed `int` (bounded by `144 * 256 = 36,864`, safely within `sinc_` size `halfWidth * sincPhases + 2`), and specializes contiguous-page accumulation for `!capped && channels_ == 1 && output.size() == 1` and `!capped && channels_ == 2 && output.size() == 2` using register accumulators while keeping `finiteSample(...)` scrubbing, exact tap order across page boundaries, and the general fallback for `capped` (extreme stretch requiring `weightSum`), multichannel (`channels_ > 2`), or mismatched output widths (`test_streaming_warp_rates.cpp` `rePitchPageParity` checks byte-for-byte parity across 1/2/3 channels and page splits).
+  - `clip_playback.cpp:1311-1365` (`renderOneClip`): adds `firstSample <= std::numeric_limits<std::int64_t>::max() - firstFrames` overflow protection and extends the single-page unwarped contiguous fast path to mono clips on wider outputs (`clip->channels == 1 || clip->channels >= static_cast<std::uint16_t>(io.channels)` with `channelStart(c) = stride == 1 ? src : src + c`), matching `Clip::valueOf` across Float32 (`sum` and non-`sum`) and Float64 (`test_clip_playback.cpp` `monoChannelMapping` verifies byte-for-byte parity across Float32/Float64, overlaps, and page crossings).
+  - `CMakeLists.txt:1699` adds `tools/benchmark_playback.cpp` only inside `if(ADI_BUILD_BENCHMARKS)` (`OFF` by default).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Play or export a mono audio clip on a stereo (or wider) track — alone, overlapping another clip, or crossing a reader page boundary — in either 32-bit or 64-bit engine precision:** **Does NOT drop the right channel, mis-stride memory, or alter bounce/export samples.** `clip_playback.cpp:1315-1363` requires `clip->mode == 0`, no fades/envelopes/modulation/loops/warp, and a single admitted page, then maps every output channel `c` via `channelStart(c) = stride == 1 ? src : src + c` with `stride = 1`, reproducing `Clip::valueOf` bit-for-bit in `wide` (`sum`), Float32 direct, and Float64 outputs (and falls back to the general loop when a block straddles a page boundary or uses a non-zero `channel_mode`).
+  2. **Warp or Re-Pitch a mono, stereo, or surround (>2 ch) clip with extreme slow-down (`capped`), page-splitting filter windows, or corrupted non-finite PCM samples:** **Does NOT corrupt audio, drop `weightSum` normalization, or propagate NaN/Inf into renders.** `streaming_warp.cpp:366-412` routes `capped`, `channels_ > 2`, and `output.size() != channels_` to the general `else` branch (preserving `weightSum`), applies `finiteSample(...)` on every tap in the mono/stereo fast paths, initializes/stores `mix[0..1]` around each page run so tap order across page boundaries is unchanged, and bounds `index + 1` inside `sinc_` (`0 <= phase <= 36,864`).
+  3. **Seek or render near a saturated 64-bit transport position or play clips with fades, loops, or envelopes:** **Does NOT trigger signed-integer overflow or bypass fades/envelopes.** `clip_playback.cpp:1311-1320` guards `firstSample <= std::numeric_limits<std::int64_t>::max() - firstFrames` before evaluating `firstSample + firstFrames <= clip->end`, and skips the fast path whenever warp, looping, fades, automatic crossfades, volume envelopes, modulation, or `activeComparison` are present.
+
+---
+
 ## 2026-12-30 — Review: `codex/keyboard-focus-2` at `d85b5d852` — LAND
 
 - **Branch:** `codex/keyboard-focus-2` (`d85b5d852`, J108 K1 + device tile follow-up over `b540059c1`: commits `d7c9dfbac`, `d85b5d852`)
