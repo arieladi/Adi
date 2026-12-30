@@ -15069,6 +15069,12 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
           "Export MIDI Clip dispatches the selected MIDI clip to the application");
     check(root.command(AppCommands::ImportMidiFile) && command == AppCommands::ImportMidiFile,
           "Import MIDI File dispatches the chooser command");
+    const juce::WildcardFileFilter midiImportFilter(kMidiImportFilePatterns, {}, "MIDI");
+    check(midiImportFilter.isFileSuitable(juce::File::getCurrentWorkingDirectory().getChildFile("clip.mid")) &&
+              midiImportFilter.isFileSuitable(juce::File::getCurrentWorkingDirectory().getChildFile("clip.smf")) &&
+              midiImportFilter.isFileSuitable(juce::File::getCurrentWorkingDirectory().getChildFile("clip.midi")) &&
+              !midiImportFilter.isFileSuitable(juce::File::getCurrentWorkingDirectory().getChildFile("clip.wav")),
+          "Import MIDI File chooser accepts .mid, .smf, and .midi files");
     const auto drop = juce::StringArray{juce::String::fromUTF8(reinterpret_cast<const char *>(pathUtf8.c_str()))};
     const auto count = [&] {
         return document->store().db().execAndGet("SELECT count(*) FROM clips WHERE track_id=2").getInt();

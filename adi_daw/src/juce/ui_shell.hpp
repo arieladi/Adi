@@ -588,6 +588,8 @@ class BrowserShowButton final : public juce::Button {
     AdiRootComponent &root_;
 };
 
+// File chooser filter for Create > Import MIDI File (matches Browser's MIDI extensions).
+inline constexpr const char *kMidiImportFilePatterns = "*.mid;*.smf;*.midi";
 // JUCE asks the child first. Leave a single project for the window, even over a sample slot.
 inline bool isProjectFileDrag(const juce::StringArray &files) {
     return files.size() == 1 && files[0].endsWithIgnoreCase(".adi");
