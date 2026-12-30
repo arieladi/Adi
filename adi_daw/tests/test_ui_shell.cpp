@@ -8410,11 +8410,11 @@ void browserProjectTrackDrop(AdiRootComponent &root, ProjectDocument &document, 
               db.execAndGet("SELECT count(*) FROM tracks t JOIN clips c ON t.id=c.track_id "
                             "WHERE t.name='Clarinet' AND c.name='Wood' AND c.pos_ticks=700").getInt() == 1,
           "SC-403: drop one track without replacing the current lane or moving the source clip");
-    check(root.arrangement.headers.hasKeyboardFocus(true) && root.command(AppCommands::Copy),
-          "SC-403: the dropped project track gets the keyboard and Copy in the Arrangement");
     check(root.status.messageText().contains("Session clips were not brought along") &&
               db.execAndGet("SELECT count(*) FROM clips WHERE name='Slotted'").getInt() == 0,
           "importing a track tells that its Session clips stay behind");
+    check(root.arrangement.headers.hasKeyboardFocus(true) && root.command(AppCommands::Copy),
+          "SC-403: the dropped project track gets the keyboard and Copy in the Arrangement");
     check(document.ops().undo().ok && count() == 0 && !imported(), "SC-403: one Undo takes the track back out");
     document.synchronise();
     root.frame();
@@ -12666,7 +12666,11 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
         headerReady = forHeader && arrangement.headers.hasKeyboardFocus(true) && menuActive(AppCommands::Copy) &&
                       menuActive(AppCommands::DeleteTrack);
     };
-    const juce::Point<float> below{45.f, static_cast<float>(arrangement.headers.getHeight() - 2)};
+    int emptyY = laneTop(root, 2);
+    while (emptyY < arrangement.headers.getHeight() && arrangement.geometry.trackAt(root.reader(), emptyY))
+        ++emptyY;
+    check(emptyY >= 0 && emptyY + 6 < arrangement.headers.getHeight(), "SC-681: room below the track headers");
+    const juce::Point<float> below{45.f, static_cast<float>(emptyY + 6)};
     arrangement.headers.mouseDown(pressAt(arrangement.headers, below, juce::ModifierKeys::rightButtonModifier));
     arrangement.onContextMenu = {};
     check(headerReady && sel.track == 2, "SC-681: right-click below the headers enables the selected track's menu");
@@ -12780,14 +12784,22 @@ void browserDeleteKeepsSong(AppCommands &commands, const std::filesystem::path &
         auto *panels = dynamic_cast<MixAnalysers *>(host.content("Analysers"));
         return panels ? &panels->pageBox : nullptr;
     }, "the Analysers window's page box");
+    // This test editor has no published device on the selected track. Keep its frame visible.
+    auto &preferences = commands.writableSettings();
+    const auto autoHide = preferences.get("plugins.autoHideWindows");
+    check(preferences.set("plugins.autoHideWindows", false, {}, error), "SC-681: keep the test editor visible");
+    commands.reload();
     for (const std::string key : {"Project Files", "plugin:77"}) {
         auto content = std::make_unique<juce::Component>();
         content->setSize(400, 280);
         check(host.openView(key, 0, std::move(content), {}, key == "Project Files"),
               "SC-681: open a tool frame in the test host");
         deleteInWindow(key, {}, "the " + key + " frame");
+        check(host.shown(key), "SC-681: the focused tool frame remained visible");
         host.close(key);
     }
+    preferences.set("plugins.autoHideWindows", autoHide, {}, error);
+    commands.reload();
     {
         juce::Component dock, content;
         dock.addAndMakeVisible(content);
@@ -31503,8 +31515,9 @@ void insertMarkerRevealsPosition(AppCommands &commands, const std::filesystem::p
     check(press(juce::KeyPress::homeKey) && press(juce::KeyPress::rightKey, shift | edge) &&
               selection.start == 0 && selection.end == 16 * bar && endVisible(),
           "SC-72: extending to an offscreen locator reveals the right edge");
-    check(press(juce::KeyPress::leftKey, shift | edge) && selection.end == 0 && endVisible(),
-          "SC-72: extending back to the start reveals the left edge");
+    check(press(juce::KeyPress::rightKey, shift | edge) && selection.end == 32 * bar && endVisible() &&
+              press(juce::KeyPress::leftKey, shift | edge) && selection.end == 16 * bar && endVisible(),
+          "SC-72: extending back to the earlier locator reveals the left edge");
 }
 // The director's Mac test of 4 December: the top of a clip, about 18% of its height, picks it as a
 // clip and drags it; below, a click places the insert marker. The cursor agrees with the hit.
