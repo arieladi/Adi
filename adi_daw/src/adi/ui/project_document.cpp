@@ -1116,6 +1116,8 @@ void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
 void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock,bool fromTick) {
     if(spans.empty() || !last.playing)return;
     const double held=spans.back().back().value;
+    const auto streamedDelta=clock.streamedFrames-last.streamedFrames;
+    const auto sampleDelta=clock.sample-last.sample;
     if(clock.revision!=last.revision || !clock.playing) {
         append(last.sample,held);
         if(clock.playing) {
@@ -1123,17 +1125,26 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
             append(clock.sample,held);
         }
         movedSinceTick=false;
-    } else if(clock.loopEnd>clock.loopBegin &&
-              clock.streamedFrames-last.streamedFrames>clock.sample-last.sample) {
-        append(clock.loopEnd,held);
-        const auto remaining=clock.streamedFrames-last.streamedFrames-(clock.loopEnd-last.sample);
-        if(remaining>=clock.loopEnd-clock.loopBegin) {
+    } else if(streamedDelta>sampleDelta || clock.sample<last.sample) {
+        // Finish only a loop the previous playhead could have reached.
+        // A shorter loop may already have folded the playhead behind the last point.
+        const auto wrapBegin=last.loopBegin;
+        const auto wrapEnd=last.loopEnd;
+        if(wrapEnd>wrapBegin && last.sample<=wrapEnd && streamedDelta>=wrapEnd-last.sample) {
+            append(wrapEnd,held);
+            const auto remaining=streamedDelta-(wrapEnd-last.sample);
+            if(remaining>=wrapEnd-wrapBegin) {
+                spans.emplace_back();
+                append(wrapBegin,held);
+                append(wrapEnd,held);
+            }
             spans.emplace_back();
-            append(clock.loopBegin,held);
-            append(clock.loopEnd,held);
+            append(std::min(wrapBegin,clock.sample),held);
+        } else {
+            append(last.sample,held);
+            spans.emplace_back();
+            append(clock.sample,held);
         }
-        spans.emplace_back();
-        append(clock.loopBegin,held);
         movedSinceTick=false;
     } else if(fromTick && clock.sample>last.sample) {
         if(!stepped && !movedSinceTick)

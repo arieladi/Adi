@@ -6082,6 +6082,52 @@ void arrangementAutomation(const std::filesystem::path &dir) {
             if(const auto point=points.at(i);point && point->time==0 && std::abs(point->value + 9) < 1e-9)carried=true;
     }
     check(carried,"the held value is recorded at the next loop start");
+    doc->mailbox().post(ui::TransportMailbox::Command::Locate,0);
+    block();
+    check(doc->beginMixerDrag(volume,std::nullopt,"Change Track Volume") && doc->mixerDrag(-9),
+          "start a second looped automation touch before turning Loop off");
+    block();doc->tick(10);
+    block();doc->tick(11);
+    block();
+    block();
+    OpRequest loopOff;loopOff.opType="transport.setLoop";loopOff.payload={{"on",false},{"start",0},{"end",61501}};
+    check(doc->ops().submit(loopOff).ok && doc->synchronise(),"disable Loop right after a wrap");
+    block();
+    const bool movedAfterOff=doc->mixerDrag(-3);
+    block();
+    const bool committedAfterOff=doc->endMixerDrag();
+    bool keptAfterOff=false;
+    if(const auto data=doc->store().getAutomationData(loopLane,{})) {
+        const StreamReader<AutomationPoint> points(*data,FourCC::Automation);
+        for(std::uint32_t i=0;i<points.count();++i)
+            if(const auto point=points.at(i);point && std::abs(point->value + 3) < 1e-9)keptAfterOff=true;
+    }
+    check(movedAfterOff && committedAfterOff && keptAfterOff,
+          "disabling Loop after a wrap preserves and commits the recorded automation pass");
+    OpRequest loopRetime;loopRetime.opType="transport.setLoop";loopRetime.payload={{"on",true},{"start",0},{"end",123002}};
+    check(doc->ops().submit(loopRetime).ok && doc->synchronise(),"enable a 512-sample loop for a tempo-retimed fold");
+    doc->mailbox().post(ui::TransportMailbox::Command::Locate,0);
+    block();
+    check(doc->beginMixerDrag(volume,std::nullopt,"Change Track Volume") && doc->mixerDrag(-9),
+          "start a looped automation touch before raising tempo");
+    for(int i=0;i<5;++i){block();doc->tick(12+i);}
+    std::vector<OpRequest> faster(2);
+    faster[0].opType="project.removeTempoEvent";faster[0].payload={{"pos",0}};
+    faster[1].opType="project.insertTempoEvent";faster[1].payload={{"pos",0},{"bpm",240.0},{"curve",0}};
+    check(doc->ops().submit(faster).ok && doc->synchronise(),
+          "increase tempo during looped automation recording to trigger Transport::retimeLoop");
+    block();
+    const bool movedAfterTempo=doc->mixerDrag(-4);
+    block();
+    const bool committedAfterTempo=doc->endMixerDrag();
+    bool keptAfterTempo=false;
+    if(const auto data=doc->store().getAutomationData(loopLane,{})) {
+        const StreamReader<AutomationPoint> points(*data,FourCC::Automation);
+        for(std::uint32_t i=0;i<points.count();++i)
+            if(const auto point=points.at(i);point && std::abs(point->value + 4) < 1e-9)keptAfterTempo=true;
+    }
+    check(movedAfterTempo && committedAfterTempo && keptAfterTempo,
+          "raising tempo during looped automation recording folds cleanly without losing the recorded pass");
     check(doc->recording() && doc->session().automationRecording() && !doc->landingTake(),
           "polling keeps an automation-only recording open");
     doc->release();
