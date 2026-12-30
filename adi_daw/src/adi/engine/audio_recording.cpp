@@ -1164,6 +1164,10 @@ void AudioInputRecorder::captureDropout(const AudioIo& io,const Transport& trans
     if(const auto slice=job.prepareCapture(io,transport,punch,window,clock,clockGeneration,true))
         job.publishCapture(*slice,io,transport,window);
 }
+void AudioInputRecorder::acknowledgeCallback() noexcept {
+    const SnapshotPublisher<State>::AudioRead state(*impl_->published);
+    (void)state;
+}
 AudioInputRecorder::SliceResult AudioInputRecorder::captureAndRender(
     const AudioIo& io, const Transport& transport, RecordingPunch punch, const RecordingPunchWindow& window,
     const TempoMap* clock, std::uint64_t clockGeneration, RenderSlice render) noexcept {

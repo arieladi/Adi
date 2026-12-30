@@ -236,6 +236,9 @@ public:
     // input pointers or touching the PCM ring. The interval may exceed maxFrames.
     void captureDropout(const AudioIo&, const Transport&, RecordingPunch,
                         const RecordingPunchWindow&, const TempoMap*, std::uint64_t clockGeneration) noexcept;
+    // Callback only. Acknowledges the latest published recorder snapshot on early
+    // callback returns so a stopped capture settles without hanging poll(false).
+    void acknowledgeCallback() noexcept;
     struct RenderSlice {
         void* context = nullptr;
         // Main output, when requested, is copied in stereo from the just-rendered graph.

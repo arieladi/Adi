@@ -604,7 +604,7 @@ bool Session::setSelectionArmedTrack(std::int64_t track) {
 }
 
 bool Session::startRecording(const AudioRecordingSpec& options,std::string& error) {
-    if(!live_){error="No active audio session for recording";return false;}
+    if(!live_ || !formatPlayable_){error="No active audio session for recording";return false;}
     if(options.sampleRate!=spec_.sampleRate || options.maxFrames!=static_cast<std::uint32_t>(spec_.maxFrames)) {
         error="Recording format must match the active audio device";return false;
     }
@@ -4711,6 +4711,10 @@ void Session::prepare(double sampleRate, std::int32_t maxFrames) {
 
 void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
                                      std::uint32_t workers, std::int32_t minimumFrames) {
+    if (!supportedDeviceRate(sampleRate) || !supportedDeviceBuffer(maxFrames)) {
+        prepare(sampleRate, maxFrames);
+        return;
+    }
     constexpr std::uint32_t minimumNodes = 2;
     const auto revision = graph_.configurationRevision();
     const bool configured = graph_.setParallelRendering(workers, minimumFrames, minimumNodes);
@@ -4719,7 +4723,7 @@ void Session::prepareWithGraphWorkers(double sampleRate, std::int32_t maxFrames,
     if (configured && workers != 0) {
         // A failed parallel preparation must still give the device a chance to play serially.
         graph_.setParallelRendering(0, minimumFrames, minimumNodes);
-        rebuild();
+        (void)prepareFormat(sampleRate, maxFrames, true);
     }
 }
 
@@ -4742,8 +4746,16 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
     // Decision 3, second half: same format, graph live, nothing to do. A driver
     // that stops and restarts at the same size -- a device-list change, a
     // sleep/wake -- must not produce a seam the user did not ask for.
-    if (!changed && !workerPolicyChanged && live_) return true;
+    if (!changed && !workerPolicyChanged && live_ && formatPlayable_) return true;
 
+    if (!supportedDeviceRate(sampleRate) || !supportedDeviceBuffer(maxFrames)) {
+        error_ = "Audio playback needs an integer rate of 44.1 to 768 kHz and a buffer of 1 to 4096 samples.";
+        live_ = false;
+        formatPlayable_ = false;
+        return false;
+    }
+    const auto previousSpec = spec_;
+    const auto previousTransport = transport_;
     if (changed) {
         ++runtimeEpoch_;
         ++stats_.formatChanges;
@@ -4758,7 +4770,13 @@ bool Session::prepareFormat(double sampleRate, std::int32_t maxFrames, bool work
         spec_.sampleRate = sampleRate;
         spec_.maxFrames = maxFrames;
     }
-    return !loaded_ || rebuild();  // `process` writes silence until a project arrives
+    formatPlayable_ = !loaded_ || rebuild(); // silent until a project arrives
+    if (!formatPlayable_) {
+        spec_ = previousSpec;
+        transport_ = previousTransport;
+        live_ = false;
+    }
+    return formatPlayable_;
 }
 
 bool Session::setParallelRendering(std::uint32_t workers,std::int32_t minimumFrames,std::uint32_t minimumNodes,RenderWorkers::Initializer initialize,void* context) {
@@ -5322,8 +5340,10 @@ RecordingDriverSlice recordingDriverSlice(std::int32_t frames, const Timing* tim
 
 bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noexcept {
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
-    if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
+    if (!session_.formatPlayable_ || !graph_.valid() ||
+        io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
         (timing && io.frames > timing->spec.maxFrames)) {
+        if (captureRecording) session_.recording_->acknowledgeCallback();
         // A stopped device uses an empty callback to consume the meter's
         // pending reset. It renders no graph and advances no transport.
         if (io.frames == 0) session_.mainLoudness_.process(io);
@@ -5494,9 +5514,11 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
 
 void Session::RenderBlock::processDropout(std::int64_t streamStart, std::int32_t frames,
                                           bool captureRecording) noexcept {
-    if (!graph_.valid() || frames <= 0 || streamStart < 0 ||
-        streamStart > std::numeric_limits<std::int64_t>::max() - frames)
+    if (!session_.formatPlayable_ || !graph_.valid() || frames <= 0 || streamStart < 0 ||
+        streamStart > std::numeric_limits<std::int64_t>::max() - frames) {
+        if (captureRecording) session_.recording_->acknowledgeCallback();
         return;
+    }
     auto& transport = session_.transport_;
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
     const bool hadCountIn = transport.countInRemaining() > 0;

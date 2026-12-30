@@ -177,7 +177,15 @@ void unusableFormatSaid(const std::filesystem::path &dir) {
     check(low && low->find("32000 Hz") != std::string::npos && low->find("44.1 kHz") != std::string::npos &&
               low->find("Settings > Audio") != std::string::npos,
           "SC-384: 32 kHz is said: ADI needs 44.1 kHz or more, and where to choose");
+    check(document->mailbox().sampleRate() == 48000.0 && document->session().spec().sampleRate == 48000.0,
+          "SC-860: a refused 32 kHz prepare keeps the mailbox and session at the last valid rate");
     check(!document->takeFormatProblem().has_value(), "SC-384: said once");
+    document->prepare(44100.5, 512);
+    const auto fractional = document->takeFormatProblem();
+    check(fractional && fractional->find("whole-number") != std::string::npos &&
+              fractional->find("Settings > Audio") != std::string::npos &&
+              document->mailbox().sampleRate() == 48000.0 && document->session().spec().sampleRate == 48000.0,
+          "SC-860: a non-integer rate is reported and keeps the mailbox at the last valid rate");
     document->prepare(48000.0, 8192);
     const auto big = document->takeFormatProblem();
     check(big && big->find("8192") != std::string::npos && big->find("4096") != std::string::npos,
