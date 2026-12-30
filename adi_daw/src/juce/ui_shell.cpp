@@ -9110,6 +9110,9 @@ bool AdiRootComponent::command(int id) {
             return fail(result.error);
         if (!mailbox_.post(TransportMailbox::Command::PlaySelection, range->first, range->second))
             return fail("The transport could not start selection playback.");
+        ++recordingStartIntent_;
+        setRecordPending(false);
+        setRecordingPermissionPending(false);
         break;
     }
     case AppCommands::PlayStop:
