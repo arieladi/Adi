@@ -14804,7 +14804,6 @@ int main(int argc, char **argv) {
         shownNameRefusals(exportBlocksDir.path());
         selectionArmRenders(exportBlocksDir.path());
     }
-    midiRecoveryAfterMove();
     test::TempDirectory temp("ui_document", "lifetime");
     if (groups.begin("takes", "document-lifetime") && !documentLifetime(temp))
         return 1;
@@ -14895,6 +14894,7 @@ int main(int argc, char **argv) {
 }
 
 static bool documentLifetime(test::TempDirectory &temp) {
+    midiRecoveryAfterMove();
     std::string error;
     Tone tone;
     auto doc = ui::ProjectDocument::open(temp.path() / "project.adi", true, {}, error);
