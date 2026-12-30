@@ -3049,3 +3049,8 @@ For win: codex/sc72-marker-keys at dbd4a11ab is ready against landing 36. Warnin
 
 SC-74 is on main for a single change at bar 2, test groupTracks.
 CLAIMED SC-74, inspector, 2026-12-30 · Two ruler marks can share the three-pixel hit area. Check the edit opens at the closer mark, changes only its tempo and undoes in one step, including at the left edge. Live 12 §§9.1.1 and 25.5.8. Plan 15 source and 45 test lines.
+
+## Clipboard shortcuts in the two analysis windows · repairs · 2026-12-30
+
+SC-681 · `browserDeleteKeepsSong` · planned 8 source and 45 test lines, final source +7/−1 and tests +40/−0. On 8545edebf all 24 shortcuts reached the song, eight at each title bar and eight on the Analysers page chooser. At 5155930cd the 156 focused checks passed. Both original and reassigned Cut, Copy, Paste and Duplicate keys leave the clip, clipboard and Undo history alone. The two focused runs printed the assertion probe and two 32-byte debug allocation notices. Full run passed with warnings as errors, all 27 GUI targets, seams, six validators, 394 core suites, four export and four plug-in suites. One optional loudness skip.
+For win: codex/sc681-analysis-shortcuts at 5155930cd is ready against #1019 (a191e7a88).
