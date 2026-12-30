@@ -134,6 +134,8 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
         g.setColour(look::textOnBand);
         g.drawText(text, x + 4, foot - 14, 60, 13, juce::Justification::centredLeft);
     };
+    const auto minTick = time.minLeftTick();
+    const auto minBar = minTick < 0 ? minTick - first.barTicks() : std::int64_t{0};
     forEachBar(from - first.barTicks(), to, meters, [&](std::int64_t tick, std::int64_t bar) {
         bar -= pickupBars;
         if (!beats) {
@@ -152,7 +154,7 @@ void paintRuler(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementG
             }
         for (std::int64_t b = beatStep; b < m.numerator && tick + b * beatTicks < until; b += beatStep)
             label(tick + b * beatTicks, juce::String(bar) + "." + juce::String(b + 1));
-    });
+    }, minBar);
     time.forEachRulerSubdivision(from, to, meters, [&](std::int64_t tick, const std::optional<BarPosition> &at) {
         if (at) {
             label(tick, juce::String(at->bar - pickupBars) + "." + juce::String(at->beat) + "." + juce::String(at->sixteenth));
@@ -173,7 +175,19 @@ void paintGrid(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementGe
     g.setColour(look::lane.darker(0.5f));
     forEachBar(from, to, meters, [&](std::int64_t tick, std::int64_t) {
         g.fillRect(area.getX() + static_cast<int>(time.drawableX(tick)), area.getY(), 1, area.getHeight());
-    });
+    }, time.minLeftTick());
+}
+// The song-time range a clip's active notes and loop span in the Note Editor.
+std::pair<std::int64_t, std::int64_t> visibleClipRange(const engine::ClipDetails &clip) noexcept {
+    const auto window = ClipWindow::of(clip);
+    auto from = window.pos, to = window.end();
+    if (clip.loopEnabled && loopLengthOf(clip) > 0) {
+        const auto loopFrom = window.toArrangement(clip.loopStartTicks);
+        const auto loopTo = window.toArrangement(clip.loopStartTicks + loopLengthOf(clip));
+        from = std::min(from, loopFrom);
+        to = std::max(to, loopTo);
+    }
+    return {from, to};
 }
 // What lies outside the clip is there, and dimmed.
 void shadeOutside(juce::Graphics &g, juce::Rectangle<int> area, const ArrangementGeometry &time,
@@ -280,7 +294,7 @@ void NoteEditor::frame() {
     if (playing && panel.root.state().follow && !panel.root.arrangement.followPaused && area.getWidth() > 0) {
         // Follow (manual 8.7, 10.2.2): a page at a time, as the playhead leaves the editor.
         if (const double at = time.x(tick); at < 0 || at >= area.getWidth()) {
-            time.left = std::max(0., static_cast<double>(tick) / textproj::kPPQ);
+            time.left = std::max(time.minLeft, static_cast<double>(tick) / textproj::kPPQ);
             repaint();
         }
     }
@@ -637,7 +651,8 @@ void NoteEditor::zoomToNotes() {
     const auto window = ClipWindow::of(*clip);
     const auto area = notesArea();
     const auto margin = std::max<std::int64_t>(1, (to - from) / 24);
-    time.fit(std::max<std::int64_t>(0, window.toArrangement(from)), window.toArrangement(to) + margin, area.getWidth());
+    updateTimeBounds();
+    time.fit(std::max(time.minLeftTick(), window.toArrangement(from)), window.toArrangement(to) + margin, area.getWidth());
     panel.repaint(panel.gridBox());
     keys.show(range->low, range->high, area.getHeight());
     panel.repaint(panel.gridBox());
@@ -1863,17 +1878,36 @@ juce::Colour NoteEditor::noteFill(const engine::ClipNote &note) const {
     return panel.colour().interpolatedWith(look::textBright, 0.55f * static_cast<float>(127 - velocity) / 126.f);
 }
 // ---- Getting about (manual 8.7, 10.2) ----------------------------------------------------------
+void NoteEditor::updateTimeBounds() noexcept {
+    std::int64_t earliest = 0;
+    const auto include = [&](const engine::ClipDetails &of) {
+        const auto window = ClipWindow::of(of);
+        const auto [from, to] = visibleClipRange(of);
+        (void)to;
+        earliest = std::min(earliest, from);
+        earliest = std::min(earliest, window.toArrangement(0));
+        for (const auto &n : of.notes)
+            earliest = std::min(earliest, window.toArrangement(n.startTicks));
+    };
+    if (const auto *clip = panel.details())
+        include(*clip);
+    for (const auto &layer : panel.others())
+        include(layer.details);
+    time.minLeft = earliest < 0 ? static_cast<double>(earliest) / textproj::kPPQ : 0.;
+    if (time.left < time.minLeft)
+        time.left = time.minLeft;
+}
 void NoteEditor::fitWidth() {
     const auto *clip = panel.details();
     const auto area = notesArea();
     if (clip == nullptr || area.getWidth() <= 0)
         return;
-    const auto window = ClipWindow::of(*clip);
-    auto from = window.pos, to = window.end();
+    updateTimeBounds();
+    auto [from, to] = visibleClipRange(*clip);
     for (const auto &layer : panel.others()) {
-        const auto other = ClipWindow::of(layer.details);
-        from = std::min(from, other.pos);
-        to = std::max(to, other.end());
+        const auto [otherFrom, otherTo] = visibleClipRange(layer.details);
+        from = std::min(from, otherFrom);
+        to = std::max(to, otherTo);
     }
     const auto length = std::max<std::int64_t>(textproj::kPPQ, to - from);
     time.fit(from, from + length + length / 24, area.getWidth());
@@ -2394,6 +2428,7 @@ void NoteEditor::prune() {
     }
     if (folded_ || scaleFolded_ || keys.isFolded() || !drumNames_.empty())
         refold();
+    updateTimeBounds();
     updateCursor();
 }
 std::int64_t NoteEditor::gridTicks() const noexcept {
@@ -2660,7 +2695,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
         return;
     if (scrubGestureAt(from_, e.mods)) {
         // As in Arrangement, launch quantization is applied once the transport owns it.
-        if (panel.root.playFrom(time.tick(static_cast<double>(e.position.x) - scrubArea().getX())))
+        if (panel.root.playFrom(std::max<std::int64_t>(0, time.tick(static_cast<double>(e.position.x) - scrubArea().getX()))))
             panel.root.arrangement.followPaused = false;
         return;
     }
@@ -2940,7 +2975,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
             const auto at = time.tick(static_cast<double>(from_.x - notesArea().getX()));
             insert_ = snapping(e.mods) ? time.snap(at, false) : at;
             if constexpr (kNoteEditorClickMovesArrangementInsertMarker) {
-                panel.root.arrangement.geometry.selection.insert = *insert_;
+                panel.root.arrangement.geometry.selection.insert = std::max<std::int64_t>(0, *insert_);
                 panel.root.publishSelection();
                 panel.root.arrangement.changed();
             }
@@ -3738,14 +3773,14 @@ void NoteEditor::resized() {
     if (fitPending_ && area.getWidth() > 0 && area.getHeight() > 0) {
         if (const auto *clip = panel.details()) {
             fitPending_ = false;
-            // From the first shown clip's start to the last one's end (manual 10.8, the Arrangement).
-            const auto window = ClipWindow::of(*clip);
-            auto from = window.pos, to = window.end();
+            // From the first shown clip's start (or active loop start) to the last one's end.
+            updateTimeBounds();
+            auto [from, to] = visibleClipRange(*clip);
             auto every = clip->notes;
             for (const auto &layer : panel.others()) {
-                const auto other = ClipWindow::of(layer.details);
-                from = std::min(from, other.pos);
-                to = std::max(to, other.end());
+                const auto [otherFrom, otherTo] = visibleClipRange(layer.details);
+                from = std::min(from, otherFrom);
+                to = std::max(to, otherTo);
                 every.insert(every.end(), layer.details.notes.begin(), layer.details.notes.end());
             }
             const auto length = std::max<std::int64_t>(textproj::kPPQ, to - from);
@@ -5440,7 +5475,7 @@ void ClipViewPanel::selectorDrag(double clipShare, int downBy) {
         return;
     auto &time = midi() ? notes.time : sample.time;
     const int width = midi() ? notes.notesArea().getWidth() : sample.getWidth();
-    time.left = std::max(0., time.left + clipShare * static_cast<double>(details_->lengthTicks.value_or(0)) / textproj::kPPQ);
+    time.left = std::max(time.minLeft, time.left + clipShare * static_cast<double>(details_->lengthTicks.value_or(0)) / textproj::kPPQ);
     if (downBy != 0)
         time.zoom(std::pow(1.012, static_cast<double>(downBy)), width / 2.);
     // A scroll of the user's pauses Follow, as in the editor itself.

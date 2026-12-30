@@ -26903,6 +26903,56 @@ void clipViewClipTime(AppCommands &commands, const std::filesystem::path &dir) {
               "Time Range in the Duration chooser: Set Length fits the selected notes to the range");
         ed.select({});
     }
+
+    // A looped clip at bar 1 with Start past loopStart still exposes the earlier part of the loop and its ruler/bar lines.
+    {
+        check(submitter.submit(op("track.create", {{"id", 2}, {"kind", "midi"}, {"name", "LoopTrack"}, {"index", 1}}, "Create track")).ok &&
+                  submitter.submit(op("clip.create", {{"id", 12}, {"track", 2}, {"kind", "midi"}, {"name", "OffsetLoop"},
+                                                      {"pos", 0}, {"length", 4 * bar}}, "Create clip")).ok &&
+                  submitter.submit(op("clip.setLoop", {{"id", 12}, {"on", true}, {"start", 0}, {"length", 2 * bar}}, "Set Loop")).ok &&
+                  submitter.submit(op("clip.setStartMarker", {{"id", 12}, {"ticks", 6 * beat}}, "Set Clip Start")).ok &&
+                  submitter.submit(op("note.insert", {{"clip", 12}, {"note", 1}, {"start", 0}, {"dur", beat}, {"key", 60}}, "Add Note")).ok,
+              "create a bar-1 looped clip whose Start marker lies six beats into a two-bar loop");
+        root.mark(DirtySet::All);
+        root.frame();
+        root.selectClip(12);
+        root.showClipView();
+        root.frame();
+        const auto *offsetClip = panel.details();
+        const auto firstBox = offsetClip && !offsetClip->notes.empty() ? ed.boxOf(offsetClip->notes.front()) : std::nullopt;
+        const auto playheadAtWrap = offsetClip ? noteEditorPlayheadTick(*offsetClip, 2 * beat) : std::int64_t{0};
+        ed.time.left = -2.0;
+        panel.selectorDrag(-0.5, 0);
+        const bool selectorKeptPreOrigin = ed.time.left <= -6.0;
+        ed.time.pan(-10000.);
+        ed.time.scale = 80.;
+        ed.time.grid.fixed = true;
+        ed.time.grid.fixedQuarters = 0.5;
+        int negativeSubdivisions = 0;
+        ed.time.forEachRulerSubdivision(-6 * beat, -1, root.reader().meters(),
+                                        [&](std::int64_t tick, const std::optional<BarPosition> &) {
+                                            if (tick < 0)
+                                                ++negativeSubdivisions;
+                                        });
+        const auto snapshot = ed.createComponentSnapshot(ed.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+        const auto preRuler = ed.rulerArea();
+        const auto area = ed.notesArea();
+        const int bar0X = area.getX() + static_cast<int>(ed.time.drawableX(-4 * beat));
+        const int gridOnlyX = area.getX() + static_cast<int>(ed.time.drawableX(-4 * beat + beat / 2));
+        bool drewBar0Ruler = false;
+        if (bar0X >= preRuler.getX() && bar0X < preRuler.getRight())
+            for (int y = preRuler.getY(); y < preRuler.getBottom(); ++y)
+                if (snapshot.getPixelAt(bar0X, y) != look::band)
+                    drewBar0Ruler = true;
+        const bool drewBar0Grid = bar0X >= area.getX() && bar0X < area.getRight() &&
+                                  gridOnlyX >= area.getX() && gridOnlyX < area.getRight() &&
+                                  snapshot.getPixelAt(bar0X, area.getY() + 2) != snapshot.getPixelAt(gridOnlyX, area.getY() + 2);
+        check(offsetClip && offsetClip->id == 12 && ed.time.minLeft <= -6.0 && ed.time.left <= -6.0 &&
+                  selectorKeptPreOrigin && firstBox && firstBox->x >= static_cast<double>(ed.notesArea().getX()) &&
+                  ed.time.tick(0.) == -6 * beat && playheadAtWrap == -6 * beat && ed.time.x(playheadAtWrap) >= 0. &&
+                  negativeSubdivisions > 0 && drewBar0Ruler && drewBar0Grid,
+              "notes, panning, selector drag, clicking, playhead, bar lines, bar numbers and ruler subdivisions all work before song tick 0");
+    }
 }
 
 void noteSelectionSpeed(AppCommands &commands, const std::filesystem::path &dir) {

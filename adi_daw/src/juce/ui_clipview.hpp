@@ -428,6 +428,7 @@ class NoteEditor final : public juce::Component {
     Selection &otherSelection(std::int64_t clip);
     bool snapping(const juce::ModifierKeys &) const noexcept;
     ClipViewPanel &panel;
+    void updateTimeBounds() noexcept;
     bool fitPending_ = false;
     mutable std::vector<juce::Rectangle<int>> labels_;
     Selection selected_;
