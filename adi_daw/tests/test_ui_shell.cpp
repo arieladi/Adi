@@ -23056,6 +23056,9 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             surface.setVisible(true);
             surface.addToDesktop(0);
             auto *peer = surface.getPeer();
+            canvas.grabKeyboardFocus();
+            check(root.command(AppCommands::Copy) && !commands.clipClipboard().empty(),
+                  "SC-243: a clip is available for Paste before MIDI Tools takes the keyboard");
             const auto protectedButton = [&](juce::Button &button) {
                 button.grabKeyboardFocus();
                 const bool ready = peer && button.hasKeyboardFocus(false);
@@ -23071,6 +23074,7 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
                 return true;
             };
             if (!protectedButton(tools->reset)) return;
+            checkPanelClipboard(commands, root, surface, "the Euclidean Reset button");
             ed.select({1});
             for (auto *button : {&tools->accept, &tools->automatic, &tools->pattern, &tools->voices})
                 if (!protectedButton(*button)) return;
@@ -23144,6 +23148,7 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             tools->accept.grabKeyboardFocus();
             check(tools->accept.hasKeyboardFocus(false) && !deleteEnabled(),
                   "SC-243: Edit > Delete is disabled on the Apply button");
+            checkPanelClipboard(commands, root, surface, "the Velocity Shaper Apply button");
             auto *mappings = commands.manager.getKeyMappings();
             const juce::KeyPress remapped(juce::KeyPress::F12Key,
                                           juce::ModifierKeys::shiftModifier | juce::ModifierKeys::altModifier, 0);
@@ -23162,6 +23167,13 @@ void clipViewTools(AppCommands &commands, const std::filesystem::path &dir) {
             const bool deleted = root.command(AppCommands::DeleteTrack);
             check(menuBlocked && !deleted && head() == before && ed.selected() == std::vector<std::uint64_t>{1},
                   "SC-243: menu Delete on Division leaves the clip and selected note alone");
+            if (head() != before) return;
+            checkPanelClipboard(commands, root, surface, "the Velocity Shaper Division chooser");
+            peer->handleKeyPress(juce::KeyPress('x', juce::ModifierKeys::commandModifier, 0));
+            root.frame();
+            check(head() == before && engine::readClipDetails(*store, 11).clip.has_value() &&
+                      ed.selected() == std::vector<std::uint64_t>{1},
+                  "SC-243: Cut in MIDI Tools leaves the clip and selected note alone");
             if (head() != before) return;
             ed.select({});
             canvas.grabKeyboardFocus();
