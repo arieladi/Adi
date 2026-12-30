@@ -899,3 +899,17 @@ QUESTION FOR WIN: Should a drum extraction carry the chain colour to the new dru
 NEEDS A LIVE READING: SC-523 beside SC-308: what exactly does Edit → Undo say after changing or clearing the colour of a drum rack chain? Here the menu just says Undo and the journal label is empty. src/juce/ui_devices.cpp:3506 sends chain.setColor and src/adi/ui/project_document.cpp:3263–3274 gives it no label.
 
 QUESTION FOR WIN: A full save captures internal state by design at src/adi/ui/project_document.cpp:2490–2497. After closing and reopening the trimmed OneShot, the first Undo was “OneShot: state” and neither marker moved visibly. The next Undo reset End. The saved Start and End differed from the pre-close numbers only at float precision. Should complete state capture remain a separate visible Undo step here? I recommend keeping the saved state and investigating coalescing when it represents only already journalled edits. No change made.
+
+## Plug-in recovery, X-Y and a second duplicate · Codex work seat · 30 December 2026
+
+Main a191e7a88 in the window. The installed instrument is a local two-control test instrument. No hardware input.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-151 | Works partly | Open a song with a missing instrument, an empty device name and a stored plug-in name of Test keys. The red card says Plug-in unavailable and gives the Settings > Plug-Ins > Rescan instruction. So does the list opened from 1 playback issue. But the card title is blank and the list says Plug-in #1. The track itself correctly says 1 Test keys. In the second song, putting its test instrument in the search path and reopening loaded it in place and cleared the issue. |
+| SC-326 | Works in staged 1.46 | Drag Gain and Balance from 1.250 and 1.000 up and left. The dot ended at release, 15 pixels across 98 and 102 up 114. The normalized values were 0.15306 and 0.89474. Undo restored both in one step. Redo and reopening kept 0.653 and 1.395 with Gain on X and Balance on Y. |
+| SC-09 | Works for the edits tried | Duplicate Track, Undo, Redo, Take Snapshot, Undo Duplicate, Duplicate again, close and open. Both copies returned. Delete the second, Undo and both controls return at the edited values. Add one C3, Freeze Track, see completion and a six-second stereo file with peak 0.717. Undo Freeze restores both controls. The changes here were announced. The comparison of unannounced state on Export and Freeze is covered by the automated tests. |
+
+Beside SC-09, the frozen track calls both disabled controls "(missing)" and hides the pad. Undo Freeze brings back their original labels. The values stayed put. See src/adi/ui/parameter_feed.cpp:215-219 (a parked instance is unavailable), src/adi/panel.cpp:70 (no declaration counts as missing) and src/juce/ui_devices.cpp:195-202. A frozen card could keep the saved labels disabled without calling the parameters missing.
+
+Claim after checking the other logs: codex-work/plugin-label beside SC-151. When the device name is empty use the saved plug-in name for the card and the issue. Preserve an explicit device name and the numbered fallback when both names are empty. The feed reads only the device name at src/adi/ui/parameter_feed.cpp:191-198, the card prints it at src/juce/ui_devices.cpp:2379 and src/adi/engine/session.cpp:162-165 leaves the issue without a name for src/juce/ui_shell.cpp:1949-1955. This is my fifth small claim for after the walk.
