@@ -4933,6 +4933,7 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
                 stepBy(part_, step);
             return true;
         };
+        enableDragEscape();
         onDragStart = [this] {
             if (isDiscreteEdit())
                 return;
@@ -4952,7 +4953,7 @@ class ClipViewPanel::FieldSlider final : public ValueSlider {
         onDragEnd = [this] {
             if (isDiscreteEdit() || owner_.pressed_ != field_)
                 return;
-            const double delta = owner_.dragAmount_;
+            const double delta = isCancellingDrag() ? 0. : owner_.dragAmount_;
             owner_.cancelFieldDrag();
             if (delta != 0. && owner_.details() && owner_.clip() == clipAtPress_ && owner_.fieldEnabled(field_)) {
                 const bool precise = takesFractions();
