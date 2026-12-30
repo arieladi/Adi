@@ -24931,6 +24931,66 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
         check(root.command(AppCommands::Undo), "undo");
         root.frame();
         check(details().scale.local && ed.scaleOn(), "Undo gives the clip its scale back");
+
+        // Fold to Scale and Fold to Notes move chords along visible folded rows for vertical drags and Up/Down arrows.
+        check(ed.keyPressed(key('g')) && ed.scaleFolded() && ed.keys.isFolded(), "enter Fold to Scale in C Major");
+        const int scaleRowsBefore = ed.keys.rowCount();
+        ed.select({2, 4}); // E3 (64) and G3 (67)
+        check(ed.keyPressed(key(juce::KeyPress::upKey)) && note(2).key == 65 && note(4).key == 69 &&
+                  ed.keys.rowCount() == scaleRowsBefore,
+              "Up arrow in Fold to Scale moves E3+G3 diatonically to F3+A3 without creating out-of-scale rows");
+        check(ed.keyPressed(key(juce::KeyPress::downKey)) && note(2).key == 64 && note(4).key == 67,
+              "Down arrow in Fold to Scale steps back to E3+G3");
+        const auto beforeOctave = History(*store).head();
+        check(ed.keyPressed(key(juce::KeyPress::upKey, shift)) && note(2).key == 76 && note(4).key == 79,
+              "Shift+Up still moves by an octave in Fold to Scale");
+        check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo), "undo folded octave");
+        root.frame();
+        ed.select({2, 4});
+        const auto eBox = *ed.boxOf(note(2));
+        const juce::Point<float> grabE(static_cast<float>(static_cast<int>(eBox.x + eBox.width / 2)),
+                                       static_cast<float>(eBox.y + eBox.height / 2));
+        const juce::Point<float> upOneRow(grabE.x, grabE.y - static_cast<float>(ed.keys.keyHeight));
+        ed.mouseDown(pressAt(ed, grabE));
+        ed.mouseDrag(dragAt(ed, grabE, upOneRow));
+        ed.mouseUp(pressAt(ed, upOneRow));
+        check(note(2).key == 65 && note(4).key == 69 && ed.keys.rowCount() == scaleRowsBefore,
+              "dragging a chord up one visible row in Fold to Scale keeps every note in scale");
+        check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo), "undo folded drag");
+        root.frame();
+        ed.select({2, 4});
+        const auto beforeCopyCount = details().notes.size();
+#if JUCE_MAC
+        const auto foldedCopy = juce::ModifierKeys::altModifier;
+#else
+        const auto foldedCopy = juce::ModifierKeys::ctrlModifier;
+#endif
+        ed.mouseDown(pressAt(ed, grabE));
+        ed.mouseDrag(dragAt(ed, grabE, upOneRow, foldedCopy));
+        ed.mouseUp(pressAt(ed, upOneRow, foldedCopy));
+        const auto copies = ed.selected();
+        check(details().notes.size() == beforeCopyCount + 2 && copies.size() == 2 &&
+                  note(2).key == 64 && note(4).key == 67 &&
+                  ((note(copies[0]).key == 65 && note(copies[1]).key == 69) ||
+                   (note(copies[1]).key == 65 && note(copies[0]).key == 69)),
+              "copy drag creates F3 and A3 one folded row above E3 and G3 and keeps the originals");
+        check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo) &&
+                  History(*store).head() == beforeOctave, "one Undo restores the notes before folded copy");
+        root.frame();
+        check(ed.keyPressed(key('f')) && ed.folded(), "enter Fold to Notes");
+        const int noteRowsBefore = ed.keys.rowCount();
+        ed.select({1}); // C3 (60)
+        check(ed.keyPressed(key(juce::KeyPress::upKey)) && note(1).key == 61 &&
+                  ed.keyPressed(key(juce::KeyPress::upKey)) && note(1).key == 64 &&
+                  ed.keys.rowCount() <= noteRowsBefore,
+              "Up arrow in Fold to Notes steps across visible folded rows without spawning new rows");
+        for (int i = 0; i < 2; ++i)
+            check(History(*store).head() != beforeOctave && root.command(AppCommands::Undo), "undo a folded row step");
+        check(History(*store).head() == beforeOctave, "the two moves undo independently");
+        root.frame();
+        check(ed.keyPressed(key('f')) && !ed.folded() && ed.keyPressed(key('g')) && !ed.scaleFolded(),
+              "leave Fold to Notes and Fold to Scale");
+        ed.select({});
     }
 
     // The Status Bar reads the selected notes (manual 3.2; the text as measured on Live).

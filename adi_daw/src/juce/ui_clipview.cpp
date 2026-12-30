@@ -1791,6 +1791,7 @@ std::uint64_t NoteEditor::statusStamp() const noexcept {
     mix(static_cast<std::uint64_t>(drag_));
     mix(static_cast<std::uint64_t>(dragTicks_));
     mix(static_cast<std::uint64_t>(dragKeys_));
+    mix(static_cast<std::uint64_t>(dragRows_));
     // The Clip View Selector frames what the editor shows.
     mix(static_cast<std::uint64_t>(time.tick(0.)));
     mix(static_cast<std::uint64_t>(std::llround(time.scale * 1024.)));
@@ -2527,11 +2528,45 @@ engine::ClipNote NoteEditor::shownIn(const engine::ClipNote &note, std::int64_t 
         return note;
     return dragged(note);
 }
+int NoteEditor::clampedRowDelta(int rowDelta) const noexcept {
+    if (!keys.isFolded() || rowDelta == 0)
+        return 0;
+    int minRow = keys.rowCount(), maxRow = -1;
+    const auto widen = [&](const engine::ClipDetails &of) {
+        const auto *selection = selectionFor(of.id);
+        if (!selection || selection->empty())
+            return;
+        for (const auto &n : of.notes)
+            if (selection->contains(n.id))
+                if (const auto row = keys.rowOf(n.key)) {
+                    minRow = std::min(minRow, *row);
+                    maxRow = std::max(maxRow, *row);
+                }
+    };
+    if (const auto *clip = panel.details())
+        widen(*clip);
+    if (!panel.focus())
+        for (const auto &layer : panel.others())
+            widen(layer.details);
+    if (minRow > maxRow)
+        return 0;
+    return std::clamp(rowDelta, -minRow, keys.rowCount() - 1 - maxRow);
+}
+int NoteEditor::steppedKey(int key, int rowDelta) const noexcept {
+    if (rowDelta == 0)
+        return key;
+    if (const auto row = keys.rowOf(key))
+        if (const auto next = keys.keyOfRow(*row + rowDelta))
+            return *next;
+    return key;
+}
 engine::ClipNote NoteEditor::dragged(const engine::ClipNote &note) const noexcept {
     auto out = note;
     if (drag_ == Drag::Move) {
         out.startTicks += dragTicks_;
-        out.key = static_cast<std::uint8_t>(std::clamp(static_cast<int>(note.key) + dragKeys_, 0, kNoteKeys - 1));
+        out.key = static_cast<std::uint8_t>(keys.isFolded()
+                                                ? steppedKey(note.key, dragRows_)
+                                                : std::clamp(static_cast<int>(note.key) + dragKeys_, 0, kNoteKeys - 1));
     } else if (drag_ == Drag::Start) {
         const auto by = std::min(dragTicks_, std::max<std::int64_t>(0, note.durationTicks - kShortestNote));
         out.startTicks += by;
@@ -2654,6 +2689,7 @@ void NoteEditor::mouseDown(const juce::MouseEvent &e) {
     copying_ = false;
     dragTicks_ = 0;
     dragKeys_ = 0;
+    dragRows_ = 0;
     typedVelocity_.clear();
     from_ = to_ = e.getPosition();
     chanceFocus_ = chanceArea().contains(from_);
@@ -3064,25 +3100,36 @@ void NoteEditor::updateDrag(const juce::MouseEvent &e, bool scroll) {
     if (drag_ == Drag::Move) {
         const auto a = dragStartKey_;
         const auto b = keys.keyAt(std::clamp(to_.y - area.getY(), 0, std::max(0, area.getHeight() - 1)));
-        int low = kNoteKeys - 1, high = 0;
-        const auto widenRange = [&](const engine::ClipDetails &of) {
-            const auto *selection = selectionFor(of.id);
-            if (!selection || selection->empty())
-                return;
-            for (const auto &n : of.notes)
-                if (selection->contains(n.id)) {
-                    low = std::min(low, static_cast<int>(n.key));
-                    high = std::max(high, static_cast<int>(n.key));
-                }
-        };
-        widenRange(*clip);
-        if (!panel.focus())
-            for (const auto &layer : panel.others())
-                widenRange(layer.details);
-        const int keyDelta = a && b && low <= high ? std::clamp(*b - *a, -low, kNoteKeys - 1 - high) : 0;
-        if (anchor != nullptr && (keyDelta != dragKeys_ || previousTicks != dragTicks_))
-            audition(clip->trackId, anchor->key + keyDelta, anchor->velocity);
-        dragKeys_ = keyDelta;
+        if (keys.isFolded()) {
+            const auto rowA = a ? keys.rowOf(*a) : std::nullopt;
+            const auto rowB = b ? keys.rowOf(*b) : std::nullopt;
+            const int rowDelta = rowA && rowB ? clampedRowDelta(*rowB - *rowA) : 0;
+            if (anchor != nullptr && (rowDelta != dragRows_ || previousTicks != dragTicks_))
+                audition(clip->trackId, steppedKey(anchor->key, rowDelta), anchor->velocity);
+            dragRows_ = rowDelta;
+            dragKeys_ = 0;
+        } else {
+            int low = kNoteKeys - 1, high = 0;
+            const auto widenRange = [&](const engine::ClipDetails &of) {
+                const auto *selection = selectionFor(of.id);
+                if (!selection || selection->empty())
+                    return;
+                for (const auto &n : of.notes)
+                    if (selection->contains(n.id)) {
+                        low = std::min(low, static_cast<int>(n.key));
+                        high = std::max(high, static_cast<int>(n.key));
+                    }
+            };
+            widenRange(*clip);
+            if (!panel.focus())
+                for (const auto &layer : panel.others())
+                    widenRange(layer.details);
+            const int keyDelta = a && b && low <= high ? std::clamp(*b - *a, -low, kNoteKeys - 1 - high) : 0;
+            if (anchor != nullptr && (keyDelta != dragKeys_ || previousTicks != dragTicks_))
+                audition(clip->trackId, anchor->key + keyDelta, anchor->velocity);
+            dragKeys_ = keyDelta;
+            dragRows_ = 0;
+        }
     } else if (drag_ == Drag::Chance || drag_ == Drag::Deviation) {
         shapePreview_.clear();
         otherShapePreview_.clear();
@@ -3221,13 +3268,24 @@ void NoteEditor::mouseUp(const juce::MouseEvent &e) {
     const auto kind = std::exchange(drag_, Drag::None);
     const auto ticks = std::exchange(dragTicks_, 0);
     const int keysBy = std::exchange(dragKeys_, 0);
+    const int rowsBy = std::exchange(dragRows_, 0);
     repaint();
     if (clip == nullptr) {
         mouseMove(e);
         return;
     }
     const bool copy = std::exchange(copying_, false);
-    if (kind == Drag::Move && copy && (ticks != 0 || keysBy != 0))
+    if (kind == Drag::Move && keys.isFolded()) {
+        const auto mapKey = [this, rowsBy](int key) noexcept { return steppedKey(key, rowsBy); };
+        if (copy && (ticks != 0 || rowsBy != 0))
+            commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                return copyNotesMapped(of, ids, ticks, mapKey, ids.size() == 1 ? "Copy Note" : "Copy Notes");
+            }));
+        else if (!copy)
+            commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                return moveNotesMapped(of, ids, ticks, mapKey);
+            }));
+    } else if (kind == Drag::Move && copy && (ticks != 0 || keysBy != 0))
         commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
             return copyNotes(of, ids, ticks, keysBy, ids.size() == 1 ? "Copy Note" : "Copy Notes");
         }));
@@ -3753,6 +3811,15 @@ bool NoteEditor::keyPressed(const juce::KeyPress &key) {
         return true;
     }
     if (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey) {
+        if (!mods.isShiftDown() && keys.isFolded()) {
+            const int rowDelta = clampedRowDelta(code == juce::KeyPress::upKey ? -1 : 1);
+            if (rowDelta != 0 &&
+                commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) {
+                    return moveNotesMapped(of, ids, 0, [this, rowDelta](int key) noexcept { return steppedKey(key, rowDelta); });
+                })))
+                auditionSelected();
+            return true;
+        }
         const int by = (code == juce::KeyPress::upKey ? 1 : -1) * (mods.isShiftDown() ? 12 : 1);
         if (commit(across([&](const engine::ClipDetails &of, const std::vector<std::uint64_t> &ids) { return moveNotes(of, ids, 0, by); })))
             auditionSelected();

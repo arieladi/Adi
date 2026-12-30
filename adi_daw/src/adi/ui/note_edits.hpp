@@ -285,6 +285,69 @@ inline NoteEdit copyNotes(const engine::ClipDetails &clip, const std::vector<std
     }
     return edit;
 }
+// Folded vertical move and copy: each note maps through visible key tracks rather than one
+// chromatic offset, so chords keep their scale/folded intervals.
+template <class MapKey>
+NoteEdit moveNotesMapped(const engine::ClipDetails &clip, const std::vector<std::uint64_t> &ids, std::int64_t ticks,
+                         MapKey &&mapKey) {
+    using namespace note_edits_detail;
+    NoteEdit edit;
+    edit.refusal = closed(clip);
+    if (!edit.refusal.empty())
+        return edit;
+    const auto notes = pick(clip, ids);
+    if (notes.empty())
+        return edit;
+    edit.select = ids;
+    bool changed = ticks != 0;
+    for (const auto *n : notes)
+        if (std::clamp(static_cast<int>(mapKey(static_cast<int>(n->key))), 0, kNoteKeys - 1) != n->key)
+            changed = true;
+    if (!changed)
+        return edit;
+    const char *label = notes.size() == 1 ? "Move Note" : "Move Notes";
+    for (const auto *n : notes) {
+        const int key = std::clamp(static_cast<int>(mapKey(static_cast<int>(n->key))), 0, kNoteKeys - 1);
+        edit.ops.push_back(op("note.move",
+                              {{"clip", clip.id}, {"note", n->id}, {"start", n->startTicks + ticks}, {"key", key}},
+                              label));
+    }
+    return edit;
+}
+template <class MapKey>
+NoteEdit copyNotesMapped(const engine::ClipDetails &clip, const std::vector<std::uint64_t> &ids, std::int64_t ticks,
+                         MapKey &&mapKey, const char *label) {
+    using namespace note_edits_detail;
+    NoteEdit edit;
+    edit.refusal = closed(clip);
+    if (!edit.refusal.empty())
+        return edit;
+    const auto notes = pick(clip, ids);
+    if (notes.empty())
+        return edit;
+    CopiedGroups groups(clip);
+    auto id = freeNoteId(clip);
+    for (const auto *n : notes) {
+        const int key = std::clamp(static_cast<int>(mapKey(static_cast<int>(n->key))), 0, kNoteKeys - 1);
+        edit.ops.push_back(op("note.insert",
+                              {{"clip", clip.id},
+                               {"note", id},
+                               {"start", n->startTicks + ticks},
+                               {"dur", n->durationTicks},
+                               {"key", key},
+                               {"vel", n->velocity},
+                               {"velOff", n->releaseVelocity},
+                               {"chan", n->channel},
+                               {"prob", n->probability},
+                               {"cents", static_cast<double>(n->tuningCents)}},
+                              label));
+        carryVariation(edit, clip.id, id, groups.copy(*n), label);
+        if (!n->active)
+            edit.ops.push_back(op("note.setMute", {{"clip", clip.id}, {"note", id}, {"muted", true}}, label));
+        edit.select.push_back(id++);
+    }
+    return edit;
+}
 // Notes pasted into a clip (manual 10.5.4): `notes` hold their times relative to the first of them
 // (the earliest starts at 0); each is inserted at `at` plus its own time, with a new id and all it
 // carried. The pasted notes become the selection.
