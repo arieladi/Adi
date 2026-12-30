@@ -434,26 +434,24 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     volume.onDragEnd = [this] {
         dragging_ = false;
         if (volume.isDiscreteEdit() || !endLive())
-            panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change \"Track Volume\"");
+            commitVolume();
     };
     pan.onDragEnd = [this] {
         dragging_ = false;
         if (pan.isDiscreteEdit() || !endLive())
-            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
+            commitPan();
     };
     volume.onValueChange = [this] {
         if (live_ && !volume.isDiscreteEdit())
             panel_.root.mixerDrag(volume.getValue());
         else if (!dragging_)
-            panel_.submit("mixer.setVolume", {{"id", track_}, {"db", writtenVolume(volume.getValue())}},
-                          "Change \"Track Volume\"");
+            commitVolume();
     };
     pan.onValueChange = [this] {
         if (live_ && !pan.isDiscreteEdit())
             panel_.root.mixerDrag(pan.getValue());
         else if (!dragging_)
-            panel_.submit("mixer.setPan", {{"id", track_}, {"pan", pan.getValue()}}, "Change \"Track Panning\"");
+            commitPan();
     };
     // Live's Track Delay (manual 18.7): a value box reading the delay in ms to two places, Live's
     // "ms" box beside it (paintDelayUnit); a negative value pre-delays. Hidden until Live's Track
@@ -2691,6 +2689,32 @@ void MixerStrip::followSendAutomation(std::int64_t returnTrack) {
         if (const auto *send = findSend(snapshot->sends, track_, returnTrack))
             root.followAutomation(track_, sendTarget(send->id, {}));
 }
+void MixerStrip::commitVolume() {
+    const double db = writtenVolume(volume.getValue());
+    if (const auto current = panel_.root.current(); current && panel_.root.overrideLane) {
+        const auto *lane = laneOf(*current, "track", track_, "volume");
+        // The snapshot rounds dB to float. Near -70 dB the rounding alone
+        // can exceed 0.000003 dB, still far below the 0.01 dB fader step.
+        if (lane && !lane->overridden &&
+            std::abs(panel_.root.automationCurrent(volumeTarget(track_)) - db) <= 1e-5) {
+            panel_.root.overrideLane(lane->id);
+            return;
+        }
+    }
+    panel_.submit("mixer.setVolume", {{"id", track_}, {"db", db}}, "Change \"Track Volume\"");
+}
+void MixerStrip::commitPan() {
+    const double value = pan.getValue();
+    if (const auto current = panel_.root.current(); current && panel_.root.overrideLane) {
+        const auto *lane = laneOf(*current, "track", track_, "pan");
+        if (lane && !lane->overridden &&
+            std::abs(panel_.root.automationCurrent(panTarget(track_)) - value) <= 1e-6) {
+            panel_.root.overrideLane(lane->id);
+            return;
+        }
+    }
+    panel_.submit("mixer.setPan", {{"id", track_}, {"pan", value}}, "Change \"Track Panning\"");
+}
 void MixerStrip::commitSend(std::size_t index) {
     // From the CURRENT cell, as every action is (ADR-0201).
     const auto current = panel_.root.current();
@@ -2706,6 +2730,20 @@ void MixerStrip::commitSend(std::size_t index) {
                                 juce::dontSendNotification);
         panel_.root.say(edit.refusal);
         return;
+    }
+    const double sendWritten = sends_[index]->getValue() <= kSendFloorDb
+                                   ? kSendSilenceDb
+                                   : std::min(sends_[index]->getValue(), kSendTopDb);
+    if (edit.ops.empty() ||
+        (existing && panel_.root.overrideLane && std::abs(sendWritten - existing->gainDb) <= 1e-9)) {
+        if (existing && panel_.root.overrideLane)
+            if (const auto *lane = laneOf(*current, "routing", existing->id, "gain_db");
+                lane && !lane->overridden) {
+                panel_.root.overrideLane(lane->id);
+                return;
+            }
+        if (edit.ops.empty())
+            return;
     }
     const auto safe = SafePointer<MixerStrip>(this);
     // A new send first acquires an automation target when its routing row lands.

@@ -380,6 +380,8 @@ class MixerStrip final : public juce::Component,
     void beginLive(const ValueSlider &, gesture::ScalarKind, std::int64_t id, gesture::ScalarControlDomain,
                    const std::string &label);
     bool endLive();
+    void commitVolume();
+    void commitPan();
     int resizeFrom_ = -1; // the track's height when its split line was pressed; -1 while not resizing
     int resizeDelta_ = 0;
     bool resizeMoved_ = false; // that press has moved past the shared drag threshold (movedPastSlop)

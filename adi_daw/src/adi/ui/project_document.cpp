@@ -1229,6 +1229,27 @@ std::pair<std::string_view,std::string_view> automationEndpoint(gesture::ScalarK
         default: return {{},{}};
     }
 }
+const char *driverOpType(gesture::ScalarKind kind) noexcept {
+    switch(kind) {
+        case gesture::ScalarKind::TrackVolume: return "mixer.setVolume";
+        case gesture::ScalarKind::TrackPan: return "mixer.setPan";
+        case gesture::ScalarKind::TrackPanLeft: return "mixer.setPanLeft";
+        case gesture::ScalarKind::TrackPanRight: return "mixer.setPanRight";
+        case gesture::ScalarKind::RoutingGain: return "routing.setGain";
+        default: return nullptr;
+    }
+}
+bool isParkedSilencePeer(const gesture::RelativeScalarSelection &selection,std::int64_t id,double savedNative) noexcept {
+    if(id==selection.driver || !selection.domain.silence)return false;
+    const auto started=std::find_if(selection.startCoordinates.begin(),selection.startCoordinates.end(),
+                                    [id](const auto &pair){return pair.first==id;});
+    return started!=selection.startCoordinates.end() ? started->second<=selection.domain.minimum
+                                                     : savedNative<=selection.domain.minimum;
+}
+bool hasAuthoredPoints(const engine::AutomationLaneNode &lane) noexcept {
+    return std::any_of(lane.envelopes.begin(),lane.envelopes.end(),
+                       [](const auto &env){return env && !env->points.empty();});
+}
 std::int64_t currentDocumentTick(const engine::Snapshot &snapshot,const engine::Session &session,
                                  const TransportMailbox &mailbox) noexcept {
     if(!snapshot.tempo)return 0;
@@ -5807,7 +5828,8 @@ bool ProjectDocument::waitForTake(bool forceDetached) {
     }
     return true;
 }
-void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites,std::span<const OpRequest> requests) {
+void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites,std::span<const OpRequest> requests,
+                                        const gesture::RelativeScalarSelection &selection,double coordinate) {
     engine::Session::DriverClock clock;
     if(!session_.automationArmed() || !recording_ || !session_.readDriverClock(clock) || !clock.playing)return;
     // A relative preview omits values on their exact origin. Existing write
@@ -5832,6 +5854,54 @@ void ProjectDocument::recordMixerValues(std::vector<AutomationPass> &mixerWrites
         found->value(clock,request.payload.at(request.payload.contains("db")?"db":"pan").get<double>());
         // Preview already established that the native value differs.
         found->touched=true;
+    }
+    // If the first touch on an actively automated control (driver or co-selected)
+    // lands directly on its saved baseline, preview emitted no SQL op; record
+    // that baseline value into the active lane anyway.
+    const auto *opType=driverOpType(selection.kind);
+    const auto [ownerKind,paramRef]=automationEndpoint(selection.kind);
+    const auto snapshot=view_.committed();
+    if(!opType || ownerKind.empty() || !snapshot)return;
+    const bool grouped=std::find(selection.selected.begin(),selection.selected.end(),selection.driver)!=
+                       selection.selected.end();
+    const auto findStart=[&](std::int64_t id) -> std::optional<double> {
+        const auto it=std::find_if(selection.startCoordinates.begin(),selection.startCoordinates.end(),
+                                   [id](const auto &pair){return pair.first==id;});
+        if(it==selection.startCoordinates.end())return std::nullopt;
+        return std::clamp(it->second,selection.domain.minimum,selection.domain.maximum);
+    };
+    double driverStart=coordinate;
+    if(const auto started=findStart(selection.driver)) {
+        driverStart=*started;
+    } else {
+        OpRequest driverReq;
+        driverReq.opType=opType;
+        driverReq.payload={{"id",selection.driver}};
+        if(const auto driverLane=mixerLane(*store_,driverReq))
+            driverStart=std::clamp(driverLane->defaultValue,selection.domain.minimum,selection.domain.maximum);
+    }
+    const double change=coordinate-driverStart;
+    const auto recordBaselineIfActive=[&](std::int64_t id) {
+        const auto *active=laneOf(*snapshot,ownerKind,id,paramRef);
+        if(!active || session_.overriddenLanes().contains(active->id) || !hasAuthoredPoints(*active))return;
+        OpRequest synthetic;
+        synthetic.opType=opType;
+        synthetic.payload={{"id",id}};
+        const auto lane=mixerLane(*store_,synthetic);
+        if(!lane)return;
+        const bool tracked=std::any_of(mixerWrites.begin(),mixerWrites.end(),
+                                       [&](const auto &pass){return sameLane(pass.target,*lane);});
+        if(tracked || isParkedSilencePeer(selection,id,lane->defaultValue))return;
+        if(id!=selection.driver && !findStart(id) && change==0.0)return;
+        auto &pass=mixerWrites.emplace_back();
+        pass.target=*lane;
+        pass.value(clock,lane->defaultValue);
+        pass.touched=true;
+    };
+    if(grouped) {
+        for(const auto id:selection.selected)recordBaselineIfActive(id);
+    } else {
+        recordBaselineIfActive(selection.driver);
     }
 }
 
@@ -6106,7 +6176,10 @@ bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &sel
         error_ = begun.status.message.empty() ? "The drag could not begin." : begun.status.message;
         return false;
     }
-    mixerDrags_[binding].session = std::move(begun.session);
+    auto &slot = mixerDrags_[binding];
+    slot.session = std::move(begun.session);
+    slot.selection = std::move(resolvedSelection);
+    slot.moved = false;
     if (realised && realisedGeneration_ != view_.generation() && session_.realisedAppliedSequence() == sequence &&
         appliedSource(*store_).sequence() == sequence) {
         // Beginning may have adopted a newer committed image for the preview.
@@ -6139,8 +6212,9 @@ bool ProjectDocument::mixerDrag(double coordinate, std::optional<std::int64_t> b
     }
     if (realised && committed == view_.committedGeneration())
         realisedGeneration_ = view_.generation();
+    open->second.moved = true;
     if (updated.preview)
-        recordMixerValues(open->second.writes, updated.preview->requests());
+        recordMixerValues(open->second.writes, updated.preview->requests(), open->second.selection, coordinate);
     error_.clear();
     return true;
 }
@@ -6159,6 +6233,8 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
         return false;
     auto drag = std::move(open->second.session);
     auto mixerWrites = std::move(open->second.writes);
+    const auto selection = std::move(open->second.selection);
+    const bool moved = open->second.moved;
     mixerDrags_.erase(open);
     if(!mixerWrites.empty()) {
         std::vector<OpRequest> other;
@@ -6183,15 +6259,78 @@ bool ProjectDocument::endMixerDrag(std::optional<std::int64_t> binding) {
     const bool realised = realisedGeneration_ == view_.generation();
     const auto sequence = session_.realisedAppliedSequence();
     const auto graph = session_.graph().stats().published;
+    // Override any moved automated lane landing on its saved baseline before
+    // drag->commit() clears preview so audio never reverts between clear and rebuild.
+    const auto overrideSavedLanes = [&](const std::shared_ptr<const gesture::Preview> &preview,
+                                        std::vector<std::int64_t> &newlyOverridden) {
+        const auto [ownerKind, paramRef] = automationEndpoint(selection.kind);
+        const auto snapshot = view_.committed();
+        if (!snapshot || ownerKind.empty())
+            return;
+        const auto *opType = driverOpType(selection.kind);
+        const bool grouped = std::find(selection.selected.begin(), selection.selected.end(), selection.driver) !=
+                             selection.selected.end();
+        const auto hasPendingOp = [&](std::int64_t id) {
+            if (!preview || !opType)
+                return false;
+            return std::any_of(preview->requests().begin(), preview->requests().end(), [&](const OpRequest &req) {
+                return req.opType == opType && req.payload.contains("id") &&
+                       req.payload.at("id").is_number_integer() &&
+                       req.payload.at("id").get<std::int64_t>() == id;
+            });
+        };
+        const auto overrideIfActive = [&](std::int64_t id) {
+            if (hasPendingOp(id))
+                return;
+            const auto *lane = laneOf(*snapshot, ownerKind, id, paramRef);
+            if (!lane || !hasAuthoredPoints(*lane) || session_.overriddenLanes().contains(lane->id))
+                return;
+            if (id != selection.driver && selection.domain.silence) {
+                double savedNative = selection.domain.minimum;
+                if (ownerKind == "track") {
+                    const auto *track = snapshot->findTrack(id);
+                    if (!track)
+                        return;
+                    savedNative = track->volumeDb;
+                } else if (ownerKind == "routing") {
+                    const auto route = std::find_if(snapshot->sends.begin(), snapshot->sends.end(),
+                                                    [id](const auto &s) { return s && s->id == id; });
+                    if (route == snapshot->sends.end())
+                        return;
+                    savedNative = (*route)->gainDb;
+                }
+                if (isParkedSilencePeer(selection, id, savedNative))
+                    return;
+            }
+            if (session_.overrideAutomationLane(lane->id))
+                newlyOverridden.push_back(lane->id);
+        };
+        if (grouped) {
+            for (const auto id : selection.selected)
+                overrideIfActive(id);
+        } else {
+            overrideIfActive(selection.driver);
+        }
+    };
+    std::vector<std::int64_t> preOverridden;
+    if (moved)
+        overrideSavedLanes(drag->preview(), preOverridden);
     const auto outcome = drag->commit();
     if (!outcome.status.ok()) {
         error_ = outcome.status.message;
         (void)drag->cancel(); // nothing written: the values go back
+        for (const auto laneId : preOverridden)
+            (void)session_.reenableAutomation(laneId);
         synchronise();
         return false;
     }
+    std::vector<std::int64_t> postOverridden;
+    if (moved)
+        overrideSavedLanes(nullptr, postOverridden);
+    const bool overrodeSaved = !preOverridden.empty() || !postOverridden.empty();
     const auto currentSequence = session_.realisedAppliedSequence();
-    const bool direct = outcome.semanticNoOp ? currentSequence == sequence : currentSequence == sequence + 1;
+    const bool direct = !overrodeSaved && (outcome.semanticNoOp ? currentSequence == sequence
+                                                                : currentSequence == sequence + 1);
     if (realised && direct && outcome.presentation.state == gesture::PresentationState::Current &&
         currentSequence == appliedSource(*store_).sequence() && session_.graph().stats().published == graph) {
         // Native promotion already installed the committed rows and view.

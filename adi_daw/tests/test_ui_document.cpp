@@ -6440,6 +6440,112 @@ void recordedAutomationHoldsWhileStationary(const std::filesystem::path &dir) {
           "SC-546 hold: stationary hosted plug-in control holds flat across pause");
 
     doc->stopRecording();
+    // Seed constant -18 dB across the timeline on track 4's volume lane so recording 0 dB overwrites -18 dB
+    // rather than landing past Step 1's outgoing 0 dB guard.
+    const auto dataId = doc->store().db().execAndGet(
+        "SELECT id FROM automation_data WHERE lane_id=" + std::to_string(volumeLane) + " AND clip_id IS NULL").getInt64();
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::clearLane(volumeLane),
+              automation::writePoints(
+                  dataId, volumeLane, nullptr,
+                  Payload::array({Payload{{"id", 99}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise() && !doc->session().overriddenLanes().contains(volumeLane),
+          "set track 4 volume lane to constant -18 dB");
+    automation::LaneSpec track5Spec;
+    track5Spec.id = 910;
+    track5Spec.ownerKind = "track";
+    track5Spec.ownerId = 5;
+    track5Spec.paramRef = "volume";
+    track5Spec.paramName = "Volume";
+    track5Spec.valueDomain = "real";
+    track5Spec.unit = "dB";
+    track5Spec.defaultValue = 0.0;
+    track5Spec.minValue = -150.0;
+    track5Spec.maxValue = 6.0;
+    track5Spec.enabled = false;
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::createLane(track5Spec),
+              automation::writePoints(
+                  910, 910, nullptr,
+                  Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", -12.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise(),
+          "seed disabled track 5 volume lane at -12 dB");
+
+    // 4a. First touch on an automated fader straight onto its saved 0 dB baseline records 0 dB over -18 dB.
+    check(doc->startRecording(0, 0, false), "start recording pass over constant -18 dB");
+    block();
+    const auto savedRecStart = doc->session().transport().position();
+    {
+        const auto beforeAll = engine::compileAutomation(doc->session().model(), 48000.0);
+        const auto *beforeProgram = beforeAll ? beforeAll->lane(volumeLane) : nullptr;
+        check(beforeProgram && std::abs(engine::valueAt(*beforeProgram, savedRecStart) + 18.0) < 0.05,
+              "track 4 volume lane is -18 dB at savedRecStart before recording");
+    }
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") && doc->mixerDrag(0.0),
+          "automated fader touch landing directly on saved 0 dB during recording");
+    block();
+    block();
+    check(doc->endMixerDrag(), "release saved-baseline recorded touch");
+    {
+        const auto savedRecProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+        const auto *savedRecProgram = savedRecProgramAll ? savedRecProgramAll->lane(volumeLane) : nullptr;
+        check(savedRecProgram && std::abs(engine::valueAt(*savedRecProgram, savedRecStart + 32)) < 0.05,
+              "first recording touch directly onto the saved 0 dB baseline writes 0 dB over -18 dB");
+    }
+    // 4b. Touching a track at its saved 0 dB baseline with a disabled lane must not record into that disabled lane.
+    const gesture::RelativeScalarSelection track5Vol{gesture::ScalarKind::TrackVolume, 5, {}, {-70, 6, -150}};
+    const auto opsBeforeDisabled = doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
+    check(doc->beginMixerDrag(track5Vol, std::nullopt, "Change Track Volume") && doc->mixerDrag(0.0),
+          "touch track 5 fader at saved 0 dB while its automation lane is disabled");
+    block();
+    check(doc->endMixerDrag() && doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeDisabled,
+          "touching a track at saved 0 dB with a disabled lane writes no automation op");
+    doc->stopRecording();
+
+    // 4c. Grouped recording: co-selected automated track 5 landing directly on saved 0 dB also records 0 dB.
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::setLaneEnabled(910, true),
+              automation::clearLane(volumeLane),
+              automation::writePoints(
+                  dataId, volumeLane, nullptr,
+                  Payload::array({Payload{{"id", 100}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise(),
+          "enable track 5 volume lane (-12 dB) and reset track 4 volume lane (-18 dB)");
+    check(doc->startRecording(0, 0, false), "start grouped recording pass");
+    block();
+    const auto groupRecStart = doc->session().transport().position();
+    const gesture::RelativeScalarSelection groupVol{gesture::ScalarKind::TrackVolume, 4, {4, 5}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(groupVol, std::nullopt, "Change Track Volume") && doc->mixerDrag(-6.0),
+          "grouped drag moves driver track 4 to -6 dB and co-selected track 5 directly onto saved 0 dB");
+    block();
+    block();
+    check(doc->endMixerDrag(), "release grouped recorded drag");
+    {
+        const auto groupProgramAll = engine::compileAutomation(doc->session().model(), 48000.0);
+        const auto *p4 = groupProgramAll ? groupProgramAll->lane(volumeLane) : nullptr;
+        const auto *p5 = groupProgramAll ? groupProgramAll->lane(910) : nullptr;
+        check(p4 && p5 && std::abs(engine::valueAt(*p4, groupRecStart + 32) + 6.0) < 0.05 &&
+                  std::abs(engine::valueAt(*p5, groupRecStart + 32)) < 0.05,
+              "grouped recording writes both driver (-6 dB) and co-selected track landing on saved 0 dB");
+    }
+    doc->stopRecording();
+
+    // Outside recording, dragging an automated fader to its saved 0 dB baseline overrides automation without an extra Undo step.
+    check(doc->ops().submit(std::vector<OpRequest>{
+              automation::clearLane(volumeLane),
+              automation::writePoints(
+                  dataId, volumeLane, nullptr,
+                  Payload::array({Payload{{"id", 101}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}}))}).ok &&
+              doc->synchronise() && !doc->session().overriddenLanes().contains(volumeLane),
+          "reset track 4 volume lane to constant -18 dB before release override check");
+    const auto opsBeforeOverride = doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt();
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") && doc->mixerDrag(0.0) &&
+              doc->endMixerDrag(),
+          "drag automated track 4 volume to its saved 0 dB baseline and release");
+    check(doc->session().overriddenLanes().contains(volumeLane) &&
+              doc->view().current()->findAutomationLane(volumeLane)->overridden &&
+              doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == opsBeforeOverride,
+          "releasing an automated fader drag on its saved 0 dB baseline overrides the lane with no redundant op");
     doc->release();
 }
 void mixerDragAfterSessionLaunchKeepsOverride(const std::filesystem::path &dir) {
@@ -14308,6 +14414,14 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--hanging-notes-only") {
         test::TempDirectory dir("ui_document", "hanging-notes");
         hangingNotes(dir.path());
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--automation-mixer-only") {
+        test::TempDirectory dir("ui_document", "automation-mixer");
+        arrangementAutomation(dir.path());
+        recordedAutomationHoldsWhileStationary(dir.path());
+        mixerDragHeard(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }

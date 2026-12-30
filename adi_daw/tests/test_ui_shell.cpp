@@ -47799,6 +47799,84 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     three->volume.onDragEnd();
     root.frame();
     check(std::abs(volumeOf(4) + 12) < 1e-6, "without the live gesture the release commits the value");
+    // Discrete edits (double-click, typing, Delete) onto an automated control's saved value override its lane.
+    {
+        root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
+        OpRequest resetVol; resetVol.opType = "mixer.setVolume"; resetVol.payload = {{"id", 4}, {"db", 0.0}};
+        OpRequest resetPan; resetPan.opType = "mixer.setPan"; resetPan.payload = {{"id", 4}, {"pan", 0.0}};
+        check(document->ops().submit(std::vector<OpRequest>{resetVol, resetPan}).ok && document->synchronise(),
+              "reset track 4 saved volume and pan to defaults");
+        root.frame();
+        std::vector<std::int64_t> rets;
+        returnsFor(root.current()->tracks, 4, rets);
+        const auto *sendRoute = !rets.empty() ? findSend(root.current()->sends, 4, rets.front()) : nullptr;
+        check(sendRoute != nullptr && !three->sendKnobs().empty(), "track 4 has an existing Send A row at silence");
+        if (sendRoute && !three->sendKnobs().empty()) {
+            const auto automatedSendId = sendRoute->id;
+            const auto addConst = [&](std::int64_t id, const char *ownerKind, std::int64_t ownerId,
+                                      const char *paramRef, const char *name, double value) {
+                automation::LaneSpec spec;
+                spec.id = id;
+                spec.ownerKind = ownerKind;
+                spec.ownerId = ownerId;
+                spec.paramRef = paramRef;
+                spec.paramName = name;
+                spec.valueDomain = "real";
+                std::vector<OpRequest> ops;
+                ops.push_back(automation::createLane(spec));
+                ops.push_back(automation::writePoints(
+                    id, id, nullptr,
+                    Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", value}, {"curve", 0}, {"tension", 0.0}}})));
+                return document->ops().submit(std::move(ops)).ok && document->synchronise();
+            };
+            check(addConst(911, "track", 4, "volume", "Volume", -18.0) &&
+                      addConst(912, "track", 4, "pan", "Pan", 0.5) &&
+                      addConst(913, "routing", automatedSendId, "gain_db", "Send A", -6.0),
+                  "seed active automation on track 4 volume, pan and send");
+            root.frame();
+            check(std::abs(three->volume.getValue() + 18.0) < 1e-6 && std::abs(three->pan.getValue() - 0.5) < 1e-6 &&
+                      std::abs(three->sendKnobs().front()->getValue() + 6.0) < 1e-6,
+                  "strip controls follow their active automation before discrete reset");
+            const auto opsBefore = opCount();
+            three->volume.mouseDoubleClick(pressAt(three->volume, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            three->pan.mouseDoubleClick(pressAt(three->pan, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            auto &send = *three->sendKnobs().front();
+            send.mouseDoubleClick(pressAt(send, {3.f, 3.f}, juce::ModifierKeys::leftButtonModifier));
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      document->session().overriddenLanes().contains(912) &&
+                      document->session().overriddenLanes().contains(913) &&
+                      std::abs(three->volume.getValue()) < 1e-6 && std::abs(three->pan.getValue()) < 1e-6 &&
+                      send.getValue() == kSendFloorDb && opCount() == opsBefore,
+                  "double-clicking automated Volume, Pan and Send back to their saved values overrides each lane without snapping back");
+            OpRequest savedVol;
+            savedVol.opType = "mixer.setVolume";
+            savedVol.payload = {{"id", 4}, {"db", -6.1}};
+            check(document->ops().submit(savedVol).ok && document->synchronise() && document->reenableAutomation(),
+                  "set saved volume to -6.1 dB and re-enable track 4 automation");
+            root.frame();
+            check(std::abs(three->volume.getValue() + 18.0) < 1e-6 && std::abs(three->pan.getValue() - 0.5) < 1e-6,
+                  "re-enabled automation follows -18 dB volume and +0.5 pan before residual edit check");
+            const auto opsBeforeResidual = opCount();
+            three->volume.setValue(-6.1, juce::sendNotificationSync);
+            three->pan.setValue(-1e-14, juce::sendNotificationSync);
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      document->session().overriddenLanes().contains(912) &&
+                      opCount() == opsBeforeResidual,
+                  "discrete Volume/Pan edits with float or 1e-14 FMA residuals override without a redundant Undo op");
+            savedVol.payload["db"] = -64.3;
+            check(document->ops().submit(savedVol).ok && document->synchronise() && document->reenableAutomation(),
+                  "SC-825: re-enable automation above a quiet saved volume");
+            root.frame();
+            const auto beforeQuietReset = opCount();
+            three->volume.setValue(-64.3, juce::sendNotificationSync);
+            root.frame();
+            check(document->session().overriddenLanes().contains(911) &&
+                      std::abs(three->volume.getValue() + 64.3) < 1e-5 && opCount() == beforeQuietReset,
+                  "SC-825: typing the saved -64.3 dB overrides automation without writing a rounding change");
+        }
+    }
     document->release();
 }
 // An automated mixer control shows its automation (Live 12 manual 25.4; walk-A A13): the envelope's value

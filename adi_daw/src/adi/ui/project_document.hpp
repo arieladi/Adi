@@ -661,8 +661,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct MixerDrag {
         std::unique_ptr<gesture::Session> session;
         std::vector<AutomationPass> writes;
+        gesture::RelativeScalarSelection selection{};
+        bool moved = false;
     };
-    void recordMixerValues(std::vector<AutomationPass> &, std::span<const OpRequest>);
+    void recordMixerValues(std::vector<AutomationPass> &, std::span<const OpRequest>,
+                           const gesture::RelativeScalarSelection &, double coordinate);
     bool endMixerDrags();
     // Puts each open mixer drag's preview back after a commit that published the committed values.
     void republishMixerDrags();
