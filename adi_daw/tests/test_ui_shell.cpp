@@ -3710,6 +3710,60 @@ void controlBarFeedback(const std::filesystem::path &dir) {
         if (item.action) item.action();
     }
     check(configured && engineToggled, "SC-669: the CPU menu reaches Audio Engine On and Configure Audio");
+    // SC-768: the two live levels are independent. Only one supplies the percentage.
+    const auto chooseLoad = [&](const char *label) {
+        bar.cpu.onClick();
+        const auto choice = find(cpu, label);
+        if (choice.action)
+            choice.action();
+        bar.cpu.onClick();
+        check(choice.isEnabled && choice.action, "SC-768: load option available");
+    };
+    const auto levels = [&](bool average, bool current) {
+        return find(cpu, "Average").isTicked == average && find(cpu, "Current").isTicked == current &&
+               find(cpu, "Off").isTicked == (!average && !current);
+    };
+    const auto loadPicture = [&](const char *name) {
+        auto &meter = bar.cpu;
+        juce::Image shot(juce::Image::ARGB, meter.getWidth(), meter.getHeight(), true, juce::SoftwareImageType{});
+        {
+            juce::Graphics g(shot);
+            meter.paintButton(g, false, false);
+        }
+        if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
+            auto stream = juce::File(folder).getChildFile(name).createOutputStream();
+            check(stream && juce::PNGImageFormat{}.writeImageToStream(shot, *stream), "SC-768: meter picture");
+        }
+        return shot;
+    };
+    bar.setCpuLoad(TransportBar::CpuLoad{.8f, .05f});
+    chooseLoad("Average");
+    check(levels(true, false) && bar.cpu.text == "5 %", "SC-768: Average alone after Off");
+    chooseLoad("Current");
+    check(levels(true, true) && bar.cpu.text == "80 %", "SC-768: Current leaves Average on");
+    // Away from the number, the top and bottom fills respond independently.
+    const auto high = loadPicture("adi-cpu-both.png");
+    const auto bottom = high.getHeight() - 3;
+    check(high.getPixelAt(9, 2) == look::field && high.getPixelAt(9, bottom) != look::field,
+          "SC-768: short average and long current together");
+    bar.setCpuLoad(TransportBar::CpuLoad{.8f, .75f});
+    const auto changed = loadPicture("adi-cpu-average-changed.png");
+    check(changed.getPixelAt(9, 2) != look::field && changed.getPixelAt(9, bottom) == high.getPixelAt(9, bottom) &&
+              bar.cpu.text == "80 %", "SC-768: Average refreshes even when the Current number stays fixed");
+    chooseLoad("Average");
+    check(levels(false, true) && bar.cpu.text == "80 %", "SC-768: Average can be switched off alone");
+    chooseLoad("Average");
+    check(levels(true, true), "SC-768: re-enabling Average keeps Current");
+    chooseLoad("Current");
+    check(levels(true, false) && bar.cpu.text == "75 %", "SC-768: switching off Current leaves Average");
+    chooseLoad("Current");
+    bar.setCpuLoad(std::nullopt);
+    const auto clear = loadPicture("adi-cpu-disconnected.png");
+    check(clear.getPixelAt(9, 2) == look::field && clear.getPixelAt(9, bottom) == look::field &&
+              bar.cpu.text.isEmpty() && !bar.cpu.overloadLed, "SC-768: device loss clears both fills and text");
+    chooseLoad("Off");
+    bar.setCpuLoad(TransportBar::CpuLoad{1.2f, .7f, true});
+    check(levels(false, false) && bar.cpu.text.isEmpty() && !bar.cpu.overloadLed, "SC-768: Off clears both switches");
 }
 void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError error{};
@@ -59261,6 +59315,12 @@ int main(int argc, char **argv) {
         check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
 #endif
         std::printf("%d checks, %d failures (popup lifetime)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--cpu-meter-only") {
+        controlBarFeedback(temp.path());
+        lateBlockInfo(temp.path());
+        std::printf("%d checks, %d failures (CPU meter)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--audio-settings-only") {
