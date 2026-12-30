@@ -43207,6 +43207,29 @@ void stripParamUndo(AppCommands &commands, const std::filesystem::path &dir) {
                 mouse(juce::ModifierKeys::leftButtonModifier, wait);
                 mouse({}, 20);
             };
+            {
+                root.arrangement.canvas.grabKeyboardFocus();
+                const auto original = knobValue();
+                const auto headAtPress = History(document->store()).head();
+                const auto centre = cutoff.getLocalBounds().getCentre().toFloat();
+                const auto lower = centre.translated(0.f, 32.f);
+                const auto button = juce::ModifierKeys::leftButtonModifier;
+                cutoff.mouseDown(pressAt(cutoff, centre, button));
+                cutoff.mouseDrag(dragAt(cutoff, centre, lower, button));
+                check(cutoff.isValueDragging() && knobValue() < original, "a device drag previews the parameter");
+                const bool cancelled = peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey));
+                check(cancelled && !cutoff.isValueDragging(), "Escape reaches the held device control");
+                cutoff.mouseDrag(dragAt(cutoff, centre, lower.translated(0.f, 7.f), button));
+                cutoff.mouseUp(dragAt(cutoff, centre, lower, button));
+                update();
+                check(History(document->store()).head() == headAtPress && std::abs(knobValue() - original) < 1e-9 &&
+                          std::abs(cutoff.getValue() - original) < 1e-9,
+                      "after Escape the device, display and Undo keep their pre-drag values");
+                if (History(document->store()).head() != headAtPress) {
+                    root.command(AppCommands::Undo);
+                    update();
+                }
+            }
             const auto previous = knobValue();
             const auto previousHead = OpJournal(document->store()).headSeq();
             mouse({}, 0);
@@ -59630,6 +59653,7 @@ int main(int argc, char **argv) {
         clipViewClipTime(commands, temp.path());
         sampleEditorMouse(commands, settings, temp.path());
         builtinPanelWithoutConfigure(commands, temp.path());
+        stripParamUndo(commands, temp.path());
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
