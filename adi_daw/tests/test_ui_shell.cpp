@@ -11262,6 +11262,34 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
               mutedPick.getPixelAt(192, mutedTop + 2 + ArrangementCanvas::kClipBarHeight) == look::mutedClip.brighter(0.25f) &&
               mutedPick.getPixelAt(192, mutedTop + 1) == look::textBright,
           "a picked deactivated clip is grey a little brighter, inside the same outline");
+
+    // SC-90: compare a column through the waveform and through the note, including the ink.
+    check(root.command(AppCommands::Undo), "SC-90: start with both clips active");
+    for (const auto trackId : {midiTrack, audioTrack}) {
+        const auto column = [&] {
+            geo.selection = {};
+            root.frame();
+            const auto image = paint();
+            const int top = laneTop(root, trackId);
+            std::vector<juce::Colour> pixels;
+            for (int y = top + 3 + ArrangementCanvas::kClipBarHeight; y < top + geo.heightFor(trackId) - 4; ++y)
+                pixels.push_back(image.getPixelAt(96, y));
+            return pixels;
+        };
+        const auto active = column();
+        const auto clipId = trackId == midiTrack ? midiClip : audioClip;
+        check(root.submitEdit("clip.setMute", {{"id", clipId}, {"muted", true}}, "Deactivate Clip"),
+              "SC-90: deactivate just the clip");
+        const auto inactive = column();
+        check(inactive != active && std::ranges::any_of(inactive, [](juce::Colour pixel) { return pixel != look::mutedClip; }),
+              "SC-90: the dim clip still shows its contents");
+        check(root.command(AppCommands::Undo) && root.submitEdit("track.setMute", {{"id", trackId}, {"muted", true}},
+                                                                  "Deactivate Track"),
+              "SC-90: deactivate the track instead");
+        check(column() == inactive, trackId == midiTrack ? "SC-90: a muted track dims the notes like a muted clip"
+                                                       : "SC-90: a muted track dims the waveform like a muted clip");
+        check(root.command(AppCommands::Undo) && column() == active, "SC-90: Undo restores the active clip and its contents");
+    }
 }
 void trimClipStart(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
@@ -59320,6 +59348,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--plugin-windows-only") {
         pluginWindows(commands, settings, temp.path());
         std::printf("%d checks, %d failures (plug-in windows)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--muted-track-only") {
+        arrangementClipSelectionPaint(commands, temp.path());
+        std::printf("%d checks, %d failures (muted track clips)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--clip-multi-only") {
