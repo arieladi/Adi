@@ -222,9 +222,8 @@ std::optional<Outcome> screenProposal(const ControlContext& ctx, const RequestMe
         if (payload == o.end() || !payload->is_object())
             return refusal(errc::InvalidParams, at + ".payload is an object", "invalid",
                            {{"index", index}, {"op", std::string(d->name)}});
-        if (!agent::agentMayEmitPayload(name, *payload))
-            return refusal(errc::InvalidParams, "the agent may not write a marker prompt",
-                           "op not allowed", {{"index", index}});
+        if (const auto refused = agent::agentPayloadRefusal(name, *payload); !refused.empty())
+            return refusal(errc::InvalidParams, refused, "op not allowed", {{"index", index}});
         normalizeSubmission(*d, *payload);
         const auto issues = validateSubmission(*d, *payload, Bounds::Remote);
         if (!issues.empty()) {

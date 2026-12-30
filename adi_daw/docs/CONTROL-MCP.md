@@ -203,7 +203,10 @@ read is refused as stale if anything moved, so the stale check keeps `nextIds` f
      one sentence: "'session.setSlotClip' is a Session View op. ADI has no Session View yet, so
      an agent may not use it." These are the 22 ops of OPS.md §9.13 from `scene.create` to
      `capture.sessionPerformance`, without the two Arm ops. `ops.describe` leaves them out of
-     its index. *[29 December 2026: the lead's answer of that day.]*
+     its index. An op whose payload holds a captured row of `clip_slots`, `clip_launch` or
+     `scenes`, such as `track.create` with `contents`, is refused the same way: "'track.create'
+     would write a Session View slot, scene or launch setting. ADI has no Session View yet, so
+     an agent may not do that." *[29 December 2026: the lead's answer of that day.]*
 2. **The hop.** The call waits PENDING until the owner TAKES it with a compare-and-swap.
    - A transport whose deadline fires first ABANDONS it, and it never runs.
    - A call that waited past its deadline without being abandoned is taken and answered −32003,

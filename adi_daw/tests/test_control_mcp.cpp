@@ -460,6 +460,19 @@ void testRefusals() {
                   "'session.setSlotClip' is a Session View op. ADI has no Session View yet, so an agent may not use it.") !=
                   std::string::npos,
           "a Session View op is refused with one sentence: " + slot.dump().substr(0, 300));
+    // A captured track image with a slot row is refused at the boundary too: track.create restores it.
+    const Json slotRow = {{"table", "clip_slots"},
+                          {"key", {{"track_id", 3}, {"scene_id", 1}}},
+                          {"before", {{"track_id", 3}, {"scene_id", 1}, {"clip_id", 1}, {"has_stop", 1}}},
+                          {"after", nullptr}};
+    const Json image = propose({{{"op", "track.create"},
+                                 {"payload", {{"id", 3}, {"kind", "audio"},
+                                              {"contents", {{"version", 1}, {"root", 3}, {"rows", {slotRow}}}}}}}});
+    check(refusalOf(image) == "op not allowed" &&
+              image.at("content").at(0).value("text", "").find(
+                  "'track.create' would write a Session View slot, scene or launch setting. ADI has no Session View "
+                  "yet, so an agent may not do that.") != std::string::npos,
+          "a track image with a slot row is refused with one sentence: " + image.dump().substr(0, 300));
     const Json described = b.tool("ops_describe", {{"query", "scene"}});
     check(described.at("structuredContent").at("ops").empty(), "ops_describe lists no Session View op");
     const Json bogus = propose({{{"op", "routing.connect"},

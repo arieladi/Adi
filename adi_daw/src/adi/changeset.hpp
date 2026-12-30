@@ -127,7 +127,11 @@ struct ApplyResult {
 
 /// Payload-level restrictions in addition to the op allowlist. Marker prompts
 /// cannot be written through marker creation or a captured Arrangement edit.
+/// No captured image may hold a slot, scene or launch row while ADI has no
+/// Session View: track.create with contents would restore it.
 [[nodiscard]] bool agentMayEmitPayload(std::string_view opType, const Payload&);
+/// The sentence for a payload agentMayEmitPayload refuses; empty when it passes.
+[[nodiscard]] std::string agentPayloadRefusal(std::string_view opType, const Payload&);
 
 /// A unified diff of two texts, line by line (Myers), with `context` lines
 /// around each hunk. Empty when the texts are equal.

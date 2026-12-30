@@ -426,6 +426,57 @@ void agentsRefuseSessionView() {
                 p.scalar("SELECT count(*) FROM tracks WHERE id=" + std::to_string(copied)) == 1,
             "copying a track with Session data keeps working, and the source keeps its slot");
 }
+// A captured track image can hold a slot row. track.create restores what it is given, so an agent
+// that deletes a track and creates it again from such an image would move a clip into a slot.
+void agentsRefuseSlotsInCapturedContents() {
+    Project p;
+    p.edit("scene.create",{{"id",11},{"ord",0}});
+    p.edit("session.setSlotClip",{{"track",21},{"scene",11},{"clip",42}});
+    const auto image = detail::captureTrack(p.db(),21);
+    bool holdsSlot = false;
+    for (const auto& row : image.at("rows")) holdsSlot = holdsSlot || row.at("table") == "clip_slots";
+    require(holdsSlot,"the captured track holds Loop B's slot row");
+    p.undo();
+    require(p.scalar("SELECT count(*) FROM clip_slots") == 0,"Undo puts Loop B back in the Arrangement");
+    const auto before = p.rows();
+    const auto opsBefore = p.scalar("SELECT count(*) FROM ops");
+    const auto agentRequest = [](const char* name, Payload payload) {
+        auto result = request(name,std::move(payload));
+        result.actor = Actor::Agent;
+        return result;
+    };
+    const auto recreate = [&](Payload contents) {
+        auto changeset = agent::begin(*p.store, "Rebuild track A", "mcp:test (cs-2)", 0);
+        changeset.ops = {agentRequest("track.delete",{{"id",21}}),
+                         agentRequest("track.create",{{"id",21},{"kind","audio"},{"contents",std::move(contents)}})};
+        return changeset;
+    };
+    const std::string sentence = "'track.create' would write a Session View slot, scene or launch setting. "
+                                 "ADI has no Session View yet, so an agent may not do that.";
+    require(agent::agentPayloadRefusal("track.create",{{"id",21},{"kind","audio"},{"contents",image}}) == sentence,
+            "the payload screen names the slot in one sentence");
+    const auto preview = agent::preview(*p.store, recreate(image));
+    const auto applied = agent::apply(*p.store, recreate(image));
+    require(!preview.ok && preview.refusal == agent::Refusal::OpNotAllowed && preview.error == sentence,
+            ("the agent's preview refuses a track image with a slot: " + preview.error).c_str());
+    require(!applied.ok && applied.refusal == agent::Refusal::OpNotAllowed && applied.error == sentence,
+            ("the agent's apply refuses a track image with a slot: " + applied.error).c_str());
+    require(p.rows() == before && p.scalar("SELECT count(*) FROM ops") == opsBefore &&
+                p.scalar("SELECT count(*) FROM clip_slots WHERE clip_id=42") == 0,
+            "nothing is written, and Loop B stays in the Arrangement");
+
+    // The same rebuild from an image without a slot is still an agent's to make.
+    const auto plain = detail::captureTrack(p.db(),21);
+    const auto allowed = agent::preview(*p.store, recreate(plain));
+    require(allowed.ok,("a track image without Session data still passes: " + allowed.error).c_str());
+
+    // The user's own Undo of a deleted track brings its slot back, as before.
+    p.redo();
+    p.edit("track.delete",{{"id",21}});
+    p.undo();
+    require(p.scalar("SELECT count(*) FROM clip_slots WHERE track_id=21 AND scene_id=11 AND clip_id=42") == 1,
+            "Undo of the user's track deletion restores the slot");
+}
 } // namespace
 
 int main() {
@@ -437,6 +488,7 @@ int main() {
         sceneDeletionAndAtomicFailure();
         genericDeletionUndo();
         agentsRefuseSessionView();
+        agentsRefuseSlotsInCapturedContents();
         std::printf("Session edit journal: %d checks passed\n",checks);
         return 0;
     } catch (const std::exception& error) {

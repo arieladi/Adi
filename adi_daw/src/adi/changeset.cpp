@@ -13,6 +13,7 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -63,8 +64,8 @@ Refusal screen(const Changeset& cs, const Limits& limits, std::string& error) {
             error = "'" + q.opType + "' is not an op the agent may emit";
             return Refusal::OpNotAllowed;
         }
-        if (!agentMayEmitPayload(q.opType, q.payload)) {
-            error = "the agent may not write a marker prompt";
+        if (auto refused = agentPayloadRefusal(q.opType, q.payload); !refused.empty()) {
+            error = std::move(refused);
             return Refusal::OpNotAllowed;
         }
         const auto* d = OpRegistry::instance().find(q.opType);
@@ -407,11 +408,33 @@ bool agentMayEmit(std::string_view opType) {
     return true;
 }
 
-bool agentMayEmitPayload(std::string_view opType, const Payload& payload) {
-    if (opType == "marker.create") return !payload.contains("prompt");
-    if (opType != "arranger.splice") return true;
+namespace {
+bool namesSessionTable(const Payload& value) {
+    if (!value.is_string()) return false;
+    std::string name = value.get<std::string>();
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name == "clip_slots" || name == "clip_launch" || name == "scenes";
+}
+
+// True when a captured image anywhere in the payload holds a row of a Session View table. A
+// track.create with captured contents restores every row it is given, a slot row included, so
+// the op name alone does not keep a clip out of a slot.
+bool holdsSessionRow(const Payload& value) {
+    if (value.is_object()) {
+        if (const auto table = value.find("table"); table != value.end() && namesSessionTable(*table)) return true;
+        return std::any_of(value.begin(), value.end(), [](const Payload& child) { return holdsSessionRow(child); });
+    }
+    if (value.is_array())
+        return std::any_of(value.begin(), value.end(), [](const Payload& child) { return holdsSessionRow(child); });
+    return false;
+}
+
+bool writesMarkerPrompt(std::string_view opType, const Payload& payload) {
+    if (opType == "marker.create") return payload.contains("prompt");
+    if (opType != "arranger.splice") return false;
     const auto changes = payload.find("changes");
-    if (changes == payload.end() || !changes->is_array()) return true;
+    if (changes == payload.end() || !changes->is_array()) return false;
     for (const auto& change : *changes) {
         const auto table = change.find("table");
         const auto after = change.find("after");
@@ -422,12 +445,25 @@ bool agentMayEmitPayload(std::string_view opType, const Payload& payload) {
         if (prompt == after->end()) continue;  // incomplete row fails op validation
         const auto before = change.find("before");
         if (before == change.end() || !before->is_object()) {
-            if (*prompt != "") return false;
+            if (*prompt != "") return true;
         } else if (!before->contains("prompt") || before->at("prompt") != *prompt) {
-            return false;
+            return true;
         }
     }
-    return true;
+    return false;
+}
+}  // namespace
+
+std::string agentPayloadRefusal(std::string_view opType, const Payload& payload) {
+    if (writesMarkerPrompt(opType, payload)) return "the agent may not write a marker prompt";
+    if (holdsSessionRow(payload))
+        return "'" + std::string(opType) + "' would write a Session View slot, scene or launch setting. "
+               "ADI has no Session View yet, so an agent may not do that.";
+    return {};
+}
+
+bool agentMayEmitPayload(std::string_view opType, const Payload& payload) {
+    return agentPayloadRefusal(opType, payload).empty();
 }
 
 Changeset begin(const Store& store, std::string request, std::string actorDetail,
