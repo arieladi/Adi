@@ -6217,7 +6217,7 @@ bool ProjectDocument::setPhaseNudge(int direction) {
             return true;
         phaseNudgeDirection_ = 0;
         if (mailbox_.playing()) {
-            const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+            const auto tick = std::max<std::int64_t>(0, session_.tickAtSample(mailbox_.position()));
             return session_.setExternalTempoAt(*store_, std::nullopt, tick);
         }
         if (performedTempoActive_) {
@@ -6228,7 +6228,7 @@ bool ProjectDocument::setPhaseNudge(int direction) {
     }
     if (exporting() || recording_ || landing_ || !mailbox_.playing())
         return false;
-    const auto tick = std::max<std::int64_t>(0, session_.beginRender().tickAtSample(mailbox_.position()));
+    const auto tick = std::max<std::int64_t>(0, session_.tickAtSample(mailbox_.position()));
     const auto shown = view_.current();
     const double baseBpm = (shown && shown->tempo) ? shown->tempo->bpmAt(tick) : 120.0;
     const double nudged = std::clamp(baseBpm * (dir < 0 ? 0.96 : 1.04), 20.0, 999.0);
