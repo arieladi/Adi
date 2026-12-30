@@ -496,7 +496,13 @@ struct ParamOps::Runtime::DeviceProducer final : gesture::Producer {
                     const auto id=row.at("param_id").get<std::string>();
                     if (value->image.listeningOnly.contains(id) || baseline.listeningOnly.contains(id)) continue;
                     const auto found=value->image.parameters.find(id);
-                    if(found==value->image.parameters.end())throw std::runtime_error("whole state snapshot omitted a stored parameter");
+                    if(found==value->image.parameters.end()) {
+                        // A prior plug-in version can have stored rows this version never declared.
+                        // Retain those rows, but still reject an incomplete live snapshot.
+                        if(baseline.declarations.contains(id) || value->image.declarations.contains(id))
+                            throw std::runtime_error("whole state snapshot omitted a stored parameter");
+                        continue;
+                    }
                     if(storedPosition(row)!=found->second)appendParameter(id,found->second);
                 }
                 for(auto& [hash,bytes]:resources)proposal.stateBlobs.push_back({hash,std::move(bytes)});
@@ -804,7 +810,10 @@ struct ParamOps::Runtime::DevicePresentation final : gesture::Presentation {
                 if(!task->contains(parameter) || instance->listeningOnlyParam(parameter))continue;
                 if(newer(parameter))continue;
                 const auto index=Runtime::indexOf(*instance,parameter);
-                if(index<0)return result(gesture::PresentationState::Refused,"captured parameter no longer exists");
+                if(index<0) {
+                    if(task->state && !image.declarations.contains(parameter))continue;
+                    return result(gesture::PresentationState::Refused,"captured parameter no longer exists");
+                }
                 const auto slot=static_cast<std::size_t>(index);
                 const bool intended=slot<attached.mirror.size() && std::fabs(attached.mirror[slot]-value)<=owner->tolerance_;
                 const auto actual=instance->getParam(parameter).normalized;
@@ -1573,17 +1582,22 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                 const auto accepted=admit(projection.deviceId);
                 if(!accepted)return replay.status;
                 if(!*accepted || !projection.devicePresent) {++receipt.projection;receipt.parameter=0;continue;}
+                auto& attached=devices_.at(projection.deviceId);
                 while(receipt.parameter<projection.rows.size()) {
                     replay.status.parameterIndex=receipt.parameter;const auto& row=projection.rows[receipt.parameter];
-                    Payload payload={{"dev",projection.deviceId},{"param",row.at("param_id")},{"norm",row.at("normalized_value")}};
+                    const auto paramId=row.at("param_id").get<std::string>();
+                    if(!attached.committed.declarations.contains(paramId) && indexOf(*attached.inst,paramId)<0) {
+                        ++receipt.parameter;
+                        continue;
+                    }
+                    Payload payload={{"dev",projection.deviceId},{"param",paramId},{"norm",row.at("normalized_value")}};
                     if(!row.at("real_value").is_null())payload["real"]=row.at("real_value");
                     if(!receipt.acknowledgedStates.contains(projection.deviceId) && !deliverParameter(payload))return replay.status;
-                    devices_.at(projection.deviceId).committed.parameters[row.at("param_id").get<std::string>()]=row.at("normalized_value").get<double>();
+                    attached.committed.parameters[paramId]=row.at("normalized_value").get<double>();
                     ++receipt.parameter;
                 }
                 // Complete final row presence, including an empty set. Do not
                 // invent a default value for rows that are absent.
-                auto& attached=devices_.at(projection.deviceId);
                 std::set<std::int32_t> present;
                 for(const auto& row:projection.rows) {
                     const auto index=indexOf(*attached.inst,row.at("param_id").get<std::string>());

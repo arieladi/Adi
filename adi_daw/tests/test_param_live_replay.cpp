@@ -2004,6 +2004,61 @@ void documentPath() {
               "Document tick retains refusal and lease instead of silently retrying or dropping the captured preset");
     render(*document, Precision::Float32, true, 0.4375, clock, "Document refused preset remains audible and retained");
 }
+
+void newerPluginVersionDroppedParameter() {
+    test::TempDirectory directory("param_live_replay", "dropped_param");
+    StoreError status{};
+    auto store = Store::createEmpty(directory.path() / "dropped_param.adi", status);
+    require(static_cast<bool>(store), "create dropped-param fixture");
+    seedProject(*store);
+    const auto initialHash = writePatch(*store, {0.5, 0.0, 1});
+    {
+        SQLite::Statement addState(store->db(),
+            "INSERT INTO plugin_state(device_id,stream_role,state_hash,format_hint) VALUES(7,'chunk',?,'vst3')");
+        addState.bind(1, initialHash);
+        addState.exec();
+    }
+    store->db().exec(
+        "INSERT INTO plugin_params(device_id,param_id,normalized_value) VALUES(7,'gain',0.5),(7,'legacy_v1_param',0.4)");
+    store.reset();
+
+    auto probe = std::make_shared<Probe>();
+    RuntimeDevice* device = nullptr;
+    std::string error;
+    auto document = ui::ProjectDocument::open(directory.path() / "dropped_param.adi", false,
+        [&](const DeviceRequest&, std::string&) -> std::unique_ptr<device::DeviceInstance> {
+            auto instance = std::make_unique<RuntimeDevice>(probe);
+            device = instance.get();
+            return instance;
+        }, error);
+    require(document && device, "open dropped-param fixture: " + error);
+    document->prepare(48000, 64);
+    document->tick(nowMs());
+
+    // Preset load, editor close, Undo, Redo, Save capture, and device removal must all succeed
+    // even when a newer plug-in version no longer exposes 'legacy_v1_param'.
+    device->preset({0.75, 0.125, 4});
+    document->tick(nowMs());
+    check(std::abs(storedGain(document->store()) - 0.75) < 1e-9 && document->error().empty(),
+          "preset capture succeeds with obsolete stored parameter row: " + document->error());
+    check(document->beginPluginEditorState(7), "beginPluginEditorState succeeds: " + document->error());
+    device->silentPatch({0.625, 0.25, 5});
+    check(document->endPluginEditorState(7), "endPluginEditorState succeeds: " + document->error());
+    check(document->ops().undo().ok && document->synchronise(), "undo after editor close succeeds");
+    document->tick(nowMs());
+    check(std::abs(device->getParam("gain").normalized - 0.75) < 1e-9 && document->error().empty(),
+          "undo restores prior live patch without refusing obsolete stored row");
+    check(document->ops().redo().ok && document->synchronise(), "redo after editor close succeeds");
+    document->tick(nowMs());
+    check(std::abs(device->getParam("gain").normalized - 0.625) < 1e-9 && document->error().empty(),
+          "redo restores editor patch without refusing obsolete stored row");
+    check(document->capturePluginState(), "capturePluginState succeeds: " + document->error());
+    check(document->store().db().execAndGet(
+              "SELECT normalized_value FROM plugin_params WHERE device_id=7 AND param_id='legacy_v1_param'").getDouble() == 0.4,
+          "state replay preserves the older version's stored value");
+    check(document->deviceAction("device.remove", {{"id", 7}}),
+          "device removal succeeds with obsolete stored parameter row: " + document->error());
+}
 } // namespace
 
 int main() {
@@ -2015,6 +2070,7 @@ int main() {
         pendingInputAcrossFormatChange(PendingInput::Callback);
         pendingInputAcrossFormatChange(PendingInput::Preset);
         pendingInputAcrossFormatChange(PendingInput::EditorDrag);
+        newerPluginVersionDroppedParameter();
     } catch (const std::exception& exception) {
         check(false, std::string("unexpected fixture exception: ") + exception.what());
     }
