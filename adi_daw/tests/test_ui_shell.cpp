@@ -7063,6 +7063,19 @@ void drumEditor(AppCommands &commands, const std::filesystem::path &dir) {
 #endif
     const auto advance = [&](int key, int flags) { return pads->keyPressed(juce::KeyPress(key, juce::ModifierKeys(flags), 0)); };
     const auto target = kick->getLocalPoint(hat, centre(*hat));
+    for (int flags : {0, layerModifier}) {
+        const auto atPress = OpJournal(store).headSeq();
+        const auto mods = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | flags);
+        kick->mouseDown(pressAt(*kick, centre(*kick), mods));
+        kick->mouseDrag(dragAt(*kick, centre(*kick), target, mods));
+        check(advance(juce::KeyPress::escapeKey, flags), "Escape cancels either pad move or layer");
+        kick->mouseDrag(dragAt(*kick, centre(*kick), target.translated(2.f, 0.f), mods));
+        kick->mouseUp(dragAt(*kick, centre(*kick), target, mods));
+        refresh();
+        check(from == -1 && to == -1 && OpJournal(store).headSeq() == atPress &&
+                  kick->getName() == "Kick" && hat->getName() == "Hat",
+              "further pad movement and release keep both Receive notes and the history");
+    }
     kick->mouseDown(pressAt(*kick, centre(*kick), juce::ModifierKeys::leftButtonModifier));
     kick->mouseDrag(pressAt(*kick, target, juce::ModifierKeys::leftButtonModifier));
     advance(juce::KeyPress::upKey, 0);
