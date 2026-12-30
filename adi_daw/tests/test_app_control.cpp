@@ -5,8 +5,11 @@
 #include "adi/device_presets.hpp"
 #include "adi/ui/plugin_scan.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/control/live_project.hpp"
 #include "juce/app_control.hpp"
 #include "temp_directory.hpp"
+
+#include <SQLiteCpp/Database.h>
 
 #ifndef CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH
 #define CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH 245760
@@ -392,12 +395,176 @@ void testAppControl(const std::filesystem::path& executable) {
             OpJournal(document->store()).headSeq() == beforeShutdown, "the abandoned owner task did not run");
 }
 
+void testLiveDragAndSyncGuard() {
+    test::TempDirectory temp("app_control", "drag_sync");
+    useTestHome(temp.path() / "home");
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "Drag guard.adi", true, {}, error);
+    if (!document) throw std::runtime_error("open drag guard document: " + error);
+    OpRequest create;
+    create.opType = "track.create";
+    create.payload = {{"id", 101}, {"kind", "audio"}, {"name", "Vocals"}, {"index", 0}};
+    require(document->ops().submit(std::move(create)).ok, "create track for drag guard");
+    require(document->synchronise(), "realise initial session");
+    const auto uuid = document->store().projectUuid();
+    const auto initialHead = OpJournal(document->store()).headSeq();
+    require(initialHead.has_value(), "initial track commit has a head");
+
+    OwnerTurns owner;
+    AppControlOptions options;
+    options.tier = Tier::Propose;
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options));
+    app.attach(document.get());
+    if (!app.start(error)) throw std::runtime_error("start drag guard app control: " + error);
+    const auto session = app.session();
+    require(session.has_value(), "drag guard listener started");
+    Client client("ws://localhost:" + std::to_string(session->port) + "/mcp");
+    client.set_bearer_token_auth(session->token);
+    client.set_connection_timeout(2s);
+    client.set_read_timeout(3s);
+    require(owner.roundTrip([&] { return static_cast<bool>(client.connect()); }), "connect drag guard client");
+    const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(client, frame); }); };
+    call(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
+
+    const Json faderEdit = {
+        {"project", uuid}, {"baseHead", *initialHead}, {"request", "Lower vocals to -12 dB"},
+        {"ops", Json::array({{{"op", "mixer.setVolume"}, {"payload", {{"id", 101}, {"db", -12.0}}}}})}};
+    require(needsConsent(call(callTool(2, "changeset_propose", faderEdit, "drag-vol"))),
+            "ask before disclosing volume proposal");
+    approveDisclosure(app, uuid, ConsentData::ChangesetPreview);
+    const auto queued = call(callTool(3, "changeset_propose", faderEdit, "drag-vol")).at("structuredContent");
+    const auto proposalId = queued.at("id").get<std::string>();
+
+    const gesture::RelativeScalarSelection fader{gesture::ScalarKind::TrackVolume, 101, {}, {-70, 6, -150}};
+    require(document->beginMixerDrag(fader, -6.0, "Change Track Volume"), "begin musician fader drag");
+    const auto duringDrag = app.review(proposalId, true);
+    require(!duringDrag.ok && duringDrag.refusal == agent::Refusal::ReadOnly &&
+            OpJournal(document->store()).headSeq() == initialHead &&
+            document->view().current()->findTrack(101)->volumeDb == -6.0,
+            "live changeset apply is refused while a mixer drag is active without disturbing the preview");
+    require(document->endMixerDrag(), "finish musician fader drag");
+    require(document->view().committed()->findTrack(101)->volumeDb == -6.0,
+            "musician fader release commits at -6 dB without double-shift");
+
+    const auto afterDragHead = OpJournal(document->store()).headSeq();
+    require(afterDragHead.has_value() && afterDragHead != initialHead, "drag commit advanced head");
+    const Json renameEdit = {
+        {"project", uuid}, {"baseHead", *afterDragHead}, {"request", "Rename vocals after drag"},
+        {"ops", Json::array({{{"op", "track.rename"}, {"payload", {{"id", 101}, {"name", "Lead Vox"}}}}})}};
+    require(needsConsent(call(callTool(4, "changeset_propose", renameEdit, "after-drag"))),
+            "ask before disclosing post-drag rename");
+    approveDisclosure(app, uuid, ConsentData::ChangesetPreview);
+    const auto postDrag = call(callTool(5, "changeset_propose", renameEdit, "after-drag")).at("structuredContent");
+    const auto postDragId = postDrag.at("id").get<std::string>();
+
+    document->prepare(48000.0, 256);
+    document->setAutomationArmed(true);
+    require(document->startRecording(0, 0, true), "begin active recording");
+    const auto duringRecord = app.review(postDragId, true);
+    require(!duringRecord.ok && duringRecord.refusal == agent::Refusal::ReadOnly &&
+            OpJournal(document->store()).headSeq() == afterDragHead &&
+            document->view().committed()->findTrack(101)->name == "Vocals",
+            "live changeset apply is refused while recording is active");
+    document->stopRecording();
+    document->release();
+
+    const auto realisedBefore = document->session().realisedAppliedSequence();
+    const auto applied = app.review(postDragId, true);
+    require(applied.ok && document->view().committed()->findTrack(101)->name == "Lead Vox" &&
+            document->session().realisedAppliedSequence() != realisedBefore,
+            "approved edit after drag and recording succeeds and immediately synchronises the live session");
+
+    // SC-684: during playback, LiveProject refuses deleting a child under a
+    // frozen ancestor group or moving one through track.setParent.companions.
+    const auto createTrack = [&](std::int64_t id, const char* kind, const char* name, int index,
+                                 std::int64_t parent = 0) {
+        OpRequest req;
+        req.opType = "track.create";
+        req.payload = {{"id", id}, {"kind", kind}, {"name", name}, {"index", index}};
+        if (parent != 0) req.payload["parent"] = parent;
+        require(document->ops().submit(std::move(req)).ok, "seed track for frozen lineage guard");
+    };
+    createTrack(102, "group", "Frozen Bus", 1);
+    createTrack(103, "audio", "Bus Child", 0, 102);
+    createTrack(104, "audio", "Unrelated", 2);
+    createTrack(105, "group", "Nested", 1, 102);
+    document->store().db().exec(
+        "INSERT INTO media_files(id,hash_blake3,orig_name,sample_rate,channels,frames,format,embedded) "
+        "VALUES (901,'0000000000000000000000000000000000000000000000000000000000000000',"
+        "'freeze.wav',48000,2,48000,'wav',0)");
+    document->store().db().exec(
+        "INSERT INTO frozen_renders(track_id,pre_media_id,post_media_id,frames,sample_rate,channels,"
+        "fingerprint,identities,original_armed) "
+        "VALUES (102,901,901,48000,48000,2,'0000000000000000000000000000000000000000000000000000000000000000',X'',0)");
+    auto live = LiveProject::open(*document, error);
+    if (!live) throw std::runtime_error("open live project for frozen lineage guard: " + error);
+    document->prepare(48000.0, 256);
+    require(document->mailbox().post(ui::TransportMailbox::Command::Play), "request playback for frozen guard");
+    require(document->mailbox().desiredPlaying(), "playback requested before testing frozen tracks");
+
+    const auto frozenHead = OpJournal(document->store()).headSeq();
+    auto deleteChild = agent::begin(document->store(), "Delete child of frozen group", "test", 0);
+    {
+        OpRequest del;
+        del.opType = "track.delete";
+        del.payload = {{"id", 103}};
+        deleteChild.ops.push_back(std::move(del));
+    }
+    const auto delResult = live->applyChangeset(deleteChild, {});
+    require(!delResult.ok && delResult.refusal == agent::Refusal::ReadOnly &&
+            delResult.error == "Stop playback first." &&
+            OpJournal(document->store()).headSeq() == frozenHead,
+            "deleting a child under a frozen ancestor group is refused during playback");
+
+    auto companionMove = agent::begin(document->store(), "Move companion out of frozen group", "test", 0);
+    {
+        OpRequest move;
+        move.opType = "track.setParent";
+        move.payload = {{"id", 104},
+                        {"parent", nullptr},
+                        {"companions", Json::array({{{"id", 103}, {"parent", nullptr}}})}};
+        companionMove.ops.push_back(std::move(move));
+    }
+    const auto compResult = live->applyChangeset(companionMove, {});
+    require(!compResult.ok && compResult.refusal == agent::Refusal::ReadOnly &&
+            compResult.error == "Stop playback first." &&
+            OpJournal(document->store()).headSeq() == frozenHead,
+            "track.setParent companions touching a frozen lineage are refused during playback");
+
+    const auto checkFrozenEdit = [&](const char* type, Payload payload, const char* message) {
+        auto edit = agent::begin(document->store(), message, "test", 0);
+        OpRequest requestOp;
+        requestOp.opType = type;
+        requestOp.payload = std::move(payload);
+        edit.ops.push_back(std::move(requestOp));
+        const auto result = live->applyChangeset(edit, {});
+        require(!result.ok && result.refusal == agent::Refusal::ReadOnly &&
+                result.error == "Stop playback first." &&
+                OpJournal(document->store()).headSeq() == frozenHead, message);
+    };
+    checkFrozenEdit("track.create",
+                    {{"id", 106}, {"kind", "audio"}, {"parent", 105}, {"index", 0}},
+                    "creating a track under a frozen ancestor is refused during playback");
+    checkFrozenEdit("arranger.splice",
+                    {{"id", 0}, {"changes", Json::array({
+                        {{"table", "frozen_groups"}, {"id", 102},
+                         {"before", {{"track_id", 102}, {"members", "[]"}}}, {"after", nullptr}}
+                    })}},
+                    "editing a frozen group scope is refused during playback");
+
+    require(document->mailbox().post(ui::TransportMailbox::Command::Stop), "stop playback after frozen guard");
+    document->release();
+    document->store().db().exec("DELETE FROM frozen_renders WHERE track_id = 102");
+    app.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--binding-helper") return bindingHelper();
         testAppControl(std::filesystem::absolute(argv[0]));
+        testLiveDragAndSyncGuard();
         std::puts("PASS -- loopback app control, consent, review, Stop Agent and shutdown");
         return 0;
     } catch (const std::exception& exception) {

@@ -5,11 +5,85 @@
 #include "adi/control/headless_project.hpp"
 #include "adi/ui/project_document.hpp"
 
+#include <SQLiteCpp/SQLiteCpp.h>
+
 #include <utility>
 
 namespace adi::control {
 namespace {
 constexpr const char* kClosed = "the project is no longer open at this location";
+constexpr const char* kActiveDragRefusal = "Finish the active drag or control edit before applying changes.";
+constexpr const char* kActiveRecordingOrRenderRefusal =
+    "Finish the active recording or track render before applying changes.";
+constexpr const char* kStopPlaybackFirst = "Stop playback first.";
+
+bool trackOrLineageFrozen(SQLite::Database& db, std::int64_t track, bool includeChildren = true) {
+    SQLite::Statement read(
+        db, "WITH RECURSIVE "
+            "down(id) AS (SELECT ?1 WHERE ?2 UNION SELECT t.id FROM tracks t JOIN down d ON t.parent_id=d.id), "
+            "up(id) AS (SELECT ?1 UNION SELECT t.parent_id FROM tracks t JOIN up u ON t.id=u.id "
+            "WHERE t.parent_id IS NOT NULL) "
+            "SELECT EXISTS(SELECT 1 FROM frozen_renders WHERE track_id IN "
+            "(SELECT id FROM down UNION SELECT id FROM up))");
+    read.bind(1, track);
+    read.bind(2, includeChildren ? 1 : 0);
+    return read.executeStep() && read.getColumn(0).getInt() != 0;
+}
+
+bool moveTouchesFrozen(SQLite::Database& db, const Payload& move) {
+    for (const char* key : {"id", "parent"}) {
+        if (const auto field = move.find(key);
+            field != move.end() && field->is_number_integer() &&
+            trackOrLineageFrozen(db, field->get<std::int64_t>()))
+            return true;
+    }
+    return false;
+}
+
+bool touchesFrozenTrack(SQLite::Database& db, const agent::Changeset& changeset) {
+    try {
+        if (!db.tableExists("frozen_renders") ||
+            db.execAndGet("SELECT EXISTS(SELECT 1 FROM frozen_renders)").getInt() == 0)
+            return false;
+        for (const auto& op : changeset.ops) {
+            if (op.opType == "track.setFreeze" || op.opType == "group.setFreezeScope") return true;
+            if (op.opType == "track.create") {
+                // A new sibling of a frozen track leaves that track intact.
+                const auto parent = op.payload.find("parent");
+                if (parent != op.payload.end() && parent->is_number_integer() &&
+                    trackOrLineageFrozen(db, parent->get<std::int64_t>(), false))
+                    return true;
+            } else if (op.opType == "track.delete") {
+                if (const auto id = op.payload.find("id");
+                    id != op.payload.end() && id->is_number_integer() &&
+                    trackOrLineageFrozen(db, id->get<std::int64_t>()))
+                    return true;
+            } else if (op.opType == "track.setParent") {
+                if (moveTouchesFrozen(db, op.payload)) return true;
+                if (const auto peers = op.payload.find("companions"); peers != op.payload.end() && peers->is_array()) {
+                    for (const auto& peer : *peers) {
+                        if (peer.is_object() && moveTouchesFrozen(db, peer)) return true;
+                    }
+                }
+            } else if (op.opType == "arranger.splice" || op.opType == "capture.sessionPerformance") {
+                if (const auto changes = op.payload.find("changes"); changes != op.payload.end() && changes->is_array()) {
+                    for (const auto& change : *changes) {
+                        if (!change.is_object()) continue;
+                        const auto table = change.find("table");
+                        if (table != change.end() && table->is_string() &&
+                            (table->get_ref<const std::string&>() == "frozen_renders" ||
+                             table->get_ref<const std::string&>() == "frozen_groups" ||
+                             table->get_ref<const std::string&>() == "tracks"))
+                            return true;
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
 }
 
 LiveProject::LiveProject(ui::ProjectDocument& document, std::shared_ptr<HeadlessProject> reader)
@@ -59,7 +133,15 @@ std::optional<std::int64_t> LiveProject::head(std::string& error) {
 std::string LiveProject::fileSchema() { return live() ? reader_->fileSchema() : std::string{}; }
 
 agent::Preview LiveProject::preview(const agent::Changeset& changeset, const agent::Limits& limits) {
-    if (auto* document = ownerDocument()) return agent::preview(document->store(), changeset, limits);
+    if (auto* document = ownerDocument()) {
+        if (document->exporting()) {
+            agent::Preview result;
+            result.refusal = agent::Refusal::ReadOnly;
+            result.error = kExportEditRefusal;
+            return result;
+        }
+        return agent::preview(document->store(), changeset, limits);
+    }
     agent::Preview result;
     result.refusal = agent::Refusal::ReadOnly;
     result.error = kClosed;
@@ -76,6 +158,12 @@ agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset
     auto* document = ownerDocument();
     if (!document) return {false, agent::Refusal::ReadOnly, kClosed};
     if (document->exporting()) return {false, agent::Refusal::ReadOnly, kExportEditRefusal};
+    if (document->recording() || document->landingTake() || document->trackRenderRunning())
+        return {false, agent::Refusal::ReadOnly, kActiveRecordingOrRenderRefusal};
+    if (document->mixerDragging() || document->hasPendingParameterGestures())
+        return {false, agent::Refusal::ReadOnly, kActiveDragRefusal};
+    if (document->playbackHoldsFreeze() && touchesFrozenTrack(document->store().db(), changeset))
+        return {false, agent::Refusal::ReadOnly, kStopPlaybackFirst};
 
     ui::OpSubmitter submitter(document->store(), document->view(), Actor::Agent, changeset.actorDetail);
     submitter.followOverrides(document->session().overriddenLanes());
@@ -92,6 +180,13 @@ agent::ApplyResult LiveProject::applyChangeset(const agent::Changeset& changeset
     } catch (...) {
         // A failed view refresh cannot turn a durable commit into a refusal.
         if (!applied.ok) throw;
+    }
+    if (applied.ok) {
+        try {
+            (void)document->synchronise();
+        } catch (...) {
+            // Keep the durable commit result even if session sync throws.
+        }
     }
     return applied;
 }
