@@ -18,6 +18,8 @@
 #endif
 #include <windows.h>
 #else
+#include "adi/appdata.hpp"
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -470,6 +472,37 @@ void processes(){
     child=::fork();if(child==0){media::ReplaceHooks hooks;hooks.syncDirectory=crashAfterRename;(void)media::replaceFile(staged,target,hooks);::_exit(99);}
     check(childStatus(child,23) && read(target)=="crash complete bytes" && !fs::exists(staged),"process exit immediately after rename leaves the complete new file");
 }
+void leasesDoNotLiveInTmp(){
+    test::TempDirectory temp{"project_replace","lease_dir"};
+    const auto target=temp.path()/"Leased.adi";
+    write(target,"leased bytes");
+    std::error_code error;
+    const auto preId=media::readFileIdentity(target,error);
+    check(preId.has_value(),"read file identity before leasing on POSIX");
+    if(!preId)return;
+    const auto lockName=std::to_string(preId->volume)+"-"+std::to_string(preId->file)+".lock";
+    const auto tmpLock=fs::path("/tmp")/("adi-project-leases-"+std::to_string(static_cast<std::uint64_t>(::getuid())))/lockName;
+    const bool preExistingTmpLock=fs::exists(tmpLock);
+    auto shared=media::ProjectFileLease::openShared(target,error);
+    check(shared!=nullptr,"shared lease opens on POSIX");
+    if(!shared)return;
+    const auto data=appdata::pathsFor(appdata::App::Daw).data;
+    check(!data.empty() && data.is_absolute(),"test environment provides an absolute app-data directory");
+    const auto appLock=data/"project-leases"/lockName;
+    check(fs::is_regular_file(appLock) && (preExistingTmpLock || !fs::exists(tmpLock)),
+          "POSIX project leases live in user app-data rather than /tmp");
+    // The name alone can survive a prior run that reused this inode.
+    const int probe=::open(appLock.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+    check(probe>=0 && ::flock(probe,LOCK_EX|LOCK_NB)!=0 && (errno==EWOULDBLOCK || errno==EAGAIN),
+          "a separate open finds the shared lock held in app-data");
+    if(probe>=0)::close(probe);
+    std::error_code exclusiveError;
+    check(!media::ProjectFileLease::openExclusive(target,exclusiveError),
+          "exclusive lease is refused while shared lease is held outside /tmp");
+    shared.reset();
+    check(media::ProjectFileLease::openExclusive(target,exclusiveError)!=nullptr,
+          "exclusive lease succeeds once the shared lease is released");
+}
 #endif
 #if defined(__linux__)
 // DF-E12 (c)'s probe: replaceFile's syncDirectory hook is a plain function, so its state is here.
@@ -491,7 +524,11 @@ std::error_code createDuringSync(const fs::path&){
 // the file goes, freeing the number; the next project file created takes that number.
 void recycledInodes(){
     test::TempDirectory temp{"project_replace","recycled"};
-    const auto leases=fs::path("/tmp")/("adi-project-leases-"+std::to_string(static_cast<std::uint64_t>(::getuid())));
+    const auto data=appdata::pathsFor(appdata::App::Daw).data;
+    const auto leases=(!data.empty() && data.is_absolute())
+        ? data/"project-leases"
+        : fs::path("/tmp")/("adi-project-leases-"+std::to_string(static_cast<std::uint64_t>(::getuid())));
+    if(leases.has_parent_path()){std::error_code mk;fs::create_directories(leases.parent_path(),mk);}
     (void)::mkdir(leases.c_str(),0700);
     // The lock file is opened before the file goes, so the lock file does not take the freed number itself.
     const auto staleLease=[&](const fs::path& probe,ino_t& freed)->int{
@@ -570,6 +607,7 @@ untitledCleanupUsesDigest();untitledRollbackUsesDigest();
 publication();publicationRetries();
 #if !defined(_WIN32)
 processes();
+leasesDoNotLiveInTmp();
 #endif
 #if defined(__linux__)
 recycledInodes();

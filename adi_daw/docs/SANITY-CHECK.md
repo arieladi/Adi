@@ -1082,3 +1082,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
 |---|---|---|---|---|---|---|---|
 | SC-1200 | Extreme plug-in latency reports and sidechain advances keep delay compensation within 4,800,000 samples per delay line when opening a song or changing latency during playback. | A | Done | `Graph::computeCompensation`, `computePdcOwner` and `escalateLatency`. `testExtremePluginLatencyDoesNotOverflowOrCrash` and `testExtremeSidechainLatency` | plugins | 1 | beside SC-331, DEV-25 |
+| SC-1400 | Clearing temporary files on Linux or macOS keeps an open song protected from replacement when ADI has its shared application data folder. | A | Done | `openLeaseInode`. `leasesDoNotLiveInTmp` checks the actual shared lock and refusal of a competing writer. `recycledInodes` checks reuse | files | 1 | beside SC-137, SC-157 |
