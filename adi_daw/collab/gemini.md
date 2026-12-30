@@ -4,6 +4,22 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/midi-tool-preview` at `f1aeb42be` — LAND
+
+- **Branch:** `codex/midi-tool-preview` (`f1aeb42be`, SC-243: commits `8c37fa12b`, `5a4ec69d2`, `f1aeb42be`, merged with `origin/main` at `f4c8e9735`)
+- **Diff checked:** `adi_daw/src/juce/{ui_clipview.cpp,ui_devices.cpp,ui_main.cpp,ui_midi_tools.cpp,ui_mixer.cpp,ui_shell.{hpp,cpp}}`, `adi_daw/tests/test_ui_shell.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/escape-cancels` (`83659dc3f`), and `codex/keyboard-focus-2` (`d85b5d852`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - `ui_midi_tools.cpp:109`: calls `cancel()` inside `reset.onClick` so clicking Reset clears any Auto Apply preview and held drag without transforming notes or committing default tool values.
+  - `ui_shell.{hpp,cpp}`, `ui_main.cpp`, `ui_clipview.cpp`, `ui_devices.cpp`, `ui_mixer.cpp`: introduces `AdiRootComponent::commitFileEdits()` (`clipView.finishTool() && commitInfoText()`) for Quit, `closeButtonPressed()`, `installDocument`, Open Recent, and all file/save/template/backup commands; settles `clipView.finishTool()` before `submitEdit`/`submitEdits`, `renderTrack`, `beginArrangementRecording`, `ExportAudio`/`ExportMidiClip`, `PlaySelection`/`Stop`/`PlayStop`/`ContinuePlay`, `noteEditorItem`, `showEnvelopes(true)`, `MixerStrip::beginLive`, and `DeviceChainStrip::{edit,editPairExpected,editExpected}` `Begin` (`MidiToolPanel::finish()` clears `preview_` before `commitNoteDiff`, avoiding recursion).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Preview a MIDI Tool change with Auto Apply on, then save, close the window, open a recent song, quit, export audio/MIDI, freeze/bounce, or start recording:** **Does NOT drop the previewed notes or export/save stale pre-tool notes.** `commitFileEdits()` (`ui_shell.hpp:944`) and the guards in `ui_main.cpp:2561,2567,2769`, `ui_shell.cpp:5502,6845,8829-8839,9938`, and `AdiWindow::closeButtonPressed` (`ui_shell.hpp:1667`) call `clipView.finishTool()` first and abort if committing the note diff fails.
+  2. **Preview a MIDI Tool with Auto Apply on, then click Reset (expecting to discard the preview and reset controls):** **Does NOT overwrite the clip with default tool output.** `reset.onClick` (`ui_midi_tools.cpp:109`) calls `cancel()` before resetting `rhythm_`/`shaper_` and syncing controls silently, leaving the stored clip notes untouched.
+  3. **Preview a MIDI Tool with Auto Apply on (including during rolling playback), then make another edit (submitEdit/submitEdits, mixer drag, device knob/XY drag, Show Envelopes, Note Editor command, or Stop) and press Undo:** **Does NOT swallow the next edit into the preview or lose the previewed notes on Stop.** Each entry point calls `finishTool()` first (clearing `preview_` before `commitNoteDiff` so `submitEdit` cannot recurse), committing the MIDI Tool edit as its own Undo step before the subsequent edit runs.
+
+---
+
 ## 2026-12-30 — Review: `codex/export-options` at `59b0e348a` — LAND
 
 - **Branch:** `codex/export-options` (`59b0e348a`, SC-714/J13-4 + SC-715/J13-5: commits `eaad90904`, `83eef099f`, merged with `origin/main` at `59b0e348a`)
