@@ -24471,6 +24471,11 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
             ed.keyPressed(key(juce::KeyPress::escapeKey));
             ed.mouseUp(dragAt(ed, handle, dragEndAt));
             check(ed.rulerSelection() == Part::EndMarker, "SC-225: Escape keeps a previously selected marker");
+            const auto savedX = ed.markerX(true);
+            drag(handle, dragEndAt, false);
+            ed.mouseDown(pressAt(ed, {-1.f, -1.f}));
+            check(!panel.hasMarkerDrag() && ed.markerX(true) == savedX,
+                  "SC-225: a new press outside the ruler removes its old End preview");
             const auto prior = History(*store).head();
             drag(handle, dragEndAt, false);
             check(ed.keyPressed(key(left)) && endMarkerOf(details()) == 8 * beat - g,
@@ -34283,6 +34288,26 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                     panel.setVisible(true);
                     check(unchanged() && seq() == head, "SC-217: a hidden release cannot move an offset");
                     resetOffset();
+                    check(editor.toggleLink(), "SC-217: unlink before keyboard edits");
+                    root.frame();
+                    const auto unlinkedStep = seq();
+                    for (const bool fieldEdit : {true, false}) {
+                        holdOffset();
+                        if (fieldEdit) {
+                            for (auto *child : editor.getChildren())
+                                if (auto *field = dynamic_cast<juce::Label *>(child); field && field->getName() == "Length")
+                                    field->setText("Length 2.000", juce::sendNotificationSync);
+                        } else {
+                            editor.toggleLoop();
+                        }
+                        editor.mouseUp(dragAt(editor, start, finish));
+                        check(seq() != unlinkedStep && unchanged(),
+                              fieldEdit ? "SC-217: a typed length keeps the saved point during a drag"
+                                        : "SC-217: keyboard Loop keeps the saved point during a drag");
+                        if (seq() != unlinkedStep) root.command(AppCommands::Undo);
+                        root.frame();
+                    }
+                    resetOffset();
                     for (const bool outside : {true, false}) {
                         holdOffset();
                         if (outside) editor.mouseDown(pressAt(editor, {1.f, 1.f}, leftButton));
@@ -35568,6 +35593,23 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
             edit.mouseUp(dragAt(edit, downAt, pulled));
             root.frame();
         };
+        // A plain waveform click leaves no marker selected. Escape should restore that state.
+        const auto waveAt = pulled.withY(static_cast<float>(y + 5));
+        edit.mouseDown(pressAt(edit, waveAt, juce::ModifierKeys::leftButtonModifier));
+        edit.mouseUp(pressAt(edit, waveAt));
+        holdStart();
+        edit.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        releaseStart();
+        edit.mouseDown(pressAt(edit, waveAt, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier |
+                                                              juce::ModifierKeys::commandModifier)));
+        edit.mouseUp(pressAt(edit, waveAt));
+        root.frame();
+        const bool movedAfterEscape = panel.details()->startMarkerTicks != 2 * beat;
+        check(!movedAfterEscape, "SC-192: cancelling a first marker drag does not arm the Start shortcut");
+        if (movedAfterEscape) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
         const auto historyStep = document->ops().nextUndo()->txnId;
         check(panel.setField(Field::End, 5 * beat), "SC-192: trim End before jumping back in Undo History");
         root.frame();
