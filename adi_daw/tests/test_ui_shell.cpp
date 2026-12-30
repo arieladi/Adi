@@ -63117,15 +63117,39 @@ int main(int argc, char **argv) {
         table.rebuild();
         check(table.rows()[0]->switches[0]->getToggleState() != midiPortDefault("track"), "the table shows what is kept");
         {
-            // SC-405: every switch does something, or is not a switch.
+            // SC-405 / SC-59: every switch does something, or is not a switch.
             const auto &in = table.rows()[0]->switches, &out = table.rows()[1]->switches;
-            check(in[0]->isEnabled() && in[3]->isEnabled() && !in[1]->isEnabled() && !in[2]->isEnabled() &&
-                      in[1]->getTooltip().contains("sync") && in[2]->getTooltip().contains("Remote"),
-                  "an input's Track and MPE are switches; Sync and Remote, read by nothing yet, are dimmed and say why");
+            check(in[0]->isEnabled() && in[2]->isEnabled() && in[3]->isEnabled() && !in[1]->isEnabled() &&
+                      in[1]->getTooltip().contains("sync"),
+                  "an input's Track, Remote (SC-59) and MPE are switches; Sync is dimmed and says why");
             check(out[0]->isEnabled() && !out[1]->isEnabled() && !out[2]->isEnabled() && !out[3]->isEnabled() &&
                       out[1]->getTooltip().contains("sync") && out[2]->getTooltip().contains("Remote") &&
                       out[3]->getTooltip().contains("input"),
                   "an output's Track switch enables hardware routing; Sync, Remote and MPE are dimmed and say why");
+            posted.clear();
+            auto &remote = *in[2];
+            if (remote.isEnabled()) {
+                remote.setToggleState(true, juce::dontSendNotification);
+                remote.onClick();
+            }
+            for (auto &job : posted)
+                job();
+            check(midiPortSwitches(settings.get("midi.ports"), "in:port-1").remote &&
+                      portHost.ports()[0].switches.remote && table.error().empty(),
+                  "SC-862: clicking Remote on a MIDI input enables it in settings and on the port host");
+            table.rebuild();
+            auto &again = *table.rows()[0]->switches[2];
+            check(again.getToggleState() && !table.rows()[1]->switches[2]->getToggleState(),
+                  "SC-862: the rebuilt table keeps Remote on the input alone");
+            posted.clear();
+            if (again.isEnabled()) {
+                again.setToggleState(false, juce::dontSendNotification);
+                again.onClick();
+            }
+            for (auto &job : posted)
+                job();
+            check(!portHost.ports()[0].switches.remote && changes == 3 && table.error().empty(),
+                  "SC-862: switching Remote back off reaches the input without changing the output");
         }
         check(settings.get("midi.ports")["in:port-1"].value("name", std::string()) == "Keystation 61",
               "the record keeps the port's name (N61)");
