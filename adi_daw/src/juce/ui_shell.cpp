@@ -3065,9 +3065,11 @@ void AdiRootComponent::refreshHistoryControls() {
     const bool recordingHeld = recordingHoldsHistory();
     const HistoryControlState state{view_.committedGeneration(), recordingHeld,
                                     !recordingHeld && (editHeld() || infoTextChanged()),
-                                    !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld()};
+                                    !recordingHeld && pluginEditorStateHeld && pluginEditorStateHeld(),
+                                    clipView.hasMarkerDrag()};
     if (historyControlState_ == state)
         return;
+    const bool markerChanged = state.markerDrag != (historyControlState_ && historyControlState_->markerDrag);
     historyControlState_ = state;
     const auto present = [&](BarItem &button, bool redo) {
         const auto [title, enabled] = historyCommandInfo(redo);
@@ -3083,6 +3085,8 @@ void AdiRootComponent::refreshHistoryControls() {
     };
     present(transport.undo, false);
     present(transport.redo, true);
+    if (markerChanged)
+        commands_.manager.commandStatusChanged();
 }
 std::int64_t AdiRootComponent::timelineTick() const noexcept {
     const auto *tempo = reader_->tempo();
@@ -3531,6 +3535,8 @@ bool AdiRootComponent::keyPressed(const juce::KeyPress &key) {
     if (!isEnabled())
         return true;
     if (midiMapMode() && midiMapKey(key))
+        return true;
+    if (key == juce::KeyPress(juce::KeyPress::escapeKey) && clipView.cancelMarkerDrag())
         return true;
     // SC-377: Esc stops a drop whose files are still being read.
     if (capturing_ && key == juce::KeyPress(juce::KeyPress::escapeKey) && cancelCapture) {
@@ -5586,7 +5592,7 @@ std::pair<std::string, bool> AdiRootComponent::historyCommandInfo(bool redo) con
     if (infoTextChanged())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb + " Edit Info Text", true};
     // A held knob edit is the step Undo takes back: its own label once committed, the verb meanwhile.
-    if (clipView.hasToolPreview() || editHeld())
+    if (clipView.hasMarkerDrag() || clipView.hasToolPreview() || editHeld())
         return redo ? std::pair{"Nothing to " + verb, false} : std::pair{verb, true};
     const auto step = redo ? submitter_.nextRedo() : submitter_.nextUndo();
     if (!canUndo(redo))
@@ -8131,6 +8137,7 @@ bool AdiRootComponent::restoreHistory(const std::function<History::Result()> &re
         return true;
     if (!result.ok)
         return fail(result.error.empty() ? "That step could not be restored." : result.error);
+    clipView.cancelMarkerDrag();
     arrangement.followPaused = true; // as an undo pauses it
     if (afterEdit)
         afterEdit();
@@ -8865,6 +8872,11 @@ bool AdiRootComponent::command(int id) {
             return fail(kRecordingHistoryMessage);
         if (!takingBackOwnStep_ && !commitInfoText())
             return false;
+        // Undo the uncommitted preview without touching the preceding step or the redo chain.
+        if (!takingBackOwnStep_ && clipView.hasMarkerDrag()) {
+            if (id == AppCommands::Redo) return false;
+            return clipView.cancelMarkerDrag();
+        }
         if (clipView.hasToolPreview()) {
             if (id == AppCommands::Redo) return false;
             clipView.cancelTool();

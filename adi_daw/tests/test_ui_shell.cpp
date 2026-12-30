@@ -13254,6 +13254,15 @@ void envelopeBreakpointStaysChosen(AppCommands &commands, const std::filesystem:
     check(chosenPixels() == 0, "SC-698: after a click on the Arrangement the breakpoint is not drawn as chosen");
     // A click on the Clip View's own title, or on its clip switch, takes no keyboard focus, so the
     // editor keeps the keyboard. It is still a click elsewhere.
+    {
+        envelopes.mouseDown(pressAt(envelopes, third.toFloat(), juce::ModifierKeys::leftButtonModifier));
+        check(envelopes.dragCurrent(), "SC-217: press a third pending point");
+        clickThroughPeer(peer, panel, panel.titleArea().getCentre());
+        check(!envelopes.hasSelectedBreakpoint() && envelopes.toggleLink() && points().size() == 2,
+              "SC-217: after a title click, Link cannot save the abandoned point");
+        check(root.command(AppCommands::Undo), "SC-217: undo Link after clicking elsewhere");
+        runFrames();
+    }
     const auto title = panel.titleArea().getCentre();
     clickThroughPeer(peer, envelopes, first);
     runFrames();
@@ -24688,6 +24697,65 @@ void clipViewTime(AppCommands &commands, const std::filesystem::path &dir, bool 
                   part(xAt(8 * beat), foot) == Part::None && ed.rulerSelection() == Part::None,
               "the brace's ends and its bar are in the ruler's upper half, the two markers in its lower");
         const auto marker = ed.insertMarker();
+        // SC-225: cancelling a ruler preview ends the press, including subsequent auto-repeat events.
+        for (const bool undoRuler : {false, true}) {
+            const auto head = History(*store).head();
+            const auto priorLoop = ed.loopBrace();
+            const auto priorEnd = ed.markerX(true);
+            const juce::Point<float> handle{xAt(12 * beat) - (undoRuler ? 1.f : 0.f), undoRuler ? foot : top};
+            const auto heldAt = handle.withX(xAt(9 * beat));
+            drag(handle, heldAt, false);
+            check(undoRuler ? ed.markerX(true) != priorEnd : ed.loopBrace() != priorLoop,
+                  "SC-225: the Note Editor ruler shows the pending edit before cancellation");
+            const bool handled = undoRuler ? root.command(AppCommands::Undo)
+                                           : ed.keyPressed(key(juce::KeyPress::escapeKey));
+            const bool keptStep = History(*store).head() == head;
+            if (!keptStep && undoRuler) {
+                root.command(AppCommands::Redo);
+                root.frame();
+            }
+            ed.mouseDrag(dragAt(ed, handle, heldAt.withX(xAt(8 * beat))));
+            check(ed.markerX(true) == priorEnd && ed.loopBrace() == priorLoop && ed.rulerSelection() == Part::None,
+                  "SC-225: motion after cancellation cannot restore the ruler preview or selection");
+            ed.mouseUp(dragAt(ed, handle, heldAt.withX(xAt(7 * beat))));
+            root.frame();
+            const bool wrote = History(*store).head() != head;
+            check(handled && keptStep && !wrote && endMarkerOf(details()) == 8 * beat && loopLengthOf(details()) == 8 * beat,
+                  undoRuler ? "SC-225: Undo cancels the End marker drag and keeps the previous edit"
+                            : "SC-225: Escape cancels the loop edge through release");
+            if (wrote) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        }
+        {
+            const juce::Point<float> handle{xAt(12 * beat) - 1.f, foot};
+            const auto dragEndAt = handle.withX(xAt(9 * beat));
+            drag(handle, handle);
+            check(ed.rulerSelection() == Part::EndMarker, "SC-225: select the End marker before dragging");
+            drag(handle, dragEndAt, false);
+            ed.keyPressed(key(juce::KeyPress::escapeKey));
+            ed.mouseUp(dragAt(ed, handle, dragEndAt));
+            check(ed.rulerSelection() == Part::EndMarker, "SC-225: Escape keeps a previously selected marker");
+            const auto savedX = ed.markerX(true);
+            drag(handle, dragEndAt, false);
+            ed.mouseDown(pressAt(ed, {-1.f, -1.f}));
+            check(!panel.hasMarkerDrag() && ed.markerX(true) == savedX,
+                  "SC-225: a new press outside the ruler removes its old End preview");
+            const auto prior = History(*store).head();
+            drag(handle, dragEndAt, false);
+            check(ed.keyPressed(key(left)) && endMarkerOf(details()) == 8 * beat - g,
+                  "SC-225: the keyboard moves End once while the pointer is held");
+            const auto nudged = History(*store).head();
+            ed.mouseUp(dragAt(ed, handle, dragEndAt));
+            root.frame();
+            check(nudged != prior && History(*store).head() == nudged && endMarkerOf(details()) == 8 * beat - g,
+                  "SC-225: releasing a stale ruler preview keeps the key edit and its single Undo step");
+            for (int i = 0; i < 2 && History(*store).head() != prior; ++i) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        }
         // The brace's end, dragged.
         drag({xAt(12 * beat), top}, {xAt(8 * beat) + 2.f, top}, false);
         check(ed.loopBrace() && std::abs(ed.loopBrace()->getEnd() - static_cast<int>(xAt(8 * beat))) <= 1 && loopLengthOf(details()) == 8 * beat,
@@ -31393,6 +31461,76 @@ void undoHistoryReopenedProject(AppCommands &commands, const std::filesystem::pa
     check(openRowIsCurrent() && tracksMatch(true, false),
           "SC-155: Open Project still recovers both saved renames from the original project");
 }
+void adjacentTempoMarks(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "tempo-marks.adi", true, {}, error);
+    check(document != nullptr, "SC-74: open a project for nearby tempo changes");
+    if (!document) return;
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "tempo-marks");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.setSize(1440, 900);
+    auto &ruler = root.arrangement.ruler;
+    auto &lanes = root.arrangement.geometry;
+    lanes.scale = 32.;
+    lanes.left = 0.;
+    constexpr auto first = 4 * textproj::kPPQ, second = first + textproj::kPPQ / 16;
+    root.frame();
+    lanes.grid.snap = false;
+    const auto askTempo = [&](float atX, float atY) {
+        const auto previous = ruler.onTempoMenu;
+        juce::String choice;
+        ruler.onTempoMenu = [&](const juce::PopupMenu &menu) { choice = menuLine(menu); };
+        ruler.mouseDown(pressAt(ruler, {atX, atY}, juce::ModifierKeys::rightButtonModifier));
+        ruler.onTempoMenu = previous;
+        return choice;
+    };
+    const auto tempoY = static_cast<float>(ruler.getHeight() - 6);
+    check(askTempo(2.f, tempoY) == "Insert Tempo Change", "SC-74: the undrawn initial tempo has no hit area");
+    check(root.setTempoChange(first, "90") && root.setTempoChange(second, "105"), "SC-74: add two changes");
+    root.frame();
+    const auto bpms = [&](double a, double b) {
+        const auto *map = root.reader().tempo();
+        return map->events.size() == 3 && map->bpmAt(first) == a && map->bpmAt(second) == b;
+    };
+    check(bpms(90., 105.) && lanes.x(second) - lanes.x(first) == 2., "SC-74: separate ruler marks two pixels apart");
+    ruler.onTempoMenu = [&](const juce::PopupMenu &menu) {
+        check(menuLine(menu) == "Edit Tempo Change", "SC-74: the ruler offers to edit an existing change");
+        juce::PopupMenu::MenuItemIterator item(menu);
+        if (item.next()) item.getItem().action();
+    };
+    const auto edit = [&](float x, const char *expected, double a, double b) {
+        ruler.mouseDown(pressAt(ruler, {x, static_cast<float>(ruler.getHeight() - 6)}, juce::ModifierKeys::rightButtonModifier));
+        check(ruler.tempoEditor.isVisible() && ruler.tempoEditor.getText() == expected,
+              "SC-74: open the closest visible mark's tempo");
+        ruler.tempoEditor.setText("111", false);
+        ruler.tempoEditor.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        root.frame();
+        check(!ruler.tempoEditor.isVisible() && bpms(a, b), "SC-74: only the targeted tempo changes");
+        check(root.command(AppCommands::Undo), "SC-74: undo the ruler edit");
+        root.frame();
+        check(bpms(90., 105.), "SC-74: one undo restores both tempos");
+    };
+    edit(static_cast<float>(lanes.x(first)), "90.00", 111., 105.);
+    edit(static_cast<float>(lanes.x(second)), "105.00", 90., 111.);
+    edit(129.67f, "105.00", 90., 111.);
+    lanes.scale = 16.;
+    check(askTempo(64.75f, static_cast<float>(ruler.getHeight()) - 12.25f) == "Insert Tempo Change",
+          "SC-74: the fraction above the tempo row belongs to the beat ruler");
+    edit(64.67f, "90.00", 111., 105.);
+    edit(64.75f, "90.00", 111., 105.);
+    lanes.scale = 4.;
+    edit(16.f, "105.00", 90., 111.);
+    lanes.scale = 5.2e6;
+    lanes.left = 4. + .9 / textproj::kPPQ;
+    check(askTempo(0.f, tempoY) == "Edit Tempo Change", "SC-74: the leftmost visible bar remains clickable");
+    check(askTempo(3.f, tempoY) == "Edit Tempo Change", "SC-74: the hit area follows the clamped bar at maximum zoom");
+    lanes.scale = 32.;
+    lanes.left = 4. + 1. / lanes.scale;
+    root.arrangement.changed();
+    check(lanes.x(first) == -1. && lanes.x(second) == 1., "SC-74: the first mark is now outside the ruler");
+    edit(0.f, "105.00", 90., 111.);
+}
 void insertMarkerRevealsPosition(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "insert-marker-view.adi", true, {}, error);
@@ -34475,6 +34613,95 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 root.frame();
                 check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
                       "SC-217: returning to the starting dot cancels the preview without an edit");
+                const auto holdOffset = [&] {
+                    editor.mouseDown(pressAt(editor, start, juce::ModifierKeys::leftButtonModifier));
+                    editor.mouseDrag(dragAt(editor, start, plot.getCentre(), juce::ModifierKeys::leftButtonModifier));
+                };
+                holdOffset();
+                editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                editor.mouseUp(dragAt(editor, start, finish));
+                check(unchanged() && seq() == head, "SC-217: releasing after Escape cannot move the breakpoint");
+                {
+                    const juce::KeyPress escape(juce::KeyPress::escapeKey);
+                    const auto leftButton = juce::ModifierKeys::leftButtonModifier;
+                    check(editor.hasSelectedBreakpoint(), "SC-217: Escape restores the dot and its selection");
+                    check(editor.keyPressed(escape) && !editor.hasSelectedBreakpoint() && !editor.keyPressed(escape),
+                          "SC-217: a second Escape deselects the dot and an idle Escape bubbles");
+                    const auto resetOffset = [&] {
+                        if (seq() != head) root.command(AppCommands::Undo);
+                        root.frame();
+                        editor.sync();
+                        check(unchanged() && seq() == head, "SC-217: return to the original point");
+                    };
+                    const auto edge = plot.getBottomRight().translated(-.25f, -.25f);
+                    editor.mouseDown(pressAt(editor, edge, leftButton));
+                    check(editor.dragCurrent(), "SC-217: a press inside the last fraction of the plot starts a point");
+                    editor.keyPressed(escape);
+                    check(!editor.hasSelectedBreakpoint(), "SC-217: Escape drops a point that was never committed");
+                    editor.mouseDown(pressAt(editor, finish, leftButton));
+                    check(editor.dragCurrent() && editor.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                          "SC-217: Delete cancels a new point under the pointer");
+                    editor.mouseUp(dragAt(editor, finish, finish));
+                    check(unchanged() && seq() == head, "SC-217: deleting a pending point creates no Undo step");
+                    resetOffset();
+                    holdOffset();
+                    panel.setVisible(false);
+                    check(!editor.dragCurrent(), "SC-217: hiding Clip View discards its pending envelope drag");
+                    editor.mouseUp(dragAt(editor, start, finish));
+                    panel.setVisible(true);
+                    check(unchanged() && seq() == head, "SC-217: a hidden release cannot move an offset");
+                    resetOffset();
+                    check(editor.toggleLink(), "SC-217: unlink before keyboard edits");
+                    root.frame();
+                    const auto unlinkedStep = seq();
+                    for (const bool fieldEdit : {true, false}) {
+                        holdOffset();
+                        if (fieldEdit) {
+                            for (auto *child : editor.getChildren())
+                                if (auto *field = dynamic_cast<juce::Label *>(child); field && field->getName() == "Length")
+                                    field->setText("Length 2.000", juce::sendNotificationSync);
+                        } else {
+                            editor.toggleLoop();
+                        }
+                        editor.mouseUp(dragAt(editor, start, finish));
+                        check(seq() != unlinkedStep && unchanged(),
+                              fieldEdit ? "SC-217: a typed length keeps the saved point during a drag"
+                                        : "SC-217: keyboard Loop keeps the saved point during a drag");
+                        if (seq() != unlinkedStep) root.command(AppCommands::Undo);
+                        root.frame();
+                    }
+                    resetOffset();
+                    for (const bool outside : {true, false}) {
+                        holdOffset();
+                        if (outside) editor.mouseDown(pressAt(editor, {1.f, 1.f}, leftButton));
+                        check(editor.toggleLink() && unchanged(),
+                              outside ? "SC-217: a click beside the plot drops the preview before Link"
+                                      : "SC-217: keyboard Link uses the saved point during a drag");
+                        editor.mouseUp(dragAt(editor, start, finish));
+                        resetOffset();
+                    }
+                }
+                for (const bool still : {true, false}) {
+                    const auto bounds = panel.getBounds();
+                    const juce::ModifierKeys held(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+                    editor.mouseDown(pressAt(editor, start, held));
+                    editor.mouseDrag(dragAt(editor, start, finish, held));
+                    panel.setSize(bounds.getWidth() + 100, bounds.getHeight() + 40);
+                    const auto resizedPlot = editor.plotArea().toFloat();
+                    const auto release = still ? finish : resizedPlot.getRelativePoint(.5f, .5f);
+                    editor.mouseUp(dragAt(editor, start, release));
+                    panel.setBounds(bounds);
+                    root.frame();
+                    const auto saved = offsets();
+                    check(resizedPlot != plot && saved.size() == 1 && saved.front().point_id == original.front().point_id &&
+                              saved.front().time == (still ? 3 : 2) * textproj::kPPQ &&
+                              std::abs(saved.front().value - (still ? -4. : 0.)) < .001,
+                          still ? "SC-217: lifting Shift and resizing before a still release keeps the preview"
+                                : "SC-217: a final movement uses the resized envelope plot");
+                    check(seq() != head && root.command(AppCommands::Undo) && unchanged(),
+                          "SC-217: one Undo restores the point after resizing during a drag");
+                    root.frame();
+                }
                 gesture(start, finish);
                 const auto moved = offsets();
                 check(moved.size() == 1 && moved.front().point_id == original.front().point_id &&
@@ -34482,8 +34709,12 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                       "SC-217: dragging the same point to beat four shifts it back four sixteenths");
                 check(root.command(AppCommands::Undo) && unchanged(), "SC-217: undo the offset drag in one step");
                 root.frame();
+                holdOffset();
                 check(root.command(AppCommands::Undo) && offsets().empty() && knot().points.size() == 1,
                       "SC-217: undo offset drawing without removing the Gain envelope");
+                const auto undone = seq();
+                editor.mouseUp(dragAt(editor, start, finish));
+                check(offsets().empty() && seq() == undone, "SC-217: release cannot bring an undone breakpoint back");
                 root.frame();
                 check(editor.choose(clip_mod::Gain), "SC-217: return to Gain");
             };
@@ -34828,6 +35059,44 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
             releaseWarp(2 * textproj::kPPQ, added[1].tick, "SC-202: returning to the source leaves the marker alone");
             releaseWarp(added[1].tick, 2 * textproj::kPPQ, "SC-202: a quick drag moves only the marker's tick");
             releaseWarp(2 * textproj::kPPQ, 3 * textproj::kPPQ, "SC-202: the last movement sets the marker's tick");
+            {
+                const auto from = added[1].tick;
+                sample.mouseDown(eventAt(from));
+                sample.mouseDrag(dragEvent(from, 2 * textproj::kPPQ));
+                check(panel.hasMarkerDrag() && sample.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)),
+                      "SC-202: delete the held Warp marker");
+                check(!panel.hasMarkerDrag(), "SC-202: Delete ends the Warp drag immediately");
+                sample.mouseUp(dragEvent(from, 2 * textproj::kPPQ));
+                root.frame();
+                check(markers() == before && root.command(AppCommands::Undo), "SC-202: releasing cannot move a deleted marker");
+                root.frame();
+                check(markers() == added, "SC-202: one Undo restores the deleted marker");
+            }
+            for (const bool undoWarp : {false, true}) {
+                const auto head = History(document->store()).head();
+                const auto from = added[1].tick;
+                sample.mouseDown(eventAt(from));
+                if (undoWarp)
+                    sample.mouseDrag(dragEvent(from, 2 * textproj::kPPQ));
+                const bool handled = undoWarp ? root.command(AppCommands::Undo)
+                                              : sample.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                const bool kept = History(document->store()).head() == head && markers() == added;
+                if (undoWarp && History(document->store()).head() != head) {
+                    root.command(AppCommands::Redo);
+                    root.frame();
+                }
+                sample.mouseDrag(dragEvent(from, 2 * textproj::kPPQ));
+                sample.mouseUp(dragAt(sample, pointAt(from), pointAt(3 * textproj::kPPQ)));
+                root.frame();
+                const bool wrote = History(document->store()).head() != head;
+                check(handled && kept && !wrote && markers() == added,
+                      undoWarp ? "SC-202: Undo ends the drag without removing the Warp marker or moving it on release"
+                               : "SC-202: Escape before the first movement keeps the Warp marker and anchors on release");
+                if (wrote) {
+                    root.command(AppCommands::Undo);
+                    root.frame();
+                }
+            }
             sample.mouseDown(eventAt(added[1].tick));
             const auto betweenGridLines = 2 * textproj::kPPQ + textproj::kPPQ / 10;
             sample.mouseDrag(dragEvent(added[1].tick, betweenGridLines));
@@ -35644,6 +35913,123 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     };
     releaseMarker(2 * beat, 4 * beat, 2 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 2 * beat; },
                   "SC-192: returning Start to the press leaves the clip and Undo alone");
+    const auto cancelMarker = [&](std::int64_t from, std::int64_t to, int atY, bool undo, const char *message) {
+        const auto head = History(document->store()).head();
+        const auto priorTitle = root.undoTitle(false);
+        const bool couldRedo = root.canUndo(true);
+        const juce::Point<float> press{x(from), static_cast<float>(atY)}, end{x(to), press.y};
+        const auto held = juce::ModifierKeys::leftButtonModifier;
+        edit.mouseDown(pressAt(edit, press, held));
+        edit.mouseDrag(dragAt(edit, press, end, held));
+        if (undo)
+            check(root.undoTitle(false) == "Undo" && !root.canUndo(true),
+                  "SC-192: while dragging, Undo targets the preview and Redo waits");
+        const bool handled = undo ? root.command(AppCommands::Undo)
+                                  : edit.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        const bool keptStep = History(document->store()).head() == head;
+        if (!keptStep && undo)
+            root.command(AppCommands::Redo); // restore the fixture if Undo took the preceding edit
+        edit.mouseDrag(dragAt(edit, press, {(press.x + end.x) / 2.f, press.y}, held));
+        edit.mouseUp(dragAt(edit, press, end));
+        root.frame();
+        const bool wrote = History(document->store()).head() != head;
+        check(handled && keptStep && !wrote && root.undoTitle(false) == priorTitle &&
+                  root.canUndo(true) == couldRedo, message);
+        if (wrote) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+    };
+    cancelMarker(2 * beat, 4 * beat, y - 4, false,
+                 "SC-192: Escape ends a Start drag through another movement and release");
+    cancelMarker(6 * beat, 4 * beat, y - 4, true,
+                 "SC-192: Undo cancels the End preview without undoing the previous edit or losing Redo");
+    {
+        const juce::Point<float> downAt{x(2 * beat), static_cast<float>(y - 4)};
+        const auto pulled = downAt.withX(x(4 * beat));
+        const auto holdStart = [&] {
+            edit.mouseDown(pressAt(edit, downAt, juce::ModifierKeys::leftButtonModifier));
+            edit.mouseDrag(dragAt(edit, downAt, pulled, juce::ModifierKeys::leftButtonModifier));
+            check(panel.hasMarkerDrag(), "SC-192: hold the Start marker");
+        };
+        const auto releaseStart = [&] {
+            edit.mouseUp(dragAt(edit, downAt, pulled));
+            root.frame();
+        };
+        // A plain waveform click leaves no marker selected. Escape should restore that state.
+        const auto waveAt = pulled.withY(static_cast<float>(y + 5));
+        edit.mouseDown(pressAt(edit, waveAt, juce::ModifierKeys::leftButtonModifier));
+        edit.mouseUp(pressAt(edit, waveAt));
+        holdStart();
+        edit.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+        releaseStart();
+        edit.mouseDown(pressAt(edit, waveAt, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier |
+                                                              juce::ModifierKeys::commandModifier)));
+        edit.mouseUp(pressAt(edit, waveAt));
+        root.frame();
+        const bool movedAfterEscape = panel.details()->startMarkerTicks != 2 * beat;
+        check(!movedAfterEscape, "SC-192: cancelling a first marker drag does not arm the Start shortcut");
+        if (movedAfterEscape) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        const auto historyStep = document->ops().nextUndo()->txnId;
+        check(panel.setField(Field::End, 5 * beat), "SC-192: trim End before jumping back in Undo History");
+        root.frame();
+        holdStart();
+        check(root.restoreStep(historyStep), "SC-192: restore the earlier trim during a drag");
+        root.frame();
+        check(!panel.hasMarkerDrag() && root.canUndo(true), "SC-192: the restored history step enables Redo");
+        releaseStart();
+        check(document->ops().nextUndo()->txnId == historyStep && panel.details()->startMarkerTicks == 2 * beat,
+              "SC-192: a late release leaves the restored trim alone");
+        if (document->ops().nextUndo()->txnId != historyStep) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        check(root.transport.redo.isEnabled(), "SC-192: there is a step to redo");
+        holdStart();
+        check(!root.transport.redo.isEnabled(), "SC-192: Redo dims as soon as the press starts");
+        root.refreshHistoryControls();
+        check(root.command(AppCommands::Undo) && root.transport.redo.isEnabled(),
+              "SC-192: Undo cancelling a drag restores the Redo button immediately");
+        releaseStart();
+        holdStart();
+        check(root.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !panel.hasMarkerDrag(),
+              "SC-192: Escape reaching the window cancels the drag");
+        panel.cancelMarkerDrag();
+        releaseStart();
+        for (const auto button : {juce::ModifierKeys::rightButtonModifier, juce::ModifierKeys::middleButtonModifier}) {
+            holdStart();
+            edit.mouseDown(pressAt(edit, pulled, button));
+            check(!panel.hasMarkerDrag(), "SC-192: another button ends the held Start preview");
+            releaseStart();
+            check(document->ops().nextUndo()->txnId == historyStep, "SC-192: a secondary release never commits Start");
+            if (document->ops().nextUndo()->txnId != historyStep) {
+                root.command(AppCommands::Undo);
+                root.frame();
+            }
+        }
+        const auto heldClip = panel.clip();
+        holdStart();
+        check(root.submitEdit("clip.delete", {{"id", heldClip}}, "Delete Clip"), "SC-192: remove the clip being edited");
+        root.frame();
+        check(!panel.details() && !panel.hasMarkerDrag(), "SC-192: removing the open clip ends the drag without mouse-up");
+        root.command(AppCommands::Undo);
+        root.frame();
+        const bool back = document->ops().nextUndo()->txnId == historyStep;
+        check(back, "SC-192: the next Undo restores the deleted clip");
+        if (!back) {
+            root.command(AppCommands::Undo);
+            root.frame();
+        }
+        root.arrangement.selectClip(track, heldClip);
+        root.frame();
+        if (!panel.details()) {
+            commands.detach(root);
+            return;
+        }
+    }
     releaseMarker(2 * beat, 4 * beat, 3 * beat, y - 4, [&](const auto &c) { return c.startMarkerTicks == 3 * beat; },
                   "SC-192: Start lands where the pointer is released");
     releaseMarker(6 * beat, 6 * beat, 5 * beat, y - 4, [&](const auto &c) { return c.endMarkerTicks == 5 * beat; },
@@ -35742,6 +36128,9 @@ void sampleEditorMouse(AppCommands &commands, settings::AppSettings &settings, c
     releaseMarker(3 * beat, 2 * beat, beat, y - 14,
                   [&](const auto &c) { return c.loopStartTicks == beat && c.loopLengthTicks == 3 * beat; },
                   "SC-192: the loop's left edge lands at release and holds the right edge");
+    cancelMarker(4 * beat, 6 * beat, y - 14, false, "SC-192: Escape ends the loop end drag through release");
+    cancelMarker(3 * beat + beat / 2, 5 * beat + beat / 2, y - 14, true,
+                 "SC-192: Undo ends the loop brace drag and leaves the previous change alone");
     releaseMarker(4 * beat, 4 * beat, 5 * beat, y - 14,
                   [&](const auto &c) { return c.loopStartTicks == 3 * beat && c.loopLengthTicks == 2 * beat; },
                   "SC-192: a quick loop end drag keeps the start");
@@ -59489,6 +59878,20 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Info Text)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--clip-window-only") {
+        adjacentTempoMarks(commands, temp.path());
+        clipViewTime(commands, temp.path());
+        clipWarpSwitch(commands, temp.path());
+        envelopeBreakpointStaysChosen(commands, temp.path());
+        sampleEditorMouse(commands, settings, temp.path());
+        std::printf("%d checks, %d failures (clip window)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--tempo-marks-only") {
+        adjacentTempoMarks(commands, temp.path());
+        std::printf("%d checks, %d failures (tempo ruler marks)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--editor-play-only") {
         clipViewPlayFromMarker(commands, temp.path());
         std::printf("%d checks, %d failures (Note Editor playback)\n", checks, failures);
@@ -60061,6 +60464,7 @@ int main(int argc, char **argv) {
         runFixture("arrangement", "returnInGroup", [&] { returnInGroup(commands, temp.path()); });
         runFixture("arrangement", "loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
         runFixture("arrangement", "arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
+        runFixture("arrangement", "adjacentTempoMarks", [&] { adjacentTempoMarks(commands, temp.path()); });
         runFixture("arrangement", "insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
         runFixture("arrangement", "clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
         runFixture("arrangement", "playFromSelection", [&] { playFromSelection(commands, temp.path()); });

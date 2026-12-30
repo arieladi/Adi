@@ -5064,10 +5064,32 @@ void TimelineRuler::paintTempos(juce::Graphics &g) const {
 }
 std::int64_t TimelineRuler::tempoPosition(const juce::MouseEvent &e) const {
     const auto &geometry = view.geometry;
-    if (e.getPosition().y >= getHeight() - kTempoRowHeight)
-        if (const auto *tempo = view.reader().tempo())
-            for (const auto &event : tempo->events)
-                if (std::abs(geometry.x(event.posTicks) - e.position.x) <= 3.) return event.posTicks;
+    if (const auto *tempo = view.reader().tempo();
+        tempo && tempo->events.size() >= 2 && getWidth() > 0 &&
+        e.position.y >= static_cast<float>(getHeight() - kTempoRowHeight)) {
+        // Use the same visible ticks and pixel positions as paintTempos. Hit areas can overlap.
+        const auto from = geometry.tick(0.), to = geometry.tick(getWidth());
+        const int click = static_cast<int>(std::floor(e.position.x));
+        std::optional<std::int64_t> nearest;
+        float best = 4.f;
+        int bestX = -1;
+        for (const auto &event : tempo->events) {
+            if (event.posTicks < from) continue;
+            if (event.posTicks > to) break;
+            const int x = juce::roundToInt(std::clamp(geometry.x(event.posTicks), 0., static_cast<double>(getWidth())));
+            if (x >= getWidth()) break;
+            if (std::abs(x - click) > 3) continue;
+            // A bar owns its whole column. Between bars use the actual pointer, and on
+            // coincident bars take the last painted event, the one with the label.
+            const float distance = x == click ? 0.f : std::abs(static_cast<float>(x) + .5f - e.position.x);
+            if (distance < best || (distance == best && x == bestX)) {
+                nearest = event.posTicks;
+                best = distance;
+                bestX = x;
+            }
+        }
+        if (nearest) return *nearest;
+    }
     const auto at = geometry.tick(e.position.x);
     return std::max<std::int64_t>(0, view.snaps(e.mods) ? geometry.snap(at, false) : at);
 }
