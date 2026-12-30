@@ -90,13 +90,11 @@ function(adi_isolate_tests)
     # four at a time, MSVC Debug (run 51879255994, 26 December); before, it
     # was a local serial run of 11 November, which did not name the three
     # longest. adi_history_retention_fuzz_tests has its own COST below.
-    foreach(_adi_cost IN ITEMS ui_document:394 session_warp_integration:274
-            midi_clips:231 builtin_realtime:209 migrate:200 midi_clock_continuity:173
-            slow_device:135 background_render_budget:124 clip_playback:124
-            clip_edit:122 loudness:116 edit_plan:111 project_files:108
-            warp_playback:108 mixer:105 undo_walk_budget:104
-            streaming_warp_playback:102 recording_commands:88 render_queue:86
-            param_live_replay:86 builtin_devices:82 mix_focus:81)
+    foreach(_adi_cost IN ITEMS background_render_budget:124
+            clip_edit:122 edit_plan:111 project_files:108
+            mixer:105 undo_walk_budget:104
+            recording_commands:88 render_queue:86
+            param_live_replay:86 builtin_devices:82)
         string(REPLACE ":" ";" _adi_cost "${_adi_cost}")
         list(GET _adi_cost 0 _adi_name)
         list(GET _adi_cost 1 _adi_seconds)
@@ -1109,7 +1107,12 @@ add_executable(adi_migrate_tests tests/test_migrate.cpp)
 target_link_libraries(adi_migrate_tests PRIVATE adi_core adi_warnings)
 target_compile_definitions(adi_migrate_tests PRIVATE
     ADI_SCHEMA_HISTORY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/history")
-add_test(NAME adi_migrate_tests COMMAND adi_migrate_tests)
+set(_adi_migrate_parts versions files session warp)
+foreach(_part IN LISTS _adi_migrate_parts)
+    add_test(NAME adi_migrate_tests_${_part}
+        COMMAND adi_migrate_tests --part ${_part} ${_adi_migrate_parts})
+    set_tests_properties(adi_migrate_tests_${_part} PROPERTIES COST 50)
+endforeach()
 
 # Schema 1.24: the clip volume curve, Auto Fades and authored fade shapes in a
 # real project file, new and upgraded from 1.23, through close, reopen, Undo
@@ -1194,7 +1197,12 @@ add_test(NAME adi_scan_self_test_tests COMMAND adi_scan_self_test_tests)
 
 add_executable(adi_scan_cache_tests tests/test_scan_cache.cpp)
 target_link_libraries(adi_scan_cache_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_scan_cache_tests COMMAND adi_scan_cache_tests)
+set(_adi_scan_cache_parts refresh strikes rescan registry abandon)
+foreach(_part IN LISTS _adi_scan_cache_parts)
+    add_test(NAME adi_scan_cache_tests_${_part}
+        COMMAND adi_scan_cache_tests --part ${_part} ${_adi_scan_cache_parts})
+    set_tests_properties(adi_scan_cache_tests_${_part} PROPERTIES COST 25)
+endforeach()
 add_executable(adi_scan_prune_tests tests/test_scan_prune.cpp)
 target_link_libraries(adi_scan_prune_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_scan_prune_tests COMMAND adi_scan_prune_tests)
@@ -1497,7 +1505,12 @@ add_test(NAME adi_auto_fade_renders_tests COMMAND adi_auto_fade_renders_tests)
 # Songs with a slow device (a long delay of its own), through the window's document path.
 add_executable(adi_slow_device_tests tests/test_slow_device.cpp)
 target_link_libraries(adi_slow_device_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_slow_device_tests COMMAND adi_slow_device_tests)
+set(_adi_slow_device_parts 512 129)
+foreach(_part IN LISTS _adi_slow_device_parts)
+    add_test(NAME adi_slow_device_tests_${_part}
+        COMMAND adi_slow_device_tests --part ${_part} ${_adi_slow_device_parts})
+    set_tests_properties(adi_slow_device_tests_${_part} PROPERTIES COST 70)
+endforeach()
 
 add_executable(adi_session_tests tests/test_session.cpp)
 target_link_libraries(adi_session_tests PRIVATE adi_core adi_warnings)
@@ -2249,7 +2262,12 @@ target_link_libraries(adi_session_scene_clock_tests PRIVATE adi_core adi_warning
 add_test(NAME adi_session_scene_clock_tests COMMAND adi_session_scene_clock_tests)
 add_executable(adi_session_warp_integration_tests tests/test_session_warp_integration.cpp)
 target_link_libraries(adi_session_warp_integration_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_session_warp_integration_tests COMMAND adi_session_warp_integration_tests)
+set(_adi_session_warp_integration_parts launch tempo follow legato)
+foreach(_part IN LISTS _adi_session_warp_integration_parts)
+    add_test(NAME adi_session_warp_integration_tests_${_part}
+        COMMAND adi_session_warp_integration_tests --part ${_part} ${_adi_session_warp_integration_parts})
+    set_tests_properties(adi_session_warp_integration_tests_${_part} PROPERTIES COST 77)
+endforeach()
 add_executable(adi_session_r3_worker_tests tests/test_session_r3_worker.cpp)
 target_link_libraries(adi_session_r3_worker_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_session_r3_worker_tests COMMAND adi_session_r3_worker_tests)
@@ -2468,7 +2486,9 @@ add_test(NAME adi_library_tests COMMAND adi_library_tests)
 # RUN_SERIAL: the index worker lowers its own priority, which on Windows is
 # THREAD_MODE_BACKGROUND_BEGIN (CPU, I/O and memory). Beside 16 busy suites it
 # took 137 s instead of 2 s and passed, so a parallel ctest timed it out.
-set_tests_properties(adi_library_tests PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+# Keep a hang guard above the observed background-I/O delay. Hash start and
+# cancellation are signalled by the worker, independent of this outer cap.
+set_tests_properties(adi_library_tests PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 
 # ADR-0226's fixed-rate worker. Only the selected upstream sources build.
 include(cmake/warp_tracker.cmake)
@@ -2554,13 +2574,27 @@ add_test(NAME adi_warp_actions_tests COMMAND adi_warp_actions_tests)
 
 add_executable(adi_warp_playback_tests tests/test_warp_playback.cpp)
 target_link_libraries(adi_warp_playback_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_warp_playback_tests COMMAND adi_warp_playback_tests)
+set(_adi_warp_playback_parts clips modes long edits)
+foreach(_part IN LISTS _adi_warp_playback_parts)
+    add_test(NAME adi_warp_playback_tests_${_part}
+        COMMAND adi_warp_playback_tests --part ${_part} ${_adi_warp_playback_parts})
+    set_tests_properties(adi_warp_playback_tests_${_part} PROPERTIES COST 30)
+endforeach()
 
 add_executable(adi_pitch_rates_tests tests/test_pitch_rates.cpp)
 target_link_libraries(adi_pitch_rates_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_pitch_rates_tests COMMAND adi_pitch_rates_tests)
 
-foreach(suite streaming_warp_playback streaming_warp_rates realtime_warp_r3 realtime_warp_alignment warp_launch)
+add_executable(adi_streaming_warp_playback_tests tests/test_streaming_warp_playback.cpp)
+target_link_libraries(adi_streaming_warp_playback_tests PRIVATE adi_core adi_warnings)
+set(_adi_streaming_warp_playback_parts ramp steady reverse export)
+foreach(_part IN LISTS _adi_streaming_warp_playback_parts)
+    add_test(NAME adi_streaming_warp_playback_tests_${_part}
+        COMMAND adi_streaming_warp_playback_tests --part ${_part} ${_adi_streaming_warp_playback_parts})
+    set_tests_properties(adi_streaming_warp_playback_tests_${_part} PROPERTIES COST 30)
+endforeach()
+
+foreach(suite streaming_warp_rates realtime_warp_r3 realtime_warp_alignment warp_launch)
     add_executable(adi_${suite}_tests tests/test_${suite}.cpp)
     target_link_libraries(adi_${suite}_tests PRIVATE adi_core adi_warnings)
     add_test(NAME adi_${suite}_tests COMMAND adi_${suite}_tests)
@@ -2611,10 +2645,14 @@ add_test(NAME adi_material_commands_tests COMMAND adi_material_commands_tests)
 
 add_executable(adi_clip_playback_tests tests/test_clip_playback.cpp)
 target_link_libraries(adi_clip_playback_tests PRIVATE adi_core adi_warnings Threads::Threads)
-add_test(NAME adi_clip_playback_tests COMMAND adi_clip_playback_tests)
+set(_adi_clip_playback_parts rates split media edits)
+foreach(_part IN LISTS _adi_clip_playback_parts)
+    add_test(NAME adi_clip_playback_tests_${_part}
+        COMMAND adi_clip_playback_tests --part ${_part} ${_adi_clip_playback_parts})
+    set_tests_properties(adi_clip_playback_tests_${_part} PROPERTIES COST 50 TIMEOUT 600)
+endforeach()
 target_compile_definitions(adi_clip_playback_tests PRIVATE
     ADI_DECODE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/decode")
-set_tests_properties(adi_clip_playback_tests PROPERTIES TIMEOUT 600)
 
 # ADR-0207 d2: 64-bit summing at every mix point, Live's Fact Sheet case.
 add_executable(adi_precision_tests tests/test_precision.cpp)
@@ -2744,7 +2782,12 @@ target_compile_definitions(adi_midi_clips_tests PRIVATE
     ADI_CUSTOM_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-custom-controller-layouts-1.51.sql"
     ADI_CONTROLLER_LAYOUT_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/docs/format/pending/track-controller-layouts-1.37.sql")
 target_link_libraries(adi_midi_clips_tests PRIVATE adi_core adi_warnings Threads::Threads)
-add_test(NAME adi_midi_clips_tests COMMAND adi_midi_clips_tests)
+set(_adi_midi_clips_parts notes inputs engine session)
+foreach(_part IN LISTS _adi_midi_clips_parts)
+    add_test(NAME adi_midi_clips_tests_${_part}
+        COMMAND adi_midi_clips_tests --part ${_part} ${_adi_midi_clips_parts})
+    set_tests_properties(adi_midi_clips_tests_${_part} PROPERTIES COST 65)
+endforeach()
 
 # ADR-0159: the curve formulas of SPEC §6.3.2, one evaluator for every reader.
 target_sources(adi_core PRIVATE src/adi/engine/curves.cpp)
@@ -2760,7 +2803,16 @@ endif()
 add_test(NAME adi_link_session_tests COMMAND adi_link_session_tests)
 
 target_sources(adi_core PRIVATE src/adi/engine/link_playback.cpp)
-foreach(suite render_slices midi_clock_continuity clip_candidate_ready link_playback strip_lane_bindings)
+add_executable(adi_midi_clock_continuity_tests tests/test_midi_clock_continuity.cpp)
+target_link_libraries(adi_midi_clock_continuity_tests PRIVATE adi_core adi_warnings Threads::Threads)
+set(_adi_midi_clock_continuity_parts f32 f64)
+foreach(_part IN LISTS _adi_midi_clock_continuity_parts)
+    add_test(NAME adi_midi_clock_continuity_tests_${_part}
+        COMMAND adi_midi_clock_continuity_tests --part ${_part} ${_adi_midi_clock_continuity_parts})
+    set_tests_properties(adi_midi_clock_continuity_tests_${_part} PROPERTIES COST 88)
+endforeach()
+
+foreach(suite render_slices clip_candidate_ready link_playback strip_lane_bindings)
     add_executable(adi_${suite}_tests tests/test_${suite}.cpp)
     target_link_libraries(adi_${suite}_tests PRIVATE adi_core adi_warnings Threads::Threads)
     add_test(NAME adi_${suite}_tests COMMAND adi_${suite}_tests)
@@ -3009,12 +3061,19 @@ add_executable(adi_history_stored_tests tests/test_history_stored.cpp)
 target_link_libraries(adi_history_stored_tests PRIVATE adi_core adi_warnings adi_miniz Threads::Threads)
 add_test(NAME adi_history_stored_tests COMMAND adi_history_stored_tests)
 
+add_executable(adi_group_selection_tests tests/test_group_selection.cpp)
+target_link_libraries(adi_group_selection_tests PRIVATE adi_warnings)
+target_compile_features(adi_group_selection_tests PRIVATE cxx_std_20)
+add_test(NAME adi_group_selection_tests COMMAND adi_group_selection_tests)
+
 add_executable(adi_history_retention_fuzz_tests tests/test_history_retention_fuzz.cpp)
 target_link_libraries(adi_history_retention_fuzz_tests PRIVATE adi_core adi_warnings Threads::Threads)
-add_test(NAME adi_history_retention_fuzz_tests COMMAND adi_history_retention_fuzz_tests)
-# Scheduling estimate for the long corpus; COST changes order, never its deadline.
-# 543 s on the hosted Windows runner (26 December), the longest suite: it starts first.
-set_tests_properties(adi_history_retention_fuzz_tests PROPERTIES COST 543 TIMEOUT 1500)
+set(_adi_history_retention_fuzz_parts long seed1 seed2 seed3)
+foreach(_part IN LISTS _adi_history_retention_fuzz_parts)
+    add_test(NAME adi_history_retention_fuzz_tests_${_part}
+        COMMAND adi_history_retention_fuzz_tests --part ${_part} ${_adi_history_retention_fuzz_parts})
+    set_tests_properties(adi_history_retention_fuzz_tests_${_part} PROPERTIES COST 543 TIMEOUT 1500)
+endforeach()
 
 add_executable(adi_midi_controllers_tests tests/test_midi_controllers.cpp)
 target_link_libraries(adi_midi_controllers_tests PRIVATE adi_core adi_warnings)

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "test_groups.hpp"
+#include "wait_for_event.hpp"
 #include "../src/juce/app_audio_page.hpp"
 #include "../src/juce/app_midi_ports.hpp"
 #include "../src/juce/builtin_host.hpp"
@@ -11133,9 +11135,9 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
         return;
     }
     auto &waveforms = document->waveforms();
-    for (int retry = 0; retry < 500 && !waveforms.peaks(*clip->audio); ++retry)
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    check(waveforms.peaks(*clip->audio) != nullptr, "the audio fixture's peaks are ready");
+    check(test::waitForEvent("decoded peaks for the audio fixture", [&] {
+              return waveforms.peaks(*clip->audio) != nullptr;
+          }), "the audio fixture's peaks are ready");
     auto &canvas = arrangement.canvas;
     const auto paint = [&] {
         juce::Image image(juce::Image::RGB, canvas.getWidth(), canvas.getHeight(), true, juce::SoftwareImageType{});
@@ -32537,16 +32539,14 @@ void showcase(AppCommands &commands, const std::filesystem::path &dir) {
     check(root.dropAudio((samples / "Pad.wav").string(), 5, 0, "Pad"), "the pad dropped");
     root.frame();
     // The waveforms come from the document's worker: wait for every audio clip's peaks.
-    for (int tries = 0; tries < 200; ++tries) {
-        bool all = true;
-        for (const auto &t : root.reader().tracks())
-            for (const auto &c : t->clips)
-                if (c->audio && document->waveforms().peaks(*c->audio) == nullptr)
-                    all = false;
-        if (all)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    if (!test::waitForEvent("peaks for every audio clip in the showcase", [&] {
+            for (const auto &t : root.reader().tracks())
+                for (const auto &c : t->clips)
+                    if (c->audio && document->waveforms().peaks(*c->audio) == nullptr)
+                        return false;
+            return true;
+        }))
+        check(false, "all showcase waveforms are ready before painting");
     // The Melody track chosen, its two devices in the Device View, the arrangement fitted to the song.
     auto publication = std::make_shared<ParameterPublication>();
     struct Knob {
@@ -45321,16 +45321,17 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
     check(document->recording() && states().at(4).armed && states().at(5).armed &&
               armHistory && currentHistory && armHistory->txnId == currentHistory->txnId,
           "SC-258: the take keeps recording and its track arm and history remain intact");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!document->session().recording().preview() && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool livePeaksReady = test::waitForEvent("SC-20 first nonempty live recording peaks", [&] {
+        const auto published = document->session().recording().preview();
+        return published && published->peaks.frames > 0;
+    });
     frame();
     {
         const auto &live = root.arrangement.liveTake();
         check(live && live->tracks == std::vector<std::int64_t>{4, 5} &&
                   live->start == root.arrangement.geometry.selection.insert,
               "Record from stopped: the take begins at the insert marker on both armed audio tracks");
-        check(live && live->preview && live->preview->peaks.frames > 0,
+        check(livePeaksReady && live && live->preview && live->preview->peaks.frames > 0,
               "SC-20: the Arrangement reads live peaks from the writer during recording");
         if (live && live->preview && root.arrangement.geometry.inView(4)) {
             const auto preview = live->preview;
@@ -45421,14 +45422,15 @@ void armAndRecord(AppCommands &commands, const std::filesystem::path &dir) {
           "SC-20: the waveform stays visible while the writer finishes");
     check(!document->recording() && !record.getToggleState() && document->mailbox().desiredPlaying(),
           "stops the recording; the transport plays on, as Live's [P:recording#21]");
-    for (int i = 0; i < 5000 && document->landingTake(); ++i) {
-        block();
-        document->tick(++now);
-        if (document->landingTake())
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    const bool takeSettled = test::waitForEvent("SC-20 audio and MIDI take publication", [&] {
+        if (document->landingTake()) {
+            block();
+            document->tick(++now);
+        }
+        return !document->landingTake();
+    });
     auto landed = document->takeLanded();
-    check(landed && landed->ok && landed->clips.size() == 3,
+    check(takeSettled && landed && landed->ok && landed->clips.size() == 3,
           "both audio takes and the MIDI take land together [P:recording#19]");
     frame();
     check(!root.arrangement.liveTake(), "SC-20: the recorded clip replaces the live preview after landing");
@@ -59345,6 +59347,303 @@ int main(int argc, char **argv) {
         std::printf("%d checks, %d failures (Mix View fake-peer components)\n", checks, failures);
         return failures ? 1 : 0;
     }
+    test::Groups testGroups(argc, argv, checks);
+    // Keep the two live roots and their command bindings in scope for the
+    // original unfiltered run. Other parts start with their own clean settings.
+    const auto runFixtures = [&] {
+        const auto runFixture = [&](const char *part, const char *name, const auto &fixture) {
+            if (testGroups.begin(part, name))
+                trace(name, fixture);
+        };
+        runFixture("transport", "releaseBackgroundAudio", [&] { releaseBackgroundAudio(temp.path()); });
+        runFixture("transport", "linuxBackendChooser", [&] { linuxBackendChooser(temp.path()); });
+        runFixture("transport", "firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
+        runFixture("transport", "playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
+        runFixture("transport", "arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
+        runFixture("transport", "keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
+        runFixture("transport", "sharedValueSlider", [&] { sharedValueSlider(temp.path()); });
+        runFixture("transport", "classicScopeValueControl", [&] { classicScopeValueControl(commands); });
+        runFixture("transport", "arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
+        runFixture("transport", "arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
+        runFixture("transport", "heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
+        runFixture("transport", "deviceOutputGrantPublication", deviceOutputGrantPublication);
+        runFixture("transport", "missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
+        runFixture("transport", "liveParity", [&] { liveParity(commands, temp.path(), write); });
+        runFixture("transport", "controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
+        runFixture("transport", "lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
+        runFixture("transport", "controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
+        runFixture("transport", "selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
+        runFixture("transport", "anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
+        runFixture("transport", "newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
+        runFixture("transport", "tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
+        runFixture("transport", "groupTracks", [&] { groupTracks(commands, temp.path()); });
+        runFixture("transport", "groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
+        runFixture("transport", "arrangementTakeLanes", [&] { arrangementTakeLanes(commands, temp.path()); });
+        runFixture("transport", "arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
+        runFixture("transport", "trackRenderMenu", [&] { trackRenderMenu(commands, temp.path()); });
+        runFixture("transport", "arrangementKeyboardNavigation", [&] { arrangementKeyboardNavigation(commands, temp.path()); });
+        runFixture("transport", "footRows", [&] { footRows(commands, temp.path()); });
+        runFixture("transport", "newProject", [&] { newProject(commands, temp.path()); });
+        runFixture("transport", "emptyArrangementAddsTrack", [&] { emptyArrangementAddsTrack(temp.path()); });
+        runFixture("transport", "browserStartupLabel", [&] { browserStartupLabel(commands, temp.path()); });
+        runFixture("transport", "projectFilesList", [&] { projectFilesList(commands, temp.path()); });
+        runFixture("transport", "trackColoursStay", [&] { trackColoursStay(commands, temp.path()); });
+        runFixture("transport", "trackPalette", [&] { trackPalette(commands, temp.path()); });
+        runFixture("transport", "defaultTracksRenumber", [&] { defaultTracksRenumber(commands, temp.path()); });
+        runFixture("transport", "stripParamUndo", [&] { stripParamUndo(commands, temp.path()); });
+        runFixture("record", "deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
+        runFixture("record", "pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
+        runFixture("record", "pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
+        runFixture("record", "hostedEditorKeepsDeviceAwake", [&] { hostedEditorKeepsDeviceAwake(commands, temp.path()); });
+        runFixture("record", "builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
+        runFixture("record", "chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
+        runFixture("record", "hostedPanelXY", [&] { hostedPanelXY(commands, temp.path()); });
+        runFixture("record", "pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
+        runFixture("record", "automationArm", [&] { automationArm(commands, temp.path()); });
+        runFixture("record", "automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
+        runFixture("record", "deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
+        runFixture("record", "armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
+        runFixture("record", "mixedRoutingChoices", [&] { mixedRoutingChoices(commands, temp.path()); });
+        runFixture("record", "routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
+        runFixture("record", "selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
+        runFixture("record", "midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });
+        runFixture("record", "midiOutputReleaseDebt", [&] { midiOutputReleaseDebt(); });
+        runFixture("record", "midiOutputMpeZoneDebt", [&] { midiOutputMpeZoneDebt(); });
+        runFixture("record", "externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
+        runFixture("record", "selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
+        runFixture("record", "mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
+        runFixture("record", "armAndRecord", [&] { armAndRecord(commands, temp.path()); });
+        runFixture("record", "takeKeepsBraceThroughTimeEdits", [&] { takeKeepsBraceThroughTimeEdits(commands, settings, temp.path()); });
+        runFixture("record", "recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });
+        runFixture("record", "captureMidiButton", [&] { captureMidiButton(commands, temp.path()); });
+        runFixture("record", "midiTakePreview", [&] { midiTakePreview(commands, temp.path()); });
+        runFixture("record", "computerMidiKeyboard", [&] { computerMidiKeyboard(commands, temp.path()); });
+        runFixture("record", "exportPage", [&] { exportPage(commands, temp.path()); });
+        runFixture("record", "exportAdvanced", [&] { exportAdvanced(temp.path()); });
+        runFixture("record", "exportPreferences", [&] { exportPreferences(temp.path()); });
+        runFixture("automation", "midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
+        runFixture("automation", "mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
+        runFixture("automation", "mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
+        runFixture("automation", "mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
+        runFixture("automation", "readerNavigation", [&] { readerNavigation(commands, temp.path()); });
+        runFixture("automation", "arrangementTabOrder", [&] { arrangementTabOrder(commands, temp.path()); });
+        runFixture("automation", "mixerHeldPeaks", [&] { mixerHeldPeaks(commands, temp.path()); });
+        runFixture("automation", "mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
+        runFixture("automation", "mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
+        runFixture("automation", "firstSendDragHeard", [&] { firstSendDragHeard(commands, temp.path()); });
+        runFixture("automation", "automationMode", [&] { automationMode(commands, temp.path()); });
+        runFixture("automation", "automationFollowsControl", [&] { automationFollowsControl(commands, temp.path()); });
+        runFixture("automation", "automationChooserPersistence", [&] { automationChooserPersistence(commands, temp.path()); });
+        runFixture("automation", "songTempoEnvelope", [&] { songTempoEnvelope(commands, temp.path()); });
+        runFixture("automation", "automationChooserControls", [&] { automationChooserControls(commands, temp.path()); });
+        runFixture("automation", "steppedDeviceAutomation", [&] { steppedDeviceAutomation(commands, temp.path()); });
+        runFixture("automation", "nativeActivatorReset", [&] { nativeActivatorReset(commands, temp.path()); });
+        runFixture("automation", "automationDeviceActivator", [&] { automationDeviceActivator(commands, temp.path()); });
+        runFixture("automation", "automationAdditionalLanes", [&] { automationAdditionalLanes(commands, temp.path()); });
+        runFixture("automation", "groupAutomation", [&] { groupAutomation(commands, temp.path()); });
+        runFixture("automation", "automationBreakpointModifiers", [&] { automationBreakpointModifiers(commands, temp.path()); });
+        runFixture("automation", "automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
+        runFixture("automation", "automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
+        runFixture("automation", "automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
+        runFixture("automation", "automationInactiveDraft", [&] { automationInactiveDraft(commands, temp.path()); });
+        runFixture("automation", "automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
+        runFixture("automation", "automationShiftStretch", [&] { automationShiftStretch(commands, temp.path()); });
+        runFixture("automation", "automationFreehandCurve", [&] { automationFreehandCurve(commands, temp.path()); });
+        runFixture("automation", "automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
+        runFixture("automation", "automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
+        runFixture("automation", "automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
+        runFixture("automation", "simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });
+        runFixture("automation", "automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });
+        runFixture("automation", "automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
+        runFixture("automation", "reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
+        runFixture("automation", "overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
+        runFixture("automation", "controlBarScale", [&] { controlBarScale(temp.path()); });
+        runFixture("automation", "timeRulerMenu", [&] { timeRulerMenu(temp.path()); });
+        runFixture("automation", "lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
+        runFixture("automation", "sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
+        runFixture("automation", "sendKnobs", [&] { sendKnobs(commands, temp.path()); });
+        runFixture("automation", "mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
+        runFixture("browser", "audioDrop", [&] { audioDrop(commands, temp.path()); });
+        runFixture("browser", "deviceDropInstructions", [&] { deviceDropInstructions(commands, temp.path()); });
+        runFixture("browser", "midiFileDrop", [&] { midiFileDrop(commands, temp.path()); });
+        runFixture("browser", "mixedFileDrop", [&] { mixedFileDrop(commands, temp.path()); });
+        runFixture("browser", "importPrompt", [&] { importPrompt(commands, settings, temp.path()); });
+        runFixture("browser", "plainDropReadsOffTheWindow", [&] { plainDropReadsOffTheWindow(commands, settings, temp.path()); });
+        runFixture("browser", "browserDefaultPresetStatus", [&] { browserDefaultPresetStatus(commands, temp.path()); });
+        runFixture("browser", "browserDevices", [&] { browserDevices(commands, temp.path()); });
+        runFixture("browser", "browserRoster", [&] { browserRoster(commands, temp.path()); });
+        runFixture("browser", "browserStarterDrums", [&] { browserStarterDrums(commands, temp.path()); });
+        runFixture("browser", "browserFavorites", [&] { browserFavorites(temp.path()); });
+        runFixture("browser", "browserSearchAll", [&] { browserSearchAll(commands, temp.path()); });
+        runFixture("browser", "browserContextMenus", [&] { browserContextMenus(commands, temp.path()); });
+        runFixture("browser", "browserClearSearch", [&] { browserClearSearch(commands, temp.path()); });
+        runFixture("browser", "browserEmptySearch", [&] { browserEmptySearch(commands, temp.path()); });
+        runFixture("browser", "browserHistory", [&] { browserHistory(commands, temp.path()); });
+        runFixture("browser", "browserCurrentProject", [&] { browserCurrentProject(commands, temp.path()); });
+        runFixture("browser", "browserPlaces", [&] { browserPlaces(commands, temp.path()); });
+        runFixture("browser", "browserLibraryRescan", [&] { browserLibraryRescan(commands, temp.path()); });
+        runFixture("browser", "browserSampleFolders", [&] { browserSampleFolders(commands, temp.path()); });
+        runFixture("browser", "browserPlaceScan", [&] { browserPlaceScan(commands, temp.path()); });
+        runFixture("browser", "browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
+        runFixture("browser", "browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
+        runFixture("browser", "browserColumns", [&] { browserColumns(temp.path()); });
+        runFixture("browser", "midiMapMode", [&] { midiMapMode(commands, temp.path()); });
+        runFixture("browser", "browserTunings", [&] { browserTunings(commands, temp.path()); });
+        runFixture("browser", "browserProjectAndMidiFiles", [&] { browserProjectAndMidiFiles(commands, temp.path()); });
+        runFixture("browser", "browserPreview", [&] { browserPreview(temp.path()); });
+        runFixture("browser", "browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
+        runFixture("browser", "bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
+        runFixture("browser", "drumBrowser", [&] { drumBrowser(commands, temp.path()); });
+        runFixture("browser", "drumEditor", [&] { drumEditor(commands, temp.path()); });
+        runFixture("browser", "rackMixer", [&] { rackMixer(commands, temp.path(), true); });
+        runFixture("browser", "plainRackDrag", [&] { rackMixer(commands, temp.path(), false); });
+        runFixture("browser", "rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
+        runFixture("browser", "rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
+        runFixture("browser", "rackAutoSelectPlainSong", [&] { rackAutoSelectPlainSong(commands, temp.path()); });
+        runFixture("browser", "rackAutoSelectCopiedBeforeEdit", [&] { rackAutoSelectCopiedBeforeEdit(commands, temp.path()); });
+        runFixture("browser", "foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
+        runFixture("browser", "deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
+        runFixture("browser", "browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
+        runFixture("browser", "browserClipDrop", [&] { browserClipDrop(temp.path()); });
+        runFixture("browser", "browserTagLabels", [&] { browserTagLabels(temp.path()); });
+        runFixture("browser", "browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
+        runFixture("browser", "browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
+        runFixture("browser", "browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
+        runFixture("edits", "splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
+        runFixture("edits", "selectAllVisibleTracks", [&] { selectAllVisibleTracks(commands, temp.path()); });
+        runFixture("edits", "deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
+        runFixture("edits", "browserDeleteKeepsSong", [&] { browserDeleteKeepsSong(commands, temp.path()); });
+        runFixture("edits", "clipViewDeleteKeepsClip", [&] { clipViewDeleteKeepsClip(commands, temp.path()); });
+        runFixture("edits", "envelopeBreakpointStaysChosen", [&] { envelopeBreakpointStaysChosen(commands, temp.path()); });
+        runFixture("edits", "arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
+        runFixture("edits", "trimClipStart", [&] { trimClipStart(commands, temp.path()); });
+        runFixture("edits", "pasteAudioTwice", [&] { pasteAudioTwice(commands, temp.path()); });
+        runFixture("edits", "clipClipboard", [&] { clipClipboard(commands, temp.path()); });
+        runFixture("edits", "clipboardFirstSave", [&] { clipboardFirstSave(temp.path()); });
+        runFixture("edits", "trackClipboard", [&] { trackClipboard(commands, temp.path()); });
+        runFixture("edits", "consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
+        runFixture("edits", "timeCommands", [&] { timeCommands(commands, temp.path()); });
+        runFixture("edits", "colorCabTile", [&] { colorCabTile(commands, temp.path()); });
+        runFixture("edits", "echoReadouts", [&] { echoReadouts(commands, temp.path()); });
+        runFixture("edits", "shifterCardControls", [&] { shifterCardControls(commands, temp.path()); });
+        runFixture("edits", "multibandCardControls", [&] { multibandCardControls(commands, temp.path()); });
+        runFixture("edits", "reduxCardControls", [&] { reduxCardControls(commands, temp.path()); });
+        runFixture("edits", "phaserFlangerCard", [&] { phaserFlangerCard(commands, temp.path()); });
+        runFixture("edits", "oneShotTile", [&] { oneShotTile(commands, temp.path()); });
+        runFixture("edits", "rangeSelection", [&] { rangeSelection(commands, temp.path()); });
+        runFixture("edits", "playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });
+        runFixture("edits", "dragTimeSelection", [&] { dragTimeSelection(commands, settings, temp.path()); });
+        runFixture("edits", "selectionDurationAcrossTempo", [&] { selectionDurationAcrossTempo(commands, temp.path()); });
+        runFixture("edits", "clipToTrack", [&] { clipToTrack(commands, temp.path()); });
+        runFixture("edits", "clipToNewTrack", [&] { clipToNewTrack(commands, temp.path()); });
+        runFixture("edits", "movedAudioSelection", [&] { movedAudioSelection(commands, temp.path()); });
+        runFixture("edits", "statusSaysThroughViewSave", [&] { statusSaysThroughViewSave(commands, temp.path()); });
+        runFixture("edits", "clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
+        runFixture("editor", "clipView", [&] { clipView(commands, temp.path(), write); });
+        runFixture("editor", "detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
+        runFixture("editor", "browserShowControl", [&] { browserShowControl(commands, temp.path()); });
+        runFixture("editor", "mixViewDetailSelectors", [&] { mixViewDetailSelectors(commands, temp.path()); });
+        runFixture("editor", "deviceSelectorList", [&] { deviceSelectorList(commands, temp.path()); });
+        runFixture("editor", "deviceCompareCommands", [&] { deviceCompareCommands(commands, temp.path()); });
+        runFixture("editor", "mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
+        runFixture("editor", "showHideControls", [&] { showHideControls(commands, temp.path()); });
+        runFixture("editor", "adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });
+        runFixture("editor", "clipViewNotes", [&] { clipViewNotes(commands, temp.path()); });
+        runFixture("editor", "clipViewNotePreview", [&] { clipViewNotePreview(commands, temp.path()); });
+        runFixture("editor", "clipViewPlayFromMarker", [&] { clipViewPlayFromMarker(commands, temp.path()); });
+        runFixture("editor", "clipViewNoteGrid", [&] { clipViewNoteGrid(commands, temp.path()); });
+        runFixture("editor", "clipViewLoopPlayhead", [&] { clipViewLoopPlayhead(commands, temp.path()); });
+        runFixture("editor", "clipViewNoteCursors", [&] { clipViewNoteCursors(commands, temp.path()); });
+        runFixture("editor", "clipViewScrubArea", [&] { clipViewScrubArea(commands, temp.path()); });
+        runFixture("editor", "editorPinchZoom", [&] { editorPinchZoom(commands, temp.path()); });
+        runFixture("editor", "noteEditorEdgeScroll", [&] { noteEditorEdgeScroll(commands, temp.path()); });
+        runFixture("editor", "arrangementScrubEdgeScroll", [&] { arrangementScrubEdgeScroll(commands, temp.path()); });
+        runFixture("editor", "cropMidiEnvelopes", [&] { cropMidiEnvelopes(commands, temp.path()); });
+        runFixture("editor", "clipControllerEnvelope", [&] { clipControllerEnvelope(commands, temp.path()); });
+        runFixture("editor", "clipViewFields", [&] { clipViewFields(commands, temp.path()); });
+        runFixture("editor", "clipViewTools", [&] { clipViewTools(commands, temp.path()); });
+        runFixture("editor", "clipViewMore", [&] { clipViewMore(commands, temp.path()); });
+        runFixture("editor", "noteEditorThemeRows", [&] { noteEditorThemeRows(commands, temp.path()); });
+        runFixture("editor", "clipViewTime", [&] { clipViewTime(commands, temp.path()); });
+        runFixture("editor", "noteVariations", [&] { clipViewTime(commands, temp.path(), true); });
+        runFixture("editor", "cropArrangementAudio", [&] { cropArrangementAudio(commands, temp.path()); });
+        runFixture("editor", "clipViewClipTime", [&] { clipViewClipTime(commands, temp.path()); });
+        runFixture("editor", "clipViewMulti", [&] { clipViewMulti(commands, temp.path()); });
+        runFixture("settings", "independentAnalysers", [&] { independentAnalysers(commands, temp.path()); });
+        runFixture("settings", "mixViewShell", [&] { mixViewShell(commands, temp.path()); });
+        runFixture("settings", "mixSeekChecks", [&] { adi::uitest::mixSeekChecks(commands, temp.path(), check); });
+        runFixture("settings", "recordingOptions", [&] { recordingOptions(commands, settings, temp.path()); });
+        runFixture("settings", "agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
+        runFixture("settings", "settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
+        runFixture("settings", "combinedAudioInputName", [&] { combinedAudioInputName(temp.path()); });
+        runFixture("settings", "settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
+        runFixture("settings", "undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
+        runFixture("settings", "undoHistoryKeptRedo", undoHistoryKeptRedo);
+        runFixture("settings", "undoHistoryBudgetChoices", undoHistoryBudgetChoices);
+        runFixture("settings", "restoreReopenedProject", [&] { restoreReopenedProject(commands, temp.path()); });
+        runFixture("settings", "snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
+        runFixture("settings", "undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
+        runFixture("settings", "panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
+        runFixture("settings", "panelFocusMarkKeyboardOnly", [&] { panelFocusMarkKeyboardOnly(commands, temp.path()); });
+        runFixture("settings", "foldedBuiltinCardLook", [&] { foldedBuiltinCardLook(commands, temp.path()); });
+        runFixture("arrangement", "arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
+        runFixture("arrangement", "clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
+        runFixture("arrangement", "clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });
+        runFixture("arrangement", "clipVolumeCurveShaping", [&] { clipVolumeCurveShaping(commands, temp.path()); });
+        runFixture("arrangement", "clipVolumeCurveManyClips", [&] { clipVolumeCurveManyClips(commands, temp.path()); });
+        runFixture("arrangement", "fadeEditorCrossfades", [&] { fadeEditorCrossfades(commands, temp.path()); });
+        runFixture("arrangement", "arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
+        runFixture("arrangement", "grooveFileImport", [&] { grooveFileImport(commands, temp.path()); });
+        runFixture("arrangement", "clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });
+        runFixture("arrangement", "clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });
+        runFixture("arrangement", "sampleEditorMouse", [&] { sampleEditorMouse(commands, settings, temp.path()); });
+        runFixture("arrangement", "reverseAudioSelection", [&] { reverseAudioSelection(commands, temp.path()); });
+        runFixture("arrangement", "clipFades", [&] { clipFades(commands, settings, temp.path()); });
+        runFixture("arrangement", "relinkMissingSample", [&] { relinkMissingSample(commands, temp.path()); });
+        runFixture("arrangement", "showcase", [&] { showcase(commands, temp.path()); });
+        runFixture("arrangement", "returnInGroup", [&] { returnInGroup(commands, temp.path()); });
+        runFixture("arrangement", "loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
+        runFixture("arrangement", "arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
+        runFixture("arrangement", "insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
+        runFixture("arrangement", "clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
+        runFixture("arrangement", "playFromSelection", [&] { playFromSelection(commands, temp.path()); });
+        runFixture("arrangement", "groupOverviewScales", [&] { groupOverviewScales(commands, temp.path()); });
+        runFixture("arrangement", "autoZoomTracks", [&] { autoZoomTracks(commands, temp.path()); });
+        runFixture("arrangement", "objectInfoText", [&] { objectInfoText(commands, temp.path()); });
+        runFixture("arrangement", "locators", [&] { locators(commands, temp.path()); });
+        runFixture("arrangement", "windowPlaces", [&] { windowPlaces(temp.path()); });
+        runFixture("arrangement", "redoShortcut", [&] { redoShortcut(temp.path()); });
+        runFixture("arrangement", "undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
+        runFixture("arrangement", "keymapGolden", [&] { keymapGolden(commands, settings, temp.path(), write); });
+        runFixture("arrangement", "userShortcuts", [&] { userShortcuts(commands, settings); });
+        runFixture("arrangement", "launchIsolation", [&] { launchIsolation(commands); });
+        runFixture("arrangement", "diagnosticLogFollowsPrivacy", [&] { diagnosticLogFollowsPrivacy(temp.path()); });
+        runFixture("arrangement", "untitledProjects", [&] { untitledProjects(temp.path()); });
+        runFixture("arrangement", "discardUneditedUntitled", [&] { discardUneditedUntitled(temp.path()); });
+        runFixture("arrangement", "unicodeProjectRetention", [&] { unicodeProjectRetention(temp.path()); });
+        runFixture("arrangement", "windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
+        runFixture("arrangement", "popupLifetimeOnClose", [&] { popupLifetimeOnClose(commands, temp.path()); });
+        runFixture("arrangement", "paintHygiene", [&] { paintHygiene(commands, temp.path()); });
+        if (!testGroups.complete()) return 2;
+#if JUCE_WINDOWS
+        // This suite runs no message loop. Dismissed menus and callouts still own native peers
+        // through their modal callbacks. Release them before JUCE tears down the VBlank dispatcher,
+        // or the last peer's destructor recreates it and retains the DirectX adapters.
+        check(juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0, "no active modal at shell shutdown");
+        juce::ModalComponentManager::deleteInstance();
+        check(juce::ComponentPeer::getNumPeers() == 0, "no native peer survives the window fixtures");
+#endif
+#if JUCE_LOG_ASSERTIONS
+        check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
+        if (assertions.queueFull() > 0)
+            std::fprintf(stderr, "[shell] %d JUCE assertions came from the machine (no message loop, display or MIDI), counted apart\n",
+                         assertions.queueFull());
+#endif
+        std::printf("%d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    };
+    if (!testGroups.begin("roots", "integrated-windows"))
+        return runFixtures();
     ViewStateStore persistence(*store);
     SessionState session(*store);
     AdiRootComponent a(view, submitter, mailbox, commands, persistence, session, "main"),
@@ -63806,289 +64105,5 @@ int main(int argc, char **argv) {
                 juce::PNGImageFormat{}.writeImageToStream(linkImage, *stream);
         }
     }
-    trace("releaseBackgroundAudio", [&] { releaseBackgroundAudio(temp.path()); });
-    trace("linuxBackendChooser", [&] { linuxBackendChooser(temp.path()); });
-    trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
-    trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
-    trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
-    trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
-    trace("sharedValueSlider", [&] { sharedValueSlider(temp.path()); });
-    trace("classicScopeValueControl", [&] { classicScopeValueControl(commands); });
-    trace("arrangementRulerNavigation", [&] { arrangementRulerNavigation(temp.path()); });
-    trace("arrangementScrollZoomPersistBudget", [&] { arrangementScrollZoomPersistBudget(temp.path()); });
-    trace("heldOutputKeepsInput", [&] { heldOutputKeepsInput(temp.path()); });
-    trace("deviceOutputGrantPublication", deviceOutputGrantPublication);
-    trace("missingCueOutputStatus", [&] { missingCueOutputStatus(commands, temp.path()); });
-    trace("liveParity", [&] { liveParity(commands, temp.path(), write); });
-    trace("controlBarAdjustments", [&] { controlBarAdjustments(commands, temp.path()); });
-    trace("lateBlockInfo", [&] { lateBlockInfo(temp.path()); });
-    trace("controlBarFeedback", [&] { controlBarFeedback(temp.path()); });
-    trace("selectedTrackScrollsIntoView", [&] { selectedTrackScrollsIntoView(commands, temp.path()); });
-    trace("anchoredTrackResize", [&] { anchoredTrackResize(commands, temp.path()); });
-    trace("newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
-    trace("tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
-    trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
-    trace("groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
-    trace("arrangementTakeLanes", [&] { arrangementTakeLanes(commands, temp.path()); });
-    trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });
-    trace("trackRenderMenu", [&] { trackRenderMenu(commands, temp.path()); });
-    trace("arrangementKeyboardNavigation", [&] { arrangementKeyboardNavigation(commands, temp.path()); });
-    trace("footRows", [&] { footRows(commands, temp.path()); });
-    trace("newProject", [&] { newProject(commands, temp.path()); });
-    trace("emptyArrangementAddsTrack", [&] { emptyArrangementAddsTrack(temp.path()); });
-    trace("browserStartupLabel", [&] { browserStartupLabel(commands, temp.path()); });
-    trace("projectFilesList", [&] { projectFilesList(commands, temp.path()); });
-    trace("trackColoursStay", [&] { trackColoursStay(commands, temp.path()); });
-    trace("trackPalette", [&] { trackPalette(commands, temp.path()); });
-    trace("defaultTracksRenumber", [&] { defaultTracksRenumber(commands, temp.path()); });
-    trace("stripParamUndo", [&] { stripParamUndo(commands, temp.path()); });
-    trace("deviceClipboard", [&] { deviceClipboard(commands, temp.path()); });
-    trace("pluginWindows", [&] { pluginWindows(commands, settings, temp.path()); });
-    trace("pluginEditorsDuringExport", [&] { pluginEditorsDuringExport(commands, temp.path()); });
-    trace("hostedEditorKeepsDeviceAwake", [&] { hostedEditorKeepsDeviceAwake(commands, temp.path()); });
-    trace("builtinPanelWithoutConfigure", [&] { builtinPanelWithoutConfigure(commands, temp.path()); });
-    trace("chordCombInfo", [&] { chordCombInfo(commands, temp.path()); });
-    trace("hostedPanelXY", [&] { hostedPanelXY(commands, temp.path()); });
-    trace("pluginConfigureTouches", [&] { pluginConfigureTouches(commands, temp.path()); });
-    trace("automationArm", [&] { automationArm(commands, temp.path()); });
-    trace("automationArmAppSetting", [&] { automationArmAppSetting(temp.path()); });
-    trace("deviceAutomationPlayback", [&] { deviceAutomationPlayback(commands, temp.path()); });
-    trace("armFollowsSelection", [&] { armFollowsSelection(commands, temp.path()); });
-    trace("mixedRoutingChoices", [&] { mixedRoutingChoices(commands, temp.path()); });
-    trace("routingChooserMenus", [&] { routingChooserMenus(commands, temp.path()); });
-    trace("selectedAudioOutputs", [&] { selectedAudioOutputs(commands, temp.path()); });
-    trace("midiOutputBlockEpoch", [&] { midiOutputBlockEpoch(); });
-    trace("midiOutputReleaseDebt", [&] { midiOutputReleaseDebt(); });
-    trace("midiOutputMpeZoneDebt", [&] { midiOutputMpeZoneDebt(); });
-    trace("externalAudioInputMenus", [&] { externalAudioInputMenus(commands, temp.path()); });
-    trace("selectionArmsTrack", [&] { selectionArmsTrack(commands, temp.path()); });
-    trace("mixerMonitorControls", [&] { mixerMonitorControls(commands, temp.path()); });
-    trace("armAndRecord", [&] { armAndRecord(commands, temp.path()); });
-    trace("takeKeepsBraceThroughTimeEdits", [&] { takeKeepsBraceThroughTimeEdits(commands, settings, temp.path()); });
-    trace("recordWaitsForPlay", [&] { recordWaitsForPlay(commands, settings, temp.path()); });
-    trace("captureMidiButton", [&] { captureMidiButton(commands, temp.path()); });
-    trace("midiTakePreview", [&] { midiTakePreview(commands, temp.path()); });
-    trace("computerMidiKeyboard", [&] { computerMidiKeyboard(commands, temp.path()); });
-    trace("exportPage", [&] { exportPage(commands, temp.path()); });
-    trace("exportAdvanced", [&] { exportAdvanced(temp.path()); });
-    trace("exportPreferences", [&] { exportPreferences(temp.path()); });
-    trace("midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
-    trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
-    trace("mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
-    trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
-    trace("readerNavigation", [&] { readerNavigation(commands, temp.path()); });
-    trace("arrangementTabOrder", [&] { arrangementTabOrder(commands, temp.path()); });
-    trace("mixerHeldPeaks", [&] { mixerHeldPeaks(commands, temp.path()); });
-    trace("mixerAutomationMenus", [&] { mixerAutomationMenus(commands, temp.path()); });
-    trace("mixerViewFaderHandle", [&] { mixerViewFaderHandle(commands, temp.path()); });
-    trace("firstSendDragHeard", [&] { firstSendDragHeard(commands, temp.path()); });
-    trace("automationMode", [&] { automationMode(commands, temp.path()); });
-    trace("automationFollowsControl", [&] { automationFollowsControl(commands, temp.path()); });
-    trace("automationChooserPersistence", [&] { automationChooserPersistence(commands, temp.path()); });
-    trace("songTempoEnvelope", [&] { songTempoEnvelope(commands, temp.path()); });
-    trace("automationChooserControls", [&] { automationChooserControls(commands, temp.path()); });
-    trace("steppedDeviceAutomation", [&] { steppedDeviceAutomation(commands, temp.path()); });
-    trace("nativeActivatorReset", [&] { nativeActivatorReset(commands, temp.path()); });
-    trace("automationDeviceActivator", [&] { automationDeviceActivator(commands, temp.path()); });
-    trace("automationAdditionalLanes", [&] { automationAdditionalLanes(commands, temp.path()); });
-    trace("groupAutomation", [&] { groupAutomation(commands, temp.path()); });
-    trace("automationBreakpointModifiers", [&] { automationBreakpointModifiers(commands, temp.path()); });
-    trace("automationBreakpointDrags", [&] { automationBreakpointDrags(commands, temp.path()); });
-    trace("automationCurveGestures", [&] { automationCurveGestures(commands, temp.path()); });
-    trace("automationFloorLine", [&] { automationFloorLine(commands, temp.path()); });
-    trace("automationInactiveDraft", [&] { automationInactiveDraft(commands, temp.path()); });
-    trace("automationFaderTransforms", [&] { automationFaderTransforms(commands, temp.path()); });
-    trace("automationShiftStretch", [&] { automationShiftStretch(commands, temp.path()); });
-    trace("automationFreehandCurve", [&] { automationFreehandCurve(commands, temp.path()); });
-    trace("automationFaderShapes", [&] { automationFaderShapes(commands, temp.path()); });
-    trace("automationTempoAxis", [&] { automationTempoAxis(commands, temp.path()); });
-    trace("automationShapeMenu", [&] { automationShapeMenu(commands, temp.path()); });
-    trace("simplifyAutomationEnvelope", [&] { simplifyAutomationEnvelope(commands, temp.path()); });
-    trace("automationRangeEdits", [&] { automationRangeEdits(commands, temp.path()); });
-    trace("automationKeyboardEdits", [&] { automationKeyboardEdits(commands, temp.path()); });
-    trace("reenableArrangementEnvelope", [&] { reenableArrangementEnvelope(commands, temp.path()); });
-    trace("overriddenEnvelopeDashed", [&] { overriddenEnvelopeDashed(commands, temp.path()); });
-    trace("controlBarScale", [&] { controlBarScale(temp.path()); });
-    trace("timeRulerMenu", [&] { timeRulerMenu(temp.path()); });
-    trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
-    trace("sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
-    trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
-    trace("mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
-    trace("audioDrop", [&] { audioDrop(commands, temp.path()); });
-    trace("deviceDropInstructions", [&] { deviceDropInstructions(commands, temp.path()); });
-    trace("midiFileDrop", [&] { midiFileDrop(commands, temp.path()); });
-    trace("mixedFileDrop", [&] { mixedFileDrop(commands, temp.path()); });
-    trace("importPrompt", [&] { importPrompt(commands, settings, temp.path()); });
-    trace("plainDropReadsOffTheWindow", [&] { plainDropReadsOffTheWindow(commands, settings, temp.path()); });
-    trace("browserDefaultPresetStatus", [&] { browserDefaultPresetStatus(commands, temp.path()); });
-    trace("browserDevices", [&] { browserDevices(commands, temp.path()); });
-    trace("browserRoster", [&] { browserRoster(commands, temp.path()); });
-    trace("browserStarterDrums", [&] { browserStarterDrums(commands, temp.path()); });
-    trace("browserFavorites", [&] { browserFavorites(temp.path()); });
-    trace("browserSearchAll", [&] { browserSearchAll(commands, temp.path()); });
-    trace("browserContextMenus", [&] { browserContextMenus(commands, temp.path()); });
-    trace("browserClearSearch", [&] { browserClearSearch(commands, temp.path()); });
-    trace("browserEmptySearch", [&] { browserEmptySearch(commands, temp.path()); });
-    trace("browserHistory", [&] { browserHistory(commands, temp.path()); });
-    trace("browserCurrentProject", [&] { browserCurrentProject(commands, temp.path()); });
-    trace("browserPlaces", [&] { browserPlaces(commands, temp.path()); });
-    trace("browserLibraryRescan", [&] { browserLibraryRescan(commands, temp.path()); });
-    trace("browserSampleFolders", [&] { browserSampleFolders(commands, temp.path()); });
-    trace("browserPlaceScan", [&] { browserPlaceScan(commands, temp.path()); });
-    trace("browserMissingPlace", [&] { browserMissingPlace(commands, temp.path()); });
-    trace("browserNameAndHide", [&] { browserNameAndHide(commands, temp.path()); });
-    trace("browserColumns", [&] { browserColumns(temp.path()); });
-    trace("midiMapMode", [&] { midiMapMode(commands, temp.path()); });
-    trace("browserTunings", [&] { browserTunings(commands, temp.path()); });
-    trace("browserProjectAndMidiFiles", [&] { browserProjectAndMidiFiles(commands, temp.path()); });
-    trace("browserPreview", [&] { browserPreview(temp.path()); });
-    trace("browserSearchSpeed", [&] { browserSearchSpeed(commands, temp.path()); });
-    trace("bypassedDeviceAppearance", [&] { bypassedDeviceAppearance(commands, temp.path()); });
-    trace("drumBrowser", [&] { drumBrowser(commands, temp.path()); });
-    trace("drumEditor", [&] { drumEditor(commands, temp.path()); });
-    trace("rackMixer", [&] { rackMixer(commands, temp.path(), true); });
-    trace("plainRackDrag", [&] { rackMixer(commands, temp.path(), false); });
-    trace("rackAutoSelect", [&] { rackAutoSelect(commands, temp.path()); });
-    trace("rackAutoSelectFollowsSong", [&] { rackAutoSelectFollowsSong(temp.path()); });
-    trace("rackAutoSelectPlainSong", [&] { rackAutoSelectPlainSong(commands, temp.path()); });
-    trace("rackAutoSelectCopiedBeforeEdit", [&] { rackAutoSelectCopiedBeforeEdit(commands, temp.path()); });
-    trace("foldedDeviceGestures", [&] { foldedDeviceGestures(commands, temp.path()); });
-    trace("deviceOutputMeters", [&] { deviceOutputMeters(commands, temp.path()); });
-    trace("browserSidebarScroll", [&] { browserSidebarScroll(commands, temp.path()); });
-    trace("browserClipDrop", [&] { browserClipDrop(temp.path()); });
-    trace("browserTagLabels", [&] { browserTagLabels(temp.path()); });
-    trace("browserLabelEditing", [&] { browserLabelEditing(temp.path()); });
-    trace("browserSidebarResize", [&] { browserSidebarResize(temp.path()); });
-    trace("browserEdgeResize", [&] { browserEdgeResize(commands, temp.path()); });
-    trace("splitAndRangeEdits", [&] { splitAndRangeEdits(commands, settings, temp.path()); });
-    trace("selectAllVisibleTracks", [&] { selectAllVisibleTracks(commands, temp.path()); });
-    trace("deleteArrangementSelection", [&] { deleteArrangementSelection(commands, temp.path()); });
-    trace("browserDeleteKeepsSong", [&] { browserDeleteKeepsSong(commands, temp.path()); });
-    trace("clipViewDeleteKeepsClip", [&] { clipViewDeleteKeepsClip(commands, temp.path()); });
-    trace("envelopeBreakpointStaysChosen", [&] { envelopeBreakpointStaysChosen(commands, temp.path()); });
-    trace("arrangementClipSelectionPaint", [&] { arrangementClipSelectionPaint(commands, temp.path()); });
-    trace("trimClipStart", [&] { trimClipStart(commands, temp.path()); });
-    trace("pasteAudioTwice", [&] { pasteAudioTwice(commands, temp.path()); });
-    trace("clipClipboard", [&] { clipClipboard(commands, temp.path()); });
-    trace("clipboardFirstSave", [&] { clipboardFirstSave(temp.path()); });
-    trace("trackClipboard", [&] { trackClipboard(commands, temp.path()); });
-    trace("consolidateMidiCommand", [&] { consolidateMidiCommand(commands, temp.path()); });
-    trace("timeCommands", [&] { timeCommands(commands, temp.path()); });
-    trace("colorCabTile", [&] { colorCabTile(commands, temp.path()); });
-    trace("echoReadouts", [&] { echoReadouts(commands, temp.path()); });
-    trace("shifterCardControls", [&] { shifterCardControls(commands, temp.path()); });
-    trace("multibandCardControls", [&] { multibandCardControls(commands, temp.path()); });
-    trace("reduxCardControls", [&] { reduxCardControls(commands, temp.path()); });
-    trace("phaserFlangerCard", [&] { phaserFlangerCard(commands, temp.path()); });
-    trace("oneShotTile", [&] { oneShotTile(commands, temp.path()); });
-    trace("rangeSelection", [&] { rangeSelection(commands, temp.path()); });
-    trace("playBoundedSelection", [&] { playBoundedSelection(commands, temp.path()); });
-    trace("dragTimeSelection", [&] { dragTimeSelection(commands, settings, temp.path()); });
-    trace("selectionDurationAcrossTempo", [&] { selectionDurationAcrossTempo(commands, temp.path()); });
-    trace("clipToTrack", [&] { clipToTrack(commands, temp.path()); });
-    trace("clipToNewTrack", [&] { clipToNewTrack(commands, temp.path()); });
-    trace("movedAudioSelection", [&] { movedAudioSelection(commands, temp.path()); });
-    trace("statusSaysThroughViewSave", [&] { statusSaysThroughViewSave(commands, temp.path()); });
-    trace("clipCopyDrag", [&] { clipCopyDrag(commands, temp.path()); });
-    trace("clipView", [&] { clipView(commands, temp.path(), write); });
-    trace("detailViewSwitch", [&] { detailViewSwitch(commands, temp.path()); });
-    trace("browserShowControl", [&] { browserShowControl(commands, temp.path()); });
-    trace("mixViewDetailSelectors", [&] { mixViewDetailSelectors(commands, temp.path()); });
-    trace("deviceSelectorList", [&] { deviceSelectorList(commands, temp.path()); });
-    trace("deviceCompareCommands", [&] { deviceCompareCommands(commands, temp.path()); });
-    trace("mixerOptionsHitArea", [&] { mixerOptionsHitArea(commands, temp.path()); });
-    trace("showHideControls", [&] { showHideControls(commands, temp.path()); });
-    trace("adaptiveSubQuarterGrid", [&] { adaptiveSubQuarterGrid(commands, temp.path()); });
-    trace("clipViewNotes", [&] { clipViewNotes(commands, temp.path()); });
-    trace("clipViewNotePreview", [&] { clipViewNotePreview(commands, temp.path()); });
-    trace("clipViewPlayFromMarker", [&] { clipViewPlayFromMarker(commands, temp.path()); });
-    trace("clipViewNoteGrid", [&] { clipViewNoteGrid(commands, temp.path()); });
-    trace("clipViewLoopPlayhead", [&] { clipViewLoopPlayhead(commands, temp.path()); });
-    trace("clipViewNoteCursors", [&] { clipViewNoteCursors(commands, temp.path()); });
-    trace("clipViewScrubArea", [&] { clipViewScrubArea(commands, temp.path()); });
-    trace("editorPinchZoom", [&] { editorPinchZoom(commands, temp.path()); });
-    trace("noteEditorEdgeScroll", [&] { noteEditorEdgeScroll(commands, temp.path()); });
-    trace("arrangementScrubEdgeScroll", [&] { arrangementScrubEdgeScroll(commands, temp.path()); });
-    trace("cropMidiEnvelopes", [&] { cropMidiEnvelopes(commands, temp.path()); });
-    trace("clipControllerEnvelope", [&] { clipControllerEnvelope(commands, temp.path()); });
-    trace("clipViewFields", [&] { clipViewFields(commands, temp.path()); });
-    trace("clipViewTools", [&] { clipViewTools(commands, temp.path()); });
-    trace("clipViewMore", [&] { clipViewMore(commands, temp.path()); });
-    trace("noteEditorThemeRows", [&] { noteEditorThemeRows(commands, temp.path()); });
-    trace("clipViewTime", [&] { clipViewTime(commands, temp.path()); });
-    trace("noteVariations", [&] { clipViewTime(commands, temp.path(), true); });
-    trace("cropArrangementAudio", [&] { cropArrangementAudio(commands, temp.path()); });
-    trace("clipViewClipTime", [&] { clipViewClipTime(commands, temp.path()); });
-    trace("clipViewMulti", [&] { clipViewMulti(commands, temp.path()); });
-    trace("independentAnalysers", [&] { independentAnalysers(commands, temp.path()); });
-    trace("mixViewShell", [&] { mixViewShell(commands, temp.path()); });
-    trace("mixSeekChecks", [&] { adi::uitest::mixSeekChecks(commands, temp.path(), check); });
-    trace("recordingOptions", [&] { recordingOptions(commands, settings, temp.path()); });
-    trace("agentSettingsAvailability", [&] { agentSettingsAvailability(temp.path()); });
-    trace("settingsAvailabilityAndTestTone", [&] { settingsAvailabilityAndTestTone(temp.path()); });
-    trace("combinedAudioInputName", [&] { combinedAudioInputName(temp.path()); });
-    trace("settingsPluginScan", [&] { settingsPluginScan(temp.path()); });
-    trace("undoHistoryWindow", [&] { undoHistoryWindow(commands, temp.path()); });
-    trace("undoHistoryKeptRedo", undoHistoryKeptRedo);
-    trace("undoHistoryBudgetChoices", undoHistoryBudgetChoices);
-    trace("restoreReopenedProject", [&] { restoreReopenedProject(commands, temp.path()); });
-    trace("snapshotVersions", [&] { snapshotVersions(commands, temp.path()); });
-    trace("undoHistoryReopenedProject", [&] { undoHistoryReopenedProject(commands, temp.path()); });
-    trace("panelFocusAndOverflow", [&] { panelFocusAndOverflow(commands, temp.path()); });
-    trace("panelFocusMarkKeyboardOnly", [&] { panelFocusMarkKeyboardOnly(commands, temp.path()); });
-    trace("foldedBuiltinCardLook", [&] { foldedBuiltinCardLook(commands, temp.path()); });
-    trace("arrangementClipColour", [&] { arrangementClipColour(commands, temp.path()); });
-    trace("clipWaveforms", [&] { clipWaveforms(commands, temp.path()); });
-    trace("clipVolumeCurveVisibility", [&] { clipVolumeCurveVisibility(commands, temp.path()); });
-    trace("clipVolumeCurveShaping", [&] { clipVolumeCurveShaping(commands, temp.path()); });
-    trace("clipVolumeCurveManyClips", [&] { clipVolumeCurveManyClips(commands, temp.path()); });
-    trace("fadeEditorCrossfades", [&] { fadeEditorCrossfades(commands, temp.path()); });
-    trace("arrangementClipRepeats", [&] { arrangementClipRepeats(commands, temp.path()); });
-    trace("grooveFileImport", [&] { grooveFileImport(commands, temp.path()); });
-    trace("clipWarpSwitch", [&] { clipWarpSwitch(commands, temp.path()); });
-    trace("clipWarpSwitchWithOnsets", [&] { clipWarpSwitchWithOnsets(commands, temp.path()); });
-    trace("sampleEditorMouse", [&] { sampleEditorMouse(commands, settings, temp.path()); });
-    trace("reverseAudioSelection", [&] { reverseAudioSelection(commands, temp.path()); });
-    trace("clipFades", [&] { clipFades(commands, settings, temp.path()); });
-    trace("relinkMissingSample", [&] { relinkMissingSample(commands, temp.path()); });
-    trace("showcase", [&] { showcase(commands, temp.path()); });
-    trace("returnInGroup", [&] { returnInGroup(commands, temp.path()); });
-    trace("loopMetronome", [&] { loopMetronome(commands, settings, temp.path()); });
-    trace("arrangementBraceHistory", [&] { arrangementBraceHistory(commands, temp.path()); });
-    trace("insertMarkerRevealsPosition", [&] { insertMarkerRevealsPosition(commands, temp.path()); });
-    trace("clipGrabArea", [&] { clipGrabArea(commands, temp.path()); });
-    trace("playFromSelection", [&] { playFromSelection(commands, temp.path()); });
-    trace("groupOverviewScales", [&] { groupOverviewScales(commands, temp.path()); });
-    trace("autoZoomTracks", [&] { autoZoomTracks(commands, temp.path()); });
-    trace("objectInfoText", [&] { objectInfoText(commands, temp.path()); });
-    trace("locators", [&] { locators(commands, temp.path()); });
-    trace("windowPlaces", [&] { windowPlaces(temp.path()); });
-    trace("redoShortcut", [&] { redoShortcut(temp.path()); });
-    trace("undoRedoControlBar", [&] { undoRedoControlBar(temp.path()); });
-    trace("keymapGolden", [&] { keymapGolden(commands, settings, temp.path(), write); });
-    trace("userShortcuts", [&] { userShortcuts(commands, settings); });
-    trace("launchIsolation", [&] { launchIsolation(commands); });
-    trace("diagnosticLogFollowsPrivacy", [&] { diagnosticLogFollowsPrivacy(temp.path()); });
-    trace("untitledProjects", [&] { untitledProjects(temp.path()); });
-    trace("discardUneditedUntitled", [&] { discardUneditedUntitled(temp.path()); });
-    trace("unicodeProjectRetention", [&] { unicodeProjectRetention(temp.path()); });
-    trace("windowTeardownRunsTimers", [&] { windowTeardownRunsTimers(); });
-    trace("popupLifetimeOnClose", [&] { popupLifetimeOnClose(commands, temp.path()); });
-    trace("paintHygiene", [&] { paintHygiene(commands, temp.path()); });
-#if JUCE_WINDOWS
-    // This suite runs no message loop. Dismissed menus and callouts still own native peers
-    // through their modal callbacks. Release them before JUCE tears down the VBlank dispatcher,
-    // or the last peer's destructor recreates it and retains the DirectX adapters.
-    check(juce::ModalComponentManager::getInstance()->getNumModalComponents() == 0, "no active modal at shell shutdown");
-    juce::ModalComponentManager::deleteInstance();
-    check(juce::ComponentPeer::getNumPeers() == 0, "no native peer survives the window fixtures");
-#endif
-#if JUCE_LOG_ASSERTIONS
-    check(assertions.count() == 0, ("no JUCE assertion in the run; the last: " + assertions.last().toStdString()).c_str());
-    if (assertions.queueFull() > 0)
-        std::fprintf(stderr, "[shell] %d JUCE assertions came from the machine (no message loop, display or MIDI), counted apart\n",
-                     assertions.queueFull());
-#endif
-    std::printf("%d checks, %d failures\n", checks, failures);
-    return failures ? 1 : 0;
+    return runFixtures();
 }

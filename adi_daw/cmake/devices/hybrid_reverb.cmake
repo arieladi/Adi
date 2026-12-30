@@ -2,7 +2,12 @@
 target_sources(adi_core PRIVATE src/adi/dsp/hybrid_reverb.cpp)
 add_executable(adi_hybrid_reverb_tests tests/test_hybrid_reverb.cpp)
 target_link_libraries(adi_hybrid_reverb_tests PRIVATE adi_core adi_warnings)
-add_test(NAME adi_hybrid_reverb_tests COMMAND adi_hybrid_reverb_tests)
+set(_adi_hybrid_reverb_parts 33 1049 2065 3081 routes)
+foreach(_part IN LISTS _adi_hybrid_reverb_parts)
+    add_test(NAME adi_hybrid_reverb_tests_${_part}
+        COMMAND adi_hybrid_reverb_tests --part ${_part} ${_adi_hybrid_reverb_parts})
+    set_tests_properties(adi_hybrid_reverb_tests_${_part} PROPERTIES COST 25)
+endforeach()
 if(ADI_WITH_PD)
     target_sources(adi_pd_builtins PRIVATE src/adi/pd_builtins/hybrid_reverb_tilde.cpp)
     add_executable(adi_hybrid_reverb_pd_tests tests/test_hybrid_reverb_pd.cpp)
