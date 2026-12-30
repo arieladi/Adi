@@ -6872,7 +6872,9 @@ ExportChoices AdiRootComponent::exportDefaults() const {
         c.lengthTicks = current->transport.loopEndTicks - current->transport.loopStartTicks;
     } else {
         c.startTicks = 0;
-        c.lengthTicks = arrangementEnd();
+        const auto song = arrangementRange();
+        c.lengthTicks = song.length;
+        c.songEnd = song.songEnd;
     }
     if (current && current->sampleRate > 0)
         c.sampleRate = static_cast<int>(current->sampleRate);
@@ -6892,7 +6894,7 @@ ExportRanges AdiRootComponent::exportRanges() const {
         current && current->transport.loopEndTicks > current->transport.loopStartTicks)
         ranges.loop = ExportRange{current->transport.loopStartTicks,
                                   current->transport.loopEndTicks - current->transport.loopStartTicks};
-    ranges.song = ExportRange{0, arrangementEnd()};
+    ranges.song = arrangementRange();
     return ranges;
 }
 void AdiRootComponent::setAutomationMode(bool on) {
@@ -8272,17 +8274,25 @@ bool AdiRootComponent::linkLoopToSelection() {
         return true;
     return setLoopRange({std::min(sel.start, sel.end), std::max(sel.start, sel.end)});
 }
-std::int64_t AdiRootComponent::arrangementEnd() const {
+ExportRange AdiRootComponent::arrangementRange() const {
     const auto current = view_.current();
-    std::int64_t end = 0;
     if (!current)
-        return end;
+        return {};
+    SongEnd end;
     for (const auto &t : current->tracks)
         for (const auto &c : t->clips)
-            end = std::max(end, c->posTicks + c->lengthTicks);
+            if (current->tempo)
+                end.include(*c);
+            else
+                end.ticks = std::max(end.ticks, c->posTicks + c->lengthTicks);
     for (const auto &l : locatorsOf(*current))
-        end = std::max(end, l.pos);
-    return end;
+        end.ticks = std::max(end.ticks, l.pos);
+    if (end.ns == 0 || !current->tempo)
+        return {0, end.ticks};
+    return {0, end.position(*current->tempo, current->sampleRate), end};
+}
+std::int64_t AdiRootComponent::arrangementEnd() const {
+    return arrangementRange().length;
 }
 bool AdiRootComponent::jumpTo(std::int64_t tick) {
     // While playing, playback jumps there (manual 6.4); while stopped, the insert marker goes there.

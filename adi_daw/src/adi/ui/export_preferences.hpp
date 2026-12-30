@@ -22,6 +22,7 @@ class ExportPreferences {
             auto restored = *last_;
             restored.startTicks = initial.startTicks;
             restored.lengthTicks = initial.lengthTicks;
+            restored.songEnd = initial.songEnd;
             initial = std::move(restored);
         }
         if (!configured_ || configured.fileType != configured_->fileType ||

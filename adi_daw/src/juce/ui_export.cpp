@@ -278,7 +278,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     // The page draws only what it shows: Live's other choices stay as Live starts them.
     choices_.includeReturnAndMain = choices_.convertToMono = choices_.createAnalysisFile = choices_.video = false;
     if (!around_.song)
-        around_.song = ExportRange{choices_.startTicks, choices_.lengthTicks};
+        around_.song = ExportRange{choices_.startTicks, choices_.lengthTicks, choices_.songEnd};
     // Source: Main, every track, the selected ones, or one track.
     renderedTrack.addItem("Main", 1);
     renderedTrack.addItem("All Individual Tracks", 2);
@@ -303,7 +303,7 @@ ExportPage::ExportPage(ExportChoices initial, std::vector<ExportTrack> tracks, s
     // exact while they are unchanged, so the song's last part is not cut to a sixteenth.
     for (int which = 0; which < 3; ++which)
         range.setItemEnabled(which, rangeOf(which).has_value());
-    setRangeFields({choices_.startTicks, choices_.lengthTicks});
+    setRangeFields({choices_.startTicks, choices_.lengthTicks, choices_.songEnd});
     includeTail.setToggleState(choices_.includeTail, juce::dontSendNotification);
     renderAsLoop.setToggleState(choices_.renderAsLoop, juce::dontSendNotification);
     // File: the type (MP3 is one of them), the rate, the depth, the dither, a mono file too.
@@ -635,7 +635,9 @@ void ExportPage::seedBatch() {
                                   {"The time selection", around_.selection ? around_.selection->start : 0,
                                    around_.selection ? around_.selection->length : 0, false}};
     const std::int64_t songEnd = around_.song ? around_.song->start + around_.song->length : 0;
-    for (auto &part : partsBetweenLocators(around_.locators, songEnd))
+    if (around_.song)
+        parts.front().songEnd = around_.song->songEnd;
+    for (auto &part : partsBetweenLocators(around_.locators, songEnd, parts.front().songEnd))
         parts.push_back(std::move(part));
     // A part ticked before stays ticked where this song still has it by name.
     bool any = false;
@@ -761,6 +763,7 @@ void ExportPage::setRangeFields(ExportRange value) {
     shownLength_ = length.getText();
     exactStart_ = value.start;
     exactLength_ = value.length;
+    choices_.songEnd = value.songEnd;
 }
 void ExportPage::showRangeChoice() {
     // The range the fields hold, where it is one of the three; none lit once they are typed away from it.
@@ -825,6 +828,8 @@ void ExportPage::read() {
         choices_.lengthTicks = exactLength_;
         lengthOk_ = true;
     }
+    if (start.getText() != shownStart_ || length.getText() != shownLength_)
+        choices_.songEnd = {};
     choices_.includeTail = includeTail.getToggleState();
     choices_.renderAsLoop = renderAsLoop.getToggleState();
     if (const int type = fileType.choice(); type == 3) {
