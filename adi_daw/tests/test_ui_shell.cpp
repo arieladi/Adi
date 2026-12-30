@@ -51265,6 +51265,34 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     check(document != nullptr, "a project for Song Tempo on Main");
     if (!document)
         return;
+    const auto hasAmount = [](const auto &choices) {
+        return std::ranges::any_of(choices, [](const auto &target) { return target.paramRef == "grooveAmount"; });
+    };
+    if (!document->store().db().tableExists("groove_pool")) {
+        AdiRootComponent legacy(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                                document->sessionState(), "no-groove-pool");
+        legacy.setSize(1440, 900);
+        legacy.setAutomationMode(true);
+        legacy.frame();
+        const auto choices = legacy.arrangement.headers.automationChooserMenu(1, false);
+        bool waiting = false, writable = false;
+        for (juce::PopupMenu::MenuItemIterator it(choices); it.next();) {
+            const auto &item = it.getItem();
+            if (item.text.contains("Global Groove Amount")) {
+                waiting = !item.isEnabled && item.text.contains("Groove Pool");
+                writable = writable || item.isEnabled;
+            }
+        }
+        check(waiting && !writable && !hasAmount(legacy.automationChoices(1)),
+              "DF-W83: Main explains why the lane is disabled without Groove Pool tables");
+        const auto header = legacy.arrangement.headerMenu(1);
+        bool explained = false;
+        for (juce::PopupMenu::MenuItemIterator it(header, true); it.next();)
+            if (it.getItem().text == "Global Groove Amount (requires Groove Pool)" && !it.getItem().isEnabled)
+                explained = true;
+        check(explained, "DF-W83: legacy Main header explains the disabled groove lane too");
+    }
+    test::applyGrooves(document->store().db());
     AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
                           document->sessionState(), "song-tempo");
     root.afterEdit = [&] { document->synchronise(); };
@@ -51274,19 +51302,79 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
     auto &headers = root.arrangement.headers;
     const auto menu = headers.automationChooserMenu(1, false);
     std::function<void()> chooseTempo;
-    bool grooveWaiting = false;
+    std::function<void()> chooseGroove;
     for (juce::PopupMenu::MenuItemIterator it(menu); it.next();) {
         const auto &item = it.getItem();
         if (item.text == "Song Tempo" && item.isEnabled)
             chooseTempo = item.action;
-        if (item.text.contains("Global Groove Amount") && item.text.contains("Groove Pool"))
-            grooveWaiting = !item.isEnabled;
+        if (item.text == "Global Groove Amount" && item.isEnabled)
+            chooseGroove = item.action;
     }
     const auto ordinary = root.automationChoices(2);
     check(chooseTempo && std::none_of(ordinary.begin(), ordinary.end(), [](const auto &target) {
               return target.paramName == "Song Tempo";
           }), "SC-547: only Main offers Song Tempo in Mixer");
-    check(grooveWaiting, "SC-547: Global Groove Amount is disabled with the Groove Pool reason");
+    check(chooseGroove && hasAmount(root.automationChoices(1)) && !hasAmount(ordinary),
+          "DF-W83: only Main offers Global Groove Amount in Mixer");
+    if (chooseGroove) {
+        check(root.grooves.setAmount(65.), "DF-W83: set the static amount before adding an envelope");
+        root.frame();
+        chooseGroove();
+        const auto amount = root.automationTarget(1);
+        check(amount.paramRef == "grooveAmount" && amount.unit == "%" && amount.minimum == 0. &&
+                  amount.maximum == 130. && root.addAutomationPoint(1, 0, 0.) &&
+                  root.addAutomationPoint(1, textproj::kPPQ, 130.),
+              "DF-W83: Global Groove Amount takes real percentages across the full travel");
+        const auto envelope = envelopeOf(*root.current(), amount);
+        check(envelope.lane && envelope.lane->defaultValue == 65. && envelope.data &&
+                  envelope.data->points.size() == 2 && envelope.data->points.front().value == 0. &&
+                  envelope.data->points.back().value == 130.,
+              "DF-W83: the ordinary Main lane defaults to the pool value and keeps both ends");
+        check(root.command(AppCommands::Undo) && root.command(AppCommands::Undo) &&
+                  !envelopeOf(*root.current(), amount).lane && root.command(AppCommands::Redo) &&
+                  root.command(AppCommands::Redo) && envelopeOf(*root.current(), amount).lane,
+              "DF-W83: Undo and Redo remove and restore the groove envelope");
+        root.reenableAutomation = [&] { return document->reenableAutomation(); };
+        root.overrideLane = [&](std::int64_t id) { return document->overrideAutomationLane(id); };
+        root.frame();
+        check(root.grooves.amount.getValue() == 0. && root.transport.grooveAmount.getValue() == 0.,
+              "DF-W83: both controls follow Main at the start of the envelope");
+        const auto moveAmount = [&](juce::Slider& slider, double value) {
+            slider.setValue(value, juce::sendNotificationSync);
+            document->tick(0);
+            root.frame();
+            check(document->session().automationOverridden() && root.transport.reEnable.getToggleState() &&
+                      root.grooves.amount.getValue() == value && root.transport.grooveAmount.getValue() == value,
+                  "DF-W83: either Amount slider overrides Main and lights Re-Enable Automation");
+            const auto undo = root.undoTitle(false);
+            root.transport.reEnable.onClick();
+            document->tick(0);
+            root.frame();
+            check(!document->session().automationOverridden() && !root.transport.reEnable.getToggleState() &&
+                      root.undoTitle(false) == undo,
+                  "DF-W83: Re-Enable resumes the groove lane without adding history");
+        };
+        const auto head = OpJournal(document->store()).headSeq();
+        moveAmount(root.grooves.amount, 65.);
+        check(OpJournal(document->store()).headSeq() == head,
+              "DF-W83: overriding with the stored amount adds no Undo step");
+        moveAmount(root.grooves.amount, 45.);
+        moveAmount(root.transport.grooveAmount, 80.);
+        const auto populated = envelopeOf(*root.current(), amount);
+        if (populated.lane && populated.data && populated.data->points.size() == 2) {
+            const auto clearPoints = automation::deletePoints(populated.data->id, populated.lane->id, nullptr,
+                Payload::array({populated.data->points.front().id, populated.data->points.back().id}));
+            check(root.submitEdits({clearPoints}), "DF-W83: leave a groove lane without points");
+            document->tick(0);
+            root.frame();
+            const auto clearedHead = OpJournal(document->store()).headSeq();
+            check(envelopeOf(*root.current(), amount).lane && root.grooves.setAmount(80.) &&
+                      !document->session().automationOverridden() &&
+                      OpJournal(document->store()).headSeq() == clearedHead,
+                  "DF-W83: an empty lane needs neither an override nor an Undo entry");
+            check(root.command(AppCommands::Undo), "DF-W83: restore the Main groove points");
+        }
+    }
     if (!chooseTempo)
         return;
     chooseTempo();
@@ -60709,6 +60797,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--browser-search-speed-only") {
         browserSearchSpeed(commands, temp.path());
         std::printf("%d checks, %d failures (Browser search)\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--groove-lane-only") {
+        songTempoEnvelope(commands, temp.path());
+        std::printf("%d checks, %d failures (Main automation)\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--automation-demand-only") {

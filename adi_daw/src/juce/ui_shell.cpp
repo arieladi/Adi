@@ -6994,7 +6994,7 @@ std::vector<AutomationTarget> AdiRootComponent::automationChoices(std::int64_t t
         return {};
     const auto published = automationParameters ? automationParameters(track)
                                                 : devices.publication ? devices.publication() : nullptr;
-    auto choices = ::adi::ui::automationChoices(*current, track, published.get());
+    auto choices = ::adi::ui::automationChoices(*current, track, published.get(), 0, grooves.available);
     // The chooser lists the track's own devices. One inside a rack joins them while its lane is the one shown.
     if (const auto shown = state_.automationChoices.find(track);
         published && shown != state_.automationChoices.end() && shown->second.ownerKind == "device" &&
@@ -7026,6 +7026,8 @@ AutomationTarget AdiRootComponent::automationTarget(std::int64_t track) const {
                target.paramRef == chosen.paramRef;
     };
     if (chosen.ownerKind == "track" && chosen.ownerId == track) {
+        if (grooves.available && chosen.paramRef == "grooveAmount" && node->kind == "master")
+            return grooveAmountTarget(track);
         if (chosen.paramRef == "songTempo" && node->kind == "master")
             return songTempoTarget(track);
         if (chosen.paramRef == "pan")
@@ -7169,7 +7171,7 @@ bool sameAutomationLaneOwners(const ParameterPublication *a, const ParameterPubl
 using AutomationCatalog = std::function<const ParameterPublication *(std::int64_t)>;
 std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
     const engine::Snapshot &snapshot, const ParameterPublication *devices, const engine::AutomationLaneNode &lane,
-    const AutomationCatalog &catalogForTrack = {}) {
+    bool groovePool, const AutomationCatalog &catalogForTrack = {}) {
     auto track = lane.ownerId;
     AutomationTarget target;
     if (lane.ownerKind == "track") {
@@ -7179,6 +7181,9 @@ std::optional<std::pair<std::int64_t, AutomationTarget>> additionalLaneTarget(
             return std::pair{track, panTarget(track)};
         if (lane.paramRef == "mute")
             return std::pair{track, activatorTarget(track)};
+        if (groovePool && lane.paramRef == "grooveAmount")
+            if (const auto *node = snapshot.findTrack(track); node && node->kind == "master")
+                return std::pair{track, grooveAmountTarget(track)};
     } else if (lane.ownerKind == "routing") {
         const auto send = std::find_if(snapshot.sends.begin(), snapshot.sends.end(), [&](const auto &entry) {
             return entry && entry->id == lane.ownerId && entry->sourceKind == "track";
@@ -7267,7 +7272,7 @@ void AdiRootComponent::refreshAdditionalAutomationLanes() {
         for (const auto &lane : snapshot->automationLanes) {
             if (!lane || !lane->visible)
                 continue;
-            auto entry = additionalLaneTarget(*snapshot, published.get(), *lane, catalogForTrack);
+            auto entry = additionalLaneTarget(*snapshot, published.get(), *lane, grooves.available, catalogForTrack);
             if (!entry || !snapshot->findTrack(entry->first))
                 continue;
             auto &trackLanes = additionalAutomationLanes_[entry->first];
@@ -7385,7 +7390,7 @@ bool AdiRootComponent::addAutomatedLanes(std::int64_t track) {
                 return data && !data->clipId && !data->points.empty();
             }))
             continue;
-        const auto target = additionalLaneTarget(*snapshot, published.get(), *lane);
+        const auto target = additionalLaneTarget(*snapshot, published.get(), *lane, grooves.available);
         if (target && target->first == track && envelopeOf(*snapshot, target->second).lane == lane.get()) {
             auto request = automation::setLaneVisible(lane->id, true);
             request.label = "Add Automated Lanes";
@@ -7500,6 +7505,8 @@ double AdiRootComponent::automationCurrent(const AutomationTarget &target) const
             return target.minimum;
         if (isSongTempo(target))
             return current->tempo ? current->tempo->bpmAt(0) : target.defaultValue;
+        if (target.paramRef == "grooveAmount")
+            return grooves.pool().amount;
         if (target.paramRef == "mute")
             return t->muted ? 1.0 : 0.0;
         return target.paramRef == "pan" ? t->pan : t->volumeDb;

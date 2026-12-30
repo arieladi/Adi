@@ -1642,7 +1642,7 @@ std::vector<LaunchTempoBank> Session::prepareSceneTempoBanks(const TimingView& t
             // period clock is suitable only for fixed source projections.
             if (bank && std::ranges::any_of(bank->view().slots,[&](const LaunchSlot& slot) {
                     const auto* pcm = bank->clip(slot.clip);
-                    return pcm && pcm->followsTempo();
+                    return pcm && (pcm->followsTempo() || pcm->hasGroove());
                 })) bank.reset();
             if (!bank) {
                 const TempoMap clock{{{0,period.bpm,0}}};
@@ -2617,8 +2617,11 @@ bool Session::rebuild() {
     // from time_signature_map, sorted by position and id.
     timing->signatures = playbackSignatures(model_);
     timing->prepareDeviceClockChanges();
+    auto suspended = overridden_;
+    suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
     std::shared_ptr<ClipPlayback> nextClips;
     try {
+        clipProject_ = reprojectClipGrooves(clipProject_, playbackModel_, spec_.sampleRate, suspended);
         if (polledTempoSerial_ != 0) {
             nextClips = pollExternalSources(timing);
             if (!nextClips) return false;
@@ -2680,19 +2683,18 @@ bool Session::rebuild() {
     }
     prepareSourceReadiness(*timing, *nextClips);
     clips_ = std::move(nextClips);
-    auto suspended = overridden_;
-    suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
     stripAutomation_ = bindStripAutomation(program, suspended);
     deviceAutomation_ = bindResolvedDeviceAutomation(program, suspended, model_);
+    const auto grooveLane = clipProject_ ? clipGrooveAmountLane(*clipProject_) : std::nullopt;
     for (auto it = overridden_.begin(); it != overridden_.end();) {
-        bool known = false;
+        bool known = grooveLane && *grooveLane == *it;
         for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
         it = known ? std::next(it) : overridden_.erase(it);
     }
     for (auto it = writingAutomation_.begin(); it != writingAutomation_.end();) {
-        bool known = false;
+        bool known = grooveLane && *grooveLane == *it;
         for (const auto& [key, laneId] : stripAutomation_->laneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : stripAutomation_->sendLaneFor) known = known || laneId == *it;
         for (const auto& [key, laneId] : deviceAutomation_->laneFor) known = known || laneId == *it;
@@ -2721,7 +2723,7 @@ bool Session::rebuild() {
         const auto eventPath = eventPathFor(model_, *timing);
         auto nextMidi = std::make_shared<MidiClips>(playbackModel_, transport_, spec_.sampleRate, midiState_,
                                               eventPath, clipNoteExpressions(*clipProject_),
-                                              spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_));
+                                              spec_.performanceState && !spec_.exporting, &clipGrooves(*clipProject_), clipGrooveAmount(*clipProject_));
         if (timing->launchAudio) nextMidi->attachLaunchPlayback(timing->launchAudio);
         midi_ = std::move(nextMidi);
     } catch (const std::exception& e) { error_ = e.what(); return false; }
@@ -3023,7 +3025,9 @@ bool Session::readPlayback(const Store &store) {
             });
         });
         playbackModel_.auditionedTakeLanes = auditionedTakeLanes_;
-        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0);
+        auto suspended = overridden_;
+        suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
+        clipProject_ = readClipProject(store, playbackModel_, storedLaunchIncarnation_ != 0, spec_.sampleRate, &suspended);
         if (read) read->commit();
         return true;
     } catch (const std::exception &e) {
@@ -3585,13 +3589,17 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
             replaceNotes(candidate.notes);
             authoredNotes = candidate.notes;
         }
+        auto suspended = overridden_;
+        suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
+        auto projected = reprojectClipGrooves(clipProject_, candidate, spec_.sampleRate, suspended);
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
-            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected,
-            &clipGrooves(*clipProject_));
+            eventPathFor(model_, *timing), clipNoteExpressions(*projected), midi_.get(), affected,
+            &clipGrooves(*projected), clipGrooveAmount(*projected));
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.
         // No subsequent housekeeping failure can roll back that publication.
+        clipProject_ = std::move(projected);
         midi_ = std::move(midi);
         if (delta->kind == Kind::MidiPlacement) {
             authored->trackId = delta->toTrack;
@@ -3639,9 +3647,11 @@ bool Session::refresh(const Store& store) {
     const std::map<std::pair<std::int64_t, std::string>, double> paramsBefore = paramValues(model_);
     std::map<std::int64_t, double> sendsBefore;
     for (const auto& route : model_.routing) if (route.kind == "send") sendsBefore[route.id] = route.gainDb;
+    const auto previousClips = clipProject_;
     if (!readPlayback(store))
         return false;
     (void)applyLaunchedClipAutomationOverrides(false);
+    detectGrooveOverride(previousClips.get(), clipProject_.get(), writingAutomation_, overridden_);
     // ADR-0162: an automated strip value that changed is overridden. Compared
     // BEFORE the rebuild, so the new graph already plays the manual value.
     if (stripAutomation_) {
@@ -4534,7 +4544,7 @@ void Session::setAutomationWriteState(bool armed, bool recording) noexcept {
 }
 
 bool Session::hasAutomationLane(std::int64_t laneId) const {
-    bool known = false;
+    bool known = clipProject_ && clipGrooveAmountLane(*clipProject_) == laneId;
     if (stripAutomation_)
         for (const auto& [key, id] : stripAutomation_->laneFor) known = known || id == laneId;
     if (stripAutomation_)

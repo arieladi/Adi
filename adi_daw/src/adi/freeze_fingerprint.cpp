@@ -394,6 +394,42 @@ Fingerprint fingerprint(Store &store, const FingerprintSpec &spec) {
     for (const auto *table :
          {"project", "tempo_map", "time_signature_map", "key_map", "key_map_tunings", "key_map_degrees"})
         all(source, store.db(), table);
+    const bool hasClipGroove = std::any_of(source.begin(), source.end(), [](const auto &entry) {
+        return entry.second.table == "clip_grooves";
+    });
+    if (hasClipGroove) {
+        all(source, store.db(), "groove_global");
+        for (const auto &track : model.tracks) {
+            if (track.kind != "master")
+                continue;
+            SQLite::Statement grooveLanes(
+                store.db(),
+                "SELECT * FROM automation_lanes WHERE owner_kind='track' AND owner_id=? AND "
+                "param_ref='grooveAmount' AND value_domain='real'");
+            grooveLanes.bind(1, track.id);
+            while (grooveLanes.executeStep()) {
+                const auto laneRow = detail::captureQueryRow(grooveLanes);
+                const auto laneId = id(laneRow, "id");
+                add(source, store.db(), "automation_lanes", laneRow);
+                SQLite::Statement grooveData(
+                    store.db(), "SELECT * FROM automation_data WHERE lane_id=? AND clip_id IS NULL");
+                grooveData.bind(1, laneId);
+                while (grooveData.executeStep()) {
+                    const auto dataRow = detail::captureQueryRow(grooveData);
+                    const auto dataId = id(dataRow, "id");
+                    add(source, store.db(), "automation_data", dataRow);
+                    if (tableExists(store.db(), "automation_segment_ranges")) {
+                        SQLite::Statement ranges(
+                            store.db(),
+                            "SELECT * FROM automation_segment_ranges WHERE data_id=? AND clip_id IS NULL");
+                        ranges.bind(1, dataId);
+                        while (ranges.executeStep())
+                            add(source, store.db(), "automation_segment_ranges", detail::captureQueryRow(ranges));
+                    }
+                }
+            }
+        }
+    }
     parents(source, store.db(), roots);
     Fingerprint result;
     result.tracks.assign(roots.begin(), roots.end());

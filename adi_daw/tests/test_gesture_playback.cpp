@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // HI-01: real native playback and view publication, never a fake presentation.
 #include "temp_directory.hpp"
+#include "groove_fixture.hpp"
 #include "adi/applied_batches.hpp"
 #include "adi/audio/io_audit.hpp"
 #include "adi/audio/wav_file.hpp"
@@ -183,7 +184,8 @@ struct Fixture {
     int loads = 0;
     std::int64_t clock = 0;
     explicit Fixture(Precision width, bool midi = false, bool automated = false, std::int32_t maxFrames = 64,
-                     bool pedal = false, bool delayProbe = false, const OpRequest* legacyRoute = nullptr)
+                     bool pedal = false, bool delayProbe = false, const OpRequest* legacyRoute = nullptr,
+                     bool groove = false)
         : precision(width) {
         StoreError error{};
         store = Store::createEmpty(directory.path() / "project.adi", error);
@@ -207,6 +209,25 @@ struct Fixture {
             NoteRecord note{}; note.note_id = 42; note.key = 60; note.vel_on = 100;
             note.probability = 10000; note.start_ticks = 24024; note.dur_ticks = 12012;
             require(store->putEventStream(4, "notes", writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{note})), "seed native ANOT");
+            if (groove) {
+                auto& db = store->db();
+                test::applyGrooves(db);
+                note.start_ticks += 6006;
+                const auto data = writeStream<NoteRecord>(FourCC::Notes,std::array{note});
+                SQLite::Statement pattern(db,"INSERT INTO groove_pool(id,name,length_ticks,base_ticks,data) "
+                                             "VALUES(1,'Late',48048,24024,?)");
+                pattern.bind(1,data.data(),static_cast<int>(data.size()));
+                pattern.exec();
+                db.exec("INSERT INTO clip_grooves VALUES(4,1);"
+                        "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                        "VALUES(8,'track',9,'grooveAmount','real','%',0,130);"
+                        "INSERT INTO device_chains(id,track_id) VALUES(10,2);"
+                        "INSERT INTO devices(id,chain_id,ord,name,is_rack,rack_kind) VALUES(12,10,0,'Rack',1,'audio_effect');"
+                        "INSERT INTO device_chains(id,parent_device_id,ord,name) VALUES(13,12,0,'Parallel')");
+                const std::array<AutomationPoint,1> points{{{0,100.,0,1,0,0,1}}};
+                require(store->putAutomationData(8,std::nullopt,writeStream<AutomationPoint>(
+                    FourCC::Automation,points,1,StreamFlags::SortedByTime)), "seed Main groove lane");
+            }
             if (pedal) {
                 store->db().exec("UPDATE clips SET length_ticks=23063040 WHERE id=4"); // past every block rendered here
                 const std::array<controllers::Point, 1> held{{{0, 0, 1, 0, 0, 0}}};
@@ -906,6 +927,44 @@ void switches(Precision precision) {
     f.clean("named bool endpoints");
 }
 
+void grooveAfterPreview(Precision precision, bool promote) {
+    Fixture f(precision,true,false,64,false,false,nullptr,true);
+    f.notes({125},"Main groove delays the original attack");
+    auto volume = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume,1}));
+    f.update(*volume,std::make_unique<g::ScalarInput>(-6),"volume over Main groove");
+    OpRequest amount;
+    amount.opType = "groove.setAmount";
+    amount.payload = {{"amount",0.0}};
+    const auto change = OpJournal(*f.store).commit(amount);
+    require(change.ok,"manual amount during volume preview: "+change.error);
+    require(f.coordinator->drain(100).status.ok(),"adopt groove change during gesture");
+    if (promote) require(volume->commit().status.ok(),"promote mixer gesture");
+    else f.cancel(*volume,"cancel mixer preview after the groove override");
+    check(f.session.overriddenLanes().contains(8),"Main groove remains overridden");
+    f.notes({100},"promoted gesture uses manual groove");
+    OpRequest mute;
+    mute.opType = "chain.setMute";
+    mute.payload = {{"id",13},{"muted",true}};
+    require(OpJournal(*f.store).commit(mute).ok && f.session.refresh(*f.store),"refresh only the rack switch");
+    f.view.refresh(*f.store);
+    OpRequest insert;
+    insert.opType = "note.insert";
+    insert.payload = {{"clip",4},{"note",43},{"start",120120},{"dur",12012},{"key",65},{"vel",90}};
+    const auto edit = f.view.prepareLocalEdit(*f.store,insert);
+    require(edit && OpJournal(*f.store).commit(insert).ok && f.view.applyLocalEdit(*f.store,*edit),
+            "insert a note after releasing the fader");
+    require(f.session.refreshLocalEdit(*f.store,f.view).value_or(false),"use local MIDI refresh");
+    f.notes({100,500},"local MIDI edit preserves the promoted groove override");
+
+    auto delay = f.begin(g::scalarProducer({g::ScalarKind::TrackDelay, 1}), g::Strategy::Structural);
+    f.update(*delay, std::make_unique<g::ScalarInput>(-21), "Track Delay preview over manual groove");
+    require(f.session.setDelayCompensation(false), "rebuild the grooved clip while suspending Track Delay");
+    f.cancel(*delay, "cancel the delay after rebuilding the grooved clip");
+    check(!f.session.graph().currentGraph()->delayCompensation() && f.session.overriddenLanes().contains(8),
+          "cancelling a delay keeps both the new compensation setting and the manual groove");
+    f.notes({100,500},"cancel graph keeps both attacks at the manually overridden timing");
+}
+
 void foreignAndCommit(Precision precision) {
     Fixture f(precision);
     auto volume = f.begin(g::scalarProducer({g::ScalarKind::TrackVolume, 1}));
@@ -1550,6 +1609,8 @@ void countInAcrossGesture(Precision precision) {
 } // namespace
 int main() {
     for (const auto precision : {Precision::Float32, Precision::Float64}) {
+        try { grooveAfterPreview(precision,true); grooveAfterPreview(precision,false); }
+        catch (const std::exception& e) { check(false,std::string("groove gesture: ")+e.what()); }
         try { trackDelay(precision); rebuildAcrossGesture(precision); }
         catch (const std::exception& exception) { check(false, std::string("unexpected Track Delay fixture exception: ") + exception.what()); }
         try { hardwareThroughStructure(precision); scalars(precision); relativeScalars(precision); relativeScalarAtomicFailure(precision); relativeScalarForeign(precision); switches(precision); foreignAndCommit(precision); structure(precision); automationPreview(precision); largeBlockPreview(precision); firstScalarOverAutomation(precision); pedalAcrossPreview(precision); linkAcrossGesture(precision); performedTempoAcrossGesture(precision); countInAcrossGesture(precision); retainedRefusal(precision); nativeMaterialGuard(precision); idleDrainReadsNoImage(precision); referenceAndCue(precision); }
