@@ -13950,6 +13950,30 @@ void outsideWhenQuiet(const std::filesystem::path &dir) {
     }
 }
 
+void outsideFirstUndo(const std::filesystem::path &dir) {
+    for (const bool patch : {false, true}) {
+        SharedWindows pair(dir / (patch ? "patch-undo.adi" : "knob-undo.adi"));
+        const auto changed = [&] {
+            return patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8);
+        };
+        if (patch) {
+            pair.instance(*pair.other)->patch = 9;
+            check(pair.other->capturePluginState(), "save the first opaque patch");
+        } else {
+            pair.turn(*pair.other, "gain", 0.8);
+        }
+        pair.first->tick(100);
+        check(changed(), "the first edit reaches the other window");
+        check(pair.other->ops().undo().ok && pair.other->synchronise(), "undo the first device edit");
+        pair.first->tick(200);
+        check(pair.follows("gain", 0.25) && pair.instance(*pair.first)->patch == 1 && pair.savesCleanly(),
+              "outside Undo restores the opening sound without recreating the removed row");
+        check(pair.other->ops().redo().ok && pair.other->synchronise(), "redo the first device edit");
+        pair.first->tick(300);
+        check(changed() && pair.savesCleanly(), "outside Redo still restores the newer sound");
+    }
+}
+
 void outsideDeviceEdits(const std::filesystem::path &path) {
     const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
         if (request.ref && request.ref->uid == "test.outside-device")
@@ -14940,6 +14964,7 @@ int main(int argc, char **argv) {
         outsideAfterLocalKnob(daily.path());
         outsideDeferredKnob(daily.path());
         outsideWhenQuiet(daily.path());
+        outsideFirstUndo(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
     }

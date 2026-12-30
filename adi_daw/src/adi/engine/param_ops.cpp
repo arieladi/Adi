@@ -225,6 +225,9 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
     };
     struct Attached {
         Recorded recorded;
+        // First-touch inverses remove rows. Keep only the openings we witnessed.
+        std::map<std::string, double> outsideKnobOpenings;
+        std::map<std::string, std::vector<std::byte>> outsideStateOpenings;
         bool outsideConflict = false;
         bool outsideRetry = false;
         bool recalledOutside = false;
@@ -1073,6 +1076,8 @@ bool ParamOps::Runtime::attachImpl(std::int64_t deviceId, device::DeviceInstance
     a.inst = &inst;
     a.session = session;
     a.recorded = rec ? *rec : Recorded{};
+    a.outsideKnobOpenings.clear();
+    a.outsideStateOpenings.clear();
     a.outsideConflict = false;
     a.outsideRetry = false;
     a.recalledOutside = false;
@@ -2586,14 +2591,34 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
             }
         }
         auto& attached = *attachedPtr;
-        // A removed row has no value to replay. Do not recreate it from
-        // this instance on save.
-        if (std::any_of(attached.recorded.stateRoles.begin(), attached.recorded.stateRoles.end(),
-                        [&](const auto& row) { return !saved.stateRoles.contains(row.first); }) ||
-            std::any_of(attached.recorded.parameters.begin(), attached.recorded.parameters.end(),
-                        [&](const auto& row) { return !saved.parameters.contains(row.first); })) continue;
+        // Undo of the first edit restores the opening and then clears the row.
+        // Never guess a default for an edit already present when we opened.
+        auto& knobs = attached.outsideKnobOpenings;
+        auto& states = attached.outsideStateOpenings;
+        const auto missingOpening = [](const auto& prior, const auto& next, const auto& openings) {
+            return std::ranges::any_of(prior, [&](const auto& row) {
+                return !next.contains(row.first) && !openings.contains(row.first);
+            });
+        };
+        if (missingOpening(attached.recorded.stateRoles, saved.stateRoles, states) ||
+            missingOpening(attached.recorded.parameters, saved.parameters, knobs)) continue;
+        for (const auto& [key, value] : attached.committed.parameters)
+            if (!attached.recorded.parameters.contains(key) && saved.parameters.contains(key))
+                knobs[key] = value;
+        for (const auto& [role, bytes] : live.roles)
+            if (!attached.recorded.stateRoles.contains(role) && saved.stateRoles.contains(role))
+                states[role] = bytes;
         bool accepted = true;
         bool stateLoaded = false;
+        for (const auto& [role, bytes] : states) {
+            if (saved.stateRoles.contains(role)) continue;
+            const auto refused = owner.stats_.statesRefused;
+            (void)owner.appliedStateBytes({{"dev", id}, {"role", role}, {"liveHash", bytesHash(bytes)}},
+                                          bytes, true, nowMs, true);
+            if (owner.stats_.statesRefused != refused) { accepted = false; break; }
+            stateLoaded = true;
+        }
+        if (!accepted) continue;
         for (const auto& [role, hash] : saved.stateRoles) {
             const auto prior = attached.recorded.stateRoles.find(role);
             if (prior != attached.recorded.stateRoles.end() && prior->second == hash) continue;
@@ -2603,6 +2628,19 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
             (void)owner.appliedStateBytes({{"dev", id}, {"role", role}, {"hash", hash}}, *bytes, true, nowMs);
             if (owner.stats_.statesRefused != refused) { accepted = false; break; }
             stateLoaded = true;
+        }
+        if (!accepted) continue;
+        for (const auto& [key, value] : knobs) {
+            if (saved.parameters.contains(key)) continue;
+            if (!stateLoaded) {
+                const auto refused = owner.stats_.appliedRefused, unknown = owner.stats_.unknownParam;
+                (void)owner.appliedImpl({{"dev", id}, {"param", key}, {"norm", value}}, nowMs, false, true);
+                if (owner.stats_.appliedRefused != refused || owner.stats_.unknownParam != unknown) {
+                    accepted = false;
+                    break;
+                }
+            }
+            (void)owner.appliedImpl({{"dev", id}, {"param", key}, {"norm", nullptr}}, nowMs, false, true);
         }
         if (!accepted) continue;
         // A state load can move all knobs. Replay the complete overlay when
@@ -2632,6 +2670,8 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
             if (!owner.readSnapshotImage(attached, live).ok()) continue;
             attached.committed = std::move(live);
         }
+        std::erase_if(knobs, [&](const auto& row) { return !saved.parameters.contains(row.first); });
+        std::erase_if(states, [&](const auto& row) { return !saved.stateRoles.contains(row.first); });
         attached.recalledOutside = true;
         attached.recorded = std::move(saved);
         attached.outsideConflict = false;
