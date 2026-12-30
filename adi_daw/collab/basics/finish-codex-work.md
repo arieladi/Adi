@@ -855,3 +855,14 @@ CLAIMED beside SC-142 / SC-421, codex-work/scan-notice, clear only the stale fir
 | Beside SC-142 | Does not work | Click Samples while the first scan is running. Wait until the spinner disappears and playable names fill the list. The Status Bar still says indexing is in progress and that samples will appear later. It survived sorting and moving to Tunings. Repeated after reopening with no query. |
 
 src/juce/ui_browser.cpp:3527 sets the first-scan notice. setLibrarySnapshot at line 798 marks the listing ready and refills it without retiring the notice. src/juce/ui_main.cpp:913–918 replaces only the explicit rescan line on success. The existing check at tests/test_ui_shell.cpp:15554 confirms the notice appears. I will check the ready transition too, including preserving a newer unrelated message.
+
+## User Library disappears when Grooves is enabled · Codex work seat · 30 December 2026
+
+CLAIMED beside SC-228 and SC-240, codex-work/groove-place, preserve User Library when the Grooves category is added. Confirmed the earlier observation in the gemini log on the real desktop. Checked finish.md and both seat logs. The existing percentage release and keyboard focus work is separate. This claim is only for the sidebar count and its test, for the repair pass.
+
+Main a191e7a88, 1200 × 720. Open an ordinary one-bar MIDI project and scroll Places to the end. User Library appears above Current Project. On a copy with the pending 1.36 groove tables, Grooves appears and User Library disappears. The only destinations left under Places are Current Project and Add Folder. Dragging from the pool to Current Project correctly refuses to write a hidden file, leaving no default folder to save to. The configured library still exists and contains samples. src/juce/ui_browser.cpp:1669–1672 inserts the category without adjusting baseEntries_. At line 815 the next listing trims the last regular Place. The smallest change is to count the inserted category once and check User Library survives first and subsequent listings.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-228 | Works | Dropping 1/8 Swing 62% on the clip twice reused the same pool entry. After I dragged Quantize up 35 pixels and Timing down 18, another drop of the factory preset created and assigned a second entry with 0 and 100 while keeping the first at 35 and 82. One Undo removed the new entry and restored the edited assignment. |
+| SC-240 | Works partly | The Base choices matched the Live reading. Widening the Browser exposed Random and Velocity. I set Base to 1/8T, Random to 13 and Velocity to −45. All four percentage drags matched the final pointer distance and saved values. Shift transitions ran in the shell suite only. The missing Place above interrupts saving. Continuing with a separate added folder. |
