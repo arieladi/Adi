@@ -63,6 +63,7 @@ public:
     Impl(Executor owner, AppControlOptions config)
         : options(std::move(config)),
           currentTier(options.tier), currentMaxOps(options.limits.maxOps), currentMinute(options.maxOpsPerMinute),
+          currentAgentToolTimeoutMs(std::max<std::int64_t>(1, options.agentToolTimeout.count())),
           service([owner = std::move(owner), alive = std::weak_ptr<int>(lifetime)](Task task) {
               owner([alive, task = std::move(task)] { if (alive.lock()) task(); });
           }, grants),
@@ -118,11 +119,19 @@ public:
             response->ready.notify_one();
         });
         std::unique_lock lock(response->mutex);
-        using namespace std::chrono_literals;
-        if (!response->ready.wait_for(lock, stop, 10s, [&] { return response->outcome.has_value(); })) {
-            pending->abandon();
-            return Outcome::fail(stop.stop_requested() ? errc::AgentStopped : errc::DeadlinePassed,
-                                 "the agent tool call ended while waiting for ADI");
+        const auto done = [&] { return response->outcome.has_value(); };
+        const auto timeout = std::chrono::milliseconds{currentAgentToolTimeoutMs.load()};
+        if (!response->ready.wait_for(lock, stop, timeout, done)) {
+            const bool abandoned = pending->abandon();
+            if (stop.stop_requested())
+                return Outcome::fail(errc::AgentStopped, "the agent run stopped");
+            if (abandoned)
+                return Outcome::fail(errc::DeadlinePassed,
+                                     "the agent tool call ended while waiting for ADI");
+            // The owner thread already took the call; a write may already have
+            // committed, so wait for its real outcome unless the run stops.
+            if (!response->ready.wait(lock, stop, done))
+                return Outcome::fail(errc::AgentStopped, "the agent run stopped");
         }
         return std::move(*response->outcome);
     }
@@ -283,6 +292,7 @@ public:
     AppControlOptions options;
     std::atomic<Tier> currentTier;
     std::atomic<std::size_t> currentMaxOps, currentMinute;
+    std::atomic<std::int64_t> currentAgentToolTimeoutMs;
     const std::string agentCredential = makeSessionToken();
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
     GrantTable grants;
@@ -324,6 +334,7 @@ void AppControl::configure(AppControlOptions options) {
     impl_->currentTier.store(impl_->options.tier);
     impl_->currentMaxOps.store(impl_->options.limits.maxOps);
     impl_->currentMinute.store(impl_->options.maxOpsPerMinute);
+    impl_->currentAgentToolTimeoutMs.store(std::max<std::int64_t>(1, impl_->options.agentToolTimeout.count()));
 }
 std::optional<SessionDiscovery> AppControl::session() const { return impl_->activeSession; }
 void AppControl::attach(ui::ProjectDocument* doc) { impl_->attach(doc); }

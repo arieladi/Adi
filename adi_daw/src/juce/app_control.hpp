@@ -5,6 +5,7 @@
 #include "adi/control/methods.hpp"
 #include "adi/control/session_discovery.hpp"
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <span>
@@ -29,6 +30,7 @@ struct AppControlOptions {
     Tier tier = Tier::Propose;
     agent::Limits limits;
     std::size_t maxOpsPerMinute = 6000;
+    std::chrono::milliseconds agentToolTimeout{10000};
 };
 
 struct AgentStopReport {

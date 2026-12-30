@@ -18,8 +18,10 @@
 #define CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND 1
 #endif
 #include <httplib.h>
+#include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -31,6 +33,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -163,6 +166,38 @@ int bindingHelper() {
         return 0;
     }
     helperSend({{"type", "answer"}, {"id", id}, {"text", "The original project closed"}});
+    helperSend({{"type", "ended"}, {"id", id}, {"reason", "completed"}});
+    return 0;
+}
+
+int slowApplyHelper() {
+    const auto start = helperReceive();
+    if (!start.is_object()) return 2;
+    const auto id = start.value("id", std::string{});
+    if (start.value("type", std::string{}) == "check") {
+        helperSend({{"type", "ready"}, {"id", id}, {"ok", true}});
+        return 0;
+    }
+    if (start.value("type", std::string{}) != "run") return 3;
+    const auto head = Json::parse(start.at("request").get_ref<const std::string&>(), nullptr, false);
+    const Json edit = {{"baseHead", head}, {"request", "Apply while slow on owner"},
+                       {"ops", Json::array({{{"op", "track.rename"},
+                                             {"payload", {{"id", 101}, {"name", "Applied once"}}}}})}};
+    helperSend({{"type", "tool"}, {"id", id}, {"call", "slow-apply"},
+                {"name", "changeset_propose"}, {"args", edit}});
+    const auto reply = helperReceive();
+    if (!reply.is_object() || reply.value("call", std::string{}) != "slow-apply") {
+        helperSend({{"type", "ended"}, {"id", id}, {"reason", "bad_reply"}});
+        return 0;
+    }
+    if (reply.contains("error")) {
+        const int code = reply.at("error").value("code", 0);
+        helperSend({{"type", "ended"}, {"id", id},
+                    {"reason", code == errc::DeadlinePassed ? "deadline_passed" : "other_error"}});
+        return 0;
+    }
+    const auto status = reply.at("result").value("status", std::string{});
+    helperSend({{"type", "answer"}, {"id", id}, {"text", status}});
     helperSend({{"type", "ended"}, {"id", id}, {"reason", "completed"}});
     return 0;
 }
@@ -558,13 +593,79 @@ void testLiveDragAndSyncGuard() {
     app.stop();
 }
 
+void testAgentToolTimeoutAfterTaken(const std::filesystem::path& executable) {
+    test::TempDirectory temp("app_control", "agent_timeout");
+    useTestHome(temp.path() / "home");
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "Slow apply.adi", true, {}, error);
+    if (!document) throw std::runtime_error("open slow apply document: " + error);
+    OpRequest create;
+    create.opType = "track.create";
+    create.payload = {{"id", 101}, {"kind", "audio"}, {"name", "Original"}, {"index", 0}};
+    require(document->ops().submit(std::move(create)).ok, "create track for timeout test");
+    const auto uuid = document->store().projectUuid();
+    const auto headBefore = OpJournal(document->store()).headSeq();
+    require(headBefore.has_value(), "slow apply fixture has a head");
+
+    OwnerTurns owner;
+    AppControlOptions options;
+    options.tier = Tier::Apply;
+    options.agentToolTimeout = 500ms;
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options));
+    app.attach(document.get());
+
+    AgentLaunch launch;
+    launch.command.executable = executable;
+    launch.command.arguments = {"--slow-apply-helper"};
+    launch.provider.kind = AgentProviderKind::Faux;
+    launch.provider.model = "fixture-model";
+    require(app.checkAgent(launch, uuid).canAnswer(), "slow-apply faux helper is ready");
+
+    // 1. Owner takes the call before the timeout, then finishes committing after it.
+    auto runTaken = std::async(std::launch::async, [&] {
+        return app.runAgent(launch, uuid, dumpJson(Json(*headBefore)));
+    });
+    auto takenTurn = owner.takeFor(30s);
+    require(static_cast<bool>(takenTurn), "agent proposal reached the owner queue");
+    std::atomic<bool> slept{false};
+    sqlite3_progress_handler(
+        document->store().db().getHandle(), 1,
+        [](void* arg) -> int {
+            auto* flag = static_cast<std::atomic<bool>*>(arg);
+            if (!flag->exchange(true)) std::this_thread::sleep_for(900ms);
+            return 0;
+        },
+        &slept);
+    takenTurn();
+    sqlite3_progress_handler(document->store().db().getHandle(), 0, nullptr, nullptr);
+    const auto takenResult = runTaken.get();
+    const auto headAfter = OpJournal(document->store()).headSeq();
+    require(slept.load() && takenResult.reason == "completed" && takenResult.answer == "applied" &&
+            headAfter != headBefore && document->view().committed()->findTrack(101)->name == "Applied once",
+            "an already-taken agent tool call waits for its real outcome instead of returning DeadlinePassed");
+
+    // 2. Owner never takes the call before the timeout: abandon wins and late turn skips.
+    auto runAbandoned = std::async(std::launch::async, [&] {
+        return app.runAgent(launch, uuid, dumpJson(Json(*headAfter)));
+    });
+    auto abandonedTurn = owner.takeFor(30s);
+    require(static_cast<bool>(abandonedTurn), "second proposal queued on owner");
+    const auto abandonedResult = runAbandoned.get();
+    abandonedTurn();
+    require(abandonedResult.reason == "deadline_passed" &&
+            OpJournal(document->store()).headSeq() == headAfter,
+            "an untaken agent tool call is abandoned cleanly on timeout without committing late");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--binding-helper") return bindingHelper();
+        if (argc == 2 && std::string_view(argv[1]) == "--slow-apply-helper") return slowApplyHelper();
         testAppControl(std::filesystem::absolute(argv[0]));
         testLiveDragAndSyncGuard();
+        testAgentToolTimeoutAfterTaken(std::filesystem::absolute(argv[0]));
         std::puts("PASS -- loopback app control, consent, review, Stop Agent and shutdown");
         return 0;
     } catch (const std::exception& exception) {
