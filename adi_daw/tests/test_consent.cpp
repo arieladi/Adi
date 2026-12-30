@@ -5,6 +5,7 @@
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -14,6 +15,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -281,6 +284,39 @@ void testPluginServerBinding() {
           "reopening the original and the local ledger preserves its grant");
 }
 
+void testConcurrentLockContention() {
+    std::puts("[concurrent readers and grants wait instead of failing closed]");
+    LedgerFixture fixture("contention");
+    const auto readReq = readRequest();
+    check(fixture.ledger.grant(readReq, ConsentTerm::UntilRevoked, kNow), "seed concurrent read grant");
+
+    auto writeReq = readRequest();
+    writeReq.projectUuid = "project-two";
+
+    std::atomic<int> unavailable{0};
+    std::atomic<int> grantFailures{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&] {
+            ConsentLedger reader(fixture.path);
+            for (int i = 0; i < 25; ++i) {
+                if (reader.authorize(readReq, kNow) != ConsentDecision::Allowed)
+                    unavailable.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    workers.emplace_back([&] {
+        ConsentLedger writer(fixture.path);
+        for (int i = 0; i < 25; ++i) {
+            if (!writer.grant(writeReq, ConsentTerm::OneHour, kNow))
+                grantFailures.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    for (auto& w : workers) w.join();
+    check(unavailable.load() == 0, "concurrent authorizes do not fail spuriously with Unavailable");
+    check(grantFailures.load() == 0, "concurrent user approvals are not dropped on lock contention");
+}
+
 }  // namespace
 
 int main() {
@@ -291,6 +327,7 @@ int main() {
         testBadLocalFiles();
         testLocality();
         testPluginServerBinding();
+        testConcurrentLockContention();
     } catch (const std::exception& e) {
         check(false, e.what());
     }
