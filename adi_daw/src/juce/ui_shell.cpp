@@ -6361,11 +6361,8 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
         return fail(std::move(edit.refusal));
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
-    edit.ops.front().selBefore = session_.advisory();
-    const auto result = submitRoutingBatch(submitter_, std::move(edit.ops), validateAudioRouting);
-    if (!result)
-        return fail(result.error);
-    arrangement.followPaused = true;
+    if (!submitRoutingEdits(std::move(edit.ops)))
+        return false;
     arrangement.geometry.selection.track = edit.select;
     arrangement.geometry.selection.toTrack = 0;
     arrangement.geometry.selection.picked.clear();

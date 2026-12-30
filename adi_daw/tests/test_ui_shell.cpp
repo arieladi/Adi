@@ -3423,9 +3423,11 @@ void moveAndUngroupRoutingValidation(AppCommands &commands, const std::filesyste
 
     // 3. Clearing the cycle lets Ungroup succeed.
     check(root.setTrackAudioOutput(8, 1), "restore Group 1 Audio To Main");
-    check(root.groupTracks(true, 11) && document->synchronise() &&
+    root.say("prior status");
+    const int editsBeforeUngroup = edits;
+    check(root.groupTracks(true, 11) && edits == editsBeforeUngroup + 1 && root.error().empty() &&
               root.current()->findTrack(11) == nullptr && root.current()->findTrack(10)->parent == 8,
-          "valid Ungroup succeeds once the parent output no longer feeds the child");
+          "valid Ungroup runs edited()/afterEdit immediately and clears prior status");
     root.frame();
 
     // 4. Top-level Return routed to Audio To Track 12 cannot be dragged into Group 8 with that route intact.
