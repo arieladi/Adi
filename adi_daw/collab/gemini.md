@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/save-rescue` at `a20f254b4` — LAND
+
+- **Branch:** `codex/save-rescue` (`a20f254b4`, J95-1..J95-4 review repairs over `5d561a7c6`: commits `b79e7bc91`, `5141d87f6`, `9a5f5bb19`, `a20f254b4` + merge of `origin/main` `b7f72dcc8`)
+- **Diff checked (delta over `5d561a7c6`):** `adi_daw/src/adi/{library_transfer.{hpp,cpp},material_commands.cpp,project_files.cpp}`, `adi_daw/src/adi/media/{collect_export.cpp,media_ops.{hpp,cpp},separated_stems.cpp,stem_import.cpp}`, `adi_daw/src/adi/render/queue.cpp`, `adi_daw/src/adi/ui/project_document.cpp`, and 6 test files
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`) and vs `codex/session-rescue` (`5792e2354`). Note for landing: expected keep-both conflicts with `codex/copy-samples-in` (`0a58051c8`) in `material_commands.cpp`, `stem_import.cpp`, and `test_material_commands.cpp`.
+- **Verdict:** **LAND** (updates earlier review of `5d561a7c6`)
+- **Summary:**
+  - **J95-1 (`media_ops.{hpp,cpp}`, `project_files.cpp:388-401`):** `networkMediaAction(oldFolder, untitled->canonicalSource, physicalSource, newFolder)` authorizes media on the source project's own mapped drive or DFS physical share (refusing foreign shares even if the destination lives on that foreign share) before choosing `Link` vs `Copy`.
+  - **J95-2 (`project_files.cpp:386`):** Uses non-throwing `fs::is_regular_file(primary, ec) && !ec` so a missing or looping symlink on a network share stays missing instead of aborting the project copy.
+  - **J95-3 (`project_files.cpp:1892-1897`):** Distinguishes reusing identical library/destination audio under `ShareLibraryMedia` (keeping `copied.durable = true` on first save) from reusing a file from a prior retry (`previous->publishedMedia.contains(destination)` inherits `previous->durable`).
+  - **J95-4 (`collect_export.cpp`, `material_commands.cpp`, `separated_stems.cpp`, `stem_import.cpp`, `project_files.cpp`, `library_transfer.{hpp,cpp}`, `render/queue.cpp`, `project_document.cpp`):** Extends `store.projectFileMoved()` checks (both pre-stage and inside `beforeCommit` / pre-commit) and non-recursive `fs::create_directory` across all 8 remaining project writers (`extractMedia`, material imports/bounces/consolidate/crops/fades, separated stems, NI stem import, `backup::prepare`, `library::save` into Current Project, `PinnedProject::capture`, and MIDI recovery take files).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Save a song opened from a mapped drive or DFS share to a local folder when one audio file is a looping/missing symlink or points to an unrelated share:** **Does NOT abort saving the rest of the song or leak files from an unauthorized share.** `fs::is_regular_file(primary, ec) && !ec` (`project_files.cpp:386`) skips looping/missing links cleanly (`test_collect_export.cpp:264-279`), and `networkMediaAction` (`media_ops.cpp:384-395`) requires `pathAllowedFromProject` against the source folder or its own physical network share before allowing `Copy` or `Link` (`test_collect_export.cpp:248-263`).
+  2. **First-save an untitled network song into a folder that already has an identical verified audio file, OR retry a save whose earlier flush was unconfirmed:** **Does NOT emit a false durability warning/retain the untitled song on library reuse, and does NOT lose the unconfirmed-flush guard on retry.** `writeFileCopy` (`project_files.cpp:1892-1897`) propagates `previous->durable` whenever `previous->publishedMedia.contains(destination)`, while keeping `copied.durable` true for first-time `ShareLibraryMedia` matches (`test_collect_export.cpp:280-303`).
+  3. **Move or replace the open project folder in the OS, then run Extract Media, Import/Bounce/Consolidate/Crop/Fades, Stem Separation, NI Stem Import, Backup, Save to Current Project, Render Pinned Copy, or MIDI Recovery Record:** **Does NOT write orphan files into a recreated/replacement folder or remove embedded chunks.** All 8 writers check `projectFileMoved()` (or `pathHasIdentity` in `library::save`) before staging and again right before commit, and use non-recursive `fs::create_directory` so a missing project folder is never recreated.
+
+---
+
 ## 2026-12-30 — Review: `codex/waveform-cancel` at `1ce400cc8` — LAND
 
 - **Branch:** `codex/waveform-cancel` (`1ce400cc8`, SC-192, SC-202, SC-225: cancel held Clip View marker, loop, Warp marker, and Note Editor ruler drags on Escape or Undo)
