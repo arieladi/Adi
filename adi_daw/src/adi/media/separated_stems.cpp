@@ -161,7 +161,7 @@ PreparedSeparation prepareSeparatedStems(Store& store,const SeparationResult& re
             require(fs::is_regular_file(fs::symlink_status(path)),"stem result must be a real regular file");
             const auto bytes=fs::file_size(path);require(bytes<=options.maximumBytes-total,"stem result exceeds byte budget");total+=bytes;sizes.push_back(bytes);
         }
-        tick(options);data->folder=reserve(projectFolder(store));
+        tick(options);require(!store.projectFileMoved(),kProjectMoved);data->folder=reserve(projectFolder(store));
         for(std::size_t i=0;i<result.stems.size();++i) {
             const auto& stem=result.stems[i];const auto source=root/pathFromUtf8(stem.file);
             const auto path=data->folder/("stem-"+std::to_string(i)+".wav");copy(source,path,sizes[i],options);
@@ -232,12 +232,14 @@ CommitResult commitSeparatedStems(Store& store,PreparedSeparation& prepared,std:
     try {
         require(store.clientId()==data->client && store.path()==data->project && generation==data->options.documentGeneration,"stem result belongs to another document/client/generation");
         require(!store.readOnly(),"stem result project is read-only");
+        require(!store.projectFileMoved(),kProjectMoved);
         require(!extra.expectHead || *extra.expectHead==data->head,"caller head policy differs from captured stem result");
         tick(data->options);CommitOptions options;options.expectHead.emplace(data->head);
-        options.beforeCommit=[data,extra](SQLite::Database& db,std::int64_t txn,std::string& error) {
+        options.beforeCommit=[&store,data,extra](SQLite::Database& db,std::int64_t txn,std::string& error) {
             try {
+                require(!store.projectFileMoved(),kProjectMoved);
                 const auto folder=data->folder.parent_path()/"audio";
-                require(!fs::is_symlink(fs::symlink_status(folder)),"stem audio folder must not be a symlink");fs::create_directories(folder);
+                require(!fs::is_symlink(fs::symlink_status(folder)),"stem audio folder must not be a symlink");fs::create_directory(folder);
                 for(std::size_t i=0;i<data->assets.size();++i) {
                     tick(data->options);const auto& asset=data->assets[i];
                     const auto verified=blake3File(asset.privateFile,data->options.stop);

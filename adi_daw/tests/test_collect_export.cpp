@@ -6,6 +6,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/media/blake3.hpp"
 #include "adi/store.hpp"
+#include "adi/project_backup.hpp"
 #include "adi/digest.hpp"
 #include "adi/check.hpp"
 #include "adi/history.hpp"
@@ -26,6 +27,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+namespace adi::media::detail { extern thread_local std::string testNetworkMount; }
 #endif
 namespace {
 using namespace adi;
@@ -240,6 +244,108 @@ void collection() {
 bool resolves(Store& store,std::int64_t id) {
     std::string error;
     return !media::resolveMedia(media::projectFolder(store),media::mediaRow(store.db(),id),error).empty();
+}
+void networkSourceAliases() {
+    using Action = media::NetworkMediaAction;
+    const fs::path mapped = R"(Z:\Song)", referral = R"(\\domain\music\Song)";
+    const fs::path physical = R"(\\storage\audio\Song)", sample = R"(\\storage\audio\Library\take.wav)";
+    const fs::path elsewhere = R"(\\storage\other\Song)", foreign = R"(\\storage\other\take.wav)";
+    const fs::path local = "local";
+    check(media::networkMediaAction(mapped, physical, sample, local) == Action::Copy,
+          "a mapped project can copy a file from its physical share");
+    check(media::networkMediaAction(referral, physical, sample, local) == Action::Copy,
+          "a project reached through a referral can copy its authorized media");
+    check(media::networkMediaAction(mapped, physical, sample, physical) == Action::Link,
+          "a destination on the physical share can keep the link");
+    check(media::networkMediaAction(referral, physical, foreign, elsewhere) == Action::Refuse &&
+              media::networkMediaAction(mapped, physical, foreign, local) == Action::Refuse,
+          "the destination cannot authorize a source link to another share");
+}
+void networkMissingFile() {
+#if defined(__linux__)
+    Fixture f;
+    test::TempDirectory local{"collect_export", "missing"};
+    f.add("audio/take.wav", "a take", 1);
+    const auto take = f.temp.path() / "audio" / "take.wav";
+    fs::remove(take);
+    fs::create_symlink(take.filename(), take);
+    struct Reset { ~Reset() { media::detail::testNetworkMount.clear(); } } reset;
+    media::detail::testNetworkMount = media::pathUtf8(fs::canonical(f.temp.path()));
+    const auto target = local.path() / "Copy.adi";
+    const auto result = f.store->saveCopy(target);
+    check(result.ok && fs::is_regular_file(target) && fs::is_symlink(take),
+          "a looping link to missing media does not prevent saving the rest of a network project");
+#endif
+}
+void networkFirstSave() {
+#if defined(__linux__)
+    Fixture f;
+    test::TempDirectory local{"collect_export", "first"};
+    const auto folder = f.temp.path() / "Untitled";
+    fs::create_directory(folder);
+    const auto song = folder / "Untitled.adi";
+    StoreError error{};
+    f.store = Store::createEmpty(song, error);
+    if (!f.store) throw std::runtime_error("prepare a private network project");
+    f.store->db().exec("INSERT INTO project(id,name) VALUES(1,'Untitled')");
+    f.add("Untitled/audio/take.wav", "a take", 1);
+    const auto target = local.path() / "First.adi";
+    fs::create_directory(local.path() / "audio");
+    const auto audio = local.path() / "audio" / "take.wav";
+    write(audio, "a take");
+    struct Reset { ~Reset() { media::detail::testNetworkMount.clear(); } } reset;
+    media::detail::testNetworkMount = media::pathUtf8(fs::canonical(f.temp.path()));
+    const auto result = f.store->saveUntitledAs(target);
+    f.store->finishUntitledSave();
+    check(result.ok && result.warning.find("durability") == std::string::npos && !fs::exists(song) &&
+              resolves(*f.store, 1) && read(audio) == "a take" && !fs::exists(audio.parent_path() / "take (2).wav"),
+          "first save can reuse matching audio without reporting a failed flush or retaining the unnamed song");
+#endif
+}
+void networkSongToLocal() {
+#if defined(__linux__)
+    Fixture f;
+    test::TempDirectory local{"collect_export", "local"};
+    const auto share = f.temp.path();
+    fs::create_directory(share / "Song");
+    const auto song = share / "Song" / "Music.adi";
+    if (!f.store->saveAs(song).ok) throw std::runtime_error("prepare network song");
+    struct Reset { ~Reset() { media::detail::testNetworkMount.clear(); } } reset;
+    media::detail::testNetworkMount = media::pathUtf8(fs::canonical(share));
+    f.add("Song/audio/kick.wav", "project", 1);
+    f.add("Library/kick.wav", "library", 2);
+    const auto target = [&](const char* folder) {
+        fs::create_directory(local.path() / folder);
+        return local.path() / folder / "Music.adi";
+    };
+    const auto plays = [](const fs::path& path) {
+        StoreError error{};
+        auto opened = Store::open(path, error, true);
+        return opened && resolves(*opened, 1) && resolves(*opened, 2);
+    };
+    std::string error;
+    check(resolves(*f.store, 2) && !media::pathAllowedFromProject(local.path(), share / "Library/kick.wav",
+          media::pathUtf8(share / "Library/kick.wav"), error), "the share is accessible only from its own project");
+    backup::Job job;
+    if (!backup::prepare(*f.store, 1700000000000000LL, job).ok) throw std::runtime_error("prepare backup");
+    const auto backed = backup::write(job);
+    check(backed.file.ok && !fs::exists(backed.path.parent_path() / "audio"), "a same-share backup keeps links");
+    const auto recovery = target("Recovered");
+    check(backed.file.ok && backup::recover(backed.path, recovery).ok && plays(recovery),
+          "a recovered local project can read both network samples");
+    const auto archive = local.path() / "Song.zip";
+    const auto exported = media::collectExport(song, archive);
+    ZipReader zip(archive);
+    const auto unpacked = local.path() / "Unpacked";
+    check(exported.ok && zip.ready && zip.extract(unpacked) && plays(unpacked / "Music.adi"),
+          "a collected ZIP from a network song plays locally");
+    const auto copy = target("Copy");
+    check(f.store->saveCopy(copy).ok && plays(copy), "a local copy plays both same-name network samples");
+    const auto saved = target("Saved");
+    check(f.store->saveAs(saved).ok && resolves(*f.store, 1) && resolves(*f.store, 2) &&
+              read(share / "Song/audio/kick.wav") == "project" && read(share / "Library/kick.wav") == "library",
+          "Save As brings both samples along and preserves the network originals");
+#endif
 }
 void collectTakeLaneMedia() {
     Fixture f;
@@ -509,6 +615,20 @@ void legacy(Fixture& f, bool upgraded, bool badSecond = false) {
     adi::test::dropObjectsAddedAfter(db, 1);
     db.exec(upgraded ? "PRAGMA user_version=1001" : "PRAGMA user_version=1000");
     for (const auto& sql : mediaTriggers) db.exec(sql);
+}
+void extractAfterMove() {
+#if !defined(_WIN32)
+    Fixture f;
+    const auto folder = f.temp.path() / "Open";
+    fs::create_directory(folder);
+    if (!f.store->saveAs(folder / "Song.adi").ok) throw std::runtime_error("extraction fixture");
+    legacy(f, false);
+    const auto state = digestProject(*f.store).text;
+    fs::rename(folder, f.temp.path() / "Moved");
+    const auto result = media::extractMedia(*f.store);
+    check(!result.ok && !fs::exists(folder) && digestProject(*f.store).text == state,
+          "extracting embedded media cannot recreate a moved folder or remove its chunks");
+#endif
 }
 void extraction(bool upgraded) {
     Fixture f; legacy(f, upgraded);
@@ -898,6 +1018,11 @@ void digestRemovalAndFifo() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
+        networkSourceAliases();
+        networkMissingFile();
+        networkFirstSave();
+        networkSongToLocal();
+        extractAfterMove();
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectionRefusals(); collectRelink(); collectKeptAudio(); outsideArchive(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);
         resolution(); rollbackAndCli(); replacementDuringRollback(); ownedPublicationRemoval(); documentRollbackWarning();

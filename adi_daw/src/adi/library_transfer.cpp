@@ -255,6 +255,10 @@ Item capture(Store &store, Id track, std::optional<Id> clip) {
     SQLite::Transaction snapshot(db);
     item.clip = clip;
     item.folder = media::projectFolder(store);
+    item.sourceProject = store.path();
+    std::error_code identityError;
+    item.sourceIdentity = media::readFileIdentity(item.sourceProject, identityError);
+    if (store.projectFileMoved()) item.sourceIdentity.reset();
     const auto collect = [&](Id source) {
         const auto &image = item.tracks.emplace_back(detail::captureLibraryRows(db, source, clip));
         for (const auto &entry : image.at("rows")) {
@@ -399,7 +403,7 @@ CommitResult commit(Store &store, const Transfer &transfer, Actor actor) {
     auto requests = transfer.requests;
     for (auto &op : requests)
         op.actor = actor;
-    return clip_edit::commitWithImports(transfer.imports, transfer.options, [&](const CommitOptions &options) {
+    return clip_edit::commitWithImports(store, transfer.imports, transfer.options, [&](const CommitOptions &options) {
         return OpJournal(store).commitCaptured(requests, transfer.source, options, transfer.inputs);
     });
 }

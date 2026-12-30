@@ -52,6 +52,20 @@ struct Project {
         result.clipId=7;result.mediaId=8;result.at={1,0};result.copyIn=true;return result;
     }
 };
+void importAfterMove() {
+#if !defined(_WIN32)
+    namespace fs = std::filesystem;
+    Project song;
+    const auto folder = song.temporary.path() / "Open";
+    fs::create_directory(folder);
+    if (!song.store->saveAs(folder / "Song.adi").ok) throw std::runtime_error("moved import fixture");
+    fs::rename(folder, song.temporary.path() / "Moved");
+    fs::create_directory(folder);
+    const auto drop = clip_edit::prepareImportAudio(*song.store, song.options(), 48000);
+    check(!drop.edit.ok && drop.edit.error == kProjectMoved && fs::is_empty(folder),
+          "a drop refuses to stage files at a moved song's old location");
+#endif
+}
 void pasteDeviceEnvelope() {
     Project source,target;
     source.store->db().exec(
@@ -1272,4 +1286,4 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{importAfterMove();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

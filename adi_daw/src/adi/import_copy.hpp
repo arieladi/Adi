@@ -17,6 +17,6 @@ using ImportFiles = std::vector<std::shared_ptr<MaterialFiles>>;
 
 // The callback commits synchronously. Publish only inside its beforeCommit
 // hook and roll back by file identity if the transaction subsequently fails.
-[[nodiscard]] CommitResult commitWithImports(const ImportFiles&, CommitOptions,
+[[nodiscard]] CommitResult commitWithImports(Store&, const ImportFiles&, CommitOptions,
     const std::function<CommitResult(const CommitOptions&)>& commit);
 } // namespace adi::clip_edit

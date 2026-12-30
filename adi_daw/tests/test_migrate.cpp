@@ -2438,6 +2438,27 @@ void testSafetyCopyFlush() {
     checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a folder that refuses the copy's name", false);
 }
 
+void testReadOnlySaveAs() {
+    adi::test::TempDirectory source("migrate", "protected-source"), dest("migrate", "saved");
+    const auto file = buildSongAt24(source.path(), "Song.adi");
+    const auto bytes = readFile(file);
+    StoreError error{};
+    auto song = Store::open(file, error, true);
+    check(song && song->readOnly() && song->schemaMinor() == 24 && song->upgradeRefusal().empty(),
+          "the older project opens read-only without attempting an upgrade");
+    if (!song) return;
+    media::PublishHooks hooks;
+    hooks.syncDirectory = flushFails;
+    const SafetyCopyVolume noExtraBackup(hooks);
+    const auto saved = song->saveAs(dest.path() / "Saved.adi");
+    check(saved.ok && !song->readOnly() && song->schemaMinor() == kSchemaMinor &&
+              song->db().execAndGet("SELECT count(*) FROM clips").getInt() == 5 && addRemark(*song),
+          "Save As directly upgrades an editable copy without a second safety copy: " + saved.error);
+    song.reset();
+    check(readFile(file) == bytes && namesIn(dest.path()) == std::vector<std::string>{"Saved.adi"},
+          "the old project remains untouched and only the requested file is created");
+}
+
 void testUpgradeOnAFullDisk() {
     section("a full disk opens an older song read-only");
     for (const bool roomForCopy : {false, true}) {
@@ -2488,6 +2509,7 @@ int runAll(int argc, char **argv) {
     groups.run("warp", "testDeletedSongsLease", testDeletedSongsLease);
     groups.run("warp", "testSafetyCopyFlush", testSafetyCopyFlush);
     groups.run("warp", "testUpgradeOnAFullDisk", testUpgradeOnAFullDisk);
+    groups.run("files", "testReadOnlySaveAs", testReadOnlySaveAs);
     if (!groups.complete()) return 2;
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
                 g_failures);

@@ -89,6 +89,29 @@ bool clean(const fs::path &parent) {
             return false;
     return true;
 }
+void stemCaptureAfterMove() {
+#if !defined(_WIN32)
+    test::TempDirectory temp("ni_stems", "moved");
+    const auto folder = temp.path() / "Open";
+    fs::create_directory(folder);
+    StoreError error{};
+    auto store = Store::createNewProject(folder / "Song.adi", error);
+    if (!store) throw std::runtime_error("stem project fixture");
+    const auto input = temp.path() / "source.stem.mp4";
+    std::ofstream(input, std::ios::binary) << "capture precedes decoding";
+    fs::rename(folder, temp.path() / "Moved");
+    fs::create_directory(folder);
+    media::StemImportOptions options;
+    options.group = 20;
+    options.containerMedia = 21;
+    options.stems.push_back({22, 23, 24, {}});
+    bool staged = false;
+    options.service = [&] { staged = staged || !fs::is_empty(folder); };
+    const auto capture = media::prepareStemImport(*store, input, options);
+    check(!staged && !capture.ready() && capture.error() == kProjectMoved,
+          "stem capture refuses the old folder before staging and before the codec runs");
+#endif
+}
 void normalizationRefusal() {
     test::TempDirectory dir{"ni_stems", "normalization-refusal"};
     const auto namedRefusal = [](const std::function<void()> &call) {
@@ -665,6 +688,7 @@ void integration() {
 int main() {
     try {
         metadata();
+        stemCaptureAfterMove();
         normalizationRefusal();
         collisionPublication();
         deliveryMediaVerification();

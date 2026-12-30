@@ -120,6 +120,7 @@ void paths(OpRequest& request,Store& store,const fs::path& target) {
 void planCopy(Store& store, MaterialFiles& files, std::int64_t id, OpRequest& request, bool derivative = false,
               const fs::path& ownedSource = {}) {
     const auto projectFolder = media::projectFolder(store);
+    if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
     const auto folder = projectFolder / "audio";
     const auto matches = [&](const fs::path& path) {
         return fs::is_regular_file(fs::symlink_status(path)) &&
@@ -217,6 +218,7 @@ MaterialEdit prepareAudio(Store& store, const ImportOptions& options, double ref
         result.edit.options.expectHead.emplace(OpJournal(store).headSeq());
         SQLite::Statement identity(store.db(),"PRAGMA database_list");
         while(identity.executeStep())if(identity.getColumn(1).getString()=="main")result.edit.sourceFile=identity.getColumn(2).getString();
+        if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
         const auto projectFolder = media::projectFolder(store);
         auto source = options.source.is_absolute() ? options.source : projectFolder / options.source;
         auto files = std::make_shared<MaterialFiles>();
@@ -553,6 +555,7 @@ media::MediaResult stageRenderedAudio(Store& store,MaterialEdit& material,const 
     try {
         if(!material.files.empty() || mediaId<=0 || stop.stop_requested())
             throw std::runtime_error("invalid or cancelled rendered material capture");
+        if(store.projectFileMoved())throw std::runtime_error(kProjectMoved);
         material.files.reserve(1);
         auto files=stage(media::projectFolder(store));files->stop=stop;
         files->staged=files->directory/"rendered.wav";
@@ -582,9 +585,10 @@ media::MediaResult stageRenderedAudio(Store& store,MaterialEdit& material,const 
             occupied.bind(1,imported.mediaId);
             if(occupied.executeStep())throw std::runtime_error("rendered media id is already in use");
             files->hash=request.payload.at("row").at("hash_blake3").get<std::string>();
+            if(store.projectFileMoved())throw std::runtime_error(kProjectMoved);
             const auto folder=media::projectFolder(store)/"audio";
             if(fs::is_symlink(fs::symlink_status(folder)))throw std::runtime_error("audio directory must not be a symlink");
-            fs::create_directories(folder);
+            fs::create_directory(folder);
             files->target=folder/("render-"+std::to_string(imported.mediaId)+"-"+files->hash.substr(0,16)+".wav");
             paths(request,store,files->target);
             material.edit.requests.push_back(std::move(request));
@@ -598,6 +602,7 @@ MaterialEdit prepareBounce(Store& store,const BounceOptions& options,engine::Dev
     try {
         const auto callerStop = control.stop;
         const render::detail::RenderAdmission admission(control, "Bounce");
+        if(store.projectFileMoved())throw std::runtime_error(kProjectMoved);
         const auto expected=OpJournal(store).headSeq();
         auto files=stage(media::projectFolder(store));
         auto job=options.job;
@@ -809,6 +814,7 @@ MaterialEdit prepareAudioConsolidation(Store& store, const RangeSelection& selec
         };
         std::string why;
         if (!verify(store.db(),0,why)) throw std::runtime_error(why);
+        if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
         const auto folder = media::projectFolder(store);
         std::vector<DryTrack> tracks;
         auto range = selection;
@@ -1170,6 +1176,7 @@ MaterialEdit prepareAudioCrops(Store& store, std::span<const AudioCropTarget> ta
         if (!name || !*name) throw std::runtime_error("Save the project before cropping.");
         result.edit.sourceFile = name;
         result.edit.options.expectHead.emplace(OpJournal(store).headSeq());
+        if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
         const auto model = rows::readModel(store);
         const auto frozenGroups = freeze::groups(db);
         const auto folder = media::projectFolder(store);
@@ -1333,6 +1340,7 @@ MaterialEdit prepareWriteFadesIntoAudio(Store& store, const WriteFadesOptions& o
         if (revisionError) throw std::runtime_error("cannot find the original audio: " + revisionError.message());
         const auto revision = media::readFileRevision(input, revisionError);
         if (!revision) throw std::runtime_error("cannot verify the original audio: " + revisionError.message());
+        if (store.projectFileMoved()) throw std::runtime_error(kProjectMoved);
 
         auto render = stage(media::projectFolder(store));
         const auto rendered = render->directory / "fades.wav";
@@ -1466,7 +1474,7 @@ bool publishMaterialFile(MaterialFiles& files, media::detail::PublishedRollback&
     return true;
 }
 } // namespace
-CommitResult commitWithImports(const std::vector<std::shared_ptr<MaterialFiles>>& files, CommitOptions options,
+CommitResult commitWithImports(Store& store, const std::vector<std::shared_ptr<MaterialFiles>>& files, CommitOptions options,
                                const std::function<CommitResult(const CommitOptions&)>& commit) {
     if (audio::onAudioThread) return {};
     if (files.empty()) return commit(options);
@@ -1474,6 +1482,10 @@ CommitResult commitWithImports(const std::vector<std::shared_ptr<MaterialFiles>>
     const auto previous = options.beforeCommit;
     options.beforeCommit = [&](SQLite::Database& db, std::int64_t transaction, std::string& error) {
         if (previous && !previous(db, transaction, error)) return false;
+        const bool publishes = std::any_of(files.begin(), files.end(), [](const auto& file) {
+            return !file->target.empty() || !file->recipeRef.empty();
+        });
+        if (publishes && store.projectFileMoved()) { error = kProjectMoved; return false; }
         for (const auto& file : files) {
             if (file->committed) { error = "material edit was already committed"; return false; }
             if (!publishMaterialFile(*file, owned, error)) return false;
@@ -1525,7 +1537,7 @@ CommitResult commitMaterial(Store& store,MaterialEdit& material,Actor actor) {
         }
         return result;
     }
-    return commitWithImports(material.files, prepared.options, [&](const CommitOptions& options) {
+    return commitWithImports(store, material.files, prepared.options, [&](const CommitOptions& options) {
         prepared.options = options;
         return commitPrepared(store, prepared, actor);
     });

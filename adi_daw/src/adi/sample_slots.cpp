@@ -374,7 +374,7 @@ CommitResult commitSampleAssignment(Store& store,const PreparedSampleAssignment&
         }
         content.commit();
         auto requests=prepared.requests;for(auto& request:requests)request.actor=actor;
-        return clip_edit::commitWithImports(prepared.imports, prepared.options, [&](const CommitOptions& options) {
+        return clip_edit::commitWithImports(store, prepared.imports, prepared.options, [&](const CommitOptions& options) {
             return OpJournal(store).commit(requests, options);
         });
     }catch(const std::exception& exception){result.error=exception.what();return result;}
