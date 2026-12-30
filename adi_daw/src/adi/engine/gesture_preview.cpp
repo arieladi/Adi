@@ -871,6 +871,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             // A foreign clip/tempo/automation edit also has to become audible
             // while a scalar gesture is suspended. Stage the full base once.
             try {
+                auto excludedOverrides=nextOverrides;
+                excludedOverrides.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
+                next->clips=reprojectClipGrooves(next->clips,nextPlayback,owner->spec_.sampleRate,excludedOverrides);
                 if(!onlyChainSwitches && !frozen)baseGeneration=generation(next,&nextOverrides,preserveReaders);
                 baseControls=std::make_unique<PublishedControls>();
                 if(!baseGeneration) {baseControls->value=controls(next->model,nextOverrides);baseControls->generation=owner->gestureAudio_->currentGeneration();}
@@ -1050,6 +1053,9 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             DeviceLayout nextLayout(nextModel);
             auto rackBasis = owner->racks_.empty() ? std::vector<std::uint8_t>{} : rackControlBasis(actual->tables);
             nextPlayback.tempo=owner->playbackTempo(nextPlayback);
+            auto excludedOverrides=nextOverrides;
+            excludedOverrides.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
+            actual->clips=reprojectClipGrooves(actual->clips,nextPlayback,owner->spec_.sampleRate,excludedOverrides);
             committed=actual;owner->model_=std::move(nextModel);owner->playbackModel_=std::move(nextPlayback);
             owner->deviceLayout_.emplace(std::move(nextLayout));
             owner->rackControlBasis_ = std::move(rackBasis);
@@ -1068,6 +1074,18 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
         try {
             auto basis=committed;
             for(const auto& entry:active)if(entry->current && entry->strategy==gesture::Strategy::Structural)basis=entry->image;
+            auto suspended=owner->overridden_;
+            suspended.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
+            auto nextClipProject=reprojectClipGrooves(owner->clipProject_,owner->playbackModel_,owner->spec_.sampleRate,suspended);
+            // A generation may be built from a structural preview. Keep the
+            // committed projection separate and publish it only on success.
+            auto nextCommitted=committed;
+            if (nextClipProject != committed->clips) {
+                auto image=std::make_shared<Image>(*committed);
+                image->clips=nextClipProject;
+                nextCommitted=std::move(image);
+                if (basis==committed) basis=nextCommitted;
+            }
             auto staged=generation(basis);
             std::unique_ptr<PublishedControls> overlay;
             if(std::none_of(active.begin(),active.end(),[](const auto& entry){return entry->strategy==gesture::Strategy::Structural;})) {
@@ -1078,6 +1096,8 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             if(!owner->graph_.publish(*staged->ready)) {owner->error_=owner->graph_.error();return false;}
             owner->gestureAudio_->publishedGeneration(staged->tag);
             owner->stripAutomation_=staged->strips;owner->deviceAutomation_=staged->devices;
+            committed=std::move(nextCommitted);
+            owner->clipProject_=std::move(nextClipProject);
             owner->devices_.attachHost(owner->graph_,std::move(staged->rebuild));renderedGeneration=std::move(staged);
             owner->error_.clear();return true;
         } catch(const std::exception& error){owner->error_=error.what();return false;}

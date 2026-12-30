@@ -459,14 +459,10 @@ PreparedEdit prepareWarpMapEdit(Store& store,std::int64_t clipId,double referenc
     return result;
 }
 }
-namespace {
-// One map builder for audition and Commit. Retain each authored source frame.
-// A sparse two-anchor loop also needs interior divisions on which to hear swing.
-template<class AmountAt>
-void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern,
-                 std::int64_t clip, AmountAt amountAt) {
-    if (points.size()<2) return;
-    const auto grid = pattern.base;
+// Retain each authored source frame. A sparse two-anchor loop also
+// needs interior divisions on which to hear swing.
+std::vector<WarpMarker> grooveGrid(std::span<const WarpMarker> points, std::int64_t grid) {
+    if (points.size()<2 || grid<=0) return {};
     if (points.back().tick / grid > 1000000) throw std::runtime_error("Groove grid exceeds the Warp marker limit");
     std::vector<WarpMarker> expanded;
     expanded.reserve(points.size());
@@ -483,6 +479,13 @@ void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern
         }
         expanded.push_back(b);
     }
+    return expanded;
+}
+namespace {
+template<class AmountAt>
+void applyGroove(std::vector<WarpMarker>& points, const groove::Pattern& pattern,
+                 std::int64_t clip, AmountAt amountAt) {
+    auto expanded = grooveGrid(points,pattern.base);
     bool moved = false;
     for (std::size_t i=1; i+1<expanded.size(); ++i) {
         auto& marker = expanded[i];
@@ -509,7 +512,10 @@ AudioGrooveLaps projectAudioGrooves(rows::Model& model, const groove::Pool& pool
         auto map = audio::readWarpMap(*row.warpMarkers,frames);
         if (!map || map.futureLayout) continue;
         const auto clip = amount ? std::ranges::find(model.clips,row.clipId,&rows::Clip::id) : model.clips.end();
-        // The lane lives on the Arrangement clock. A Session slot and Commit still use the pool.
+        // A slot has no song origin until launch. Leave the authored map
+        // intact for the launch clock instead of applying the pool twice.
+        if (amount && clip == model.clips.end() &&
+            std::ranges::find(model.slotClips,row.clipId,&rows::Clip::id) != model.slotClips.end()) continue;
         if (clip == model.clips.end()) {
             applyGroove(map.markers,*pattern,row.clipId,[&](std::int64_t) { return pool.amount; });
         } else {

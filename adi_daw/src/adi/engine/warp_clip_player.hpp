@@ -6,6 +6,7 @@
 #include "adi/engine/clip_modulation.hpp"
 #include "adi/engine/warp_onset_cache.hpp"
 #include "adi/engine/warp_laps.hpp"
+#include "adi/engine/launch_groove.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -43,6 +44,7 @@ public:
     struct Placement {
         double sourceOrigin = 0;
         std::int64_t firstFrame = 0, endFrame = 0;
+        LaunchGroove::Cursor* groove = nullptr;
         [[nodiscard]] explicit operator bool() const noexcept { return firstFrame < endFrame; }
     };
 
@@ -252,6 +254,7 @@ private:
         bool causalTextureCenters;
         const ClipModulation* modulation;
         double modulationOrigin;
+        LaunchGroove::Cursor* groove = nullptr;
 
         [[nodiscard]] std::int64_t processorFrame(std::int64_t arrangementFrame) const noexcept {
             const auto relative = arrangementFrame-frameOrigin;
@@ -265,10 +268,12 @@ private:
                     frame = static_cast<double>(self.reverseFrames)-frame;
                 const auto tick = self.framesPerTick != 0 ? frame / self.framesPerTick :
                     self.tempo->tickAtFrame(frame + self.originFrame) - self.originTick;
-                return self.reverseEndTick > 0 ? self.reverseEndTick-tick : tick;
+                const auto source = self.groove ? self.groove->map(tick,self.originTick) : tick;
+                return self.reverseEndTick > 0 ? self.reverseEndTick-source : source;
             }, [](const void* context, double tick) noexcept {
                 const auto& self = *static_cast<const ClockView*>(context);
                 if (self.reverseEndTick > 0) tick = self.reverseEndTick-tick;
+                if (self.groove) tick = self.groove->map(tick,self.originTick,true);
                 const auto frame = self.framesPerTick != 0 ? tick * self.framesPerTick :
                     self.tempo->frameAtTick(tick + self.originTick) - self.originFrame;
                 return self.reverseEndTick > 0 ? static_cast<double>(self.reverseFrames)-frame : frame;
@@ -311,7 +316,7 @@ private:
         const auto frame = tempo_.frameAtTick(tick);
         const auto rounded = std::llround(frame);
         if (reverseEndTick_ == 0)
-            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_, modulationOrigin};
+            return {&tempo_, tick, static_cast<double>(rounded), rounded, framesPerTick_, 0, 0, 0, false, modulation_, modulationOrigin, placement.groove};
         // Keep the forward slice boundaries and envelopes. Reflect the
         // playback clock and the requested frame together.
         const auto duration = framesPerTick_ != 0 ? reverseEndTick_*framesPerTick_ :
@@ -327,7 +332,7 @@ private:
             textureGridShift = reverseFrames - phaseFrames;
         }
         return {&tempo_, tick, frame, rounded, framesPerTick_, reverseEndTick_,
-            reverseFrames, textureGridShift, causalTextureCenters, modulation_, modulationOrigin};
+            reverseFrames, textureGridShift, causalTextureCenters, modulation_, modulationOrigin, placement.groove};
     }
 
 public:

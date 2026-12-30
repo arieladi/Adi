@@ -168,8 +168,15 @@ void projectGrooves(ClipProject& p, double rate, const std::set<std::int64_t>* o
             const auto program = compileAutomation(p.rows, rate);
             if (const auto* amount = program->lane(lane.id); amount && !amount->points.empty()) {
                 p.grooveAmountLane = lane.id;
-                if (!overridden || !overridden->contains(lane.id))
+                if (!overridden || !overridden->contains(lane.id)) {
                     p.grooveAmount = {program, amount};
+                } else {
+                    // Keep the authored slot notes and markers stable across a
+                    // manual override. Held voices still own their original off.
+                    auto manual = std::make_shared<AutomationLaneProgram>();
+                    manual->defaultValue = p.grooves.amount;
+                    p.grooveAmount = std::move(manual);
+                }
             }
             break;
         }
@@ -202,8 +209,8 @@ std::shared_ptr<const ClipProject> readClipProject(const Store& store, const row
     projectGrooves(*p, rate, overridden);
     return p;
 }
-const AutomationLaneProgram* clipGrooveAmount(const ClipProject& project) noexcept {
-    return project.grooveAmount.get();
+std::shared_ptr<const AutomationLaneProgram> clipGrooveAmount(const ClipProject& project) noexcept {
+    return project.grooveAmount;
 }
 std::optional<std::int64_t> clipGrooveAmountLane(const ClipProject& project) noexcept {
     return project.grooveAmountLane;
@@ -221,7 +228,7 @@ std::shared_ptr<const ClipProject> reprojectClipGrooves(const std::shared_ptr<co
                                                        const std::set<std::int64_t>& overridden) {
     if (!base || !base->grooveAmountLane) return base;
     const bool active = !overridden.contains(*base->grooveAmountLane);
-    if (active == static_cast<bool>(base->grooveAmount) && (!active || rate == base->grooveRate))
+    if (active == !base->grooveAmount->points.empty() && rate == base->grooveRate)
         return base;
     // Start from the authored markers each time. Applying swing to an
     // earlier projection would move them again on every device restart.
@@ -260,10 +267,29 @@ static bool sameSlotVolumes(const ClipProject& a, const ClipProject& b) noexcept
     return std::ranges::all_of(a.rows.slotClips, [&](const auto& clip) { return sameStoredVolume(a, b, clip.id); });
 }
 
+static bool sameSlotAudio(const ClipProject& a, const ClipProject& b) noexcept {
+    return std::ranges::all_of(a.rows.slotClips, [&](const auto& clip) {
+        if (clip.kind != "audio") return true;
+        const auto leftAudio = std::ranges::find(a.rows.audioClips, clip.id, &rows::AudioClip::clipId);
+        const auto rightAudio = std::ranges::find(b.rows.audioClips, clip.id, &rows::AudioClip::clipId);
+        if (leftAudio == a.rows.audioClips.end()) return rightAudio == b.rows.audioClips.end();
+        if (rightAudio == b.rows.audioClips.end() || *leftAudio != *rightAudio) return false;
+        const auto id = leftAudio->mediaId;
+        const auto leftMedia = std::ranges::find(a.rows.media,id,&rows::Media::id);
+        const auto rightMedia = std::ranges::find(b.rows.media,id,&rows::Media::id);
+        if (leftMedia == a.rows.media.end()) return rightMedia == b.rows.media.end();
+        if (rightMedia == b.rows.media.end() || *leftMedia != *rightMedia) return false;
+        const auto leftHint = a.hints.find(id);
+        const auto rightHint = b.hints.find(id);
+        if (leftHint == a.hints.end()) return rightHint == b.hints.end();
+        return rightHint != b.hints.end() && leftHint->second == rightHint->second;
+    });
+}
+
 bool sameStoredLaunchSources(const ClipProject& a, const ClipProject& b) {
-    return a.session && b.session && a.folder == b.folder && a.hints == b.hints &&
-        a.rows.slotClips == b.rows.slotClips && a.rows.audioClips == b.rows.audioClips &&
-        a.rows.media == b.rows.media && sameSlotVolumes(a, b) &&
+    return a.session && b.session && a.folder == b.folder &&
+        a.rows.slotClips == b.rows.slotClips && sameSlotAudio(a, b) &&
+        sameSlotVolumes(a, b) &&
         std::ranges::equal(a.session->tracks(), b.session->tracks()) &&
         std::ranges::equal(a.session->scenes(), b.session->scenes()) &&
         std::ranges::equal(a.session->slots(), b.session->slots()) &&
@@ -296,15 +322,20 @@ bool sameStoredWarpSource(const ClipProject& a, const ClipProject& b, std::int64
 bool sameLaunchSource(const ClipProject& a, const ClipProject& b) noexcept {
     if (!a.launchFiles || !b.launchFiles || a.launchFiles != b.launchFiles) return false;
     if (&a == &b) return true;
-    if (!a.session || !b.session || a.folder != b.folder || a.hints != b.hints ||
-        a.rows.slotClips != b.rows.slotClips || a.rows.audioClips != b.rows.audioClips ||
-        a.rows.media != b.rows.media || !sameSlotVolumes(a,b))
+    if (!a.session || !b.session || a.folder != b.folder ||
+        a.rows.slotClips != b.rows.slotClips || !sameSlotAudio(a, b) ||
+        !sameSlotVolumes(a,b))
         return false;
     if (!std::ranges::equal(a.rows.tracks,b.rows.tracks,[](const auto& left, const auto& right) {
             return left.id == right.id && left.kind == right.kind;
-        }) || !std::ranges::equal(a.rows.clips,b.rows.clips,[](const auto& left, const auto& right) {
-            return left.trackId == right.trackId && left.kind == right.kind;
         })) return false;
+    // The only Arrangement detail in the bank is whether each slot
+    // track needs a MIDI path for Back to Arrangement.
+    for (const auto id : a.session->tracks()) {
+        const auto onTrack = [id](const rows::Clip& clip) { return clip.trackId == id && clip.kind == "midi"; };
+        if (std::ranges::any_of(a.rows.clips,onTrack) != std::ranges::any_of(b.rows.clips,onTrack))
+            return false;
+    }
     return std::ranges::equal(a.session->tracks(),b.session->tracks()) &&
         std::ranges::equal(a.session->scenes(),b.session->scenes()) &&
         std::ranges::equal(a.session->slots(),b.session->slots()) &&
@@ -2983,7 +3014,8 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
         // A modulated slot needs the same local clock for RAM and disk,
         // including a steady tempo without a scene tempo change.
         const auto mode = nativeMode && !fixedProjection &&
-            (useNativeWarp || *nativeMode == audio::WarpMode::RePitch || original.modulations.contains(clip->id))
+            (useNativeWarp || *nativeMode == audio::WarpMode::RePitch || original.modulations.contains(clip->id) ||
+             (original.grooveAmount && original.grooves.forClip(clip->id)))
             ? nativeMode : std::nullopt;
         const auto& slotClock = mode ? nativeReferenceClock : fixedClock;
         const auto setting = data.settings(clip->id).value_or(launch::ClipLaunchSettings{});
@@ -3144,6 +3176,23 @@ static std::shared_ptr<const LaunchAudioProject> prepareStoredLaunchBank(const C
             }
         }
         problems.insert(problems.end(), reader->problems().begin(), reader->problems().end());
+    }
+    if (original.grooveAmount) {
+        const auto songClock = fixedProjection ? std::make_shared<const WarpArrangementClock>(
+            TempoMap::fromRows(original.rows.tempo),rate) : streamingClock;
+        const double framesPerTick = 60.*rate/(bpm*textproj::kPPQ);
+        for (auto& source : pcm) {
+            const auto* pattern = original.grooves.forClip(source.clip());
+            if (!pattern) continue;
+            const auto row = std::ranges::find(original.rows.audioClips,source.clip(),&rows::AudioClip::clipId);
+            if (row == original.rows.audioClips.end() || !row->warpEnabled || !row->warpMarkers || row->srcLenFrames <= 0)
+                continue;
+            const auto map = audio::readWarpMap(*row->warpMarkers,static_cast<std::uint64_t>(row->srcLenFrames));
+            if (!map || map.futureLayout) continue;
+            const auto grid = clip_edit::grooveGrid(map.markers,pattern->base);
+            source.setGroove(std::make_shared<LaunchGroove>(songClock,original.grooveAmount,*pattern,
+                                                           row->clipId,grid,row->reverse,framesPerTick));
+        }
     }
     return std::make_shared<const LaunchAudioProject>(incarnation, bpm, std::move(tracks), std::move(launchSlots),
         std::move(scenes), std::move(pcm), LaunchQuantization::Bar,

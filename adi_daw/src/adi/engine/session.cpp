@@ -1628,7 +1628,7 @@ std::vector<LaunchTempoBank> Session::prepareSceneTempoBanks(const TimingView& t
             // period clock is suitable only for fixed source projections.
             if (bank && std::ranges::any_of(bank->view().slots,[&](const LaunchSlot& slot) {
                     const auto* pcm = bank->clip(slot.clip);
-                    return pcm && pcm->followsTempo();
+                    return pcm && (pcm->followsTempo() || pcm->hasGroove());
                 })) bank.reset();
             if (!bank) {
                 const TempoMap clock{{{0,period.bpm,0}}};
@@ -3570,13 +3570,17 @@ std::optional<bool> Session::refreshLocalEdit(const Store& store, const ProjectV
             replaceNotes(candidate.notes);
             authoredNotes = candidate.notes;
         }
+        auto suspended = overridden_;
+        suspended.insert(writingAutomation_.begin(), writingAutomation_.end());
+        auto projected = reprojectClipGrooves(clipProject_, candidate, spec_.sampleRate, suspended);
         auto midi = std::make_shared<MidiClips>(candidate, transport_, spec_.sampleRate, midiState_,
-            eventPathFor(model_, *timing), clipNoteExpressions(*clipProject_), midi_.get(), affected,
-            &clipGrooves(*clipProject_), clipGrooveAmount(*clipProject_));
+            eventPathFor(model_, *timing), clipNoteExpressions(*projected), midi_.get(), affected,
+            &clipGrooves(*projected), clipGrooveAmount(*projected));
         if (!view.storeCurrent(store)) return {};
         if (!devices_.publishSources(candidate, playbackSources(clips_.get(), midi.get(), timing))) return {};
         // The graph now owns the affected MIDI sources and the old timing.
         // No subsequent housekeeping failure can roll back that publication.
+        clipProject_ = std::move(projected);
         midi_ = std::move(midi);
         if (delta->kind == Kind::MidiPlacement) {
             authored->trackId = delta->toTrack;

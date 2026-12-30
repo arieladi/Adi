@@ -842,7 +842,7 @@ void grooveLoopEdges() {
     const auto peak=player.sourceFrameAt(35999);
     bool covered=false;
     player.sourceRanges(0,47999,[&](audio::WarpSourceRange range) {
-        if (range.first<=peak && peak<range.last) covered=true;
+        if (static_cast<double>(range.first)<=peak && peak<static_cast<double>(range.last)) covered=true;
     });
     check(peak>17990 && covered,"DF-W83: prefetch includes the wider third lap of a four-lap block");
 

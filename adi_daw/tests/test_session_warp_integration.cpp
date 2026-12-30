@@ -3,6 +3,11 @@
 #include "temp_directory.hpp"
 
 #include "adi/audio/io_audit.hpp"
+#include "adi/blob.hpp"
+#include "groove_fixture.hpp"
+#include "adi/bounce_commands.hpp"
+#include "adi/session_performance_capture.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/audio/warp_map.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/clip_volume.hpp"
@@ -126,6 +131,7 @@ struct Playback {
     std::int64_t first = 0;
     bool paged = false;
     std::int64_t realTimeMultiple = kRealTimeMultiple;
+    LaunchCaptureBuffer* tape = nullptr;
 
     void through(std::int64_t target) {
         std::array<float,blockFrames> left{}, right{};
@@ -138,6 +144,7 @@ struct Playback {
             {
                 const audio::CallbackScope scope;
                 auto block = session.beginRender();
+                if (tape) block.observeLaunchCapture(*tape);
                 block.observeLaunchTransitions(this, [](void* opaque, const LaunchTransition& edge, std::int64_t) noexcept {
                     auto& self = *static_cast<Playback*>(opaque);
                     if (self.count < self.edges.size()) {
@@ -291,6 +298,145 @@ std::vector<float> exercise(bool paged = false, double storedTranspose = 0) {
 void enableTempoScene(Store& store) {
     store.db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
         "UPDATE scenes SET tempo_bpm=140,tempo_enabled=1 WHERE id=20");
+}
+
+void sessionGroove(bool resident, bool sourcesOnly = false, bool complexMode = false) {
+    test::TempDirectory folder{"session_groove", resident ? "resident" : "paged"};
+    auto store = sceneProject(folder.path());
+    auto& db = store->db();
+    test::applyGrooves(db);
+    addClip(*store, folder.path(), 101, 10, 1, false, 6000);
+    if (!resident) db.exec("UPDATE clip_launch SET ram_mode=0");
+    if (complexMode) db.exec("UPDATE audio_clips SET warp_mode='complex'");
+    constexpr auto grid = quarter / 4;
+    NoteRecord hit{};
+    hit.start_ticks = grid + grid/4;
+    hit.dur_ticks = grid/2;
+    hit.note_id = 1;
+    hit.vel_on = 93;
+    hit.key = 36;
+    hit.probability = 10000;
+    const auto data = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{hit});
+    SQLite::Statement row(db, "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,data) VALUES(1,'Late',?,?,?)");
+    row.bind(1, static_cast<std::int64_t>(2*grid));
+    row.bind(2, static_cast<std::int64_t>(grid));
+    row.bind(3, data.data(), static_cast<int>(data.size()));
+    row.exec();
+    db.exec("INSERT INTO groove_global VALUES(1,0);"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+            "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+    const std::array<AutomationPoint,3> points{{{4*quarter+grid,130.,0,1,0,0,1},
+                                               {5*quarter+grid,0.,0,1,0,0,2},
+                                               {6*quarter+grid,100.,0,1,0,0,3}}};
+    require(store->putAutomationData(1,std::nullopt,writeStream<AutomationPoint>(
+                FourCC::Automation,points,1,StreamFlags::SortedByTime)), "store Main amount");
+    if (sourcesOnly) {
+        addClip(*store, folder.path(), 102, 20, 2, false, 6000);
+        db.exec("DELETE FROM clip_launch WHERE clip_id=102; DELETE FROM clip_slots WHERE clip_id=102;"
+                "INSERT INTO clip_grooves VALUES(102,1)");
+        const auto model = rows::readModel(*store);
+        const auto active = readClipProject(*store, model, true);
+        const auto manual = reprojectClipGrooves(active, model, rate, {1});
+        require(!clipGrooveAmount(*active)->points.empty() && clipGrooveAmount(*manual)->points.empty(), "change only Arrangement groove projection");
+        const bool stored = sameStoredLaunchSources(*active,*manual);
+        const bool pending = sameLaunchSource(*active,*manual);
+        if (!stored || !pending) std::printf("Groove slot comparison stored=%d pending=%d\n",stored,pending);
+        require(stored && pending, "Arrangement-only groove edits preserve pinned and pending Session sources");
+        db.exec("UPDATE media_files SET orig_name='Arrangement only' WHERE id=102;"
+                "UPDATE clips SET length_ticks=2882880 WHERE id=102");
+        const auto renamed = readClipProject(*store,rows::readModel(*store),true);
+        require(sameStoredLaunchSources(*active,*renamed) && sameLaunchSource(*active,*renamed),
+                "Arrangement-only media does not invalidate the Session bank");
+        db.exec("UPDATE media_files SET orig_name='Slot edit' WHERE id=101");
+        const auto changed = readClipProject(*store,rows::readModel(*store),true);
+        require(!sameStoredLaunchSources(*active,*changed) && !sameLaunchSource(*active,*changed),
+                "a slot media edit invalidates both Session source comparisons");
+        return;
+    }
+    db.exec("INSERT INTO clip_grooves VALUES(101,1)");
+    Session session;
+    session.graph().setFadeFrames(0);
+    require(session.load(*store, {}, {2,rate,blockFrames}), "load grooved Session slot");
+    session.transport().play();
+    std::vector<float> pcm(168000);
+    std::array<LaunchTransition,8> transitions{};
+    LaunchCaptureBuffer tape(transitions);
+    std::string error;
+    const auto source = captureSessionPerformanceSource(*store,error);
+    if (!source) throw std::runtime_error(error);
+    Playback driver{session,pcm};
+    driver.tape = &tape;
+    driver.paged = !resident;
+    driver.through(blockFrames);
+    scene(*store,session,10);
+    const auto allocations = callbackAllocations;
+    driver.through(static_cast<std::int64_t>(pcm.size()));
+    require(callbackAllocations == allocations && driver.count == 1 && driver.edges[0].sample == 96000 &&
+            session.problems().empty(), "launch grooved Session audio without callback allocations");
+    // A streaming Complex source delays the whole graph by its declared
+    // synthesis latency. Test all modes on the compensated song clock.
+    const auto latency = session.graph().currentGraph()->latencySamples();
+    require(complexMode || latency == 0,"Re-Pitch remains a zero-latency launch");
+    for (const auto pulse : {103950,126000,151500}) {
+        const auto frame = pulse+latency;
+        const auto peak = std::max_element(pcm.begin()+frame-2400,pcm.begin()+frame+2400);
+        const auto actual = peak-pcm.begin();
+        if (std::abs(actual-frame)>1) std::printf("Session groove expected %d got %lld\n",frame,static_cast<long long>(actual));
+        require(*peak > .45f && std::abs(actual-frame)<=1,
+                "Session Warp applies Main groove at the original marker tick of each lap");
+    }
+    if (!resident || complexMode) return;
+    const auto plan = planLaunchCapture(tape,{0,0},{168000,7*quarter},{});
+    require(plan.spans.size()==1, "capture the actual slot launch");
+    const auto edit = prepareSessionPerformance(*store,*source,plan,rate);
+    if (!edit.ok) throw std::runtime_error(edit.error);
+    const auto committed = clip_edit::commitPrepared(*store,edit);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    require(db.execAndGet("SELECT count(*) FROM clip_grooves WHERE groove_id=1").getInt()==2,
+            "the recorded Arrangement clip shares the slot groove");
+
+    const auto compare = [&](const std::filesystem::path& file, const char* label) {
+        audio::WavReader reader(file);
+        const auto channels = reader.channels();
+        std::vector<float> rendered(channels*pcm.size());
+        require(reader.read(rendered.data(),static_cast<std::uint32_t>(pcm.size()))==pcm.size(),
+                "read complete performed range");
+        float worst = 0;
+        for (std::size_t i=0;i<pcm.size();++i)
+            worst = std::max(worst,std::abs(rendered[channels*i]-pcm[i]));
+        std::printf("%s versus Session groove max sample error %.9g\n",label,static_cast<double>(worst));
+        require(worst<1e-5f,"the recorded performance sounds as it played");
+    };
+    render::Job job;
+    job.project = store->path();
+    job.directory = folder.path()/"out";
+    std::filesystem::create_directory(job.directory);
+    job.endSample = 168000;
+    job.session = {2,rate,blockFrames};
+    job.encoding.format = audio::WavFormat::Float32;
+    const auto exported = render::renderWav(job,{});
+    if (exported.state!=render::JobState::Completed) throw std::runtime_error(exported.error);
+    compare(exported.output,"Export");
+    {
+        render::FreezeCaptureSpec spec;
+        spec.tracks = {1};
+        spec.session = job.session;
+        spec.endSample = job.endSample;
+        const auto freeze = render::captureFreezeAudio(*store,spec);
+        if (!freeze.ready()) throw std::runtime_error(freeze.error());
+        compare(freeze.streams().at(0).postFx,"Freeze");
+    }
+    clip_edit::TrackBounceOptions options;
+    options.job = job;
+    options.sourceTrack = 1;
+    options.newTrack = 12;
+    options.clipId = 220;
+    options.mediaId = 220;
+    auto bounce = clip_edit::prepareBounceToNewTrack(*store,options);
+    if (!bounce.ready()) throw std::runtime_error(bounce.error());
+    const auto result = clip_edit::commitTrackBounce(*store,bounce,0);
+    if (!result.ok) throw std::runtime_error(result.error);
+    compare(folder.path()/db.execAndGet("SELECT rel_path FROM media_files WHERE id=220").getString(),"Bounce");
 }
 
 void sessionClipVolumeEnvelope() {
@@ -2896,6 +3042,16 @@ int main(int argc, char** argv) {
             streamingLaunchClipPathSafety();
             return 0;
         }
+        if (argc > 1 && std::string_view(argv[1]) == "groove-complex") { sessionGroove(true,false,true); return 0; }
+        if (argc > 1 && std::string_view(argv[1]) == "groove-complex-pages") { sessionGroove(false,false,true); return 0; }
+        if (argc > 1 && std::string_view(argv[1]) == "groove-sources") { sessionGroove(true,true); return 0; }
+        if (argc > 1 && std::string_view(argv[1]) == "groove-ram") { sessionGroove(true); return 0; }
+        if (argc > 1 && std::string_view(argv[1]) == "groove-pages") { sessionGroove(false); return 0; }
+        sessionGroove(true,true);
+        sessionGroove(true);
+        sessionGroove(false);
+        sessionGroove(true,false,true);
+        sessionGroove(false,false,true);
         beatsPreserveBarPaged();
         if (argc > 1 && std::string_view(argv[1]) == "preserve-bar") return 0;
         streamingLaunchClipPathSafety();

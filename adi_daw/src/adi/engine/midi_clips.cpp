@@ -1029,18 +1029,18 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
     :MidiClips(model,transport,rate,std::move(state),eventPathFor,NoteExpressionsRead{}) {}
 MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,std::shared_ptr<MidiClipState> state,
                      const DeviceChainFn& eventPathFor,const NoteExpressionsRead& expressions,bool honorMonitoring,
-                     const groove::Pool* grooves,const AutomationLaneProgram* amount)
+                     const groove::Pool* grooves,std::shared_ptr<const AutomationLaneProgram> amount)
     :MidiClips(model,transport,rate,std::move(state),eventPathFor,expressions,honorMonitoring,nullptr,{},grooves,amount) {}
 MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,std::shared_ptr<MidiClipState> state,
                      const DeviceChainFn& eventPathFor,const NoteExpressionsRead& expressions,
                      const MidiClips* previous,const std::set<std::int64_t>& changedTracks,
-                     const groove::Pool* grooves,const AutomationLaneProgram* amount)
+                     const groove::Pool* grooves,std::shared_ptr<const AutomationLaneProgram> amount)
     :MidiClips(model,transport,rate,std::move(state),eventPathFor,expressions,
                previous && previous->impl_->honorMonitoring,previous,changedTracks,grooves,amount) {}
 MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,std::shared_ptr<MidiClipState> state,
                      const DeviceChainFn& eventPathFor,const NoteExpressionsRead& expressions,bool honorMonitoring,
                      const MidiClips* previous,const std::set<std::int64_t>& changedTracks,
-                     const groove::Pool* grooves,const AutomationLaneProgram* amount)
+                     const groove::Pool* grooves,std::shared_ptr<const AutomationLaneProgram> amount)
     :impl_(std::make_shared<Impl>()) {
     if(!std::isfinite(rate)||rate<44100||rate>768000)throw std::runtime_error("MIDI session rate outside 44.1-768 kHz");
     impl_->state=state;
@@ -1097,7 +1097,6 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
     if (honorMonitoring) {
         impl_->problems.insert(impl_->problems.end(), model.slotProblems.begin(), model.slotProblems.end());
         std::map<std::int64_t, std::vector<rows::Note>> slotNotes;
-        std::shared_ptr<const AutomationLaneProgram> slotAmount;
         std::map<std::int64_t, std::vector<groove::PreparedHit>> slotHits;
         std::uint64_t index=0;
         for (const auto& note : model.slotNotes) {
@@ -1107,7 +1106,6 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
                 slotNotes[note.clipId].push_back(project(note,index,state->firstDraw));
                 continue;
             }
-            if (!slotAmount) slotAmount = std::make_shared<AutomationLaneProgram>(*amount);
             slotNotes[note.clipId].push_back(note);
             slotHits[note.clipId].push_back(pattern->prepareHit(note.clipId, note.noteId ? note.noteId : index,
                                                                note.startTicks, state->firstDraw));
@@ -1129,7 +1127,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto label = "clip_slots#" + std::to_string(clip.id) + ": ";
             std::vector<std::string> midiProblems;
             auto prepared = LaunchMidiClip::prepare(clip.id,notes,slotExpression[clip.id],slotControllers[clip.id],
-                                                    &midiProblems,clip.midiProgram,&clip,slotAmount,
+                                                    &midiProblems,clip.midiProgram,&clip,amount,
                                                     std::move(slotHits[clip.id]));
             if (!prepared) {
                 impl_->problems.push_back(label + "invalid MIDI intervals; slot silent");
@@ -1280,7 +1278,7 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto* pattern=grooves ? grooves->forClip(clip.id) : nullptr;
             for(const auto* record : notes->second) {
                 const auto index=static_cast<std::uint64_t>(record-model.notes.data())+1;
-                const auto automated = pattern && amount;
+                const auto automated = pattern && amount && !amount->points.empty();
                 // Evaluate the lane at each original attack, before quantization or Random.
                 // Validate the raw operands before adding a repeat offset or an end tick.
                 if (record->startTicks < -tickLimit || record->startTicks > tickLimit ||

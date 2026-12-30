@@ -124,7 +124,9 @@ std::optional<LaunchMidiClip> LaunchMidiClip::prepare(
         auto& moving = *clip.moving_;
         moving.amount = std::move(amount);
         moving.hits = std::move(hits);
-        moving.edges.resize(2 * input.size());
+        // Each note contributes at most one new attack and release,
+        // plus one release retained from a previous amount.
+        moving.edges.resize(3 * input.size());
         // Both shifts are affine in the amount. The random release can
         // additionally be rounded up to the minimum playable duration.
         for (const auto& hit : moving.hits) {
@@ -620,8 +622,14 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
             [&](const auto& b, auto sample) { return projection.sample(b.tick + reach) < sample; });
         auto* const begin = clip->moving_->edges.data();
         auto* last = begin;
+        for (const auto& voice : active_) {
+            if (!voice.runtimeId || voice.releasing) continue;
+            const auto release = projection.sample(voice.played.end);
+            if (release >= first && release < end) *last++ = {voice.played.end,voice.index,false};
+        }
         for (; edge != boundaries.end() && projection.sample(edge->tick - reach) < end; ++edge) {
             const auto played = attackAt(edge->note);
+            if (!edge->start && projection.sample(played.start) < first) continue;
             const auto tick = edge->start ? played.start : played.end;
             const auto sample = projection.sample(tick);
             if (sample >= first && sample < end) *last++ = {tick, edge->note, edge->start};
@@ -675,7 +683,7 @@ bool LaunchMidiTrack::render(const LaunchBlock& block, const LaunchSection& sect
                 continue;
             for (auto& voice : active_) {
                 if (voice.runtimeId && !voice.releasing && voice.index == edge->note &&
-                    !stop(voice, out, offset)) {
+                    voice.played.end == edge->tick && !stop(voice, out, offset)) {
                     clip_ = 0;
                     return false;
                 }

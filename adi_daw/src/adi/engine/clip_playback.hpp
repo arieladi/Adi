@@ -43,7 +43,9 @@ void renderClipFadesIntoAudio(const Store&, const rows::Model&, const rows::Clip
 [[nodiscard]] bool sameLaunchSource(const ClipProject&, const ClipProject&) noexcept;
 [[nodiscard]] bool launchFilesCurrent(const ClipProject&);
 const groove::Pool& clipGrooves(const ClipProject&) noexcept;
-const AutomationLaneProgram* clipGrooveAmount(const ClipProject&) noexcept;
+// Aliases the compiled program so its curve slices stay alive with reused MIDI sources.
+// An overridden lane supplies only the manual default. An absent lane returns null.
+std::shared_ptr<const AutomationLaneProgram> clipGrooveAmount(const ClipProject&) noexcept;
 std::optional<std::int64_t> clipGrooveAmountLane(const ClipProject&) noexcept;
 void detectGrooveOverride(const ClipProject* before, const ClipProject* after,
                           const std::set<std::int64_t>& writing, std::set<std::int64_t>& overridden);

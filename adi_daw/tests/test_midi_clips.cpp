@@ -456,6 +456,15 @@ void sessionGrooveAmount(bool benchmark = false, bool moving = true) {
         request.scene = 100;
         requests.push_back(request);
     }
+    if (!benchmark) {
+        f.clip(2,grid+24024,480480,beat,61);
+        db.exec("UPDATE groove_global SET amount=50;"
+                "INSERT INTO scenes(id,ord,name) VALUES(101,1,'Legato');"
+                "UPDATE clips SET loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760 WHERE id=2;"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,101,2);"
+                "INSERT INTO clip_launch(clip_id,launch_quant,legato) VALUES(2,1,1);"
+                "INSERT INTO clip_grooves VALUES(2,1)");
+    }
     if (moving) {
         db.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
                 "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
@@ -503,6 +512,32 @@ void sessionGrooveAmount(bool benchmark = false, bool moving = true) {
         }
     }
     check(allocations.load()==before,"DF-W83: Session groove playback does not allocate");
+    if (benchmark) return;
+    const auto through = [&](std::int64_t frame) {
+        while (f.clock<frame) f.render(static_cast<int>(std::min<std::int64_t>(64,frame-f.clock)));
+    };
+    auto& heard = f.instrument->heard;
+    check(f.session.postLaunchGesture(requests),"relaunch on the next beat");
+    through(128500);
+    check(f.instrument->count==14 && heard[12].clock==127950,"relaunch follows the fifth beat");
+    requests[0].scene=101;
+    requests[0].clip=2;
+    check(f.session.postLaunchGesture(requests),"pass a sounding note into a Legato slot");
+    through(175980);
+    check(f.instrument->count==23 && heard[14].clock==128500 && heard[14].e.type==EventType::NoteOff &&
+          heard[15].clock==128500 && heard[15].e.type==EventType::NoteOn &&
+          heard[17].clock==129950 && heard[17].e.noteId==heard[15].e.noteId &&
+          heard[18].clock==150000 && heard[21].clock==175950 && f.instrument->balance()==1,
+          "Legato chases a shifted attack once, then follows the song across the seam");
+    check(f.session.overrideAutomationLane(1),"override while a shifted note is held");
+    through(207000);
+    check(f.instrument->count==27 && heard[23].e.noteId==heard[21].e.noteId &&
+          heard[23].clock==177950 && heard[24].clock==198750 && f.instrument->balance()==0,
+          "an override keeps the sounding duration without retriggering, then takes the manual amount");
+    check(f.session.reenableAutomation(1),"restore Main groove while the Legato run continues");
+    through(228000);
+    check(f.instrument->count==30 && heard[27].clock==223950 && f.instrument->balance()==0,
+          "the next lap returns to Main groove with no extra notes");
 }
 void groovePlayback() {
     constexpr auto grid = textproj::kPPQ / 4;
