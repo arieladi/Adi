@@ -2953,8 +2953,7 @@ bool ProjectDocument::startTrackRender(TrackRenderKind kind, std::int64_t track,
         job.project = store_->path();
         job.session.sampleRate = engineRate_;
         job.session.maxFrames = std::clamp(engineFrames_, 1, 4096);
-        job.session.precision = session_.graph().precision();
-        job.session.delayCompensation = session_.graph().delayCompensation();
+        session_.copyRenderSettingsTo(job.session);
         job.encoding.format = audio::WavFormat::Float32;
 
         // SC-697: a refusal names each track as its header shows it, not its stored template.

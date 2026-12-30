@@ -10631,6 +10631,246 @@ bool audibleWav(const std::filesystem::path &file) {
 // silently (stateEpoch() stays 0, no host callback). Proves that Export (captureExportState ->
 // render::Queue) and Freeze (freezeTrack -> requirePluginState -> captureFreezeAudio) both render
 // the unannounced patch into their WAV files, while an uncaptured Queue render still hears the old one.
+class AutomatableGainKnobs final : public device::DeviceInstance {
+  public:
+    AutomatableGainKnobs() {
+        identity_ = {"clap", "test.render-gain", "Auto Gain", "ADI", "1.0"};
+        param_.id = "00000001";
+        param_.name = "Gain";
+        param_.defaultValue = device::ParamValue::fromNormalized(1.0);
+        param_.automatable = true;
+    }
+    const device::DeviceIdentity &identity() const noexcept override { return identity_; }
+    bool loaded() const noexcept override { return true; }
+    std::int32_t paramCount() const noexcept override { return 1; }
+    const device::ParamDescriptor *paramAt(std::int32_t index) const noexcept override {
+        return index == 0 ? &param_ : nullptr;
+    }
+    device::ParamValue getParam(const std::string &id) const noexcept override {
+        return id == param_.id ? device::ParamValue::fromNormalized(gain_.load(std::memory_order_acquire))
+                               : device::ParamValue{};
+    }
+    bool setParam(const std::string &id, const device::ParamValue &value) override {
+        if (id != param_.id || !std::isfinite(value.normalized) ||
+            value.normalized < 0.0 || value.normalized > 1.0)
+            return false;
+        gain_.store(value.normalized, std::memory_order_release);
+        return true;
+    }
+    void process(const engine::NodeIo &io) noexcept override {
+        if (!io.out || io.frames <= 0)
+            return;
+        for (std::int32_t e = 0; e < io.events.count; ++e) {
+            const auto &event = io.events.first[e];
+            if (event.type == engine::EventType::ParamValue && event.paramId == 1 &&
+                std::isfinite(event.value) && event.value >= 0.0 && event.value <= 1.0)
+                gain_.store(event.value, std::memory_order_release);
+        }
+        const float g = static_cast<float>(gain_.load(std::memory_order_acquire));
+        for (std::int32_t c = 0; c < io.channels; ++c) {
+            float *out = io.out[c] + io.blockOffset;
+            const float *in = (io.in && io.in[c]) ? io.in[c] + io.blockOffset : nullptr;
+            for (std::int32_t k = 0; k < io.frames; ++k)
+                out[k] = (in ? in[k] : 0.0f) * g;
+        }
+    }
+
+  private:
+    device::DeviceIdentity identity_;
+    device::ParamDescriptor param_;
+    std::atomic<double> gain_{1.0};
+};
+
+void overriddenAutomationInOfflineRenders(const std::filesystem::path &dir) {
+    const auto loader = [](const engine::DeviceRequest &request, std::string &)
+        -> std::unique_ptr<device::DeviceInstance> {
+        return request.ref && request.ref->uid == "test.render-gain"
+                   ? std::make_unique<AutomatableGainKnobs>()
+                   : nullptr;
+    };
+    const auto project = dir / "overridden-renders.adi";
+    std::string error;
+    constexpr std::int64_t track = 4;
+    std::int64_t deviceId = 0;
+    {
+        auto seed = ui::ProjectDocument::open(project, true, loader, error);
+        check(seed != nullptr, "overridden renders: create seed project");
+        if (!seed)
+            return;
+        const auto sourceWav = dir / "overridden-half.wav";
+        {
+            std::vector<float> dc(24000, 0.5f);
+            audio::WavWriter writer(sourceWav, 48000, 1, audio::WavFormat::Float32);
+            writer.write(dc.data(), static_cast<std::uint32_t>(dc.size()));
+            writer.close();
+        }
+        ui::AudioImport import;
+        const bool prepared = seed->prepareImport(media::pathUtf8(sourceWav), 1'700'000'000'000'000, import);
+        auto drop = ui::dropAudio(*seed->view().current(), track, 0, "Steady", import);
+        check(prepared && drop.refusal.empty() && seed->ops().submit(std::move(drop.ops)).ok &&
+                  seed->synchronise(),
+              "overridden renders: place steady clip on 3 Audio");
+        rows::PluginRef ref;
+        ref.format = "clap";
+        ref.uid = "test.render-gain";
+        ref.name = "Auto Gain";
+        ref.subtype = "effect";
+        check(seed->insertPlugin(ref, track), "overridden renders: insert Auto Gain");
+        const auto panel = seed->parameterFeed().current();
+        const auto found = std::find_if(panel->begin(), panel->end(), [&](const auto &d) {
+            return d.track == track && d.name == ref.name;
+        });
+        check(found != panel->end(), "overridden renders: locate inserted Auto Gain");
+        if (found == panel->end()) {
+            seed->release();
+            return;
+        }
+        deviceId = found->id;
+        automation::LaneSpec volLane;
+        volLane.id = 1;
+        volLane.ownerKind = "track";
+        volLane.ownerId = track;
+        volLane.paramRef = "volume";
+        volLane.paramName = "Volume";
+        volLane.timeBase = 1;
+        volLane.valueDomain = "real";
+        volLane.defaultValue = -12.0;
+        automation::LaneSpec devLane;
+        devLane.id = 2;
+        devLane.ownerKind = "device";
+        devLane.ownerId = deviceId;
+        devLane.paramRef = "1";
+        devLane.paramName = "Gain";
+        devLane.timeBase = 1;
+        devLane.valueDomain = "normalized";
+        devLane.defaultValue = 0.25;
+        const std::array<OpRequest, 2> lanes{
+            automation::createLane(volLane), automation::createLane(devLane)};
+        check(seed->ops().submit(std::vector<OpRequest>(lanes.begin(), lanes.end())).ok &&
+                  seed->synchronise(),
+              "overridden renders: create volume and device automation lanes");
+        auto writeConstant = [&](std::int64_t laneId, double value) {
+            AutomationPoint pt{};
+            pt.point_id = 1;
+            pt.time = 0;
+            pt.value = value;
+            pt.curve = 1;
+            const auto blob = writeStream<AutomationPoint>(
+                FourCC::Automation, std::span<const AutomationPoint>(&pt, 1), 1,
+                StreamFlags::SortedByTime | StreamFlags::TimeIsNanos);
+            return seed->store().putAutomationData(laneId, std::nullopt, blob);
+        };
+        check(writeConstant(1, -12.0) && writeConstant(2, 0.25),
+              "overridden renders: store constant automation curves");
+        seed->release();
+    }
+
+    auto doc = ui::ProjectDocument::open(project, false, loader, error);
+    check(doc != nullptr, "overridden renders: reopen seeded project");
+    if (!doc)
+        return;
+    doc->prepare(48000.0, 64);
+    doc->configureFreezeTail(0.015625);
+    check(!doc->session().overriddenLanes().contains(1) &&
+              !doc->session().overriddenLanes().contains(2),
+          "overridden renders: both automation lanes start active");
+
+    // Override track Volume manually to -3 dB (~0.70795) and device Gain to 0.8.
+    OpRequest setVol;
+    setVol.opType = "mixer.setVolume";
+    setVol.payload = {{"id", track}, {"db", -3.0}};
+    check(doc->ops().submit(setVol).ok && doc->synchronise() &&
+              doc->session().overriddenLanes().contains(1),
+          "overridden renders: manual fader edit overrides Volume lane");
+    check(doc->parameterGesture(deviceId, "00000001", engine::ParamEventKind::Begin, 1.0) &&
+              doc->parameterGesture(deviceId, "00000001", engine::ParamEventKind::Value, 0.8) &&
+              doc->parameterGesture(deviceId, "00000001", engine::ParamEventKind::End, 0.8) &&
+              doc->session().overriddenLanes().contains(2),
+          "overridden renders: manual parameter edit overrides device Gain lane");
+    doc->tick(1);
+
+    const auto measureWav = [](const std::filesystem::path &file) {
+        if (!std::filesystem::is_regular_file(file))
+            return -1.0f;
+        audio::WavReader wav(file);
+        const auto ch = static_cast<std::size_t>(std::max<std::uint16_t>(1, wav.channels()));
+        std::vector<float> buf(ch * 4096);
+        const auto read = wav.read(buf.data(), 4096);
+        if (read < 2048)
+            return -1.0f;
+        float steady = 0.0f;
+        for (std::size_t frame = 1024; frame < 2048; ++frame)
+            steady = std::max(steady, std::abs(buf[frame * ch]));
+        return steady;
+    };
+    const auto runExport = [&](const std::string &name) {
+        render::Job job;
+        job.project = doc->store().path();
+        job.directory = dir;
+        job.nameTemplate = name;
+        job.session.channels = 2;
+        job.session.sampleRate = 48000;
+        job.session.maxFrames = 64;
+        doc->session().copyRenderSettingsTo(job.session);
+        job.endSample = 16000;
+        job.encoding.format = audio::WavFormat::Float32;
+        return render::renderWav(job, loader);
+    };
+    const float gainMinus3 = static_cast<float>(std::pow(10.0, -3.0 / 20.0));
+    const float gainMinus12 = static_cast<float>(std::pow(10.0, -12.0 / 20.0));
+
+    // Export uses the live mix. One re-enabled lane must not reset the other.
+    const auto exportedOverridden = runExport("export-overridden");
+    const float ampBoth = measureWav(exportedOverridden.output);
+    check(exportedOverridden.state == render::JobState::Completed &&
+              std::abs(ampBoth - 0.5f * 0.8f * gainMinus3) < 0.01f,
+          "overridden renders: Export honors overridden volume and device automation");
+
+    // Re-enabling Volume restores -12 dB in Export while keeping device Gain overridden at 0.8.
+    check(doc->reenableAutomation(1) && !doc->session().overriddenLanes().contains(1) &&
+              doc->session().overriddenLanes().contains(2),
+          "overridden renders: Re-Enable Volume leaves device lane overridden");
+    const auto exportedPartial = runExport("export-partial");
+    const float ampPartial = measureWav(exportedPartial.output);
+    check(exportedPartial.state == render::JobState::Completed &&
+              std::abs(ampPartial - 0.5f * 0.8f * gainMinus12) < 0.01f,
+          "overridden renders: Export follows re-enabled Volume while keeping device override");
+
+    std::int64_t now = 1;
+    const auto waitTrackRender = [&]() {
+        const auto outcome = test::waitWhileAdvancing(
+            [&] { return doc->trackRenderRunning(); }, [&] { doc->tick(++now); },
+            std::chrono::seconds(30), std::chrono::seconds(300));
+        return outcome.finished;
+    };
+
+    // Both operations bake the insert before the fader.
+    for (const bool freeze : {false, true}) {
+        const bool started = freeze ? doc->freezeTrack(track) : doc->bounceTrackToNewTrack(track);
+        const bool finished = started && waitTrackRender();
+        const auto status = doc->takeTrackRenderStatus();
+        auto &db = doc->store().db();
+        SQLite::Statement query(db, freeze ? "SELECT freeze_media_id FROM tracks WHERE id=? AND frozen=1" :
+            "SELECT a.media_id FROM clips c JOIN audio_clips a ON a.clip_id=c.id WHERE c.track_id!=? ORDER BY c.id DESC LIMIT 1");
+        query.bind(1, track);
+        float level = -1.0f;
+        if (finished && status && query.executeStep()) {
+            const auto row = media::mediaRow(db, query.getColumn(0).getInt64());
+            level = measureWav(media::resolveMedia(media::projectFolder(doc->store()), row, error));
+        }
+        check(std::abs(level - 0.4f) < 0.01f, freeze ? "Freeze renders the overridden device gain"
+                                                   : "Bounce renders the overridden device gain");
+        query.reset();
+        if (freeze) {
+            check(doc->unfreezeTrack(track), "unfreeze after checking override");
+        } else {
+            check(doc->ops().undo().ok && doc->synchronise() && doc->session().overriddenLanes().contains(2),
+                  "undo Bounce keeps the device lane overridden");
+        }
+    }
+    doc->release();
+}
+
 class PatchGainKnobs final : public SilentStateKnobs {
   public:
     void process(const engine::NodeIo &io) noexcept override {
@@ -15712,6 +15952,7 @@ int main(int argc, char **argv) {
     mixSurfacePublication(temp.path() / "mix-surface.adi");
     capturedPluginState(temp.path());
     unannouncedPatchReachesExportAndFreeze(temp.path());
+    overriddenAutomationInOfflineRenders(temp.path());
     keptRedoReload(temp.path() / "kept-redo-reload.adi");
     historyCompactsBetweenEdits(temp.path() / "history-compacts-between-edits.adi");
     historyFileCompactionRespectsTransportAndClose(temp.path() / "sc170-compaction.adi");
