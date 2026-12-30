@@ -2419,6 +2419,41 @@ void rangeTimeLaneScope() {
               History(*p.store).redo().ok && rangeRows(*p.store)==after,
               "Time lane edits undo and redo exact captured rows, original identities, lane links and global placement");
     }
+    for(int mode=0;mode<3;++mode) {
+        Project p;auto& db=p.store->db();
+        db.exec("DELETE FROM clips;DELETE FROM tempo_map;INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120)");
+        db.exec("INSERT INTO tracks(id,kind,name) VALUES(23,'group','Group')");
+        db.exec("INSERT INTO tracks(id,parent_id,kind,name) VALUES(22,23,'midi','Grouped')");
+        db.exec("INSERT INTO lanes(id,track_id,kind) VALUES(301,21,'take'),(302,22,'take')");
+        db.exec("INSERT INTO clips(id,track_id,lane_id,kind,pos_ticks,length_ticks) VALUES"
+                "(8,21,NULL,'midi',0,2*5765760),(9,21,301,'midi',0,2*5765760)");
+        db.exec("INSERT INTO clips(id,track_id,lane_id,kind,time_base,pos_ns,length_ns) VALUES(10,22,302,'midi',1,0,1000000000)");
+        clip_edit::PreparedEdit edit;
+        if(mode==0) {
+            edit=clip_edit::prepareDuplicateTime(*p.store,0,2*q,48000);
+        } else {
+            const auto copy=clip_edit::copyTime(*p.store,0,2*q,48000);
+            check(copy.ok && copy.material.images.size()==3,"Copy Time captures main and take clips before Paste Time");
+            if(mode==2)db.exec("DELETE FROM clips WHERE lane_id=301;DELETE FROM lanes WHERE id=301");
+            edit=clip_edit::preparePasteTime(*p.store,copy,2*q,48000);
+        }
+        const auto before=rangeRows(*p.store);
+        const auto committed=clip_edit::commitPrepared(*p.store,edit);
+        check(edit.ok && committed.ok,"Duplicate Time and Paste Time commit cleanly with take lanes");
+        if(!committed.ok)continue;
+        const int mainTrack21=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id IS NULL").getInt();
+        const int take301=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=21 AND lane_id=301").getInt();
+        const int take302=db.execAndGet("SELECT count(*) FROM clips WHERE track_id=22 AND lane_id=302").getInt();
+        check(mainTrack21==2 && take301==(mode==2?0:2) && take302==2,
+              mode==2 ? "Paste Time skips clips whose take lane was deleted instead of dumping them onto the main lane"
+                      : "Duplicate Time and Paste Time keep take-lane copies on their own take lanes without stacking on main");
+        const auto followOn=clip_edit::prepareMoveRange(*p.store,{{21},{0,2*q},{0,4*q}},{0,4*q},edit_plan::Options{48000,{}});
+        check(followOn.ok,"a follow-on range move across the pasted main lane succeeds with no overlap error");
+        const auto after=rangeRows(*p.store);
+        check(History(*p.store).undo().ok && rangeRows(*p.store)==before &&
+              History(*p.store).redo().ok && rangeRows(*p.store)==after,
+              "Duplicate Time and Paste Time take-lane edits undo and redo exactly");
+    }
 }
 
 // Since schema 1.25 every song has Session View's tables. A slotted MIDI clip

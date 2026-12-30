@@ -2209,14 +2209,24 @@ PreparedEdit preparePasteTime(Store& store,const TimeCopy& copy,std::int64_t atT
         mergePrepared(plan,ids,prepareInsertion(store,atTicks,copy.ticks,referenceRate,copy.nanos,false,edgeFades),fades);
         std::vector<Payload> filterClips;
         for(const auto& image:copy.material.images)ids.reserve("clips",detail::signedInteger(image.at("id")));
+        // Time edits return to their original tracks. If a copied take lane
+        // has gone away, its material must not be pasted over the main lane.
+        SQLite::Statement hasLane(db,"SELECT 1 FROM lanes WHERE id=? AND track_id=? AND kind='take'");
         for(const auto& original:copy.material.images) {
-            verifyMediaKeys(store,original);
             const auto track=original.at("trackIndex").get<std::size_t>();if(track>=copy.material.selection.tracks.size())throw std::runtime_error("clipboard track index differs");
+            const auto trackId=copy.material.selection.tracks[track];
+            const auto& lane=original.at("row").at("lane_id");
+            if(!lane.is_null()) {
+                hasLane.reset();
+                hasLane.bind(1,detail::signedInteger(lane));hasLane.bind(2,trackId);
+                if(!hasLane.executeStep())continue;
+            }
+            verifyMediaKeys(store,original);
             auto image=cloneForPaste(db,original,ids.next("clips"),ids,false,result.notice);auto& core=image["row"];
             const auto base=detail::signedInteger(core.at("time_base"));if(base!=0 && base!=1)throw std::runtime_error("copied clip has an unknown clock");
             const char* position=base==0?"pos_ticks":"pos_ns";
             core[position]=edit::addTime(base==0?atTicks:atNs,detail::signedInteger(core.at(position)));
-            core["track_id"]=copy.material.selection.tracks[track];core["lane_id"]=nullptr;createImage(plan,image);
+            core["track_id"]=trackId;core["lane_id"]=lane;createImage(plan,image);
             if(edgeFades)edit_plan::detail::appendEdgeFades(fades,core,original.value("cutIn",false),original.value("cutOut",false),time,"");
             if (image.contains("filterScales")) {
                 edit::stageFilterClip(store,plan,ids,image,false);
