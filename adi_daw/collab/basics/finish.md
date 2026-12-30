@@ -3494,6 +3494,22 @@ CLAIMED SC-808, core-1, 30 December 2026. Plan 20 lines on codex/mixer-day.
 CLAIMED SC-809, core-1, 30 December 2026. Plan 110 lines on codex/mixer-day.
 CLAIMED SC-810, core-1, 30 December 2026. Plan 190 lines on codex/mixer-day.
 
+SC-800 bc47693b6 · Plan 205, +218/-2. checkTrackMoveRouting and moveAndUngroupRoutingValidation, rollback and legacy loop recovery.
+SC-801 720e01890 · Plan 270, +250/-19. rebuildAcrossGesture, precision, PDC, refusal, block size and Cancel.
+SC-802 3a7b70076 · Plan 175, +108/-4. frozenForeignAdoption, live loops and first input gain.
+SC-803 fcbae345e · Plan 90, +86/-1. frozenTracksSkipped, frozen audio, MIDI and Group children, RMS and Undo.
+SC-804 91a1d0ed4 · Plan 125, +159/-9. cyclicSendBatches and cyclicSendRefused, including previously dropped sends.
+SC-805 307b24bf0 · Plan 140, +227/-1. selectedSendTargets and multiTrackSendDrag, grouped Returns, Escape and one Undo.
+SC-806 ec54d9273 · Plan 215, +279/-2. soloReturnAudibility and sendKnobs, planned paths, Cue and send automation.
+SC-807 64678fdc2 · Plan 60, +36/-4. filterListenWeighting and permanentMainMeter, K-scales and dBFS.
+SC-808 7a5e37fe9 · Plan 20, +7/-7. moveAndUngroupRoutingValidation, immediate edit notification.
+SC-809 d178c5ded · Plan 110, +14/-2. testNestedMasterSumming, Post Mixer before both console encoders.
+SC-810 open · Plan 190, 0 changed. ADR-0203 d9 and PLAN explicitly keep width and polarity in Utility. Applying stored strip fields would change playback of earlier songs.
+
+Net +1381/-47. Nine focused suites passed. Linux 395 passed of 397, optional loudness check skipped, library worker priority failed at runner priority as on baseline and passed three times each at normal and +10. Windows gate needs the full GUI set including adi_ui_shell_tests (also --routing-choosers-only), adi_ui_shared_spectrum_tests, and real control drags with Escape and Undo. Check grouped Returns, cyclic send refusal, MIDI Map, automation, Return colour, K-12/14/20 and dBFS Filter Listen, and a hosted device during precision and delay switches. With groove-amount-2 keep nextCommitted for the committed and Cancel graphs and publish the groove projection on success. Keep both preview and rebuild tests.
+
+For win: codex/mixer-day at 64678fdc2 is ready
+
 CLAIMED SC-1100, core-3, 2026-12-30 · Adding an edit below the Undo limits should not read the whole log. Plan 65 lines.
 CLAIMED SC-1101, core-3, 2026-12-30 · Copying several clips checks the song schema once per selection. Plan 100 lines.
 
