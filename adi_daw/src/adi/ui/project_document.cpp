@@ -193,15 +193,9 @@ struct ProjectDocument::MidiRecording {
         return next - seconds < seconds - tempo->ticksToSeconds(tick) ? tick + 1 : tick;
     }
 
-    bool monitorsAt(const Track &track, std::int64_t sample) const noexcept {
-        if (!track.monitor)
-            return false;
-        if (overdub)
-            return true;
-        const auto &ranges = track.monitor->blockedRanges;
-        const auto range = std::upper_bound(ranges.begin(), ranges.end(), sample,
-            [](std::int64_t at, const engine::MidiMonitorRange &span) { return at < span.end; });
-        return range == ranges.end() || sample < range->start;
+    bool monitorsAt(const Track &track) const noexcept {
+        // SC-245: armed Monitor Auto hears live input over existing clips during both overdub and replace.
+        return track.monitor.has_value();
     }
 
     // A key held across the loop end stays with the pass that recorded its onset and keeps its whole length.
@@ -356,7 +350,7 @@ struct ProjectDocument::MidiRecording {
             const auto held = track.held.find(event.noteId);
             // Latch the onset's clock for its release and expression, even if the note spans a clip edge.
             const bool monitored = control || event.type == engine::EventType::NoteOn
-                ? monitorsAt(track, packet.timelineSample)
+                ? monitorsAt(track)
                 : held != track.held.end() && held->second.monitored;
             // Live input goes directly to the instrument. A replayed clip passes through the upstream nodes first.
             const auto sample = monitored ? packet.timelineSample - track.monitor->instrumentArrival : playedSample;

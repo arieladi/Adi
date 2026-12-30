@@ -2212,7 +2212,7 @@ void Session::prepareMidiHardware(TimingView& timing, const rows::Model& model, 
     timing.midiHardwareRouting = key != 0 ? key : 1;
 }
 
-void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, const MidiClips& clips) {
+void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, MidiClips& clips) {
     if (!timing.spec.performanceState || timing.spec.exporting) return;
     const DeviceLayout layout(model);
     struct Target {
@@ -2246,6 +2246,9 @@ void Session::prepareMidiInput(TimingView& timing, const rows::Model& model, con
     for (const auto& track : model.tracks) {
         const bool midi = track.kind == "midi" || track.kind == "instrument";
         const bool armed = recordArmed(track);
+        // SC-245: silence old MIDI clips during replace recording on Monitor Auto and Off.
+        if (midi && armed && (track.monitorMode == 0 || track.monitorMode == 2))
+            clips.muteWhileRecording(track.id, recordingMidiReplaceTracks_);
         const auto filter = midi ? midiInputFilter(track.inputRef) : MidiInputFilter{};
         if (midi && !track.locked && !track.frozen && !frozenGroupChildren_.contains(track.id) &&
             (armed || track.monitorMode == 1) && timing.sampleRate >= 8000 && timing.sampleRate <= 768000) {
@@ -5380,6 +5383,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     }
     session_.playbackRunning_.store(session_.transport_.playing(), std::memory_order_release);
     AudioIo block = io;
+    std::span<const std::int64_t> midiReplaceTracks;
     if (timing) {
         block.transport = &timing->blockInfo;
         block.exporting = timing->spec.exporting;
@@ -5388,6 +5392,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         const auto* playClock = timing->playQuantizeClock ? &*timing->playQuantizeClock : nullptr;
         session_.midiInput_->render(graph_, io, timing->midiInputRoutes, timing->midiHistories, session_.transport_,
                                     {{}, 0, playClock, timing->scales ? &*timing->scales : nullptr}, capture, punch, punchWindow);
+        if (capture) midiReplaceTracks = capture->replacingTracks();
         session_.midiInput_->renderPreview(graph_, io.frames, timing->midiPreviewRoutes, timing->sampleRate);
     }
     const auto* midiSink = timing && timing->spec.performanceState && !block.exporting && !io.exporting &&
@@ -5404,13 +5409,16 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         const TimingView* timing;
         InputMonitors* monitors;
         const MidiHardwareSink* midi;
+        std::span<const std::int64_t> midiReplaceTracks;
     };
-    RenderContext renderContext{*this, block, timing, timing ? timing->inputMonitors.get() : nullptr, midiSink};
+    RenderContext renderContext{*this, block, timing, timing ? timing->inputMonitors.get() : nullptr,
+                                midiSink, midiReplaceTracks};
     const auto render = [](void* raw, std::span<const std::int64_t> tracks,
                            std::span<const std::int64_t> resampling, const AudioIo* mainOutput) noexcept {
         const auto& call = *static_cast<RenderContext*>(raw);
         auto& liveSession = call.driver.session_;
         liveSession.recordingAudioTracks_ = tracks;
+        liveSession.recordingMidiReplaceTracks_ = call.midiReplaceTracks;
         if (call.monitors) {
             call.monitors->input = call.block.in;
             call.monitors->channels = call.block.numIn;
@@ -5430,6 +5438,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
         if (runtime && launcher) runtime->finish(*launcher);
         liveSession.midiHardwareSink_ = nullptr;
         liveSession.recordingAudioTracks_ = {};
+        liveSession.recordingMidiReplaceTracks_ = {};
         if (call.monitors) {
             call.monitors->input = nullptr;
             call.monitors->channels = 0;

@@ -783,6 +783,7 @@ private:
     // Borrowed from the recorder for one rendered slice. Graph workers join
     // before the driver clears it or acquires the next recorder snapshot.
     std::span<const std::int64_t> recordingAudioTracks_;
+    std::span<const std::int64_t> recordingMidiReplaceTracks_;
     std::string recordingProject_;
     struct MetronomeVoice {
         MetronomeSound sound = MetronomeSound::Classic;
@@ -855,7 +856,7 @@ private:
     };
     void prepareSourceReadiness(TimingView&, const ClipPlayback&);
     void prepareMidiHardware(TimingView&, const rows::Model&, const TimingView* previous);
-    void prepareMidiInput(TimingView&, const rows::Model&, const MidiClips&);
+    void prepareMidiInput(TimingView&, const rows::Model&, MidiClips&);
     void prepareMidiPreview(TimingView&, const rows::Model&);
     [[nodiscard]] const LiveMidiInput::PreviewRoute* midiPreviewRoute(std::int64_t track) const noexcept;
     void clearMidiPreviewDevice() noexcept;

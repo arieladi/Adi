@@ -9201,6 +9201,117 @@ void dropoutDuringMidiAndAudioRecordingContinues(const std::filesystem::path &di
     }
 }
 
+void midiReplaceRecordingMutesOldClipAndMonitorsLive(const std::filesystem::path &dir) {
+    class NoteLogger final : public SurfaceKnobs {
+      public:
+        NoteLogger() : SurfaceKnobs(0, engine::EventFlow::Consume) {}
+        void process(const engine::NodeIo &io) noexcept override {
+            for (const auto &e : io.events) {
+                if (e.type == engine::EventType::NoteOn) {
+                    const auto idx = count.fetch_add(1, std::memory_order_relaxed);
+                    if (idx < static_cast<int>(keys.size()))
+                        keys[static_cast<std::size_t>(idx)].store(static_cast<int>(e.dim), std::memory_order_relaxed);
+                }
+            }
+        }
+        bool sawKey(int key) const noexcept {
+            const auto n = std::min(count.load(std::memory_order_relaxed), static_cast<int>(keys.size()));
+            for (int i = 0; i < n; ++i)
+                if (keys[static_cast<std::size_t>(i)].load(std::memory_order_relaxed) == key)
+                    return true;
+            return false;
+        }
+        void clear() noexcept { count.store(0, std::memory_order_relaxed); }
+        std::array<std::atomic<int>, 32> keys{};
+        std::atomic<int> count{0};
+    };
+
+    const auto runCase = [&](const char *name, int monitorMode, bool overdub,
+                             bool expectClipInPunch, bool expectLiveInPunch) {
+        NoteLogger *logger = nullptr;
+        std::string error;
+        auto doc = ui::ProjectDocument::open(dir / (std::string(name) + ".adi"), true,
+            [&](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+                if (request.ref && request.ref->uid == "test.punch.logger") {
+                    auto inst = std::make_unique<NoteLogger>();
+                    logger = inst.get();
+                    return inst;
+                }
+                return nullptr;
+            }, error);
+        check(doc != nullptr, (std::string("MIDI monitoring ") + name + ": open project").c_str());
+        if (!doc)
+            return;
+        const auto edit = [&](const char *type, Payload payload) {
+            OpRequest request;
+            request.opType = type;
+            request.payload = std::move(payload);
+            return doc->ops().submit(request).ok;
+        };
+        const auto tick = [](int sample) {
+            return static_cast<std::int64_t>(std::llround(static_cast<double>(sample) * textproj::kPPQ / 24000.));
+        };
+        doc->store().db().exec("INSERT INTO plugin_refs(id,format,uid,name,subtype) "
+                               "VALUES(40,'clap','test.punch.logger','Logger','instrument')");
+        // Old MIDI clip covers [0, 384) with notes at samples 16 (before punch), 144 (inside punch), 272 (after punch).
+        const bool setup = edit("chain.create", {{"id", 40}, {"track", 2}, {"ord", 0}, {"name", "Devices"}}) &&
+                           edit("device.insert", {{"id", 40}, {"chain", 40}, {"ord", 0}, {"ref", 40},
+                                                  {"name", "Logger"}, {"latency", 0}}) &&
+                           edit("clip.create", {{"id", 100}, {"track", 2}, {"kind", "midi"},
+                                                {"pos", 0}, {"length", tick(384)}}) &&
+                           edit("note.insert", {{"clip", 100}, {"note", 1}, {"start", tick(16)},
+                                                {"dur", tick(32)}, {"key", 60}, {"vel", 100}}) &&
+                           edit("note.insert", {{"clip", 100}, {"note", 2}, {"start", tick(144)},
+                                                {"dur", tick(32)}, {"key", 62}, {"vel", 100}}) &&
+                           edit("note.insert", {{"clip", 100}, {"note", 3}, {"start", tick(272)},
+                                                {"dur", tick(32)}, {"key", 64}, {"vel", 100}}) &&
+                           edit("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                           edit("track.setMonitorMode", {{"id", 2}, {"mode", monitorMode}}) &&
+                           edit("transport.setLoop", {{"on", false}, {"start", tick(128)}, {"end", tick(256)}}) &&
+                           edit("transport.setPunch", {{"in", true}, {"out", true}}) && doc->synchronise();
+        check(setup && logger != nullptr, (std::string("MIDI monitoring ") + name + ": configure clip, punch, and logger").c_str());
+        if (!setup || !logger)
+            return;
+        constexpr int frames = 64;
+        doc->prepare(48000, frames);
+        check(doc->startRecording(0, 0, false, 0, {}, audio::WavFormat::Float32, overdub),
+              (std::string("MIDI monitoring ") + name + ": start MIDI recording").c_str());
+        std::array<float, frames> outL{}, outR{};
+        float *outputs[]{outL.data(), outR.data()};
+        engine::AudioIo io{outputs, nullptr, 2, 0, frames, 0};
+        const auto runBlock = [&] {
+            doc->process(io);
+            io.streamTimeSamples += frames;
+        };
+        // Before Punch-In [0, 128): old clip note 60 plays.
+        runBlock();
+        runBlock();
+        check(logger->sawKey(60), (std::string("MIDI monitoring ") + name + ": old clip plays before Punch-In").c_str());
+        logger->clear();
+        // Inside Punch [128, 256): enqueue live NoteOn key 72 at sample 160.
+        check(doc->session().enqueueMidiInput(160, {0, engine::EventType::NoteOn, 0, 72, 9, 0, 1.0}, 160) &&
+                  doc->session().enqueueMidiInput(200, {0, engine::EventType::NoteOff, 0, 72, 9, 0, 0.0}, 200),
+              (std::string("MIDI monitoring ") + name + ": enqueue live MIDI note inside punch").c_str());
+        runBlock();
+        runBlock();
+        check(logger->sawKey(62) == expectClipInPunch && logger->sawKey(72) == expectLiveInPunch,
+              (std::string("MIDI monitoring ") + name + ": punch monitoring matches SC-245 for old clip and live input").c_str());
+        logger->clear();
+        // After Punch-Out [256, 384): old clip note 64 resumes.
+        runBlock();
+        runBlock();
+        check(logger->sawKey(64), (std::string("MIDI monitoring ") + name + ": old clip resumes after Punch-Out").c_str());
+        doc->stopRecording();
+        runBlock();
+        doc->release();
+        check(doc->settleRecording(), (std::string("MIDI monitoring ") + name + ": settle take").c_str());
+    };
+
+    runCase("replace-auto", 2, false, false, true);
+    runCase("replace-off", 0, false, false, false);
+    runCase("overdub-auto", 2, true, true, true);
+}
+
 void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) {
     std::string error;
     constexpr int upstream = 16;
@@ -9257,19 +9368,19 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
               doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1}, 80) &&
               doc->session().enqueueMidiInput(144, {0, engine::EventType::NoteExpression, 1, pitch, 0, 0, 1.}, 116) &&
               doc->session().enqueueMidiInput(160, {0, engine::EventType::NoteOff, 1, 64, 9, 0, 0}, 128),
-          "record notes and channel controllers on both tracks across an Auto suppression boundary");
+          "record notes and channel controllers on both tracks across a clip boundary");
     block();
     block();
-    const auto expected = [&](std::int64_t track) {
-        const bool heard = track == 3 || overdub;
-        return std::pair{tick(heard ? 112 - upstream : 80), tick(heard ? 160 - upstream : 128)};
+    const auto expected = [&](std::int64_t) {
+        // SC-245: Monitor Auto monitors live input over existing clips during both replace and overdub.
+        return std::pair{tick(112 - upstream), tick(160 - upstream)};
     };
     const auto preview = doc->liveMidiTakes();
     check(preview.size() == 2 && std::all_of(preview.begin(), preview.end(), [&](const auto &take) {
         const auto [start, end] = expected(take.track);
         return take.notes.size() == 1 && take.notes.front().start == start && take.notes.front().end == end;
-    }), overdub ? "overdub bypasses Auto suppression for the armed tracks" :
-                  "Auto suppression uses raw onset and release while the other armed track uses heard time");
+    }), overdub ? "overdub monitors live input over existing clips on armed Auto tracks" :
+                  "SC-245: replace capture monitors live input over existing clips on armed Auto tracks");
     doc->stopRecording();
     block();
     doc->release();
@@ -9288,15 +9399,14 @@ void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) 
         check(*read.clip->posTicks + note.startTicks == start && note.durationTicks == end - start,
               "the landed note preserves both endpoints from its track's selected clock");
         const auto lanes = controllers::readLanes(doc->store(), id);
-        const bool heardMod = read.clip->trackId == 3 || overdub;
-        const auto modTime = tick(heardMod ? 108 - upstream : 76);
+        const auto modTime = tick(108 - upstream);
         check(lanes.ok && lanes.lanes.size() == 2 && lanes.lanes[0].controller == 1 &&
                   lanes.lanes[0].points.size() == 1 && lanes.lanes[0].points.front().value == mod &&
                   *read.clip->posTicks + lanes.lanes[0].points.front().timeTicks == modTime &&
                   lanes.lanes[1].controller == controllers::kPitchBend && lanes.lanes[1].points.size() == 1 &&
                   lanes.lanes[1].points.front().value == .75 &&
                   *read.clip->posTicks + lanes.lanes[1].points.front().timeTicks == tick(144 - upstream),
-              "CC retains its audible or raw time, and pitch follows monitoring when the clip ends under a held note");
+              "CC and pitch follow monitoring when the clip ends under a held note");
     }
 }
 // SC-50. Both tracks receive the same key. The release was played before the wrap but
@@ -14510,6 +14620,9 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
+    midiReplaceRecordingMutesOldClipAndMonitorsLive(dir);
+    arrangementMidiAutoTiming(dir / "midi-auto.adi", false);
+    arrangementMidiAutoTiming(dir / "midi-auto-overdub.adi", true);
     unsupportedFormatWhileRecordingLandsTake(dir, true);
     unsupportedFormatWhileRecordingLandsTake(dir, false);
     dropoutDuringMidiAndAudioRecordingContinues(dir);
@@ -14839,8 +14952,6 @@ int main(int argc, char **argv) {
         arrangementMidiRecord(mixedRecordingDir.path() / "mixed.adi", true);
         test::TempDirectory quantizedRecordingDir("ui_document", "record-quantized-mixed");
         arrangementMidiRecord(quantizedRecordingDir.path() / "quantized-mixed.adi", true, true);
-        arrangementMidiAutoTiming(recordDir.path() / "midi-auto.adi", false);
-        arrangementMidiAutoTiming(recordDir.path() / "midi-auto-overdub.adi", true);
         test::TempDirectory midiLoopDir("ui_document", "midi-loop");
         arrangementMidiLoopRecord(midiLoopDir.path() / "midi-only.adi", false);
         arrangementMidiLoopRecord(midiLoopDir.path() / "mixed.adi", true);
