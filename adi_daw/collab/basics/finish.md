@@ -3393,6 +3393,9 @@ CLAIMED K03g, SC-547 and DF-W83, core-1, 30 December 2026. Plan ~1,400 lines inc
 ## Session recovery follow-up · core-2 · 30 December 2026
 
 CLAIMED K03h, core-2, 30 December 2026. J171, first touches across a history jump and queued Undo, outside changes under mix automation, and a replacement during clone. Plan 90 source and 155 test lines on codex/session-rescue-2 from 369826c44.
+K03h from 369826c44. Plan 90 source and 155 test lines, final +76/-49 source and +158/-3 tests. 6113c566e outsideUndoLocalFirstEdit, 18ed41e12 outsideMixAutomation and outsideBuiltinSample, cfe386260 outsideReplacementDuringClone. Focused 90/90 and 183/183 twice, parameter ops and replay passed.
+Linux core with warnings as errors, main 8492db653. 395/397 passed, one optional loudness comparison skipped. The library worker priority assertion failed in the full run and three isolated low-priority reruns, also three times on main. Two normal-priority reruns passed. Windows gate needs full GUI build and suites, two windows and history jumps under automation, live editor and device replacement, same-song reopen and close warnings during backup or history reload.
+For win: codex/session-rescue-2 at cfe386260 is ready
 
 ## Tool windows and Arrangement keys · repairs · 2026-12-30
 
