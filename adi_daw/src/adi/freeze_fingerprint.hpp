@@ -19,6 +19,9 @@ struct Fingerprint {
     std::string withoutVolumeHash; // without clip volume and Auto Fades
     Payload source;
     std::vector<std::int64_t> tracks, dependencies;
+    // Dependencies whose fader, pan, mute, solo or lock enter the hash. A plug-in output source
+    // is heard before its mixer, so its live controls are left out (ADR-0292).
+    std::vector<std::int64_t> liveDependencies;
 };
 // Document owner, under a read/journal transaction. No filesystem or device
 // loading. Canonical typed source state excludes UI and root live mix controls.

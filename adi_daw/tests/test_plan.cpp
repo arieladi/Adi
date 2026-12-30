@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 using namespace adi;
 using namespace adi::engine;
@@ -491,6 +492,101 @@ void testCycleIsReportedBeforeAnythingIsBuilt() {
     check(p.nodes.size() == 3, "and a plan still comes back");
 }
 
+// 1.31: an Audio From route counts toward `cycleWithInputs`, and so do the
+// device keys and drum return sends the realiser joins before it. The keyed
+// device may be the instrument a pre_fx tap follows, so a key closes a loop
+// with a route from the keyed track at every tap. `cycle` and a song with no
+// Audio From are as before, even when keys alone go round.
+void testLoopsThroughAudioFrom() {
+    section("1.31 -- loops through an Audio From count keys and drum sends");
+    rows::Model m;
+    m.tracks = {track(1, "master", "Main"), track(2, "audio", "A"), track(3, "audio", "B"),
+                track(4, "audio", "C"), track(5, "return", "R")};
+    m.deviceChains = {rows::DeviceChain{}, rows::DeviceChain{}};
+    m.deviceChains[0].id = 30;
+    m.deviceChains[0].trackId = 3;
+    m.deviceChains[1].id = 31;
+    m.deviceChains[1].trackId = 2;
+    m.devices = {rows::Device{}, rows::Device{}};
+    m.devices[0].id = 40;
+    m.devices[0].chainId = 30;
+    m.devices[1].id = 41;
+    m.devices[1].chainId = 31;
+    // A keys a device on B, and B keys a device on A: a loop of keys alone.
+    auto key = [](std::int64_t id, std::int64_t from, std::int64_t device) {
+        auto r = route(id, from, device, "sidechain");
+        r.dstKind = "device";
+        return r;
+    };
+    m.routing = {key(10, 2, 40), key(11, 3, 41)};
+    auto p = planGraph(m);
+    check(!p.cycle && !p.cycleWithInputs && p.loopTracks.empty(),
+          "keys alone that go round are left to the realiser, as before");
+
+    m.routing = {key(10, 2, 40)};
+    m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PreFx};
+    p = planGraph(m);
+    check(!p.cycle && p.cycleWithInputs && p.loopTracks == std::vector<std::int64_t>{2, 3},
+          "A may not hear B before its effects while it keys a device on B, which may be its instrument");
+    m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PostFx};
+    p = planGraph(m);
+    check(!p.cycle && p.cycleWithInputs && p.loopTracks == std::vector<std::int64_t>{2, 3},
+          "nor after them: A and B are on the loop");
+    m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PluginOutput, 40, 1};
+    check(planGraph(m).cycleWithInputs, "nor at a plug-in output");
+    m.tracks[1].audioInput.reset();
+    m.tracks[2].audioInput = rows::TrackAudioInput{2, Tap::PreFx};
+    p = planGraph(m);
+    check(!p.cycle && !p.cycleWithInputs && p.loopTracks.empty(), "B may hear A, which keys it");
+    m.tracks[2].audioInput.reset();
+    m.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PostMixer};
+    check(planGraph(m).cycleWithInputs, "nor after the mixer");
+    m.routing.clear();
+    check(!planGraph(m).cycleWithInputs, "without the key A may hear B anywhere");
+
+    // A drum return send from a rack on C into R, and C hears R.
+    m.tracks[1].audioInput.reset();
+    rows::Device rack;
+    rack.id = 42;
+    rack.chainId = 32;
+    rack.isRack = true;
+    rack.rackKind = "drum";
+    m.devices.push_back(rack);
+    rows::DeviceChain own;
+    own.id = 32;
+    own.trackId = 4;
+    rows::DeviceChain pad;
+    pad.id = 33;
+    pad.parentDeviceId = 42;
+    pad.drum = rack::DrumMapping{};
+    pad.drum->isReturn = true;
+    pad.drumSends = {rows::DrumSend{1, std::nullopt, 5, 0.0}};
+    m.deviceChains.push_back(own);
+    m.deviceChains.push_back(pad);
+    check(!planGraph(m).cycleWithInputs, "a drum return send alone closes nothing");
+    m.tracks[3].audioInput = rows::TrackAudioInput{5, Tap::PreFx};
+    p = planGraph(m);
+    check(!p.cycle && p.cycleWithInputs && p.loopTracks == std::vector<std::int64_t>{4, 5},
+          "C cannot hear the return its drum rack sends to");
+
+    // Two loops: each track on one is named, and a track that only hears a
+    // loop is not on it.
+    rows::Model two;
+    two.tracks = {track(1, "master", "Main"), track(2, "audio", "A"), track(3, "audio", "B"),
+                  track(4, "audio", "C"), track(5, "audio", "D"), track(6, "audio", "E")};
+    two.routing = {route(10, 2, 3), route(11, 4, 5)};
+    two.tracks[1].audioInput = rows::TrackAudioInput{3, Tap::PostFx};
+    two.tracks[5].audioInput = rows::TrackAudioInput{2, Tap::PostFx};
+    p = planGraph(two);
+    check(p.loopTracks == std::vector<std::int64_t>{2, 3}, "one loop: A and B; E only hears it");
+    check(!addsLoopTrack(p.loopTracks, p), "the same loop adds nothing");
+    two.tracks[3].audioInput = rows::TrackAudioInput{5, Tap::PreFx};
+    const auto both = planGraph(two);
+    check(both.loopTracks == std::vector<std::int64_t>{2, 3, 4, 5} && addsLoopTrack(p.loopTracks, both),
+          "a second loop, C and D, is added beside the first");
+    check(!addsLoopTrack(both.loopTracks, p), "and clearing it adds nothing");
+}
+
 void testDeterministicOrder() {
     section("the same project plans identically, whatever order the rows arrive");
 
@@ -562,6 +658,7 @@ int main() {
         testHybridChangesNothing();
         testDanglingAndMissing();
         testCycleIsReportedBeforeAnythingIsBuilt();
+        testLoopsThroughAudioFrom();
         testDeterministicOrder();
         testDeepNesting();
     } catch (const std::exception& e) {

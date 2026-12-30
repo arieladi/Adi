@@ -95,6 +95,12 @@ void checkGroup(const rows::Model &model, std::int64_t root, const std::set<std:
 bool childAudioRoutesOutside(const rows::Model &model, std::int64_t root,
                              const std::set<std::int64_t> &members) {
     const auto plan = engine::planGraph(model);
+    // Ext. Out (ADR-0288 d7) leaves the group by a node of its own, not an edge.
+    if (std::any_of(model.tracks.begin(), model.tracks.end(), [&](const auto &track) {
+            return track.id != root && members.contains(track.id) &&
+                   track.audioOutputMode == rows::TrackAudioOutputMode::ExtOut;
+        }))
+        return true;
     return std::any_of(plan.edges.begin(), plan.edges.end(), [&](const auto &edge) {
         const auto source = plan.nodes.at(edge.from).trackId;
         return source != root && members.contains(source) &&

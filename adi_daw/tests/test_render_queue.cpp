@@ -1175,8 +1175,6 @@ void externalOutputExport() {
     check(offlineAdmissionError(rows::readModel(*f.store), mainSource).find("sends audio to hardware") != std::string::npos,
           "SC-628: a legacy hardware audio route still needs real-time rendering");
     f.store->db().exec("UPDATE routing SET enabled=0 WHERE id=40");
-    std::ifstream schema(ADI_TRACK_ROUTING_SCHEMA);
-    f.store->db().exec(std::string{std::istreambuf_iterator<char>(schema), {}});
     f.store->db().exec("INSERT INTO track_outputs VALUES(1,'ext_out','ext:stereo:1')");
     check(offlineAdmissionError(rows::readModel(*f.store), mainSource).empty() &&
               matches(read(renderWav(f.job("external-main"), {}), 866), 137, 0),

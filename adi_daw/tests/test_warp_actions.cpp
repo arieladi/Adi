@@ -6,6 +6,8 @@
 #include "adi/audio/wav_file.hpp"
 #include "adi/digest.hpp"
 #include "adi/edit_rows.hpp"
+#include "adi/freeze_fingerprint.hpp"
+#include "adi/freeze_state.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/history.hpp"
 #include "adi/media/media_ops.hpp"
@@ -508,6 +510,47 @@ void beatOriginFollowsTheMap() {
     follows(clip_edit::prepareWarpAsLoop(*f.store,7,clip_edit::WarpLoopSelection{0,q/2},q,48000),q+q/2,
             "Warp Selection as Loop shifts a 1.1.1 behind it");
 }
+// 1.1.1 only places the Clip View's beat grid. No render reads it, so a frozen
+// track whose clip gets one stays frozen and unchanged. Warp settings are heard.
+void beatOriginKeepsAFreeze() {
+    Fixture f;auto& db=f.store->db();History history(*f.store);
+    if(!apply(f,clip_edit::prepareSetWarp(*f.store,7,f.options(),48000),"warp a clip on the track to freeze"))return;
+    freeze::FingerprintSpec spec;spec.root=1;
+    const auto source=freeze::fingerprint(*f.store,spec);
+    const auto encoded=encodePayload(freeze::cacheIdentities(Payload::array(),source));
+    std::vector<std::uint8_t> blob(encoded.size());
+    for(std::size_t i=0;i<encoded.size();++i)blob[i]=static_cast<std::uint8_t>(encoded[i]);
+    SQLite::Statement media(db,"SELECT frames,sample_rate,channels FROM media_files WHERE id=8");
+    if(!media.executeStep()){check(false,"the imported sample's pool row");return;}
+    const Payload render={{"track_id",1},{"pre_media_id",8},{"post_media_id",8},{"frames",media.getColumn(0).getInt64()},
+                          {"sample_rate",media.getColumn(1).getInt64()},{"channels",media.getColumn(2).getInt64()},
+                          {"fingerprint",source.hash},{"identities",Payload::binary(std::move(blob))},{"original_armed",0}};
+    OpRequest frozen;frozen.opType="track.setFreeze";frozen.label="Freeze Tracks";
+    frozen.payload={{"id",1},{"before",freeze::state(db,1)},{"after",{{"armed",0},{"frozen",1},{"media",8},{"render",render}}}};
+    const auto froze=OpJournal(*f.store).commit(frozen);
+    check(froze.ok,("freeze the warped track: "+froze.error).c_str());
+    if(!froze.ok)return;
+    const auto current=[&]{
+        const auto row=adi::detail::captureRow(db,"frozen_renders","track_id",1);
+        return row && db.execAndGet("SELECT frozen FROM tracks WHERE id=1").getInt()==1 &&
+               freeze::cacheMatch(*row,freeze::fingerprint(*f.store,spec))==freeze::CacheMatch::Current &&
+               freeze::staleVolumeTracks(*f.store).empty();
+    };
+    check(current(),"the frozen track starts current");
+    const auto origin=clip_edit::prepareBeatOrigin(*f.store,7,q,48000);
+    const auto set=origin.ok?clip_edit::commitPrepared(*f.store,origin):CommitResult{};
+    check(set.ok && db.execAndGet("SELECT origin_ticks FROM clip_beat_origins WHERE clip_id=7").getInt64()==q,
+          ("Set 1.1.1 Here commits on a frozen track's clip: "+origin.error+set.error).c_str());
+    check(current(),"a beat origin leaves the frozen track frozen and unchanged");
+    check(history.undo().ok && db.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==0 && current(),
+          "Undo of the beat origin keeps the track frozen and unchanged");
+    check(history.redo().ok && db.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==1 && current(),
+          "Redo of the beat origin keeps the track frozen and unchanged");
+    const auto before=freeze::fingerprint(*f.store,spec).hash;
+    db.exec("SAVEPOINT heard;INSERT INTO clip_warp_settings(clip_id,formants) VALUES(7,50)");
+    check(freeze::fingerprint(*f.store,spec).hash!=before,"a clip's own Warp settings still change what the freeze holds");
+    db.exec("ROLLBACK TO heard;RELEASE heard");
+}
 void modesAndGuards() {
     Fixture f;auto& db=f.store->db();
     for(const auto mode:{audio::WarpMode::Beats,audio::WarpMode::Tones,audio::WarpMode::Texture,audio::WarpMode::RePitch,audio::WarpMode::Complex,audio::WarpMode::ComplexPro}) {
@@ -542,6 +585,7 @@ int main() {
         actionAndHistory();
         stretchHistory();
         beatOriginFollowsTheMap();
+        beatOriginKeepsAFreeze();
         replaceClipSource();
         replaceWarpedSource();
         replaceUnwarpedSourcePastStart();
