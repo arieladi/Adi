@@ -225,7 +225,7 @@ int main(int argc, char **argv) {
         d.set(HybridReverb::Blend, 100);
         auto serial = render(d, &ir, 511, source);
         check(serial != algorithm && serial != output,
-              "Serial feeds the actual convolution result into Surge reverb");
+              "Serial feeds the convolution result into the algorithmic reverb");
         std::array<float, 1> identity{1};
         const auto delta = prepareHybridImpulse(identity, 1, 48000);
         check(render(d, &delta, 64, source) == render(d, &delta, 4096, source),
