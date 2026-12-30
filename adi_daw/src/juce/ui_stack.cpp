@@ -806,7 +806,7 @@ void StackTab::effects(const stack::Effects &fx, bool takeFocus) {
     }
     if (fx.takeFocus && takeFocus && isShowing()) grabKeyboardFocus();
     if (!alive) return;
-    if (fx.escape == stack::EscapeStep::Capture) cancelInteractions();
+    if (fx.escape == stack::EscapeStep::Capture) cancelInteractions(engine::ParamEventKind::Cancel);
     if (!alive) return;
     if (fx.escape == stack::EscapeStep::CloseMixView) root.setMixView(false, root.state().mixViewDetached);
     if (!alive) return;
@@ -1361,7 +1361,7 @@ bool StackTab::beginInteraction(const stack::ItemRef &target, stack::CaptureKind
     state_->interaction = capture.ref;
     return true;
 }
-bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd) {
+bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd, engine::ParamEventKind singleEnd) {
     if (state_->ending) return false;
     state_->ending = true;
     const juce::Component::SafePointer<StackTab> alive(this);
@@ -1378,7 +1378,7 @@ bool StackTab::endInteraction(engine::ParameterPairEvent pairEnd) {
             return false;
         }
     } else if (state_->began && state_->editData && !state_->parameter.empty()) {
-        root.devices.editExpected(*state_->editData, state_->parameter, engine::ParamEventKind::End, state_->lastValue);
+        root.devices.editExpected(*state_->editData, state_->parameter, singleEnd, state_->lastValue);
     }
     if (!alive) return accepted;
     state_->pairEdit.reset();
@@ -1454,8 +1454,8 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
     }
     if (!state_->interaction || state_->interaction->target != target ||
         state_->parameter != parameter || !state_->editData) return false;
-    if (kind == engine::ParamEventKind::End) {
-        endInteraction();
+    if (kind == engine::ParamEventKind::End || kind == engine::ParamEventKind::Cancel) {
+        endInteraction(engine::ParameterPairEvent::Cancel, kind);
         return true;
     }
     if (!validTarget(target) || model().captureStatus(*state_->interaction) != stack::CaptureStatus::Live) {
@@ -1470,19 +1470,24 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
     if (!accepted) endInteraction();
     return accepted;
 }
-void StackTab::cancelInteractions() {
+void StackTab::cancelInteractions(engine::ParamEventKind singleEnd) {
     if (!state_) return;
     ++state_->addMenuEpoch;
     if (state_->ending) return;
     const juce::Component::SafePointer<StackTab> alive(this);
     endRename(false);
     if (!alive) return;
-    endInteraction();
+    endInteraction(engine::ParameterPairEvent::Cancel, singleEnd);
     if (!alive) return;
     const auto layout = state_->layout;
     for (std::size_t r = 0; r < rows_.size(); ++r)
         for (std::size_t t = 0; t < rows_[r]->state_->tiles.size(); ++t) {
             const juce::Component::SafePointer<DevicePanelView> panel(rows_[r]->state_->tiles[t].view.get());
+            if (singleEnd == engine::ParamEventKind::Cancel) {
+                for (auto &control : panel->controls)
+                    if (control->slider.cancelValueDrag()) break;
+                if (!alive || state_->layout != layout || !panel) return;
+            }
             panel->cancelInteractions();
             if (!alive || state_->layout != layout) return;
         }

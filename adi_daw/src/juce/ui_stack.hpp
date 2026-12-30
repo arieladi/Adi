@@ -91,7 +91,7 @@ class StackTab final : public juce::Component {
     bool deviceCommand(int command);
     juce::PopupMenu rowAddMenu(stack::RowRef);
     // Ends a held edit exactly once before hiding/rebinding/removing its component.
-    void cancelInteractions();
+    void cancelInteractions(engine::ParamEventKind singleEnd = engine::ParamEventKind::End);
     AdiRootComponent &root;
     juce::TextEditor search;
     juce::ComboBox channelScope;
@@ -127,7 +127,8 @@ class StackTab final : public juce::Component {
     void beginRename(stack::RowRef);
     void endRename(bool commit);
     bool beginInteraction(const stack::ItemRef &, stack::CaptureKind);
-    bool endInteraction(engine::ParameterPairEvent = engine::ParameterPairEvent::Cancel);
+    bool endInteraction(engine::ParameterPairEvent = engine::ParameterPairEvent::Cancel,
+                        engine::ParamEventKind singleEnd = engine::ParamEventKind::End);
     bool editParameterPair(const stack::ItemRef &, const engine::ParameterPair &, engine::ParameterPairEvent);
     bool editParameter(const stack::ItemRef &, const std::string &, engine::ParamEventKind, double);
     bool validTarget(const stack::ItemRef &) const;
