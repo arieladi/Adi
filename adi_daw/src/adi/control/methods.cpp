@@ -267,7 +267,7 @@ std::vector<ConsentItem> projectReadDisclosure(const Json& result) {
             for (const char* key : {"id", "kind", "name", "parent", "index", "clips"})
                 add(track, key, ConsentData::TrackNames);
             add(track, "devices", ConsentData::Devices);
-            for (const char* key : {"muted", "soloed", "armed", "volumeDb", "pan"})
+            for (const char* key : {"muted", "soloed", "armed", "armShown", "volumeDb", "pan"})
                 add(track, key, ConsentData::Parameters);
         }
     }

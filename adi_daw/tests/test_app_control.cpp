@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "adi/control/agent_runtime.hpp"
+#include "adi/control/jsonrpc.hpp"
 #include "adi/control/mcp.hpp"
 #include "adi/device_presets.hpp"
 #include "adi/ui/plugin_scan.hpp"
@@ -114,7 +115,7 @@ bool needsConsent(const Json& reply) {
     return toolError(reply) == errc::ConsentRequired;
 }
 
-void approveDisclosure(AppControl& app, const std::string& uuid, ConsentData wanted) {
+std::vector<ConsentItem> approveDisclosure(AppControl& app, const std::string& uuid, ConsentData wanted) {
     auto questions = app.takeConsentQuestions();
     require(questions.size() == 1, "one consent question reached the owner");
     const auto& question = questions.front();
@@ -124,6 +125,14 @@ void approveDisclosure(AppControl& app, const std::string& uuid, ConsentData wan
         return item.kind == wanted && item.bytes > 0;
     }), "the consent question lists the expected kind and size");
     require(app.answerConsent(question, ConsentTerm::ThisTime), "the owner approves the disclosure once");
+    return question.data;
+}
+
+std::size_t disclosed(const std::vector<ConsentItem>& items, ConsentData kind) {
+    std::size_t bytes = 0;
+    for (const auto& item : items)
+        if (item.kind == kind) bytes += item.bytes;
+    return bytes;
 }
 
 Json helperReceive() {
@@ -255,8 +264,21 @@ void testAppControl(const std::filesystem::path& executable) {
             "Auto-arm arms the selected track");
     app.tick(document.get());
     require(needsConsent(call(callTool(26, "project_read", read, "read"))), "the next read asks again");
-    approveDisclosure(app, uuid, ConsentData::TrackNames);
+    const auto armedItems = approveDisclosure(app, uuid, ConsentData::TrackNames);
     const auto armedView = call(callTool(27, "project_read", read, "read")).at("structuredContent");
+    // Every item of a track row is counted in the disclosure the owner approved, armShown included.
+    std::size_t trackBytes = 0;
+    for (const auto& row : armedView.at("tracks"))
+        for (const auto& item : row)
+            if (!item.empty()) trackBytes += dumpJson(item).size();
+    std::size_t topBytes = 0;
+    for (const char* key : {"params", "pluginRefs"})
+        if (const auto value = armedView.find(key); value != armedView.end() && !value->empty())
+            topBytes += dumpJson(*value).size();
+    require(disclosed(armedItems, ConsentData::TrackNames) + disclosed(armedItems, ConsentData::Devices) +
+                    disclosed(armedItems, ConsentData::Parameters) ==
+                trackBytes + topBytes,
+            "the consent question counts every item of each track row, armShown too");
     require(trackRow(armedView, 101).value("armed", true) == false && trackRow(armedView, 101).value("armShown", false) == true &&
             trackRow(armedView, 102).value("armShown", true) == false,
             ("29 December: with Auto-arm, the agent sees the arm the button shows on the selected track, while the "
