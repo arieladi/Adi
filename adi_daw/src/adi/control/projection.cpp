@@ -6,6 +6,7 @@
 #include "adi/textproj_store.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <set>
@@ -392,7 +393,17 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
         return a->posTicks.value_or(0) != b->posTicks.value_or(0) ? a->posTicks.value_or(0) < b->posTicks.value_or(0)
                                                                   : a->id < b->id;
     });
+    // Account for both the raw JSON copy and MCP's JSON-escaped text copy.
+    const auto wireContribution = [](const std::string& raw) -> std::size_t {
+        std::size_t escaped = raw.size();
+        for (const char ch : raw)
+            if (ch == '"' || ch == '\\') ++escaped;
+        return raw.size() + escaped;
+    };
+    constexpr std::size_t kSectionReserve = 512;
+    std::size_t usedBytes = scope.maxBytes > 0 ? wireContribution(dumpJson(out)) : 0;
     Json clipRows = Json::array();
+    bool clipsTruncated = false;
     for (const auto* c : clips) {
         Json row = {{"id", c->id}, {"track", c->trackId}, {"kind", c->kind}, {"name", c->name},
                     {"muted", c->muted}, {"gainDb", c->gainDb}, {"loop", c->loopEnabled}};
@@ -409,9 +420,18 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
         } else if (c->lengthNs) {
             row["lengthNs"] = *c->lengthNs;
         }
+        if (scope.maxBytes > 0) {
+            const auto rowBytes = wireContribution(dumpJson(row)) + 2;
+            if (usedBytes + rowBytes + kSectionReserve > scope.maxBytes) {
+                clipsTruncated = true;
+                break;
+            }
+            usedBytes += rowBytes;
+        }
         clipRows.push_back(std::move(row));
     }
     out["clips"] = std::move(clipRows);
+    if (clipsTruncated) out["clipsTruncated"] = true;
 
     const auto devices = devicesOn(m, inTracks);
     Json lanes = Json::array();
@@ -425,6 +445,7 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
     }
     out["automationLanes"] = std::move(lanes);
 
+    if (scope.maxBytes > 0) usedBytes = wireContribution(dumpJson(out));
     Json params = Json::array();
     bool paramsTruncated = false;
     for (const auto& p : m.pluginParams) {
@@ -435,6 +456,14 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
         }
         Json row = {{"device", p.deviceId}, {"param", p.paramId}, {"name", p.name}, {"norm", p.normalized}};
         if (!p.display.empty()) row["display"] = p.display;
+        if (scope.maxBytes > 0) {
+            const auto rowBytes = wireContribution(dumpJson(row)) + 2;
+            if (usedBytes + rowBytes + kSectionReserve > scope.maxBytes) {
+                paramsTruncated = true;
+                break;
+            }
+            usedBytes += rowBytes;
+        }
         params.push_back(std::move(row));
     }
     out["params"] = std::move(params);
@@ -452,6 +481,32 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
     Json tunings = Json::array();
     for (const auto& t : m.tunings) tunings.push_back({{"id", t.id}, {"name", t.name}});
     out["tunings"] = std::move(tunings);
+    const auto exactWireBytes = [&] {
+        const std::string raw = dumpJson(out);
+        return raw.size() + dumpJson(Json(raw)).size();
+    };
+    const auto trimToBudget = [&](const char* field, const char* truncatedKey) {
+        if (out.at(field).empty() || exactWireBytes() <= scope.maxBytes) return;
+        const Json full = std::move(out.at(field));
+        out[truncatedKey] = true;
+        std::size_t lo = 0;
+        std::size_t hi = full.size() - 1;
+        while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo + 1) / 2;
+            Json prefix = Json::array();
+            for (std::size_t i = 0; i < mid; ++i) prefix.push_back(full[i]);
+            out[field] = std::move(prefix);
+            if (exactWireBytes() <= scope.maxBytes) lo = mid;
+            else hi = mid - 1;
+        }
+        Json kept = Json::array();
+        for (std::size_t i = 0; i < lo; ++i) kept.push_back(full[i]);
+        out[field] = std::move(kept);
+    };
+    if (scope.maxBytes > 0 && exactWireBytes() > scope.maxBytes) {
+        trimToBudget("params", "paramsTruncated");
+        trimToBudget("clips", "clipsTruncated");
+    }
     if (level < 2) return out;
 
     // --- level 2: notes, clip-relative, under the meter at each clip's start ------
@@ -468,6 +523,7 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
         local.start_ticks = 0;
         clipMeter[c.id] = {local};
     }
+    if (scope.maxBytes > 0) usedBytes = wireContribution(dumpJson(out));
     Json notes = Json::array();
     bool notesTruncated = false;
     for (const auto& n : m.notes) {
@@ -488,10 +544,24 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
                     {"vel", n.velOn}};
         if (n.channel != 0) row["chan"] = n.channel;
         if (n.probability != 10000) row["prob"] = n.probability;
+        if (scope.maxBytes > 0) {
+            const auto rowBytes = wireContribution(dumpJson(row)) + 2;
+            if (usedBytes + rowBytes + kSectionReserve > scope.maxBytes) {
+                notesTruncated = true;
+                break;
+            }
+            usedBytes += rowBytes;
+        }
         notes.push_back(std::move(row));
     }
     out["notes"] = std::move(notes);
     if (notesTruncated) out["notesTruncated"] = true;
+    if (scope.maxBytes > 0 && exactWireBytes() > scope.maxBytes) {
+        trimToBudget("notes", "notesTruncated");
+        // Even the empty notes array and its truncation flag take space.
+        trimToBudget("params", "paramsTruncated");
+        trimToBudget("clips", "clipsTruncated");
+    }
     return out;
 }
 

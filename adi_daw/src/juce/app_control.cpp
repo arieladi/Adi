@@ -82,6 +82,9 @@ public:
         context.appTier = [this] { return currentTier.load(); };
         context.readLimits = [this] { return adi::agent::Limits{currentMaxOps.load()}; };
         context.maxOpsPerMinute = [this] { return currentMinute.load(); };
+        // Match LoopbackListener::kFrameBytes so methods enforce the real wire
+        // frame budget (after MCP escaping and doubling) before consent/queueing.
+        context.maxResponseBytes = LoopbackListener::kFrameBytes;
         context.consentLedger = &ledger;
         context.jobs = &jobs;
         context.agentWrites = &agentWrites;

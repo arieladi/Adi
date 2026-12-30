@@ -35,6 +35,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -99,9 +100,13 @@ Json callTool(int id, const char* name, const Json& arguments, const char* key) 
 
 Json receiveReply(Client& client, const Json& requestFrame) {
     std::string frame;
-    require(client.read(frame) == httplib::ws::Text, "receive its WebSocket reply");
+    if (client.read(frame) != httplib::ws::Text)
+        throw std::runtime_error("missing WebSocket reply for request " + dumpJson(requestFrame.at("id")));
     auto reply = Json::parse(frame);
     require(reply.at("id") == requestFrame.at("id"), "the reply matches the request id");
+    if (reply.contains("error"))
+        throw std::runtime_error("request " + dumpJson(reply.at("id")) + " returned RPC error " +
+                                 dumpJson(reply.at("error").at("code")));
     return reply.at("result");
 }
 
@@ -657,6 +662,122 @@ void testAgentToolTimeoutAfterTaken(const std::filesystem::path& executable) {
             "an untaken agent tool call is abandoned cleanly on timeout without committing late");
 }
 
+void testResponseFrameLimits() {
+    test::TempDirectory temp("app_control", "frame_limits");
+    useTestHome(temp.path() / "home");
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "Large song.adi", true, {}, error);
+    if (!document) throw std::runtime_error("open frame limits document: " + error);
+
+    const auto makeOp = [](const char* type, Payload payload, const char* label) {
+        OpRequest req;
+        req.opType = type;
+        req.payload = std::move(payload);
+        req.label = label;
+        return req;
+    };
+    std::vector<OpRequest> seed;
+    seed.push_back(makeOp("track.create", {{"id", 101}, {"kind", "midi"}, {"name", "Keys"}, {"index", 0}},
+                          "Create Keys"));
+    seed.push_back(makeOp("track.create", {{"id", 102}, {"kind", "midi"}, {"name", "Quotes"}, {"index", 1}},
+                          "Create Quotes"));
+    seed.push_back(makeOp("clip.create",
+                          {{"id", 201}, {"track", 101}, {"kind", "midi"}, {"name", "Dense"}, {"pos", 0}, {"length", 120000}},
+                          "Create Clip"));
+    for (int i = 1; i <= 1500; ++i) {
+        seed.push_back(makeOp("note.insert",
+                              {{"clip", 201}, {"note", static_cast<std::uint64_t>(i)}, {"start", i * 60},
+                               {"dur", 30}, {"key", 60}},
+                              "Add Note"));
+    }
+    const std::string quoteHeavy(200, '"');
+    for (int c = 1; c <= 180; ++c) {
+        seed.push_back(makeOp("clip.create",
+                              {{"id", 300 + c}, {"track", 102}, {"kind", "midi"}, {"name", quoteHeavy},
+                               {"pos", c * 960}, {"length", 480}},
+                              "Add Quote Clip"));
+    }
+    // Remarks exceeding the 512-byte section reserve must still let level-1
+    // projection truncate clips to fit one frame rather than failing OverLimit.
+    const std::string remarkText(400, 'r');
+    for (int r = 1; r <= 20; ++r) {
+        seed.push_back(makeOp("remark.add",
+                              {{"id", 400 + r}, {"kind", "track"}, {"target", 102}, {"author", "user"},
+                               {"text", remarkText}, {"created", 0}},
+                              "Add Track Remark"));
+    }
+    require(OpJournal(document->store()).commit(seed).ok, "seed dense notes, quote-heavy clips and remarks");
+    const auto uuid = document->store().projectUuid();
+    const auto head = OpJournal(document->store()).headSeq();
+    require(head.has_value(), "seeded song has a head");
+
+    OwnerTurns owner;
+    AppControlOptions options;
+    options.tier = Tier::Propose;
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options));
+    app.attach(document.get());
+    if (!app.start(error)) throw std::runtime_error("start frame limits app control: " + error);
+    const auto session = app.session();
+    require(session.has_value(), "frame limits listener started");
+    Client client("ws://localhost:" + std::to_string(session->port) + "/mcp");
+    client.set_bearer_token_auth(session->token);
+    client.set_connection_timeout(2s);
+    client.set_read_timeout(5s);
+    require(owner.roundTrip([&] { return static_cast<bool>(client.connect()); }), "connect frame limits client");
+    const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(client, frame); }); };
+    call(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
+
+    // Quote-heavy level-1 clips would overflow 240 KiB after MCP escaping if counted raw.
+    const Json escapedRead = {{"project", uuid}, {"level", 1}, {"tracks", {102}}};
+    require(needsConsent(call(callTool(2, "project_read", escapedRead, "escaped-read"))),
+            "quote-heavy level-1 read asks consent first");
+    approveDisclosure(app, uuid, ConsentData::Clips);
+    const auto escapedReply = call(callTool(3, "project_read", escapedRead, "escaped-read"));
+    require(toolError(escapedReply) == 0 && escapedReply.at("structuredContent").value("clipsTruncated", false) &&
+            !escapedReply.at("structuredContent").at("clips").empty() &&
+            escapedReply.at("structuredContent").at("remarks").size() == 20,
+            "quote-heavy level-1 read with large remarks accounts for MCP escaping and fits inside one frame");
+
+    const Json denseRead = {{"project", uuid}, {"level", 2}, {"tracks", {101}}, {"clips", {201}}};
+    require(needsConsent(call(callTool(4, "project_read", denseRead, "dense-read"))),
+            "dense level-2 read asks consent first");
+    approveDisclosure(app, uuid, ConsentData::Notes);
+    const auto denseReply = call(callTool(5, "project_read", denseRead, "dense-read"));
+    require(toolError(denseReply) == 0 && denseReply.at("structuredContent").value("notesTruncated", false) &&
+            !denseReply.at("structuredContent").at("notes").empty(),
+            "dense level-2 read fits the loopback frame by truncating notes instead of failing OverLimit");
+
+    Json hugeOps = Json::array();
+    for (int i = 0; i < 1400; ++i)
+        hugeOps.push_back({{"op", "mixer.setVolume"}, {"payload", {{"id", 101}, {"db", -1.0}}}});
+    const Json hugeProposal = {
+        {"project", uuid}, {"baseHead", *head}, {"request", "Too many ops for one response frame"},
+        {"ops", std::move(hugeOps)}};
+    const auto over = call(callTool(6, "changeset_propose", hugeProposal, "huge-proposal"));
+    require(toolError(over) == errc::OverLimit && app.takeConsentQuestions().empty() && app.proposals().empty(),
+            "oversized proposal refuses OverLimit before asking consent or queuing an orphan changeset");
+
+    // Oversized project_graph refuses OverLimit before asking consent.
+    std::vector<OpRequest> manyTracks;
+    const std::string wideTrack(600, '"');
+    for (int i = 1; i <= 100; ++i)
+        manyTracks.push_back(makeOp("track.create",
+                                    {{"id", 500 + i}, {"kind", "audio"}, {"name", wideTrack}, {"index", i}},
+                                    "Add Wide Track"));
+    require(OpJournal(document->store()).commit(manyTracks).ok, "seed quote-heavy tracks for graph limit");
+    const auto graphFrame = request(7, "resources/read", {{"uri", "adi://projects/" + uuid + "/graph"}});
+    const auto graphReply = owner.roundTrip([&] {
+        require(client.send(dumpJson(graphFrame)), "send oversized graph resource read");
+        std::string raw;
+        require(client.read(raw) == httplib::ws::Text, "receive graph refusal");
+        return Json::parse(raw);
+    });
+    require(graphReply.contains("error") && graphReply.at("error").value("code", 0) == errc::OverLimit &&
+            app.takeConsentQuestions().empty(),
+            "oversized project_graph refuses OverLimit before asking consent");
+    app.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -666,6 +787,7 @@ int main(int argc, char** argv) {
         testAppControl(std::filesystem::absolute(argv[0]));
         testLiveDragAndSyncGuard();
         testAgentToolTimeoutAfterTaken(std::filesystem::absolute(argv[0]));
+        testResponseFrameLimits();
         std::puts("PASS -- loopback app control, consent, review, Stop Agent and shutdown");
         return 0;
     } catch (const std::exception& exception) {
