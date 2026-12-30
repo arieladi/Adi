@@ -863,6 +863,12 @@ add_test(NAME adi_project_files_tests COMMAND adi_project_files_tests)
 add_executable(adi_project_replace_tests tests/test_project_replace.cpp)
 target_link_libraries(adi_project_replace_tests PRIVATE adi_core adi_warnings)
 add_test(NAME adi_project_replace_tests COMMAND adi_project_replace_tests)
+# RUN_SERIAL: on Linux its recycled-inode cases hold a raw lock on the lease name of a
+# freed inode number, for up to two seconds each. A file another suite makes meanwhile in
+# the same temporary file system is given that number and refused its lease.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_tests_properties(adi_project_replace_tests PROPERTIES RUN_SERIAL TRUE)
+endif()
 
 add_executable(adi_project_bootstrap_tests tests/test_project_bootstrap.cpp)
 target_link_libraries(adi_project_bootstrap_tests PRIVATE adi_core adi_warnings)
