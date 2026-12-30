@@ -530,6 +530,46 @@ void midiPortsCore() {
               midiMessageSize(0xf0) == 0 && midiMessageSize(0x40) == 0,
           "each status byte's length");
 }
+void midiPortsReconcileDisplaced() {
+    const auto *row = settings::find("midi.ports");
+    std::string why;
+    // Saved Pads moving onto unplugged Keys' identifier must park Keys rather than overwriting it.
+    settings::Value saved = {
+        {"in:1", {{"track", true}, {"mpe", true}, {"remote", true}, {"name", "Keys"}}},
+        {"in:2", {{"track", true}, {"name", "Pads"}}},
+    };
+    const auto movedPads = reconcileMidiPorts(saved, {{"in:1", "Pads"}, {"in:displaced:Keys", "Dial"}});
+    check(movedPads && !movedPads->contains("in:displaced:Keys"),
+          "SC-869: a live Dial at a similar-looking identifier never receives the unplugged keyboard's settings");
+    check(movedPads && settings::validate(*row, *movedPads, why) &&
+              midiPortSwitches(*movedPads, "in:1").track &&
+              !midiPortSwitches(*movedPads, "in:1").mpe,
+          "reconcileMidiPorts moves Pads onto in:1 without leaking Keys' MPE switch");
+    const auto keysBack = movedPads ? reconcileMidiPorts(*movedPads, {{"in:1", "Pads"}, {"in:2", "Keys"}})
+                                    : std::nullopt;
+    check(keysBack && settings::validate(*row, *keysBack, why) &&
+              midiPortSwitches(*keysBack, "in:2").track &&
+              midiPortSwitches(*keysBack, "in:2").mpe &&
+              midiPortSwitches(*keysBack, "in:2").remote &&
+              midiPortSwitches(*keysBack, "in:1").track,
+          "Keys reclaims its parked record when plugged back in on in:2");
+    // A brand-new input arriving on Keys' reused identifier receives trackForNewInputs while parking Keys.
+    settings::Value onlyKeys = {{"in:1", {{"track", true}, {"mpe", true}, {"name", "Keys"}}}};
+    const auto seeded = reconcileMidiPorts(onlyKeys, {{"in:1", "New Controller"}}, true);
+    check(seeded && settings::validate(*row, *seeded, why) &&
+              midiPortSwitches(*seeded, "in:1").track &&
+              !midiPortSwitches(*seeded, "in:1").mpe,
+          "SC-52: a brand-new input on a reused identifier receives trackForNewInputs");
+    const auto keysAfterSeed =
+        seeded ? reconcileMidiPorts(*seeded, {{"in:1", "New Controller"}, {"in:2", "Keys"}}, true) : std::nullopt;
+    check(keysAfterSeed && midiPortSwitches(*keysAfterSeed, "in:2").track &&
+              midiPortSwitches(*keysAfterSeed, "in:2").mpe,
+          "SC-52: parking the displaced record preserves Keys when it later returns");
+    const auto off = reconcileMidiPorts(onlyKeys, {{"in:1", "New Controller"}}, false);
+    check(off && off->at("in:1").value("track", true) == false &&
+              !reconcileMidiPorts(*off, {{"in:1", "New Controller"}}, true),
+          "SC-869: an explicit off default survives refresh even on a reused identifier");
+}
 void remoteMidiLearn() {
     MidiInputFeed feed;
     MidiInputFeed::Ring remote, track, both;
@@ -1146,6 +1186,7 @@ int main() {
         check(ch10Id != 0 && ch10Bend48 && ch16Bend2,
               "SC-406: Source::mpeZone configures Upper Zone directly on the input feed");
     }
+    midiPortsReconcileDisplaced();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

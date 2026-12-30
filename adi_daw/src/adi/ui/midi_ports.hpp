@@ -175,8 +175,10 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
     auto out = ports;
     for (const auto &[from, to] : moves)
         out.erase(from);
-    for (const auto &[from, to] : moves)
+    for (const auto &[from, to] : moves) {
+        keepDisplacedMidiPort(out, to);
         out[to] = ports.at(from);
+    }
     bool changed = !moves.empty();
     for (const auto &port : listed) {
         const auto name = nameAt(out, port.id);
@@ -188,7 +190,7 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
     if (trackForNewInputs.has_value()) {
         const auto records = ports.items();
         for (const auto &port : listed) {
-            if (!port.id.starts_with("in:") || out.contains(port.id))
+            if (!port.id.starts_with("in:") || own(out, port) || (port.name.empty() && out.contains(port.id)))
                 continue;
             const bool previousName = !port.name.empty() && std::any_of(records.begin(), records.end(),
                 [&](const auto &entry) {
@@ -198,6 +200,7 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
                 });
             if (previousName)
                 continue;
+            keepDisplacedMidiPort(out, port.id);
             auto &record = out[port.id];
             record["track"] = *trackForNewInputs;
             if (!port.name.empty())
