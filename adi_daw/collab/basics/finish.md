@@ -3486,3 +3486,9 @@ CLAIMED SC-1102, core-3, 2026-12-30 · Check once for absent links and clip enve
 CLAIMED SC-1103, core-3, 2026-12-30 · Read each selected track's clips without stepping over every other track for each copy and paste. Plan 60 lines.
 
 CLAIMED SC-1104, core-3, 2026-12-30 · Pasting envelopes for a selection does not copy every staged note stream and clip for each destination. Plan 115 lines.
+
+## Muted track contents · Codex Pro inspector · 2026-12-30
+
+SC-90 · arrangementClipSelectionPaint in adi_ui_shell_tests --muted-track-only. Muting a track dimmed the clip body but left the notes, waveform and both loop lines dark. They now use the same mute state as the background. The clip selector keeps its own ink. Planned 14 source and 30 test lines, final +13/−12 source and +42 tests. No device changes.
+
+For win: codex/sc90-muted-track-content at dab744e99 is ready against 8492db653. The test alone failed 4/38 comparisons on 15d4cfcd8. After the change all 38 passed including Undo. Inspected the pictures at twice normal size. The muted-track and muted-clip PNGs are byte-identical for MIDI and for audio within the same run. Windows with warnings as errors passed all six validators, 394 core tests with the optional FFmpeg loudness skip, all 27 GUI suites plus seams, four export and four plug-in checks. The focused run prints the harness assertion probe and the same two 32-byte debug allocations. Check both loop boundaries when toggling a track activator.
