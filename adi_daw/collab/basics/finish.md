@@ -3665,3 +3665,7 @@ CLAIMED SC-1205, core-3, 2026-12-31 · CLAP note release (Windows). Plan 290 lin
 CLAIMED SC-1206, core-3, 2026-12-31 · VST3 note release (Windows). Plan 190 lines.
 CLAIMED SC-1207, core-3, 2026-12-31 · VST3 output parameters (Windows). Plan 55 lines.
 CLAIMED SC-1407, core-3, 2026-12-31 · Backup rotation (Windows). Plan 55 lines.
+
+## Mapped song backup · checker · 31 December 2026
+
+CLAIMED SC-1106, checker, 2026-12-31 · Verify media when writing a backup from a mapped song folder. Plan 20 source lines and 65 test lines.
