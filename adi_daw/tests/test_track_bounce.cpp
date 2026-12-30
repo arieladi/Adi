@@ -471,7 +471,9 @@ void linearClipRoundedEndBounce() {
         return;
     auto whole = p.options().job;
     whole.beginSample = 0;
-    whole.endSample = ui::exportSample(*snap->tempo, ui::arrangementClipEnd(*clip, snap->tempo.get()), 48000);
+    ui::SongEnd end;
+    end.include(*clip);
+    whole.endSample = end.sample(*snap->tempo, end.position(*snap->tempo, 48000), 48000);
     const auto exportAudio = hear(p, "linear-end", engine::Precision::Float32, &whole);
     check(exportAudio.size() == 48019u * 2, "Whole Song includes the last sample of a linear clip");
     const clip_edit::RangeSelection floored{{22}, {0, clip->posTicks}, {0, clip->posTicks + clip->lengthTicks}};
@@ -777,6 +779,77 @@ void inPlaceRefusesPreFxTap() {
                                       : allowed.error().c_str());
     }
 }
+void wholeSongRates() {
+    engine::ClipNode clip;
+    clip.timeBase = 1;
+    clip.posNs = 0;
+    const auto rangeAt = [&](const engine::TempoMap &tempo, std::int64_t ns, int projectRate) {
+        clip.lengthNs = ns;
+        clip.lengthTicks = tempo.storedNanosecondsToTicks(ns);
+        ui::SongEnd end;
+        end.include(clip);
+        return ui::ExportRange{0, end.position(tempo, projectRate), end};
+    };
+    const engine::TempoMap steady{{{0, 120, 0}}};
+    ui::ExportChoices choices;
+    const auto song = rangeAt(steady, 91666667, 48000);
+    choices.lengthTicks = song.length;
+    choices.songEnd = song.songEnd;
+    choices.sampleRate = 44100;
+    check(ui::exportJob(choices, {}, "song.wav", steady).endSample == 4043,
+          "Whole Song keeps the 4043rd sample after switching from 48 to 44.1 kHz");
+    auto &batch = choices.batch;
+    batch.advanced = true;
+    batch.sources = {0};
+    batch.parts = {{"Whole song", 0, song.length, true, song.songEnd}};
+    for (auto part : ui::partsBetweenLocators({{"Intro", 0}, {"End", 1000}}, song.length, song.songEnd)) {
+        part.on = true;
+        batch.parts.push_back(part);
+    }
+    for (const int rate : {48000, 44100}) {
+        ui::ExportFormat format;
+        format.sampleRate = rate;
+        batch.formats.push_back(format);
+    }
+    const auto jobs = ui::exportJobs(choices, {}, {}, steady);
+    check(jobs.size() == 6 && jobs[0].endSample == 4400 && jobs[1].endSample == 4043 &&
+              jobs[2].endSample == jobs[4].beginSample && jobs[3].endSample == jobs[5].beginSample &&
+              jobs[4].endSample == 4400 && jobs[5].endSample == 4043,
+          "Whole Song and the last locator end independently for each format card");
+    check(ui::exportSample(steady, rangeAt(steady, 2947846, 48000).length, 48000) == 141,
+          "jump past the last locator does not add silence to a 130-frame 44.1 kHz clip");
+    engine::ClipNode beat;
+    beat.lengthTicks = 5765760;
+    auto mixed = song.songEnd;
+    mixed.include(beat);
+    check(mixed.position(steady, 48000) == beat.lengthTicks &&
+              mixed.sample(steady, beat.lengthTicks, 44100) == ui::exportSample(steady, beat.lengthTicks, 44100),
+          "a later beat clip wins over an earlier linear endpoint");
+    clip.posNs = 1000000000;
+    clip.lengthNs = 91666667;
+    mixed.include(clip);
+    check(mixed.sample(steady, mixed.position(steady, 48000), 44100) == 48143,
+          "a later linear clip keeps its position across a second boundary");
+    clip.posNs = 0;
+    int longEnds = 0, shortEnds = 0, wrongJumps = 0;
+    for (const double bpm : {20., 60., 91.25, 120., 128., 173., 340., 999.}) {
+        engine::TempoMap tempo{{{0, bpm, 0}}};
+        for (const int source : {44100, 48000, 96000})
+            for (std::int64_t frames = 1; frames <= 5000; ++frames) {
+                const auto ns = (frames * 1000000000 + source / 2) / source;
+                const auto expected = [ns](int rate) { return (ns * rate + 500000000) / 1000000000; };
+                const auto range = rangeAt(tempo, ns, 48000);
+                wrongJumps += ui::exportSample(tempo, range.length, 48000) != expected(48000);
+                for (const int rate : ui::kExportSampleRates) {
+                    const auto samples = range.songEnd.sample(tempo, range.length, rate);
+                    longEnds += samples > expected(rate);
+                    shortEnds += samples < expected(rate);
+                }
+            }
+    }
+    std::printf("whole song: %d long, %d short, %d locator mismatches\n", longEnds, shortEnds, wrongJumps);
+    check(longEnds == 0 && shortEnds == 0 && wrongJumps == 0, "linear song ends agree with playback at all export rates");
+}
 void failureRecovery() {
     Project p;
     auto options = p.options();
@@ -832,6 +905,7 @@ int main() {
         inPlace();
         inPlaceManualArm();
         inPlaceRefusesPreFxTap();
+        wholeSongRates();
         failureRecovery();
     } catch (const std::exception &error) {
         check(false, error.what());

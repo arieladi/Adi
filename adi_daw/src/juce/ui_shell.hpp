@@ -1374,6 +1374,7 @@ class AdiRootComponent final : public juce::Component,
     bool setLocatorInfo(std::int64_t id, const std::string &text);
     bool loopToNextLocator(std::int64_t id);
     // Where the arrangement ends: the latest clip's end or locator, whichever is later.
+    ExportRange arrangementRange() const;
     std::int64_t arrangementEnd() const;
     // `editing.linkLoopToSelection` (REAPER's, off by default): with it on, a time selection made
     // in the lanes moves the brace to it, the loop's switch as it is. Nothing when it is off.
