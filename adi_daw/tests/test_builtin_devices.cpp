@@ -2154,6 +2154,59 @@ void instrumentSustainWithAutomation(DeviceInstance& source) {
     io.events={&pedalUp,1};
     instrument->process(io);
     check(peak(0,8)>.05 && peak(57,64)==0,"the pedal starts the one-millisecond release at its frame");
+
+    // Let the key and pedal up during bypass, then listen for stale voices.
+    for(bool sampler:{false,true}) {
+        auto bypassed=load(sampler?"org.adidaw.builtin.sampler":"org.adidaw.builtin.oneshot");
+        auto sample=Payload::from_cbor(source.saveState("sample:1"));
+        sample["uid"]=bypassed->identity().uid;
+        check(bypassed->loadState("sample:1",Payload::to_cbor(sample)) &&
+              (sampler || bypassed->setParam(param(OneShot::LoopOn),ParamValue::withReal(1,1))) &&
+              bypassed->setParam(sampler?"3":param(OneShot::Attack),ParamValue::fromNormalized(0)) &&
+              bypassed->setParam(sampler?"6":param(OneShot::Release),ParamValue::fromNormalized(0)) &&
+              bypassed->setParam(sampler?"1":volume,ParamValue::withReal(0,0)),"configure instrument for bypass");
+        DeviceNode node(*bypassed);
+        Graph graph;
+        const auto id=graph.addNode(node);
+        graph.setOutput(id);
+        graph.prepare(48000,64);
+        AudioIo aio;aio.out=out;aio.numOut=2;aio.frames=64;
+        graph.pushInputEvent(id,{0,EventType::NoteOn,0,60,11,0,1});
+        graph.pushInputEvent(id,{8,EventType::Controller,0,0,0,64,1});
+        graph.process(aio);
+        check(peak(16,64)>.05,"instrument sounds before bypass");
+        check(node.needsBypassTransition(0),"a sounding instrument requires a bypass transition");
+        node.setBypassed(true);
+        graph.pushInputEvent(id,{0,EventType::NoteOff,0,60,11,0,0});
+        graph.pushInputEvent(id,{4,EventType::Controller,0,0,0,64,0});
+        allocations.store(0,std::memory_order_relaxed);counting=true;
+        {audio::CallbackScope callback;graph.process(aio);}
+        counting=false;
+        check(!allocations.load(std::memory_order_relaxed),"instrument bypass does not allocate");
+        check(!node.needsBypassTransition(0),"bypass transition resets typed MIDI once and allows suspension");
+        node.setBypassed(false);
+        graph.process(aio);
+        check(peak(0,64)==0,"un-bypassing instrument does not resurrect notes released while bypassed");
+        graph.pushInputEvent(id,{0,EventType::NoteOn,0,62,12,0,1});
+        graph.pushInputEvent(id,{8,EventType::NoteOff,0,62,12,0,0});
+        graph.process(aio);
+        check(peak(57,64)==0,"un-bypassed instrument does not keep stale sustain latched");
+        graph.pushInputEvent(id,{0,EventType::NoteOn,0,64,13,0,1});
+        graph.pushInputEvent(id,{8,EventType::Controller,0,0,0,64,1});
+        graph.process(aio);
+        check(peak(16,64)>.05,"second note sounds before release");
+        bypassed->release();
+        bypassed->prepare(48000,64);
+        io.events={};
+        bypassed->process(io);
+        check(peak(0,64)==0,"release followed by same-rate prepare resets instrument voices");
+        const std::array<Event,2> pair{{{0,EventType::NoteOn,0,60,14,0,1},
+                                        {8,EventType::NoteOff,0,60,14,0,0}}};
+        io.events={pair.data(),2};
+        bypassed->process(io);
+        check(peak(0,8)>.05 && peak(57,64)==0,"same-rate prepare clears the old pedal");
+        io.events={};
+    }
 }
 #endif
 void instrumentSession() {

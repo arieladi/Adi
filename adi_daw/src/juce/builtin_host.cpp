@@ -649,9 +649,25 @@ public:
         for(auto& [slot,sample]:preparedSamples)(void)samples_.publish(slot,std::move(sample));
         applyParameters(true);publishLatency();
         router_.configure(desiredRoute(),engine::ExpressionCaps{},15);router_.reset();
+        bypassResetPending_.store(false,std::memory_order_relaxed);
         rate_=rate;frames_=frames;prepared_=true;
     }
-    void release()override {const ReactivationGate::Hold hold(gate_);prepared_=false;}
+    void release()override {
+        const ReactivationGate::Hold hold(gate_);
+        if(native_->usesTypedMidi())native_->resetTypedMidi();
+        router_.reset();
+        bypassResetPending_.store(false,std::memory_order_relaxed);
+        prepared_=false;
+    }
+    bool needsBypassTransition(std::int32_t)noexcept override {
+        return native_->usesTypedMidi() && bypassResetPending_.load(std::memory_order_relaxed);
+    }
+    void processBypassTransition(const engine::NodeIo&)noexcept override {
+        const ReactivationGate::Pass pass(gate_);
+        if(!pass || !prepared_)return;
+        if(native_->usesTypedMidi() && bypassResetPending_.exchange(false,std::memory_order_relaxed))
+            native_->resetTypedMidi();
+    }
     void process(const engine::NodeIo& io)noexcept override {
         const ReactivationGate::Pass pass(gate_);
         if(!pass || !prepared_){passThrough(io);return;}
@@ -662,6 +678,7 @@ public:
         const bool typed=native_->usesTypedMidi();
         const auto desired=desiredRoute();
         if(typed) {
+            bypassResetPending_.store(true,std::memory_order_relaxed);
             for(const auto& event:io.events) {
                 const bool perNoteExpression=event.type==engine::EventType::NoteExpression && event.noteId!=0;
                 if(engine::isNoteStream(event.type) && !(desired==engine::ExpressionRoute::Plain && perNoteExpression))
@@ -954,6 +971,7 @@ private:
     std::vector<ParameterSnapshot> parameterSnapshot_;
     bool forceParameterRefresh_=false;
     ReactivationGate gate_;bool prepared_=false;double rate_=0;std::int32_t frames_=0;
+    std::atomic<bool> bypassResetPending_{false};
     std::atomic<std::int32_t> latency_{0};std::atomic<std::uint64_t> epoch_{0};
     std::atomic<engine::ExpressionRoute> route_{engine::ExpressionRoute::MpeMidi};
     engine::MpeRouter router_;std::vector<engine::MpeOut> midi_;
