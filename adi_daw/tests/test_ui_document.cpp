@@ -13817,6 +13817,18 @@ struct SharedWindows {
         }
         const device::DeviceIdentity &identity() const noexcept override { return info; }
         device::DeviceIdentity info = controls.identity();
+        bool defer = false;
+        std::optional<device::ParamValue> pending;
+        bool hasPendingParamChanges() const noexcept override { return pending.has_value(); }
+        bool setParam(const std::string &key, const device::ParamValue &value) override {
+            if (!defer || key != "gain") return WindowStateKnobs::setParam(key, value);
+            pending = value;
+            return true;
+        }
+        void processPending() {
+            if (pending) WindowStateKnobs::setParam("gain", *pending);
+            pending.reset();
+        }
     };
 
     explicit SharedWindows(const std::filesystem::path &path) {
@@ -13894,6 +13906,27 @@ void outsideAfterLocalKnob(const std::filesystem::path &dir) {
     automated.first->tick(200);
     check(automated.follows("cutoff", 0.7) && automated.follows("gain", 0.8),
           "a built-in follows another knob without replaying the static value over automation");
+}
+
+void outsideDeferredKnob(const std::filesystem::path &dir) {
+    SharedWindows pair(dir / "queued-parameter.adi");
+    auto *device = pair.instance(*pair.first);
+    device->defer = true;
+    pair.turn(*pair.other, "gain", 0.85);
+    pair.first->tick(100);
+    check(device->pending && pair.follows("gain", 0.25), "outside recall waits for an audio block");
+    device->processPending();
+    pair.first->tick(200);
+    check(pair.follows("gain", 0.85) && pair.savesCleanly(),
+          "settling queued parameter bytes adds no state step on Save");
+    pair.turn(*pair.other, "gain", 0.4);
+    pair.first->tick(300);
+    device->processPending();
+    pair.turn(*pair.other, "gain", 0.75);
+    pair.first->tick(400);
+    device->processPending();
+    check(pair.follows("gain", 0.75) && pair.savesCleanly(),
+          "a second outside edit can arrive before the first acknowledgement is drained");
 }
 
 void outsideDeviceEdits(const std::filesystem::path &path) {
@@ -14884,6 +14917,7 @@ int main(int argc, char **argv) {
         automaticDailyVersions(daily.path() / "versions.adi");
         closeChecksCheckpoint(daily.path());
         outsideAfterLocalKnob(daily.path());
+        outsideDeferredKnob(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
     }

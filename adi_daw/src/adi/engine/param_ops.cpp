@@ -230,6 +230,7 @@ struct ParamOps::Runtime final : SessionRuntimeClient, std::enable_shared_from_t
         struct StateAcknowledgement {
             std::uint64_t epoch = 0;
             std::vector<double> parameters;
+            bool refreshCommitted = false;
         };
         device::DeviceInstance* inst = nullptr;
         Session* session = nullptr; // dereference only while sessionLife is live
@@ -914,7 +915,12 @@ void ParamOps::Runtime::stampOwnGroup(std::int64_t id,Attached& attached,std::ve
 void ParamOps::Runtime::acknowledgeState(Attached& attached,std::uint64_t epoch) {
     struct ObservedRole { Role* role; std::string hash; std::vector<std::uint8_t> bytes; };
     std::vector<ObservedRole> observed;
-    if(attached.inst->stateEpoch()!=epoch) {attached.stateAcknowledgement.reset();return;}
+    const bool refreshCommitted = attached.stateAcknowledgement && attached.stateAcknowledgement->refreshCommitted;
+    if(attached.inst->stateEpoch()!=epoch) {
+        if (refreshCommitted) { attached.outsideConflict = true; attached.recalledOutside = false; }
+        attached.stateAcknowledgement.reset();
+        return;
+    }
     for(auto& [role,recorded]:attached.roles) {
         auto bytes=attached.inst->saveState(role);
         auto hash=hashOf(bytes);
@@ -923,16 +929,25 @@ void ParamOps::Runtime::acknowledgeState(Attached& attached,std::uint64_t epoch)
     // A project state recall (including window Undo/Redo or an in-place
     // preset Hot-Swap) is the new opening image for a still-open editor.
     ParameterImage recalled;
-    const bool rebaseEditor = attached.editor && readSnapshotImage(attached, recalled).ok();
+    const bool captured = (attached.editor || refreshCommitted) && readSnapshotImage(attached, recalled).ok();
     // Do not absorb a new preset that arrived while its opaque bytes were
     // being read. Leave seenEpoch unchanged so the next drain captures it.
-    if(attached.inst->stateEpoch()!=epoch) {attached.stateAcknowledgement.reset();return;}
+    if(attached.inst->stateEpoch()!=epoch) {
+        if (refreshCommitted) { attached.outsideConflict = true; attached.recalledOutside = false; }
+        attached.stateAcknowledgement.reset();
+        return;
+    }
     for(auto& item:observed) {
         item.role->hash=std::move(item.hash);
         if(!item.role->recorded)item.role->baseline=std::move(item.bytes);
     }
     attached.seenEpoch=epoch;
-    if (rebaseEditor) attached.editor = Attached::Editor{std::move(recalled), attached.committed.parameters};
+    if (refreshCommitted) {
+        if (captured) attached.committed = recalled;
+        else { attached.outsideConflict = true; attached.recalledOutside = false; }
+    }
+    if (attached.editor && captured)
+        attached.editor = Attached::Editor{std::move(recalled), attached.committed.parameters};
     attached.stateAcknowledgement.reset();
 }
 
@@ -942,6 +957,7 @@ void ParamOps::Runtime::settleStateAcknowledgement(Attached& attached) {
     // A changed epoch may be a new opaque user preset. Without backend
     // completion provenance it cannot safely be absorbed as a delayed echo.
     if(attached.inst->stateEpoch()!=expected.epoch) {
+        if (expected.refreshCommitted) attached.recalledOutside = false;
         attached.stateAcknowledgement.reset();return;
     }
     if(attached.inst->hasPendingParamChanges())return;
@@ -952,6 +968,7 @@ void ParamOps::Runtime::settleStateAcknowledgement(Attached& attached) {
            !(std::fabs(attached.inst->getParam(descriptor->id).normalized-
                        expected.parameters[static_cast<std::size_t>(index)])<=tolerance_)) {
             // A newer editor parameter gesture need not move stateEpoch.
+            if (expected.refreshCommitted) attached.recalledOutside = false;
             attached.stateAcknowledgement.reset();return;
         }
     }
@@ -2485,6 +2502,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         auto* attachedPtr = &found->second;
         if (!attachedPtr->active || !attachedPtr->inst || attachedPtr->sessionLife.expired() ||
             attachedPtr->session->resolveDevice(attachedPtr->runtimeToken) != attachedPtr->inst) continue;
+        owner.settleStateAcknowledgement(*attachedPtr);
         const auto params = parameterRows(store, id);
         auto saved = Runtime::Recorded::fromRows(stateRows(store, id), params);
         if (saved == attachedPtr->recorded) {
@@ -2589,7 +2607,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         if (!accepted) continue;
         if (attached.inst->hasPendingParamChanges()) {
             attached.stateAcknowledgement = Runtime::Attached::StateAcknowledgement{
-                attached.inst->stateEpoch(), attached.mirror};
+                attached.inst->stateEpoch(), attached.mirror, true};
         } else {
             owner.acknowledgeState(attached, attached.inst->stateEpoch());
             if (!owner.readSnapshotImage(attached, live).ok()) continue;
