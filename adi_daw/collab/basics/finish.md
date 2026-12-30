@@ -3573,3 +3573,17 @@ CLAIMED SC-1008, core-3, 2026-12-30 · Shifter reset. Plan 90 lines.
 CLAIMED SC-1009, core-3, 2026-12-30 · Note Length latch. Plan 25 lines.
 CLAIMED SC-1010, core-3, 2026-12-30 · Arpeggiator repeats. Plan 25 lines.
 CLAIMED SC-1011, core-3, 2026-12-30 · High sample rates. Plan 165 lines.
+
+## External control · core-1 · 30 December 2026
+
+CLAIMED SC-1040, core-1, 30 December 2026. Plan 35 lines on codex/control-day.
+CLAIMED SC-1041, core-1, 30 December 2026. Plan 30 lines on codex/control-day.
+CLAIMED SC-1042, core-1, 30 December 2026. Plan 35 lines on codex/control-day.
+CLAIMED SC-1043, core-1, 30 December 2026. Plan 285 lines on codex/control-day.
+CLAIMED SC-1044, core-1, 30 December 2026. Plan 140 lines on codex/control-day.
+CLAIMED SC-1045, core-1, 30 December 2026. Plan 430 lines on codex/control-day.
+CLAIMED SC-1046, core-1, 30 December 2026. Plan 90 lines on codex/control-day.
+CLAIMED SC-1047, core-1, 30 December 2026. Plan 95 lines on codex/control-day.
+CLAIMED SC-1048, core-1, 30 December 2026. Plan 310 lines on codex/control-day.
+CLAIMED SC-1049, core-1, 30 December 2026. Plan 130 lines on codex/control-day.
+CLAIMED SC-1050, core-1, 30 December 2026. Plan 55 lines on codex/control-day.
