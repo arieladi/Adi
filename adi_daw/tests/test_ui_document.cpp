@@ -9473,6 +9473,99 @@ void arrangementMidiRecordTriplets(const std::filesystem::path &dir, bool loop) 
     expect(late[1] == std::vector<std::int64_t>{13200 * beat / 24000},
            "straight 1/8: no line lies inside the take, so 0.55 stays where it was played");
 }
+void mixedPunchOutKeepsCompensatedAudioTail(const std::filesystem::path &dir) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "mixed-punch-tail.adi", true, {}, error);
+    check(doc != nullptr, "F2: open a project for mixed Audio+MIDI Punch-Out");
+    if (!doc)
+        return;
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    // At 120 BPM and 48 kHz: kPPQ / 5 = 0.1 s = 4800 samples, 2 * kPPQ / 5 = 0.2 s = 9600 samples.
+    constexpr std::int64_t punchInSample = 4800, punchOutSample = 9600, latency = 2400;
+    constexpr std::int64_t punchInTick = textproj::kPPQ / 5;
+    constexpr std::int64_t punchOutTick = (2 * textproj::kPPQ) / 5;
+    const bool ready = edit("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                       edit("track.setArm", {{"id", 4}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
+                       edit("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
+                       edit("track.setRecordQuantize", {{"id", 2}, {"on", false}}) &&
+                       edit("transport.setLoop", {{"on", false}, {"start", punchInTick}, {"end", punchOutTick}}) &&
+                       edit("transport.setPunch", {{"in", true}, {"out", true}}) && doc->synchronise();
+    check(ready, "F2: arm MIDI and Audio tracks with Punch-In/Out");
+    if (!ready)
+        return;
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(0, 1, false, latency);
+    check(started, "F2: start mixed recording with 2400-sample latency compensation");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> in{}, outL{}, outR{};
+    const float *inputs[]{in.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    bool midiQueued = false;
+    std::optional<ui::ProjectDocument::TakeLanded> landed;
+    const auto deadline = Clock::now() + 5s;
+    for (std::int64_t stream = 0; !landed && Clock::now() < deadline; stream += frames) {
+        if (!midiQueued && stream == punchInSample) {
+            midiQueued = doc->session().enqueueMidiInput(punchInSample + 100,
+                             {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1.0}, punchInSample + 100) &&
+                         doc->session().enqueueMidiInput(punchInSample + 1000,
+                             {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.0}, punchInSample + 1000);
+            check(midiQueued, "F2: enqueue MIDI note inside punch window");
+        }
+        for (int i = 0; i < frames; ++i) {
+            const auto at = stream + i;
+            in[static_cast<std::size_t>(i)] =
+                (at >= punchInSample + latency && at < punchOutSample + latency) ? 0.25f : 0.f;
+        }
+        io.streamTimeSamples = stream;
+        doc->process(io);
+        doc->tick(stream + frames);
+        landed = doc->takeLanded();
+        if (!landed && stream > punchOutSample + latency + 4 * frames)
+            std::this_thread::sleep_for(1ms);
+    }
+    check(landed && landed->ok && landed->clips.size() == 2,
+          "F2: both Audio and MIDI clips land automatically after Punch-Out");
+    if (landed && landed->ok && landed->clips.size() == 2) {
+        SQLite::Statement audio(doc->store().db(),
+                                "SELECT c.pos_ticks, c.length_ticks, a.src_start_frames, a.src_len_frames, m.rel_path "
+                                "FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                                "JOIN media_files m ON m.id=a.media_id WHERE c.track_id=4");
+        if (!audio.executeStep()) throw std::runtime_error("mixed punch has no audio clip");
+        check(audio.getColumn(0).getInt64() == punchInTick &&
+                  audio.getColumn(1).getInt64() == punchOutTick - punchInTick &&
+                  audio.getColumn(3).getInt64() == punchOutSample - punchInSample,
+              "F2: audio clip keeps the full [4800, 9600) punch length instead of cutting short at MIDI Punch-Out");
+        const auto startFrame = static_cast<std::uint64_t>(audio.getColumn(2).getInt64());
+        constexpr auto punchFrames = static_cast<std::uint64_t>(punchOutSample - punchInSample);
+        audio::WavReader wav(media::projectFolder(doc->store()) / media::pathFromUtf8(audio.getColumn(4).getString()));
+        std::vector<float> pcm(static_cast<std::size_t>(wav.frames()));
+        check(wav.channels() == 1 && wav.frames() >= startFrame + punchFrames &&
+                  wav.read(pcm.data(), static_cast<std::uint32_t>(wav.frames())) == wav.frames() &&
+                  pcm[static_cast<std::size_t>(startFrame)] == 0.25f &&
+                  pcm[static_cast<std::size_t>(startFrame + punchFrames - 1)] == 0.25f,
+              "F2: audio clip samples cover both the start and compensated end of the punch range");
+    }
+    doc->release();
+}
+
 void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "mixed-punch.adi", true, {}, error);
@@ -14251,6 +14344,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
+    mixedPunchOutKeepsCompensatedAudioTail(dir);
     pendingLoopStart(dir, true);
     pendingLoopStart(dir, false);
 }

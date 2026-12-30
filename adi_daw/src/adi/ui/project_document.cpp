@@ -6588,7 +6588,12 @@ void ProjectDocument::pollRecording(bool deviceStopped) {
         audioTake_ = session_.recording().poll(deviceStopped);
     const bool midiDone = !midiRecording_ || midiRecording_->finished();
     const bool audioDone = !recordingAudio_ || audioTake_.has_value();
-    if ((midiRecording_ && midiDone) || (recordingAudio_ && audioDone))
+    // MIDI completes at Punch Out. Delayed input may still belong to the
+    // punch, so let an active audio take collect its own compensated tail.
+    const bool collectingTail = !deviceStopped && recordingAudio_ && !audioDone && midiRecording_ &&
+        midiRecording_->state == engine::MidiCaptureState::Complete && midiRecording_->punchWindow.out &&
+        session_.recording().acceptedFrames() > 0;
+    if ((midiRecording_ && midiDone && !collectingTail) || (recordingAudio_ && audioDone))
         stopRecording();
     if (midiDone && audioDone) {
         captureReady_.store(false, std::memory_order_release);
