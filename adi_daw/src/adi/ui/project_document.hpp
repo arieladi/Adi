@@ -117,6 +117,11 @@ class ProjectDocument final : public engine::BlockProcessor {
     // document updates the daily version after committed history changes.
     using DailyHistoryClock = std::function<std::pair<std::int64_t, int>()>;
     void setDailyHistoryClock(DailyHistoryClock clock) { dailyHistoryClock_ = std::move(clock); }
+    // A replacement document on the same file still owns its open journal.
+    [[nodiscard]] bool reopeningSameFile(const ProjectDocument &next) const noexcept {
+        std::error_code error;
+        return std::filesystem::equivalent(store_->path(), next.store_->path(), error) && !error;
+    }
     // Release document workers and readers before the final checkpoint.
     [[nodiscard]] static std::string close(std::unique_ptr<ProjectDocument>);
     // Closing also keeps an Auto Select switch changed before or after the last song edit.

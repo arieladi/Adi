@@ -2861,7 +2861,8 @@ class AdiApplication final : public juce::JUCEApplication,
         releaseWindow(window_, root_);
         if (!afterHistoryReload) {
             yieldProjectBackup();
-            closeProject(takeSettled);
+            const bool reopening = document_ && next && document_->reopeningSameFile(*next);
+            closeProject(takeSettled, !reopening);
         }
         document_ = std::move(next);
         startupTakeOpeningNotice_.clear();

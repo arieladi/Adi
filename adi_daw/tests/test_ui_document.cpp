@@ -14088,6 +14088,21 @@ void outsideDeviceReplacement(const std::filesystem::path &dir) {
     }
 }
 
+void reopeningCloseWarning(const std::filesystem::path &dir) {
+    for (const bool same : {true, false}) {
+        std::string error;
+        const auto path = dir / (same ? "reopening.adi" : "closing.adi");
+        auto first = ui::ProjectDocument::open(path, true, {}, error);
+        auto next = ui::ProjectDocument::open(same ? path : dir / "different.adi", !same, {}, error);
+        auto reader = same ? nullptr : ui::ProjectDocument::open(path, false, {}, error);
+        if (!first || !next || (!same && !reader)) throw std::runtime_error("open two songs for close warnings");
+        const bool alert = !first->reopeningSameFile(*next);
+        const auto warning = ui::ProjectDocument::close(std::move(first));
+        check(!warning.empty(), "the open connection keeps the previous file in WAL mode");
+        check((alert && !warning.empty()) == !same, "only leaving the file needs a checkpoint warning");
+    }
+}
+
 void outsideFirstUndo(const std::filesystem::path &dir) {
     for (const bool patch : {false, true}) {
         SharedWindows pair(dir / (patch ? "patch-undo.adi" : "knob-undo.adi"));
@@ -15105,6 +15120,7 @@ int main(int argc, char **argv) {
         outsideBuiltinSample(daily.path());
         outsideUndoLocalFirstEdit(daily.path());
         outsideDeviceReplacement(daily.path());
+        reopeningCloseWarning(daily.path());
         outsideFirstUndo(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
