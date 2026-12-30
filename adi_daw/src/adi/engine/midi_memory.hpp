@@ -57,6 +57,11 @@ public:
     [[nodiscard]] bool hasEventsAfter(std::uint64_t serial) const noexcept {
         return publishedNext_.load() > std::max(serial, publishedFirst_.load());
     }
+    // Owner-side Capture MIDI hint: true only when an unconsumed NoteOn,
+    // Controller or channel pitch wheel remains in the retained window.
+    [[nodiscard]] bool hasCapturableEventsAfter(std::uint64_t serial) const noexcept {
+        return publishedCapturable_.load() > std::max(serial, publishedFirst_.load());
+    }
     struct Stats { std::uint64_t copied=0,dropped=0,ignored=0,invalid=0; };
     [[nodiscard]] Stats stats() const noexcept;
 private:
@@ -75,9 +80,9 @@ private:
     const std::size_t capacity_;
     std::unique_ptr<Slot[]> slots_;
     std::atomic<bool> listening_{false};
-    std::uint64_t epoch_=1,first_=0,next_=0;
+    std::uint64_t epoch_=1,first_=0,next_=0,capturable_=0;
     std::int64_t lastEvent_=-1,end_=0,floor_=0;
-    std::atomic<std::uint64_t> revision_{0},publishedEpoch_{1},publishedFirst_{0},publishedNext_{0};
+    std::atomic<std::uint64_t> revision_{0},publishedEpoch_{1},publishedFirst_{0},publishedNext_{0},publishedCapturable_{0};
     std::atomic<std::int64_t> publishedEnd_{0};
     std::atomic<bool> publishedTruncated_{false};
     std::atomic<std::uint64_t> copied_{0},dropped_{0},ignored_{0},invalid_{0};

@@ -5670,7 +5670,7 @@ bool Session::midiHistoryAvailable(std::int64_t track) const noexcept {
     if (!live_ || !timing) return false;
     return std::any_of(timing->midiHistories.begin(), timing->midiHistories.end(), [track](const auto& input) {
         return (track == 0 || input.history->memory.trackId() == track) &&
-               input.history->memory.hasEventsAfter(input.history->consumed);
+               input.history->memory.hasCapturableEventsAfter(input.history->consumed);
     });
 }
 

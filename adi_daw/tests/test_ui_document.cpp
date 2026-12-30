@@ -14,6 +14,7 @@
 #include "adi/warp_commands.hpp"
 #include "adi/edit_plan.hpp"
 #include "adi/engine/clip_details.hpp"
+#include "adi/engine/midi_memory.hpp"
 #include "adi/engine/launcher.hpp"
 #include "adi/engine/recording_recovery_plan.hpp"
 #include "adi/library/index.hpp"
@@ -7172,7 +7173,7 @@ void refusedRecordingKeepsAudio(const std::filesystem::path &dir, bool loop = fa
 // message says so. Both the plain take and the loop take. With nothing played, the plain take adds an
 // empty MIDI clip, as a take whose audio is added does, and the loop take is refused as before.
 void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool played = true,
-                              bool refuseMidi = false) {
+                              bool refuseMidi = false, bool releaseOnly = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "record.adi", true, {}, error);
     check(doc != nullptr, "SC-679: a project for a mixed take whose audio cannot be added");
@@ -7229,6 +7230,16 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
     io.unmeasuredInputGap = false;
     for (int i = 0; i < (loop ? 5 : 1); ++i)
         block();
+    if (releaseOnly) {
+        // Only consume the first event. The take still contains the played
+        // note, while Capture MIDI has only the release after its watermark.
+        std::vector<engine::MidiMemorySnapshot> history;
+        if (!doc->session().readMidiHistories(history, error) || history.size() != 1 ||
+            history.front().events.size() != 2 || history.front().events.back().event.type != engine::EventType::NoteOff)
+            throw std::runtime_error("expected one note in the live history");
+        history.front().events.resize(1);
+        doc->session().consumeMidiHistories(history);
+    }
     // The WAV cannot be published. Fail the fallback MIDI write as well, without
     // changing which tracks are armed or what the running input has heard.
     if (refuseMidi)
@@ -7261,6 +7272,15 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
                   landed->message.find("MIDI write refused") != std::string::npos &&
                   landed->message.find("The MIDI was added") == std::string::npos,
               "SC-679: refusing both keeps the audio location and explains the MIDI refusal");
+        if (releaseOnly) {
+            check(landed && landed->message.find("Capture MIDI") == std::string::npos && !doc->canCaptureMidi(),
+                  "SC-58: a refused take cannot promise recovery from a remaining note end");
+            const auto empty = doc->captureRecentMidi(0, false);
+            check(!empty.ok && empty.message.find("No new MIDI") != std::string::npos,
+                  "SC-58: the release was retained but cannot create a clip");
+            doc->release();
+            return;
+        }
         check(doc->session().midiHistoryAvailable(2) && !doc->session().midiHistoryAvailable(3),
               "SC-58: only the MIDI track with recent input has a capture available");
         check(landed && landed->message.find("Capture MIDI") != std::string::npos && doc->canCaptureMidi(),
@@ -7477,7 +7497,7 @@ void recordWithDeviceLatency(const std::filesystem::path &dir, int startSample =
               "SC-20, SC-22: the waveform drawn while recording is the part of the take the clip will play");
     }
 }
-void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir) {
+void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir, bool missingInput = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "short-mixed.adi", true, {}, error);
     if (!doc)
@@ -7503,6 +7523,34 @@ void recordMidiWhenAudioFallsBeforeSongStart(const std::filesystem::path &dir) {
     const float *inputs[]{input.data()};
     float *outputs[]{left.data(), right.data()};
     engine::AudioIo io{outputs, inputs, 2, 1, block, 0};
+    if (missingInput) {
+        // The first callback carries playable MIDI but no physical input.
+        doc->store().db().exec("CREATE TEMP TRIGGER refuse_midi BEFORE INSERT ON main.clips "
+                               "WHEN NEW.kind='midi' BEGIN SELECT RAISE(ABORT,'MIDI write refused'); END");
+        io.in = nullptr;
+        io.numIn = 0;
+        check(doc->session().enqueueMidiInput(8, {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1.}, 8) &&
+                  doc->session().enqueueMidiInput(24, {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.}, 24),
+              "SC-679: a MIDI note arrives while the input is missing");
+        doc->process(io);
+        doc->tick(block);
+        doc->stopRecording();
+        io.streamTimeSamples += block;
+        doc->process(io);
+        doc->tick(2 * block);
+        check(doc->settleRecording(), "SC-679: settle the take without an audio file");
+        doc->store().db().exec("DROP TRIGGER refuse_midi");
+        const auto result = doc->takeLanded();
+        if (result) std::printf("SC-679 input refusal: %s\n", result->message.c_str());
+        check(result && !result->ok && result->warns() &&
+                  result->message.find("did not deliver the input channels") != std::string::npos &&
+                  result->message.find("MIDI write refused") != std::string::npos &&
+                  result->message.find("Try Capture MIDI") != std::string::npos,
+              "SC-679: missing audio and failed MIDI give both reasons and the capture hint");
+        check(doc->captureRecentMidi(0, false).ok, "SC-58: the note survives missing audio");
+        doc->release();
+        return;
+    }
     doc->process(io);
     io.streamTimeSamples += block;
     using engine::EventType;
@@ -9435,7 +9483,7 @@ void arrangementMidiRecordTriplets(const std::filesystem::path &dir, bool loop) 
     expect(late[1] == std::vector<std::int64_t>{13200 * beat / 24000},
            "straight 1/8: no line lies inside the take, so 0.55 stays where it was played");
 }
-void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false) {
+void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio = false, bool refuseMidi = false) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "mixed-punch.adi", true, {}, error);
     check(doc != nullptr, "SC-26: a project for a mixed punch take");
@@ -9485,16 +9533,22 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
     };
     block();
     check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
-              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+              doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, 64 / 127.0}, 112),
           "SC-26: capture one MIDI note within the brace");
+    io.unmeasuredInputGap = refuseMidi;
     block();
+    io.unmeasuredInputGap = false;
     block();
     const auto preview = doc->liveMidiTakes();
     check(preview.size() == 1 && preview.front().start == start && preview.front().end == end,
           "SC-26: the MIDI preview preserves both authored punch ticks within the captured samples");
+    if (refuseMidi)
+        doc->store().db().exec("CREATE TEMP TRIGGER refuse_midi BEFORE INSERT ON main.clips "
+                               "WHEN NEW.kind='midi' BEGIN SELECT RAISE(ABORT,'MIDI write refused'); END");
     doc->stopRecording();
     block();
-    doc->release();
+    if (!refuseMidi)
+        doc->release();
     check(doc->settleRecording(), "SC-26: settle the mixed punch take");
 
     std::filesystem::path capture;
@@ -9502,6 +9556,20 @@ void mixedPunchKeepsMidi(const std::filesystem::path &dir, bool keepSecondAudio 
         if (entry.is_directory() && media::pathUtf8(entry.path().filename()).starts_with(".adi-record-"))
             capture = entry.path();
     const auto landed = doc->takeLanded();
+    if (refuseMidi) {
+        doc->store().db().exec("DROP TRIGGER refuse_midi");
+        if (landed) std::printf("SC-679 punch refusal: %s\n", landed->message.c_str());
+        check(landed && !landed->ok && landed->warns() && !capture.empty() &&
+                  landed->message.find(media::pathUtf8(capture)) != std::string::npos &&
+                  landed->message.find("compensated punch range") != std::string::npos &&
+                  landed->message.find("frames of audio lost") != std::string::npos &&
+                  landed->message.find("MIDI write refused") != std::string::npos &&
+                  landed->message.find("Try Capture MIDI") != std::string::npos,
+              "SC-679: punch refusal preserves both causes, the gap, folder and recovery hint");
+        check(doc->captureRecentMidi(0, false).ok, "SC-58: the refused punch note can be captured");
+        doc->release();
+        return;
+    }
     const int expectedClips = keepSecondAudio ? 2 : 1;
     check(landed && landed->ok && landed->clips.size() == static_cast<std::size_t>(expectedClips) &&
               landed->message.find("compensated punch range") != std::string::npos && !capture.empty() &&
@@ -14314,6 +14382,12 @@ int main(int argc, char **argv) {
             test::TempDirectory bothLoop("ui_document", "mixed-refuse-both-loop");
             refusedRecordingKeepsMidi(both.path(), false, true, true);
             refusedRecordingKeepsMidi(bothLoop.path(), true, true, true);
+            test::TempDirectory releaseOnly("ui_document", "refused-release-only");
+            refusedRecordingKeepsMidi(releaseOnly.path(), false, true, true, true);
+            test::TempDirectory bothPunch("ui_document", "refused-both-punch");
+            mixedPunchKeepsMidi(bothPunch.path(), false, true);
+            test::TempDirectory missingInput("ui_document", "refused-missing-input");
+            recordMidiWhenAudioFallsBeforeSongStart(missingInput.path(), true);
             test::TempDirectory punched("ui_document", "mixed-punch-outside");
             mixedPunchKeepsMidi(punched.path());
             test::TempDirectory partlyPunched("ui_document", "mixed-punch-partly-outside");
@@ -14602,6 +14676,12 @@ int main(int argc, char **argv) {
         test::TempDirectory bothLoopRefusedDir("ui_document", "mixed-refuse-both-loop");
         refusedRecordingKeepsMidi(bothRefusedDir.path(), false, true, true);
         refusedRecordingKeepsMidi(bothLoopRefusedDir.path(), true, true, true);
+        test::TempDirectory releaseOnly("ui_document", "refused-release-only");
+        refusedRecordingKeepsMidi(releaseOnly.path(), false, true, true, true);
+        test::TempDirectory bothPunch("ui_document", "refused-both-punch");
+        mixedPunchKeepsMidi(bothPunch.path(), false, true);
+        test::TempDirectory missingInput("ui_document", "refused-missing-input");
+        recordMidiWhenAudioFallsBeforeSongStart(missingInput.path(), true);
         test::TempDirectory countInDir("ui_document", "count-in");
         countInPositionFeedback(countInDir.path());
         test::TempDirectory guardDir("ui_document", "guard");
