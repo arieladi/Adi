@@ -2643,8 +2643,16 @@ void MixerStrip::beginLive(const ValueSlider &control, gesture::ScalarKind kind,
     std::vector<std::int64_t> selected;
     const auto picked = panel_.root.arrangement.geometry.selectedTracks(panel_.root.reader());
     const bool together = std::find(picked.begin(), picked.end(), track_) != picked.end() && picked.size() > 1;
-    if (together && kind != gesture::ScalarKind::RoutingGain)
+    if (together && kind != gesture::ScalarKind::RoutingGain) {
         selected = picked;
+    } else if (together) {
+        if (const auto current = panel_.root.current()) {
+            const auto publication = panel_.root.devices.publication ? panel_.root.devices.publication() : nullptr;
+            selected = selectedSendRows(*current, id, picked, [&](const engine::TrackNode &peer) {
+                return hasAudioMixer(peer, publication.get());
+            });
+        }
+    }
     if (kind == gesture::ScalarKind::RoutingGain &&
         !panel_.root.checkSendPaths(selected.empty() ? std::vector<std::int64_t>{id} : selected)) {
         cancelled_ = true;

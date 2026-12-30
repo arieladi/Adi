@@ -47955,6 +47955,164 @@ void mixerDragLive(AppCommands &commands, const std::filesystem::path &dir) {
     check(std::abs(volumeOf(4) + 12) < 1e-6, "without the live gesture the release commits the value");
     document->release();
 }
+void multiTrackSendDrag(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "multitrack-send-drag.adi", error);
+    check(document != nullptr, "open project for multi-track send drags");
+    if (!document)
+        return;
+    // Seed enabled Send A levels on 3 Audio (track 4) and 4 Audio (track 5), a hidden send level on
+    // 2 MIDI (track 3, no instrument / no audio mixer), and a disabled send on B Delay (track 7 -> 6).
+    {
+        std::vector<OpRequest> seed;
+        const auto add = [&](const char *type, Payload payload) {
+            OpRequest r;
+            r.opType = type;
+            r.payload = std::move(payload);
+            seed.push_back(std::move(r));
+        };
+        const auto *s3 = findSend(document->view().current()->sends, 3, 6);
+        const auto *s4 = findSend(document->view().current()->sends, 4, 6);
+        const auto *s5 = findSend(document->view().current()->sends, 5, 6);
+        check(s3 != nullptr && s4 != nullptr && s5 != nullptr, "fixture has Send A rows for tracks 3, 4 and 5");
+        if (!s3 || !s4 || !s5) {
+            document->release();
+            return;
+        }
+        add("routing.setGain", {{"id", s3->id}, {"db", -10.0}});
+        add("routing.setGain", {{"id", s4->id}, {"db", -12.0}});
+        add("routing.setGain", {{"id", s5->id}, {"db", -18.0}});
+        const std::int64_t retSendId = document->view().current()->maxRoutingId + 1;
+        add("routing.connect",
+            {{"id", retSendId}, {"srcKind", "track"}, {"src", 7}, {"dstKind", "track"}, {"dst", 6}, {"kind", "send"}});
+        add("routing.setGain", {{"id", retSendId}, {"db", -10.0}});
+        add("routing.setEnabled", {{"id", retSendId}, {"enabled", false}});
+        check(document->ops().submit(std::move(seed)).ok && document->synchronise(), "seed multi-track send levels");
+    }
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "multitrack-send-drag");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.beginMixerDrag = [&](const gesture::RelativeScalarSelection &selection, std::optional<double> value,
+                              const std::string &label) {
+        return document->beginMixerDrag(selection, value, label);
+    };
+    root.mixerDrag = [&](double value) { return document->mixerDrag(value); };
+    root.endMixerDrag = [&] { return document->endMixerDrag(); };
+    root.cancelMixerDrag = [&] { document->cancelMixerDrag(); };
+    UiPeerRoot surfacePeer;
+    surfacePeer.setSize(1600, 1000);
+    surfacePeer.addAndMakeVisible(root);
+    surfacePeer.setVisible(true);
+    surfacePeer.addToDesktop(0);
+    root.setSize(1440, 900);
+    root.frame();
+
+    MixerStrip *three = nullptr;
+    for (const auto &strip : root.mixer.strips())
+        if (strip && strip->track() == 4)
+            three = strip.get();
+    check(three != nullptr && !three->sendKnobs().empty() && three->sendsTo(0) == 6, "3 Audio has a Send A box");
+    if (!three || three->sendKnobs().empty() || three->sendsTo(0) != 6) {
+        document->release();
+        return;
+    }
+    auto &sendA = *three->sendKnobs()[0];
+    const auto press = [] { juce::ModifierKeys::currentModifiers = juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier); };
+    const auto letGo = [] { juce::ModifierKeys::currentModifiers = juce::ModifierKeys(); };
+    const auto sendDb = [&](std::int64_t src) {
+        SQLite::Statement q(document->store().db(),
+                            "SELECT gain_db FROM routing WHERE kind='send' AND src_id=? AND dst_id=6");
+        q.bind(1, src);
+        return q.executeStep() ? q.getColumn(0).getDouble() : 999.0;
+    };
+    const auto previewDb = [&](std::int64_t src) {
+        const auto *s = findSend(root.current()->sends, src, 6);
+        return s ? s->gainDb : 999.0;
+    };
+
+    // 1. Two audio tracks selected: dragging 3 Audio's Send A moves both live and commits in one Undo step.
+    auto &sel = root.arrangement.geometry.selection;
+    sel.track = 4;
+    sel.toTrack = 5;
+    root.frame();
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-6.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    check(document->mixerDragging() && std::abs(previewDb(4) + 6.0) < 1e-6 && std::abs(previewDb(5) + 12.0) < 1e-6 &&
+              std::abs(sendDb(4) + 12.0) < 1e-6 && std::abs(sendDb(5) + 18.0) < 1e-6,
+          "multi-track send drag previews both selected audio sends live before commit");
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check(!document->mixerDragging() && std::abs(sendDb(4) + 6.0) < 1e-6 && std::abs(sendDb(5) + 12.0) < 1e-6 &&
+              document->ops().nextUndo() && document->ops().nextUndo()->opCount == 2,
+          "releasing multi-track send drag commits both tracks by +6 dB in one Undo step");
+    check(root.command(AppCommands::Undo) && std::abs(sendDb(4) + 12.0) < 1e-6 && std::abs(sendDb(5) + 18.0) < 1e-6,
+          "one Undo restores both selected sends");
+    root.frame();
+
+    // 2. Esc cancels the multi-track send drag and restores both tracks without writing an Undo step.
+    const auto stepBeforeEsc = document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0;
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-3.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    auto *focused = juce::Component::getCurrentlyFocusedComponent();
+    check(focused == three && focused->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !document->mixerDragging(),
+          "Esc cancels a multi-track send drag");
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check((document->ops().nextUndo() ? document->ops().nextUndo()->txnId : 0) == stepBeforeEsc &&
+              std::abs(sendDb(4) + 12.0) < 1e-6 && std::abs(sendDb(5) + 18.0) < 1e-6,
+          "cancelled multi-track send drag leaves both sends unchanged");
+
+    // 3. Mixed selection skips MIDI tracks without an audio mixer and disabled Return sends.
+    sel.track = 4;
+    sel.toTrack = 0;
+    sel.picked = {3, 5, 7};
+    root.frame();
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-18.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check(std::abs(sendDb(4) + 18.0) < 1e-6 && std::abs(sendDb(5) + 24.0) < 1e-6 &&
+              std::abs(sendDb(3) + 10.0) < 1e-6 && std::abs(sendDb(7) + 10.0) < 1e-6 &&
+              document->ops().nextUndo() && document->ops().nextUndo()->opCount == 2,
+          "multi-track send drag moves eligible audio peers while leaving MIDI-only and disabled Return sends untouched");
+
+    // 4. A floored (-inf) peer send stays parked while the dragged send rises, matching TrackVolume.
+    {
+        const auto *s5 = findSend(root.current()->sends, 5, 6);
+        check(s5 != nullptr, "track 5 Send A exists before flooring");
+        if (s5 != nullptr) {
+            OpRequest floorPeer;
+            floorPeer.opType = "routing.setGain";
+            floorPeer.payload = {{"id", s5->id}, {"db", kSendSilenceDb}};
+            check(document->ops().submit(std::move(floorPeer)).ok && document->synchronise(), "floor track 5 Send A");
+            root.frame();
+        }
+    }
+    sel.track = 4;
+    sel.toTrack = 5;
+    sel.picked.clear();
+    root.frame();
+    press();
+    sendA.onDragStart();
+    sendA.setValue(-6.0, juce::dontSendNotification);
+    sendA.onValueChange();
+    letGo();
+    sendA.onDragEnd();
+    root.frame();
+    check(std::abs(sendDb(4) + 6.0) < 1e-6 && sendDb(5) == kSendSilenceDb &&
+              document->ops().nextUndo() && document->ops().nextUndo()->opCount == 1,
+          "multi-track send drag keeps a floored (-inf) peer parked while raising the dragged send");
+    document->release();
+}
 // An automated mixer control shows its automation (Live 12 manual 25.4; walk-A A13): the envelope's value
 // at the playhead in the track controls and the Mixer View, shown without an op; once a manual change
 // overrides the lane, the manual value; Re-Enable Automation follows the lane again.
@@ -64030,6 +64188,7 @@ int main(int argc, char **argv) {
     trace("exportPreferences", [&] { exportPreferences(temp.path()); });
     trace("midiNoteMeter", [&] { midiNoteMeter(commands, temp.path()); });
     trace("mixerDragLive", [&] { mixerDragLive(commands, temp.path()); });
+    trace("multiTrackSendDrag", [&] { multiTrackSendDrag(commands, temp.path()); });
     trace("mixerAutomationReset", [&] { mixerAutomationReset(commands, temp.path()); });
     trace("mixerShowsAutomation", [&] { mixerShowsAutomation(commands, temp.path()); });
     trace("readerNavigation", [&] { readerNavigation(commands, temp.path()); });

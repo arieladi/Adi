@@ -1166,6 +1166,37 @@ void cyclicSendBatches() {
     }
 }
 
+void selectedSendTargets() {
+    section("SC-805: selection follows the same Return, not its knob position");
+    auto snapshot = engine::Snapshot{};
+    for (int id = 1; id <= 8; ++id) {
+        auto track = std::make_shared<engine::TrackNode>();
+        track->id = id;
+        track->kind = id == 1 ? "group" : id == 2 || id == 8 ? "return" : id == 5 ? "midi" : "audio";
+        track->parent = id == 1 || id == 6 || id == 8 ? 0 : 1;
+        snapshot.tracks.push_back(track);
+        if (id < 3) continue;
+        for (const auto destination : {2,8}) {
+            auto route = std::make_shared<engine::SendRoute>();
+            route->id = 10*id+destination;
+            route->sourceKind = route->destinationKind = "track";
+            route->sourceId = id;
+            route->destinationId = destination;
+            route->enabled = id != 7;
+            snapshot.sends.push_back(route);
+        }
+    }
+    const auto targets = [&](std::int64_t driver, const std::vector<std::int64_t>& picked) {
+        return ui::selectedSendRows(snapshot,driver,picked,[](const auto& track){return !ui::isMidiTrack(track);});
+    };
+    const std::vector<std::int64_t> selection{3,4,5,6,7};
+    check(targets(32,selection)==std::vector<std::int64_t>{32,42},
+          "only enabled audio peers inside the group can follow its Return");
+    check(targets(38,selection)==std::vector<std::int64_t>{38,48,68},
+          "a top-level Return also follows the outside track");
+    check(targets(38,{4,6}).empty(),"an unselected send acts alone");
+}
+
 void sendsAsBatches() {
     section("Sends: one knob per return, a new send's row and level as one batch (ADR-0203 d3)");
     adi::test::TempDirectory temp("ui_seams", "sends");
@@ -3281,6 +3312,7 @@ int main() {
     deleteTrackAndUngroupComeBackWhole();
     returnsStandBeforeMain();
     cyclicSendBatches();
+    selectedSendTargets();
     sendsAsBatches();
     audioDropAsOneStep();
     rangeEditsAsBatches();
