@@ -3219,3 +3219,11 @@ CLAIMED ADR-0216 follow-up, inspector, 2026-12-30 · codex/escape-cancels on cod
 
 CLAIMED J13-4, core-3, 2026-12-30 · Reject unsupported WAV and AIFF rates before rendering, plan 45 lines.
 CLAIMED J13-5, core-3, 2026-12-30 · Preserve the chosen Loudness target and True Peak ceiling on reopening, plan 40 lines.
+
+## Mix View time commands · repairs · 2026-12-30
+
+SC-681 · checkMixTimeCommands in mixChannelNavigation and mixViewShell. J108 K1 and the device tile follow-up. Planned 10 source and 70 test lines, final +7/−3 source and +78 tests since b540059c1. On test-only d7c9dfbac, 50 checks failed with channel search, channel list, Main meter, Stack toolbar or device tile focused. The tile handled shifted time shortcuts as device edits both directly and through the software peer. Time commands are now disabled and refused in those contexts. Ordinary device Cut and Delete and detached Mix View window commands still work.
+
+d85b5d852 passed all 3,520 checks in eight focused groups, including 1,051 Mix View checks. Windows with warnings as errors passed six validators, all four UI suites and all 27 GUI workflow targets (24 additional suites). Per the final review request, the unchanged core was covered by the earlier full run at b540059c1.
+
+For win: codex/keyboard-focus-2 at d85b5d852 is ready against #1020 (b7f72dcc8).
