@@ -487,6 +487,7 @@ struct ProjectDocument::MidiRecording {
                 }
                 break;
             case Kind::Wrap:
+                midi->closeHeldNotes();
                 for (std::size_t i = 0; i < midi->tracks.size(); ++i) {
                     auto &track = midi->tracks[i];
                     midi->quantizePass(track, midi->preview[i].start);

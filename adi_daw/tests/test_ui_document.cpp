@@ -14485,7 +14485,9 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     }
     doc->enableRecordingRecovery();
     const bool mixed = mode == "mixed-linear";
-    const bool loop = mode == "midi-loop";
+    const bool liveReference = mode == "midi-loop-live";
+    const bool quantized = liveReference || mode == "midi-loop-quantized";
+    const bool loop = mode == "midi-loop" || quantized;
     const bool lateRelease = mode == "midi-drop";
     const auto set = [&](const char *type, Payload payload) {
         OpRequest req;
@@ -14497,6 +14499,8 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
                  set("track.setMonitorMode", {{"id", 2}, {"mode", lateRelease ? 0 : 1}});
     if (lateRelease)
         ready = ready && set("track.setRecordQuantize", {{"id", 2}, {"on", false}});
+    if (quantized)
+        ready = ready && set("track.setRecordQuantize", {{"id", 2}, {"on", true}, {"grid", "1/16"}});
     if (mixed)
         ready = ready && set("track.setArm", {{"id", 4}, {"armed", true}});
     if (loop) {
@@ -14546,6 +14550,13 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     (void)doc->session().enqueueMidiInput(176, {0, engine::EventType::NoteOn, 0, 67, 10, 0, 0.85}, 176, 0);
     block();
     if (loop) {
+        if (quantized) {
+            // On at 0.65 beats. The nearest grid point is 0.75, but the
+            // held note reaches the wrap, leaving only 0.5 available.
+            while (io.streamTimeSamples < 15552) block();
+            if (!doc->session().enqueueMidiInput(15600, {0, engine::EventType::NoteOn, 0, 60, 12, 0, .8}, 15600))
+                return 5;
+        }
         // Run past 1 beat (24000 samples at 48 kHz / 120 BPM) into pass 2, then play a note on pass 2.
         while (io.streamTimeSamples < 24128)
             block();
@@ -14560,6 +14571,20 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     } else {
         for (int b = 0; b < 4; ++b)
             block();
+    }
+    if (quantized) {
+        while (io.streamTimeSamples < 24960) block();
+        if (!doc->session().enqueueMidiInput(25000, {0, engine::EventType::NoteOff, 0, 60, 12, 0, .4}, 25000))
+            return 6;
+        while (io.streamTimeSamples < 25600) block();
+        if (liveReference) {
+            doc->stopRecording();
+            block();
+            doc->release();
+            if (!doc->settleRecording()) return 7;
+            const auto landed = doc->takeLanded();
+            return landed && landed->ok ? 0 : 8;
+        }
     }
     if (mixed) {
         // The audio writer runs on its own thread. Crash only once recorded frames are in the file: its header
@@ -14704,6 +14729,38 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
         check(has64 && has67 && has72 && hasExpr && hasCc,
               loop ? "SC-680: recovered MIDI loop clip keeps notes from both passes, held note, expression and CC"
                    : "SC-680: recovered MIDI clip keeps released note, held note closed at crash, expression and CC");
+        if (std::string_view(mode) == "midi-loop-quantized") {
+            // A landed recording keeps a receipt even after Undo. Compare
+            // with a separate live take so this crash recovery is genuine.
+            const auto liveFile = dir / "live-reference.adi";
+            auto init = ui::ProjectDocument::open(liveFile, true, {}, error);
+            if (!init) {
+                check(false, "create a separate live recording for comparison");
+                return;
+            }
+            init.reset();
+            const auto live = scan::runProcess(exe, {"--crash-midi-take", "midi-loop-live",
+                media::pathUtf8(liveFile), media::pathUtf8(dir / "live-reference-work")});
+            check(live.status == scan::ProcessStatus::Exited && live.exitCode == 0,
+                  "finish a matching take normally");
+            auto reference = ui::ProjectDocument::open(liveFile, false, {}, error);
+            check(reference != nullptr, "open live MIDI reference");
+            if (!reference) return;
+            const auto id = reference->store().db().execAndGet(
+                "SELECT coalesce(max(id),0) FROM clips WHERE track_id=2 AND kind='midi'").getInt64();
+            const auto normal = engine::readClipDetails(reference->store(), id, true, true);
+            const auto held = [](const engine::ClipDetailsRead &read) {
+                if (read.clip)
+                    for (const auto &note : read.clip->notes)
+                        if (note.key == 60)
+                            return std::pair<std::int64_t, std::int64_t>{note.startTicks, note.durationTicks};
+                return std::pair<std::int64_t, std::int64_t>{-1, -1};
+            };
+            const auto expected = held(normal);
+            check(expected.first == textproj::kPPQ / 2 && expected.second > 0,
+                  "live quantization keeps the held note on the earlier grid line");
+            check(held(details) == expected, "loop recovery preserves the live quantized start and held duration");
+        }
         if (std::string_view(mode) == "midi-drop") {
             const auto ticks = [](std::int64_t frames) { return (frames * textproj::kPPQ + 12000) / 24000; };
             check(details.clip && details.clip->notes.size() == 2 &&
@@ -14733,6 +14790,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("mixed-linear", "sc680-mixed-linear", true, false, false);
     runCase("mixed-linear", "sc680-mixed-empty-audio", true, false, false, true);
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
+    runCase("midi-loop-quantized", "sc680-quantized", false, true, false);
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
