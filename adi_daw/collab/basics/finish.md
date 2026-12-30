@@ -3497,3 +3497,7 @@ For win: codex/sc90-muted-track-content at dab744e99 is ready against 8492db653.
 
 NEEDS A LIVE READING: SC-758: On a US keyboard with M enabled, record the pitches, if any, on O, L, P, semicolon and apostrophe, the octave message after X, and the two lowest velocities reached by pressing C. The Live 12 diagram on p. 1004 ends at the upper C, the SC-594 measurement reports D and SC-758 calls for F. §17.3.2 lists steps of 20 without a confirmed floor of 1.
 CLAIMED SC-766, inspector, 2026-12-30 · Apply Keep Latency to the selected recording tracks together, with one Undo. Check the button and monitor menu, a mixed selection and a click outside it. Plan 20 source and 55 test lines.
+
+## Reversed Warp Markers · Codex Pro inspector · 2026-12-30
+
+CLAIMED SC-764, inspector, 2026-12-30 · While SC-766 waits for a build, prepare the Sample Editor check for reversed marker positions, hit testing, motion, insertion and transient ticks on an asymmetric warp map. Shared Sample Editor part of SC-731 only, not Extract Groove or engine changes. Plan 35 source and 70 test lines.
