@@ -1801,27 +1801,16 @@ std::size_t ParamOps::Runtime::snapshot(std::int64_t deviceId, std::int64_t nowM
     return appended;
 }
 
-std::pair<ParameterImage, bool> ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& editor,
-    const ParameterImage& committed, const ParameterImage& current, const SessionSpec& spec,
-    const EditorClone& makeClone) const {
-    auto opening = editor.opening;
-    std::vector<std::pair<std::string, double>> changed;
-    for (const auto& [parameter, value] : committed.parameters) {
-        const auto authored = editor.authored.find(parameter);
-        const auto original = opening.parameters.find(parameter);
-        if (original == opening.parameters.end() || (authored != editor.authored.end() && authored->second == value) ||
-            original->second == value) continue;
-        original->second = value;
-        changed.emplace_back(parameter, value);
-    }
-    // A host gesture can change the very same bytes as an opaque editor edit.
-    // Replay just the authored controls on an isolated instance so a previous
-    // private edit cannot be absorbed into the scalar's separate history step.
-    const bool sameRawRoles = opening.roles == current.roles;
-    if (changed.empty() || opening.roles.empty() || sameRawRoles)
-        return {std::move(opening), sameRawRoles};
+namespace {
+using ParameterChanges = std::vector<std::pair<std::string, double>>;
+
+// Both state capture and editor history need a private copy. Never move the
+// live controls even briefly while the processor may still be rendering.
+template<class Apply>
+void withParameterReplay(std::int64_t deviceId, const SessionSpec& spec, const ParamOps::EditorClone& makeClone,
+                         const ParameterChanges& changed, Apply apply) {
     std::string error;
-    auto clone = makeClone ? makeClone(current.deviceId, error) : nullptr;
+    auto clone = makeClone ? makeClone(deviceId, error) : nullptr;
     if (!clone || !clone->loaded())
         throw std::runtime_error(error.empty() ? "Could not separate the plug-in's parameter and window edits." : error);
     const bool needsProcess = clone->identity().format == "vst3";
@@ -1854,20 +1843,65 @@ std::pair<ParameterImage, bool> ParamOps::Runtime::rebaseEditorOpening(const Att
             bytes.assign(span.begin(), span.end());
         }
     };
-    normalize(opening.roles);
-    bool sameRoles = opening.roles == current.roles;
-    if (!sameRoles && std::ranges::all_of(changed, [&](const auto& edit) {
-            const auto observed = current.parameters.find(edit.first);
-            return observed != current.parameters.end() && std::fabs(edit.second - observed->second) <= tolerance_;
-        })) {
-        // VST3 can store the controller's double while JUCE reports a float.
-        // Normalize both through the same exposed controls before treating
-        // that representation difference as a private editor change.
-        auto closing = current.roles;
-        normalize(closing);
-        sameRoles = opening.roles == closing;
-    }
+    apply(normalize);
     if (needsProcess) clone->release();
+}
+
+ParameterChanges restoreDrivenParameters(const Session& session, const ParameterImage& authored, ParameterImage& image) {
+    ParameterChanges changes;
+    const auto* lanes = session.deviceAutomation();
+    if (!lanes) return changes;
+    const auto active = lanes->byDevice.find(image.deviceId);
+    if (active == lanes->byDevice.end()) return changes;
+    for (auto& [id, value] : image.parameters) {
+        const auto saved = authored.parameters.find(id);
+        if (saved == authored.parameters.end()) continue;
+        const auto ref = automationParamRef(image.format, id);
+        if (!ref) continue;
+        const auto lane = lanes->laneFor.find({image.deviceId, *ref});
+        if (lane == lanes->laneFor.end() || !active->second->hasLane(lane->second)) continue;
+        value = saved->second;
+        changes.emplace_back(id, value);
+    }
+    return changes;
+}
+} // namespace
+
+std::pair<ParameterImage, bool> ParamOps::Runtime::rebaseEditorOpening(const Attached::Editor& editor,
+    const ParameterImage& committed, const ParameterImage& current, const SessionSpec& spec,
+    const EditorClone& makeClone) const {
+    auto opening = editor.opening;
+    ParameterChanges changed;
+    for (const auto& [parameter, value] : committed.parameters) {
+        const auto authored = editor.authored.find(parameter);
+        const auto original = opening.parameters.find(parameter);
+        if (original == opening.parameters.end() || (authored != editor.authored.end() && authored->second == value) ||
+            original->second == value) continue;
+        original->second = value;
+        changed.emplace_back(parameter, value);
+    }
+    // A host gesture can change the very same bytes as an opaque editor edit.
+    // Replay just the authored controls on an isolated instance so a previous
+    // private edit cannot be absorbed into the scalar's separate history step.
+    const bool sameRawRoles = opening.roles == current.roles;
+    if (changed.empty() || opening.roles.empty() || sameRawRoles)
+        return {std::move(opening), sameRawRoles};
+    bool sameRoles = false;
+    withParameterReplay(current.deviceId, spec, makeClone, changed, [&](const auto& normalize) {
+        normalize(opening.roles);
+        sameRoles = opening.roles == current.roles;
+        if (!sameRoles && std::ranges::all_of(changed, [&](const auto& edit) {
+                const auto observed = current.parameters.find(edit.first);
+                return observed != current.parameters.end() && std::fabs(edit.second - observed->second) <= tolerance_;
+            })) {
+            // VST3 can store the controller's double while JUCE reports a float.
+            // Normalize both through the same exposed controls before treating
+            // that representation difference as a private editor change.
+            auto closing = current.roles;
+            normalize(closing);
+            sameRoles = opening.roles == closing;
+        }
+    });
     return {std::move(opening), sameRoles};
 }
 
@@ -2007,6 +2041,34 @@ ParamOps::SnapshotAllResult ParamOps::Runtime::snapshotAll(std::int64_t nowMs, S
                     if (!bestEffort) return refuse(std::move(status), id);
                     markSnapshotStale(id);
                     continue;
+                } else {
+                    // Automation changes both exposed controls and potentially
+                    // the processor's opaque state. Keep private edits in that
+                    // state by replaying only the driven controls on a clone.
+                    const auto changes = restoreDrivenParameters(session, attached.committed, image);
+                    if (!changes.empty() && !image.roles.empty() && image.roles != attached.committed.roles) {
+                        const auto source = replay_->source;
+                        const auto sequence = source.sequence();
+                        const auto spec = session.spec();
+                        gesture::Status replayStatus;
+                        try {
+                            withParameterReplay(id, spec, makeClone, changes,
+                                                [&](const auto& normalize) { normalize(image.roles); });
+                        } catch (const std::exception& error) {
+                            replayStatus = captureFailure(error);
+                        }
+                        // The device loader may have yielded to the owner.
+                        const auto current = devices_.find(id);
+                        if (!source.alive() || !source.sameConnection(replay_->source) || source.sequence() != sequence ||
+                            current == devices_.end() || &current->second != &attached || !current->second.active ||
+                            session.resolveDevice(image.token) != instance)
+                            return refuse({gesture::Error::Busy, "device changed during automation state capture"}, id);
+                        if (!replayStatus.ok()) {
+                            if (!bestEffort) return refuse(std::move(replayStatus), id);
+                            markSnapshotStale(id);
+                            continue;
+                        }
+                    }
                 }
                 const auto after = attached.stateFence->watermarks();
                 if (instance->stateEpoch() != epoch || after.reserved != marks.reserved ||

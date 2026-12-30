@@ -10633,6 +10633,24 @@ bool audibleWav(const std::filesystem::path &file) {
 // the unannounced patch into their WAV files, while an uncaptured Queue render still hears the old one.
 class AutomatableGainKnobs final : public device::DeviceInstance {
   public:
+    // The chunk contains a private editor setting beside the exposed gain.
+    std::uint8_t patch = 0;
+    std::vector<std::string> stateRoles() const override { return {"chunk"}; }
+    std::vector<std::uint8_t> saveState(const std::string &role) const override {
+        if (role != "chunk") return {};
+        const double value = gain_.load(std::memory_order_acquire);
+        std::vector<std::uint8_t> bytes(sizeof(value) + 1);
+        std::memcpy(bytes.data(), &value, sizeof(value));
+        bytes.back() = patch;
+        return bytes;
+    }
+    bool loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) override {
+        if (role != "chunk" || bytes.size() != sizeof(double) + 1) return false;
+        patch = bytes.back();
+        double value = 0;
+        std::memcpy(&value, bytes.data(), sizeof(value));
+        return setParam(param_.id, device::ParamValue::fromNormalized(value));
+    }
     AutomatableGainKnobs() {
         identity_ = {"clap", "test.render-gain", "Auto Gain", "ADI", "1.0"};
         param_.id = "00000001";
@@ -10749,19 +10767,17 @@ void overriddenAutomationInOfflineRenders(const std::filesystem::path &dir) {
         check(seed->ops().submit(std::vector<OpRequest>(lanes.begin(), lanes.end())).ok &&
                   seed->synchronise(),
               "overridden renders: create volume and device automation lanes");
-        auto writeConstant = [&](std::int64_t laneId, double value) {
-            AutomationPoint pt{};
-            pt.point_id = 1;
-            pt.time = 0;
-            pt.value = value;
-            pt.curve = 1;
+        const auto writeLane = [&](std::int64_t laneId, std::span<const AutomationPoint> points) {
             const auto blob = writeStream<AutomationPoint>(
-                FourCC::Automation, std::span<const AutomationPoint>(&pt, 1), 1,
-                StreamFlags::SortedByTime | StreamFlags::TimeIsNanos);
+                FourCC::Automation, points, 1, StreamFlags::SortedByTime | StreamFlags::TimeIsNanos);
             return seed->store().putAutomationData(laneId, std::nullopt, blob);
         };
-        check(writeConstant(1, -12.0) && writeConstant(2, 0.25),
-              "overridden renders: store constant automation curves");
+        // Playback stops in the first block. Measure further on, after the gain changes.
+        const std::array<AutomationPoint, 1> volume{{{0, -12.0, 0, 1, 0, 0, 1}}};
+        const std::array<AutomationPoint, 3> gain{{{0, 0.25, 0, 1, 0, 0, 1},
+                                                    {5000000, 0.25, 0, 1, 0, 0, 2},
+                                                    {10000000, 0.5, 0, 1, 0, 0, 3}}};
+        check(writeLane(1, volume) && writeLane(2, gain), "overridden renders: store automation curves");
         seed->release();
     }
 
@@ -10845,7 +10861,7 @@ void overriddenAutomationInOfflineRenders(const std::filesystem::path &dir) {
     };
 
     // Both operations bake the insert before the fader.
-    for (const bool freeze : {false, true}) {
+    const auto checkTrackRender = [&](bool freeze, float expected, bool overridden) {
         const bool started = freeze ? doc->freezeTrack(track) : doc->bounceTrackToNewTrack(track);
         const bool finished = started && waitTrackRender();
         const auto status = doc->takeTrackRenderStatus();
@@ -10858,16 +10874,81 @@ void overriddenAutomationInOfflineRenders(const std::filesystem::path &dir) {
             const auto row = media::mediaRow(db, query.getColumn(0).getInt64());
             level = measureWav(media::resolveMedia(media::projectFolder(doc->store()), row, error));
         }
-        check(std::abs(level - 0.4f) < 0.01f, freeze ? "Freeze renders the overridden device gain"
-                                                   : "Bounce renders the overridden device gain");
+        check(std::abs(level - expected) < 0.01f, freeze ? "Freeze follows device automation status"
+                                                       : "Bounce follows device automation status");
         query.reset();
         if (freeze) {
             check(doc->unfreezeTrack(track), "unfreeze after checking override");
         } else {
-            check(doc->ops().undo().ok && doc->synchronise() && doc->session().overriddenLanes().contains(2),
-                  "undo Bounce keeps the device lane overridden");
+            check(doc->ops().undo().ok && doc->synchronise() &&
+                      doc->session().overriddenLanes().contains(2) == overridden,
+                  "undo Bounce preserves device automation status");
         }
+    };
+    checkTrackRender(false, 0.4f, true);
+    checkTrackRender(true, 0.4f, true);
+
+    check(doc->requirePluginState(), "overridden renders: capture the authored state");
+    const auto savedHash = [&] {
+        return doc->store().db().execAndGet("SELECT state_hash FROM plugin_state WHERE stream_role='chunk' "
+                                           "AND device_id=" + std::to_string(deviceId)).getString();
+    };
+    const auto authored = savedHash();
+    // Active (re-enabled) device automation moved during playback must not be
+    // turned into a manual override when Export/Freeze snapshots plug-in state.
+    if (doc->session().overriddenLanes().contains(2))
+        check(doc->reenableAutomation(2), "overridden renders: re-enable device Gain lane");
+    check(!doc->session().overriddenLanes().contains(2), "overridden renders: device lane is active");
+    std::array<float, 64> outL{}, outR{};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Play), "overridden renders: start");
+    doc->process(io);
+    check(doc->mailbox().post(ui::TransportMailbox::Command::Stop), "overridden renders: stop");
+    doc->process(io);
+    doc->tick(++now);
+    const auto *liveDevice = doc->session().instanceFor(deviceId);
+    check(liveDevice && std::abs(liveDevice->getParam("00000001").normalized - 0.25) < 1e-6,
+          "overridden renders: playback moves active device parameter to the automated value");
+    const auto headBeforeCapture = OpJournal(doc->store()).headSeq();
+    check(doc->beginExport() && doc->exportReady() && doc->captureExportState(),
+          "overridden renders: capture Export after automated playback");
+    doc->endExport();
+    check(savedHash() == authored, "overridden renders: automation must not replace the authored chunk");
+    check(doc->requirePluginState() && !doc->session().overriddenLanes().contains(2) &&
+              OpJournal(doc->store()).headSeq() == headBeforeCapture,
+          "overridden renders: state capture before render keeps active device automation non-overridden");
+    const auto exportedActive = runExport("export-active-after-play");
+    const float ampActive = measureWav(exportedActive.output);
+    check(exportedActive.state == render::JobState::Completed &&
+              std::abs(ampActive - 0.5f * 0.5f * gainMinus12) < 0.01f,
+          "overridden renders: Export keeps playing active device automation after live playback");
+    auto *knobs = dynamic_cast<AutomatableGainKnobs *>(doc->session().instanceFor(deviceId));
+    check(knobs && knobs->getParam("00000001").normalized == 0.25, "capture leaves live gain alone");
+    if (knobs) {
+        knobs->patch = 7;
+        check(doc->requirePluginState() && savedHash() != authored, "preserve a private edit during automation");
+        SQLite::Statement state(doc->store().db(), "SELECT b.data FROM plugin_state p JOIN state_blobs b ON "
+                                "p.state_hash=b.hash_blake3 WHERE p.device_id=? AND p.stream_role='chunk'");
+        state.bind(1, deviceId);
+        double savedGain = 0;
+        int patch = -1;
+        if (state.executeStep()) {
+            const auto data = state.getColumn(0);
+            if (data.getBytes() == static_cast<int>(sizeof(double) + 1)) {
+                const auto *bytes = static_cast<const std::uint8_t *>(data.getBlob());
+                std::memcpy(&savedGain, bytes, sizeof(savedGain));
+                patch = bytes[sizeof(savedGain)];
+            }
+        }
+        check(patch == 7 && std::abs(savedGain - 0.8) < 1e-6 && !doc->session().overriddenLanes().contains(2),
+              "saved state combines the private edit with authored gain");
     }
+    checkTrackRender(false, 0.25f, false);
+    checkTrackRender(true, 0.25f, false);
     doc->release();
 }
 
@@ -14428,6 +14509,7 @@ int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::string_view(argv[1]) == "--sc09-render-only") {
         test::TempDirectory dir("ui_document", "sc09-render");
+        overriddenAutomationInOfflineRenders(dir.path());
         unannouncedPatchReachesExportAndFreeze(dir.path());
         pluginWindowStateUndo(dir.path());
         std::printf("%d checks, %d failures\n", checks, failures);
