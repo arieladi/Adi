@@ -56194,6 +56194,29 @@ void mixViewShell(AppCommands &commands, const std::filesystem::path &dir, bool 
                         document->tick(46); actual.frame();
                         first = findPanel(30);
                     }
+                    if (first && knobs && !first->controls.empty()) {
+                        auto &held = first->controls[0]->slider;
+                        const auto saved = knobs->getParam("cutoff").normalized;
+                        const auto headAtPress = History(document->store()).head();
+                        const auto centre = held.getLocalBounds().getCentre().toFloat();
+                        const auto lower = centre.translated(0.f, 38.f);
+                        const auto button = juce::ModifierKeys::leftButtonModifier;
+                        held.mouseDown(pressAt(held, centre, button));
+                        held.mouseDrag(dragAt(held, centre, lower, button));
+                        check(surface.model().capture() && knobs->getParam("cutoff").normalized < saved,
+                              "the Mix View tile has captured and previewed the knob");
+                        const bool escaped = surface.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                        check(escaped && !surface.model().capture() && !held.isValueDragging(),
+                              "Escape releases both the Mix View capture and the slider");
+                        held.mouseDrag(dragAt(held, centre, lower.translated(0.f, 6.f), button));
+                        held.mouseUp(dragAt(held, centre, lower, button));
+                        document->tick(47);
+                        actual.frame();
+                        check(std::abs(knobs->getParam("cutoff").normalized - saved) < 1e-9 &&
+                                  History(document->store()).head() == headAtPress,
+                              "Escape during a Mix View scalar drag restores the value and adds no step");
+                        first = findPanel(30);
+                    }
                     if (first) {
                         const auto journalCount = [&] {
                             return document->store().db().execAndGet("SELECT count(*) FROM ops").getInt64();
@@ -59654,6 +59677,7 @@ int main(int argc, char **argv) {
         sampleEditorMouse(commands, settings, temp.path());
         builtinPanelWithoutConfigure(commands, temp.path());
         stripParamUndo(commands, temp.path());
+        mixViewShell(commands, temp.path(), true);
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
