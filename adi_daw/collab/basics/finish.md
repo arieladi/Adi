@@ -3673,3 +3673,34 @@ CLAIMED SC-1106, checker, 2026-12-31 · Verify media when writing a backup from 
 ## First plug-in window fits · l-builder-d · 31 December 2026
 
 CLAIMED SC-428, l-builder-d, 2026-12-31 · F1 follow-up for the first opening on codex/plugin-window-fits. Keep the editor size, title bar and close button reachable when the usual offset would push the frame past the usable edges. The saved-place fix is already on main. Planned 5 source lines and 40 regression lines.
+
+## Audio clips, warping and time edits · core-2 · 31 December 2026
+
+CLAIMED SC-1240, core-2, 31 December 2026. codex/warp-day clip_playback, planned +320/-5 plus register.
+CLAIMED SC-1242, core-2, 31 December 2026. codex/warp-day material_commands, planned +82/-5 plus register.
+CLAIMED SC-1360, core-2, 31 December 2026. codex/warp-day time_edit, planned +89/-15 plus register.
+CLAIMED SC-1245, core-2, 31 December 2026. codex/warp-day streaming_warp_playback, planned +192/-41 plus register.
+CLAIMED SC-1243, core-2, 31 December 2026. codex/warp-day warp_playback, planned +66/-0 plus register.
+CLAIMED SC-1244, core-2, 31 December 2026. codex/warp-day clip_edit, planned +85/-2 plus register.
+CLAIMED SC-1363, core-2, 31 December 2026. codex/warp-day time_edit, planned +58/-4 plus register.
+CLAIMED SC-1361, core-2, 31 December 2026. codex/warp-day time_edit, planned +51/-2 plus register.
+CLAIMED SC-1247, core-2, 31 December 2026. codex/warp-day material_commands, planned +176/-6 plus register.
+CLAIMED SC-1246, core-2, 31 December 2026. codex/warp-day auto_fade_renders, planned +37/-2 plus register.
+CLAIMED SC-1248, core-2, 31 December 2026. codex/warp-day auto_warp, planned +31/-1 plus register.
+CLAIMED SC-1249, core-2, 31 December 2026. codex/warp-day warp_playback, planned +95/-13 plus register.
+CLAIMED SC-1250, core-2, 31 December 2026. codex/warp-day streaming_warp_playback, planned +81/-3 plus register.
+CLAIMED SC-1368, core-2, 31 December 2026. codex/warp-day time_edit, planned +43/-5 plus register.
+CLAIMED SC-1252, core-2, 31 December 2026. codex/warp-day material_commands, planned +135/-7 plus register.
+CLAIMED SC-1253, core-2, 31 December 2026. codex/warp-day clip_playback, planned +216/-16 plus register.
+CLAIMED SC-1254, core-2, 31 December 2026. codex/warp-day warp, planned +49/-2 plus register.
+CLAIMED SC-1369, core-2, 31 December 2026. codex/warp-day ui_seams, planned +36/-6 plus register.
+CLAIMED SC-1372, core-2, 31 December 2026. codex/warp-day ui_seams, planned +22/-3 plus register.
+CLAIMED SC-1241, core-2, 31 December 2026. codex/warp-day-window clip_properties, planned +141/-13 plus register.
+CLAIMED SC-1362, core-2, 31 December 2026. codex/warp-day-window engine,time_edit,ui_shell, planned +62/-12 plus register.
+CLAIMED SC-1364, core-2, 31 December 2026. codex/warp-day-window time_edit, planned +213/-5 plus register.
+CLAIMED SC-1365, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +83/-2 plus register.
+CLAIMED SC-1366, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +14/-6 plus register.
+CLAIMED SC-1367, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +84/-12 plus register.
+CLAIMED SC-1251, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +47/-3 plus register.
+CLAIMED SC-1370, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +20/-4 plus register.
+CLAIMED SC-1371, core-2, 31 December 2026. codex/warp-day-window ui_shell, planned +47/-1 plus register.
