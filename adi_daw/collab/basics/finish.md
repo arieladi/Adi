@@ -3144,3 +3144,22 @@ CLAIMED J13-6, core-3, 2026-12-30 · Group bounce through mute and outside Solo,
 
 CLAIMED J13-7, core-3, 2026-12-30 · Preserve dry Pre FX routing on Bounce in Place, plan 82 lines.
 CLAIMED J13-8, core-3, 2026-12-30 · Retain the final sample in linear clip bounces and Whole Song, plan 112 lines.
+
+## Joined keyboard review · repairs · 2026-12-30
+
+J98 on #1020 includes the remaining audio, analysis, marker and focus changes. Shared guards and checks count once under SC-681. Counts below are added source/test lines. The follow-up budget was about 100/210 beyond the original plans. Combined diff +94/−27 source and +376/−5 tests. No design or format change.
+
+- SC-681 · browserDeleteKeepsSong, checkPanelClipboard, browserTunings. Analysis plan 8/45, final 34/126 including shared edits. Block song edits from analysis, Project Files and plug-in frames by menu, default and remapped keys, including time edits. Detached Mix View retains song commands. A right-click below the track headers gives the header menu focus.
+- SC-682 · clipViewDeleteKeepsClip, envelopeBreakpointStaysChosen, clipControllerEnvelope. Plan 5/14, final 4/13. Preserve local Delete in the Sample and envelope editors. Delete Time cannot remove a marker or point.
+- SC-72 · insertMarkerRevealsPosition, songTempoEnvelope. Plan 7/45, final 7/75. Reveal keyboard jumps and the moving edge of Shift selections, including automation, without enabling Follow.
+- SC-105 including SC-403 project drops · browserClipDrop, browserProjectTrackDrop, browserDeleteKeepsSong. Plan 20/75, final 29/108. Successful imports and mixer drops give clips the keyboard and project tracks get header focus. Keep Search if the user moved on. Live 12 §§4.10, 41.2 and 41.22 leave post-load focus open.
+- SC-243 · clipViewTools. Plan 5/20, final 1/12. Keep the existing MIDI Tools focus check and apply it to clipboard and time commands.
+- SC-240 · grooveFileImport, groovePoolRelease, clipWarpSwitch. Part of the shared 100/210 plan, final 19/42. Delete acts on the selected groove, including remapped Delete. Successful groove placement returns focus to the Arrangement.
+
+Tests first at 91ce573fa gave 233 failed checks across Browser, markers, grooves, panel edits and MIDI Tools. This includes setup and expectation errors corrected during testing. All 35 tuning checks passed before changes. Omitted the proposed tuning fix because tuningSelected already requires keyboard focus. The first repair exposed Delete Time being handled as ordinary Delete in two editors, corrected in the final commit. Windows peer tests cover window focus. Native macOS dispatch remains unverified.
+
+The superseded focus-only run at 720bc0db8 timed out in adi_library_tests at 122.97 s and alone at 120.29, 120.92 and 121.93 s. Main b7f72dcc8 passed in 97.11, 115.47, 83.37 and 84.37 s. Cause unresolved on that earlier commit.
+
+At b540059c1 all seven focused groups passed (2,469 checks). Full Windows run with ADI_WERROR=ON passed all six validators, 394 core tests with one optional FFmpeg loudness skip, four UI, four export and four plug-in suites. adi_library_tests passed in 2.08 s. All 27 GUI workflow targets passed, including the six run separately after the full run.
+
+For win: codex/keyboard-focus-2 at b540059c1 is ready against #1020 (b7f72dcc8).
