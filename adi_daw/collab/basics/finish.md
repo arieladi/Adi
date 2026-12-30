@@ -3315,3 +3315,18 @@ SC-58 and SC-679 · liveHistoryConsumption, wrapAndIsolation, refusedRecordingKe
 Capture MIDI and the availability hint now use the same event rule. The callback publishes the last usable serial. The punch and missing input paths keep both reasons and offer capture when it can help. A release or per-note pitch alone stays readable without a recovery promise.
 Merged main 8492db653. On 0283b1971 the six focused core suites and document suite passed, then the full run with warnings as errors, six validators, 395 core entries (optional FFmpeg skipped), four window, four export and four plug-in suites had no failures. All 27 GUI targets and SC-506 native export passed.
 For win: codex/mixed-take-capture at 0283b1971 is ready.
+
+## Automation audit · repairs · 2026-12-30
+
+Assigned J136 on codex/automation-day. Planned source/test lines below. SC-823 overlaps SC-840 on codex/note-editor-day. Review the two controller clocks together when landing and take only one implementation.
+
+CLAIMED SC-820, repairs, 2026-12-30 · Native Mix function activator under automation, 10/15.
+CLAIMED SC-821, repairs, 2026-12-30 · Keep the recorded automation pass through a loop change, 20/46.
+CLAIMED SC-822, repairs, 2026-12-30 · Preserve tempo ramps through time edits, 399/102.
+CLAIMED SC-823, repairs, 2026-12-30 · MIDI controllers follow ramps and late first tempo rows, 18/64.
+CLAIMED SC-824, repairs, 2026-12-30 · Drag selected faders and pans from the values heard, 69/35.
+CLAIMED SC-825, repairs, 2026-12-30 · Override automation at the saved value including low levels, 244/206.
+CLAIMED SC-826, repairs, 2026-12-30 · Track Activator follows automation, 75/70.
+CLAIMED SC-827, repairs, 2026-12-30 · MIDI mapping and automated controls, 51/157.
+CLAIMED SC-828, repairs, 2026-12-30 · Parked device activators and upstream latency, 5/50.
+CLAIMED SC-829, repairs, 2026-12-30 · Lane display changes between Copy Time and Paste Time, 4/4.
