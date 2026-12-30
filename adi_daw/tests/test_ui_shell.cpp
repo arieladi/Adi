@@ -40828,7 +40828,40 @@ void pluginEditorsDuringExport(AppCommands &commands, const std::filesystem::pat
 // at its own size, never scaled, and a second closes it; one window at a time unless Ctrl/Cmd or
 // Multiple Plug-In Windows; Ctrl/Cmd+Alt+P hides and shows them all; Auto-Hide shows only the
 // selected track's; the opener's error and the editor's reach the Status Bar.
+// SC-428: first opening, before a position is saved. Use the whole frame in logical units.
+void firstPluginFits() {
+    juce::DocumentWindow frame("Editor", juce::Colours::black, juce::DocumentWindow::closeButton, false);
+    const auto open = [&](int w, int h, const std::vector<MonitorArea> &screens) {
+        frame.setSize(w, h);
+        frame.setTopLeftPosition(firstPluginPosition(frame, screens, {}));
+        return frame.getBounds();
+    };
+    const MonitorArea desk{"desk", {0, 0, 1280, 672}, {0, 0, 1280, 720}, 144, true};
+    // Both VST3 and CLAP measured 1902 x 981 at 150%. At (66, 66) that loses 48 right and 39 below.
+    check(open(1268, 654, {desk}) == juce::Rectangle<int>(12, 18, 1268, 654),
+          "SC-428: the first editor fits a 1920 by 1008 work area at 150 percent without resizing");
+    check(open(420, 280, {desk}) == juce::Rectangle<int>(44, 44, 420, 280),
+          "SC-428: the usual first offset stays when there is room");
+    const MonitorArea other{"other", {0, 0, 1920, 1040}, {0, 0, 1920, 1080}, 96, false};
+    for (const int dpi : {96, 120, 144, 168, 192}) {
+        const int width = 1920 * 96 / dpi, height = 1080 * 96 / dpi;
+        const MonitorArea main{"left", {-width, 32, width, height - 32}, {-width, 0, width, height}, dpi, true};
+        const auto room = main.usable;
+        check(open(width - 8, room.getHeight() - 7, {other, main}) == room.withTrimmedLeft(8).withTrimmedTop(7),
+              "SC-428: on two displays stay on the chosen one and clear its top task bar");
+        for (const bool left : {false, true}) {
+            frame.setTitleBarButtonsRequired(juce::DocumentWindow::closeButton, left);
+            const auto bounds = open(width + 200, height + 90, {other, main});
+            const auto *close = frame.getCloseButton();
+            check(bounds.getWidth() == width + 200 && bounds.getHeight() == height + 90 &&
+                      bounds.getY() == room.getY() && close && !close->getBounds().isEmpty() &&
+                      room.contains(close->getBounds().translated(bounds.getX(), bounds.getY())),
+                  "SC-428: even an oversized editor keeps its title bar and close button in reach");
+        }
+    }
+}
 void pluginWindows(AppCommands &commands, settings::AppSettings &settings, const std::filesystem::path &dir) {
+    firstPluginFits();
     std::string error;
     auto document = ProjectDocument::open(dir / "plugin-windows.adi", true, test::knobsLoader(), error);
     check(document != nullptr, "a project for the plug-in windows");

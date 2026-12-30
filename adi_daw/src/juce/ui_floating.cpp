@@ -33,6 +33,20 @@ juce::Rectangle<int> restoreFloating(const FloatingState &s, const std::vector<M
     p.rect = {s.x, s.y, s.width, s.height};
     return fromPlace(window_place::restore(p, asPlaces(screens), 100, 100));
 }
+juce::Point<int> firstPluginPosition(const juce::DocumentWindow &frame, const std::vector<MonitorArea> &screens,
+                                     const std::vector<window_place::Rect> &others) {
+    if (screens.empty())
+        return frame.getPosition();
+    auto home = screens.front();
+    for (const auto &m : screens)
+        if (m.main) {
+            home = m;
+            break;
+        }
+    const auto corner = home.usable.getPosition() + juce::Point<int>(2 * window_place::kCascade, 2 * window_place::kCascade);
+    const auto start = toPlace(frame.getBounds().withPosition(corner));
+    return fromPlace(window_place::cascade(start, others, toPlace(home.usable))).getTopLeft();
+}
 std::vector<MonitorArea> currentMonitors() {
     std::vector<MonitorArea> result;
     for (const auto &d : juce::Desktop::getInstance().getDisplays().displays)
@@ -328,19 +342,11 @@ bool FloatingHost::install(std::unique_ptr<Entry> e) {
                 raw->window->setTopLeftPosition(screens.empty() ? corner :
                     fromPlace(window_place::wholly(toPlace(bounds), asPlaces(screens))).getTopLeft());
             } else if (!screens.empty()) {
-                auto home = screens.front();
-                for (const auto &m : screens)
-                    if (m.main) {
-                        home = m;
-                        break;
-                    }
                 std::vector<window_place::Rect> others;
                 for (const auto &[k, other] : entries_)
                     if (other.get() != raw && other->window)
                         others.push_back(toPlace(other->window->getBounds()));
-                const auto corner = home.usable.getPosition() + juce::Point<int>(2 * window_place::kCascade, 2 * window_place::kCascade);
-                const auto start = toPlace(raw->window->getBounds().withPosition(corner));
-                raw->window->setTopLeftPosition(fromPlace(window_place::cascade(start, others, toPlace(home.usable))).getTopLeft());
+                raw->window->setTopLeftPosition(firstPluginPosition(*raw->window, screens, others));
             }
         }
         updateVisibility(*raw);
