@@ -3844,8 +3844,9 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
     const auto q = textproj::kPPQ;
     const auto tempoMatches = [](double a, double b) { return std::abs(a - b) < 1.e-9; };
 
-    for (auto *field : {&bar.tempo, &bar.signature, &bar.loopStart, &bar.loopLength}) {
+    for (auto *field : {&bar.tempo, &bar.signature, &bar.position, &bar.loopStart, &bar.loopLength}) {
         const auto originalLoop = loopRange();
+        const auto originalInsert = insert();
         press(*field, 0);
         drag(*field, 0, 16.f);
         check(field->isValueDragging() && field->getValue() != 0., "the Control Bar field has moved");
@@ -3854,7 +3855,7 @@ void controlBarAdjustments(AppCommands &commands, const std::filesystem::path &d
         drag(*field, 0, 20.f);
         release(*field, 0, 20.f);
         check(!submitter.canUndo() && tempoMatches(bpm(), 120) && meter().numerator == 4 &&
-                  loopRange() == originalLoop && field->getValue() == 0. && bar.editing() == nullptr,
+                  loopRange() == originalLoop && insert() == originalInsert && field->getValue() == 0. && bar.editing() == nullptr,
               "after Escape the Control Bar field and song stay put with no Undo step");
         if (submitter.canUndo())
             root.command(AppCommands::Undo);
@@ -60009,8 +60010,8 @@ int main(int argc, char **argv) {
 #if ADI_WITH_PD
             {"Device knob with overlapping MIDI input", [&] { midiDeviceLearn(temp.path()); }},
 #endif
-            {"Volume, pan, sends, crossfader and master strips", [&] { mixerDragLive(commands, temp.path()); }},
-            {"Rack chain volume, pan and sends", [&] { rackMixer(commands, temp.path(), true); }},
+            {"Live track volume and pan", [&] { mixerDragLive(commands, temp.path()); }},
+            {"Rack chain volume and pan", [&] { rackMixer(commands, temp.path(), true); }},
             {"Cue and metronome popup level", [&] { loopMetronome(commands, settings, temp.path()); }},
             {"Cab design knobs", [&] { colorCabTile(commands, temp.path()); }},
             {"OneShot sample start and end", [&] { oneShotTile(commands, temp.path()); }},
@@ -60019,10 +60020,10 @@ int main(int argc, char **argv) {
             {"Clip envelope, source BPM, grain, flux, groove table and both groove amounts", [&] { clipWarpSwitch(commands, temp.path()); }},
             {"Clip volume envelope and fade curve editor", [&] { clipVolumeCurveVisibility(commands, temp.path()); }},
             {"Mixer with overlapping MIDI input", [&] { midiLearnModes(temp.path()); }},
-            {"Track order and group drag", [&] { groupTracks(commands, temp.path()); }},
-            {"Scrub and locator", [&] { arrangementScrubEdgeScroll(commands, temp.path()); }},
-            {"Control Bar adjustments", [&] { controlBarAdjustments(commands, temp.path()); }},
-            {"Sends and mixer track titles", [&] { sendKnobs(commands, temp.path()); }},
+            {"Track order and time signature marker", [&] { groupTracks(commands, temp.path()); }},
+            {"Locator, loop brace and both brace edges", [&] { arrangementScrubEdgeScroll(commands, temp.path()); }},
+            {"Tempo, signature, position, loop start and length", [&] { controlBarAdjustments(commands, temp.path()); }},
+            {"Volume, pan, sends, cue level, track delay and mixer track titles", [&] { sendKnobs(commands, temp.path()); }},
             {"Start, end, loop position, length and signature", [&] { clipViewFields(commands, temp.path()); }},
             {"Transpose, velocity controls, voices, Shaper and Euclidean fields", [&] { clipViewTools(commands, temp.path()); }},
             {"Gain, pitch and detune", [&] { clipWaveforms(commands, temp.path()); }},

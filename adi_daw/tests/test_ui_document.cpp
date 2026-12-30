@@ -6068,6 +6068,7 @@ void cancelDeviceSurface(const std::filesystem::path &dir) {
         doc->process(io);
         const auto before = head();
         const auto overrides = doc->session().overriddenLanes();
+        const auto song = digestProject(doc->store()).text;
         verify(testCase.pair ? pair(Pair::Begin) && pair(Pair::Value)
                              : scalar(Event::Begin, .5) && scalar(Event::Value, .7), "preview accepted");
         doc->process(io);
@@ -6098,6 +6099,7 @@ void cancelDeviceSurface(const std::filesystem::path &dir) {
                    doc->session().overriddenLanes() == overrides, "original sound and overrides after the next frame");
         verify(head() == before && !doc->store().getAutomationData(1, {}) && !doc->store().getAutomationData(2, {}),
                "neither Stop nor Save can commit cancelled automation");
+        verify(digestProject(doc->store()).text == song, "song matches the state before the drag");
         verify(scalar(Event::Begin, .5) && scalar(Event::Cancel, .5), "fresh drag after cancellation");
         doc->release();
     }
@@ -9814,6 +9816,39 @@ void mixerDragHeard(const std::filesystem::path &dir) {
           "a drag back to where it began is no undo step");
     // Pan, the same way.
     gesture::RelativeScalarSelection pan{gesture::ScalarKind::TrackPan, 8, {}, {-1, 1, std::nullopt}};
+    struct CancelCase {
+        const gesture::RelativeScalarSelection &selection;
+        double value;
+        const char *label;
+    };
+    for (bool recording : {false, true}) {
+        if (recording) {
+            doc->setAutomationArmed(true);
+            check(doc->startRecording(0, 0, false), "record mixer automation for the cancellation test");
+            (void)heard();
+        }
+        const auto head = OpJournal(doc->store()).headSeq();
+        const auto song = digestProject(doc->store()).text;
+        const auto overrides = doc->session().overriddenLanes();
+        const auto restored = [&] {
+            return !doc->mixerDragging() && doc->session().overriddenLanes() == overrides &&
+                   doc->session().writingAutomationLanes().empty() && OpJournal(doc->store()).headSeq() == head &&
+                   digestProject(doc->store()).text == song &&
+                   doc->store().db().execAndGet("SELECT count(*) FROM ops").getInt() == ops + 1;
+        };
+        for (const auto &row : {CancelCase{fader, -40, "Change Track Volume"}, CancelCase{pan, 1., "Change Track Panning"}}) {
+            check(doc->beginMixerDrag(row.selection, std::nullopt, row.label) && doc->mixerDrag(row.value) &&
+                      heard() / base < .03, "the held control audibly changes the left channel");
+            doc->cancelMixerDrag();
+            check(restored() && std::abs(heard() / base - 1) < .03, "Escape restores the song and audible mix");
+            check(!doc->mixerDrag(row.value) && !doc->endMixerDrag() && restored() &&
+                      std::abs(heard() / base - 1) < .03, "a late release cannot change the song or sound");
+        }
+        if (recording) {
+            doc->stopRecording();
+            check(restored(), "Stop cannot write the cancelled mixer passes");
+        }
+    }
     check(doc->beginMixerDrag(pan, .5, "Change Track Panning") && doc->endMixerDrag() &&
               std::abs(doc->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 8").getDouble() - .5) < 1e-9 &&
               doc->ops().nextUndo()->label == "Change Track Panning",
