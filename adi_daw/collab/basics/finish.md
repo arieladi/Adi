@@ -3299,6 +3299,17 @@ CLAIMED J108 S2, core-3, 2026-12-30 · SC-703 Undo from another window after loc
 CLAIMED J108 S3, core-3, 2026-12-30 · SC-703 replacement device identity including remote host, plan 65 lines.
 CLAIMED J108 S4, core-3, 2026-12-30 · SC-704 avoid the same-song close alert, plan 25 lines.
 
+J108 S1 · 220f47b34 · outsideBuiltinSample · planned 60, final +56/-4. Restore opening built-in slots separately from knobs.
+J108 S2 · dc83511d8 · outsideUndoLocalFirstEdit · planned 55, final +55/-6. Capture the first local value once as the committed batch arrives.
+J108 S3 · 11c406c9f · outsideDeviceReplacement · planned 65, final +74/-5. Check identity including the host before recall and after clone loading.
+J108 S4 · 369826c44 · reopeningCloseWarning · planned 25, final +23/-1. Keep the raw checkpoint result, skip the alert only for a same-file handoff.
+
+All four reproduced twice before repair. All six focused Linux suites passed on 369826c44 in 203.48 s, including Document (2,470 checks), Remote Session, Session, Param Ops, Gesture Playback and UI Param Capture. Full Linux core with warnings as errors on 369826c44 took 3,620.06 s. 395 suites passed and one external loudness comparison was skipped. Only adi_library_tests failed on worker priority (0.43 s), then failed the same check alone three times (0.93, 1.11 and 1.05 s). Reproduced 4/4 on b7f72dcc8 here and 4/4 on unchanged 8492db653 by core-2 in K03d.
+
+Windows gate pending for ui_main.cpp and the actual dialogs. With multiple windows enabled, verify Color Cab sample and knob Undo, first local knob and patch Undo/Redo from the other history view, Save, and replacement after reopening the second window. Try reopening the same file via Open Recent and an alias, then leaving a different file with a reader still open. Verify no false alert on handoff and a real warning on the latter. Native Windows and macOS were not run.
+
+For win: codex/session-rescue at 369826c44 is ready
+
 ## MIDI Tool preview and Undo · repairs · 2026-12-30
 
 SC-243 · clipViewTools and midiToolRender. Planned 45 source and 155 test lines, final +33/−16 source and +236 tests including the project window, render worker and three device gesture paths. Test-only f4c8e9735 on #1021 reproduced 28 failed checks. Reset now cancels the preview without writing defaults. Later edits, file actions, recording, render and transport use the shown notes. Undo can take back the next edit separately. Also tested Open Recent and window close. The preview stays provisional during rolling playback until the next action, including Stop. No change to the audio engine, song format or visible controls.
