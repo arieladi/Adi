@@ -740,10 +740,7 @@ SampleSettingsProblem Index::saveSampleSettings(const std::string& hash,const Sa
             payload=libraryJson(field.getString());if(!payload.is_object()){error="invalid library annotation";return SampleSettingsProblem::Invalid;}
             if(payload.contains("sample_settings")) {
                 const auto old=decodeSampleSettings(payload.at("sample_settings"));
-                if(!old){
-                    error=old.problem==SampleSettingsProblem::Unsupported?"This sample already has a saved default from a newer ADI. Nothing was saved.":"existing sample settings are not editable: "+old.error;
-                    return old.problem;
-                }
+                if(!old){error="existing sample settings are not editable: "+old.error;return old.problem;}
                 if(payload.at("sample_settings")==encoded){transaction.commit();error.clear();return SampleSettingsProblem::None;}
             }
         }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/sample_defaults.hpp"
 #include "adi/material_commands.hpp"
-#include "adi/clip_commands.hpp"
 #include "adi/library/index.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/audio/io_audit.hpp"
@@ -206,60 +205,18 @@ void atomicRecall() {
     {SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READONLY);SQLite::Statement get(native,"SELECT payload FROM annotations WHERE hash=?");get.bind(1,captured.hash);check(get.executeStep() && get.getColumn(0).getString()==text,"failed future-data recall preserves the original opaque annotation bytes");}
     auto legacy=clip_edit::prepareImportAudio(*other.store,other.options(source.source()),48000);check(legacy.edit.ok && clip_edit::commitMaterial(*other.store,legacy).ok && other.store->db().execAndGet("SELECT src_start_frames=0 AND src_len_frames=96000 FROM audio_clips").getInt()==1,"explicit import without a library retains the established original-source workflow");
 }
-// Format 1.30: Save Default Clip keeps the clip's own Warp controls and its 1.1.1
-// position, and a dropped sample gets them back with Undo. A default written
-// before them still loads exactly as it did.
-void warpValuesTravel() {
+void warpOnlyValues() {
+    // 1.30: a saved default would drop these without a word, so it says no and keeps the old one.
     Project source;original(source,true);auto& db=source.store->db();
-    db.exec("INSERT INTO clip_warp_settings(clip_id,preserve,texture_grain,formants,seed) VALUES(7,8,200,40,3)");
-    db.exec("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,"+std::to_string(q/2)+")");
-    const auto captured=clip_edit::captureSampleDefaults(*source.store,7,48000);if(!captured.ok)std::printf("warp values: %s\n",captured.error.c_str());
-    check(captured.ok && captured.settings->warpControls && captured.settings->warpControls->preserve==8 && captured.settings->warpControls->textureGrain==200. &&
-          captured.settings->warpControls->formants==40. && captured.settings->warpControls->seed==3 && !captured.settings->warpControls->loopMode &&
-          !captured.settings->warpControls->tonesGrain && captured.settings->beatOriginTicks==q/2,"Save Default Clip takes the clip's own Warp controls and its 1.1.1 position");
-    if(!captured.ok)return;
-    test::TempDirectory home{"sample_defaults","warp_values"};std::string error;const auto libraryPath=home.path()/"library.sqlite";auto index=library::Index::open(libraryPath,error,false);if(!index)throw std::runtime_error(error);
-    check(clip_edit::saveSampleDefaults(*source.store,7,48000,*index,error)==library::SampleSettingsProblem::None && index->sampleSettings(captured.hash).data==captured.settings,"the Library keeps them with the sample");
-
-    const auto recall=[&](Project& target,const char* what) {
-        auto prepared=clip_edit::prepareImportAudio(*target.store,target.options(source.source()),48000,index.get());if(!prepared.edit.ok)std::printf("%s: %s\n",what,prepared.edit.error.c_str());
-        return prepared.edit.ok && clip_edit::commitMaterial(*target.store,prepared).ok;
+    const auto refused=[&](const char* insert,const char* table,const char* words) {
+        db.exec(insert);
+        const auto captured=clip_edit::captureSampleDefaults(*source.store,7,48000);
+        check(!captured.ok && captured.error.find(words)!=std::string::npos,"sample defaults name the Warp value they cannot keep");
+        db.exec(std::string("DELETE FROM ")+table);
+        check(clip_edit::captureSampleDefaults(*source.store,7,48000).ok,"without that value the same clip saves its defaults");
     };
-    Project target;
-    check(recall(target,"recall"),"an import of the same sample uses its saved default");
-    auto& to=target.store->db();
-    const auto warpRow="SELECT count(*) FROM clip_warp_settings WHERE clip_id=7 AND preserve=8 AND loop_mode IS NULL AND transient_envelope IS NULL AND tones_grain IS NULL AND texture_grain=200 AND fluctuation IS NULL AND formants=40 AND envelope IS NULL AND seed=3";
-    const auto originRow="SELECT count(*) FROM clip_beat_origins WHERE clip_id=7 AND origin_ticks="+std::to_string(q/2);
-    check(to.execAndGet(warpRow).getInt()==1,"the new clip gets the saved Warp controls, and an empty control stays empty");
-    check(to.execAndGet(originRow).getInt()==1,"the new clip gets the saved 1.1.1 position");
-    History history(*target.store);
-    check(history.undo().ok && to.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt()==0 && to.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==0 && to.execAndGet("SELECT count(*) FROM clips").getInt()==0,"one Undo takes the clip away with its Warp controls and 1.1.1 position");
-    check(history.redo().ok && to.execAndGet(warpRow).getInt()==1 && to.execAndGet(originRow).getInt()==1,"Redo brings them back without the Library");
-
-    // A default in the version 1 shape, as every saved default was before this change.
-    auto older=*captured.settings;older.warpControls.reset();older.beatOriginTicks.reset();
-    const auto oldJson=library::encodeSampleSettings(older);
-    check(oldJson.at("version")==1 && oldJson.size()==34 && !oldJson.contains("clip_warp_settings") && !oldJson.contains("beat_origin_ticks"),"the older default is in the version 1 shape");
-    const auto put=[&](const std::string& text){SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READWRITE);SQLite::Statement update(native,"UPDATE annotations SET payload=? WHERE hash=?");update.bind(1,text);update.bind(2,captured.hash);update.exec();};
-    put(Payload{{"tags",Payload::array()},{"bpm",nullptr},{"rating",nullptr},{"sample_settings",oldJson}}.dump());
-    Project legacy;
-    check(recall(legacy,"older default"),"an older saved default still loads");
-    auto& was=legacy.store->db();
-    check(was.execAndGet("SELECT count(*) FROM clip_warp_settings").getInt()==0 && was.execAndGet("SELECT count(*) FROM clip_beat_origins").getInt()==0,"an older saved default adds no Warp controls and no 1.1.1 position");
-    const auto image=[](Store& store) {
-        auto copied=clip_edit::copyClip(store,7,48000.0);if(!copied.ok)throw std::runtime_error(copied.error);
-        copied.image["children"].erase("clip_warp_settings");copied.image["children"].erase("clip_beat_origins");
-        if(copied.image.contains("audioSource"))copied.image["audioSource"].erase("folder"); // each project's own folder
-        return copied.image;
-    };
-    check(image(*legacy.store)==image(*target.store),"apart from those two rows, the older default makes the same clip");
-
-    // A default from a newer ADI is refused in a plain sentence and kept as it is.
-    auto newer=library::encodeSampleSettings(*captured.settings);newer["clip_future"]=1;
-    const auto text=Payload{{"sample_settings",newer}}.dump();put(text);
-    Project other;auto refused=clip_edit::prepareImportAudio(*other.store,other.options(source.source()),48000,index.get());
-    check(!refused.edit.ok && refused.edit.error=="its saved default holds a setting this ADI does not know." && other.store->db().execAndGet("SELECT count(*) FROM ops").getInt()==0,"a default with a field this ADI does not know is refused in a plain sentence");
-    {SQLite::Database native(media::pathUtf8(libraryPath),SQLite::OPEN_READONLY);SQLite::Statement get(native,"SELECT payload FROM annotations WHERE hash=?");get.bind(1,captured.hash);check(get.executeStep() && get.getColumn(0).getString()==text,"the newer default stays in the Library byte for byte");}
+    refused("INSERT INTO clip_warp_settings(clip_id,texture_grain) VALUES(7,200)","clip_warp_settings","Grain Size");
+    refused("INSERT INTO clip_beat_origins(clip_id,origin_ticks) VALUES(7,40000)","clip_beat_origins","1.1.1");
 }
 }
-int main(){try{ordinary();warped();warpValuesTravel();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{ordinary();warped();warpOnlyValues();loopsAndMarkers();pinnedEndAndSignedTrim();signedTrimRounding();guards();atomicRecall();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

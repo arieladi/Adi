@@ -2535,6 +2535,21 @@ Two §7 points specific to remarks:
 | `session.clearTrackArmOverrides` | s | G | — | P0 |
 | `capture.sessionPerformance` | e | G | cap | P2 |
 
+*[29 December 2026: the lead's answer of that day. While ADI has no Session View, an
+agent's changeset may hold none of the 22 Session View ops in this table, from
+`scene.create` to `capture.sessionPerformance`. The two Arm ops are performance state and
+were never an agent's. `agent::screen` and the MCP boundary refuse each with one
+sentence: "'scene.create' is a Session View op. ADI has no Session View yet, so an agent
+may not use it." A clip must not leave the Arrangement for a place nobody can see. The
+window's own commands, Undo and Redo of journal entries that already hold such ops,
+history moves, open, save, Collect All and Save and copies are unchanged
+(`agentsRefuseSessionView`, `adi_session_ops_tests`). The same screen refuses any agent op
+whose payload holds a captured row of `clip_slots`, `clip_launch` or `scenes`: a
+`track.create` with `contents` restores every row it is given, so a delete and a create of
+the same track could otherwise put a clip in a slot. The sentence is "'track.create' would
+write a Session View slot, scene or launch setting. ADI has no Session View yet, so an agent
+may not do that." (`agentsRefuseSlotsInCapturedContents`).]*
+
 `session.setTrackArm {id, armed}` saves a manual Arm switch outside Undo.
 First-instrument Exclusive Arm and Bounce in Place include
 `session.clearTrackArmOverrides {id, armed, exclusive?}` in the same transaction

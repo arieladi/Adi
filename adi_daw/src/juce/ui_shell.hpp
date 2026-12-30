@@ -1502,6 +1502,10 @@ class AdiRootComponent final : public juce::Component,
     bool midiOverdub_ = false; // Live's MIDI Arrangement Overdub, off in a new Set
     RecordStates recordStates_; // the arm and monitoring the application last handed over (MX-09)
     std::int64_t selectionArmedTrack_ = 0;
+    // The selected track and whether it was frozen at the last view change. Undo, Redo, Flatten or a
+    // restored step can unfreeze it, and Auto-arm then looks at it again (29 December).
+    std::int64_t frozenWatchTrack_ = 0;
+    bool frozenWatch_ = false;
     bool changeSelectionArming(std::int64_t track);
     RecordStates freshRecordStates() const { return readRecordStates ? readRecordStates() : recordStates_; }
     bool toggleArm(std::optional<std::int64_t> clicked, bool add);

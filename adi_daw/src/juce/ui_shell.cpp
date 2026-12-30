@@ -2770,6 +2770,19 @@ void AdiRootComponent::frame() noexcept {
         // An open Undo History lists the step every edit, undo or redo made.
         if (undoHistory.isShowing())
             undoHistory.refresh();
+        // The selected track was frozen or unfrozen, by any command: Undo, Redo, Flatten, a restored step.
+        // Unfrozen, it is like any selected track, and Auto-arm may arm it again (the lead's answer of
+        // 29 December). Frozen, it shows no arm.
+        {
+            const auto selected = session_.selection().track;
+            const auto current = view_.current();
+            const auto *track = current ? current->findTrack(selected) : nullptr;
+            const bool frozen = track != nullptr && track->frozen;
+            if (selected == frozenWatchTrack_ && frozen != frozenWatch_)
+                refreshSelectionArming();
+            frozenWatchTrack_ = selected;
+            frozenWatch_ = frozen;
+        }
         // A selected locator goes with its locator, however it left: Undo, Redo, a restored step, another window.
         if (arrangement.selectedLocator != 0) {
             const auto *snapshot = reader_->get();
@@ -5504,6 +5517,10 @@ bool AdiRootComponent::renderTrack(TrackRenderAction action, std::int64_t id) {
         break;
     case TrackRenderAction::Unfreeze:
         ok = trackRenderDocument_->unfreezeTrack(id);
+        // Unfrozen, the selected track is like any selected track: Auto-arm may arm it again (the
+        // lead's answer of 29 December), also when it was chosen while frozen.
+        if (ok)
+            refreshSelectionArming();
         break;
     case TrackRenderAction::BounceToNewTrack: {
         const auto range = renderSelection(true);
