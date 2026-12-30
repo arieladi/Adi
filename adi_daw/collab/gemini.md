@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/render-listening` at `5fc6c99ee` — LAND
+
+- **Branch:** `codex/render-listening` (`5fc6c99ee`, 3 commits `445cb4d49`..`5fc6c99ee`: J13-1, J13-2, J13-3)
+- **Diff checked:** `adi_daw/src/adi/engine/{gesture_preview.cpp,session.{hpp,cpp}}`, `adi_daw/src/adi/ui/project_document.cpp`, `adi_daw/src/juce/{device_model.hpp,mix_function_host.cpp,ui_main.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`) and vs `codex/bounce-coverage` (`e0a098670`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - **J13-1 (`session.{hpp,cpp}`, `project_document.cpp:2956`, `ui_main.cpp:1500`):** Adds `SessionSpec::overriddenAutomationLanes` + `Session::copyRenderSettingsTo` so Export, Freeze, and Bounce carry the user's live manual automation overrides into `Session::prepareLoad` (`3330`, set before `rebuild()` binds `stripAutomation_` and `deviceAutomation_`).
+  - **J13-2 (`session.cpp:4471`, `gesture_preview.cpp:525,567`):** Sets `hearingFlags.soloIsCue = cueSettings_.cueMode` unconditionally (not gated on `spec_.performanceState`) so Cue mode ignores hidden stored Solo switches in offline renders as well as live playback (`mixer.cpp:564`).
+  - **J13-3 (`device_model.hpp:506`, `mix_function_host.cpp`, `session.cpp:948`, `project_document.cpp:5459-5466`):** Marks all 7 Limiter/Clip audition switches (`Unity`, `Audition`, `Clip delta`, `Clip Band 1..4 Solo`) as `listeningOnlyParam`: `ProjectDocument::parameterGesture` applies them live without writing DB rows or Undo history, `saveState`/`loadState`/`Session::restoreState` zero/skip them, `processAudio` ignores automation on them, and `settings(..., suppressListening)` suppresses them whenever `exporting_ || offlineRender_` (`setOffline` override).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Manually tweak an automated fader or device knob during mixing (overriding that automation lane), then run Export Audio, Freeze, or Bounce without re-enabling automation:** **Does NOT silently revert the render back to the overridden automation curve.** `ui_main.cpp:1500` and `project_document.cpp:2956` call `copyRenderSettingsTo(job.session)`, and `Session::prepareLoad` (`session.cpp:3330`) restores `overridden_` before `rebuild()` compiles and suspends strip and device lanes; re-enabling one lane removes it from `overridden_` so only active overrides carry over.
+  2. **Solo a track, switch Options from Solo Switches to Cue Switches (hiding Solo), then Export the song:** **Does NOT export only the hidden soloed track and silence the rest of the mix.** `session.cpp:4471` and `gesture_preview.cpp:525,567` set `hearingFlags.soloIsCue = cueSettings_.cueMode`, so `mixer.cpp:564` suppresses stored Solo flags on Main during offline renders while preserving them when switching back to Solo mode.
+  3. **Turn on Limiter Gain Compensation / Removed Signal or Clip Removed Signal / Band Solo while auditioning a mix, then Save, Undo, reopen, or Export/Bounce/Freeze:** **Does NOT pollute Undo history, save audition switches into the `.adi` file, or ruin an offline render with delta/soloed-band audio.** `ProjectDocument::parameterGesture` (`project_document.cpp:5459-5466`) bypasses ops/Undo for `listeningOnlyParam`, `LimiterDevice::saveState`/`loadState` (`mix_function_host.cpp:434,464`) and `Session::restoreState` (`session.cpp:948`) force all 7 switches to `0`, and `LimiterDevice` forces `suppressListening` in `prepare`, `pumpMainThread`, and `processAudio` whenever `exporting_ || offlineRender_`.
+
+---
+
 ## 2026-12-30 — Review: `codex/mixed-take-capture` at `566393956` — LAND
 
 - **Branch:** `codex/mixed-take-capture` (`566393956`, 2 commits `48bf72cd7`..`566393956`: SC-679 + SC-58)
