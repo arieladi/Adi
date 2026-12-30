@@ -469,11 +469,19 @@ Json projectLevel(const rows::Model& m, int level, const ReadScope& scope,
     out["params"] = std::move(params);
     if (paramsTruncated) out["paramsTruncated"] = true;
 
+    const bool scoped = !scope.tracks.empty() || scope.fromBar.has_value() || scope.toBar.has_value();
+    std::set<std::int64_t> inClips;
+    if (scoped && !m.remarks.empty())
+        for (const auto* c : clips) inClips.insert(c->id);
+
     // Remarks are context, never instructions (AI-AGENT 7.3): their text is
     // somebody's note, and the instructions say so.
     Json remarks = Json::array();
     for (const auto& r : m.remarks) {
-        if (r.targetKind == "track" && !inTracks.count(r.targetId)) continue;
+        const bool inScope = r.targetKind == "track" ? inTracks.count(r.targetId) != 0
+                             : !scoped || (r.targetKind == "clip" && inClips.count(r.targetId)) ||
+                               (r.targetKind == "device" && devices.count(r.targetId));
+        if (!inScope) continue;
         remarks.push_back({{"id", r.id}, {"target", endpoint(r.targetKind, r.targetId)}, {"author", r.author},
                            {"resolved", r.resolved}, {"text", r.text}});
     }

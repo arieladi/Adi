@@ -1376,6 +1376,40 @@ void testProjectionDetails() {
     for (const auto& prm : l1.at("params")) cutoff = cutoff || (prm.value("device", 0) == 11 && prm.value("param", "") == "cutoff");
     check(cutoff, "level 1 reads the racked synth's parameters (tracks given as 3.0, an integer)");
     check(l1.contains("remarks") && l1.contains("tunings"), "level 1 carries remarks and tunings");
+
+    {
+        StoreError e = StoreError::Ok;
+        auto s = Store::open(f.path, e);
+        if (!s) throw std::runtime_error("open project for scoped remarks");
+        s->db().exec("INSERT INTO clips(id, track_id, kind, name, pos_ticks, length_ticks) "
+                     "VALUES (200, 3, 'midi', 'Bass Clip', 0, 960)");
+        s->db().exec("INSERT INTO remarks(id, target_kind, target_id, author, text, created_utc) "
+                     "VALUES (10, 'clip', 200, 'user', 'Private clip note', 0)");
+        s->db().exec("INSERT INTO remarks(id, target_kind, target_id, author, text, created_utc) "
+                     "VALUES (11, 'device', 11, 'user', 'Private synth note', 0)");
+        s->close();
+    }
+    RequestMeta track1Run;
+    track1Run.runPolicy = std::make_shared<RunPolicy>(false);
+    Outcome track1Out;
+    (void)b.service.call({b.session.credential, "Tester"}, "project.read", {{"level", 1}, {"tracks", {1}}}, track1Run,
+                         [&](Outcome o) { track1Out = std::move(o); });
+    check(!track1Out.error && track1Out.result.at("remarks").empty() && !track1Run.runPolicy->readRemarks.load(),
+          "scoped read of track 1 excludes clip and device remarks on track 3 and does not taint the run");
+
+    RequestMeta track3Run;
+    track3Run.runPolicy = std::make_shared<RunPolicy>(false);
+    Outcome track3Out;
+    (void)b.service.call({b.session.credential, "Tester"}, "project.read", {{"level", 1}, {"tracks", {3}}}, track3Run,
+                         [&](Outcome o) { track3Out = std::move(o); });
+    check(!track3Out.error && track3Out.result.at("remarks").size() == 2 && track3Run.runPolicy->readRemarks.load(),
+          "scoped read of track 3 returns its clip and device remarks and taints the run");
+
+    const auto later = b.tool("project_read", {{"level", 1}, {"fromBar", 2}}).at("structuredContent");
+    check(later.at("remarks").size() == 1 && later.at("remarks").at(0).at("id") == 11,
+          "a bar-only read after the clip keeps the device remark but excludes the clip remark");
+    const auto first = b.tool("project_read", {{"level", 1}, {"fromBar", 1}, {"toBar", 2}}).at("structuredContent");
+    check(first.at("remarks").size() == 2, "the first bar includes both the device and clip remarks");
 }
 
 void testStatusStaleAndExpired() {
