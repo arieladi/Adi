@@ -41,6 +41,7 @@
 #include "adi/edit_time.hpp"
 #include "adi/device_param_ref.hpp"
 #include "adi/gesture_presentation.hpp"
+#include "adi/ui/automation_mode.hpp"
 #include "adi/library/index.hpp"
 #include "adi/sample_defaults.hpp"
 #include "juce/builtin_samples.hpp"
@@ -1217,6 +1218,47 @@ std::int64_t matchingLane(Store &store,const automation::LaneSpec &lane) {
 }
 bool sameLane(const automation::LaneSpec &a,const automation::LaneSpec &b) {
     return a.ownerKind==b.ownerKind && a.ownerId==b.ownerId && a.paramRef==b.paramRef;
+}
+std::pair<std::string_view,std::string_view> automationEndpoint(gesture::ScalarKind kind) noexcept {
+    switch(kind) {
+        case gesture::ScalarKind::TrackVolume: return {"track","volume"};
+        case gesture::ScalarKind::TrackPan: return {"track","pan"};
+        case gesture::ScalarKind::TrackPanLeft: return {"track","panLeft"};
+        case gesture::ScalarKind::TrackPanRight: return {"track","panRight"};
+        case gesture::ScalarKind::RoutingGain: return {"routing","gain_db"};
+        default: return {{},{}};
+    }
+}
+std::int64_t currentDocumentTick(const engine::Snapshot &snapshot,const engine::Session &session,
+                                 const TransportMailbox &mailbox) noexcept {
+    if(!snapshot.tempo)return 0;
+    engine::Session::DriverClock clock;
+    const auto sample=session.readDriverClock(clock)?clock.sample:mailbox.position();
+    const auto mailboxRate=mailbox.sampleRate();
+    const double rate=mailboxRate>0?mailboxRate:snapshot.sampleRate;
+    return rate>0?snapshot.tempo->secondsToTicks(static_cast<double>(std::max<std::int64_t>(0,sample))/rate):0;
+}
+void populateAutomatedOrigins(gesture::RelativeScalarSelection &selection,const engine::Snapshot *snapshot,
+                              const engine::Session &session,const TransportMailbox &mailbox) {
+    if(!snapshot || !selection.startCoordinates.empty())return;
+    const auto [ownerKind,paramRef]=automationEndpoint(selection.kind);
+    if(ownerKind.empty())return;
+    const auto tick=currentDocumentTick(*snapshot,session,mailbox);
+    const auto captureOrPark=[&](std::int64_t id) {
+        if(const auto played=followedLane(*snapshot,ownerKind,id,paramRef,tick);played.value) {
+            // A silent peer must keep following its own envelope. Exclude it
+            // from the live preview as well as the final write.
+            if(id!=selection.driver && selection.domain.silence && *played.value<=selection.domain.minimum)
+                return true;
+            selection.startCoordinates.emplace_back(id,*played.value);
+        }
+        return false;
+    };
+    if(std::find(selection.selected.begin(),selection.selected.end(),selection.driver)!=selection.selected.end()) {
+        std::erase_if(selection.selected,captureOrPark);
+    } else {
+        captureOrPark(selection.driver);
+    }
 }
 } // namespace
 
@@ -6057,7 +6099,9 @@ bool ProjectDocument::beginMixerDrag(const gesture::RelativeScalarSelection &sel
     gesture::Spec spec;
     spec.strategy = gesture::Strategy::LiveValues;
     spec.label = label;
-    auto begun = coordinator_->begin(spec, gesture::relativeScalarProducer(selection));
+    auto resolvedSelection = selection;
+    populateAutomatedOrigins(resolvedSelection, view_.current().get(), session_, mailbox_);
+    auto begun = coordinator_->begin(spec, gesture::relativeScalarProducer(resolvedSelection));
     if (!begun.status.ok() || !begun.session) {
         error_ = begun.status.message.empty() ? "The drag could not begin." : begun.status.message;
         return false;

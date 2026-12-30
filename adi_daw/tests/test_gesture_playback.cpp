@@ -590,6 +590,17 @@ void relativeScalarOrigins() {
            "other gain entering floor maps to silence");
     values(*down, *downOrigin, -64, {{1, -69}, {2, -64}},
            "floored preview does not park an originally audible member");
+    f.store->db().exec("UPDATE mixer_strip SET volume_db=0,pan=0 WHERE track_id IN (1,2)");
+    auto [autoVol, autoVolOrigin] =
+        capture({g::ScalarKind::TrackVolume, 1, {1, 2}, {-70, 6, -150}, {{1, -18.0}}});
+    values(*autoVol, *autoVolOrigin, -17, {{1, -17}, {2, 1}},
+           "automated driver offsets co-selected track by the drag delta, not the automation offset");
+    values(*autoVol, *autoVolOrigin, -18, {{1, -18}},
+           "returning to an automated driver start holds its sounding value without moving co-selected tracks");
+    auto [autoPan, autoPanOrigin] =
+        capture({g::ScalarKind::TrackPan, 1, {1, 2}, {-1, 1, {}}, {{1, -0.5}}});
+    values(*autoPan, *autoPanOrigin, -0.4, {{1, -0.4}, {2, 0.1}},
+           "automated pan driver shifts co-selected pan by the drag delta");
 
     f.store->db().exec(
         "UPDATE mixer_strip SET pan=CASE track_id WHEN 1 THEN 0.2 WHEN 2 THEN -0.3 ELSE 0 END;"

@@ -9733,6 +9733,45 @@ void mixerDragHeard(const std::filesystem::path &dir) {
               std::abs(doc->store().db().execAndGet("SELECT pan FROM mixer_strip WHERE track_id = 8").getDouble() - .5) < 1e-9 &&
               doc->ops().nextUndo()->label == "Change Track Panning",
           "a pan drag lands as one step too");
+    // Multi-track drag led by an automated track moves co-selected tracks by the drag delta, not the automation offset.
+    {
+        automation::LaneSpec autoVol;
+        autoVol.id = 801;
+        autoVol.ownerId = 8;
+        autoVol.paramRef = "volume";
+        autoVol.paramName = "Volume";
+        autoVol.valueDomain = "real";
+        std::vector<OpRequest> autoOps;
+        autoOps.push_back(automation::createLane(autoVol));
+        autoOps.push_back(automation::writePoints(
+            801, 801, nullptr,
+            Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", -18.0}, {"curve", 0}, {"tension", 0.0}}})));
+        autoVol.id = 802;
+        autoVol.ownerId = 5;
+        autoOps.push_back(automation::createLane(autoVol));
+        autoOps.push_back(automation::writePoints(
+            802, 802, nullptr,
+            Payload::array({Payload{{"id", 1}, {"time", 0}, {"value", -150.0}, {"curve", 0}, {"tension", 0.0}}})));
+        check(doc->ops().submit(std::move(autoOps)).ok && doc->synchronise(),
+              "seed an automated -18 dB volume on track 8 and automated silence on track 5");
+        const gesture::RelativeScalarSelection group{
+            gesture::ScalarKind::TrackVolume, 8, {8, 4, 5}, {-70, 6, -150}};
+        check(doc->beginMixerDrag(group, -17.0, "Change Track Volume"),
+              "start a group drag on the automated fader");
+        const auto preview = doc->view().current();
+        const auto *parked = preview->findAutomationLane(802);
+        check(parked && !parked->overridden && preview->findTrack(5) && preview->findTrack(5)->volumeDb == 0.0,
+              "SC-824: a silent automated peer keeps following its lane during the drag");
+        check(doc->endMixerDrag(),
+              "drag automated track 8 up 1 dB together with unautomated track 4");
+        check(!doc->session().overriddenLanes().contains(802) &&
+                  doc->store().db().execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id = 5").getDouble() == 0.0,
+              "SC-824: an automated peer at silence keeps its saved gain and automation on release");
+        const double track8 = doc->store().db().execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id = 8").getDouble();
+        const double track4 = doc->store().db().execAndGet("SELECT volume_db FROM mixer_strip WHERE track_id = 4").getDouble();
+        check(std::abs(track8 + 17.0) < 1e-6 && std::abs(track4 - 1.0) < 1e-6,
+              "multi-track drag led by an automated track raises the co-selected track by +1 dB instead of slamming it to -17 dB");
+    }
     doc->release();
 }
 struct ProcessMemory {
