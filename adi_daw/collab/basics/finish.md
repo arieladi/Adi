@@ -3501,3 +3501,7 @@ CLAIMED SC-766, inspector, 2026-12-30 · Apply Keep Latency to the selected reco
 ## Reversed Warp Markers · Codex Pro inspector · 2026-12-30
 
 CLAIMED SC-764, inspector, 2026-12-30 · While SC-766 waits for a build, prepare the Sample Editor check for reversed marker positions, hit testing, motion, insertion and transient ticks on an asymmetric warp map. Shared Sample Editor part of SC-731 only, not Extract Groove or engine changes. Plan 35 source and 70 test lines.
+
+## CPU meter · Codex Pro inspector · 2026-12-30
+
+CLAIMED SC-768, inspector, 2026-12-30 · Prepare the Control Bar test during the build pause. Live 12 §37.1.1 p. 954 shows separate Average and Current switches and a single percentage readout. Check both loads together, each separately, Off and loss of the device. Plan 60 source and 55 test lines.
