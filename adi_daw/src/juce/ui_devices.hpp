@@ -130,6 +130,8 @@ class SampleTile final : public juce::Component,
         bool operator==(const CardPlayback &) const = default;
     };
     SampleTile(DeviceChainStrip &, std::int64_t device, std::vector<DeclaredSlot>);
+    bool keyPressed(const juce::KeyPress &) override;
+    bool cancelTrimDrag();
     void paint(juce::Graphics &) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent &) override;

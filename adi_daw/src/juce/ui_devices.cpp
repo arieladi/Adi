@@ -530,15 +530,17 @@ void SampleTile::refresh() {
     }
 }
 void SampleTile::setCardPresentation(bool compact, std::optional<CardPlayback> playback) {
+    if (!playback && trimDrag_) {
+        const SafePointer<SampleTile> alive(this);
+        cancelTrimDrag();
+        if (!alive) return;
+    }
     compact = compact && !playback;
     const bool layoutChanged = cardCompact_ != compact;
     if (!layoutChanged && cardPlayback_ == playback) return;
     cardCompact_ = compact;
     cardPlayback_ = playback;
-    if (!cardPlayback_) {
-        trimDrag_.reset();
-        cardTrimGesture = {};
-    }
+    if (!cardPlayback_) cardTrimGesture = {};
     if (layoutChanged) resized();
     repaint();
 }
@@ -582,6 +584,17 @@ juce::Rectangle<int> SampleTile::waveformBounds() const noexcept {
                                .withTrimmedTop(3).withTrimmedBottom(getHeight() >= 38 ? 14 : 3);
     }
     return getLocalBounds().reduced(6, 0).withTrimmedTop(35).withTrimmedBottom(20);
+}
+bool SampleTile::cancelTrimDrag() {
+    if (!trimDrag_) return false;
+    const auto drag = std::move(*trimDrag_);
+    trimDrag_.reset();
+    const auto edit = cardTrimGesture;
+    if (drag.began && edit) edit(drag.parameter, engine::ParamEventKind::Cancel, drag.initial);
+    return true;
+}
+bool SampleTile::keyPressed(const juce::KeyPress &key) {
+    return key == juce::KeyPress::escapeKey && cancelTrimDrag();
 }
 void SampleTile::mouseDown(const juce::MouseEvent &event) {
     if (!event.mods.isLeftButtonDown()) return;
@@ -1924,6 +1937,8 @@ void DevicePanelView::cancelHeldControls() {
         controls[i]->cancelSliderGesture();
         if (!safe || epoch != controlsEpoch_) return;
     }
+    if (sample) sample->cancelTrimDrag();
+    if (!safe || epoch != controlsEpoch_) return;
     if (keyGain_) keyGain_->cancelValueDrag();
     if (colorCab_)
         for (auto &slider : colorCab_->design) slider.cancelValueDrag();

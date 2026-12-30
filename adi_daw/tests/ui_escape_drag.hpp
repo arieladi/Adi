@@ -2,6 +2,7 @@
 #pragma once
 #include "../src/juce/ui_controls.hpp"
 #include "adi/history.hpp"
+#include "adi/digest.hpp"
 #include "adi/store.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
 #include "adi/ui/project_document.hpp"
@@ -30,6 +31,7 @@ inline void escapeSliders(Store &store, ui::ProjectDocument *doc, void (*verify)
         expect(control && row.keys && control->isEnabled(), "editable control");
         if (!control || !row.keys || !control->isEnabled()) continue;
         const auto head = History(store).head();
+        const auto song = digestProject(store).text;
         const auto count = [&] { return store.db().execAndGet("SELECT count(*) FROM ops").getInt64(); };
         const auto ops = count();
         const auto overrides = doc ? doc->session().overriddenLanes() : std::set<std::int64_t>{};
@@ -52,7 +54,7 @@ inline void escapeSliders(Store &store, ui::ProjectDocument *doc, void (*verify)
         const auto restored = [&] {
             return !control->isValueDragging() && !control->isPointerDrag() &&
                    std::abs(control->getValue() - original) < 1.e-8 &&
-                   History(store).head() == head && count() == ops &&
+                   History(store).head() == head && count() == ops && digestProject(store).text == song &&
                    (!doc || (!doc->mixerDragging() && doc->session().overriddenLanes() == overrides &&
                              doc->session().writingAutomationLanes() == writes));
         };

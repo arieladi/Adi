@@ -806,7 +806,7 @@ void StackTab::effects(const stack::Effects &fx, bool takeFocus) {
     }
     if (fx.takeFocus && takeFocus && isShowing()) grabKeyboardFocus();
     if (!alive) return;
-    if (fx.escape == stack::EscapeStep::Capture) cancelInteractions(engine::ParamEventKind::Cancel);
+    if (fx.escape == stack::EscapeStep::Capture) cancelInteractions();
     if (!alive) return;
     if (fx.escape == stack::EscapeStep::CloseMixView) root.setMixView(false, root.state().mixViewDetached);
     if (!alive) return;
@@ -1442,7 +1442,7 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
     if (state_->ending) return false;
     if (kind == engine::ParamEventKind::Begin) {
         // A reset/new control gesture during a held drag is a new gesture, not a new
-        // owner installed over an unclosed old one. End the exact original target first.
+        // owner installed over an unclosed old one. Cancel the exact original target first.
         if (state_->editData) endInteraction();
         if (!alive || state_->editData) return false;
         if (!beginInteraction(target, stack::CaptureKind::Drag)) return false;
@@ -1463,8 +1463,16 @@ bool StackTab::editParameter(const stack::ItemRef &target, const std::string &pa
         return false;
     }
     const auto interaction = state_->interaction;
-    const bool accepted = root.devices.editExpected(*state_->editData, parameter, kind, value);
-    if (!alive || state_->interaction != interaction) return accepted;
+    const auto publication = state_->editPublication;
+    (void)publication; // Keep the target alive if Begin synchronously removes this row.
+    const auto *expected = state_->editData;
+    const juce::Component::SafePointer<AdiRootComponent> rootAlive(&root);
+    const bool accepted = root.devices.editExpected(*expected, parameter, kind, value);
+    if (!alive || state_->interaction != interaction) {
+        if (accepted && kind == engine::ParamEventKind::Begin && rootAlive)
+            rootAlive->devices.editExpected(*expected, parameter, engine::ParamEventKind::Cancel, value);
+        return false;
+    }
     if (accepted) state_->lastValue = value;
     if (kind == engine::ParamEventKind::Begin) state_->began = accepted;
     if (!accepted) endInteraction();
