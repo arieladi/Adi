@@ -57868,6 +57868,8 @@ struct ListedAudioType final : juce::AudioIODeviceType {
                                                      : "") {}
         int ins, outs;
         bool inclusiveInputs, oversizedFirstGrant;
+        bool *badFirstOpen = nullptr;
+        bool handsFree = false;
         bool firstOpen = true;
         double currentRate;
         int currentBuffer = 256;
@@ -57887,8 +57889,11 @@ struct ListedAudioType final : juce::AudioIODeviceType {
         }
         juce::StringArray getOutputChannelNames() override { return names(outs); }
         juce::StringArray getInputChannelNames() override { return names(inclusiveInputs ? 2 : ins); }
-        juce::Array<double> getAvailableSampleRates() override { return {32000., 44100., 48000.}; }
+        juce::Array<double> getAvailableSampleRates() override {
+            return handsFree ? juce::Array<double>{16000.} : juce::Array<double>{32000., 44100., 48000.};
+        }
         juce::Array<int> getAvailableBufferSizes() override {
+            if (badFirstOpen) return {128, 384, 512, 8192};
             return oversizedFirstGrant ? juce::Array<int>{128, 384, 1024, 8192} : juce::Array<int>{256, 512};
         }
         int getDefaultBufferSize() override { return oversizedFirstGrant ? 8192 : 256; }
@@ -57897,6 +57902,13 @@ struct ListedAudioType final : juce::AudioIODeviceType {
             activeOuts = within(out, outs);
             currentRate = rate;
             currentBuffer = oversizedFirstGrant && firstOpen ? 8192 : buffer;
+            if (handsFree) {
+                currentRate = 16000.;
+                currentBuffer = 256;
+            } else if (badFirstOpen && std::exchange(*badFirstOpen, false)) {
+                currentRate = 32000.;
+                currentBuffer = 8192;
+            }
             firstOpen = false;
             return {};
         }
@@ -57922,6 +57934,7 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::String unavailableOutput;
     double nativeRate = 48000.;
     bool reportsInactiveInputs = false, requireSafeBufferRetry = false, combinedDevice = false;
+    bool badFirstOpen = false, dropRateOnInput = false;
     int inputAttempts = 0;
     int defaultIn;
     bool refused, held; // held: every output is in use by another program (SC-375, the walk's A35)
@@ -57939,8 +57952,12 @@ struct ListedAudioType final : juce::AudioIODeviceType {
     juce::AudioIODevice *createDevice(const juce::String &out, const juce::String &in) override {
         if (in.isNotEmpty())
             ++inputAttempts;
-        return new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
-                          nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
+        auto *result = new Device(out, in, refused, held || (unavailableOutput.isNotEmpty() && out == unavailableOutput),
+                                  nativeRate, getTypeName(), reportsInactiveInputs, requireSafeBufferRetry);
+        if (badFirstOpen)
+            result->badFirstOpen = &badFirstOpen;
+        result->handsFree = dropRateOnInput && in.isNotEmpty();
+        return result;
     }
 };
 void combinedAudioInputName(const std::filesystem::path &dir) {
@@ -58303,6 +58320,32 @@ void firstRunAudioInput(const std::filesystem::path &dir) {
         check(openRecordingInput(manager, configured).isEmpty() && manager.getAudioDeviceSetup().inputDeviceName == "Microphone",
               "recording after permission uses the saved microphone rather than the system default");
     }
+}
+void savedRateNegotiationAndInputFormatGuard(const std::filesystem::path &dir) {
+    settings::AppSettings prefs(appdata::App::Daw, dir / "saved-rate-headset.json");
+    std::string why;
+    check(prefs.set("audio.sampleRate", 48000, {}, why) && prefs.set("audio.bufferSize", 512, {}, why),
+          "SC-381: save sampleRate and bufferSize as on second launch");
+    juce::AudioDeviceManager manager;
+    auto type = std::make_unique<ListedAudioType>(juce::StringArray{"Headset Mic"}, 0);
+    type->outs = juce::StringArray{"Headset Stereo"};
+    auto *const driver = type.get();
+    driver->badFirstOpen = true;
+    manager.addAudioDeviceType(std::move(type));
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 44100. &&
+              manager.getAudioDeviceSetup().bufferSize == 512,
+          "SC-381: openAudioDevice still negotiates a playable rate and buffer after audio.sampleRate is saved");
+    driver->badFirstOpen = false;
+    driver->dropRateOnInput = true;
+    check(openAudioDevice(manager, audioStartupSetup(prefs), prefs, false).isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 48000.,
+          "SC-381: open headset output-only at 48 kHz before pressing Record");
+    const auto recErr = openRecordingInput(manager, prefs);
+    check(recErr.contains("16000 Hz") && recErr.contains("Settings > Audio") &&
+              manager.getAudioDeviceSetup().inputDeviceName.isEmpty() &&
+              manager.getAudioDeviceSetup().sampleRate == 48000.,
+          "SC-381: openRecordingInput refuses a 16 kHz hands-free drop and rolls back to 48 kHz output");
 }
 // SC-375 and the walk's A35: when the output cannot be opened at launch (unplugged, or held by another
 // program), the box names the device and the cause, and a free input is not dropped with it; a device
@@ -64047,6 +64090,7 @@ int main(int argc, char **argv) {
     trace("releaseBackgroundAudio", [&] { releaseBackgroundAudio(temp.path()); });
     trace("linuxBackendChooser", [&] { linuxBackendChooser(temp.path()); });
     trace("firstRunAudioInput", [&] { firstRunAudioInput(temp.path()); });
+    trace("savedRateNegotiationAndInputFormatGuard", [&] { savedRateNegotiationAndInputFormatGuard(temp.path()); });
     trace("playbackProblemNotices", [&] { playbackProblemNotices(commands, temp.path()); });
     trace("arrangementRulerAndGrid", [&] { arrangementRulerAndGrid(commands, temp.path()); });
     trace("keyboardTimelineZoom", [&] { keyboardTimelineZoom(commands, temp.path()); });
