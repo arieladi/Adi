@@ -9035,6 +9035,90 @@ void arrangementMidiLateReleaseAcrossWrap(const std::filesystem::path &path) {
     check(keeps(72, ticks(10), ticks(25), 32, 2.f),
           "SC-563: the second pass keeps its own note, release and bend");
 }
+void dropoutDuringMidiAndAudioRecordingContinues(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "midi-audio-dropout.adi", true, {}, error);
+    check(doc != nullptr, "SC-736: open a project for dropout during MIDI + Audio recording");
+    if (!doc)
+        return;
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    const bool armed = edit("track.setArm", {{"id", 2}, {"armed", true}}) &&
+                       edit("track.setArm", {{"id", 4}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", 2}, {"mode", 0}}) &&
+                       edit("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) &&
+                       edit("track.setRecordQuantize", {{"id", 2}, {"on", false}}) && doc->synchronise();
+    check(armed, "SC-736: arm MIDI and Audio tracks");
+    if (!armed)
+        return;
+    constexpr int frames = 64;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(0, 1, false);
+    check(started, "SC-736: start mixed recording");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> in{}, outL{}, outR{};
+    in.fill(0.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    std::int64_t stream = 0;
+    const auto block = [&] {
+        io.streamTimeSamples = stream;
+        doc->process(io);
+        stream += frames;
+        doc->tick(stream);
+    };
+    block();
+    check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 0, 60, 1, 0, 1.0}, 80) &&
+              doc->session().enqueueMidiInput(120, {0, engine::EventType::NoteOff, 0, 60, 1, 0, 0.0}, 120),
+          "SC-736: enqueue MIDI note before dropout");
+    block();
+    block();
+    block(); // stream == 256
+    // Driver dropout covering [256, 320).
+    doc->processDropout(stream, frames);
+    stream += frames; // stream == 320
+    doc->tick(stream);
+    check(doc->session().enqueueMidiInput(350, {0, engine::EventType::NoteOn, 0, 64, 2, 0, 1.0}, 350) &&
+              doc->session().enqueueMidiInput(400, {0, engine::EventType::NoteOff, 0, 64, 2, 0, 0.0}, 400),
+          "SC-736: enqueue MIDI note after dropout");
+    block();
+    check(doc->recording(), "SC-736: recording stays active across an audio driver dropout");
+    block();
+    block();
+    block(); // stream == 576
+    doc->stopRecording();
+    block();
+    doc->release();
+    check(doc->settleRecording(), "SC-736: settle mixed take after dropout");
+    const auto landed = doc->takeLanded();
+    check(landed && landed->ok && landed->clips.size() == 2,
+          "SC-736: both Audio and MIDI clips land cleanly across the dropout");
+    if (landed && landed->ok && landed->clips.size() == 2) {
+        const auto midiClip = doc->store().db().execAndGet("SELECT id FROM clips WHERE track_id=2").getInt64();
+        const auto detail = engine::readClipDetails(doc->store(), midiClip, true, true);
+        check(detail.clip && detail.clip->notes.size() == 2 &&
+                  detail.clip->notes[0].key == 60 && detail.clip->notes[1].key == 64,
+              "SC-736: MIDI clip retains both the pre-dropout and post-dropout notes");
+        const auto audioFrames = doc->store().db().execAndGet(
+            "SELECT a.src_len_frames FROM clips c JOIN audio_clips a ON a.clip_id=c.id WHERE c.track_id=4").getInt64();
+        check(audioFrames == 576,
+              "SC-736: simultaneous audio clip continues past the dropout instead of aborting at sample 256");
+    }
+}
+
 void arrangementMidiAutoTiming(const std::filesystem::path &path, bool overdub) {
     std::string error;
     constexpr int upstream = 16;
@@ -14344,6 +14428,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
+    dropoutDuringMidiAndAudioRecordingContinues(dir);
     mixedPunchOutKeepsCompensatedAudioTail(dir);
     pendingLoopStart(dir, true);
     pendingLoopStart(dir, false);

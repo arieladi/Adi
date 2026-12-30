@@ -5508,6 +5508,13 @@ void Session::RenderBlock::processDropout(std::int64_t streamStart, std::int32_t
             AudioIo missing;
             missing.frames = count;
             missing.streamTimeSamples = streamStart;
+            // Pass the missing interval through the same span and punch tracking as
+            // a rendered slice. Queued MIDI input stays available to the next render.
+            if (timing && timing->spec.performanceState && !timing->spec.exporting) {
+                auto& midi = *session_.midiInputCapture_;
+                midi.beginSlice(missing, transport, session_.midiInput_->epoch(), punch, window);
+                midi.endSlice();
+            }
             session_.recording_->captureDropout(missing, transport, punch, window,
                                                 timing ? &timing->tempo : nullptr, graph_.generation());
         }
