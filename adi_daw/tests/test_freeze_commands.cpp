@@ -695,6 +695,106 @@ void refusals() {
           "changed history head refuses old document capture");
 }
 
+void frozenPreFxSidechain() {
+    Project p;
+    auto &db = p.store->db();
+    db.exec("UPDATE clips SET muted=1 WHERE track_id=2;"
+            "INSERT INTO plugin_refs(id,format,uid,name,version,subtype) "
+            "VALUES(4,'vst3','test.key','Key Target','stored-version','effect');"
+            "INSERT INTO device_chains(id,track_id) VALUES(2,2);"
+            "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(4,2,0,4,'Key Target');");
+    const auto route = OpJournal(*p.store).commit(op("routing.connect",
+        {{"id", 31}, {"srcKind", "track"}, {"src", 1}, {"dstKind", "device"}, {"dst", 4},
+         {"kind", "sidechain"}, {"keyTap", "pre_fx"}}));
+    check(route.ok, "connect a Pre FX sidechain from Track 1 to Track 2's device");
+    if (!route.ok)
+        return;
+
+    struct Observation {
+        std::array<std::array<float, 64>, 2> key{};
+        int frames = 0;
+    } observation;
+    struct KeyProbe final : device::DeviceInstance {
+        device::DeviceIdentity id_{"vst3", "test.key", "Key Target", "ADI", "runtime-4"};
+        Observation &observed;
+        explicit KeyProbe(Observation &state) : observed(state) {}
+        const device::DeviceIdentity &identity() const noexcept override { return id_; }
+        bool loaded() const noexcept override { return true; }
+        std::int32_t sidechainInputChannels() const noexcept override { return 2; }
+        void process(const engine::NodeIo &io) noexcept override {
+            if (io.sidechain && io.channels == 2 && io.frames > 0 && io.blockOffset >= 0 &&
+                io.frames <= 64 && io.blockOffset <= 64 - io.frames && io.sidechain[0] && io.sidechain[1]) {
+                for (std::size_t channel = 0; channel < observed.key.size(); ++channel)
+                    std::copy_n(io.sidechain[channel] + io.blockOffset, io.frames,
+                                observed.key[channel].data() + io.blockOffset);
+                observed.frames += io.frames;
+            }
+            for (int c = 0; c < io.channels; ++c)
+                if (io.in && io.in[c] && io.out && io.out[c])
+                    std::copy_n(io.in[c] + io.blockOffset, io.frames, io.out[c] + io.blockOffset);
+        }
+    };
+
+    Counts counts;
+    auto loader = [&](const engine::DeviceRequest &request, std::string &error) -> std::unique_ptr<device::DeviceInstance> {
+        if (request.device && request.device->id == 4) {
+            return std::make_unique<KeyProbe>(observation);
+        }
+        return p.loader(counts)(request, error);
+    };
+
+    auto spec = p.spec();
+    spec.tracks = {1};
+    spec.endSample = 3000;
+    auto captured = render::captureFreezeAudio(*p.store, spec, loader);
+    auto prepared = freeze::prepareFreeze(*p.store, std::move(captured), 0, 100);
+    check(prepared.ready(), prepared.ready() ? "prepare Track 1 freeze with outgoing Pre FX sidechain"
+                                             : prepared.error().c_str());
+    if (!prepared.ready())
+        return;
+    const auto frozen = freeze::commitFreeze(*p.store, prepared, 0);
+    check(frozen.ok, frozen.ok ? "commit Track 1 freeze with outgoing Pre FX sidechain" : frozen.error.c_str());
+    if (!frozen.ok)
+        return;
+
+    engine::Session session;
+    session.graph().setFadeFrames(0);
+    const bool loaded = session.load(*p.store, loader, spec.session);
+    check(loaded, "load frozen track feeding Pre FX sidechain");
+    if (!loaded)
+        return;
+    std::string routingError;
+    check(session.problems().empty() && session.exportBlockingProblems().empty(),
+          "frozen Pre FX sidechain leaves zero graph or export-blocking problems");
+    const bool valid = session.validateRouting(rows::readModel(*p.store), routingError);
+    check(valid,
+          routingError.empty() ? "validateRouting accepts frozen Pre FX sidechain" : routingError.c_str());
+
+    session.transport().locate(0);
+    session.transport().play();
+    check(session.clips() && session.clips()->prime(), "prime frozen Pre FX sidechain playback");
+    observation = {};
+    std::array<float, 64> left{}, right{};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = 64;
+    const auto beforeIo = audio::callbackFileIo.load();
+    const auto beforeAlloc = callbackAllocations.load();
+    {
+        audio::CallbackScope mark;
+        session.process(io);
+    }
+    check(audio::callbackFileIo.load() == beforeIo && callbackAllocations.load() == beforeAlloc,
+          "frozen Pre FX sidechain playback has no callback file I/O or allocations");
+    bool exact = observation.frames == 64;
+    for (unsigned c = 0; c < 2; ++c)
+        for (unsigned f = 0; f < 64; ++f)
+            exact = exact && std::abs(observation.key[c][f] - signal(f, c)) < 1e-5f;
+    check(exact, "target receives the complete dry stereo Pre FX block from the frozen track");
+}
+
 void mutedMidiDoesNotForward() {
     Project p;
     auto& db=p.store->db();
@@ -735,6 +835,7 @@ int main() {
         integrity();
         schemaInvalidation();
         clipVolumeFreezeStaleness();
+        frozenPreFxSidechain();
     } catch (const std::exception &e) {
         check(false, e.what());
     }

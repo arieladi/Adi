@@ -1485,7 +1485,6 @@ void Session::attach(std::shared_ptr<const TimingView> timing) {
     rs.devicesFor = [this, timing](std::int64_t trackId) { return graphTrackChain(trackId, *timing, *deviceLayout_); };
     rs.rackFor = [this](const Node& stage) { return rackPlacement(stage, *deviceLayout_); };
     rs.keyTapFor = [this](std::int64_t track,Tap tap)->std::optional<Node*> {
-        if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
         return tapFor(track,tap);
     };
     rs.keyDeviceFor = [this](std::int64_t device)->Node* {
@@ -1543,7 +1542,6 @@ bool Session::validateRouting(const rows::Model& candidate,std::string& error) {
     options.devicesFor=[this,&layout](std::int64_t track){return trackChain(track,layout);};
     options.rackFor=[this,&layout](const Node& node){return rackPlacement(node,layout);};
     options.keyTapFor=[this,&layout](std::int64_t track,Tap tap)->std::optional<Node*> {
-        if(tap==Tap::PreFx && frozenSources_.contains(track))return std::nullopt;
         return tapFor(track,tap,layout);
     };
     options.keyDeviceFor=[this](std::int64_t device)->Node* {
