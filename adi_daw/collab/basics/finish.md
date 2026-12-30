@@ -3114,3 +3114,13 @@ Merged through #1020. Warnings as errors. On that exact commit all six validator
 SC-76 already on main, test_ui_window_state checks the fresh-window default. SC-80 already on main, trackClipboard. SC-84 already on main, the Browser plug-in drop tests in test_ui_shell.
 SC-90 already on main for the title and background, arrangementClipColour.
 CLAIMED SC-90, inspector, 2026-12-30 · In ordinary Arrangement lanes, dim waveforms, notes and loop turns consistently when the track is deactivated. Compare the same material deactivated by clip, then check Undo. Live 12 §§6 and 8.1.1.1. Plan 14 source and 30 test lines.
+
+## Sample Offset after resizing Clip View · checker · 30 December 2026
+
+SC-217 · `clipWarpSwitch` · planned about 20 test and 6 source lines, final tests +33 and source +15/−4. Before the fix, resizing the panel during a drag lost the release and Undo before the next frame let a release bring the point back. The new checks failed six times on a9dd21194. A stationary release now keeps the preview when Shift lifts or the panel resizes. A final movement uses the new plot, one Undo restores the point and Escape or a change of history cancels the drag.
+
+Before landing 37, 7f5d1ab03 passed focused shell. Full validators 6/0 core 395/4 ui 4/0 export 4/0 plug 4/0, optional loudness skipped. All failures preceded pause. Freeze 129 failed at 370.69, alone passed 106.92/108.44/152.07. Clip playback timed out at 600.15 (reverse Warp check also printed), alone passed 121.31/572.47 then timed out 603.61. Document failed after 2225.90 (device loss, simultaneous takes, render handoff), alone passed 1260.39/730.86/610.83. History retention timed out 1504.72, alone timed out 1509.00 then passed 1373.30/1414.11. No test timed out in the 19:36–23:31 pause during UI configuration. Timing across it excluded.
+
+Unchanged b7f72dcc8 and final 983caeb23 both passed the full Debug run with warnings as errors, 6 validators, 394 core passed and optional loudness skipped, 4 window, 4 export, 4 plug and all 24 additional window targets passed. Clip playback and history took 137.26 and 973.37 seconds on main, 258.87 and 1010.80 on the final commit. The two earlier timeouts remain unexplained. No time limits changed.
+
+For win: codex/sc217-keep-envelope-preview at 983caeb23 is ready
