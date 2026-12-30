@@ -4,6 +4,20 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/sc74-tempo-ruler-hit` at `ccf2e95aa` — LAND
+
+- **Branch:** `codex/sc74-tempo-ruler-hit` (`ccf2e95aa`, SC-74: choose closest visible tempo mark in beat ruler hit area)
+- **Diff checked:** `adi_daw/src/juce/ui_arrangement.cpp` (+18/-4), `adi_daw/tests/test_ui_shell.cpp` (+51)
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`).
+- **Verdict:** **LAND**
+- **Summary:** Updates `TimelineRuler::tempoPosition` (`ui_arrangement.cpp:5064-5086`) to use the same visible tick window (`from = geometry.tick(0.)`, `to = geometry.tick(getWidth())`) and rounded pixel coordinates (`juce::roundToInt(geometry.x(event.posTicks))`, `< getWidth()`) as `paintTempos`, selecting the strictly nearest visible tempo mark within 3 pixels (`best = 4`) instead of returning the first matching event in time order.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Place two tempo changes close together (e.g. 2 px apart, sharing the 3 px hit radius) and right-click the second mark to edit its BPM:** **Does NOT silently overwrite the earlier tempo change.** `tempoPosition` (`ui_arrangement.cpp:5070-5082`) scans all visible marks and picks the minimum `std::abs(x - click)` (`distance < best`), so clicking on the second mark (`distance == 0`) beats the first (`distance == 2`), edits only the second mark, and undoes in one step (`test_ui_shell.cpp:31168-31169`).
+  2. **Scroll the Arrangement so an earlier tempo change sits just off the left edge (`x == -1`) while another mark is visible near the left edge (`x == 1`), then right-click at `x == 0`:** **Does NOT edit the hidden offscreen tempo change.** `if (event.posTicks < from) continue;` (`5073`) excludes marks left of `geometry.tick(0.)` (matching `paintTempos` line `5058`), targeting the visible mark at `x == 1` (`test_ui_shell.cpp:31170-31173`).
+  3. **Right-click in the beat ruler away from any tempo mark (or above the tempo row) to insert a new tempo change:** **Does NOT mis-target a distant mark or break insertion.** `best = 4` limits hits to integer distances `0..3` px in the tempo row (`y >= getHeight() - kTempoRowHeight`); clicks outside that zone fall through to the existing snapped `geometry.tick(e.position.x)` insertion path (`5084-5085`).
+
+---
+
 ## 2026-12-30 — Review: `codex/copy-samples-in` at `0a58051c8` — LAND
 
 - **Branch:** `codex/copy-samples-in` (`0a58051c8`, PD-17 review repair over `d4eb5b318`: commits `82bd34134`, `2f83e6d8e`, `424df6dc8` + merge of `origin/main` `b7f72dcc8`)
