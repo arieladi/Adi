@@ -3367,3 +3367,7 @@ CLAIMED J144-2, core-3, 2026-12-30 · Restore automation on single and paired Ca
 CLAIMED J144-3, core-3, 2026-12-30 · Give the held scrub gesture precedence. Plan 35 lines.
 CLAIMED J144-4, core-3, 2026-12-30 · Release mixer and rack controls, including live and refused previews. Plan 150 lines.
 CLAIMED J144-5, core-3, 2026-12-30 · EQ, XY, device panel teardown and remaining song controls. Plan 300 lines plus 400 for the Escape test table and inventory.
+
+## Session groove playback · core-1 · 30 December 2026
+
+CLAIMED K03g, SC-547 and DF-W83, core-1, 30 December 2026. Plan ~1,400 lines including launch, render and timing tests on codex/groove-amount-2.
