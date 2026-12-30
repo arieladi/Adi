@@ -496,10 +496,13 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     delay.setScrollWheelEnabled(false);
     delay.enableValueEdits(0, 1.);
     delay.applyInputSettings(panel_.root.commandSettings());
-    delay.onDragStart = [this] { dragging_ = true; };
+    delay.onDragStart = [this] {
+        dragging_ = true;
+        if (!delay.isDiscreteEdit()) focusIfShowing(*this);
+    };
     delay.onDragEnd = [this] {
         dragging_ = false;
-        commitDelay();
+        if (!delay.isCancellingDrag()) commitDelay();
     };
     delay.onValueChange = [this] {
         if (!dragging_)
@@ -522,10 +525,14 @@ MixerStrip::MixerStrip(MixerPanel &panel) : cueOut(cuePairLabel(0)), panel_(pane
     };
     cueVolume.enableValueEdits(0, .1);
     cueVolume.applyInputSettings(panel_.root.commandSettings());
-    cueVolume.onDragStart = [this] { cueDragging_ = true; };
+    cueVolume.onDragStart = [this] {
+        cueDragging_ = true;
+        if (!cueVolume.isDiscreteEdit()) focusIfShowing(*this);
+    };
     cueVolume.onDragEnd = [this] {
         cueDragging_ = false;
-        panel_.root.setCueVolume(cueVolume.getValue(), cueVolume.isDiscreteEdit());
+        if (!cueVolume.isCancellingDrag())
+            panel_.root.setCueVolume(cueVolume.getValue(), cueVolume.isDiscreteEdit());
     };
     cueVolume.onValueChange = [this] {
         if (!cueDragging_)
@@ -2606,6 +2613,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
         dragging_ = true;
         if (control->isDiscreteEdit())
             return;
+        focusIfShowing(*this);
         const auto current = panel_.root.current();
         if (current && index < returns_.size())
             if (const auto *send = findSend(current->sends, track_, returns_[index]))
@@ -2614,7 +2622,7 @@ std::unique_ptr<juce::Slider> MixerStrip::makeSend(std::size_t index) {
     };
     knob->onDragEnd = [this, index, control = knob.get()] {
         dragging_ = false;
-        if (control->isDiscreteEdit() || !endLive())
+        if (!control->isCancellingDrag() && (control->isDiscreteEdit() || !endLive()))
             commitSend(index);
     };
     knob->onValueChange = [this, index, control = knob.get()] {
@@ -2682,6 +2690,13 @@ bool MixerStrip::keyPressed(const juce::KeyPress &key) {
         if (panel_.root.cancelMixerDrag)
             panel_.root.cancelMixerDrag();
         return true;
+    }
+    if (key == juce::KeyPress::escapeKey && (dragging_ || cueDragging_)) {
+        if (delay.cancelValueDrag() || cueVolume.cancelValueDrag())
+            return true;
+        for (auto &send : sends_)
+            if (auto *knob = dynamic_cast<ValueSlider *>(send.get()); knob && knob->cancelValueDrag())
+                return true;
     }
     return false;
 }
