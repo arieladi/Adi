@@ -188,6 +188,88 @@ void unusableFormatSaid(const std::filesystem::path &dir) {
     document->release();
 }
 
+void unsupportedFormatWhileRecordingLandsTake(const std::filesystem::path &dir, bool releaseFirst) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / (releaseFirst ? "format-restart.adi" : "format-change.adi"), true, {}, error);
+    check(doc != nullptr, "SC-737: open a project for unsupported format switch while recording");
+    if (!doc)
+        return;
+    const auto edit = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    const bool armed = edit("track.setArm", {{"id", 4}, {"armed", true}}) &&
+                       edit("track.setMonitorMode", {{"id", 4}, {"mode", 0}}) && doc->synchronise();
+    check(armed, "SC-737: arm audio track");
+    if (!armed)
+        return;
+    constexpr int frames = 256, blocks = 4, bigFrames = 8192;
+    doc->prepare(48000, frames);
+    const bool started = doc->startRecording(0, 1, false);
+    check(started && doc->recording(), "SC-737: start recording at 48 kHz / 256 frames");
+    if (!started) {
+        doc->release();
+        return;
+    }
+    std::array<float, frames> in{}, outL{}, outR{};
+    in.fill(0.25f);
+    const float *inputs[]{in.data()};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.in = inputs;
+    io.numIn = 1;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    for (int block = 0; block < blocks; ++block) {
+        io.streamTimeSamples = static_cast<std::int64_t>(block) * frames;
+        doc->process(io);
+    }
+    // Both driver restart and in-place format changes stop the recorder.
+    // Oversized callbacks still arrive while the old graph cannot render.
+    if (releaseFirst)
+        doc->release();
+    doc->prepare(48000, bigFrames);
+    std::vector<float> bigL(static_cast<std::size_t>(bigFrames), 0.f);
+    std::vector<float> bigR(static_cast<std::size_t>(bigFrames), 0.f);
+    float *bigOutputs[]{bigL.data(), bigR.data()};
+    engine::AudioIo bigIo;
+    bigIo.out = bigOutputs;
+    bigIo.numOut = 2;
+    bigIo.frames = bigFrames;
+    std::optional<ui::ProjectDocument::TakeLanded> landed;
+    const auto deadline = Clock::now() + 5s;
+    for (std::int64_t step = 0; !landed && Clock::now() < deadline; ++step) {
+        bigIo.streamTimeSamples = static_cast<std::int64_t>(blocks) * frames + step * bigFrames;
+        doc->process(bigIo);
+        doc->tick(step + 1);
+        landed = doc->takeLanded();
+        if (!landed)
+            std::this_thread::sleep_for(1ms);
+    }
+    check(landed && landed->ok && landed->clips.size() == 1 && !doc->recording() && !doc->landingTake(),
+          "SC-737: switching to an unsupported buffer size still lands the recorded take without hanging");
+    if (landed && landed->ok && landed->clips.size() == 1) {
+        SQLite::Statement clip(doc->store().db(),
+                               "SELECT a.src_len_frames FROM clips c JOIN audio_clips a ON a.clip_id=c.id "
+                               "WHERE c.id=?");
+        clip.bind(1, landed->clips.front());
+        check(clip.executeStep() && clip.getColumn(0).getInt64() == static_cast<std::int64_t>(blocks) * frames,
+              "SC-737: landed clip preserves all frames captured before the unsupported format switch");
+        check(doc->ops().undo().ok, "SC-737: Undo is unlocked after the take lands");
+        doc->release();
+        doc->prepare(48000, frames);
+        check(doc->synchronise() && doc->startRecording(0, 1, false),
+              "SC-737: recording is available again with a usable format");
+        doc->stopRecording();
+    }
+    doc->release();
+}
+
 void deviceGraphWorkers(const std::filesystem::path &dir) {
     std::array<WorkerTone, 4> sources;
     std::vector<std::int64_t> tracks;
@@ -14428,6 +14510,8 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
+    unsupportedFormatWhileRecordingLandsTake(dir, true);
+    unsupportedFormatWhileRecordingLandsTake(dir, false);
     dropoutDuringMidiAndAudioRecordingContinues(dir);
     mixedPunchOutKeepsCompensatedAudioTail(dir);
     pendingLoopStart(dir, true);

@@ -5324,6 +5324,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
     const auto* timing = dynamic_cast<const TimingView*>(graph_.transportState());
     if (!graph_.valid() || io.frames <= 0 || io.numIn < 0 || io.numOut < 0 ||
         (timing && io.frames > timing->spec.maxFrames)) {
+        if (captureRecording) session_.recording_->observeStopped();
         // A stopped device uses an empty callback to consume the meter's
         // pending reset. It renders no graph and advances no transport.
         if (io.frames == 0) session_.mainLoudness_.process(io);
@@ -5348,6 +5349,7 @@ bool Session::RenderBlock::process(const AudioIo& io, bool captureRecording) noe
          static_cast<std::size_t>(io.numOut) > timing->outputSlice.size() ||
          io.streamTimeSamples < 0 ||
          io.streamTimeSamples > std::numeric_limits<std::int64_t>::max() - io.frames)) {
+        if (captureRecording) session_.recording_->observeStopped();
         SilenceProcessor silence;
         silence.process(io);
         return false;
