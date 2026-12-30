@@ -3390,6 +3390,10 @@ CLAIMED J144-5, core-3, 2026-12-30 · EQ, XY, device panel teardown and remainin
 
 CLAIMED K03g, SC-547 and DF-W83, core-1, 30 December 2026. Plan ~1,400 lines including launch, render and timing tests on codex/groove-amount-2.
 
+SC-547 / DF-W83 · Main amount for Arrangement and launched MIDI and Warp, slider override, header and gesture refresh. Planned ~1,400 lines, +916 / -113 beyond the Arrangement branch (+2,054 / -240 total). adi_midi_clips_tests, adi_launch_midi_tests, adi_launch_audio_tests, adi_session_warp_integration_tests, adi_session_performance_capture_tests, adi_warp_playback_tests, adi_gesture_playback_tests passed. Recorded Re-Pitch matched Export, Freeze and Bounce to under 1e-15. Static median 306 → 308 microseconds for 24 tracks, moving 326. Linux 395 passed of 397, one optional comparison skipped and one known worker priority failure repeated only at the runner's priority. Windows gate needs the full GUI set including adi_ui_shell_tests, both Amount controls during playback, empty and legacy lanes, Re-Enable and audible Warp checks including Complex, Beats and Texture.
+
+For win: codex/groove-amount-2 at 81aa24e52 is ready
+
 ## Session recovery follow-up · core-2 · 30 December 2026
 
 CLAIMED K03h, core-2, 30 December 2026. J171, first touches across a history jump and queued Undo, outside changes under mix automation, and a replacement during clone. Plan 90 source and 155 test lines on codex/session-rescue-2 from 369826c44.
