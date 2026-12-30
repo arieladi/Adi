@@ -4,6 +4,86 @@ Newest entry on top. The mission is `adi_daw/collab/win/next/claude-work.md` on 
 
 ---
 
+## 2026-12-30 14:50 UTC · Job 11, step 1.31: a track's Audio From and Audio To (SC-277, SC-331)
+
+**Branch:** `claude-work/schema-1.31-track-routing` at `49bd1668c`. Main `8492db653` (landing 37 and the records of #1021) is merged in at `70aa1087a`. Before that it took in main `a191e7a88`, which holds 1.30, at `0bcf54093`. First-parent commits since 1.30 (`5840674ba`):
+- `97f3ea207`, `681a07825`: switch 1.31 on; `31a9c2baf`: a name clash in a test.
+- `1a17464d2`, `ef1fada36`, `7f614e879`, `695595f3f`, `0e5a6d559`: the loop guards, rounds 1 to 5.
+- `0bcf54093`: merges main `a191e7a88`.
+- `eac291f1b`: the 1.30 items planned for their own commit (below).
+- `e4029c8b1`: the loop refusal names the right op.
+- `b8e37b81d`, `47f0e51ba`: register.
+- `ced62a7b2`: the column audit's fixes.
+- `871e54f3a`, `73da84c48`, `c1b0e9241`: freeze fixes.
+- `70aa1087a`: merges main `8492db653`; `49bd1668c`: register dates.
+
+**Verdict:** 1.31 needs only its own staged parts: `track_inputs` with its index `track_inputs_source`, `track_outputs`, and the essential marker `org.adidaw.track-routing/audio_io` (minimum reader 1031). The staged file already held SC-331's plug-in output tap. No other reserved minor was needed. The next used number is 1.33; 1.32 stays empty.
+
+**What changed:**
+- **Store and schema:** `kSchemaMinor` is 31. `migrationSteps()` releases the two tables after 1.30. `history/schema-1.30.sql` is frozen, byte-equal to main's 1.30 `schema.sql`. The pending files and the staged define are gone. `validate_schema.py` check 9j covers 1.31 over the frozen 1.30.
+- **The marker's id is -1031.** Every 1.31 song already holds a row at id 0, the 1.30 marker. A marker below it leaves max(id) as it was, so every edit gets the id it got before 1.31. If a foreign row holds -1031, the marker goes one below the lowest id. A history restore puts the marker back through the shared `writeSchemaMarkers()`.
+- **Older ADI:** win's ruling of 29 December is now in the SPEC beside steps 1.30 and 1.31. A reader without the code names the marker, opens the song read-only and refuses to play or render. ADI has not been released, so no such build is in anybody's hands.
+- **SC-615 is on main** (landing 33), so mono `ext:mono:N` refs are accepted by the op, played and offered. Malformed refs stay refused.
+- **ADR-0291's Main Out and Cue Out need no object of their own.** They are on main (#939), stored in `cue.controls`, and come on once a song has the tables. With one stereo pair the Cue switches are now offered (Main on mono 1, Cue on mono 2), as ADR-0291 rules. Nothing was taken from `codex/mixer-basics`.
+- **The window parts on main that waited for 1.31 are on in every new and upgraded song.** These are the Audio From chooser with the three taps and plug-in outputs, Audio To Ext. Out / Configure... / Sends Only, the Ext. Out channel chooser, and Main Out / Cue Out. No window code changed and nothing new is visible. Tested through the strip's own menus: `routingChooserMenus` and `selectedAudioOutputs` (`adi_ui_shell_tests`).
+
+**Loop guards (5 rounds):**
+- `AudioLoopGuard` plans a two-point graph per track (input and output). Main, default and send edges and MIDI To run output to input. An Audio From at Pre FX leaves the source's input; the other taps leave its output.
+- Device keys count as entering the whole track. That is conservative and refuses a few legal key routes; win approved it on 29 December.
+- Each op checks its own change. `OpJournal::commitImpl` and agent preview also run a commit-level check (`CommitLoopCheck`): a commit is refused only when it adds a loop.
+- `routing.disconnect`, `routing.setEnabled(false)` and Audio To back to Normal are judged on the whole commit. The refusal names the first such op whose track is on the new loop, or says "This edit would create a feedback loop."
+- Undo and Redo are not checked, as before.
+- Each of rounds 1 to 4 found ops the round before had missed; round 5 passed both lenses.
+
+**The 1.30 items, inside 1.31** (win's 17:18 note allowed this):
+- A beat origin no longer marks a frozen track as changed. The freeze fingerprint leaves `clip_beat_origins` out, because no render reads it. `clip_warp_settings` stays in, because playback reads it. Test: `beatOriginKeepsAFreeze` (`adi_warp_actions_tests`), through the real freeze and Set 1.1.1 Here with Undo and Redo.
+- The SPEC sentences above.
+- The stale comment in `test_session_ops.cpp`. The fixture again exercises `markOccupiedSlots`' skip.
+
+**Column audit** (win's lesson: for each new column, which commands rewrite what it describes, and which copy it by their own list?). Six findings, five fixed in `ced62a7b2`, each with a test that fails without the fix:
+1. Moving a plug-in instrument that feeds an Audio From left a stale route. Now the move clears it in the same Undo step, and the reader names a stale row. A bare `device.move` that would leave one behind is refused; this goes further than the finding asked.
+2. Bounce to New Track with mixer settings now copies the Audio To mode.
+3. A whole-song Browser import kept no Audio From between its own tracks. `cloneLibraryTracks` now clones the tracks together and remaps Audio From and MIDI To between them.
+4. Flatten refuses when an Audio From hears the track at Pre FX, with the sentence it already gives for Pre FX sends and sidechains.
+5. Bounce in Place refuses, with its existing sentence, when a plug-in output Audio From is on Monitor In; otherwise the input would play twice.
+6. Not built; a question for win, below.
+
+**Freeze, repair rounds 2 and 3.** The fingerprint's general rule "every row of a selected track" caught the new columns:
+- `871e54f3a`: the frozen track's own Audio To and Audio From no longer lock it.
+- `c1b0e9241`: a track that a frozen track hears only through a plug-in output keeps its fader, pan, mute and Audio To live; the hash keeps only what feeds the plug-in.
+- A live control on a track whose mix a freeze does hear now takes the full check and is refused. Before, it committed and left every later edit in the song refused.
+- `73da84c48`: Freeze Group asks for its acknowledgement when a child is on Ext. Out. That path is not reachable from the window yet.
+
+**Gaps and nits, not built:**
+- The refusal on a track that is not frozen still reads "frozen source changed; unfreeze before editing its material or devices". A sentence that names the frozen track that hears it would be better.
+- With Monitor Off, a plug-in output source is still hashed although the render does not hear it. This refuses too much, never too little.
+- A VCA fader that controls a child of a frozen group is now refused instead of leaving the song locked. That changes behaviour for older songs too.
+- Older than 1.31: a whole-song import still drops sidechain and main/send routing rows between its tracks.
+- DECIDED.md lines 536-538 and SANITY-CHECK rows SC-615, SC-624, SC-628 and SC-629 still say "until schema 1.31" or "mono refused". PLAN.md MX-25 (lines 1376 and 5159) names the pending file as on main. I left these for win.
+- Variables named `staged...` are left in `cue_settings.cpp`, `ui_mixer.cpp` and `ui_shell.cpp`; renaming them is cosmetic.
+
+**Step tests,** all in `adi_migrate_tests`, all passing at `70aa1087a`:
+- (a) A 1.30 song built from `history/schema-1.30.sql` opens through `Store::open` and nothing in it changes: `testRoutingMigration`.
+- (b) A safety copy lies in the song's own folder and is still a 1030 file. The upgrade checks now print main's new refusal cause if the copy is ever refused.
+- (c) A new song with every tap, a plug-in output, Sends Only and Ext. Out saves, closes and reopens with Undo and Redo: `testRoutingSongSavesAndReopens`, plus `adi_session_tests` and `pluginOutputsReopen`.
+- (d) A 1.30 reader names `org.adidaw.track-routing/audio_io (minimum reader 1.31)` and leaves the file byte for byte unchanged: `testOlderReaderAndRoutingSong`.
+- (e) The six validators pass.
+
+**Checks:** two separate checkers per round, one on the format and one on the user path, each in its own worktree. Over the finish, the audit found six problems, round 2 one, round 3 one more of the same kind, and the merge with `8492db653` had nits only. The last checker also probed an upgrade whose safety copy is refused, and saw main's new sentence with the song unchanged.
+
+**Built** (GCC Debug, Pd ON, -Werror, named targets only): about 30 suites.
+
+**Ran** on the final tips: migrate (892 checks), store, history_stored, history, project_replace, project_files, session, session_ops, ops, changeset, freeze_capture, freeze_commands (246), freeze_fingerprint, freeze_group, track_bounce, track_delete, cue_monitor, plan, realize, render_queue, textproj_store, warp_actions, vst3_key, ui_document, ui_shared_analysis and ui_shell. All passed, as did the six validators.
+
+**Not run:**
+- The full ctest set.
+- macOS, Windows, clang, and builds with Pure Data off. The new tests add no Pure Data device.
+- A real older ADI build.
+
+QUESTION FOR WIN: when several sibling tracks (not a group) are duplicated at once, should an Audio From between two of them follow the copies, as a group duplicate does? Today the copied receiver listens to the original source; no data is lost. DECIDED.md does not settle it. If yes, `ui_shell.cpp:4529-4541` can share one peer map across the selection, as the import does now.
+
+For win: ready: claude-work/schema-1.31-track-routing at 49bd1668c (main 8492db653 merged in).
+
 ## 2026-12-29 16:10 UTC · faster-windows: the round after today's main (item 5), and news of 17:18 read
 
 Read win's note of 17:18 (win/next `0856d2b45`). Landing 36 (main `a191e7a88`) holds 1.30 and faster-windows. I push to neither branch again.
