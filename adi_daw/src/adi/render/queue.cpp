@@ -255,9 +255,9 @@ void validate(const Job& j) {
     if (j.collision != Collision::Fail && j.collision != Collision::Increment && j.collision != Collision::Replace)
         throw std::invalid_argument("unsupported export collision policy");
     if (!j.regionId && (j.beginSample < 0 || j.endSample <= j.beginSample)) throw std::invalid_argument("export range must be nonempty and nonnegative");
-    if (!std::isfinite(j.session.sampleRate) || j.session.sampleRate < 8000 || j.session.sampleRate > 768000 ||
+    if (!std::isfinite(j.session.sampleRate) || j.session.sampleRate < 44100 || j.session.sampleRate > 768000 ||
         std::floor(j.session.sampleRate) != j.session.sampleRate)
-        throw std::invalid_argument("export sample rate must be an integer from 8000 through 768000");
+        throw std::invalid_argument("export sample rate must be an integer from 44100 through 768000");
     if (j.session.channels < 1 || j.session.channels > 64 || j.session.maxFrames < 1 || j.session.maxFrames > 4096)
         throw std::invalid_argument("export needs 1..64 channels and 1..4096 frames per block");
     if (j.session.precision != engine::Precision::Float32 && j.session.precision != engine::Precision::Float64)

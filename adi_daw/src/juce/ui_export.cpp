@@ -866,7 +866,7 @@ void setExportEncodingChoices(OneOfChoice &depths, juce::ComboBox &rates, juce::
     dithers.setEnabled(setup && !mp3 && bits != 32);
     for (int i = 0; i < rates.getNumItems(); ++i) {
         const int hz = rates.getItemText(i).getIntValue();
-        rates.setItemEnabled(rates.getItemId(i), mp3 ? mp3Rate(hz ? hz : projectRate) : !flac || (hz ? hz : projectRate) >= 44100);
+        rates.setItemEnabled(rates.getItemId(i), mp3 ? mp3Rate(hz ? hz : projectRate) : (hz ? hz : projectRate) >= 44100);
     }
     for (int i = 1; i < levels.getNumItems(); ++i)
         levels.setItemEnabled(levels.getItemId(i), !mp3);

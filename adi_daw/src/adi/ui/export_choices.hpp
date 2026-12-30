@@ -186,6 +186,8 @@ inline std::string encoderRefusal(const std::string &type, int hz, int bits, boo
         if (bits != 16 && bits != 24) return "FLAC needs 16 or 24 bit audio.";
     } else if (type != "WAV" && type != "AIFF") {
         return type + " export is unavailable. Choose WAV or AIFF.";
+    } else if (hz < 44100) {
+        return type + " needs a render rate of at least 44100 Hz.";
     }
     return {};
 }
