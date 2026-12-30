@@ -6635,6 +6635,79 @@ void arrangementRecord(const std::filesystem::path &dir) {
     check(settled && settled->ok && !doc->recording() && !doc->landingTake(),
           "the document timer lands the take after device loss without another audio callback");
 }
+void pendingLoopStart(const std::filesystem::path &dir, bool past) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / (past ? "past.adi" : "inside.adi"), true, {}, error);
+    if (!doc) throw std::runtime_error(error);
+    const auto set = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        return doc->ops().submit(request).ok;
+    };
+    constexpr auto beat = textproj::kPPQ;
+    if (!set("track.setArm", {{"id", 4}, {"armed", true}}) ||
+        !set("transport.setLoop", {{"on", true}, {"start", 0}, {"end", beat / 4}}) || !doc->synchronise())
+        throw std::runtime_error("could not prepare loop recording");
+    doc->prepare(48000, 64);
+    std::array<float, 64> input{}, left{}, right{};
+    input.fill(.25f);
+    const float *channels[]{input.data()};
+    float *outputs[]{left.data(), right.data()};
+    engine::AudioIo io{outputs, channels, 2, 1, 64, 0};
+    const auto block = [&] {
+        doc->process(io);
+        io.streamTimeSamples += io.frames;
+        doc->tick(io.streamTimeSamples);
+    };
+    using Command = ui::TransportMailbox::Command;
+    auto &mail = doc->mailbox();
+    mail.post(Command::LocateMarker, past ? 0 : 24000);
+    block();
+    // A pending ruler start prepares the writer before posting Locate and Play.
+    check(!mail.playing() && mail.position() == (past ? 0 : 24000), "park on the other side of the loop");
+    check(doc->startRecording(past ? beat : beat / 8, 1, true), "prepare pending recording");
+    mail.post(Command::Locate, past ? 24000 : 3000);
+    mail.post(Command::Play);
+    for (int i = 0; i < 60; ++i) block();
+    check(doc->recording(), past ? "a pending start beyond the loop records linearly"
+                                 : "a pending start inside the loop records across the wrap");
+    doc->stopRecording();
+    mail.post(Command::Stop);
+    block();
+    const bool settled = doc->settleRecording();
+    const auto take = doc->takeLanded();
+    check(settled && take && take->ok && !take->clips.empty(), "the pending take lands");
+    if (!past)
+        check(doc->store().db().execAndGet("SELECT count(*) FROM lanes WHERE track_id=4 AND kind='take'").getInt() == 2,
+              "the wrap keeps both recorded passes in take lanes");
+    if (past && settled) {
+        const auto stopped = mail.position();
+        mail.post(Command::LocateMarker, 0);
+        block();
+        const auto &tempo = *doc->view().current()->tempo;
+        const auto resume = mail.continueTick(tempo, 48000);
+        check(mail.position() == 0 && mail.locateSample(tempo, resume, 48000) == stopped && stopped > 24000,
+              "Continue retains the stopped sample across a marker move");
+        check(set("track.setArm", {{"id", 2}, {"armed", true}}) && doc->synchronise() &&
+                  doc->startRecording(resume, 1, true), "prepare mixed recording at Continue");
+        mail.post(Command::Continue);
+        block();
+        const auto first = io.streamTimeSamples + 10;
+        check(doc->session().enqueueMidiInput(first, {0, engine::EventType::NoteOn, 0, 60, 11, 0, 1.}, first) &&
+                  doc->session().enqueueMidiInput(first + 30, {0, engine::EventType::NoteOff, 0, 60, 11, 0, 0.}, first + 30),
+              "play a note after Continue");
+        block();
+        block();
+        doc->stopRecording();
+        mail.post(Command::Stop);
+        block();
+        const bool ready = doc->settleRecording();
+        const auto mixed = doc->takeLanded();
+        check(ready && mixed && mixed->ok && mixed->clips.size() == 2, "Continue past the loop lands audio and MIDI");
+    }
+    doc->release();
+}
 void loopClockAdmission(const std::filesystem::path &dir) {
     std::string error;
     auto doc = ui::ProjectDocument::open(dir / "loop-clock.adi", true, {}, error);
@@ -14177,6 +14250,11 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
     runCase("midi-loop", "sc680-midi-loop", false, true, true);
 }
 
+void recordingBoundaries(const std::filesystem::path &dir) {
+    pendingLoopStart(dir, true);
+    pendingLoopStart(dir, false);
+}
+
 int main(int argc, char **argv) {
 #if defined(_MSC_VER) && defined(_DEBUG)
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
@@ -14431,6 +14509,14 @@ int main(int argc, char **argv) {
         test::TempDirectory speedDir("ui_document", "long-take");
         longTakeStopResponse(speedDir.path());
         return failures != 0;
+    }
+    {
+        test::TempDirectory boundaryDir("ui_document", "recording-boundaries");
+        recordingBoundaries(boundaryDir.path());
+        if (argc == 2 && std::string_view(argv[1]) == "--recording-boundaries-only") {
+            std::printf("%d checks, %d failures\n", checks, failures);
+            return failures != 0;
+        }
     }
     {
         test::TempDirectory waveDir("ui_document", "wave-detail");

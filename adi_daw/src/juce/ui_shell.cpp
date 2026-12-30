@@ -3084,7 +3084,7 @@ bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
     if (!current->tempo || !mailbox_.hasRoom())
         return false;
     const auto command = fromInsertMarker ? TransportMailbox::Command::LocateMarker : TransportMailbox::Command::Locate;
-    const bool posted = mailbox_.post(command, static_cast<std::int64_t>(current->tempo->ticksToSeconds(tick) * rate));
+    const bool posted = mailbox_.post(command, TransportMailbox::locateSample(*current->tempo, tick, rate));
     return posted;
 }
 bool AdiRootComponent::playFrom(std::int64_t tick) {
@@ -6838,7 +6838,7 @@ bool AdiRootComponent::beginArrangementRecording(std::int64_t takeStart, bool ro
         return fail("Recording runs in the application, with an audio device.");
     if (!rolling && !mailbox_.hasRoom())
         return fail("Transport command queue is full");
-    const auto insertTick = rolling ? arrangement.geometry.selection.insert : takeStart;
+    const auto insertTick = rolling && mailbox_.desiredPlaying() ? arrangement.geometry.selection.insert : takeStart;
     if (!startRecording(insertTick, rolling, midiOverdub()))
         return false;
     setRecordPending(false);
@@ -9156,9 +9156,14 @@ bool AdiRootComponent::command(int id) {
         if (!result)
             return fail(result.error);
         // Continue keeps the exact stopped sample owned by the driver's mailbox.
-        if (continuingRecording && (!inputReady || !beginArrangementRecording(timelineTick(), true))) {
-            recordStartRefused = true;
-            setRecordPending(false);
+        if (continuingRecording) {
+            const auto current = view_.current();
+            const double rate = mailbox_.sampleRate() > 0 ? mailbox_.sampleRate() : reader().sampleRate();
+            const auto resume = current && current->tempo ? mailbox_.continueTick(*current->tempo, rate) : timelineTick();
+            if (!inputReady || !beginArrangementRecording(resume, true)) {
+                recordStartRefused = true;
+                setRecordPending(false);
+            }
         }
         if (fromMarker)
             locate(playStartTick());

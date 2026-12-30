@@ -44888,7 +44888,7 @@ void recordWaitsForPlay(AppCommands &commands, settings::AppSettings &settings, 
     const auto scrubSample = static_cast<std::int64_t>(tempo->ticksToSeconds(3840) * mailbox.sampleRate());
     check(root.playFrom(3840), "scrub playback also consumes a waiting Record");
     block();
-    check(starts == 5 && document->recording() && mailbox.position() == scrubSample + io.frames,
+    check(starts == 5 && startedAt == 3840 && document->recording() && mailbox.position() == scrubSample + io.frames,
           "scrub playback records from the requested position");
     check(root.command(AppCommands::Stop), "stop recording from scrub playback");
     block();

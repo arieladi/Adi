@@ -318,6 +318,8 @@ struct ProjectDocument::MidiRecording {
             const auto end = loop && lastSample == loop->endSample ? loopEndTick
                 : punchWindow.out && lastSample == punchWindow.out->sample ? punchWindow.out->tick
                 : tickAt(lastSample);
+            if (!started && loop && start >= loopEndTick)
+                loop.reset();
             if (!started || wrapped)
                 capturedStart = start;
             capturedEnd = std::max(capturedStart + 1, end);
@@ -6307,7 +6309,12 @@ bool ProjectDocument::startRecording(std::int64_t insertTick, std::int32_t input
         return false;
     }
     engine::AudioRecordingSpec spec;
-    const auto playingSample = playing ? std::optional{mailbox_.position()} : std::nullopt;
+    // Scrub and Continue prepare the writer before the driver gets Play.
+    // While stopped use the actual target, independent of the song start override.
+    std::optional<std::int64_t> playingSample;
+    if (playing)
+        playingSample = mailbox_.desiredPlaying() || !current->tempo ? mailbox_.position()
+            : TransportMailbox::locateSample(*current->tempo, insertTick, engineRate_);
     if (current->transport.loopEnabled && !session_.recordingStartsAfterLoop(insertTick, playingSample) &&
         !session_.configureArrangementLoopRecording(spec, error_))
         return false;
