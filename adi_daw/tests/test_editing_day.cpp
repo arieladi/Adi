@@ -446,6 +446,63 @@ std::optional<Problem> attempt(std::uint64_t seed, const Chain& chain, Stats& st
     return {};
 }
 
+template<class Reproduces>
+Chain reduceFailure(const Chain& original, const Reproduces& fails) {
+    // A trial can run a complete song. Limit every phase, including the
+    // first pass, and always return a chain known to reproduce the failure.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    const std::size_t limit = original.size() <= 32 ? 64 : 256;
+    std::size_t trials = 1; // The first trial checks the empty chain.
+    const auto startTrial = [&] {
+        if (trials >= limit || std::chrono::steady_clock::now() >= deadline) return false;
+        ++trials;
+        return true;
+    };
+    if (fails({})) return {};
+    Chain best = original;
+    // Remove contiguous chunks to bound the search. Non-monotone dependencies
+    // (create, edit, erase) mean a deletion fixed point alone is insufficient.
+    for (auto width = best.size() / 2; width > 0; width /= 2) {
+        for (std::size_t i = 0; i + width <= best.size();) {
+            if (!startTrial()) return best;
+            auto trial = best;
+            const auto first = trial.begin() + static_cast<std::ptrdiff_t>(i);
+            trial.erase(first, first + static_cast<std::ptrdiff_t>(width));
+            if (fails(trial)) best = std::move(trial);
+            else i += width;
+        }
+    }
+    // A later deletion can make an earlier step removable.
+    for (std::size_t i = best.size(); i > 0;) {
+        if (!startTrial()) return best;
+        auto trial = best;
+        --i;
+        trial.erase(trial.begin() + static_cast<std::ptrdiff_t>(i));
+        if (fails(trial)) {
+            best = std::move(trial);
+            i = best.size();
+        }
+    }
+    // Only search shorter subsequences of small inputs with leftover budget.
+    if (original.size() > 32) return best;
+    for (std::size_t length = 1; length < best.size(); ++length) {
+        std::vector<std::size_t> indices(length);
+        std::iota(indices.begin(), indices.end(), std::size_t{0});
+        for (;;) {
+            if (!startTrial()) return best;
+            Chain trial;
+            for (auto index : indices) trial.push_back(original[index]);
+            if (fails(trial)) return trial;
+            auto j = length;
+            while (j && indices[j - 1] == original.size() - length + j - 1) --j;
+            if (!j) break;
+            ++indices[j - 1];
+            for (; j < length; ++j) indices[j] = indices[j - 1] + 1;
+        }
+    }
+    return best;
+}
+
 Chain shortest(std::uint64_t seed, const Chain& original, const std::string& key) {
     const auto fails = [&](const Chain& candidate) {
         // A paste row mismatch can only occur at its corresponding gesture.
@@ -459,36 +516,7 @@ Chain shortest(std::uint64_t seed, const Chain& original, const std::string& key
         const auto result = attempt(seed, candidate, scratch);
         return result && result->key == key;
     };
-    if (fails({})) return {};
-    Chain best = original;
-    // Remove contiguous chunks to bound the search. Non-monotone dependencies
-    // (create, edit, erase) mean a deletion fixed point alone is insufficient.
-    for (auto width = best.size() / 2; width > 0; width /= 2) {
-        for (std::size_t i = 0; i + width <= best.size();) {
-            auto trial = best;
-            const auto first = trial.begin() + static_cast<std::ptrdiff_t>(i);
-            trial.erase(first, first + static_cast<std::ptrdiff_t>(width));
-            if (fails(trial)) best = std::move(trial);
-            else i += width;
-        }
-    }
-    // Certify minimal length among all order-preserving subsequences, even
-    // those using actions discarded by the fast pass.
-    for (std::size_t length = 1; length < best.size(); ++length) {
-        std::vector<std::size_t> indices(length);
-        std::iota(indices.begin(), indices.end(), std::size_t{0});
-        for (;;) {
-            Chain trial;
-            for (auto index : indices) trial.push_back(original[index]);
-            if (fails(trial)) return trial;
-            auto j = length;
-            while (j && indices[j - 1] == original.size() - length + j - 1) --j;
-            if (!j) break;
-            ++indices[j - 1];
-            for (; j < length; ++j) indices[j] = indices[j - 1] + 1;
-        }
-    }
-    return best;
+    return reduceFailure(original, fails);
 }
 
 bool play(std::uint64_t seed, Id steps, Stats& stats, const std::vector<Id>& replay = {}) {
@@ -524,12 +552,52 @@ bool play(std::uint64_t seed, Id steps, Stats& stats, const std::vector<Id>& rep
     return false;
 }
 
+void checkReduction() {
+    for (const std::size_t count : {12U, 128U}) {
+        Chain edits(count);
+        for (std::size_t i = 0; i < count; ++i) edits[i].number = static_cast<Id>(i + 1);
+        std::size_t calls = 0;
+        const auto reduced = reduceFailure(edits, [&](const Chain& trial) {
+            ++calls;
+            return trial.size() >= 4;
+        });
+        need(reduced.size() == 4 && calls <= (count == 12 ? 64U : 256U), "bounded four-step reduction",
+             std::to_string(calls) + " trials on " + std::to_string(count) + " edits");
+    }
+}
+
+void checkEnvelopeBounds() {
+    test::TempDirectory temp("editing_day", "bounds");
+    auto song = openSong(temp.path() / fs::path(u8"\u97f3\u697d.adi"), true);
+    seedSong(*song, 44);
+    const clip_volume::Envelope envelope{{0, -6, 0}, {8000, 0, 0}};
+    need(OpJournal(*song).commit(clip_volume::set(3, envelope)).ok, "add volume points");
+    (void)savedBytes(song);
+    auto& db = song->db();
+    db.exec("UPDATE audio_clips SET src_len_frames=7000 WHERE media_id=2");
+    const auto result = [&](const std::string& length) {
+        db.exec("UPDATE media_files SET frames=" + length + " WHERE id=2");
+        try { integrity(*song); }
+        catch (const Failure& failure) { return failure.key; }
+        return std::string{};
+    };
+    need(result("8000").empty(), "volume point at media end");
+    need(result("7999") == "volume point bounds", "volume point past media end");
+    need(result("NULL") == "volume clip media", "missing source length");
+    db.exec("UPDATE media_files SET frames=16000 WHERE id=2");
+    const clip_volume::Envelope longer{{0, -6, 0}, {16000, 0, 0}};
+    need(OpJournal(*song).commit(clip_volume::set(3, longer)).ok, "add points for a longer source");
+    integrity(*song);
+}
+
 int execute(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     const auto begin = Clock::now();
     Stats stats;
     bool ok = true;
     if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--short")) {
+        checkReduction();
+        checkEnvelopeBounds();
         // 1459 pastes after an implicit Fade and drives the group.
         // 44 moves notes and edits both clip volume and a Warp marker.
         for (const auto seed : {1459ULL, 44ULL}) {

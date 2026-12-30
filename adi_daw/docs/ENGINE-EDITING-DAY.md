@@ -85,9 +85,12 @@ The sequence depends on the available choices. Replay on the same revision.
 
 A failure stops the run. A second fresh fixture must fail the same check
 before reduction. The reducer retains the original operands, step numbers
-and checkpoint decisions. It removes chunks, then searches shorter ordered
-subsequences of the original failing prefix in increasing length. This last
-pass can take considerable time for long dependencies. It reports the seed,
-plain command summaries and arguments, and checks the reduced case again.
+and checkpoint decisions. It removes chunks, retries individual deletions
+and, for up to 32 steps, searches shorter ordered subsequences. It starts
+at most 64 trials for those short inputs and 256 for longer ones. After
+60 seconds it starts no more trials. A trial already running can finish.
+The result is the shortest reproducer found within that budget. The test
+reports the seed, command summaries and arguments and rechecks the result.
+The fixed-seed gate has a 240-second timeout for slower debug builds.
 A zero-step result means setup or a final check alone reproduced the failure.
 Crashes and external process termination can leave only the last seed.

@@ -284,10 +284,17 @@ inline void integrity(Store& song, bool files = false) {
             last = p.time;
         }
     }
+    SQLite::Statement mediaFrames(db, "SELECT m.frames FROM audio_clips a JOIN media_files m "
+                                      "ON m.id=a.media_id WHERE a.clip_id=?");
     for (const auto& [clip, envelope] : clip_volume::readProject(song)) {
+        mediaFrames.bind(1, clip);
+        need(mediaFrames.executeStep() && !mediaFrames.isColumnNull(0) && mediaFrames.getColumn(0).getInt64() > 0,
+             "volume clip media", std::to_string(clip));
+        const auto maxFrame = static_cast<double>(mediaFrames.getColumn(0).getInt64());
+        mediaFrames.reset();
         double previous = -1;
         for (const auto& point : envelope) {
-            need(point.sourceFrame >= 0 && point.sourceFrame > previous && point.sourceFrame <= frames &&
+            need(point.sourceFrame >= 0 && point.sourceFrame > previous && point.sourceFrame <= maxFrame &&
                  point.db >= clip_volume::kMinDb && point.db <= clip_volume::kMaxDb &&
                  std::isfinite(point.tension), "volume point bounds", std::to_string(clip));
             previous = point.sourceFrame;
@@ -355,7 +362,9 @@ inline std::string savedBytes(std::unique_ptr<Store>& song) {
     need(song->close(), "save song", song->lastError());
     song.reset();
     auto data = bytes(file);
-    need(data.size() >= 100 && !fs::exists(file.string() + "-wal"), "self-contained song");
+    auto wal = file;
+    wal += "-wal";
+    need(data.size() >= 100 && !fs::exists(wal), "self-contained song");
     // Entering and leaving WAL mode increments SQLite's file change
     // counter and its version-valid-for copy. Compare all other bytes.
     data.replace(24, 4, 4, '\0');
