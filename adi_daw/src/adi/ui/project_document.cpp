@@ -604,6 +604,23 @@ struct ProjectDocument::MidiRecording {
             return passes.empty() ? std::span<const recording::MidiLinearTake>{} : passes.front().takes;
         }
     };
+    bool canTryCapture(const engine::Session &session) const {
+        // Capture is a separate, bounded live history. A recovered journal
+        // or an empty armed track cannot tell us that the performance is in it.
+        if (recoveredTake)
+            return false;
+        const auto played = [](const Track::Pass &part) {
+            return !part.notes.empty() || !part.controllerPoints.empty();
+        };
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto &track = tracks[i];
+            if ((played(track.capture) || std::ranges::any_of(track.completed, played)) &&
+                session.midiHistoryAvailable(preview[i].track))
+                return true;
+        }
+        return false;
+    }
+
     Placement placements(RowIds &rows, const SnapshotReader &current) {
         Placement placement;
         const auto passCount = loop ? tracks.front().completed.size() + 1 : 1;
@@ -6837,8 +6854,11 @@ ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording 
     auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
     if (!outcome.ok) {
         outcome.message = attachmentFailure(recorded, reason);
-        if (!midiRefusal.empty())
+        if (!midiRefusal.empty()) {
             outcome.message += " The MIDI could not be added. " + midiRefusal + ".";
+            if (!store_->readOnly() && midi.canTryCapture(session_))
+                outcome.message += " Try Capture MIDI for recent input. With playback stopped, it starts at the cursor.";
+        }
         return outcome;
     }
     outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +

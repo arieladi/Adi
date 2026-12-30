@@ -7221,7 +7221,7 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
     block();
     if (played)
         check(doc->session().enqueueMidiInput(80, {0, engine::EventType::NoteOn, 1, 64, 9, 0, 1.0}, 80) &&
-                  doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, .5}, 112),
+                  doc->session().enqueueMidiInput(112, {0, engine::EventType::NoteOff, 1, 64, 9, 0, 64 / 127.0}, 112),
               "SC-679: one note is played while the take records");
     // The device loses one block of input, so the kept WAV has a silent stretch the message must name.
     io.unmeasuredInputGap = true;
@@ -7261,10 +7261,27 @@ void refusedRecordingKeepsMidi(const std::filesystem::path &dir, bool loop, bool
                   landed->message.find("MIDI write refused") != std::string::npos &&
                   landed->message.find("The MIDI was added") == std::string::npos,
               "SC-679: refusing both keeps the audio location and explains the MIDI refusal");
+        check(doc->session().midiHistoryAvailable(2) && !doc->session().midiHistoryAvailable(3),
+              "SC-58: only the MIDI track with recent input has a capture available");
+        check(landed && landed->message.find("Capture MIDI") != std::string::npos && doc->canCaptureMidi(),
+              "SC-58: the warning points to Capture MIDI while the played input is available");
+        const auto caught = doc->captureRecentMidi(0, false);
+        if (!caught.ok)
+            std::printf("SC-58: Capture MIDI after refusal: %s\n", caught.message.c_str());
+        check(caught.ok && caught.clips.size() == 1 && midiClips() == 1 &&
+                  !doc->session().midiHistoryAvailable(2),
+              "SC-58: after the write obstruction clears, Capture MIDI still adds the note");
+        if (caught.ok && caught.clips.size() == 1) {
+            const auto detail = engine::readClipDetails(doc->store(), caught.clips.front(), true, true);
+            check(detail.clip && detail.clip->notes.size() == 1 && detail.clip->notes.front().key == 64,
+                  "SC-58: the recovered key is the one played in the refused take");
+        }
         doc->release();
         return;
     }
     if (!played) {
+        check(landed && landed->message.find("Capture MIDI") == std::string::npos,
+              "SC-58: a take with nothing played does not promise a capture");
         if (loop)
             check(landed && !landed->ok && landed->message.starts_with("Could not add the recorded take. ") &&
                       midiClips() == 0,

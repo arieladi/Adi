@@ -52,6 +52,7 @@ public:
     // Owner only; immutable bounded input history, not a phrase, MIDI file,
     // inferred tempo/loop or committed native clip. Failure leaves output empty.
     bool snapshot(MidiMemorySnapshot&,std::string& error) const;
+    [[nodiscard]] std::int64_t trackId() const noexcept { return track_; }
     // Owner-side availability hint. Snapshot still validates the boundary.
     [[nodiscard]] bool hasEventsAfter(std::uint64_t serial) const noexcept {
         return publishedNext_.load() > std::max(serial, publishedFirst_.load());
