@@ -347,7 +347,7 @@ class DevicePanelView final : public juce::Component,
     bool canCompare() const;
     bool requestHotSwap(DevicePanelData expected, std::optional<std::int32_t> slot, std::uint64_t epoch);
     bool editFunctionParameter(const std::string &, engine::ParamEventKind, double);
-    void endFunctionParameter();
+    void endFunctionParameter(engine::ParamEventKind = engine::ParamEventKind::End);
     void finishEqEdit(bool cancel);
     bool validTarget() const { return !targetValid || targetValid(); }
     const bool mixCard_;

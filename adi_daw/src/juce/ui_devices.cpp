@@ -64,6 +64,7 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
     slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     slider.setRange(0, 1, 0);
     slider.enableValueEdits(0., .01);
+    slider.enableDragEscape();
     slider.applyInputSettings(strip.root.commandSettings());
     slider.onValueFocus = [this] { focusIfShowing(*this); };
     slider.onValueEntry = [this](juce::juce_wchar first) { openValueEntry(first); };
@@ -84,7 +85,8 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
     };
     slider.onDragEnd = [this] {
         if (std::exchange(sliderGestureOpen_, false))
-            gesture(engine::ParamEventKind::End, slider.getValue());
+            gesture(slider.isCancellingDrag() ? engine::ParamEventKind::Cancel : engine::ParamEventKind::End,
+                    slider.getValue());
     };
     // The wheel only scrolls, as Live (lookfeel.wheelChangesParameters, ADR-0203 d11).
     slider.setScrollWheelEnabled(false);
@@ -123,7 +125,7 @@ ParameterControl::ParameterControl(DeviceChainStrip &s, std::int64_t d, const pa
 }
 ParameterControl::~ParameterControl() = default;
 bool ParameterControl::gesture(engine::ParamEventKind kind, double v) {
-    if (kind != engine::ParamEventKind::End && !isEnabled()) return false;
+    if (kind != engine::ParamEventKind::End && kind != engine::ParamEventKind::Cancel && !isEnabled()) return false;
     const SafePointer<ParameterControl> alive(this);
     const bool accepted = parameterGesture ? parameterGesture(parameter, kind, v) : strip.edit(device, parameter, kind, v);
     if (alive && accepted && kind == engine::ParamEventKind::Begin)
@@ -1956,18 +1958,18 @@ bool DevicePanelView::beginDeviceDrag() {
     startedDeviceDrag_ = true;
     return true;
 }
-void DevicePanelView::endFunctionParameter() {
+void DevicePanelView::endFunctionParameter(engine::ParamEventKind kind) {
     if (!editingBegan_) return;
     const auto parameter = std::move(editingParameter_);
     const auto value = editingValue_;
     editingBegan_ = false;
-    if (parameterGesture) parameterGesture(parameter, engine::ParamEventKind::End, value);
-    else strip.edit(id, parameter, engine::ParamEventKind::End, value);
+    if (parameterGesture) parameterGesture(parameter, kind, value);
+    else strip.edit(id, parameter, kind, value);
 }
 bool DevicePanelView::editFunctionParameter(const std::string &parameter, engine::ParamEventKind kind, double value) {
-    if (kind == engine::ParamEventKind::End) {
+    if (kind == engine::ParamEventKind::End || kind == engine::ParamEventKind::Cancel) {
         if (!editingBegan_ || editingParameter_ != parameter) return false;
-        endFunctionParameter(); return true;
+        endFunctionParameter(kind); return true;
     }
     const auto safe = SafePointer<DevicePanelView>(this);
     if (!parameterPages.empty() && kind == engine::ParamEventKind::Value &&
@@ -2455,9 +2457,10 @@ void DevicePanelView::present(const DevicePanelData &d) {
                     c->format = d.format;
                     c->parameterGesture = [this, epoch](const std::string &param, engine::ParamEventKind kind, double v) {
                         if (epoch != controlsEpoch_) return false;
-                        if (kind != engine::ParamEventKind::End && !parameterShown(param)) return false;
+                        const bool finishing = kind == engine::ParamEventKind::End || kind == engine::ParamEventKind::Cancel;
+                        if (!finishing && !parameterShown(param)) return false;
                         if (nativeFunction() || !parameterPages.empty()) return editFunctionParameter(param, kind, v);
-                        if (kind == engine::ParamEventKind::End && parameterGesture)
+                        if (finishing && parameterGesture)
                             return parameterGesture(param, kind, v);
                         if (!validTarget()) return false;
                         return parameterGesture ? parameterGesture(param, kind, v) : strip.edit(id, param, kind, v);
@@ -4954,9 +4957,9 @@ bool DeviceChainStrip::editPairExpected(const DevicePanelData &expected, const e
 }
 bool DeviceChainStrip::editExpected(const DevicePanelData &expected, const std::string &parameter,
                                    engine::ParamEventKind kind, double value) {
-    // End must reach the document even after this publication has been superseded. It owns
-    // the exact retained gesture and can cancel that owner without touching a new instance.
-    if (kind == engine::ParamEventKind::End && guardedGesture)
+    // End and Cancel must reach the document even after this publication has been superseded.
+    // It owns the exact retained gesture and can cancel it without touching a new instance.
+    if ((kind == engine::ParamEventKind::End || kind == engine::ParamEventKind::Cancel) && guardedGesture)
         return guardedGesture(expected.id, parameter, kind, value, expected.runtime, expected.instance);
     const auto latest = publication ? publication() : nullptr;
     if (!latest) return false;
