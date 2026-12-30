@@ -2960,6 +2960,9 @@ CLAIMED SC-202, l-builder-d, 2026-12-29 · Separate follow-up to `clipWarpSwitch
 
 CLAIMED K01, core-1, 29 December 2026. adi_editing_day planned ~950 lines plus focused regressions.
 
+K01 · 30 December 2026 · adi_editing_day planned ~950, final 1,077 additions including guide. Two hours passed (29,184 edits), six hours passed (49,152 edits, 96/219 commands). Two fixture corrections, no confirmed product defect. Merged 8492db653. Linux Werror passed adi_editing_day (25.07 s) and adi_project_files_tests (11.20 s). Full Linux build ran out of disk. Full suite and GUI go to the lead's Windows gate per the 10:00 note.
+For win: codex/editing-day at bc5b22e68 is ready
+
 ## Test round time · core-2 · 29 December 2026
 
 CLAIMED K02, core-2, 29 December 2026. Plan ~500 lines for group selection, count checks, CTest scheduling and event waits.
