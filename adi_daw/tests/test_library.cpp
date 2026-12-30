@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "adi/library/index.hpp"
 #include "adi/media/media_ops.hpp"
+#include "adi/ui/library_listing.hpp"
 #include "adi/store.hpp"
 #include "temp_directory.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -12,6 +13,15 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 #include <tuple>
+#if !defined(_WIN32)
+#include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#endif
 namespace {
 using namespace adi;
 namespace fs=std::filesystem;
@@ -367,6 +377,96 @@ void vanishedDirectoryKeepsSiblings() {
               entries.front().relativePath == "kept",
           "a directory removed before descent does not discard the surviving scan entries");
 }
+class RefuseDirectoryRead {
+public:
+    explicit RefuseDirectoryRead(fs::path folder) : folder_(std::move(folder)) {
+#if defined(_WIN32)
+        if (GetNamedSecurityInfoW(folder_.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                  &previous_, nullptr, &descriptor_) != ERROR_SUCCESS)
+            return;
+        EXPLICIT_ACCESSW deny{};
+        wchar_t user[] = L"CURRENT_USER";
+        BuildExplicitAccessWithNameW(&deny, user, FILE_LIST_DIRECTORY, DENY_ACCESS, NO_INHERITANCE);
+        PACL updated = nullptr;
+        if (SetEntriesInAclW(1, &deny, previous_, &updated) != ERROR_SUCCESS)
+            return;
+        applied_ = SetNamedSecurityInfoW(const_cast<wchar_t*>(folder_.c_str()), SE_FILE_OBJECT,
+                                         DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr) == ERROR_SUCCESS;
+        LocalFree(updated);
+#else
+        if (::geteuid() == 0)
+            return;
+        std::error_code ec;
+        fs::permissions(folder_, fs::perms::none, fs::perm_options::replace, ec);
+        applied_ = !ec;
+#endif
+    }
+    ~RefuseDirectoryRead() {
+#if defined(_WIN32)
+        if (applied_)
+            (void)SetNamedSecurityInfoW(const_cast<wchar_t*>(folder_.c_str()), SE_FILE_OBJECT,
+                                        DACL_SECURITY_INFORMATION, nullptr, nullptr, previous_, nullptr);
+        if (descriptor_)
+            LocalFree(descriptor_);
+#else
+        std::error_code ignored;
+        if (applied_)
+            fs::permissions(folder_, fs::perms::owner_all, fs::perm_options::replace, ignored);
+#endif
+    }
+    RefuseDirectoryRead(const RefuseDirectoryRead&) = delete;
+    RefuseDirectoryRead& operator=(const RefuseDirectoryRead&) = delete;
+    bool refuses() const {
+        if (!applied_)
+            return false;
+        std::error_code ec;
+        fs::directory_iterator probe(folder_, ec);
+        (void)probe;
+        return ec == std::errc::permission_denied;
+    }
+private:
+    fs::path folder_;
+    bool applied_ = false;
+#if defined(_WIN32)
+    PACL previous_ = nullptr;
+    PSECURITY_DESCRIPTOR descriptor_ = nullptr;
+#endif
+};
+void unreadableSubfolderKeepsSiblings() {
+    Fixture f;
+    const auto blocked = f.root / "restricted";
+    fs::create_directory(blocked);
+    write(blocked / "secret.wav", "hidden");
+    write(f.root / "kept.wav", "kept");
+    {
+        RefuseDirectoryRead lock(blocked);
+        if (!lock.refuses()) {
+            std::printf("SKIP: directory read denial unavailable on this user/filesystem\n");
+            return;
+        }
+        const auto scan = f.scan();
+        const auto entries = f.index->entries();
+        check(scan.ok && scan.files == 1 && entries.size() == 1 && entries.front().relativePath == "kept.wav",
+              "an unreadable subfolder does not abort an indexed Place scan or hide sibling samples");
+        ui::LibraryPlace place{"Read-only", f.root, "folder:test"};
+        std::vector<ui::LibraryFile> unindexed;
+        bool threw = false;
+        try { unindexed = ui::readUnindexedPlace(place, {}); }
+        catch (const std::exception&) { threw = true; }
+        check(!threw && unindexed.size() == 1 && unindexed.front().name == "kept.wav",
+              "an unreadable subfolder does not abort an unindexed Place walk or hide sibling samples");
+        // The unreadable folder itself as a Place root must still report failure.
+        ui::LibraryPlace blockedRoot{"Blocked", blocked, "folder:blocked"};
+        bool rootThrew = false;
+        try { (void)ui::readUnindexedPlace(blockedRoot, {}); }
+        catch (const fs::filesystem_error&) { rootThrew = true; }
+        check(rootThrew, "an unreadable Place root itself still reports an error");
+        check(!f.index->scan(f.volume, "restricted").ok, "an unreadable indexed scan root still reports an error");
+    }
+    const auto restored = f.scan();
+    check(restored.ok && restored.files == 2 && f.index->entries().size() == 2,
+          "the next scan includes the subfolder when access returns");
+}
 void failedCommitReleasesStagedHashes() {
     Fixture f;
     write(f.root / "kept", "kept");
@@ -401,6 +501,7 @@ int main() {
         scanCancellationAndProgress();
         vanishedDuringDiscovery();
         vanishedDirectoryKeepsSiblings();
+        unreadableSubfolderKeepsSiblings();
         failedPublicationReportsNoCounts();
         failedCommitReleasesStagedHashes();
     } catch (const std::exception &e) {
