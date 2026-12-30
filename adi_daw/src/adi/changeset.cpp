@@ -370,13 +370,17 @@ bool agentMayEmit(std::string_view opType) {
     // disk, and the agent has no business asserting what is on the disk.
     // Any media op added later is refused until it is named here.
     if (opType.rfind("media.", 0) == 0) return opType == "media.unlink" || opType == "media.relink";
+    // History, plug-in registration, freeze and capture belong to ADI.
     // The restore ops exist to replay an inverse another op captured, and
     // write what they are given past that op's own checks: raw stream bytes,
     // a lane row, a recording row. Named, not inferred from "has no inverse
     // and is some op's inverse", which would also catch controller.bind, a
     // forward op. arranger.splice, clip.split and clip.join are edits.
-    for (const std::string_view internal : {"automation.restoreLane", "automation.restoreData",
-                                            "cc.restoreStream", "note.restoreNotes", "track.restoreRecording"})
+    for (const std::string_view internal :
+         {"automation.restoreLane", "automation.restoreData", "cc.restoreStream", "note.restoreNotes",
+          "track.restoreRecording", "history.restoreState", "pluginRef.register", "pluginRef.unregister",
+          "track.setFreeze", "group.setFreezeScope", "lane.restore", "chain.restoreMix",
+          "capture.sessionPerformance", "capture.createMidi"})
         if (opType == internal) return false;
     return true;
 }

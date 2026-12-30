@@ -125,8 +125,11 @@ void testGuardrails() {
           "an op nobody registered is refused");
     // The internal restore ops replay a captured inverse past the forward
     // op's checks; each is registered and editable, and each is refused.
-    for (const char* internal : {"automation.restoreLane", "automation.restoreData", "cc.restoreStream",
-                                 "note.restoreNotes", "track.restoreRecording"}) {
+    for (const char* internal :
+         {"automation.restoreLane", "automation.restoreData", "cc.restoreStream", "note.restoreNotes",
+          "track.restoreRecording", "history.restoreState", "pluginRef.register", "pluginRef.unregister",
+          "track.setFreeze", "group.setFreezeScope", "lane.restore", "chain.restoreMix",
+          "capture.sessionPerformance", "capture.createMidi"}) {
         const auto* d = OpRegistry::instance().find(internal);
         check(d && d->scope == Scope::Edit && !d->ephemeral, std::string(internal) + " is a registered edit op");
         check(!agentMayEmit(internal), std::string(internal) + " is internal: the agent may not emit it");
@@ -167,6 +170,18 @@ void testGuardrails() {
           "marker creation stays available while setting prompts is reserved for the user");
     check(edit::row(f.db(), "marker_details", 1) == markerBefore,
           "the user's prompt stays as written");
+
+    for (const auto& internalEdit :
+         {op("history.restoreState", {{"state_hash", "0000"}}),
+          op("pluginRef.register", {{"id", 99}, {"row", Payload::object()}})}) {
+        auto blocked = begin(*f.store, "invoke internal op", "m", kT0);
+        blocked.ops.push_back(internalEdit);
+        check(preview(*f.store, blocked).refusal == Refusal::OpNotAllowed,
+              internalEdit.opType + " is refused by preview");
+        const auto applied = apply(*f.store, blocked);
+        check(applied.refusal == Refusal::OpNotAllowed && journal.headSeq() == markerHead,
+              internalEdit.opType + " cannot commit from an agent");
+    }
 
     const auto baselineOps = count(*f.store, "SELECT COUNT(*) FROM ops");
     Changeset empty = begin(*f.store, "nothing", "m", kT0);
