@@ -3725,3 +3725,18 @@ Test-only 23caa85c1 reproduced all ten on #1021. Focused 29ce19e60 passed four c
 Windows full run on 822c7cce2 PASS. Six validators, 394 core passes and one optional adi_loudness_ffmpeg_tests skip, four UI, four export and four plug-in passes. All 27 GUI targets passed including the six extras. The short branch name failed checkout before the run, so the full check used the exact pushed commit ID.
 
 For win: codex/automation-day at 822c7cce2 is ready on #1021. Overlaps with codex/recording-faults in AutomationPass::advance, codex/escape-cancels-2 in mixer and MIDI dispatch, codex/note-editor-day SC-840 in the controller clock and codex/mixer-day at the mixerDragLive test insertion. Nearby codex/session-rescue-2 adds close after the helper namespace. Windows gate, keep the rate-bearing spans and points with SC-821 wrap logic, the cancel guards around commitVolume and commitPan, and the accepted-only override in MIDI mapping with a fresh snapshot for mute. Keep one controller clock with the finite checks and both test sets. Exercise curved joins, grouped saved-value release, folded native switches and immediate MIDI toggles. Physical controls and live hardware remain unverified.
+
+## Settings, shortcuts and controllers · repairs · 2026-12-31
+
+Planned source/test additions for codex/settings-day on #1021. Check all affected GUI cases at 100 and 150 percent. The last item covers three controls from the broader partial SC-08.
+
+CLAIMED SC-1020, repairs, 2026-12-31 · MIDI input ring overflow, 17/34.
+CLAIMED SC-1021, repairs, 2026-12-31 · MIDI takeover disengagement and settings, 18/22.
+CLAIMED SC-1022, repairs, 2026-12-31 · Relative encoder steps and Learn history, 22/14.
+CLAIMED SC-1023, repairs, 2026-12-31 · Stable controller identity and older mappings, 38/42.
+CLAIMED SC-1024, repairs, 2026-12-31 · Concurrent settings merges and retries, 153/78.
+CLAIMED SC-1025, repairs, 2026-12-31 · Audio defaults and driver selection with the engine off, including Linux, 80/120.
+CLAIMED SC-1026, repairs, 2026-12-31 · Remapped Note Editor actions and menus, 88/48.
+CLAIMED SC-1027, repairs, 2026-12-31 · Computer MIDI Keyboard layouts and shortcuts, 25/75.
+CLAIMED SC-1028, repairs, 2026-12-31 · Remapped Sample Editor, Arrangement and track header shortcuts, 27/89.
+CLAIMED SC-1029, repairs, 2026-12-31 · Editable settings with active readers, part of SC-08, 3/22.
