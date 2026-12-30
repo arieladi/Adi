@@ -421,9 +421,31 @@ void midiPortsCore() {
         const auto ambiguous = reconcileMidiPorts(pair, {{"in:new", "Keys"}});
         check(!ambiguous, "two records of one name and one new port: neither moves");
         auto reused = settings::Value::object();
-        reused["in:1"] = {{"track", true}, {"name", "Keys"}};
+        reused["in:1"] = {{"track", true}, {"mpe", true}, {"remote", true}, {"name", "Keys"}};
         check(!reconcileMidiPorts(reused, {{"in:1", "Pads"}}),
               "another device at a record's identifier does not rename it, so its own device can still find it");
+        const auto padsIdle = midiPortSwitches(reused, "in:1", "Pads");
+        check(!padsIdle.track && !padsIdle.mpe && !padsIdle.remote,
+              "another device at a reused identifier does not steal the displaced device's switches");
+        const auto editedPads = withMidiPortSwitch(reused, "in:1", "track", true, "Pads");
+        const auto padsAfter = midiPortSwitches(editedPads, "in:1");
+        const auto keysReturned = reconcileMidiPorts(editedPads, {{"in:1", "Pads"}, {"in:2", "Keys"}});
+        check(padsAfter.track && !padsAfter.mpe && !padsAfter.remote && settings::validate(*row, editedPads, why) &&
+                  keysReturned && midiPortSwitches(*keysReturned, "in:2").track &&
+                  midiPortSwitches(*keysReturned, "in:2").mpe &&
+                  midiPortSwitches(*keysReturned, "in:2").remote &&
+                  midiPortSwitches(*keysReturned, "in:1").track &&
+                  !midiPortSwitches(*keysReturned, "in:1").mpe,
+              "toggling a switch on the new device preserves the displaced device's record and does not leak its MPE/Remote");
+        check(!editedPads.contains("in:displaced:Keys") &&
+                  !midiPortSwitches(editedPads, "in:displaced:Keys").remote,
+              "SC-868: an unlisted keyboard cannot occupy an unrelated system port identifier");
+        const auto outputs = withMidiPortSwitch(settings::Value::object(), "out:1", "track", true, "Keys");
+        const auto changedOutput = withMidiPortSwitch(outputs, "out:1", "track", false, "Pads");
+        const auto outputBack = reconcileMidiPorts(changedOutput, {{"out:1", "Pads"}, {"out:2", "Keys"}, {"in:2", "Keys"}});
+        check(outputBack && midiPortSwitches(*outputBack, "out:2").track &&
+                  !midiPortSwitches(*outputBack, "out:1").track && !outputBack->contains("in:2"),
+              "SC-868: a returned output keeps its original Track choice separate from an identically named input");
         const auto back = reconcileMidiPorts(reused, {{"in:1", "Pads"}, {"in:2", "Keys"}});
         check(back && back->contains("in:2") && (*back)["in:2"].value("name", std::string()) == "Keys" &&
                   midiPortSwitches(*back, "in:2").track && !back->contains("in:1"),

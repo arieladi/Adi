@@ -63369,6 +63369,22 @@ int main(int argc, char **argv) {
         check(settings.set("midi.ports", settings::Value::object(), {}, refused), "the records cleared again");
     }
     {
+        // A different MIDI device arriving at a reused identifier must not inherit the old device's switches.
+        std::string refused;
+        auto displaced = settings::Value::object();
+        displaced["in:shared"] = {{"track", true}, {"mpe", true}, {"remote", true}, {"name", "MIDI Keyboard"}};
+        check(settings.set("midi.ports", displaced, {}, refused), "seed displaced keyboard record");
+        MidiPortHost::Port pads;
+        pads.id = "in:shared";
+        pads.name = "Pad Controller";
+        pads.input = true;
+        MidiPortHost portHost([&settings] { return settings.get("midi.ports"); }, {pads});
+        check(portHost.ports().size() == 1 && !portHost.ports()[0].switches.track &&
+                  !portHost.ports()[0].switches.mpe && !portHost.ports()[0].switches.remote,
+              "MidiPortHost does not apply a displaced device's switches to a different device on the same id");
+        check(settings.set("midi.ports", settings::Value::object(), {}, refused), "clear displaced test record");
+    }
+    {
         // SC-52: the saved keyboard is still connected when a second one of the same model arrives.
         std::string refused;
         const auto savedTrackDefault = settings.get(settings::kNewMidiInputTrackKey);

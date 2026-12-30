@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 namespace adi::ui {
 // Live's MIDI Ports table, one row per port and direction: Track (the port feeds tracks), Sync and
@@ -43,15 +45,38 @@ inline bool midiPortDefault(const char *field) {
     const auto *row = settings::find(std::string("midi.port.") + field);
     return row != nullptr && row->defaultValue.is_boolean() && row->defaultValue.get<bool>();
 }
+inline bool otherMidiPort(const settings::Value &record, const std::string &name) {
+    const auto stored = record.find("name");
+    return !name.empty() && stored != record.end() && stored->is_string() &&
+           !stored->get_ref<const std::string &>().empty() && stored->get_ref<const std::string &>() != name;
+}
+// Only real endpoints use in: and out: keys. Retain the original direction and all fields for a
+// later unambiguous name match, without borrowing any identifier the backend can hand out.
+inline void keepDisplacedMidiPort(settings::Value &ports, const std::string &id) {
+    const auto existing = ports.find(id);
+    if (existing == ports.end())
+        return;
+    const auto base = "displaced:" + id;
+    auto key = base;
+    for (std::size_t n = 2; ports.contains(key); ++n)
+        key = base + "#" + std::to_string(n);
+    auto previous = std::move(*existing);
+    ports.erase(existing);
+    ports[key] = std::move(previous);
+}
 // Port `id`'s switches from the `midi.ports` record: its own fields where set, the rows' defaults
-// elsewhere.
-inline MidiPortSwitches midiPortSwitches(const settings::Value &ports, const std::string &id) {
+// elsewhere. When `name` is given and the stored record at `id` names a different device, that
+// record belongs to the displaced device and defaults are returned instead.
+inline MidiPortSwitches midiPortSwitches(const settings::Value &ports, const std::string &id,
+                                         const std::string &name = {}) {
     MidiPortSwitches out{midiPortDefault("track"), midiPortDefault("sync"), midiPortDefault("remote"),
                          midiPortDefault("mpe")};
     if (!ports.is_object())
         return out;
     const auto it = ports.find(id);
     if (it == ports.end() || !it->is_object())
+        return out;
+    if (otherMidiPort(*it, name))
         return out;
     const auto read = [&](const char *field, bool &into) {
         if (const auto f = it->find(field); f != it->end() && f->is_boolean())
@@ -69,6 +94,8 @@ inline settings::Value withMidiPortSwitch(settings::Value ports, const std::stri
                                           const std::string &name = {}) {
     if (!ports.is_object())
         ports = settings::Value::object();
+    if (const auto existing = ports.find(id); existing != ports.end() && otherMidiPort(*existing, name))
+        keepDisplacedMidiPort(ports, id);
     auto &record = ports[id];
     if (!record.is_object())
         record = settings::Value::object();
@@ -97,7 +124,12 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
                                                          std::optional<bool> trackForNewInputs = std::nullopt) {
     if (!ports.is_object())
         return std::nullopt;
-    const auto direction = [](const std::string &id) { return id.substr(0, id.find(':') + 1); };
+    const auto direction = [](std::string_view id) {
+        constexpr std::string_view displacedPrefix = "displaced:";
+        if (id.starts_with(displacedPrefix))
+            id.remove_prefix(displacedPrefix.size());
+        return id.substr(0, id.find(':') + 1);
+    };
     const auto nameAt = [](const settings::Value &value, const std::string &id) -> std::optional<std::string> {
         const auto it = value.find(id);
         if (it == value.end() || !it->is_object())
@@ -161,7 +193,7 @@ inline std::optional<settings::Value> reconcileMidiPorts(const settings::Value &
             const bool previousName = !port.name.empty() && std::any_of(records.begin(), records.end(),
                 [&](const auto &entry) {
                     // A connected keyboard keeps its own record. A second one can share its name.
-                    return entry.key().starts_with("in:") && nameAt(ports, entry.key()) == port.name &&
+                    return direction(entry.key()) == "in:" && nameAt(ports, entry.key()) == port.name &&
                            displaced(entry.key());
                 });
             if (previousName)
