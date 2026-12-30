@@ -3460,6 +3460,21 @@ CLAIMED SC-888, core-2, 30 December 2026. Track header and mixer drops. Plan 69 
 CLAIMED SC-889, core-2, 30 December 2026. Copy-In extension handling. Plan 2 source and 16 test lines.
 CLAIMED SC-890, core-2, 30 December 2026. Current Project audio names. Plan 15 source and 33 test lines.
 CLAIMED SC-891, core-2, 30 December 2026. MIDI chooser extensions. Plan 3 source and 6 test lines.
+- SC-880 7bbf61c69 dropAudioPastSessionSlotClip, placement 31/31 twice. Planned source/test +10/+26, actual source +30/-7 and tests +33/-1.
+- SC-391 184d18ac4 truncatedCompressedClip and compressed, playback 12/12, preview 28/28 and PCM 52/52 twice. Planned source/test +35/+73, actual source +44/-8 and tests +82/-1.
+- SC-881 d433b9dca headerBounds, progressive 111/111 twice. Planned source/test +55/+66, actual source +55/-7 and tests +79/-1.
+- SC-882 7053fdccb savedHashesOnSessionOpen, progressive 115/115 and playback 12/12 twice. Planned source/test +50/+34, actual source +47/-36 and tests +43/-0.
+- SC-883 15472a07b unwarpedTransposed, sample defaults 95/95 twice. Planned source/test +5/+55, actual source +5/-2 and tests +59/-1.
+- SC-884 9aa887d66 unreadableSubfolderKeepsSiblings, library 82/82 twice with permission denial. Planned source/test +55/+95, actual source +60/-19 and tests +101/-0.
+- SC-885 c7f51a0b4 media peaks and transient cancellation, 38/38 twice. Planned source/test +6/+10, actual source +18/-3 and tests +54/-0.
+- SC-886 6d480b8b5 assignmentCancellation and decodeCancellation, sample slots 73/73, Warp import 35/35, actions 128/128, offline 170/170 twice. Planned source/test +44/+359, actual source +34/-22 and tests +299/-2.
+- SC-887 2a871e09f cropAudioReleasesDecodePin, material commands 185/185 twice. Planned source/test +19/+52, actual source +15/-6 and tests +43/-1.
+- SC-888 80c307640 midiFileDrop, extracted handlers 10/10 twice, window gate pending. Planned source/test +69/+62, actual source +77/-56 and tests +67/-0.
+- SC-889 6f42c4e95 imports, material commands 187/187 and narrow-conversion probe twice, native Windows gate pending. Planned source/test +2/+16, actual source +5/-3 and tests +16/-0.
+- SC-890 c2ef0ba21 currentProjectAudio, library query twice. Planned source/test +15/+33, actual source +15/-2 and tests +35/-0.
+- SC-891 03927ff59 midiFileDrop, chooser pattern check twice, window gate pending. Planned source/test +3/+6, actual source +3/-1 and tests +6/-0.
+Full Linux core at 03927ff59, warnings as errors, 397 suites in 2011.01 s. 395 passed, one optional loudness comparison skipped (missing external dependency), one failure in adi_library_tests (81/82). Only the existing "worker lowers its own OS priority" assertion failed under the lowest-priority launcher. Three isolated repeats there failed identically, as did three baseline runs on main 8492db653. Two ordinary-priority reruns passed. The new directory permission checks ran and passed. No thresholds or tests changed to accommodate the failure.
+For win: codex/samples-day at 03927ff59 is ready for the Windows gate. No rows omitted. Run the full window set, especially adi_ui_shell_tests / midiFileDrop. Check .clip.adi onto the track header and Mixer, regular projects, mixed drops, Ctrl/Cmd, preview and Undo, and .midi in the actual import chooser. Confirm a Japanese extension with a legacy Windows code page (SC-889), non-elevated folder denial and recovery (SC-884), and native AAC. MSVC, Apple and actual window execution pending.
 
 ## Very large songs · core-3 · 2026-12-30
 
