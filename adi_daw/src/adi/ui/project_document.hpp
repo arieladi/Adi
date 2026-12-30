@@ -650,7 +650,8 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::shared_ptr<const gesture::OwnerToken> owner;
         std::vector<std::vector<AutomationPoint>> spans;
         engine::Session::DriverClock last;
-        bool touched = false, nativeReleased = false, stepped = false, movedSinceTick = false;
+        bool touched = false, nativeReleased = false, stepped = false, movedSinceTick = false,
+             wasOverridden = false;
         void append(std::int64_t sample,double nextValue);
         void hold(std::int64_t sample,double held);
         void advance(const engine::Session::DriverClock &,bool fromTick = false);
@@ -686,6 +687,11 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::string first, second;
     };
     std::vector<StoppedPair> stoppedPairs_;
+    struct PairAutomation {
+        std::weak_ptr<const gesture::OwnerToken> owner;
+        std::optional<std::int64_t> firstLane, secondLane;
+    };
+    std::vector<PairAutomation> pairAutomation_;
     [[nodiscard]] device::DeviceInstance* limiterReductionTarget(
         std::int64_t id, const engine::DeviceRuntimeToken& expected);
     void refreshLimiterReductionSources();
@@ -742,6 +748,7 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct SurfaceGesture {
         std::uint64_t instance = 0;
         std::shared_ptr<const gesture::OwnerToken> owner;
+        std::optional<std::int64_t> unoverriddenLane;
     };
     std::map<std::pair<std::int64_t, std::string>, SurfaceGesture> surfaceGestures_;
     std::function<std::uint32_t(std::int32_t)> graphWorkerCount_;

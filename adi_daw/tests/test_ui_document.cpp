@@ -5978,8 +5978,16 @@ void cancelDeviceSurface(const std::filesystem::path &dir) {
         return request.ref && request.ref->uid == test::kKnobsUid
             ? std::make_unique<test::Knobs>("7", "vst3", "8") : nullptr;
     };
-    struct Case { const char *name; };
-    for (const auto &testCase : {Case{"knob"}}) {
+    struct Case {
+        const char *name;
+        bool pair = false, recording = false, overridden = false, busy = false, save = false;
+    };
+    for (const auto &testCase : {
+             Case{"knob"}, Case{"xy", true}, Case{"overridden", false, false, true},
+             Case{"record", false, true}, Case{"record-xy", true, true},
+             Case{"mixed-xy", true, true, true}, Case{"busy-stop", false, true, false, true},
+             Case{"busy-save", false, true, false, true, true}, Case{"busy-xy", true, true, false, true},
+             Case{"busy-xy-save", true, true, true, true, true}}) {
         const auto verify = [&](bool ok, const char *message) {
             check(ok, (std::string(testCase.name) + " - " + message).c_str());
         };
@@ -6018,15 +6026,17 @@ void cancelDeviceSurface(const std::filesystem::path &dir) {
         auto *knobs = dynamic_cast<test::Knobs *>(doc->session().instanceFor(id));
         verify(knobs != nullptr, "live test device");
         if (!knobs) continue;
+        if (testCase.overridden) verify(doc->overrideAutomationLane(1), "existing override");
         const auto scalar = [&](Event event, double value) {
             return doc->parameterGestureExpected(id, "7", event, value, target->runtime, target->instance);
         };
         const auto head = [&] { return OpJournal(doc->store()).headSeq(); };
         if (std::string_view(testCase.name) == "knob") {
             const auto before = head();
-            for (bool mouseFirst : {true, false}) {
+            for (const auto &[mouseFirst, guarded] : {std::pair{true, true}, std::pair{false, true},
+                                                       std::pair{true, false}, std::pair{false, false}}) {
                 const auto offer = [&](bool mouse, Event kind, double value) {
-                    return mouse ? scalar(kind, value) : doc->parameterGesture(id, "7", kind, value);
+                    return mouse && guarded ? scalar(kind, value) : doc->parameterGesture(id, "7", kind, value);
                 };
                 verify(offer(mouseFirst, Event::Begin, .5), "first surface owns the knob");
                 const bool accepted = offer(!mouseFirst, Event::Begin, .5);
@@ -6039,6 +6049,56 @@ void cancelDeviceSurface(const std::filesystem::path &dir) {
                            knobs->getParam("7").normalized == .5, "only the original surface can release the gesture");
             }
         }
+        using Pair = engine::ParameterPairEvent;
+        std::shared_ptr<const gesture::OwnerToken> owner;
+        const auto pair = [&](Pair event) {
+            const engine::ParameterPair values{{{"7", event == Pair::Begin ? .5 : .7},
+                                                {"8", event == Pair::Begin ? .25 : .75}}};
+            return doc->parameterPairGestureExpected(id, values, event, target->runtime, target->instance, owner);
+        };
+        if (testCase.recording) {
+            doc->setAutomationArmed(true);
+            verify(doc->startRecording(0, 0, false), "record automation");
+        } else {
+            doc->session().transport().play();
+        }
+        std::array<float, 64> left{}, right{};
+        float *outputs[]{left.data(), right.data()};
+        engine::AudioIo io{outputs, nullptr, 2, 0, 64};
+        doc->process(io);
+        const auto before = head();
+        const auto overrides = doc->session().overriddenLanes();
+        verify(testCase.pair ? pair(Pair::Begin) && pair(Pair::Value)
+                             : scalar(Event::Begin, .5) && scalar(Event::Value, .7), "preview accepted");
+        doc->process(io);
+        doc->tick(1);
+        verify(knobs->getParam("7").normalized == .7 && (!testCase.pair || knobs->getParam("8").normalized == .75),
+               "preview changed the live values");
+        if (testCase.recording)
+            verify(doc->session().writingAutomationLanes().contains(1), "writing before Escape");
+        knobs->refuse = testCase.busy;
+        const bool cancelled = testCase.pair ? pair(Pair::Cancel) : scalar(Event::Cancel, .7);
+        verify(cancelled != testCase.busy, "busy device defers restoration");
+        verify(doc->session().writingAutomationLanes().empty() && doc->session().overriddenLanes() == overrides,
+               "Escape restores exactly the initial writing and override sets");
+        knobs->refuse = false;
+        if (!testCase.busy) {
+            const auto feed = doc->parameterFeed().current();
+            const auto *panel = ui::publishedDevice(*feed, id);
+            verify(panel && panel->parameters().size() == 2 && panel->parameters()[0].playing == .5 &&
+                       panel->parameters()[0].overridden == overrides.contains(1) &&
+                       panel->parameters()[1].playing == .25 && !panel->parameters()[1].overridden &&
+                       doc->view().current()->automationOverridden == !overrides.empty() && doc->error().empty(),
+                   "restored sound and automation are published before another tick");
+        }
+        if (testCase.save) verify(doc->requirePluginState(), "save fence settles the cancelled preview");
+        if (testCase.recording) doc->stopRecording();
+        doc->tick(2);
+        verify(knobs->getParam("7").normalized == .5 && knobs->getParam("8").normalized == .25 &&
+                   doc->session().overriddenLanes() == overrides, "original sound and overrides after the next frame");
+        verify(head() == before && !doc->store().getAutomationData(1, {}) && !doc->store().getAutomationData(2, {}),
+               "neither Stop nor Save can commit cancelled automation");
+        verify(scalar(Event::Begin, .5) && scalar(Event::Cancel, .5), "fresh drag after cancellation");
         doc->release();
     }
 }
