@@ -3229,3 +3229,7 @@ SC-681 · checkMixTimeCommands in mixChannelNavigation and mixViewShell. J108 K1
 d85b5d852 passed all 3,520 checks in eight focused groups, including 1,051 Mix View checks. Windows with warnings as errors passed six validators, all four UI suites and all 27 GUI workflow targets (24 additional suites). Per the final review request, the unchanged core was covered by the earlier full run at b540059c1.
 
 For win: codex/keyboard-focus-2 at d85b5d852 is ready against #1020 (b7f72dcc8).
+
+## Bounce coverage repairs · core-2 · 30 December 2026
+
+CLAIMED K03d, core-2, 30 December 2026. Review B1 to B5 and four gaps. Plan 160 source and 360 test lines.
