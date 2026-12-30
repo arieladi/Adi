@@ -826,3 +826,18 @@ Main a191e7a88 on Windows, 1200 × 720, 29–30 December.
 SC-547 reproduction. Enlarge Main from 88 to 198 pixels. With the grid at 1/2, pull the bar 4 breakpoint down from 189.55 to 120 BPM, from (496,620) to (495,633). It lands at 3.3.1, beat 10. Undo and pull straight down or finish one pixel to the right instead. Both keep bar 4, beat 12. In src/juce/ui_arrangement.cpp lines 8182–8188 any horizontal travel applies geo.snap(wanted, false), rounding down. This concerns the snap rule during the drag.
 
 QUESTION FOR WIN: Should a value drag keep the original beat until horizontal movement reaches the usual drag threshold, or keep the present floor snap for even one pixel? I recommend the threshold. No change made.
+
+## A minute of audio takes over a minute from Export · Codex work seat · 30 December 2026
+
+Main a191e7a88, Windows Debug, 30 December. Both 60-second stereo WAVs contain exactly the expected number of frames and match direct queue output byte for byte in both channels.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-414 | Works partly | In the window, a 60-second song took 83.55 seconds to write at 44.1 kHz and 65.04 at 48 kHz. The same projects directly through renderWav took 30.01 and 1.69 seconds respectively. Even matching the source rate left the window slower than playback. |
+| SC-506 | Works partly | From Play, File → Export Audio/Video warned that audio would stop. OK, Simple, Whole song, Export to the suggested project destination showed stopped playback and bar progress. Close left Play off at 9.1.1 with “Exported Burst.wav.” and Show in Browser. The second song also wrote successfully. Choose showed the right project and filename in the system Save dialog. My desktop control reported “failed to activate captured window” on Save and on a separate dither popup. I backed up and closed each isolated study process, reopened and used the defaults. No product failure established in Save. The dedicated native Save test passed, as did the other four export probes. |
+
+SC-414 steps. Use 120 BPM, 4/4, two empty MIDI tracks and two audio tracks without devices. Use 48 kHz mono samples. Place 30 short clips in the first eight seconds, then 185 consecutive slices on each audio track over the next 52 seconds, restarting from the sample head on each slice. Export Main, Whole song, WAV 24-bit, Triangular, loudness off, no tail, project rate. Repeat on a copy changing only the project rate. Timed file creation to last write, one run each. Verified 2,646,000 and 2,880,000 frames.
+
+The 60-second queue speed suite passed all nine checks, 19.37×, 17.19× and 14.80× real time for 8, 400 and 950 clips. A local comparison using the same built libraries, the two actual songs, 512-frame blocks, the same encoding and an inline host callback counted 5,173 and 5,630 host calls. For the 48 kHz song, changing placement to absolute time took 1.80 seconds and changing the original to float took 1.51. Neither explains the window delay.
+
+For investigation, src/adi/render/queue.cpp:1261–1277 services the host synchronously every block even with zero devices. src/juce/ui_main.cpp:1518–1522 posts that work to the message loop, and src/adi/render/host_dispatch.hpp waits for completion. The speed suite at tests/test_render_queue.cpp:309–311 bypasses the message loop. The gap is consistent with about 10–11 ms per call. This is a lead to measure, not proof of the cause. I recommend profiling that wait in the real window and testing a device-free path against the same PCM before changing any host scheduling. No claim on this larger change.
