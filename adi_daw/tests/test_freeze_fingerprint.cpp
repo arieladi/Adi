@@ -205,6 +205,12 @@ void groups() {
                "a child's baked balance participates in whole-group cache");
     p.mutation(spec, "UPDATE tracks SET record_armed=1,frozen=1,freeze_media_id=8 WHERE id IN(1,2,10)", false,
                "parking/disarming group members does not alter their musical fingerprint");
+    p.mutation(spec, "INSERT INTO track_outputs VALUES(10,'ext_out','ext:stereo:2')", false,
+               "SC-628: the frozen group's own Audio To stays live");
+    p.mutation(spec, "INSERT INTO track_outputs VALUES(2,'sends_only',NULL)", true,
+               "SC-628: a child's Audio To changes the group's sum");
+    p.mutation(spec, "INSERT INTO track_inputs(track_id,source_track_id,tap) VALUES(2,1,'post_fx')", false,
+               "SC-277: a frozen group's child hears no Audio From, so it stays outside the render");
     p.mutation(
         spec, "INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(3,'audio','New child',10,2)",
         true, "new group membership invalidates an old bus render");

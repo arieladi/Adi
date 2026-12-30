@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -125,6 +126,13 @@ std::string describeDiff(const std::set<Object>& a, const std::set<Object>& b) {
     return s.empty() ? " <none>" : s;
 }
 
+/// ADI's own reason when it opened an older song without upgrading it, to print beside a failed check.
+std::string refusalOf(const std::unique_ptr<Store>& s) {
+    if (!s || s->upgradedFromMinor()) return {};
+    return std::string(" -- opened ") + (s->readOnly() ? "read-only" : "for writing") + ", not upgraded; cause: \"" +
+           s->upgradeRefusalCause() + "\"; message: \"" + s->lastError() + "\"";
+}
+
 int userVersion(const fs::path& p) {
     SQLite::Database db(media::pathUtf8(p), SQLite::OPEN_READONLY);
     return db.execAndGet("PRAGMA user_version").getInt();
@@ -186,7 +194,7 @@ void testUpgradeEachMinor() {
             auto s = Store::open(p, e);
             check(s != nullptr && e == StoreError::Ok, v + ": opens for writing");
             if (!s) continue;
-            check(s->upgradedFromMinor() == minor, v + ": reports what it upgraded from");
+            check(s->upgradedFromMinor() == minor, v + ": reports what it upgraded from" + refusalOf(s));
             backupPath = s->upgradeBackupPath();
             std::error_code pathError;
             check(!backupPath.empty() && fs::equivalent(backupPath.parent_path(), p.parent_path(), pathError) &&
@@ -281,7 +289,7 @@ void testReadOnlyNeverWrites() {
     auto upgraded = Store::open(p, e);
     check(upgraded && upgraded->upgradedFromMinor() == 1 &&
               !upgraded->db().execAndGet("SELECT value FROM adi_meta WHERE key='project_uuid'").getString().empty(),
-          "the first writable open both upgrades and assigns the project's id");
+          "the first writable open both upgrades and assigns the project's id" + refusalOf(upgraded));
 }
 
 void testNewerMinorUntouched() {
@@ -400,7 +408,7 @@ void testUpgradeCopiesCommittedWal() {
     StoreError error{};
     const auto upgraded = Store::open(p, error);
     check(upgraded && error == StoreError::Ok && !upgraded->upgradeBackupPath().empty(),
-          "writable open migrates after publishing the safety copy");
+          "writable open migrates after publishing the safety copy" + refusalOf(upgraded));
     if (!upgraded || upgraded->upgradeBackupPath().empty())
         return;
     SQLite::Database original(media::pathUtf8(upgraded->upgradeBackupPath()), SQLite::OPEN_READONLY);
@@ -857,7 +865,7 @@ void testSessionMigration() {
     check(project->upgradedFromMinor() == 24 && !backup.empty() && fs::is_regular_file(backup) &&
               fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
               backup.filename().string().rfind("Before upgrade from 1.24-", 0) == 0,
-          "the upgrade is reported and its copy sits in the song's own folder");
+          "the upgrade is reported and its copy sits in the song's own folder" + refusalOf(project));
     if (!backup.empty() && fs::is_regular_file(backup)) {
         // SQLite's backup writes four fields of the file header anew: the
         // change counter (bytes 24-27), the schema cookie (40-43), the
@@ -1094,7 +1102,7 @@ void testSessionOwnership() {
     StoreError error{};
     auto project = Store::open(file, error);
     check(project && error == StoreError::Ok && project->upgradedFromMinor() == 24,
-          "the 1.24 song is upgraded to the current minor");
+          "the 1.24 song is upgraded to the current minor" + refusalOf(project));
     if (!project) return;
     auto& db = project->db();
     db.exec("INSERT INTO tracks(id,kind) VALUES(10,'midi'),(20,'audio');"
@@ -1343,7 +1351,7 @@ void testMpeMigration() {
     check(project->upgradedFromMinor() == 25 && !backup.empty() && fs::is_regular_file(backup) &&
               fs::canonical(backup.parent_path(), ec) == fs::canonical(file.parent_path(), ec) &&
               backup.filename().string().rfind("Before upgrade from 1.25-", 0) == 0,
-          "the upgrade is reported and its copy sits in the song's own folder");
+          "the upgrade is reported and its copy sits in the song's own folder" + refusalOf(project));
     if (!backup.empty() && fs::is_regular_file(backup)) {
         // SQLite's backup writes the change counter (24-27), the schema cookie
         // (40-43), the version-valid-for number (92-95) and the writer's
@@ -2674,7 +2682,7 @@ void testFadeMigration() {
     const auto backup = project->upgradeBackupPath();
     check(project->upgradedFromMinor() == 23 && !backup.empty() && fs::is_regular_file(backup) &&
               userVersion(backup) == 1023,
-          "the upgrade is reported and the copy made before it is still a 1.23 file");
+          "the upgrade is reported and the copy made before it is still a 1.23 file" + refusalOf(project));
     if (!backup.empty() && fs::is_regular_file(backup)) {
         SQLite::Database original(media::pathUtf8(backup), SQLite::OPEN_READONLY);
         check(clipRows(original) == clipsBefore && !original.tableExists("clip_volume_envelopes") &&
@@ -2741,7 +2749,7 @@ void testFadeMigration() {
     const auto again = buildSongAt23(folder, "twice.adi");
     {
         auto first = Store::open(again, error);
-        check(first && first->upgradedFromMinor() == 23, "first open upgrades");
+        check(first && first->upgradedFromMinor() == 23, "first open upgrades" + refusalOf(first));
     }
     auto second = Store::open(again, error);
     check(second && error == StoreError::Ok && !second->upgradedFromMinor().has_value() &&
@@ -2835,6 +2843,13 @@ std::error_code occupyThenRefuse(const fs::path&, const fs::path& target) {
 }
 std::error_code cannotFlush(const fs::path&) { return std::make_error_code(std::errc::operation_not_supported); }
 std::error_code flushFails(const fs::path&) { return std::make_error_code(std::errc::io_error); }
+std::error_code quotaUsedUp(const fs::path&) {
+#ifdef _WIN32
+    return {1295, std::system_category()}; // ERROR_DISK_QUOTA_EXCEEDED
+#else
+    return {EDQUOT, std::generic_category()};
+#endif
+}
 
 /// A full disk under one folder: SQLite may add no page to a file there.
 struct FullDisk {
@@ -2881,7 +2896,8 @@ std::vector<std::string> namesIn(const fs::path& folder) {
 
 /// The 1.24 song opens to look at, says what to do, is not touched, and Save
 /// As to another folder makes an editable, upgraded song of it.
-void checkOpensWithoutUpgrade(const fs::path& song, StoreError writerRefusal, const std::string& when) {
+void checkOpensWithoutUpgrade(const fs::path& song, StoreError writerRefusal, const std::string& when,
+                              bool noRoom = true) {
     const auto bytes = readFile(song);
     const auto names = namesIn(song.parent_path());
     adi::test::TempDirectory elsewhere("migrate", "another-disk");
@@ -2896,9 +2912,11 @@ void checkOpensWithoutUpgrade(const fs::path& song, StoreError writerRefusal, co
         check(opened->db().execAndGet("SELECT count(*) FROM clips").getInt() == 5 &&
                   opened->db().execAndGet("SELECT count(*) FROM scenes").getInt() == 0,
               when + ": its music is there, and the tables it lacks read as empty");
-        check(opened->lastError().find("space") != std::string::npos &&
+        check((opened->lastError().find("space") != std::string::npos) == noRoom &&
+                  opened->lastError().find("pen it again") != std::string::npos &&
                   opened->lastError().find("Save As") != std::string::npos,
-              when + ": the message names both ways out: " + opened->lastError());
+              when + ": the message names both ways out, and space only where the disk is full: " + opened->lastError());
+        check(!opened->upgradeRefusalCause().empty(), when + ": the technical cause is kept for a log");
         check(!addRemark(*opened), when + ": an edit is refused");
         if (attempt == 0) {
             const auto saved = opened->saveAs(elsewhere.path() / "Saved.adi");
@@ -2932,7 +2950,7 @@ void testSafetyCopyWithoutExclusiveRename() {
         StoreError error{};
         const auto opened = Store::open(song, error);
         check(opened && error == StoreError::Ok && !opened->readOnly() && opened->upgradedFromMinor() == 24,
-              std::string("the song is upgraded for writing (") + toString(error) + ")");
+              std::string("the song is upgraded for writing (") + toString(error) + ")" + refusalOf(opened));
         check(opened && fs::is_regular_file(opened->upgradeBackupPath()) &&
                   userVersion(opened->upgradeBackupPath()) == 1024,
               "the safety copy holds the original version");
@@ -2952,6 +2970,30 @@ void testSafetyCopyWithoutExclusiveRename() {
     check(kept == 1, "the file that took the name is never overwritten");
 }
 
+/// A lease names a file by its inode number on POSIX, and ext4 gives a deleted file's number to the next new file
+/// at once. The safety copy is such a new file: it must not meet the lease of a song that is gone.
+void testDeletedSongsLease() {
+    section("a lease still held on a deleted song does not stop another song's upgrade");
+    adi::test::TempDirectory temp("migrate", "deleted-lease");
+    const auto song = buildOld(temp.path(), 19);
+    std::vector<fs::path> gone;
+    std::vector<std::shared_ptr<media::ProjectFileLease>> leases;
+    for (int i = 0; i < 16; ++i) {
+        gone.push_back(temp.path() / ("gone-" + std::to_string(i)));
+        std::ofstream(gone.back()) << "a song";
+        std::error_code error;
+        leases.push_back(media::ProjectFileLease::openShared(gone.back(), error));
+        check(leases.back() != nullptr, "the song to delete takes its lease: " + error.message());
+    }
+#ifndef _WIN32 // there a leased file cannot be deleted
+    for (const auto& path : gone) fs::remove(path);
+#endif
+    StoreError error{};
+    const auto opened = Store::open(song, error);
+    check(opened && error == StoreError::Ok && !opened->readOnly() && opened->upgradedFromMinor() == 19,
+          std::string("the 1.19 song is upgraded for writing (") + toString(error) + ")" + refusalOf(opened));
+}
+
 void testSafetyCopyFlush() {
     section("a safety copy whose flush is not confirmed");
     for (const bool file : {false, true}) {
@@ -2965,14 +3007,25 @@ void testSafetyCopyFlush() {
         const auto opened = Store::open(song, error);
         check(opened && !opened->readOnly() && opened->upgradedFromMinor() == 24 &&
                   fs::is_regular_file(opened->upgradeBackupPath()),
-              what + " keeps its safety copy and the song is upgraded (" + toString(error) + ")");
+              what + " keeps its safety copy and the song is upgraded (" + toString(error) + ")" + refusalOf(opened));
     }
     adi::test::TempDirectory temp("migrate", "flush-fails");
     const auto song = buildSongAt24(temp.path(), "song.adi");
     media::PublishHooks hooks;
     hooks.syncDirectory = flushFails;
     const SafetyCopyVolume volume(hooks);
-    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a failed flush");
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a failed flush", false);
+    hooks.syncDirectory = quotaUsedUp;
+    Store::setSafetyCopyVolumeForTest(hooks);
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a flush refused by a used-up quota");
+    hooks = {};
+    hooks.syncFile = quotaUsedUp;
+    Store::setSafetyCopyVolumeForTest(hooks);
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a write refused by a used-up quota");
+    hooks = {};
+    hooks.rename = [](const fs::path&, const fs::path&) { return std::make_error_code(std::errc::permission_denied); };
+    Store::setSafetyCopyVolumeForTest(hooks);
+    checkOpensWithoutUpgrade(song, StoreError::MigrationBackupFailed, "a folder that refuses the copy's name", false);
 }
 
 void testUpgradeOnAFullDisk() {
@@ -3027,6 +3080,7 @@ int runAll() {
     testFadeTablesInANewProject();
     testUpgradeSafety();
     testSafetyCopyWithoutExclusiveRename();
+    testDeletedSongsLease();
     testSafetyCopyFlush();
     testUpgradeOnAFullDisk();
     std::printf("\n%s -- %d checks, %d failure(s)\n", g_failures ? "FAILED" : "PASS", g_checks,
