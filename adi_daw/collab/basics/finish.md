@@ -3505,3 +3505,14 @@ CLAIMED SC-764, inspector, 2026-12-30 · While SC-766 waits for a build, prepare
 ## CPU meter · Codex Pro inspector · 2026-12-30
 
 CLAIMED SC-768, inspector, 2026-12-30 · Prepare the Control Bar test during the build pause. Live 12 §37.1.1 p. 954 shows separate Average and Current switches and a single percentage readout. Check both loads together, each separately, Off and loss of the device. Plan 60 source and 55 test lines.
+
+## First bar to last · core-2 · 30 December 2026
+
+CLAIMED SC-1060, core-2, 30 December 2026. Frozen source Pre FX sidechains. Plan 3 source and 88 test lines.
+CLAIMED SC-1061, core-2, 30 December 2026. Warp From Here clip bounds. Plan 75 source and 40 test lines.
+CLAIMED SC-1062, core-2, 30 December 2026. Offline latency, retaps and long-delay render comparisons. Plan 88 source and 330 test lines.
+CLAIMED SC-1063, core-2, 30 December 2026. Uncompensated click and Link timing. Plan 6 source and 80 test lines.
+CLAIMED SC-1064, core-2, 30 December 2026. MIDI takes and slots on audio conversion. Plan 64 source and 90 test lines.
+CLAIMED SC-1065, core-2, 30 December 2026. Record Quantize near take boundaries. Plan 7 source and 37 test lines.
+CLAIMED SC-1066, core-2, 30 December 2026. Portable sample state when copying. Plan 8 source and 19 test lines.
+CLAIMED SC-1067, core-2, 30 December 2026. Expired fades in Warp as Loop. Plan 29 source and 44 test lines.
