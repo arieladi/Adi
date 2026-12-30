@@ -372,12 +372,14 @@ struct PrefixPending {};
 struct WavSource {
     struct File {
         fs::path path;
-        bool pinned;
-        File(const fs::path& input, bool decode, std::stop_token stop)
-            : path(!decode ? input : stop.stop_possible() ? audio::defaultDecodeCache().playable(input, stop)
-                                                         : audio::playableFile(input)), pinned(path != input) {}
+        audio::DecodeCache* pin;
+        File(const fs::path& input, bool decode, std::stop_token stop, audio::DecodeCache* cache)
+            : path(!decode ? input : cache ? cache->playable(input, stop)
+                   : stop.stop_possible() ? audio::defaultDecodeCache().playable(input, stop)
+                                          : audio::playableFile(input)),
+              pin(path == input ? nullptr : cache ? cache : &audio::defaultDecodeCache()) {}
         ~File() {
-            if (pinned) try { audio::defaultDecodeCache().release(path); } catch (...) {}
+            if (pin) try { pin->release(path); } catch (...) {}
         }
     };
     // Destroy the stream before releasing the decode cache pin. Windows
@@ -386,8 +388,9 @@ struct WavSource {
     audio::WavReader wav;
     std::mutex mutex;
 
-    explicit WavSource(const fs::path& path, bool decode = false, std::stop_token stop = {})
-        : file(path, decode, stop), wav(file.path) {}
+    explicit WavSource(const fs::path& path, bool decode = false, std::stop_token stop = {},
+                       audio::DecodeCache* cache = nullptr)
+        : file(path, decode, stop, cache), wav(file.path) {}
     void read(std::uint64_t first, float* out, std::uint32_t count) {
         // Page workers can read different offsets from this file. Seek and
         // read share a cursor and must run together, off the audio thread.
@@ -1685,40 +1688,39 @@ ClipPlayback::ClipPlayback(std::shared_ptr<const ClipProject> project, Transport
                                                      "progressive source differs from its saved BLAKE3");
                     }
                 };
-                if(a->warpEnabled || pitch) {
+                const bool streamingWarp = !pitch && (nativeWarp || r3Mode);
+                const bool plain = !a->warpEnabled && !pitch;
+                if (!plain) {
                     if(info.channels<1 || info.channels>64)
                         throw std::runtime_error("source channel count outside supported bounds");
                     clip->channels=static_cast<std::uint16_t>(info.channels);
                     clip->sourceRate=info.sampleRate;
                     sourceFrames=info.frames;
-                    if (!pitch && (nativeWarp || r3Mode) && info.frames && *info.frames) {
-                        if (truncatedSource) {
-                            verifyTruncatedSource();
-                            clip->reader = opened.decoded.lock();
-                            if (!clip->reader) {
-                                clip->reader = std::make_shared<WavSource>(clip->path, true);
-                                opened.decoded = clip->reader;
-                            }
-                        } else {
-                            auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
-                            clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
+                }
+                if (plain || (streamingWarp && info.frames && *info.frames)) {
+                    if (truncatedSource) {
+                        verifyTruncatedSource();
+                    } else if (info.frames && *info.frames) {
+                        auto& service = decoder ? *decoder : audio::defaultProgressiveDecoder();
+                        try {
+                            clip->progressive = service.openSaved(clip->path, info, source->hashBlake3);
+                        } catch (const audio::ProgressiveCapacity&) {
+                            // The source passed digest verification. Decode on the owner
+                            // below without admitting another progressive worker job.
                         }
                     }
-                } else if(truncatedSource) {
-                    verifyTruncatedSource();
-                } else if(info.frames && *info.frames) {
-                    auto& service=decoder?*decoder:audio::defaultProgressiveDecoder();
-                    clip->progressive=service.openSaved(clip->path,info,source->hashBlake3);
-                    clip->channels=static_cast<std::uint16_t>(clip->progressive->info().channels);
-                    clip->sourceRate=clip->progressive->info().sampleRate;
-                    sourceFrames=*clip->progressive->info().frames;
-                }
-            }
-            if(!clip->reader && !clip->progressive && !a->warpEnabled && !pitch) {
-                clip->reader = opened.decoded.lock();
-                if (!clip->reader) {
-                    clip->reader = std::make_shared<WavSource>(clip->path, true);
-                    opened.decoded = clip->reader;
+                    if (clip->progressive) {
+                        clip->channels=static_cast<std::uint16_t>(clip->progressive->info().channels);
+                        clip->sourceRate=clip->progressive->info().sampleRate;
+                        sourceFrames=*clip->progressive->info().frames;
+                    } else {
+                        clip->reader = opened.decoded.lock();
+                        if (!clip->reader) {
+                            clip->reader = std::make_shared<WavSource>(clip->path, true, std::stop_token{},
+                                                                       decoder ? &decoder->cache() : nullptr);
+                            opened.decoded = clip->reader;
+                        }
+                    }
                 }
             }
             if(clip->reader) {
@@ -3020,7 +3022,7 @@ bool ClipPlayback::readsNativePcm(std::int64_t clipId) const noexcept {
     const auto found = std::ranges::find_if(impl_->clips, [&](const auto& clip) { return clip->clipId == clipId; });
     if (found == impl_->clips.end()) return false;
     const auto& clip = **found;
-    return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive && clip.sourceRate == clip.rate && clip.reader && !clip.reader->file.pinned;
+    return !clip.prepared && !clip.streamingWarp && !clip.r3Warp && !clip.progressive && clip.sourceRate == clip.rate && clip.reader && !clip.reader->file.pin;
 }
 void ClipPlayback::stallForTest(bool v) noexcept { impl_->stalled.store(v,std::memory_order_release); }
 void ClipPlayback::setRequestSnapshotProbeForTest(const RequestSnapshotProbeForTest* probe) noexcept {

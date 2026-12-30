@@ -171,6 +171,49 @@ void savedHashesOnSessionOpen() {
     check(wait([&] {return job->snapshot().status != ProgressiveStatus::Pending;}) &&
               job->snapshot().status == ProgressiveStatus::Complete && cold.sourceHashReads() == 3,
           "a matching cold source is checked at admission and before publishing its decode");
+
+    // Opening > 32 distinct cold compressed sources must fall back past the 32-job progressive cap.
+    {
+        DecodeCache coldMany(root / "cold-many", {1ULL << 30, 0}, cacheHooks());
+        Pause hold;
+        ProgressiveDecoder coldManyDecoder(coldMany, hold.hooks(1), 2);
+        auto manyOwner = std::make_unique<engine::Session>();
+        auto& many = *manyOwner;
+        engine::SessionSpec manySpec{2, 48000, 64};
+        manySpec.progressiveDecoder = &coldManyDecoder;
+        many.graph().setFadeFrames(0);
+        const bool loaded = many.load(*store, {}, manySpec);
+        bool allAvailable = loaded && many.clips()->problems().empty();
+        for (int id = 1; id <= 50 && allAvailable; ++id)
+            allAvailable = !many.clipPlaybackUnavailable(id);
+        check(allAvailable,
+              "opening fifty distinct uncached FLAC clips keeps clips 33..50 available instead of failing at the 32-job cap");
+        const auto pins = coldMany.entries();
+        check(pins.size() == 18 && std::all_of(pins.begin(), pins.end(),
+              [](const auto& entry) { return entry.pins == 1; }),
+              "only the eighteen overflow files are pinned in the supplied cache");
+        if (loaded) {
+            many.transport().locate(49LL * 48000);
+            many.transport().play();
+            const bool primed = many.clips()->prime(std::chrono::seconds(10));
+            std::array<float, 64> l{}, r{};
+            std::array<float*, 2> out{l.data(), r.data()};
+            engine::AudioIo block{};
+            block.out = out.data();
+            block.numOut = 2;
+            block.frames = 64;
+            if (primed) many.process(block);
+            bool match = primed && std::any_of(l.begin(), l.end(), [](float value) { return value != 0.f; });
+            for (std::size_t i = 0; i < l.size(); ++i)
+                match = match && l[i] == reference[2 * i] && r[i] == reference[2 * i + 1];
+            check(match, "clip 50 past the 32-job progressive cap renders exact nonzero PCM on a cold cache");
+        }
+        manyOwner.reset();
+        const auto released = coldMany.entries();
+        check(std::all_of(released.begin(), released.end(), [](const auto& entry) { return entry.pins == 0; }),
+              "closing the session releases all fallback pins before the decoder retires");
+        hold.release = true;
+    }
 }
 void changedSavedSourceDimensions() {
     test::TempDirectory temp{"progressive", "saved-source-dimensions"};
