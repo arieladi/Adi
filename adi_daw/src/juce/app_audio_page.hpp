@@ -81,9 +81,12 @@ juce::String openRecordingInput(juce::AudioDeviceManager &, const settings::AppS
 juce::String reopenReturnedAudioDevice(juce::AudioDeviceManager &, const settings::AppSettings &,
                                        const juce::String &chosenOutput, const juce::String &chosenInput,
                                        bool inputPermitted = true);
-// SC-383: `audio.inputDevice` when the user chose No Device: no input, never the system's (which is the
-// empty name, what a first run keeps).
+// SC-383: `audio.inputDevice` / `audio.outputDevice` when the user chose No Device: closed on that
+// side, never the system default (which is the empty name a first run keeps).
 inline constexpr const char *kNoInputDevice = "No Device";
+inline constexpr const char *kNoOutputDevice = "No Device";
+// Input-only devices can clock the transport. Sample audition also needs an active output.
+std::string audioPlaybackProblem(juce::AudioIODevice *, bool engineOff, bool preview);
 // The head of the Settings window's Audio page, as Live 11's (measured 2026-10-27): Audio
 // Device (driver type, input and output devices, Channel Configuration), Sample Rate, and
 // Latency (buffer size, the input, output and overall latencies). It drives the application's

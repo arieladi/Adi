@@ -716,6 +716,8 @@ class AdiRootComponent final : public juce::Component,
     // the engine refresh after an edit belong to whoever owns the document.
     std::function<bool(int)> applicationCommand;
     std::function<void()> openAudioSettings;
+    // Non-empty reason when live playback cannot start (no open audio device or Audio Engine off).
+    std::function<std::string()> audioPlaybackUnavailable;
     bool setCpuOverloadWarning(bool);
     bool needsFirstSave = false;
     std::function<void(const juce::File &)> openProjectFile;

@@ -2682,6 +2682,14 @@ class AdiApplication final : public juce::JUCEApplication,
             return;
         if (!document_ && !bridge_ && !noAudio_ && !audioEngineOff_)
             attachAudio();
+        if (!noAudio_) {
+            const auto why = audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, true);
+            if (!why.empty()) {
+                if (root_)
+                    root_->say(why);
+                return;
+            }
+        }
         previewError_.clear();
         samplePreview_.play(std::move(path), fraction);
     }
@@ -3445,6 +3453,11 @@ class AdiApplication final : public juce::JUCEApplication,
             if (applicationCommand(AppCommands::Settings))
                 settingsWindow_->panel().showPage("Audio");
         };
+        root->audioPlaybackUnavailable = [this]() -> std::string {
+            if (noAudio_)
+                return {};
+            return audioPlaybackProblem(manager_.getCurrentAudioDevice(), audioEngineOff_, false);
+        };
         root->prepareRecordingInput = [this](std::function<void(bool)> complete) {
             return prepareAudioRecording(std::move(complete));
         };
@@ -4045,9 +4058,12 @@ class AdiApplication final : public juce::JUCEApplication,
     }
     // Microphone access arrived: open the input Settings > Audio keeps, as the startup would have.
     void openInputAfterPermission() {
-        if (!bridge_ || manager_.getCurrentAudioDevice() == nullptr)
+        if (!bridge_)
             return;
         const auto setup = audioStartupSetup(*settings_);
+        if (!manager_.getCurrentAudioDevice() &&
+            (setup.outputDeviceName != kNoOutputDevice || setup.inputDeviceName.isEmpty()))
+            return;
         if (setup.inputDeviceName == kNoInputDevice)
             return;
         if (const auto error = openAudioDevice(manager_, setup, *settings_, true); error.isNotEmpty() && root_)
@@ -5972,6 +5988,8 @@ class AdiApplication final : public juce::JUCEApplication,
                                 return;
                             }
                             if (applied) {
+                                if (!manager_.getCurrentAudioDevice() && document_)
+                                    document_->stopDetachedTransport();
                                 if (bridge_)
                                     bridge_->acknowledgeDeviceSetup();
                                 if (root_)
@@ -6126,6 +6144,8 @@ class AdiApplication final : public juce::JUCEApplication,
             const auto choice = std::exchange(userDeviceChoice_, std::nullopt);
             watch.userChose = choice && hasDevice && *choice == setup;
             watch.chosenOutput = settings_->get("audio.outputDevice").get<std::string>();
+            if (watch.chosenOutput == kNoOutputDevice)
+                watch.chosenOutput.clear();
             watch.chosenInput = settings_->get("audio.inputDevice").get<std::string>();
             if (!inputPermitted || watch.chosenInput == kNoInputDevice)
                 watch.chosenInput.clear(); // SC-383: No Device holds nothing to come back to
@@ -6181,12 +6201,14 @@ class AdiApplication final : public juce::JUCEApplication,
         std::string why;
         // Keep deferred input choices and leave the system's recording input unnamed.
         const auto keptInput = settings_->get("audio.inputDevice").get<std::string>();
+        const auto keptOutput = settings_->get("audio.outputDevice").get<std::string>();
+        const bool keepOutputChoice = keptOutput == kNoOutputDevice && setup.outputDeviceName.isEmpty();
         const bool keepInputChoice = !inputPermitted || (systemRecordingInput_ && keptInput.empty()) ||
                                      (keptInput == kNoInputDevice && setup.inputDeviceName.isEmpty());
         if (!settings::keepGrant(*settings_,
                                  {type.toStdString(), keepInputChoice ? keptInput : setup.inputDeviceName.toStdString(),
-                                  setup.outputDeviceName.toStdString(), static_cast<int>(setup.sampleRate),
-                                  setup.bufferSize},
+                                  keepOutputChoice ? keptOutput : setup.outputDeviceName.toStdString(),
+                                  static_cast<int>(setup.sampleRate), setup.bufferSize},
                                  {}, why))
             report(why);
         if (!settings_->save(why))

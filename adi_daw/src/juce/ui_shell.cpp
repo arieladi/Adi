@@ -3089,6 +3089,9 @@ bool AdiRootComponent::locate(std::int64_t tick, bool fromInsertMarker) {
 }
 bool AdiRootComponent::playFrom(std::int64_t tick) {
     const bool start = !mailbox_.desiredPlaying();
+    if (start && audioPlaybackUnavailable)
+        if (const auto why = audioPlaybackUnavailable(); !why.empty())
+            return fail(why);
     if (start && mailbox_.playbackBlocked())
         return fail("Wait for the background render before starting playback.");
     if (!mailbox_.hasRoom(start ? 2 : 1))
@@ -9098,6 +9101,9 @@ bool AdiRootComponent::command(int id) {
             return fail("Select a clip or a range of time first.");
         if (isRecording())
             return fail("Stop recording before playing the selection.");
+        if (audioPlaybackUnavailable)
+            if (const auto why = audioPlaybackUnavailable(); !why.empty())
+                return fail(why);
         if (mailbox_.playbackBlocked())
             return fail("Wait for the background render before starting playback.");
         if (!mailbox_.hasRoom())
@@ -9122,6 +9128,9 @@ bool AdiRootComponent::command(int id) {
         const bool rewind = id == AppCommands::Stop && !wasPlaying;
         const bool play = id != AppCommands::Stop && !wasPlaying;
         const bool fromMarker = play && id == AppCommands::PlayStop;
+        if (play && audioPlaybackUnavailable)
+            if (const auto why = audioPlaybackUnavailable(); !why.empty())
+                return fail(why);
         if (play && mailbox_.playbackBlocked())
             return fail("Wait for the background render before starting playback.");
         // Stop clears a waiting request even if the driver cannot accept another command.
