@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -1240,6 +1242,318 @@ inline void cropEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::in
         if (!edges.empty()) edit.ops.push_back(controllers::writeRequest(address, edges));
         if (!removed.empty()) edit.ops.push_back(controllers::deleteRequest(address, removed));
     }
+}
+namespace midi_envelope_edit {
+inline float fitBezierTension(double targetMid) noexcept {
+    double lo = -1.0, hi = 1.0;
+    for (int i = 0; i < 32; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        if (engine::curveShape(static_cast<std::uint8_t>(engine::CurveShape::Bezier), 0.5, mid) > targetMid)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return static_cast<float>(0.5 * (lo + hi));
+}
+inline void pushOrMerge(std::vector<controllers::Point> &dst, std::int64_t time, double value, std::uint8_t curve,
+                        float tension, std::uint8_t flags = 0) {
+    const double clamped = std::clamp(value, 0.0, 1.0);
+    if (!dst.empty() && dst.back().timeTicks == time) {
+        if (std::abs(dst.back().value - clamped) <= 1e-12) {
+            dst.back().value = clamped;
+            dst.back().curve = curve;
+            dst.back().tension = tension;
+            dst.back().flags = flags;
+            return;
+        }
+        dst.back().curve = 0;
+        dst.back().tension = 0.0f;
+    }
+    dst.push_back({0, time, clamped, tension, curve, flags});
+}
+inline void emitBezierPiece(std::vector<controllers::Point> &dst, const controllers::Point &a,
+                            const controllers::Point &b, std::int64_t t0, std::int64_t t1, std::int64_t shift,
+                            int depth = 0) {
+    const double width = static_cast<double>(b.timeTicks) - static_cast<double>(a.timeTicks);
+    const double fa = (static_cast<double>(t0) - static_cast<double>(a.timeTicks)) / width;
+    const double fb = (static_cast<double>(t1) - static_cast<double>(a.timeTicks)) / width;
+    const double va = t0 == a.timeTicks ? a.value : engine::curveValue(a.value, b.value, fa, a.curve, a.tension);
+    const double vb = t1 == b.timeTicks ? b.value : engine::curveValue(a.value, b.value, fb, a.curve, a.tension);
+    if (std::abs(vb - va) <= 1e-12 || t1 - t0 <= 1) {
+        pushOrMerge(dst, t0 + shift, va, 1, 0.0f, t0 == a.timeTicks ? a.flags : std::uint8_t{0});
+        pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, t1 == b.timeTicks ? b.flags : std::uint8_t{0});
+        return;
+    }
+    const double vm = engine::curveValue(a.value, b.value, 0.5 * (fa + fb), a.curve, a.tension);
+    const float tension = fitBezierTension(std::clamp((vm - va) / (vb - va), 0.0, 1.0));
+    constexpr auto kBezier = static_cast<std::uint8_t>(engine::CurveShape::Bezier);
+    double maxErr = 0.0;
+    for (const double q : {0.125, 0.25, 0.75, 0.875}) {
+        const double approx = engine::curveValue(va, vb, q, kBezier, tension);
+        const double exact = engine::curveValue(a.value, b.value, fa + (fb - fa) * q, a.curve, a.tension);
+        maxErr = std::max(maxErr, std::abs(approx - exact));
+    }
+    if (maxErr > 5e-4 && depth < 6 && t1 - t0 >= 2) {
+        const auto tm = t0 + (t1 - t0) / 2;
+        emitBezierPiece(dst, a, b, t0, tm, shift, depth + 1);
+        emitBezierPiece(dst, a, b, tm, t1, shift, depth + 1);
+        return;
+    }
+    pushOrMerge(dst, t0 + shift, va, kBezier, tension, t0 == a.timeTicks ? a.flags : std::uint8_t{0});
+    pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, t1 == b.timeTicks ? b.flags : std::uint8_t{0});
+}
+inline void emitSegment(std::vector<controllers::Point> &dst, const controllers::Point &a, const controllers::Point &b,
+                        std::int64_t t0, std::int64_t t1, std::int64_t shift) {
+    if (a.curve == static_cast<std::uint8_t>(engine::CurveShape::Hold)) {
+        if (t0 == a.timeTicks || dst.empty() || std::abs(dst.back().value - a.value) > 1e-12 || dst.back().curve != 0)
+            pushOrMerge(dst, t0 + shift, a.value, 0, 0.0f, t0 == a.timeTicks ? a.flags : std::uint8_t{0});
+        return;
+    }
+    if (t0 == a.timeTicks && t1 == b.timeTicks) {
+        pushOrMerge(dst, t0 + shift, a.value, a.curve, a.tension, a.flags);
+        pushOrMerge(dst, t1 + shift, b.value, 0, 0.0f, b.flags);
+        return;
+    }
+    const double width = static_cast<double>(b.timeTicks) - static_cast<double>(a.timeTicks);
+    const double fa = (static_cast<double>(t0) - static_cast<double>(a.timeTicks)) / width;
+    const double fb = (static_cast<double>(t1) - static_cast<double>(a.timeTicks)) / width;
+    const double va = t0 == a.timeTicks ? a.value : engine::curveValue(a.value, b.value, fa, a.curve, a.tension);
+    const double vb = t1 == b.timeTicks ? b.value : engine::curveValue(a.value, b.value, fb, a.curve, a.tension);
+    const std::uint8_t startFlags = t0 == a.timeTicks ? a.flags : std::uint8_t{0};
+    const std::uint8_t endFlags = t1 == b.timeTicks ? b.flags : std::uint8_t{0};
+    const double w = fb - fa;
+    if (a.curve == static_cast<std::uint8_t>(engine::CurveShape::Linear) || a.tension == 0.0f) {
+        pushOrMerge(dst, t0 + shift, va, 1, 0.0f, startFlags);
+        pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
+        return;
+    }
+    if (a.curve == static_cast<std::uint8_t>(engine::CurveShape::Exp) ||
+        a.curve == static_cast<std::uint8_t>(engine::CurveShape::Log)) {
+        const float subT = static_cast<float>(std::clamp(static_cast<double>(a.tension) * w, -1.0, 1.0));
+        pushOrMerge(dst, t0 + shift, va, a.curve, subT, startFlags);
+        pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
+        return;
+    }
+    if (a.curve == static_cast<std::uint8_t>(engine::CurveShape::SCurve)) {
+        constexpr auto kExp = static_cast<std::uint8_t>(engine::CurveShape::Exp);
+        constexpr auto kLog = static_cast<std::uint8_t>(engine::CurveShape::Log);
+        if (fb <= 0.5) {
+            pushOrMerge(dst, t0 + shift, va, kExp,
+                        static_cast<float>(std::clamp(static_cast<double>(a.tension) * 2.0 * w, -1.0, 1.0)),
+                        startFlags);
+            pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
+        } else if (fa >= 0.5) {
+            pushOrMerge(dst, t0 + shift, va, kLog,
+                        static_cast<float>(std::clamp(static_cast<double>(a.tension) * 2.0 * w, -1.0, 1.0)),
+                        startFlags);
+            pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
+        } else {
+            const auto tMid = a.timeTicks + (b.timeTicks - a.timeTicks) / 2;
+            if (t0 < tMid && tMid < t1) {
+                const double fMid = (static_cast<double>(tMid) - static_cast<double>(a.timeTicks)) / width;
+                const double vMid = engine::curveValue(a.value, b.value, fMid, a.curve, a.tension);
+                pushOrMerge(dst, t0 + shift, va, kExp,
+                            static_cast<float>(std::clamp(static_cast<double>(a.tension) * 2.0 * (fMid - fa), -1.0, 1.0)),
+                            startFlags);
+                pushOrMerge(dst, tMid + shift, vMid, kLog,
+                            static_cast<float>(std::clamp(static_cast<double>(a.tension) * 2.0 * (fb - fMid), -1.0, 1.0)));
+                pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
+            } else {
+                pushOrMerge(dst, t0 + shift, va, 1, 0.0f, startFlags);
+                pushOrMerge(dst, t1 + shift, vb, 0, 0.0f, endFlags);
+            }
+        }
+        return;
+    }
+    emitBezierPiece(dst, a, b, t0, t1, shift);
+}
+inline void appendSlice(const std::vector<controllers::Point> &src, std::optional<std::int64_t> lo,
+                        std::optional<std::int64_t> hi, std::int64_t shift, std::vector<controllers::Point> &dst) {
+    if (src.empty())
+        return;
+    if (lo && *lo < src.front().timeTicks) {
+        if (hi && *hi <= src.front().timeTicks) {
+            if (dst.empty() || std::abs(dst.back().value - src.front().value) > 1e-12 || dst.back().curve != 0)
+                pushOrMerge(dst, *lo + shift, src.front().value, 0, 0.0f);
+            return;
+        }
+        if (!dst.empty() && (std::abs(dst.back().value - src.front().value) > 1e-12 || dst.back().curve != 0))
+            pushOrMerge(dst, *lo + shift, src.front().value, 0, 0.0f);
+    }
+    if (src.size() == 1) {
+        const auto &p = src.front();
+        if ((!lo || p.timeTicks >= *lo) && (!hi || p.timeTicks < *hi))
+            pushOrMerge(dst, p.timeTicks + shift, p.value, 0, 0.0f, p.flags);
+        else if (lo && *lo >= p.timeTicks &&
+                 (dst.empty() || std::abs(dst.back().value - p.value) > 1e-12 || dst.back().curve != 0))
+            pushOrMerge(dst, *lo + shift, p.value, 0, 0.0f);
+        return;
+    }
+    for (std::size_t i = 0; i + 1 < src.size(); ++i) {
+        const auto &a = src[i], &b = src[i + 1];
+        if (a.timeTicks == b.timeTicks) {
+            if ((!lo || a.timeTicks > *lo) && (!hi || a.timeTicks < *hi))
+                pushOrMerge(dst, a.timeTicks + shift, a.value, 0, 0.0f, a.flags);
+            continue;
+        }
+        const auto t0 = lo ? std::max(a.timeTicks, *lo) : a.timeTicks;
+        const auto t1 = hi ? std::min(b.timeTicks, *hi) : b.timeTicks;
+        if (t0 < t1)
+            emitSegment(dst, a, b, t0, t1, shift);
+    }
+    const auto &last = src.back();
+    if (!hi) {
+        if (!lo || last.timeTicks >= *lo)
+            pushOrMerge(dst, last.timeTicks + shift, last.value, 0, 0.0f, last.flags);
+        else if (dst.empty() || std::abs(dst.back().value - last.value) > 1e-12 || dst.back().curve != 0)
+            pushOrMerge(dst, *lo + shift, last.value, 0, 0.0f);
+    } else if ((!lo || last.timeTicks >= *lo) && last.timeTicks < *hi) {
+        pushOrMerge(dst, last.timeTicks + shift, last.value, 0, 0.0f, last.flags);
+    } else if (lo && *lo >= last.timeTicks &&
+               (dst.empty() || std::abs(dst.back().value - last.value) > 1e-12 || dst.back().curve != 0)) {
+        pushOrMerge(dst, *lo + shift, last.value, 0, 0.0f);
+    }
+}
+inline bool samePointShape(const controllers::Point &a, const controllers::Point &b) noexcept {
+    return a.timeTicks == b.timeTicks && a.value == b.value && a.curve == b.curve && a.tension == b.tension &&
+           a.flags == b.flags;
+}
+template <class Transform>
+void applyTimeEdit(NoteEdit &edit, controllers::ReadResult lanes, const char *label, const char *refusalPrefix,
+                   std::int64_t boundary, std::int64_t rightShift, Transform &&transform) {
+    if (!edit.refusal.empty())
+        return;
+    if (!lanes.ok) {
+        edit.refusal = lanes.error;
+        return;
+    }
+    for (auto &lane : lanes.lanes) {
+        if (!lane.error.empty() || !lane.channel || !lane.controller) {
+            edit.refusal = std::string(refusalPrefix) + lane.error;
+            return;
+        }
+        auto &src = lane.points;
+        if (src.empty())
+            continue;
+        std::stable_sort(src.begin(), src.end(),
+                         [](const auto &a, const auto &b) { return a.timeTicks < b.timeTicks; });
+        std::vector<controllers::Point> dst;
+        const auto last = std::max(boundary, src.back().timeTicks);
+        const auto first = src.front().timeTicks;
+        constexpr auto maxTick = std::numeric_limits<std::int64_t>::max();
+        if (last > maxTick - rightShift || (first < 0 && last > maxTick + first)) {
+            edit.refusal = std::string(refusalPrefix) + "The edited time is out of range.";
+            return;
+        }
+        dst.reserve(src.size() * 2 + 4);
+        transform(src, dst);
+        if (src.size() == dst.size() && std::equal(src.begin(), src.end(), dst.begin(), samePointShape))
+            continue;
+        std::size_t prefix = 0;
+        while (prefix < src.size() && prefix < dst.size() && samePointShape(src[prefix], dst[prefix]))
+            ++prefix;
+        // Keep same-tick vertical pairs intact when modifying the boundary tick.
+        while (prefix > 0 && prefix < dst.size() && dst[prefix].timeTicks == src[prefix - 1].timeTicks)
+            --prefix;
+        const controllers::Address address{lane.id, lane.clipId, static_cast<int>(*lane.channel),
+                                           static_cast<int>(*lane.controller)};
+        bool hasSameTickInSuffix = false;
+        for (std::size_t i = prefix + 1; i < dst.size(); ++i)
+            if (dst[i].timeTicks == dst[i - 1].timeTicks)
+                hasSameTickInSuffix = true;
+        // Pure in-place shift/update of existing records preserves future record strides.
+        if (src.size() == dst.size() && !hasSameTickInSuffix) {
+            std::vector<controllers::Point> written;
+            written.reserve(dst.size() - prefix);
+            for (std::size_t i = prefix; i < dst.size(); ++i) {
+                auto p = dst[i];
+                p.id = src[i].id;
+                written.push_back(p);
+            }
+            if (!written.empty()) {
+                auto req = controllers::writeRequest(address, written);
+                req.label = label;
+                edit.ops.push_back(std::move(req));
+            }
+            continue;
+        }
+        std::unordered_set<std::uint64_t> used;
+        used.reserve(src.size() + dst.size() + 1);
+        std::uint64_t nextId = 0;
+        for (std::size_t i = 0; i < prefix; ++i) {
+            used.insert(src[i].id);
+            if (src[i].id > nextId && src[i].id < std::numeric_limits<std::uint64_t>::max())
+                nextId = src[i].id;
+        }
+        std::vector<std::uint64_t> removed;
+        for (std::size_t i = prefix; i < src.size(); ++i) {
+            removed.push_back(src[i].id);
+            if (src[i].id > nextId && src[i].id < std::numeric_limits<std::uint64_t>::max())
+                nextId = src[i].id;
+        }
+        const auto allocateId = [&]() -> std::uint64_t {
+            do {
+                nextId = nextId == std::numeric_limits<std::uint64_t>::max() ? 1 : nextId + 1;
+            } while (used.contains(nextId));
+            used.insert(nextId);
+            return nextId;
+        };
+        std::vector<controllers::Point> written;
+        written.reserve(dst.size() - prefix);
+        for (std::size_t i = prefix; i < dst.size(); ++i) {
+            auto p = dst[i];
+            p.id = allocateId();
+            written.push_back(p);
+        }
+        if (!removed.empty()) {
+            auto req = controllers::deleteRequest(address, removed);
+            req.label = label;
+            edit.ops.push_back(std::move(req));
+        }
+        if (!written.empty()) {
+            auto req = controllers::writeRequest(address, written);
+            req.label = label;
+            edit.ops.push_back(std::move(req));
+        }
+    }
+}
+} // namespace midi_envelope_edit
+// Duplicate Time / Duplicate Loop on MIDI controller lanes: copies [from, to) after `to`
+// and shifts [to, +inf) by `to - from`, subdividing curved ramps across cut boundaries.
+inline void duplicateTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to,
+                                   const char *label = "Duplicate Time") {
+    const auto length = to - from;
+    if (length <= 0)
+        return;
+    midi_envelope_edit::applyTimeEdit(edit, std::move(lanes), label, "Cannot duplicate this MIDI envelope. ",
+                                      to, length,
+                                      [from, to, length](const auto &src, auto &dst) {
+                                          midi_envelope_edit::appendSlice(src, std::nullopt, to, 0, dst);
+                                          midi_envelope_edit::appendSlice(src, from, to, length, dst);
+                                          midi_envelope_edit::appendSlice(src, to, std::nullopt, length, dst);
+                                      });
+}
+inline void deleteTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to) {
+    const auto length = to - from;
+    if (length <= 0)
+        return;
+    midi_envelope_edit::applyTimeEdit(edit, std::move(lanes), "Delete Time", "Cannot edit this MIDI envelope. ",
+                                      to, 0,
+                                      [from, to, length](const auto &src, auto &dst) {
+                                          midi_envelope_edit::appendSlice(src, std::nullopt, from, 0, dst);
+                                          midi_envelope_edit::appendSlice(src, to, std::nullopt, -length, dst);
+                                      });
+}
+inline void insertTimeEnvelopes(NoteEdit &edit, controllers::ReadResult lanes, std::int64_t from, std::int64_t to) {
+    const auto length = to - from;
+    if (length <= 0)
+        return;
+    midi_envelope_edit::applyTimeEdit(edit, std::move(lanes), "Insert Time", "Cannot edit this MIDI envelope. ",
+                                      from, length,
+                                      [from, length](const auto &src, auto &dst) {
+                                          midi_envelope_edit::appendSlice(src, std::nullopt, from, 0, dst);
+                                          midi_envelope_edit::appendSlice(src, from, std::nullopt, length, dst);
+                                      });
 }
 // Duplicate Time (10.7.2): a copy of the notes that begin in `from` to `to` is placed after it, and
 // the notes that begin at or after `to` move on by its length. Duplicate Loop (10.7.3) is the same

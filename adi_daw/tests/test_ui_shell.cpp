@@ -22156,6 +22156,131 @@ void cropMidiEnvelopes(AppCommands &commands, const std::filesystem::path &dir) 
           trimmed->notes.size() == 1 && trimmed->notes.front().durationTicks == 2 * beat &&
           lanes.ok && lanes.lanes.size() == 1 && lanes.lanes.front().points.size() == 2 &&
           lanes.lanes.front().points.front().timeTicks == 0, ("SC-598: clamp a crop crossing the left edge to the clip " + root.error()).c_str());
+
+    // Duplicate Loop, Duplicate Time, Insert Time and Delete Time keep stepped and curved MIDI controller lanes in sync.
+    check(root.insertMidiClips({2}, 8 * beat, 12 * beat), "insert a looped clip for MIDI envelope time commands");
+    root.frame();
+    const auto thirdId = root.arrangement.geometry.selection.clip;
+    const auto *third = panel.details();
+    if (!third || third->id != thirdId) {
+        check(false, "open the third clip for MIDI envelope time commands");
+        return;
+    }
+    const std::array expRamp{controllers::Point{1, 0, 0.1, 0.6f, static_cast<std::uint8_t>(engine::CurveShape::Exp)},
+                             controllers::Point{2, 4 * beat, 0.9, 0.f, 0}};
+    const std::array sRamp{controllers::Point{1, 0, 0.1, 0.8f, static_cast<std::uint8_t>(engine::CurveShape::SCurve)},
+                           controllers::Point{2, 4 * beat, 0.9, 0.f, 0}};
+    const std::array bezRamp{controllers::Point{1, 0, 0.1, 0.7f, static_cast<std::uint8_t>(engine::CurveShape::Bezier)},
+                             controllers::Point{2, 4 * beat, 0.9, 0.f, 0}};
+    auto thirdSeed = addNote(*third, 0, 4 * beat, 64, 96);
+    thirdSeed.ops.push_back(controllers::writeRequest({250, thirdId, 3, 64}, pedal));
+    thirdSeed.ops.push_back(controllers::writeRequest({251, thirdId, 3, 1}, expRamp));
+    thirdSeed.ops.push_back(controllers::writeRequest({252, thirdId, 3, 11}, sRamp));
+    thirdSeed.ops.push_back(controllers::writeRequest({253, thirdId, 3, 74}, bezRamp));
+    check(root.submitEdits(std::move(thirdSeed.ops)), "seed sustain pedal and curved CC ramps on the looped clip");
+    root.frame();
+    panel.showEnvelopes(false);
+    const auto thirdBefore = controllers::readLanes(document->store(), thirdId);
+    const auto timeEditBase = History(document->store()).head();
+    const auto undoTimeEdit = [&](const char *label) {
+        const bool changed = History(document->store()).head() != timeEditBase;
+        check(changed && root.command(AppCommands::Undo) && History(document->store()).head() == timeEditBase &&
+                  controllers::readLanes(document->store(), thirdId).lanes == thirdBefore.lanes, label);
+        root.frame();
+    };
+    const auto readThirdLane = [&](int cc) {
+        const auto all = controllers::readLanes(document->store(), thirdId);
+        for (const auto &entry : all.lanes)
+            if (entry.controller == cc)
+                return entry.points;
+        return std::vector<controllers::Point>{};
+    };
+    const auto evalPoints = [](const std::vector<controllers::Point> &pts, std::int64_t tick) -> double {
+        if (pts.empty())
+            return -1.0;
+        const auto right = std::upper_bound(pts.begin(), pts.end(), tick,
+                                            [](std::int64_t t, const controllers::Point &p) { return t < p.timeTicks; });
+        if (right == pts.begin())
+            return pts.front().value;
+        const auto &left = *(right - 1);
+        if (right == pts.end() || left.timeTicks == tick || left.curve == 0)
+            return left.value;
+        const double x = static_cast<double>(tick - left.timeTicks) /
+                         static_cast<double>(right->timeTicks - left.timeTicks);
+        return engine::curveValue(left.value, right->value, x, left.curve, left.tension);
+    };
+    const auto evalSource = [&](const std::array<controllers::Point, 2> &src, std::int64_t tick) -> double {
+        const double x = std::clamp(static_cast<double>(tick) / static_cast<double>(4 * beat), 0.0, 1.0);
+        return engine::curveValue(src[0].value, src[1].value, x, src[0].curve, src[0].tension);
+    };
+
+    check(panel.notes.duplicateLoop(), "Duplicate Loop copies sustain pedal and curved ramps with notes");
+    const auto doubled = readThirdLane(64);
+    const auto doubledExp = readThirdLane(1);
+    check(doubled.size() == 4 && doubled[0].timeTicks == 0 && doubled[0].value == 1. &&
+              doubled[1].timeTicks == 3 * beat && doubled[1].value == 0. &&
+              doubled[2].timeTicks == 4 * beat && doubled[2].value == 1. &&
+              doubled[3].timeTicks == 7 * beat && doubled[3].value == 0.,
+          "Duplicate Loop copies the sustain pedal envelope into the second half of the doubled loop");
+    check(std::abs(evalPoints(doubledExp, 2 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(doubledExp, 6 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9,
+          "Duplicate Loop repeats an exponential CC ramp faithfully across both loop halves");
+    undoTimeEdit("one Undo restores the original loop and controller streams");
+
+    panel.notes.selectTime(9 * beat, 10 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Insert), "Insert Time splits ramps and shifts later release");
+    const auto inserted = readThirdLane(64);
+    const auto insertedExp = readThirdLane(1);
+    const auto insertedS = readThirdLane(11);
+    const auto insertedBez = readThirdLane(74);
+    check(inserted.size() == 2 && inserted[0].timeTicks == 0 && inserted[1].timeTicks == 4 * beat,
+          "Insert Time shifts controller breakpoints at or after the selection start");
+    check(std::abs(evalPoints(insertedExp, beat / 2) - evalSource(expRamp, beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(insertedExp, 3 * beat / 2) - evalSource(expRamp, beat)) < 1e-9 &&
+              std::abs(evalPoints(insertedExp, 3 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(insertedS, 3 * beat) - evalSource(sRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(insertedBez, 3 * beat) - evalSource(bezRamp, 2 * beat)) < 2e-3,
+          "Insert Time holds curved ramps across the inserted silence and preserves curve shape before and after");
+    undoTimeEdit("undo Insert Time");
+
+    panel.notes.selectTime(9 * beat, 11 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Delete), "Delete Time cuts curved ramps across both edges");
+    const auto deletedExp = readThirdLane(1);
+    const auto deletedS = readThirdLane(11);
+    const auto deletedBez = readThirdLane(74);
+    check(std::abs(evalPoints(deletedExp, beat / 2) - evalSource(expRamp, beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedExp, beat + beat / 2) - evalSource(expRamp, 3 * beat + beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedS, beat / 2) - evalSource(sRamp, beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedS, beat + beat / 2) - evalSource(sRamp, 3 * beat + beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(deletedBez, beat / 2) - evalSource(bezRamp, beat / 2)) < 2e-3 &&
+              std::abs(evalPoints(deletedBez, beat + beat / 2) - evalSource(bezRamp, 3 * beat + beat / 2)) < 2e-3,
+          "Delete Time subdivides Exp, SCurve and Bezier ramps at both cut boundaries");
+    undoTimeEdit("undo Delete Time on curved ramps");
+
+    panel.notes.selectTime(10 * beat, 12 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Delete), "Delete Time removes sustain release in range without sticking pedal");
+    const auto afterCut = readThirdLane(64);
+    check(afterCut.size() == 2 && afterCut[0].timeTicks == 0 && afterCut[0].value == 1. &&
+              afterCut[1].timeTicks == 2 * beat && afterCut[1].value == 0.,
+          "Delete Time preserves the post-cut sustain release at the splice boundary");
+    undoTimeEdit("undo Delete Time");
+
+    panel.notes.selectTime(9 * beat, 11 * beat);
+    check(panel.notes.timeCommand(NoteEditor::TimeCommand::Duplicate), "Duplicate Time copies curved ramp interior across cuts");
+    const auto dupExp = readThirdLane(1);
+    const auto dupS = readThirdLane(11);
+    const auto dupBez = readThirdLane(74);
+    panel.showEnvelopes(true);
+    root.frame();
+    check(editor.isVisible() && editor.chooseLane(253) && editor.lane() && editor.lane()->points == dupBez,
+          "the visible controller lane shows the duplicated curve");
+    check(std::abs(evalPoints(dupExp, 2 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(dupExp, 4 * beat) - evalSource(expRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(dupExp, 5 * beat + beat / 2) - evalSource(expRamp, 3 * beat + beat / 2)) < 1e-9 &&
+              std::abs(evalPoints(dupS, 4 * beat) - evalSource(sRamp, 2 * beat)) < 1e-9 &&
+              std::abs(evalPoints(dupBez, 4 * beat) - evalSource(bezRamp, 2 * beat)) < 2e-3,
+          "Duplicate Time preserves curved ramp shapes in the original, duplicated copy and shifted tail");
+    undoTimeEdit("one Undo restores all controller streams after Duplicate Time");
 }
 
 void clipControllerEnvelope(AppCommands &commands, const std::filesystem::path &dir) {
@@ -59921,6 +60046,7 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--clip-controller-only") {
+        cropMidiEnvelopes(commands, temp.path());
         clipControllerEnvelope(commands, temp.path());
         std::printf("%d checks, %d failures (MIDI clip controller envelopes)\n", checks, failures);
         return failures ? 1 : 0;

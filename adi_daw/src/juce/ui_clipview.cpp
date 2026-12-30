@@ -1987,9 +1987,19 @@ bool NoteEditor::timeCommand(TimeCommand command) {
         return false;
     const auto window = ClipWindow::of(*clip);
     const auto from = window.toSource(span->first), to = window.toSource(span->second);
-    const bool done = commit(command == TimeCommand::Duplicate ? duplicateTime(*clip, from, to)
-                             : command == TimeCommand::Delete  ? deleteTime(*clip, from, to)
-                                                               : insertTime(*clip, from, to));
+    auto edit = command == TimeCommand::Duplicate ? duplicateTime(*clip, from, to)
+              : command == TimeCommand::Delete    ? deleteTime(*clip, from, to)
+                                                  : insertTime(*clip, from, to);
+    if (edit.refusal.empty()) {
+        auto lanes = controllers::readLanes(panel.root.editStore(), clip->id);
+        if (command == TimeCommand::Duplicate)
+            duplicateTimeEnvelopes(edit, std::move(lanes), from, to);
+        else if (command == TimeCommand::Delete)
+            deleteTimeEnvelopes(edit, std::move(lanes), from, to);
+        else
+            insertTimeEnvelopes(edit, std::move(lanes), from, to);
+    }
+    const bool done = commit(std::move(edit));
     // The deleted time is gone: the insert marker stands where it was.
     if (done && command == TimeCommand::Delete)
         placeMarker(span->first, false);
@@ -2003,6 +2013,10 @@ bool NoteEditor::duplicateLoop() {
     if (length <= 0)
         return false;
     auto edit = duplicateTime(*clip, start, start + length, "Duplicate Loop");
+    if (!edit.refusal.empty())
+        return commit(std::move(edit));
+    duplicateTimeEnvelopes(edit, controllers::readLanes(panel.root.editStore(), clip->id),
+                           start, start + length, "Duplicate Loop");
     if (!edit.refusal.empty())
         return commit(std::move(edit));
     OpRequest loop;
