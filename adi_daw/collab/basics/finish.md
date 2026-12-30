@@ -3175,3 +3175,10 @@ The superseded focus-only run at 720bc0db8 timed out in adi_library_tests at 122
 At b540059c1 all seven focused groups passed (2,469 checks). Full Windows run with ADI_WERROR=ON passed all six validators, 394 core tests with one optional FFmpeg loudness skip, four UI, four export and four plug-in suites. adi_library_tests passed in 2.08 s. All 27 GUI workflow targets passed, including the six run separately after the full run.
 
 For win: codex/keyboard-focus-2 at b540059c1 is ready against #1020 (b7f72dcc8).
+
+## When audio and MIDI both fail to land · Codex Pro recorder · 30 December 2026
+SC-679 · refusedRecordingKeepsMidi · planned +44 / -5, commit +43 / -8. Plain and loop takes retain both reasons and the kept WAV path and gap warning. An empty loop keeps its old warning.
+SC-58 · refusedRecordingKeepsMidi · planned +34 / -2, commit +46 / -6. Suggest Capture MIDI for a track with played material and remaining live history. Test actual recovery after removing the write obstruction and check that Capture consumes the note. Together +88 / -13.
+On unmodified b7f72dcc8 with tests only (4347fed74), the four message checks failed, and Capture recovered both notes. On 566393956 all 100 focused checks and all five focused suites passed. Full run with warnings as errors passed six validators and every suite except the optional FFmpeg skip and one adi_library_tests timeout at 120.50 s. All 27 GUI targets and native export passed.
+Library alone on 566393956 passed in 108.05 s and timed out in 121.86 and 120.23 s. Its explicit 120 s limit takes precedence over CTest's command-line timeout. Same binary and test home directly, 77/77 each in 236.15, 30.64 and 114.66 s. Unmodified main b7f72dcc8 reproduced the timeout in the same slot, 12.97 s pass, 121.14 s timeout, 26.19 and 8.22 s pass. No test deadline changed.
+For win: codex/mixed-take-capture at 566393956 is ready
