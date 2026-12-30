@@ -3394,3 +3394,25 @@ On 9dc99d1de the new checks failed 41 times. Expanded coverage on aacd4f4ba gave
 Full Windows run with warnings as errors on becf24520 reported FAIL. Six validators passed. Of 395 core tests, 392 passed, one optional loudness check skipped, adi_agent_log_tests failed waiting for a lock (15.02 s) and adi_app_control_tests missed a WebSocket reply (17.00 s). Three of four UI suites passed including the shell. adi_ui_document_tests failed take landing and render checks (1653.80 s). Four export and four plug-in suites passed. Three isolated runs each on that same commit all passed. Agent log 1.92, 1.37, 2.41 s. App control 2.90, 3.40, 6.79 s. UI document 899.48, 919.25, 1182.82 s. All 27 GUI workflow targets passed including the rerun and six additional suites.
 
 For win: codex/sc787-tool-keys at becf24520 is ready against #1021 (8492db653). Keep both shortcut guards where codex/keyboard-focus-2 touches the adjacent floating window dispatch.
+
+## MIDI clips and Note Editor · Codex Pro inspector · 2026-12-30
+
+Planned together, 1,500 source and 950 test lines. The eleven commits add 1,212 and remove 265 source lines, add 946 and remove one test line. Counts below are source then tests, excluding the register and the earlier clip-window work.
+
+- SC-840 1ddbbe3fb · tempoRampsAndLateOrigin compares controller phase and sustain with TempoMap, including a late first event. +19/−39, +50.
+- SC-841 6a39cd102 · loopedMidiSplitWrapsStartMarker checks a split and left trim past the first turn, Loop off and exact Undo. +25/−6, +48/−1.
+- SC-842 449994b72 · clipViewMulti checks plain selection then Delete from both sides. +14/−3, +26.
+- SC-843 e281f49a0 · clipViewMulti checks secondary-only transpose and Duplicate, Double in both clips, copied selection and Undo. +166/−62, +37.
+- SC-844 845d6b181 · clipViewMulti covers Paste, Stretch, Velocity drawing, marker drags, typed Velocity and Chance, and Chance Down. +251/−69, +127.
+- SC-845 79d182594 · cropMidiEnvelopes checks four time commands, pedal releases, curve values, one-step Undo and the displayed lane. Bezier pieces use bounded subdivision. +331/−3, +126.
+- SC-846 9d9817d66 · overlaps and clipViewTime cover note and Arrangement quantize collisions, tail trims, on-grid targets, overflow refusal and Undo. The overlap pass uses the journal's checked calculation. +92/−20, +93.
+- SC-847 b24716f4d · metersCountBars and clipViewClipTime check 3/4 and 4/4, negative ruler, grid, panning, selector and wrapped playhead. +100/−36, +110.
+- SC-848 d2d307b5d · clipViewTime checks folded arrows, chord drag, modifier copy and Shift+Up. +154/−22, +60.
+- SC-232 7c907141a · chaseNotesSwitch and chaseFlagsRespectSettings cover Session launches, wraps, CC, pitch, program, nonzero Start and allocation counters. +54/−5, +252.
+- SC-849 f57997d29 · clipControllerEnvelope compares pixels either side of the first pressure point. +6, +17.
+
+Before repairs, the tests alone on 75c575729 failed 14 checks across four core suites, 8 in seams, 7 in note edits and 36 across four shell modes. The old API used its existing bounds and render call. The Session switch also failed through the public interface. After repairs all five focused core suites including note transforms passed, plus seams, window state, note edits and the four modes. Reviewed ten offscreen pictures. After ensuring the Envelopes tab was open for the curve check, the four modes passed 944 checks. No format change.
+
+Full Windows MSVC run on f57997d29 with warnings as errors passed all six validators, 394 core tests with the optional FFmpeg loudness test skipped, all four window checks, four export checks and four plug-in checks. The remaining 24 GUI targets passed on the same commit, covering all 27 GUI suites plus seams in total. The focused shell runs still printed the two 32-byte debug allocations. GCC and Clang were not run here.
+
+For win: codex/note-editor-day at f57997d29 is ready against 8492db653, including codex/clip-window-2 30fe192e3. Check SC-823 on codex/automation-day against SC-840 and keep one controller clock. Reconcile the Session start scan in codex/groove-amount-2 with SC-232, keeping the chase switch and the groove-adjusted times. Also check codex/escape-cancels and codex/midi-tool-preview in the Note Editor. Windows gate should exercise Shift-select across two clips, Delete, Duplicate, Stretch and Chance with Undo, look left of bar 1 and copy a folded chord, then check pedal and curve edits and a Session launch with Chase off and on.
