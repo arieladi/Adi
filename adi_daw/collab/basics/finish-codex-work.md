@@ -866,3 +866,15 @@ Main a191e7a88, 1200 × 720. Open an ordinary one-bar MIDI project and scroll Pl
 | --- | --- | --- |
 | SC-228 | Works | Dropping 1/8 Swing 62% on the clip twice reused the same pool entry. After I dragged Quantize up 35 pixels and Timing down 18, another drop of the factory preset created and assigned a second entry with 0 and 100 while keeping the first at 35 and 82. One Undo removed the new entry and restored the edited assignment. |
 | SC-240 | Works partly | The Base choices matched the Live reading. Widening the Browser exposed Random and Velocity. I set Base to 1/8T, Random to 13 and Velocity to −45. All four percentage drags matched the final pointer distance and saved values. Shift transitions ran in the shell suite only. The missing Place above interrupts saving. Continuing with a separate added folder. |
+
+## Saving a groove, applying it and inserting notes · Codex work seat · 30 December 2026
+
+Main a191e7a88, Windows, staged groove tables and a separate folder under Places.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-240 | Works partly | Reopening kept Base 1/8T and 35, 82, 13, −45 percent. Dragging from the pool to the added folder wrote 18 Swing 62%.agr. After dragging Timing to 79, repeating the save made 18 Swing 62% 2.agr. The first file stayed byte-identical. Neither save added an Undo step. Both appeared in Places. |
+| SC-240 | Works | Dropping the first file on the MIDI clip imported and assigned the 82% version while keeping the 79% entry. One Undo removed the import and restored the previous assignment. Redo restored both changes. Dropping the numbered file on empty MIDI space made a one-beat clip with two editable notes and no extra pool entry. Undo removed only that clip. The assignment and a second insertion survived reopening. Extract Groove on the inserted clip gave Groove with Base 1/16 and 0, 100, 0, 0 percent, matching Live. Undo removed that entry alone. |
+| SC-477 | Works | The requested inventory is present in docs/review/note-editor-inventory-2026-12-20.md. It explicitly compares de6714d05. Its missing Control Bar scale entry is historical. In this build I could see the scale switch, D♯/E♭ and Dorian in the Control Bar and the clip. |
+
+QUESTION FOR WIN: With Snap to Grid checked and 1/1 shown, should a groove file dropped on empty MIDI space start at the nearest grid line like an ordinary file, or keep the exact pointer tick? I recommend the ordinary drop rule for insertion while keeping raw hit testing on an existing clip. At 1200 × 720 with the Arrangement starting at x496, I dropped at x577 near bar 5 and got 5.2.3. Undo and drop at x574 gave 5.1.4. Both are closer to 5.1.1 than 6.1.1. src/juce/ui_arrangement.cpp:12868–12872 passes the raw tick and tests/test_ui_shell.cpp:33375 expects it. Ordinary files use audioDropTick at line 12796. No change made.
