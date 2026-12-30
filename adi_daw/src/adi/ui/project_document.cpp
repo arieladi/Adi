@@ -604,6 +604,23 @@ struct ProjectDocument::MidiRecording {
             return passes.empty() ? std::span<const recording::MidiLinearTake>{} : passes.front().takes;
         }
     };
+    bool canTryCapture(const engine::Session &session) const {
+        // Capture is a separate, bounded live history. A recovered journal
+        // or an empty armed track cannot tell us that the performance is in it.
+        if (recoveredTake)
+            return false;
+        const auto played = [](const Track::Pass &part) {
+            return !part.notes.empty() || !part.controllerPoints.empty();
+        };
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto &track = tracks[i];
+            if ((played(track.capture) || std::ranges::any_of(track.completed, played)) &&
+                session.midiHistoryAvailable(preview[i].track))
+                return true;
+        }
+        return false;
+    }
+
     Placement placements(RowIds &rows, const SnapshotReader &current) {
         Placement placement;
         const auto passCount = loop ? tracks.front().completed.size() + 1 : 1;
@@ -6719,6 +6736,7 @@ std::string recordedTakeMessage(std::size_t clips, const std::string &audioProbl
         message += (hasMidi ? " MIDI recording ended: " : " MIDI was not kept: ") + midiProblem + ".";
     return message;
 }
+constexpr auto captureMidiHint = " Try Capture MIDI for recent input. With playback stopped, it starts at the cursor.";
 std::string attachmentFailure(const engine::AudioRecordingResult &recorded, const std::string &error) {
     return "Could not add the recorded take. " + error + "." + recordingGapNotice(recorded) +
            recordingGaps(recorded) + retainedCaptureLocation(recorded);
@@ -6782,9 +6800,18 @@ void ProjectDocument::finishMidiTake(const MidiRecording &midi, const recording:
         outcome.message += " Record Quantize could not be applied: " + problem + ".";
 }
 ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi, const std::string &audioProblem,
-                                                            const std::string &audioLocation) {
+                                                            const std::string &audioLocation,
+                                                            std::string *midiRefusal) {
     const auto fail = [&](const std::string &why) -> TakeLanded {
-        return {false, {}, "Could not add the recorded take. " + why + "." + audioLocation, false};
+        if (midiRefusal)
+            *midiRefusal = why;
+        auto message = "Could not add the recorded take. " + why + ".";
+        if (!audioProblem.empty())
+            message += " Audio recording ended: " + audioProblem + ".";
+        message += audioLocation;
+        if (!audioProblem.empty() && !store_->readOnly() && midi.canTryCapture(session_))
+            message += captureMidiHint;
+        return {false, {}, std::move(message), false};
     };
     TakeLanded outcome;
     try {
@@ -6834,13 +6861,24 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
 }
 ProjectDocument::TakeLanded ProjectDocument::keepMidiWithoutAudio(MidiRecording &midi,
                                                                   const engine::AudioRecordingResult &recorded,
-                                                                  const std::string &reason) {
+                                                                  const std::string &reason, bool outsideRange) {
     const auto location = retainedCaptureLocation(recorded);
-    auto outcome = commitMidiTake(midi, {}, location);
-    if (!outcome.ok)
-        return {false, {}, attachmentFailure(recorded, reason), false};
-    outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
-                       recordingGapNotice(recorded) + recordingGaps(recorded) + location;
+    std::string midiRefusal;
+    auto outcome = commitMidiTake(midi, {}, location, &midiRefusal);
+    if (!outcome.ok) {
+        outcome.message = attachmentFailure(recorded, reason);
+        if (!midiRefusal.empty()) {
+            outcome.message += " The MIDI could not be added. " + midiRefusal + ".";
+            if (!store_->readOnly() && midi.canTryCapture(session_))
+                outcome.message += captureMidiHint;
+        }
+        return outcome;
+    }
+    if (outsideRange)
+        outcome.message += " Audio stayed in the recording folder because " + reason + "." + location;
+    else
+        outcome.message += " The MIDI was added. The audio could not be added: " + reason + "." +
+                           recordingGapNotice(recorded) + recordingGaps(recorded) + location;
     outcome.audioRefused = true;
     return outcome;
 }
@@ -6858,8 +6896,7 @@ ProjectDocument::TakeLanded ProjectDocument::captureRecentMidi(std::int64_t posi
     if (!session_.readMidiHistories(histories, outcome.message)) return outcome;
     std::erase_if(histories, [this](const auto& history) {
         if (std::any_of(history.events.begin(), history.events.end(), [](const auto& event) {
-                return event.event.type == engine::EventType::NoteOn || event.event.type == engine::EventType::Controller ||
-                       capture::isChannelPitchWheel(event.event);
+                return capture::canStartCapture(event.event);
             })) return false;
         session_.consumeMidiHistories(std::span(&history, 1));
         return true;
@@ -7135,13 +7172,7 @@ void ProjectDocument::pollTakePublication() {
                          : TakeLanded{false, {}, attachmentFailure(take.recorded, error), false});
     };
     const auto keepPlaceableMidi = [&](const std::string &reason) {
-        const auto location = retainedCaptureLocation(take.recorded);
-        auto outcome = commitMidiTake(*take.midi, {}, location);
-        if (outcome.ok) {
-            outcome.message += " Audio stayed in the recording folder because " + reason + "." + location;
-            outcome.audioRefused = true;
-        }
-        finish(std::move(outcome));
+        finish(keepMidiWithoutAudio(*take.midi, take.recorded, reason, true));
     };
     const auto ready = [](auto &task) { return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready; };
     const auto preparePlacement = [&] {

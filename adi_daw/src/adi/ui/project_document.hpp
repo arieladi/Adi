@@ -757,11 +757,13 @@ class ProjectDocument final : public engine::BlockProcessor {
     struct MidiRecording;
     void pollRecording(bool deviceStopped);
     void landTake();
-    TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation);
+    TakeLanded commitMidiTake(MidiRecording &, const std::string &audioProblem, const std::string &audioLocation,
+                              std::string *midiRefusal = nullptr);
     // SC-679: the audio of a mixed take cannot be added; the MIDI still is, and the message says why and
     // where the audio stayed. A plain take with no notes adds an empty MIDI clip, as a take whose audio is
-    // added does. When the MIDI is refused too, or a loop take has no notes, the audio's refusal as before.
-    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason);
+    // added does. Keep both reasons if MIDI also fails. An empty loop has only the audio refusal.
+    TakeLanded keepMidiWithoutAudio(MidiRecording &, const engine::AudioRecordingResult &, const std::string &reason,
+                                    bool outsideRange = false);
     void finishMidiTake(const MidiRecording &, const recording::RecordingEdit &, const SubmitResult &, TakeLanded &);
     void pollTakePublication();
     bool waitForTake(bool forceDetached);
