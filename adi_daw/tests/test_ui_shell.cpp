@@ -45235,6 +45235,28 @@ void unfreezeSelectedTrackArms(AppCommands &commands, const std::filesystem::pat
     check(unfreeze(4) && shown(4) && stored(4) == 0,
           "29 December: unfreezing the selected 3 Audio arms it, as Auto-arm arms any selected track");
 
+    // Undo of Freeze and Flatten unfreeze the selected track too, outside the Unfreeze command. Each
+    // leaves it like any selected track, and Auto-arm arms it. The track is chosen while frozen, so
+    // nothing armed it before.
+    check(freeze(4) && !shown(4), "29 December: 3 Audio frozen once more");
+    select(5);
+    select(4);
+    check(!shown(4) && !shown(5), "29 December: the frozen 3 Audio, chosen again, shows no arm");
+    const bool undone = root.command(AppCommands::Undo);
+    document->synchronise();
+    frame();
+    check(undone && !frozen(4) && shown(4) && stored(4) == 0,
+          "29 December: Undo of Freeze unfreezes the selected 3 Audio, and Auto-arm arms it");
+    check(freeze(4) && !shown(4), "29 December: 3 Audio frozen to be flattened");
+    select(5);
+    select(4);
+    check(!shown(4) && !shown(5), "29 December: the frozen 3 Audio, chosen again, shows no arm");
+    const bool flattened = choose(4, "Bounce Track in Place");
+    document->synchronise();
+    frame();
+    check(flattened && !frozen(4) && shown(4) && stored(4) == 0,
+          ("29 December: Flatten unfreezes the selected 3 Audio, and Auto-arm arms it " + root.error()).c_str());
+
     prefs.set("record.autoArmOnSelect", saved, {}, error);
     commands.reload();
     document->release();
