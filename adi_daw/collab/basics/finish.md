@@ -3283,3 +3283,7 @@ CLAIMED SC-737, core-2, 30 December 2026. J12 1 and format admission. Plan 45 so
 ## Undo and editing faults · core-2 · 30 December 2026
 
 CLAIMED K04a Undo, core-2, 30 December 2026. J11 findings 1, 2, 6 and 8. Plan 160 source and 260 test lines.
+
+## Open plug-in windows and Undo · checker · 30 December 2026
+
+CLAIMED J11 findings 3 and 5, checker, 2026-12-30 · codex/plugin-window-undo. Test pluginWindowStateUndo, trackClipboard and pluginWindows for pending patch edits before Redo, history and snapshot restores, Ungroup, and a displaced editor after same-ID replacement. Plan about 175 test and 40 source lines. No change to saved data.
