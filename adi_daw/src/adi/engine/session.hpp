@@ -440,6 +440,9 @@ public:
         LaunchCaptureBuffer* launchCapture_ = nullptr;
     };
     [[nodiscard]] RenderBlock beginRender() noexcept { return RenderBlock(*this); }
+    /// Owner only. Convert a sample position to musical ticks using the current
+    /// published timing map without entering the driver's render scope.
+    [[nodiscard]] std::int64_t tickAtSample(std::int64_t sample) const noexcept;
 
     /// Owner only. Rebuild a performance clock without changing authored tempo
     /// or replacing device instances. Null restores authored project timing.

@@ -703,6 +703,33 @@ void phaseNudgeDuringPlayback(const std::filesystem::path &path) {
     check(upDelta > normalDelta,
           "SC-358 doc: Phase Nudge Up advances more musical ticks over 40 blocks than 120 BPM");
 
+    // UI-thread phase nudge must not enter the audio driver's render scope or invalidate an active block.
+    {
+        const auto blocksBefore = doc->session().graph().stats().blocks;
+        check(doc->setPhaseNudge(0) && doc->phaseNudge() == 0 &&
+                  doc->session().graph().stats().blocks == blocksBefore,
+              "phase nudge release does not enter the audio render scope");
+
+        std::atomic<bool> inRender{false}, nudged{false};
+        bool renderValid = false, processed = false;
+        std::thread driver([&] {
+            auto render = doc->session().beginRender();
+            inRender.store(true, std::memory_order_release);
+            while (!nudged.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            renderValid = render.valid();
+            processed = render.process(io);
+        });
+        while (!inRender.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        const bool engaged = doc->setPhaseNudge(1);
+        nudged.store(true, std::memory_order_release);
+        driver.join();
+        check(engaged && doc->phaseNudge() == 1 && renderValid && processed &&
+                  doc->session().graph().stats().blocks == blocksBefore + 1,
+              "phase nudge during an active audio block leaves the driver's RenderBlock valid");
+    }
+
     // Stopping clears any active nudge and resets performed tempo on tick().
     doc->mailbox().post(ui::TransportMailbox::Command::Stop);
     doc->process(io);

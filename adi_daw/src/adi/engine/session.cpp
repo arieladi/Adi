@@ -5200,6 +5200,11 @@ void Session::retryReaderSwap() {
         swap.setAwaitingPrime(false);
 }
 
+std::int64_t Session::tickAtSample(std::int64_t sample) const noexcept {
+    const auto* timing = dynamic_cast<const TimingView*>(graph_.currentTransportState());
+    return timing ? timing->tempo.secondsToTicks(static_cast<double>(sample) / timing->sampleRate) : 0;
+}
+
 Session::RenderBlock::RenderBlock(Session& session) noexcept
     : session_(session), graph_(session.graph_.beginRender()) {
     session_.beginScopeRead();
