@@ -549,12 +549,15 @@ class AdiApplication final : public juce::JUCEApplication,
             }
         }
     }
-    void startAfterFirstOpen() {
+    bool startAfterFirstOpen() {
+        // Recovery can leave no document while Settings still owns a MIDI table.
+        if (std::exchange(startedAfterFirstOpen_, true))
+            return false;
         auto &launch = *projectPlugins_.guard;
         if (headlessProbe()) {
             launch.started();
             showStartupNotice();
-            return;
+            return true;
         }
         startLibrary();
         // The catalogue the first project read is listed at once; an Incremental discovery then finds
@@ -641,6 +644,7 @@ class AdiApplication final : public juce::JUCEApplication,
         } else {
             launch.started();
         }
+        return true;
     }
     void startupProblem(const std::string &message) {
         if (diagnosticLog_) diagnosticLog_->write("Startup", message);
@@ -5508,6 +5512,7 @@ class AdiApplication final : public juce::JUCEApplication,
                 check(openedFallback && trackName(firstTrack) != "Default Lead" && !History(document_->store()).canUndo(),
                       "SC-161: removing Default Set falls back cleanly to the built-in blank song");
             }
+            check(!startAfterFirstOpen(), "reopening after recovery keeps the original startup services");
             // Restore a kept line, then advance the backup clock on its new connection.
             const auto reloadFile = exportDoorsProbe_.getSiblingFile("History.adi");
             std::string reloadError;
@@ -6709,7 +6714,7 @@ class AdiApplication final : public juce::JUCEApplication,
     std::function<void()> afterAudioExport_;
     PluginStateQuit pluginStateQuit_;
     juce::ScopedMessageBox pluginStateQuitPrompt_, closeWarning_;
-    bool closing_ = false, quitPosted_ = false;
+    bool closing_ = false, quitPosted_ = false, startedAfterFirstOpen_ = false;
     std::thread render_;
     std::shared_ptr<render::HostDispatch> renderHost_;
     std::future<ExportCompletion> renderDone_;
