@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/undo-faults` at `8eff0f448` — LAND
+
+- **Branch:** `codex/undo-faults` (`8eff0f448`, K04a Undo — J11-1, J11-2, J11-6, J11-8: commits `fdaf35ac3`, `087672875`, `14e2f01e3`, `8eff0f448`)
+- **Diff checked:** `adi_daw/src/adi/{clip_commands.cpp,clip_edit_ops.cpp}`, `adi_daw/src/adi/engine/{realize.{hpp,cpp},session.{hpp,cpp}}`, `adi_daw/src/adi/ui/{op_submitter.hpp,project_document.{hpp,cpp}}`, `adi_daw/src/juce/ui_shell.cpp`, `adi_daw/tests/{test_clip_edit.cpp,test_device_key_routes.cpp,test_ui_shell.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/escape-cancels` (`83659dc3f`), `codex/keyboard-focus-2` (`d85b5d852`), and `codex/midi-tool-preview` (`f1aeb42be`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - **J11-1 (`realize.{hpp,cpp}`, `session.{hpp,cpp}`, `op_submitter.hpp`, `project_document.{hpp,cpp}`):** Resolves device sidechain keys last in `realize()` (after sends, drum returns, and input monitors), omits cyclic keys into `cyclicKeys_` so legacy songs still open/play/repair, and hooks `validateNoSidechainCycle` into `OpSubmitter::beforeCommit` for routing/grouping/device-move edits to roll back any commit that introduces a new sidechain cycle (fast-pathing out when no enabled device sidechain exists).
+  - **J11-2 (`clip_commands.cpp:2212-2229`):** Preserves `lane_id` for take-lane clips in `preparePasteTime` (Duplicate Time & Paste Time) and skips clips whose source take lane no longer exists (`SELECT 1 FROM lanes WHERE id=? AND track_id=? AND kind='take'`).
+  - **J11-6 (`clip_edit_ops.cpp:181`):** Limits `clip_playback_details` fade-domain clearing in `fadeApply` to `!restoring && changesDomain`, keeping pinned fade timing intact on curve-only edits.
+  - **J11-8 (`ui_shell.cpp:8940-8988`):** Unifies wrapped and non-wrapped Arrangement MIDI Crop so both run `cropNotes` + `cropEnvelopes`, update start/end markers in safe order, update `setClipLoop` for non-wrapped looped crops, and resize the Arrangement clip to `target.range`.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Move a device, change a send/key tap, re-parent a track into a Group, or connect routing in a way that feeds a sidechain back into its own source (or open an older song that already has a cyclic sidechain and try to repair it):** **Does NOT corrupt the song with an unplayable cyclic graph or block repairing an old cyclic song.** `OpSubmitter::attachRoutingValidation` (`op_submitter.hpp:512-531`) runs `validateNoSidechainCycle` inside `beforeCommit`, rolling back any transaction that adds a new ID to `cyclicKeys_` (`session.cpp:1569-1580`), while pre-existing `cyclicKeys_` are omitted safely in `realize()` (`realize.cpp:595-598`) and allowed through `baseline` comparison so the user can still edit/repair the song.
+  2. **Duplicate Time or Paste Time across tracks that have take lanes (including after deleting one of the copied take lanes), or change only a fade's curve shape on a pinned-fade clip:** **Does NOT overwrite the main lane with take-lane clips, fail on a deleted take lane, or wipe pinned fade timing.** `preparePasteTime` (`clip_commands.cpp:2214-2229`) checks `lanes` for `kind='take'` (skipping removed take lanes) and retains `core["lane_id"] = lane`; `fadeApply` (`clip_edit_ops.cpp:181`) only clears `in/out_begin_ns`/`end_ns` when `changesDomain` is true.
+  3. **Crop an Arrangement MIDI clip (looped or unlooped, with MIDI controller envelopes) to a time selection and then Undo:** **Does NOT leave uncropped controller envelopes, stale clip markers/loop bounds, or an unresized Arrangement clip.** `ui_shell.cpp:8940-8988` runs `cropEnvelopes`, orders `clip.setStartMarker`/`clip.setEndMarker`, calls `setClipLoop` when looped and non-wrapped, and emits `clip.resize` inside one labeled `midiOps` transaction so a single Undo restores notes, envelopes, markers, loop, and bounds together.
+
+---
+
 ## 2026-12-30 — Review: `codex/recording-faults` at `fbc0ccab3` — LAND
 
 - **Branch:** `codex/recording-faults` (`fbc0ccab3`, K04a recording — J12-1..8, SC-736, SC-737, SC-738: 11 commits `762b83db5`..`fbc0ccab3`)
