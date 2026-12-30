@@ -552,9 +552,19 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
             bool bakesAudioProcessing = false;
             SQLite::Statement devices(
                 store.db(),
-                "SELECT d.id,d.enabled,COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') "
+                "WITH RECURSIVE instruments(id) AS ("
+                " SELECT d.id FROM devices d LEFT JOIN plugin_refs r ON r.id=d.plugin_ref_id"
+                " WHERE d.rack_kind IN ('instrument','drum') OR r.subtype='instrument'"
+                " UNION"
+                " SELECT p.id FROM instruments i JOIN devices d ON d.id=i.id"
+                " JOIN device_chains c ON c.id=d.chain_id"
+                " JOIN devices p ON p.id=c.parent_device_id"
+                " WHERE p.is_rack=1 AND p.rack_kind IS NULL) "
+                "SELECT d.id,d.enabled,"
+                "CASE WHEN i.id IS NOT NULL THEN 'instrument' ELSE COALESCE(NULLIF(p.subtype,''),d.rack_kind,'') END "
                 "FROM devices d JOIN device_chains c ON c.id=d.chain_id "
                 "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id "
+                "LEFT JOIN instruments i ON i.id=d.id "
                 "WHERE c.track_id=? ORDER BY c.ord,c.id,d.ord,d.id");
             devices.bind(1, options.sourceTrack);
             while (devices.executeStep()) {
@@ -576,7 +586,7 @@ TrackBounce prepareBounceInPlace(Store &store, const InPlaceBounceOptions &optio
             }
             if (bakesAudioProcessing) {
                 const auto plan = engine::planGraph(rows::readModel(store));
-                if (hasPreFxListener(plan, options.sourceTrack))
+                if (hasPreFxListener(plan, options.sourceTrack, options.replaceDevices))
                     throw std::runtime_error(
                         "Bounce in Place would change a Pre FX send, sidechain or track input. Change its tap first.");
             }

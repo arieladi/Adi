@@ -421,7 +421,7 @@ CommitResult flatten(Store &store, std::int64_t track, std::int64_t clip, Actor 
         const auto mediaRow = media::mediaRow(store.db(), mediaId);
         if (cache.at("pre_media_id") != mediaId) {
             const auto plan = engine::planGraph(rows::readModel(store));
-            if (hasPreFxListener(plan, track))
+            if (hasPreFxListener(plan, track, true))
                 throw std::runtime_error("Flatten would change a Pre FX send, sidechain or track input. Change its tap first.");
         }
         if (edit::row(store.db(), "clips", clip))

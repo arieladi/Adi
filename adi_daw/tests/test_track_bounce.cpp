@@ -780,6 +780,48 @@ void inPlaceRefusesPreFxTap() {
               allowed.error().empty() ? "changing sidechain tap to Post FX allows Bounce in Place"
                                       : allowed.error().c_str());
     }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,pre_fader) "
+                "VALUES(83,'track',21,'device',1,'sidechain',1);"
+                "INSERT INTO routing_key_taps(routing_id,tap) VALUES(83,'pre_fx');");
+        const auto state = digestProject(store).text;
+        const auto parked = clip_edit::prepareBounceInPlace(store, makeOptions(p, false), loader());
+        check(!parked.ready() && parked.error().find("Pre FX") != std::string::npos,
+              "a parked device keeps its dry self-key");
+        auto removed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(removed.ready(), removed.error().empty() ? "removing the device also removes its own Pre FX key"
+                                                      : removed.error().c_str());
+        if (removed.ready()) {
+            const auto result = clip_edit::commitTrackBounce(store, removed, 7);
+            check(result.ok && db.execAndGet("SELECT count(*) FROM routing WHERE id=83").getInt() == 0 &&
+                      History(store).undo().ok && digestProject(store).text == state,
+                  "self-key disappears with its device and returns on Undo");
+        }
+    }
+    {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("UPDATE tracks SET kind='instrument' WHERE id=21;"
+                "UPDATE devices SET plugin_ref_id=NULL,is_rack=1,rack_kind=NULL WHERE id=1;"
+                "INSERT INTO device_chains(id,parent_device_id) VALUES(2,1);"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(2,'vst3','test.notes','Notes','instrument');"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(2,2,0,2,'Notes');"
+                "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(42,'return','Return',3);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,pre_fader) "
+                "VALUES(82,'track',21,'track',42,'send',1);"
+                "INSERT INTO routing_send_taps(routing_id,tap) VALUES(82,'pre_fx');");
+        const auto allowed = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(allowed.ready(), allowed.error().empty() ? "Pre FX is after an inferred Instrument Rack"
+                                                      : allowed.error().c_str());
+        db.exec("INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(3,1,1,1,'Insert')");
+        const auto refused = clip_edit::prepareBounceInPlace(store, makeOptions(p, true), loader());
+        check(!refused.ready() && refused.error().find("Pre FX") != std::string::npos,
+              "an audio effect after the inferred rack still changes the Pre FX send");
+    }
     for (const bool frozen : {false, true}) {
         Project p;
         auto &store = *p.store;
