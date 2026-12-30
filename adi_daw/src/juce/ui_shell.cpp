@@ -91,19 +91,27 @@ bool midiToolsFocused(const ClipViewPanel &panel) {
     const auto *tools = panel.midiTools();
     return tools && tools->isShowing() && tools->hasKeyboardFocus(true);
 }
-bool clipboardCommand(int id) noexcept {
-    return id == AppCommands::Cut || id == AppCommands::Copy || id == AppCommands::Paste ||
-           id == AppCommands::Duplicate;
-}
 bool deviceOrTrackEditCommand(int id) noexcept {
-    return clipboardCommand(id) || id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+    return AppCommands::clipboardOrTimeCommand(id) ||
+           id == AppCommands::RenameTrack || id == AppCommands::DeleteTrack;
+}
+bool toolWindowFocused(const AdiRootComponent &root) {
+    return root.pluginHost && root.pluginHost->blocksSongEditFocused();
 }
 // SC-681: these panels handle their own edits. A shortcut they pass on must leave the song alone.
-bool blocksSongClipboard(const AdiRootComponent &root, int id) noexcept {
-    return clipboardCommand(id) &&
+bool blocksSongClipboard(const AdiRootComponent &root, int id) {
+    // A Stack tile owns device edits, but never the Arrangement's time selection.
+    if (id >= AppCommands::CutTime && id <= AppCommands::InsertSilence && root.mixViewPanel.stack.hasDeviceContext())
+        return true;
+    return AppCommands::clipboardOrTimeCommand(id) &&
            ((root.browser.isShowing() && root.browser.hasKeyboardFocus(true)) ||
+            (root.grooves.isShowing() && root.grooves.hasKeyboardFocus(true)) ||
+            midiToolsFocused(root.clipView) ||
             (root.undoHistory.isShowing() && root.undoHistory.hasKeyboardFocus(true)) ||
-            (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)));
+            (root.clipView.sample.isShowing() && root.clipView.sample.hasKeyboardFocus(true)) ||
+            (root.clipView.audioEnvelopes.isShowing() && root.clipView.audioEnvelopes.hasKeyboardFocus(true)) ||
+            (root.clipView.envelopes.isShowing() && root.clipView.envelopes.hasKeyboardFocus(true)) ||
+            toolWindowFocused(root));
 }
 // SC-258 provisional policy pending a Live 12 reading of Undo during Arrangement Record.
 constexpr bool kHoldHistoryUntilArrangementTakeLands = true;
@@ -1757,7 +1765,11 @@ void AppCommands::getCommandInfo(juce::CommandID id, juce::ApplicationCommandInf
         info.shortName = "Delete";
         info.setActive(active_->browser.isShowing() && active_->browser.tuningSelected());
     }
-    if (active_ && id == DeleteTrack && midiToolsFocused(active_->clipView)) {
+    if (active_ && id == DeleteTrack && active_->grooves.isShowing() && active_->grooves.hasKeyboardFocus(true)) {
+        info.shortName = "Delete";
+        info.setActive(active_->grooves.tableSelected());
+    }
+    if (active_ && id == DeleteTrack && (midiToolsFocused(active_->clipView) || toolWindowFocused(*active_))) {
         info.shortName = "Delete";
         info.setActive(false);
     }
@@ -5934,6 +5946,7 @@ bool AdiRootComponent::dropMidiFiles(const std::vector<std::pair<std::string, st
         selection.pickedClips.clear();
         arrangement.revealTrack = firstTrack;
         publishSelection();
+        browser.focusInsertedClip();
         return true;
     } catch (const std::exception &exception) {
         return fail(exception.what());
@@ -6052,12 +6065,16 @@ bool AdiRootComponent::dropAudioFiles(const std::vector<std::pair<std::string, s
     if (importMaterial && importAsks(commands_.settings())) {
         importPrompt_ = std::make_unique<ImportPrompt>(
             files.size(), last,
-            [this, files, track, pos, separate, appendMidi](std::optional<ImportChoices> answer, bool stopAsking) {
+            [this, files, track, pos, separate, appendMidi, fromList = browser.list.hasKeyboardFocus(true)](
+                std::optional<ImportChoices> answer, bool stopAsking) {
                 // The prompt goes once it is answered (deleted after its own click returns); the drop
                 // goes on with its choices.
                 if (importPrompt_) {
+                    const bool returnToList = fromList && importPrompt_->hasKeyboardFocus(true);
                     removeChildComponent(importPrompt_.get());
                     juce::MessageManager::callAsync([prompt = std::shared_ptr<ImportPrompt>(importPrompt_.release())] {});
+                    if (returnToList)
+                        focusIfShowing(browser.list);
                 }
                 if (!answer) {
                     say("Nothing imported.");
@@ -6133,6 +6150,7 @@ void AdiRootComponent::finishImport(std::int64_t first, std::int64_t onTrack, co
                         sel.end = c->posTicks + c->lengthTicks;
                     }
         publishSelection();
+        browser.focusInsertedClip();
     }
     if (!message.empty())
         say(message);
@@ -6333,6 +6351,7 @@ bool AdiRootComponent::landPlainDrop(const std::vector<std::pair<std::string, st
                     sel.end = c->posTicks + c->lengthTicks;
                 }
     publishSelection();
+    browser.focusInsertedClip();
     return true;
 }
 bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
@@ -8822,8 +8841,10 @@ bool AdiRootComponent::command(int id) {
     if (newerProjectEdit(*this, id))
         return fail(kNewerProjectReason);
     // SC-243: menu and remapped Delete bypass the tool controls' own reset keys.
-    if (id == AppCommands::DeleteTrack && midiToolsFocused(clipView))
+    if (id == AppCommands::DeleteTrack && (midiToolsFocused(clipView) || toolWindowFocused(*this)))
         return false;
+    if (id == AppCommands::DeleteTrack && grooves.isShowing() && grooves.hasKeyboardFocus(true))
+        return grooves.removeSelected();
     if ((mixViewPanel.stack.hasToolbarFocus() || mixViewPanel.hasAnalyzerControlFocus() ||
          mixViewPanel.hasChannelControlFocus()) && deviceOrTrackEditCommand(id))
         return false;

@@ -24,6 +24,8 @@ public:
     bool forClip(Id clip) const { return pool_.assignments.contains(clip); }
     bool write(Id, const groove::Pattern&);
     bool setAmount(double);
+    bool tableSelected() const;
+    bool removeSelected();
     std::optional<groove::Pattern> patternFor(Id key) const;
     const groove::Pool& pool() const { return pool_; }
     juce::Slider amount;
@@ -49,6 +51,6 @@ private:
     juce::TextButton swap_{"Swap"};
     std::optional<std::uint64_t> seen_;
     Id swapId_ = 0, swapClip_ = 0;
-    void remove(Id);
+    bool remove(Id);
 };
 }

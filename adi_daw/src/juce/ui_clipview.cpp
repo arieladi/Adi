@@ -4597,7 +4597,7 @@ bool SampleEditor::keyPressed(const juce::KeyPress &key) {
     const auto code = key.getKeyCode();
     const bool erase =
         panel.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
-    if ((erase || code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) && deleteWarpMarker())
+    if ((erase || key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) && deleteWarpMarker())
         return true;
     // SC-682: Delete is the editor's while it has the keyboard, as in the Note Editor. With no Warp
     // marker chosen it does nothing, and never deletes the open clip.

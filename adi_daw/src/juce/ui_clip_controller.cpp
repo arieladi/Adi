@@ -734,7 +734,7 @@ bool ClipControllerEditor::keyPressed(const juce::KeyPress& key) {
     }
     const bool erase =
         panel_.root.commands().manager.getKeyMappings()->findCommandForKeyPress(key) == AppCommands::DeleteTrack;
-    if (erase || key.getKeyCode() == juce::KeyPress::deleteKey || key.getKeyCode() == juce::KeyPress::backspaceKey) {
+    if (erase || key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey) {
         if (hasSelectedBreakpoint())
             deleteSelectedBreakpoint();
         return true;
