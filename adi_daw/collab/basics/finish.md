@@ -3044,6 +3044,19 @@ Linux headless lifecycle harness passed 16 checks. Windows needs the complete wi
 
 For win: codex/session-rescue at 5792e2354 is ready
 
+Session review · core-3 · 2026-12-30
+- J96-1 e346fccba outsideAfterLocalKnob, plan 210, final +197/-21. Separate committed knob bytes from private edits. Skip unchanged controls during playback.
+- J96-2 646808b37 outsideDeferredKnob, plan 65, final +57/-5. Update the reference after queued knobs settle.
+- J96-3 fcb03a339 outsideWhenQuiet, plan 55, final +66/-21. Retry after transient input including during cloning. Keep late promotion from replacing the current image.
+- Additional Undo gap ef465460b outsideFirstUndo, plan 90, final +71/-6. Restore witnessed opening controls and state when the first row goes away.
+- J96-4 48d67db31 runExportDoorsProbe, plan 25, final +24/-1. Release the backup reader before the switch.
+- J96-5 7796ffb38 runExportDoorsProbe, plan 10, final +8/-3. Keep the original startup services after failed history recovery.
+- Additional close gap b6b5ca680 keptRedoReload, plan 8, final +21/-1. Include a failed checkpoint in the recovery warning.
+- Linux tests reproduced 13 failures twice. Combined lifecycle and device test passed 58/58 twice after repairs. Real documents and readers, simulated service startup, window host and worker completion. Temporary harness removed. Merged b7f72dcc8. All 10 focused suites passed 6,173 checks in 187.41 s. Warnings as errors. The full run took 3,181.18 s. 395 passed, one external loudness comparison skipped. Only adi_library_tests failed the worker priority check in 0.39 s and three isolated retries in 0.28, 0.28 and 0.31 s. Unmodified b7f72dcc8 failed this same assertion 4/4.
+- Windows gate pending for ui_main.cpp and the export probe. Check two windows with live automation, active plug-ins, queued edits and first Undo. Switch during a timed backup. Force double reload failure with a pinned reader, then reopen with MIDI Settings hidden and verify port changes. The native MIDI crash was not exercised on Linux.
+
+For win: codex/session-rescue at b6b5ca680 is ready
+
 ## Playback costs · core-2 · 29 December 2026
 
 CLAIMED K04, core-2, 29 December 2026. Plan ~900 lines for adi_block_benchmark, deterministic render checks and measured engine changes.
