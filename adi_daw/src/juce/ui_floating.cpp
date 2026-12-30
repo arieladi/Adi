@@ -45,7 +45,14 @@ juce::Point<int> firstPluginPosition(const juce::DocumentWindow &frame, const st
         }
     const auto corner = home.usable.getPosition() + juce::Point<int>(2 * window_place::kCascade, 2 * window_place::kCascade);
     const auto start = toPlace(frame.getBounds().withPosition(corner));
-    return fromPlace(window_place::cascade(start, others, toPlace(home.usable))).getTopLeft();
+    // SC-428: the cascade offset can put even the first frame beyond the work area.
+    const auto placed = window_place::cascade(start, others, toPlace(home.usable));
+    auto fitted = window_place::wholly(placed, asPlaces({home}));
+    // A fixed-size editor can be wider than the display. Keep the side with Close in reach.
+    const auto *close = frame.getCloseButton();
+    if (fitted.w > home.usable.getWidth() && close && close->getX() > fitted.w / 2)
+        fitted.x = home.usable.getRight() - fitted.w;
+    return {fitted.x, fitted.y};
 }
 std::vector<MonitorArea> currentMonitors() {
     std::vector<MonitorArea> result;
