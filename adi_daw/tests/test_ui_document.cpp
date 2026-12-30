@@ -13831,6 +13831,11 @@ struct SharedWindows {
         }
         const device::DeviceIdentity &identity() const noexcept override { return info; }
         device::DeviceIdentity info = controls.identity();
+        std::function<void()> onRecall;
+        bool loadState(const std::string &role, const std::vector<std::uint8_t> &bytes) override {
+            if (onRecall) onRecall();
+            return WindowStateKnobs::loadState(role, bytes);
+        }
         bool defer = false;
         std::optional<device::ParamValue> pending;
         bool hasPendingParamChanges() const noexcept override { return pending.has_value(); }
@@ -13845,12 +13850,15 @@ struct SharedWindows {
         }
     };
 
-    explicit SharedWindows(const std::filesystem::path &path) {
-        const auto loader = [this](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
-            if (!request.ref || request.ref->uid != "test.shared-knobs") return {};
+    engine::DeviceLoader makeLoader() {
+        return [this](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (!request.ref || (request.ref->uid != "test.shared-knobs" && request.ref->uid != "test.new-knobs")) return {};
             if (auto callback = std::exchange(onLoad, {})) callback();
             return std::make_unique<Knobs>();
         };
+    }
+    explicit SharedWindows(const std::filesystem::path &path) {
+        const auto loader = makeLoader();
         std::string error;
         first = ui::ProjectDocument::open(path, true, loader, error);
         rows::PluginRef plugin;
@@ -14035,6 +14043,48 @@ void outsideUndoLocalFirstEdit(const std::filesystem::path &dir) {
         pair.first->tick(500);
         check((patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8)) && pair.savesCleanly(),
               "outside Redo of a local edit follows without resaving");
+    }
+}
+
+void outsideDeviceReplacement(const std::filesystem::path &dir) {
+    for (const bool host : {false, true}) {
+        int oldRecalls = 0;
+        SharedWindows pair(dir / (host ? "host-change.adi" : "replacement.adi"));
+        pair.instance(*pair.first)->onRecall = [&] { ++oldRecalls; };
+        if (!host) {
+            const auto shown = pair.other->parameterFeed().current();
+            const auto row = std::ranges::find_if(*shown, [&](const auto &r) { return r.id == pair.id; });
+            rows::PluginRef replacement;
+            replacement.format = "clap";
+            replacement.uid = "test.new-knobs";
+            replacement.name = "Replacement";
+            replacement.subtype = "effect";
+            if (row == shown->end() || !pair.other->removeDevices({&*row, 1}))
+                throw std::runtime_error("remove the last device");
+            // A window keeps retired IDs for Undo. Reopen the second window
+            // before inserting so its allocator can reuse the vacant number.
+            const auto path = pair.other->store().path();
+            pair.other.reset();
+            std::string error;
+            pair.other = ui::ProjectDocument::open(path, false, pair.makeLoader(), error);
+            if (!pair.other || !pair.other->insertPlugin(replacement, 4) || !pair.instance(*pair.other) ||
+                pair.other->session().entryFor(pair.id)->resolvedUid != replacement.uid)
+                throw std::runtime_error("replace the last device using the same number");
+        }
+        pair.instance(*pair.other)->patch = 9;
+        check(pair.other->capturePluginState(), "save a different patch before the first window polls");
+        if (host) {
+            pair.other->store().db().exec(
+                "INSERT INTO remote_hosts(id,name,host,port,enabled) VALUES(7,'Offline','example.invalid',5000,0);"
+                "UPDATE devices SET remote_host_id=7 WHERE id=" + std::to_string(pair.id));
+        }
+        pair.first->tick(200);
+        check(oldRecalls == 0, host ? "a host change cannot apply a patch to the local instance"
+                                   : "a reused number cannot send a patch to the previous plug-in");
+        if (!host) {
+            const auto *current = pair.instance(*pair.first);
+            check(current && current->patch == 9, "the replacement receives its own state");
+        }
     }
 }
 
@@ -15054,6 +15104,7 @@ int main(int argc, char **argv) {
         outsideWhenQuiet(daily.path());
         outsideBuiltinSample(daily.path());
         outsideUndoLocalFirstEdit(daily.path());
+        outsideDeviceReplacement(daily.path());
         outsideFirstUndo(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");

@@ -2546,6 +2546,23 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         (void)attached;
         ids.push_back(id);
     }
+    // The Session still holds the previous graph until the document refreshes.
+    // A different writer can have reused the number for another plug-in.
+    const auto sameDevice = [&](std::int64_t id, const Runtime::Attached& attached) {
+        const auto* entry = attached.session->entryFor(id);
+        if (!entry || entry->retired) return false;
+        SQLite::Statement row(store.db(),
+            "SELECT d.plugin_ref_id,d.remote_host_id,p.format,p.uid FROM devices d "
+            "LEFT JOIN plugin_refs p ON p.id=d.plugin_ref_id WHERE d.id=?");
+        row.bind(1, id);
+        if (!row.executeStep()) return false;
+        const auto matches = [&](int column, const std::optional<std::int64_t>& expected) {
+            return row.isColumnNull(column) ? !expected : expected && *expected == row.getColumn(column).getInt64();
+        };
+        return matches(0, entry->resolvedPluginRef) && matches(1, entry->resolvedRemoteHost) &&
+               (!entry->resolvedPluginRef || (row.getColumn(2).getString() == entry->resolvedFormat &&
+                                              row.getColumn(3).getString() == entry->resolvedUid));
+    };
     for (const auto id : ids) {
         auto found = owner.devices_.find(id);
         if (found == owner.devices_.end()) continue;
@@ -2555,7 +2572,7 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
         owner.settleStateAcknowledgement(*attachedPtr);
         const auto params = parameterRows(store, id);
         auto saved = Runtime::Recorded::fromRows(stateRows(store, id), params);
-        if (saved == attachedPtr->recorded) {
+        if (saved == attachedPtr->recorded || !sameDevice(id, *attachedPtr)) {
             attachedPtr->outsideConflict = false;
             attachedPtr->outsideRetry = false;
             continue;
@@ -2605,7 +2622,8 @@ void ParamOps::followOutsideEdits(const Store& store, std::int64_t nowMs, const 
                 attachedPtr->outsideRetry = owner.outsideBusy(id, *attachedPtr) || source.sequence() != sequence ||
                     attachedPtr->inst->stateEpoch() != epoch || afterMarks.reserved != marks.reserved;
                 if (attachedPtr->outsideRetry ||
-                    Runtime::Recorded::fromRows(stateRows(store, id), parameterRows(store, id)) != saved) continue;
+                    Runtime::Recorded::fromRows(stateRows(store, id), parameterRows(store, id)) != saved ||
+                    !sameDevice(id, *attachedPtr)) continue;
                 // The loader can yield to an editor with no epoch notification.
                 ParameterImage after;
                 if (!owner.readSnapshotImage(*attachedPtr, after).ok() ||
