@@ -52,6 +52,8 @@ public:
 
     [[nodiscard]] bool start(std::string& error);
     void stop();
+    /// Apply the enabled setting and return any startup notice for the owner.
+    [[nodiscard]] std::string syncListener(bool enabled);
     void configure(AppControlOptions);
     [[nodiscard]] std::optional<SessionDiscovery> session() const;
     void attach(ui::ProjectDocument*);

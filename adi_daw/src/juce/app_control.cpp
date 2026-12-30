@@ -210,15 +210,17 @@ public:
             const auto scope = (route == LoopbackRoute::Mcp ? "loopback:mcp:" : "loopback:rpc:") + pairing;
             client->mcp.readDestination = std::make_shared<ConsentDestination>(
                 ConsentDestination{scope, "external control client", true, id});
-            grants.grant(client->mcp.credential, std::min(options.tier, Tier::Propose));
-            service.audit().record({service.now(), "connect", "external control client", "", 0, "loopback"});
             if (route == LoopbackRoute::Mcp) {
                 client->worker = std::jthread([this, entry = client.get()](std::stop_token stop) {
                     runMcp(*entry, stop);
                 });
             }
-            std::lock_guard lock(clientMutex);
-            clients.emplace(id, std::move(client));
+            {
+                std::lock_guard lock(clientMutex);
+                grants.grant(client->mcp.credential, std::min(currentTier.load(), Tier::Propose));
+                clients.emplace(id, std::move(client));
+            }
+            service.audit().record({service.now(), "connect", "external control client", "", 0, "loopback"});
             return;
         }
         std::shared_ptr<Client> client;
@@ -228,8 +230,8 @@ public:
             if (found == clients.end()) return;
             client = std::move(found->second);
             clients.erase(found);
+            grants.revoke(client->mcp.credential);
         }
-        grants.revoke(client->mcp.credential);
         client->worker.request_stop();
         service.audit().record({service.now(), "disconnect", "external control client", "", 0, "loopback"});
     }
@@ -343,13 +345,31 @@ AppControl::AppControl(Executor owner, AppControlOptions options)
 AppControl::~AppControl() = default;
 bool AppControl::start(std::string& error) { return impl_->start(error); }
 void AppControl::stop() { impl_->stop(); }
+std::string AppControl::syncListener(bool enabled) {
+    if (!enabled) {
+        stop();
+        return {};
+    }
+    std::string error;
+    if (!start(error)) return "Control API could not start. " + error;
+    return {};
+}
 void AppControl::configure(AppControlOptions options) {
-    impl_->stop();
+    const bool listenerChanged = impl_->options.port != options.port ||
+                                 impl_->options.allowedOrigins != options.allowedOrigins ||
+                                 impl_->options.writeDiscoveryFile != options.writeDiscoveryFile;
+    if (listenerChanged) impl_->stop();
     impl_->options = std::move(options);
     impl_->currentTier.store(impl_->options.tier);
     impl_->currentMaxOps.store(impl_->options.limits.maxOps);
     impl_->currentMinute.store(impl_->options.maxOpsPerMinute);
     impl_->currentAgentToolTimeoutMs.store(std::max<std::int64_t>(1, impl_->options.agentToolTimeout.count()));
+    if (!listenerChanged) {
+        const auto liveTier = std::min(impl_->options.tier, Tier::Propose);
+        std::lock_guard lock(impl_->clientMutex);
+        for (const auto& item : impl_->clients)
+            impl_->grants.grant(item.second->mcp.credential, liveTier);
+    }
 }
 std::optional<SessionDiscovery> AppControl::session() const { return impl_->activeSession; }
 void AppControl::attach(ui::ProjectDocument* doc) { impl_->attach(doc); }
@@ -475,7 +495,7 @@ agent::ApplyResult AppControl::review(std::string_view id, bool approve) {
     const auto project = entry->projectAccess.lock();
     if (!project || !impl_->projects.contains(project))
         return {false, agent::Refusal::ReadOnly, "the proposal's original project is no longer open"};
-    auto result = project->applyChangeset(entry->changeset, impl_->options.limits);
+    auto result = project->applyChangeset(entry->changeset, adi::agent::Limits{impl_->currentMaxOps.load()});
     if (result.ok) {
         impl_->queue.setState(id, entry->credential, Review::Applied, "user", "review");
     } else {

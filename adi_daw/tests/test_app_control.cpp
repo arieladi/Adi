@@ -875,6 +875,90 @@ void testLoopbackStandingConsentSurvivesReconnect() {
     app.stop();
 }
 
+void testLivePolicyReconfigure() {
+    test::TempDirectory temp("app_control", "reconfigure");
+    useTestHome(temp.path() / "home");
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "Policy song.adi", true, {}, error);
+    if (!document) throw std::runtime_error("open policy song: " + error);
+    OpRequest create;
+    create.opType = "track.create";
+    create.payload = {{"id", 101}, {"kind", "audio"}, {"name", "Guitar"}, {"index", 0}};
+    require(document->ops().submit(std::move(create)).ok, "create track for policy test");
+    const auto uuid = document->store().projectUuid();
+    const auto head = OpJournal(document->store()).headSeq();
+    require(head.has_value(), "policy track commit has head");
+
+    OwnerTurns owner;
+    AppControlOptions options;
+    options.tier = Tier::Observe;
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, options);
+    app.attach(document.get());
+    if (!app.start(error)) throw std::runtime_error("start policy app control: " + error);
+    const auto beforeSession = app.session();
+    require(beforeSession.has_value(), "policy listener started");
+
+    Client client("ws://localhost:" + std::to_string(beforeSession->port) + "/mcp");
+    client.set_bearer_token_auth(beforeSession->token);
+    client.set_connection_timeout(2s);
+    client.set_read_timeout(3s);
+    require(owner.roundTrip([&] { return static_cast<bool>(client.connect()); }), "connect policy client");
+    const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(client, frame); }); };
+    call(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
+
+    const Json oneOp = {
+        {"project", uuid}, {"baseHead", *head}, {"request", "One rename"},
+        {"ops", Json::array({{{"op", "track.rename"}, {"payload", {{"id", 101}, {"name", "Acoustic"}}}}})}};
+    require(call(request(2, "tools/list", Json::object())).dump().find("\"changeset_propose\"") == std::string::npos &&
+            toolError(call(callTool(3, "changeset_propose", oneOp, "obs-1"))) == errc::NotGranted,
+            "at Observe tier, connected client does not see or call changeset_propose");
+
+    AppControlOptions proposePolicy = options;
+    proposePolicy.tier = Tier::Propose;
+    proposePolicy.limits.maxOps = 1;
+    proposePolicy.maxOpsPerMinute = 10;
+    app.configure(proposePolicy);
+    const auto afterRaise = app.session();
+    require(afterRaise.has_value() && afterRaise->port == beforeSession->port &&
+            afterRaise->token == beforeSession->token,
+            "policy-only configure preserves the active listener port and session token");
+    require(call(request(4, "tools/list", Json::object())).dump().find("\"changeset_propose\"") != std::string::npos,
+            "raising Observe to Propose updates connected clients' grants and tools/list live");
+    const Json twoOps = {
+        {"project", uuid}, {"baseHead", *head}, {"request", "Two ops past new maxOps"},
+        {"ops", Json::array({{{"op", "track.rename"}, {"payload", {{"id", 101}, {"name", "A"}}}},
+                             {{"op", "track.rename"}, {"payload", {{"id", 101}, {"name", "B"}}}}})}};
+    require(toolError(call(callTool(5, "changeset_propose", twoOps, "cap-check"))) == errc::OverLimit,
+            "updated maxOps takes effect immediately on live connections");
+    require(needsConsent(call(callTool(6, "changeset_propose", oneOp, "raised-1"))),
+            "live client can now reach changeset_propose without reconnecting");
+    (void)app.takeConsentQuestions();
+
+    AppControlOptions observeAgain = proposePolicy;
+    observeAgain.tier = Tier::Observe;
+    app.configure(observeAgain);
+    require(call(request(7, "tools/list", Json::object())).dump().find("\"changeset_propose\"") == std::string::npos &&
+            toolError(call(callTool(8, "changeset_propose", oneOp, "lowered-1"))) == errc::NotGranted,
+            "lowering Propose back to Observe immediately revokes write tools on live connections");
+
+    AppControlOptions listenerChange = observeAgain;
+    listenerChange.allowedOrigins = {"https://example.test"};
+    app.configure(listenerChange);
+    require(!app.session().has_value(), "changing listener options still stops the listener for restart");
+
+    listenerChange.writeDiscoveryFile = true;
+    app.configure(listenerChange);
+    require(app.syncListener(true).empty() && app.session(), "enable the listener from settings");
+    AppControl competing([&owner](Task task) { owner.post(std::move(task)); }, listenerChange);
+    const auto notice = competing.syncListener(true);
+    require(notice.find("Control API") != std::string::npos && notice.find("discovery") != std::string::npos &&
+            !competing.session(), "startup failure supplies an owner notice without exposing a session");
+    require(app.syncListener(false).empty() && !app.session(), "disabling control stops the running listener");
+    require(competing.syncListener(true).empty() && competing.session(),
+            "startup succeeds after the first listener releases the discovery file");
+    competing.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -886,6 +970,7 @@ int main(int argc, char** argv) {
         testAgentToolTimeoutAfterTaken(std::filesystem::absolute(argv[0]));
         testResponseFrameLimits();
         testLoopbackStandingConsentSurvivesReconnect();
+        testLivePolicyReconfigure();
         std::puts("PASS -- loopback app control, consent, review, Stop Agent and shutdown");
         return 0;
     } catch (const std::exception& exception) {
