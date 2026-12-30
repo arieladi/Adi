@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "midi_destinations_fixture.hpp"
+#include "chain_mix_fixture.hpp"
+#include "adi/store_rows.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/bounce_commands.hpp"
 #include "adi/blob.hpp"
@@ -56,8 +58,28 @@ struct Multiply : device::DeviceInstance {
             }
     }
 };
+struct Tone final : Multiply {
+    bool playing = false;
+    engine::EventFlow eventFlow() const noexcept override { return engine::EventFlow::Consume; }
+    void process(const engine::NodeIo &io) noexcept override {
+        for (int i = io.blockOffset; i < io.blockOffset + io.frames; ++i) {
+            for (const auto &event : io.events) {
+                if (event.frame != i) continue;
+                if (event.type == engine::EventType::NoteOn) playing = true;
+                if (event.type == engine::EventType::NoteOff) playing = false;
+            }
+            for (int c = 0; c < io.channels; ++c) {
+                if (io.wide()) io.out64[c][i] = playing ? 0.125 : 0.0;
+                else io.out[c][i] = playing ? 0.125f : 0.0f;
+            }
+        }
+    }
+};
 engine::DeviceLoader loader() {
-    return [](const engine::DeviceRequest &, std::string &) { return std::make_unique<Multiply>(); };
+    return [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+        if (request.ref && request.ref->subtype == "instrument") return std::make_unique<Tone>();
+        return std::make_unique<Multiply>();
+    };
 }
 struct Project {
     test::TempDirectory directory{"track_bounce", "project"};
@@ -977,6 +999,79 @@ void wholeSongRates() {
     std::printf("whole song: %d long, %d short, %d locator mismatches\n", longEnds, shortEnds, wrongJumps);
     check(longEnds == 0 && shortEnds == 0 && wrongJumps == 0, "linear song ends agree with playback at all export rates");
 }
+void addTone(Store &store, std::int64_t sender) {
+    store.db().exec("UPDATE clips SET muted=1,track_id=22 WHERE id=7;"
+                    "UPDATE tracks SET kind='instrument' WHERE id=21;"
+                    "UPDATE plugin_refs SET subtype='instrument' WHERE id=1;"
+                    "INSERT INTO clips(id,track_id,kind,time_base,pos_ticks,length_ticks) VALUES(9," +
+                    std::to_string(sender) + ",'midi',0,0,200000)");
+    NoteRecord note{};
+    note.note_id = 1;
+    note.start_ticks = 2000;
+    note.dur_ticks = 180000;
+    note.key = 60;
+    note.vel_on = 100;
+    note.probability = 10000;
+    const std::array<NoteRecord, 1> notes{note};
+    if (!store.putEventStream(9, "notes", writeStream<NoteRecord>(FourCC::Notes, notes)))
+        throw std::runtime_error("could not write the instrument note");
+}
+std::vector<float> bouncePcm(Project &p, clip_edit::TrackBounce &bounce, std::int64_t track = 0) {
+    auto &store = *p.store;
+    const auto state = digestProject(store).text;
+    if (!bounce.ready()) throw std::runtime_error(bounce.error());
+    const auto committed = clip_edit::commitTrackBounce(store, bounce, 7);
+    if (!committed.ok) throw std::runtime_error(committed.error);
+    SQLite::Statement file(store.db(), "SELECT rel_path FROM media_files JOIN audio_clips ON media_id=media_files.id "
+                           "JOIN clips ON clip_id=clips.id JOIN tracks ON track_id=tracks.id "
+                           "WHERE clips.muted=0 AND (tracks.id=? OR (?=0 AND tracks.name LIKE '% (Bounce)'))");
+    file.bind(1, track);
+    file.bind(2, track);
+    if (!file.executeStep()) throw std::runtime_error("no bounced file");
+    audio::WavReader wav(p.projectDirectory / media::pathFromUtf8(file.getColumn(0).getString()));
+    file.reset();
+    std::vector<float> pcm(1024 * 2);
+    check(wav.frames() == 1024 && wav.read(pcm.data(), 1024) == 1024, "read the bounced note");
+    check(History(store).undo().ok && digestProject(store).text == state, "Undo restores all gates and routes");
+    return pcm;
+}
+void nestedDrumReturn() {
+    Project p;
+    auto &store = *p.store;
+    auto &db = store.db();
+    test::installChainMix(store);
+    if (!test::installDrumChains(store)) throw std::runtime_error("missing drum sends");
+    addTone(store, 21);
+    db.exec("DELETE FROM routing WHERE id=80;"
+            "UPDATE tracks SET parent_id=41 WHERE id=10;"
+            "INSERT INTO tracks(id,kind,name,parent_id,index_in_parent) VALUES(42,'return','Room',10,2);"
+            "INSERT INTO devices(id,chain_id,ord,is_rack,rack_kind) VALUES(10,1,1,1,'drum');"
+            "INSERT INTO device_chains(id,parent_device_id,ord) VALUES(11,10,0),(12,10,1);"
+            "UPDATE devices SET chain_id=11 WHERE id=1;"
+            "INSERT INTO rack_drum_chains(chain_id,receive_note,play_note,is_return) "
+            "VALUES(11,60,60,0),(12,NULL,NULL,1);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_chain_id) VALUES(20,11,12);"
+            "INSERT INTO rack_chain_sends(id,chain_id,return_track_id) VALUES(21,12,42)");
+    const auto render = [&] {
+        auto bounce = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 0}, {1, 21333333}}, {}, loader());
+        return bouncePcm(p, bounce);
+    };
+    const auto open = render();
+    db.exec("UPDATE tracks SET muted=1 WHERE id=42");
+    const auto dry = render();
+    check(open[512] > dry[512] && dry[512] > 0, "the grouped return adds to the dry pad");
+    db.exec("UPDATE tracks SET muted=0 WHERE id=42; UPDATE tracks SET muted=1 WHERE id=41");
+    check(render() == open, "an enclosing mute cannot remove the Drum Rack return");
+    db.exec("UPDATE tracks SET muted=0 WHERE id=41;"
+            "INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,enabled) "
+            "VALUES(91,'track',41,'mute','enum',1)");
+    writeSwitch(store, 91);
+    check(render() == open, "an enclosing mute envelope cannot remove the Drum Rack return");
+    db.exec("UPDATE automation_lanes SET owner_id=10 WHERE id=91");
+    const auto silent = render();
+    check(std::ranges::all_of(silent, [](float value) { return value == 0; }),
+          "the selected group's own mute envelope still plays");
+}
 void failureRecovery() {
     Project p;
     auto options = p.options();
@@ -1033,6 +1128,7 @@ int main() {
         inPlaceManualArm();
         inPlaceRefusesPreFxTap();
         wholeSongRates();
+        nestedDrumReturn();
         failureRecovery();
     } catch (const std::exception &error) {
         check(false, error.what());

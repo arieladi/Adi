@@ -325,13 +325,27 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         }
         if (pieces.empty()) throw std::runtime_error("no active clips to bounce");
         // A live Group is tapped after its strip. Capture the bus before
-        // its own mute and outside solos, retaining the mix inside the Group.
-        bool unmuteGroup = false;
-        std::vector<std::int64_t> outsideSolos;
+        // its own mute, enclosing group mutes and outside solos, retaining the mix inside the Group.
+        std::vector<std::int64_t> unmuteGroups, ancestorMuteLanes, outsideSolos;
         if (group && !frozen.contains(group)) {
-            for (const auto& track : model.tracks) {
-                if (track.id == group) unmuteGroup = track.muted;
-                else if (track.soloed && !tracks.contains(track.id)) outsideSolos.push_back(track.id);
+            std::map<std::int64_t, const rows::Track *> byId;
+            for (const auto &track : model.tracks) {
+                byId[track.id] = &track;
+                if (track.id != group && track.soloed && !tracks.contains(track.id))
+                    outsideSolos.push_back(track.id);
+            }
+            std::set<std::int64_t> ancestors, seen;
+            for (std::optional<std::int64_t> cur = group; cur && seen.insert(*cur).second;) {
+                const auto it = byId.find(*cur);
+                if (it == byId.end()) break;
+                if (it->second->muted) unmuteGroups.push_back(*cur);
+                if (*cur != group) ancestors.insert(*cur);
+                cur = it->second->parentId;
+            }
+            for (const auto &lane : model.automationLanes) {
+                if (lane.enabled && lane.ownerKind == "track" && lane.paramRef == "mute" &&
+                    ancestors.contains(lane.ownerId))
+                    ancestorMuteLanes.push_back(lane.id);
             }
         }
         std::erase_if(model.tracks,[&](const auto &track) { return !pieces.contains(track.id); });
@@ -354,13 +368,22 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         }
         // Isolate disjoint picks before processing effects so a skipped clip
         // cannot feed a delay or compressor on the next selected one.
-        if (!omit.empty() || unmuteGroup || !outsideSolos.empty()) {
+        if (!omit.empty() || !unmuteGroups.empty() || !ancestorMuteLanes.empty() || !outsideSolos.empty()) {
             control.pinnedProject = render::PinnedProject::capture(store);
             SQLite::Database copy(media::pathUtf8(control.pinnedProject->path()),SQLite::OPEN_READWRITE);
-            if (unmuteGroup) {
-                SQLite::Statement enable(copy, "UPDATE tracks SET muted=0 WHERE id=?");
-                enable.bind(1, group);
+            SQLite::Statement enable(copy, "UPDATE tracks SET muted=0 WHERE id=?");
+            for (const auto id : unmuteGroups) {
+                enable.bind(1, id);
                 enable.exec();
+                enable.reset();
+            }
+            if (!ancestorMuteLanes.empty()) {
+                SQLite::Statement openMuteLane(copy, "UPDATE automation_lanes SET enabled=0 WHERE id=?");
+                for (const auto id : ancestorMuteLanes) {
+                    openMuteLane.bind(1, id);
+                    openMuteLane.exec();
+                    openMuteLane.reset();
+                }
             }
             SQLite::Statement unsolo(copy, "UPDATE tracks SET soloed=0 WHERE id=?");
             for (const auto id : outsideSolos) {
