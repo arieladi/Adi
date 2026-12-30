@@ -3357,6 +3357,97 @@ void groupTracks(AppCommands &commands, const std::filesystem::path &dir) {
           "down: bar 3's start again");
     check(submitter.nextUndo()->txnId == beforeField, "none of it an undo step");
 }
+void moveAndUngroupRoutingValidation(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ProjectDocument::open(dir / "move-ungroup-routing-validation.adi", true, {}, error);
+    check(document != nullptr, "routing validation project opens");
+    if (!document)
+        return;
+    std::vector<OpRequest> setup;
+    const auto add = [&](const char *type, Payload payload) {
+        OpRequest request;
+        request.opType = type;
+        request.payload = std::move(payload);
+        setup.push_back(std::move(request));
+    };
+    add("track.create", {{"id", 8}, {"kind", "group"}, {"name", "Group 1"}, {"index", 8}});
+    add("track.setParent", {{"id", 4}, {"parent", 8}});
+    add("track.create", {{"id", 9}, {"kind", "return"}, {"name", "A Reverb"}, {"index", 5}});
+    add("track.create", {{"id", 10}, {"kind", "audio"}, {"name", "Target"}, {"index", 10}});
+    add("track.create", {{"id", 12}, {"kind", "audio"}, {"name", "Return Target"}, {"index", 11}});
+    const bool seeded = document->ops().submit(std::move(setup)).ok && document->synchronise();
+    check(seeded, "seed group and target track for move/ungroup routing validation");
+    if (!seeded)
+        return;
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "move-ungroup-routing-validation");
+    int edits = 0;
+    root.afterEdit = [&] {
+        ++edits;
+        document->synchronise();
+    };
+    root.validateAudioRouting = [&](const rows::Model &model, std::string &why) {
+        return document->session().validateRouting(model, why);
+    };
+    root.setSize(1440, 1200);
+    root.frame();
+
+    // 1. Group 1 -> Audio To Track 10; dragging Track 10 into Group 1 would close a main cycle.
+    check(root.setTrackAudioOutput(8, 10), "route Group 1 Audio To Track 10");
+    root.frame();
+    const auto headBeforeMove = OpJournal(document->store()).headSeq();
+    check(!root.moveTracks(10, {8, 0}) && OpJournal(document->store()).headSeq() == headBeforeMove &&
+              root.current()->findTrack(10)->parent == 0 &&
+              !engine::planGraph(rows::readModel(document->store())).cycle && document->synchronise(),
+          "dragging a track into a group whose Audio To feeds it is refused before commit");
+
+    // 2. Nested Group 11 inside Group 8 with Audio To Main breaks the cycle; ungrouping Group 11 would close it.
+    std::vector<OpRequest> nested;
+    {
+        OpRequest create;
+        create.opType = "track.create";
+        create.payload = {{"id", 11}, {"kind", "group"}, {"name", "Nested"}, {"parent", 8}, {"index", 1}};
+        nested.push_back(std::move(create));
+    }
+    check(document->ops().submit(std::move(nested)).ok && document->synchronise(), "create nested group");
+    root.frame();
+    check(root.setTrackAudioOutput(11, 1) && root.moveTracks(10, {11, 0}),
+          "route Nested Group to Main and move Track 10 inside it");
+    root.frame();
+    const auto headBeforeUngroup = OpJournal(document->store()).headSeq();
+    check(!root.groupTracks(true, 11) && OpJournal(document->store()).headSeq() == headBeforeUngroup &&
+              root.current()->findTrack(11) != nullptr && root.current()->findTrack(10)->parent == 11 &&
+              !engine::planGraph(rows::readModel(document->store())).cycle && document->synchronise(),
+          "ungrouping a nested group is refused when it would close an Audio To cycle");
+
+    // 3. Clearing the cycle lets Ungroup succeed.
+    check(root.setTrackAudioOutput(8, 1), "restore Group 1 Audio To Main");
+    check(root.groupTracks(true, 11) && document->synchronise() &&
+              root.current()->findTrack(11) == nullptr && root.current()->findTrack(10)->parent == 8,
+          "valid Ungroup succeeds once the parent output no longer feeds the child");
+    root.frame();
+
+    // 4. Top-level Return routed to Audio To Track 12 cannot be dragged into Group 8 with that route intact.
+    std::int64_t topReturn = 0;
+    for (const auto &t : root.current()->tracks)
+        if (t && t->kind == "return" && t->parent == 0) {
+            topReturn = t->id;
+            break;
+        }
+    check(topReturn == 9 && root.setTrackAudioOutput(topReturn, 12), "route top-level return Audio To Track 12");
+    root.frame();
+    if (topReturn != 0) {
+        const auto headBeforeReturn = OpJournal(document->store()).headSeq();
+        const auto *beforeReturn = root.current()->findTrack(topReturn);
+        check(beforeReturn != nullptr && !root.moveTracks(topReturn, {8, 0}) &&
+                  OpJournal(document->store()).headSeq() == headBeforeReturn &&
+                  root.current()->findTrack(topReturn) != nullptr &&
+                  root.current()->findTrack(topReturn)->parent == 0 && document->synchronise(),
+              "dragging a return with an external Audio To route into a group is refused");
+    }
+    document->release();
+}
 void groupCommandContext(AppCommands &commands, const std::filesystem::path &dir) {
     std::string error;
     auto document = ProjectDocument::open(dir / "group-command-context.adi", true, test::knobsLoader(), error);
@@ -59286,6 +59377,7 @@ int main(int argc, char **argv) {
         mixedRoutingChoices(commands, temp.path());
         routingChooserMenus(commands, temp.path());
         selectedAudioOutputs(commands, temp.path());
+        moveAndUngroupRoutingValidation(commands, temp.path());
         std::printf("%d checks, %d failures (routing choosers)\n", checks, failures);
         return failures ? 1 : 0;
     }
@@ -63828,6 +63920,7 @@ int main(int argc, char **argv) {
     trace("newerProjectCommands", [&] { newerProjectCommands(commands, temp.path()); });
     trace("tapTempoPlayback", [&] { tapTempoPlayback(temp.path()); });
     trace("groupTracks", [&] { groupTracks(commands, temp.path()); });
+    trace("moveAndUngroupRoutingValidation", [&] { moveAndUngroupRoutingValidation(commands, temp.path()); });
     trace("groupCommandContext", [&] { groupCommandContext(commands, temp.path()); });
     trace("arrangementTakeLanes", [&] { arrangementTakeLanes(commands, temp.path()); });
     trace("arrangementAudioCompGestures", [&] { arrangementAudioCompGestures(commands, temp.path()); });

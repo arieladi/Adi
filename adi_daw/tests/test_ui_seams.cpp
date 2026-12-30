@@ -20,6 +20,7 @@
 #include "adi/automation_lanes.hpp"
 #include "adi/clip_commands.hpp"
 #include "adi/engine/project_view.hpp"
+#include "adi/engine/realize.hpp"
 #include "adi/history.hpp"
 #include "adi/ops.hpp"
 #include "adi/store.hpp"
@@ -46,6 +47,7 @@
 #include "adi/ui/automation_override.hpp"
 #include "adi/ui/snapshot_reader.hpp"
 #include "adi/ui/track_edits.hpp"
+#include "adi/ui/routing_commit.hpp"
 #include "adi/ui/track_order.hpp"
 #include "adi/ui/track_tree.hpp"
 
@@ -846,6 +848,60 @@ void metersCountBars() {
     check((bars == std::vector<std::pair<std::int64_t, std::int64_t>>{{11 * q, 4}, {14 * q, 5}, {15 * q, 6}}),
           "only the bars in the range, still numbered from the start");
 }
+
+void checkTrackMoveRouting() {
+    section("SC-800: moving tracks checks the final graph, including default outputs");
+    test::TempDirectory temp("ui_seams","move_routes");
+    for (const auto nested : {false,true}) {
+        const auto path = temp.path()/(nested ? "nested.adi" : "drag.adi");
+        auto song = freshProject(path);
+        check(song != nullptr,"create track layout project");
+        if (!song) return;
+        auto& db = song->db();
+        db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+                "(1,'master','Main',3),(2,'group','Outer',0),(3,'audio','Target',1);"
+                "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,origin) VALUES"
+                "(1,'track',2,'track',3,'main','user')");
+        if (nested)
+            db.exec("INSERT INTO tracks(id,kind,name,index_in_parent,parent_id) VALUES(4,'group','Inner',0,2);"
+                    "UPDATE tracks SET parent_id=4 WHERE id=3;"
+                    "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,origin) VALUES"
+                    "(2,'track',4,'track',1,'main','user')");
+        engine::ProjectView view;
+        view.refresh(*song);
+        ui::OpSubmitter submitter(*song,view);
+        const auto prior = view.current();
+        const auto before = OpJournal(*song).headSeq();
+        const auto cycle = [&] { return engine::planGraph(rows::readModel(*song)).cycle; };
+        auto edit = nested ? ui::ungroupTrack(prior->tracks,4) : ui::moveTracks(prior->tracks,{3},{2,0});
+        check(edit.refusal.empty() && !edit.ops.empty() && !cycle(),"legal baseline and concrete reparent batch");
+        const auto refused = ui::submitRoutingBatch(submitter,std::move(edit.ops));
+        check(!refused.ok && refused.error.find("loop")!=std::string::npos && !cycle() &&
+              prior==view.current() && OpJournal(*song).headSeq()==before,
+              nested ? "Ungroup rolls back when the new parent feeds its child"
+                     : "dragging a destination into its source cannot commit a main loop");
+        if (refused.ok) continue;
+        // A previous version could already have saved this loop. Refuse
+        // to realise it, allow a repair, and leave the user's output intact.
+        db.exec("UPDATE tracks SET parent_id=2 WHERE id=3");
+        song.reset();
+        StoreError error{};
+        song = Store::open(path,error);
+        check(song != nullptr,"reopen the legacy project store");
+        if (!song) return;
+        engine::ProjectView reopened;
+        reopened.refresh(*song);
+        ui::OpSubmitter repairer(*song,reopened);
+        const auto graph = [&] { return engine::realize(engine::planGraph(rows::readModel(*song))); };
+        check(cycle() && !graph()->ok(),"a saved main loop cannot be realised");
+        auto repair = ui::moveTracks(reopened.current()->tracks,{3},{0,0});
+        const auto fixed = ui::submitRoutingBatch(repairer,std::move(repair.ops));
+        check(fixed.ok && !cycle() && graph()->ok() &&
+              song->db().execAndGet("SELECT dst_id FROM routing WHERE id=1").getInt()==3,
+              "moving out opens the loop and keeps the explicit Audio To choice");
+    }
+}
+
 
 void groupAndUngroupAsBatches() {
     section("Group Tracks and Ungroup Tracks: one batch each, from the snapshot (Live 12 manual 18.3)");
@@ -3179,6 +3235,7 @@ int main() {
     projectViewTree();
     projectViewRowsFromTheSnapshot();
     metersCountBars();
+    checkTrackMoveRouting();
     groupAndUngroupAsBatches();
     insertTrackMovesTheReturnsAndMainDown();
     deleteTrackAndUngroupComeBackWhole();

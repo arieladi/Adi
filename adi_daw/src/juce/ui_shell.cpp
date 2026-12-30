@@ -35,6 +35,7 @@
 #include "adi/ui/send_edits.hpp"
 #include "adi/ui/tempo_edits.hpp"
 #include "adi/ui/track_edits.hpp"
+#include "adi/ui/routing_commit.hpp"
 #include "adi/store.hpp"
 #include "adi/controller_lanes.hpp"
 #include "adi/edit_rows.hpp"
@@ -3973,6 +3974,17 @@ bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops, const RackAutoSel
     ops.front().selBefore = session_.advisory();
     return edited(submitter_.submit(std::move(ops)), copiedRacks);
 }
+bool AdiRootComponent::submitRoutingEdits(std::vector<OpRequest> ops) {
+    if (ops.empty())
+        return true;
+    try {
+        filter_scale::prepare(submitter_.store(), ops);
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+    ops.front().selBefore = session_.advisory();
+    return edited(submitRoutingBatch(submitter_, std::move(ops), validateAudioRouting));
+}
 bool AdiRootComponent::writeControllerPoint(const controllers::Address &address, const controllers::Point &point,
                                             const std::optional<std::int64_t> &expectedHead) {
     const std::array points{point};
@@ -6350,7 +6362,7 @@ bool AdiRootComponent::groupTracks(bool ungroup, std::int64_t group) {
     // A new group's own colour in the same step (ADR-0211 d2); ungrouping creates none.
     colourNewTrack(submitter_.store().db(), edit.ops, [this](std::int64_t t) { return arrangement.colourIndex(t); });
     edit.ops.front().selBefore = session_.advisory();
-    const auto result = submitter_.submit(std::move(edit.ops));
+    const auto result = submitRoutingBatch(submitter_, std::move(edit.ops), validateAudioRouting);
     if (!result)
         return fail(result.error);
     arrangement.followPaused = true;
@@ -8650,7 +8662,7 @@ bool AdiRootComponent::moveTracks(std::int64_t dragged, TrackDrop to) {
     auto edit = ::adi::ui::moveTracks(current->tracks, ids, to);
     if (!edit.refusal.empty())
         return fail(std::move(edit.refusal));
-    return edit.ops.empty() || submitEdits(std::move(edit.ops));
+    return submitRoutingEdits(std::move(edit.ops));
 }
 bool AdiRootComponent::nudgeSelectedTracks(bool down) {
     const auto current = view_.current();
