@@ -5,6 +5,8 @@
 #include "adi/audio/io_audit.hpp"
 #include "adi/material_commands.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/peaks.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/store.hpp"
 #include "adi/engine/session.hpp"
 #include "temp_directory.hpp"
@@ -169,6 +171,49 @@ void savedHashesOnSessionOpen() {
     check(wait([&] {return job->snapshot().status != ProgressiveStatus::Pending;}) &&
               job->snapshot().status == ProgressiveStatus::Complete && cold.sourceHashReads() == 3,
           "a matching cold source is checked at admission and before publishing its decode");
+
+    // Opening > 32 distinct cold compressed sources must fall back past the 32-job progressive cap.
+    {
+        DecodeCache coldMany(root / "cold-many", {1ULL << 30, 0}, cacheHooks());
+        Pause hold;
+        ProgressiveDecoder coldManyDecoder(coldMany, hold.hooks(1), 2);
+        auto manyOwner = std::make_unique<engine::Session>();
+        auto& many = *manyOwner;
+        engine::SessionSpec manySpec{2, 48000, 64};
+        manySpec.progressiveDecoder = &coldManyDecoder;
+        many.graph().setFadeFrames(0);
+        const bool loaded = many.load(*store, {}, manySpec);
+        bool allAvailable = loaded && many.clips()->problems().empty();
+        for (int id = 1; id <= 50 && allAvailable; ++id)
+            allAvailable = !many.clipPlaybackUnavailable(id);
+        check(allAvailable,
+              "opening fifty distinct uncached FLAC clips keeps clips 33..50 available instead of failing at the 32-job cap");
+        const auto pins = coldMany.entries();
+        check(pins.size() == 18 && std::all_of(pins.begin(), pins.end(),
+              [](const auto& entry) { return entry.pins == 1; }),
+              "only the eighteen overflow files are pinned in the supplied cache");
+        if (loaded) {
+            many.transport().locate(49LL * 48000);
+            many.transport().play();
+            const bool primed = many.clips()->prime(std::chrono::seconds(10));
+            std::array<float, 64> l{}, r{};
+            std::array<float*, 2> out{l.data(), r.data()};
+            engine::AudioIo block{};
+            block.out = out.data();
+            block.numOut = 2;
+            block.frames = 64;
+            if (primed) many.process(block);
+            bool match = primed && std::any_of(l.begin(), l.end(), [](float value) { return value != 0.f; });
+            for (std::size_t i = 0; i < l.size(); ++i)
+                match = match && l[i] == reference[2 * i] && r[i] == reference[2 * i + 1];
+            check(match, "clip 50 past the 32-job progressive cap renders exact nonzero PCM on a cold cache");
+        }
+        manyOwner.reset();
+        const auto released = coldMany.entries();
+        check(std::all_of(released.begin(), released.end(), [](const auto& entry) { return entry.pins == 0; }),
+              "closing the session releases all fallback pins before the decoder retires");
+        hold.release = true;
+    }
 }
 void changedSavedSourceDimensions() {
     test::TempDirectory temp{"progressive", "saved-source-dimensions"};
@@ -266,6 +311,82 @@ void damagedSavedCacheDimensions() {
               cache.entries().size() == 1 && cache.entries().front().pins == 0 &&
               media::blake3File(target).hex == before.hex,
           "cache-fault diagnosis neither overwrites the damaged target nor starts work or leaks a pin");
+}
+void headerBounds() {
+    test::TempDirectory temp{"progressive", "header-bounds"};
+    DecodeCache cache(temp.path() / "cache", {1ULL << 30, 0}, cacheHooks());
+    ProgressiveDecoder decoder(cache);
+    StoreError err{};
+    auto store = Store::createEmpty(temp.path() / "header-bounds.adi", err);
+    if (!store) throw std::runtime_error("cannot create header-bounds project");
+    store->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(1,'audio','Audio',0),(9,'master','Main',1)");
+    for (const auto* name : {"tone16.flac", "tone.aiff", "tone.aifc", "u8.wav", "tone.ogg", "tone.mp3"}) {
+        const auto file = fixture(ADI_DECODE_FIXTURES, name);
+        const auto info = inspectPcm(file);
+        if (!info.frames) continue; // No cheap length means a full decode is required.
+        OpRequest request;
+        const auto healthy = media::prepareImport(*store, file, 1, 123, request, &cache, {}, true);
+        check(healthy.ok && healthy.audio && healthy.audio->frames == static_cast<std::int64_t>(*info.frames) &&
+                  cache.entries().empty(),
+              (std::string("SC-881: retain healthy length without populating the cache for ") + name).c_str());
+    }
+    const auto truncated = temp.path() / "cut-copy.flac";
+    fs::copy_file(fixture(ADI_DECODE_FIXTURES, "truncated.flac"), truncated);
+    const auto header = inspectPcm(truncated);
+    clip_edit::ImportOptions cutOptions;
+    cutOptions.source = truncated;
+    cutOptions.track = 1;
+    cutOptions.clipId = 1;
+    cutOptions.mediaId = 1;
+    cutOptions.importedUtc = 123;
+    cutOptions.copyIn = true;
+    cutOptions.warp = false;
+    auto cutImport = clip_edit::prepareImportAudio(*store, cutOptions, 48000);
+    const bool committed = cutImport.edit.ok && clip_edit::commitMaterial(*store, cutImport).ok;
+    check(committed, "SC-881: unwarped Copy-In import accepts a cut-short FLAC");
+    if (committed) {
+        const auto storedFrames = store->db().execAndGet("SELECT frames FROM media_files WHERE id=1").getInt64();
+        check(header.frames && storedFrames > 0 && static_cast<std::uint64_t>(storedFrames) < *header.frames,
+              "SC-881: unwarped Copy-In import stores decoded frame count instead of inflated header frames");
+        const auto peaks = media::buildMediaPeaks(*store, 1, 64, {}, &cache, nullptr);
+        check(peaks && peaks.data && peaks.data->frames == static_cast<std::uint64_t>(storedFrames),
+              "SC-881: waveform peaks build cleanly after unwarped Copy-In import of a cut-short FLAC");
+        engine::Session live;
+        engine::SessionSpec spec{2, 48000, 512};
+        spec.progressiveDecoder = &decoder;
+        live.graph().setFadeFrames(0);
+        const bool loaded = live.load(*store, {}, spec);
+        if (loaded) live.transport().play();
+        const bool primed = loaded && live.clips()->prime(std::chrono::seconds(10));
+        std::vector<float> outBuf(1024, 0.f);
+        float* out[2] = {outBuf.data(), outBuf.data() + 512};
+        if (primed) live.process({out, nullptr, 2, 0, 512, 0});
+        const bool audible = std::any_of(outBuf.begin(), outBuf.end(), [](float v) { return v != 0.f; });
+        check(loaded && primed && live.problems().empty() && !live.clipPlaybackUnavailable(1) && audible,
+              "SC-881: cut-short FLAC imported via unwarped Copy-In plays audible PCM with no errors");
+    }
+    // Header-valid FLAC with zero decodable audio frames must be refused at import.
+    std::ifstream goodStream(fixture(ADI_DECODE_FIXTURES, "tone16.flac"), std::ios::binary);
+    std::string headerBytes(42, '\0');
+    goodStream.read(headerBytes.data(), 42);
+    headerBytes[4] = static_cast<char>(0x80); // STREAMINFO as last metadata block
+    const auto zeroFrameCorrupt = temp.path() / "header-only-corrupt.flac";
+    {
+        std::ofstream out(zeroFrameCorrupt, std::ios::binary);
+        out.write(headerBytes.data(), 42);
+        out << std::string(256, '\0');
+    }
+    clip_edit::ImportOptions badOptions;
+    badOptions.source = zeroFrameCorrupt;
+    badOptions.track = 1;
+    badOptions.clipId = 2;
+    badOptions.mediaId = 2;
+    badOptions.importedUtc = 124;
+    badOptions.copyIn = true;
+    badOptions.warp = false;
+    const auto badImport = clip_edit::prepareImportAudio(*store, badOptions, 48000);
+    check(!badImport.edit.ok && store->db().execAndGet("SELECT count(*) FROM media_files").getInt() == 1,
+          "unwarped Copy-In import refuses a header-valid compressed file with zero decodable frames");
 }
 void cancellationAndFailure() {
     test::TempDirectory temp{"progressive","failure"};DecodeCache cache(temp.path()/"cache",{1ULL<<30,0},cacheHooks());Pause pause;ProgressiveDecoder decoder(cache,pause.hooks());
@@ -458,4 +579,4 @@ void nativeAac() {
     session(movie,"aac_session");
 }
 }
-int main(){try{prefix();savedHashesOnSessionOpen();changedSavedSourceDimensions();damagedSavedCacheDimensions();cancellationAndFailure();poolBounds();publication();conversionAndLoop();session(fixture(ADI_PCM_EXTRA_FIXTURES,"long.ogg"),"ogg_session");nativeAac();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{prefix();savedHashesOnSessionOpen();changedSavedSourceDimensions();damagedSavedCacheDimensions();headerBounds();cancellationAndFailure();poolBounds();publication();conversionAndLoop();session(fixture(ADI_PCM_EXTRA_FIXTURES,"long.ogg"),"ogg_session");nativeAac();}catch(const std::exception& e){++failures;std::printf("EXCEPTION: %s\n",e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

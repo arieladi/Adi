@@ -2,9 +2,12 @@
 #include "session_schema_fixture.hpp"
 #include "older_minor_fixture.hpp"
 #include "temp_directory.hpp"
+#include "decode_test_cache.hpp"
+#include "adi/media/blake3.hpp"
 #include "adi/check.hpp"
 #include "adi/consolidate.hpp"
 #include "adi/audio/warp_map.hpp"
+#include "adi/audio/decode.hpp"
 #include "adi/audio/wav_file.hpp"
 #include "adi/blob.hpp"
 #include "adi/clip_volume.hpp"
@@ -412,6 +415,43 @@ void cropAudioPublication() {
               audio::WavReader(path()).frames() == 1024 && audio::WavReader(path()).channels() == 2,
           "SC-185: repeated crops leave both owned WAVs and the unrelated file in place");
 }
+void cropAudioReleasesDecodePin(bool cancel) {
+    Project p;
+    auto& store = *p.store;
+    const auto encoded = p.temporary.path() / "decoded-source-8bit.wav";
+    test::writeDecodeFixture(encoded, cancel ? 2048u : 1024u);
+    const auto hash = media::blake3File(encoded).hex;
+    auto opts = p.options();
+    opts.source = encoded;
+    opts.copyIn = false;
+    auto imported = clip_edit::prepareImportAudio(store, opts, 48000);
+    check(imported.edit.ok && clip_edit::commitMaterial(store, imported).ok,
+          "import a non-native WAV that decodes through DecodeCache");
+    if (!imported.edit.ok)
+        return;
+    auto pinsFor = [&] {
+        for (const auto& entry : audio::defaultDecodeCache().entries())
+            if (entry.hash == hash)
+                return entry.pins;
+        return -1;
+    };
+    const std::array targets{clip_edit::AudioCropTarget{7, std::nullopt}};
+    if (cancel) {
+        std::stop_source stop;
+        int checkpoints = 0;
+        test::ScopedCheckpoint guard([&] { ++checkpoints; stop.request_stop(); });
+        const auto cancelled = clip_edit::prepareAudioCrops(store, targets, stop.get_token());
+        check(!cancelled.edit.ok && checkpoints == 1 && pinsFor() == -1,
+              "cancelling Crop mid-decode leaves no cached file or pin");
+        return;
+    }
+    auto cropped = clip_edit::prepareAudioCrops(store, targets);
+    check(cropped.edit.ok && pinsFor() == 0,
+          "prepareAudioCrops releases its DecodeCache pin after reading a decoded source");
+    if (cropped.edit.ok)
+        check(clip_edit::commitMaterial(store, cropped).ok && History(store).undo().ok,
+              "cropped non-native audio commits and undoes cleanly");
+}
 void cropAudioBatch() {
     Project p;
     auto& store = *p.store;
@@ -612,6 +652,22 @@ void imports() {
           "SC-538–542: both default fades use the S-curve");
     options.warp=true;auto unsupported=clip_edit::prepareImportAudio(*p.store,options,48000);
     check(!unsupported.edit.ok && unsupported.edit.error.find("source tempo")!=std::string::npos,"a short sample without a measured beat needs an explicit source tempo");
+    {
+        Project nonAscii;
+        const auto exotic = nonAscii.temporary.path() / media::pathFromUtf8("Loop.\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+        std::filesystem::copy_file(nonAscii.temporary.path() / "source.wav", exotic);
+        auto copyOptions = nonAscii.options();
+        copyOptions.source = exotic;
+        copyOptions.copyIn = true;
+        auto copied = clip_edit::prepareImportAudio(*nonAscii.store, copyOptions, 48000);
+        check(copied.edit.ok && clip_edit::commitMaterial(*nonAscii.store, copied).ok,
+              "Copy-In import accepts valid audio files with non-ASCII extensions without path::string() failure");
+        if (copied.edit.ok) {
+            const auto rel = nonAscii.store->db().execAndGet("SELECT rel_path FROM media_files WHERE id=8").getString();
+            check(rel.ends_with(".bin") && History(*nonAscii.store).undo().ok,
+                  "Copy-In import sanitizes non-ASCII extensions to .bin and undoes cleanly");
+        }
+    }
 }
 void refusalAndRollback() {
     Project p;auto options=p.options();auto& db=p.store->db();
@@ -1286,4 +1342,6 @@ void bounceInPlaceAndStale() {
 }
 
 }
-int main(){try{importAfterMove();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){test::TempDirectory home{"material_commands","home"};
+    test::useDecodeTestHome(home.path());
+    try{importAfterMove();dryTempoRegions();dryTracks();dryConsolidation();pasteDeviceEnvelope();pasteBetweenProjects();pasteBeatOriginIntoPlainProject();duplicateAndDeleteWarpRows();pasteStagedTablesIntoPlainProject();imports();importFailure();defaultImport();reuseRecordedTake();importOwnership();cropAudioPublication();cropAudioBatch();cropAudioReleasesDecodePin(false);cropAudioReleasesDecodePin(true);cropAudioModulation();refusalAndRollback();externalCopyOwnership();writeFadesIntoAudio();writeFadesRefusals();writeFadesIntoLoopingAudio();writeFadesIntoWarpedAudio();batchImports();dropReplacesCovered();batchReplacement();dropsIgnoreSessionSlots();bounce();bounceInPlaceAndStale();}catch(const std::exception& e){check(false,e.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

@@ -24,11 +24,13 @@
 #include "adi/auto_fades.hpp"
 #include "adi/smooth_comp_edges.hpp"
 #include "adi/media/blake3.hpp"
+#include "adi/media/media_ops.hpp"
 #include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/store_rows.hpp"
 #include "adi/ops.hpp"
 #include "adi/ui/audio_drop.hpp"
+#include "adi/ui/clip_edits.hpp"
 #include "adi/ui/tempo_edits.hpp"
 #include "adi/ui/loop_edits.hpp"
 #include "adi/transport_settings.hpp"
@@ -311,6 +313,37 @@ void placement() {
     f.store->db().exec("UPDATE clips SET time_base=0,pos_ns=NULL,length_ns=NULL,pos_ticks=576576,length_ticks=1153152; DELETE FROM tempo_map; INSERT INTO tempo_map(pos_ticks,bpm,curve) VALUES(0,120,0),(576576,60,0)");
     f.load(4096);f.session.transport().locate(2300);const auto out=f.render(4096);
     check(out[99]==0 && out[100]==f.media[0] && out[101]==f.media[2],"tick placement integrates tempo map");
+}
+void dropAudioPastSessionSlotClip() {
+    Fixture f(48000, 2, 1000);
+    f.store->db().exec("INSERT INTO tempo_map(pos_ticks,bpm) VALUES(0,120);"
+                       "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(2,'midi','Notes',2);"
+                       "INSERT INTO scenes(id,ord,name) VALUES(1,0,'Scene 1');"
+                       "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) VALUES(1,1,'audio',0,576576);"
+                       "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(1,1,0,1000);"
+                       "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(1,1,1)");
+    const auto snapshot = SnapshotBuilder::fromStore(*f.store);
+    // Both commands start from the same song, with no Arrangement clip
+    // yet to reveal the highest ID in the Session grid.
+    const auto midi = ui::insertMidiClips(*snapshot, {2}, 0, textproj::kPPQ);
+    check(midi.refusal.empty() && midi.clip > 1 && !midi.ops.empty(),
+          "SC-880: Insert Empty MIDI Clip reserves the Session clip ID");
+    const auto drop = ui::dropAudio(*snapshot, 1, 0, "Dropped", ui::AudioImport{1, 48000, 1000, {}, 0});
+    const auto committed = OpJournal(*f.store).commit(drop.ops);
+    check(drop.refusal.empty() && drop.clip > 1 && committed.ok &&
+              f.store->db().execAndGet("SELECT count(*) FROM clips").getInt() == 2,
+          "SC-880: dropping audio on the Arrangement allocates a clip ID past existing Session slot clips");
+    check(f.store->db().execAndGet("SELECT clip_id FROM clip_slots WHERE track_id=1 AND scene_id=1").getInt64() == 1,
+          "SC-880: dropping on the Arrangement preserves the original slot");
+    f.store->db().exec("INSERT INTO scenes(id,ord,name) VALUES(2,1,'Scene 2');"
+                       "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks)"
+                       " VALUES(9223372036854775807,2,'midi',0,576576);"
+                       "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES(2,2,9223372036854775807)");
+    const auto full = SnapshotBuilder::fromStore(*f.store);
+    const auto noMidi = ui::insertMidiClips(*full, {2}, 0, textproj::kPPQ);
+    const auto noDrop = ui::dropAudio(*full, 1, 0, "Dropped", ui::AudioImport{1, 48000, 1000, {}, 0});
+    check(!noMidi.refusal.empty() && noMidi.ops.empty() && !noDrop.refusal.empty() && noDrop.ops.empty(),
+          "SC-880: both commands refuse an exhausted clip ID range without writing a partial batch");
 }
 void unwarpedTempoChanges() {
     constexpr auto start = textproj::kPPQ;
@@ -2457,6 +2490,59 @@ void sharedWavReaders() {
               "600 clips share a source under the file limit across an edit with the old generation alive");
     }
 }
+void truncatedCompressedClip() {
+    // SC-391: a cut-short compressed download imported via plain drop must play both
+    // immediately (warm cache) and after cache eviction (cold cache).
+    Fixture f;
+    const auto source = f.dir.path() / "truncated.flac";
+    fs::copy_file(fs::path(ADI_DECODE_FIXTURES) / "truncated.flac", source);
+    OpRequest mediaOp;
+    const auto prepared = media::prepareImport(*f.store, source, 2, 1, mediaOp);
+    check(prepared.ok && prepared.audio && prepared.audio->frames > 0,
+          "SC-391: plain import captures decoded frames of a truncated FLAC");
+    if (!prepared.ok || !prepared.audio)
+        return;
+    const auto drop = ui::dropAudio(*SnapshotBuilder::fromStore(*f.store), 1, 0, "Cut",
+        ui::AudioImport{prepared.mediaId, prepared.audio->sampleRate, prepared.audio->frames, std::move(mediaOp), 0});
+    check(drop.refusal.empty() && OpJournal(*f.store).commit(drop.ops).ok,
+          "SC-391: drop commits the truncated FLAC clip");
+    const auto play = [&](bool evictAfter, const char* message) {
+        bool loaded = false, primed = false, noProblems = false, available = false, audible = false;
+        {
+            Session live;
+            live.graph().setFadeFrames(0);
+            loaded = live.load(*f.store, {}, {2, 48000.0, 512});
+            if (loaded)
+                live.transport().play();
+            primed = loaded && live.clips()->prime(std::chrono::seconds(10));
+            std::vector<float> pcm(1024, 0.f);
+            float *out[2] = {pcm.data(), pcm.data() + 512};
+            if (primed)
+                live.process({out, nullptr, 2, 0, 512, 0});
+            noProblems = live.problems().empty();
+            available = !live.clipPlaybackUnavailable(drop.clip);
+            audible = std::any_of(pcm.begin(), pcm.end(), [](float v) { return v != 0.f; });
+        }
+        check(loaded && primed && noProblems && available && audible, message);
+        if (evictAfter) {
+            const auto saved = audio::defaultDecodeCache().limits();
+            audio::defaultDecodeCache().setLimits({0, 0});
+            audio::defaultDecodeCache().trim();
+            audio::defaultDecodeCache().setLimits(saved);
+        }
+    };
+    play(true, "SC-391: truncated FLAC clip plays with warm decode cache");
+    play(false, "SC-391: truncated FLAC clip plays after decode cache eviction");
+    const auto duration = f.store->db().execAndGet("SELECT length_ticks FROM clips").getInt64();
+    const std::array<WarpMarker, 2> markers{{{0, 0}, {prepared.audio->frames, duration}}};
+    const auto map = audio::writeWarpMap(markers, static_cast<std::uint64_t>(prepared.audio->frames));
+    if (!map) throw std::runtime_error("prepare the truncated clip Warp map");
+    SQLite::Statement setMap(f.store->db(), "UPDATE audio_clips SET warp_enabled=1,warp_mode='re-pitch',warp_markers=?");
+    setMap.bind(1, map.bytes.data(), static_cast<int>(map.bytes.size()));
+    setMap.exec();
+    play(true, "SC-391: streaming Re-Pitch plays the decoded FLAC prefix with a warm cache");
+    play(false, "SC-391: streaming Re-Pitch plays the decoded FLAC prefix after eviction");
+}
 void decodedPins() {
     // ADR-0156: a decoded clip pins its cache copy while a generation reads
     // it, and the pin goes back with the generation. Every edit rebuilds, and
@@ -2857,7 +2943,7 @@ int main(int argc,char** argv) {
     test::Groups groups(argc, argv, checks, only);
     test::TempDirectory home{"clip_playback","home"};setHome(home.path());
     try {
-        if (groups.begin("edits", "placement")) placement();
+        if (groups.begin("edits", "placement")) {placement();dropAudioPastSessionSlotClip();}
         if (groups.begin("media", "loop-edit-warp")) loopEditKeepsWarpReader();
         if (groups.begin("edits", "unwarped-tempo")) unwarpedTempoChanges();
         if (groups.begin("edits", "reverse")) {reversedSource();reverseSelectedRange();reverseSelectedRepeats();}
@@ -2888,7 +2974,7 @@ int main(int argc,char** argv) {
         if (groups.begin("rates", "highRates")) highRates();
         if (groups.begin("media", "shared-wav")) sharedWavReaders();
         if(only=="--large-clip-memory-only")largeClipMemory();
-        if (groups.begin("media", "pins")) decodedPins();
+        if (groups.begin("media", "pins")) {truncatedCompressedClip();decodedPins();}
         if (groups.begin("media", "inputs")) externalSourceSnapshots();
     }
     catch(const std::exception& e){check(false,e.what());}

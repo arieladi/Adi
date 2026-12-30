@@ -2223,12 +2223,22 @@ void MixerStrip::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool MixerStrip::isInterestedInFileDrag(const juce::StringArray &files) {
-    return track_ != 0 && isMediaFileDrag(files);
+    return track_ != 0 && (isMediaFileDrag(files) || isLibraryClipDrag(files));
 }
 void MixerStrip::fileDragEnter(const juce::StringArray &files, int, int) {
-    const bool instrument = files.size() == 1 && panel_.root.loadSampleInstrument &&
-                            panel_.root.sampleInstrumentTarget(track_);
-    setDropPreview(track_ != 0 && !files.isEmpty() && (kind_ == "audio" || instrument));
+    const auto current = panel_.root.current();
+    const auto *target = current && track_ != 0 ? current->findTrack(track_) : nullptr;
+    const auto &kind = target ? target->kind : kind_;
+    const bool libraryClip = isLibraryClipDrag(files) &&
+                             (kind == "audio" || kind == "midi" || kind == "instrument");
+    const auto midiCount = static_cast<int>(std::count_if(files.begin(), files.end(), isMidiFileDrop));
+    const int audioCount = files.size() - midiCount;
+    const bool takesMidi = midiCount > 0 && panel_.root.takesContent(track_, true);
+    const bool takesAudio = !libraryClip && audioCount > 0 && kind == "audio";
+    const bool instrument = !libraryClip && midiCount == 0 && audioCount == 1 &&
+                            panel_.root.loadSampleInstrument && panel_.root.sampleInstrumentTarget(track_);
+    setDropPreview(track_ != 0 && !files.isEmpty() &&
+                   (libraryClip || takesMidi || takesAudio || instrument));
 }
 void MixerStrip::fileDragExit(const juce::StringArray &) { setDropPreview(false); }
 void MixerStrip::filesDropped(const juce::StringArray &files, int, int) {
@@ -2240,7 +2250,8 @@ void MixerStrip::filesDropped(const juce::StringArray &files, int, int) {
         focusIfShowing(lanes.canvas);
     else
         focusIfShowing(*this);
-    panel_.root.dropAudioPaths(files, track_, lanes.geometry.selection.insert);
+    panel_.root.dropMediaPaths(files, track_, lanes.geometry.selection.insert,
+                               juce::ModifierKeys::currentModifiers.isCommandDown(), false);
 }
 std::optional<bool> MixerStrip::splitLine(const juce::MouseEvent &e) const noexcept {
     if (panel_.vertical() || track_ == 0 || e.eventComponent != this) return {};

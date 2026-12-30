@@ -230,6 +230,7 @@ class MixerStrip final : public juce::Component,
     // field, which the Options menu's entry shares (#412); picked, the root's toggle writes
     // `mixer.setSoloInPlace` outside undo. What a right-click on Solo shows.
     juce::PopupMenu soloMenu();
+    bool dropPreviewShown() const noexcept { return dropPreview_; }
 
   private:
     friend class MixerPanel;

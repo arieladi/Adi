@@ -5744,7 +5744,7 @@ class AdiApplication final : public juce::JUCEApplication,
         const auto position = selection.insert;
         const juce::Component::SafePointer<AdiRootComponent> root(root_);
         chooser_ = std::make_unique<juce::FileChooser>(exporting ? "Export MIDI Clip" : "Import MIDI File",
-                                                      suggested, exporting ? "*.mid" : "*.mid;*.smf");
+                                                      suggested, exporting ? "*.mid" : kMidiImportFilePatterns);
         if (!showDialog)
             return true;
         const auto mode = exporting ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting

@@ -6013,6 +6013,36 @@ bool AdiRootComponent::dropAudio(const std::string &utf8Path, std::int64_t track
                                  const std::string &name) {
     return dropAudioFiles({{utf8Path, name}}, track, pos, false);
 }
+bool AdiRootComponent::dropMediaPaths(const juce::StringArray &files, std::int64_t track, std::int64_t pos,
+                                      bool separate, bool lane) {
+    if (files.isEmpty())
+        return false;
+    if (browser.dropLibraryFile(files, track, pos))
+        return true;
+    juce::StringArray audio;
+    std::vector<std::pair<std::string, std::string>> midi;
+    for (const auto &path : files) {
+        // The name through std::filesystem, as for audio: a path written with forward slashes would
+        // otherwise name the clip with the whole path on Windows.
+        if (isMidiFileDrop(path))
+            midi.emplace_back(path.toStdString(), media::pathUtf8(media::pathFromUtf8(path.toStdString()).stem()));
+        else
+            audio.add(path);
+    }
+    const auto current = view_.current();
+    const auto *target = current && track != 0 ? current->findTrack(track) : nullptr;
+    const bool onMidi = target != nullptr && isMidiTrack(*target);
+    if (audio.isEmpty())
+        return dropMidiFiles(midi, track, pos, separate);
+    // Let the audio prompt and worker finish before publishing either half.
+    AppendMidi appendMidi;
+    if (!midi.empty())
+        appendMidi = [owner = juce::Component::SafePointer<AdiRootComponent>(this),
+                      filesToAdd = std::move(midi), targetTrack = onMidi ? track : 0, pos, separate](auto &batch) {
+            return owner && owner->dropMidiFiles(filesToAdd, targetTrack, pos, separate, batch.empty() ? nullptr : &batch);
+        };
+    return dropAudioPaths(audio, appendMidi && onMidi ? 0 : track, pos, separate, lane, appendMidi);
+}
 bool AdiRootComponent::dropAudioPaths(const juce::StringArray &paths, std::int64_t track, std::int64_t pos,
                                      bool separate, bool lane, const AppendMidi &appendMidi) {
     if (paths.isEmpty())

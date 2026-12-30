@@ -185,6 +185,41 @@ void currentProjectAudio() {
     auto other = Store::createNewProject(folder / "Other.adi", error);
     check(other && project.update(*other)->listing().files.empty(),
           "SC-134: a different song sharing the same disk folder does not expose the first song's assets");
+
+    // Copy-In audio files whose extension was sanitized to .bin remain visible in Current Project,
+    // while non-audio .bin rows stay excluded.
+    const auto customExt = folder.parent_path() / "Loop.custom-ext";
+    write(customExt, .5f);
+    clip_edit::ImportOptions copyOpts;
+    copyOpts.source = customExt;
+    copyOpts.track = track->id;
+    copyOpts.clipId = 105;
+    copyOpts.mediaId = 105;
+    copyOpts.at = {1, 0};
+    copyOpts.copyIn = true;
+    auto copied = clip_edit::prepareImportAudio(*store, copyOpts, 48000);
+    check(copied.edit.ok && clip_edit::commitMaterial(*store, copied).ok,
+          "SC-134: commit a Copy-In audio file whose extension sanitizes to .bin");
+    check(store->db().execAndGet("SELECT count(*) FROM media_files WHERE id=105 AND format='wav' AND rel_path LIKE '%.bin'").getInt()==1,
+          "the catalog identifies copied WAV audio independently of its sanitized suffix");
+    const auto nonAudio = legacy / "notes.bin";
+    {
+        std::ofstream out(nonAudio, std::ios::binary);
+        out << "plain text";
+    }
+    store->db().exec("INSERT INTO media_files(id,hash_blake3,orig_name,rel_path,format) "
+                     "VALUES(106,'0000000000000000000000000000000000000000000000000000000000000000',"
+                     "'notes.bin','audio/notes.bin','')");
+    const auto withSanitized = project.update(*store);
+    const auto &listed = withSanitized->listing().files;
+    const bool hasSanitizedAudio = std::any_of(listed.begin(), listed.end(), [](const LibraryFile &entry) {
+        return entry.isSample() && entry.name == "Loop.custom-ext" && entry.path.extension() == ".bin";
+    });
+    const bool hasNonAudioBin = std::any_of(listed.begin(), listed.end(), [](const LibraryFile &entry) {
+        return entry.name == "notes.bin";
+    });
+    check(hasSanitizedAudio && !hasNonAudioBin && listed.size() == 4,
+          "Current Project lists Copy-In audio files sanitized to .bin while keeping non-audio .bin files excluded");
 }
 // Collect All and Save copies a linked file into the song's folder and points the catalog at the copy in
 // one write of its own, with no commit for the publisher to notice: the application tells it.
