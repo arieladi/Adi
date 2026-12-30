@@ -3478,3 +3478,6 @@ CLAIMED SC-807, core-1, 30 December 2026. Plan 60 lines on codex/mixer-day.
 CLAIMED SC-808, core-1, 30 December 2026. Plan 20 lines on codex/mixer-day.
 CLAIMED SC-809, core-1, 30 December 2026. Plan 110 lines on codex/mixer-day.
 CLAIMED SC-810, core-1, 30 December 2026. Plan 190 lines on codex/mixer-day.
+
+CLAIMED SC-1100, core-3, 2026-12-30 · Adding an edit below the Undo limits should not read the whole log. Plan 65 lines.
+CLAIMED SC-1101, core-3, 2026-12-30 · Copying several clips checks the song schema once per selection. Plan 100 lines.
