@@ -882,7 +882,10 @@ void MidiNotes::handle(const Event& e) noexcept {
                 for (const auto& v : voices_)
                     if (v.active && v.triggerOff && v.latch && !v.released) return;
                 for (auto& v : voices_)
-                    if (v.active && v.triggerOff && v.latch && !v.latched) lengthNote(v, e);
+                    if (v.active && v.triggerOff && v.latch && !v.latched) {
+                        lengthNote(v, e);
+                        if (!v.latched) v.active = false;
+                    }
             } else {
                 if (voice.triggerOff) lengthNote(voice, e);
                 if (!voice.latched) voice.active = false;

@@ -474,6 +474,17 @@ void noteLength() {
     check(!f.instrument.count, "off latch waits for all held keys");
     f.play({note(EventType::NoteOff, 13, 63, 2)});
     check(f.instrument.count == 2 && f.instrument.received[0].frame == 13, "off latch starts the held chord together");
+    // Trigger = Note Off + Latch + 100% Release Velocity with vel-0 NoteOff must retire voices instead of leaking all 64 slots.
+    set(*d, "Release Velocity", 1.0);
+    for (int i = 0; i < 70; ++i) {
+        const auto id = static_cast<std::uint64_t>(100 + i);
+        f.play({note(EventType::NoteOn, 0, 60, id, 0.8), note(EventType::NoteOff, 4, 60, id, 0.0)});
+    }
+    set(*d, "Release Velocity", 0.0);
+    f.play({note(EventType::NoteOn, 0, 64, 500, 0.8), note(EventType::NoteOff, 4, 64, 500, 0.0)});
+    check(f.instrument.count == 1 && f.instrument.received[0].type == EventType::NoteOn &&
+              f.instrument.received[0].dim == 64,
+          "Note Length off-latch retires zero-velocity releases without leaking slots or firing ghost notes");
 }
 void echoRepeats() {
     auto d = load("note-echo");
