@@ -49980,6 +49980,25 @@ void songTempoEnvelope(AppCommands &commands, const std::filesystem::path &dir) 
                   !envelopeOf(*root.current(), amount).lane && root.command(AppCommands::Redo) &&
                   root.command(AppCommands::Redo) && envelopeOf(*root.current(), amount).lane,
               "DF-W83: Undo and Redo remove and restore the groove envelope");
+        root.reenableAutomation = [&] { return document->reenableAutomation(); };
+        root.frame();
+        const auto moveAmount = [&](juce::Slider& slider, double value) {
+            slider.setValue(value, juce::sendNotificationSync);
+            document->tick(0);
+            root.frame();
+            check(document->session().automationOverridden() && root.transport.reEnable.getToggleState() &&
+                      root.grooves.amount.getValue() == value && root.transport.grooveAmount.getValue() == value,
+                  "DF-W83: either Amount slider overrides Main and lights Re-Enable Automation");
+            const auto undo = root.undoTitle(false);
+            root.transport.reEnable.onClick();
+            document->tick(0);
+            root.frame();
+            check(!document->session().automationOverridden() && !root.transport.reEnable.getToggleState() &&
+                      root.undoTitle(false) == undo,
+                  "DF-W83: Re-Enable resumes the groove lane without adding history");
+        };
+        moveAmount(root.grooves.amount, 45.);
+        moveAmount(root.transport.grooveAmount, 80.);
     }
     if (!chooseTempo)
         return;

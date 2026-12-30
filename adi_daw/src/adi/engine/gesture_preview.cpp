@@ -117,7 +117,7 @@ std::shared_ptr<Image> readImage(const Store& store,const Base& base,const std::
                              SnapshotBuilder::fromStore(store,overridden,false);
     auto playback=out->model;
     playback.tempo=tempoFor(playback);
-    out->clips=readClipProject(store,playback,false,rate);
+    out->clips=readClipProject(store,playback,false,rate,&overridden);
     if(read) {
         read->commit();
         if(stamp && gesture::detail::storeWriteStamp(store)==stamp)out->storeStamp=stamp;
@@ -625,20 +625,22 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
             out->clips = renderedGeneration ? renderedGeneration->clips : owner->clips_;
             out->midi = renderedGeneration ? renderedGeneration->midi : owner->midi_;
         }
+        auto excluded = committedOverrides ? *committedOverrides : owner->overridden_;
+        excluded.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
         const bool reusedReaders = out->clips && out->midi;
         if (!reusedReaders) {
             if (!owner->frozenSources_.empty() || !owner->frozenGroupChildren_.empty())
                 throw std::runtime_error("structural preview of frozen playback requires retained readers");
-            out->clips=std::make_shared<ClipPlayback>(image->clips,owner->transport_,owner->spec_.sampleRate,
+            const auto projected = reprojectClipGrooves(image->clips, playback, owner->spec_.sampleRate, excluded);
+            out->clips=std::make_shared<ClipPlayback>(projected,owner->transport_,owner->spec_.sampleRate,
                 owner->spec_.channels,owner->spec_.maxFrames,owner->spec_.progressiveDecoder, false,
                 ClipPlayback::WarpPlayback::Streaming, true);
             out->midi=std::make_shared<MidiClips>(playback,owner->transport_,owner->spec_.sampleRate,owner->midiState_,
-                                                 owner->eventPathFor(image->model, *timing),clipNoteExpressions(*image->clips),
-                                                 owner->spec_.performanceState && !owner->spec_.exporting, &clipGrooves(*image->clips),
-                                                 clipGrooveAmount(*image->clips));
+                                                 owner->eventPathFor(image->model, *timing),clipNoteExpressions(*projected),
+                                                 owner->spec_.performanceState && !owner->spec_.exporting, &clipGrooves(*projected),
+                                                 clipGrooveAmount(*projected));
         }
         const auto program=compileAutomation(playback,owner->spec_.sampleRate);
-        auto excluded=committedOverrides?*committedOverrides:owner->overridden_;excluded.insert(owner->writingAutomation_.begin(),owner->writingAutomation_.end());
         out->strips=bindStripAutomation(program,excluded);
         out->devices=owner->bindResolvedDeviceAutomation(program,excluded,image->model);
         out->controls=controls(image->model,excluded);
@@ -856,6 +858,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 preserveReaders = before == after;
             }
             auto nextOverrides=manualOverrides(owner->model_,next->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
+            detectGrooveOverride(owner->clipProject_.get(), next->clips.get(), owner->writingAutomation_, nextOverrides);
             next->snapshot=annotateSnapshot(*next->snapshot,nextOverrides);next->overrides=nextOverrides;
             const auto old=committed;committed=next;
             std::shared_ptr<Generation> baseGeneration;
@@ -1041,6 +1044,7 @@ struct GestureRuntime final:SessionRuntimeClient, std::enable_shared_from_this<G
                 return clear(token);
             }
             auto nextOverrides=manualOverrides(owner->model_,actual->model,owner->overridden_,owner->writingAutomation_,owner->spec_.sampleRate);
+            detectGrooveOverride(owner->clipProject_.get(), actual->clips.get(), owner->writingAutomation_, nextOverrides);
             actual->snapshot=annotateSnapshot(*actual->snapshot,nextOverrides);actual->overrides=nextOverrides;
             rows::Model nextModel=actual->model,nextPlayback=actual->model;
             DeviceLayout nextLayout(nextModel);

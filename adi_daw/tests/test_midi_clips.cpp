@@ -469,6 +469,23 @@ void groovePlayback() {
     if (!f.store->putAutomationData(1, std::nullopt, lane)) throw std::runtime_error("groove automation fixture");
     f.refresh();
     hear(8050, 33, "DF-W83: Main samples 130 percent at the original song tick, including clip position and offset");
+    f.session.prepare(96000, f.block);
+    f.session.transport().locate(0);
+    f.instrument->count = 0;
+    const auto at96 = f.clock;
+    while (f.clock < at96 + 21600) f.render();
+    check(f.instrument->count == 3 && f.instrument->heard[0].clock == at96 + 16100 &&
+          f.instrument->heard[0].e.value == 33. / 127,
+          "DF-W83: changing the device rate keeps groove automation at the same musical tick");
+    f.session.prepare(48000, f.block);
+    hear(8050, 33, "DF-W83: returning to the first rate preserves Main's envelope");
+    db.exec("UPDATE groove_global SET amount=50");
+    f.refresh();
+    check(f.session.overriddenLanes().contains(1), "DF-W83: moving Amount lights Re-Enable Automation");
+    hear(6850, 70, "DF-W83: moving the pool slider overrides Main for played notes");
+    check(f.session.reenableAutomation(1) && !f.session.automationOverridden(),
+          "DF-W83: the groove lane can be re-enabled");
+    hear(8050, 33, "DF-W83: re-enabling returns to the envelope without a song edit");
     db.exec("UPDATE clips SET loop_enabled=1,loop_len_ticks=2882880 WHERE id=1");
     f.refresh();
     f.session.transport().locate(0);
