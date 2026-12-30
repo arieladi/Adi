@@ -594,8 +594,25 @@ struct ParamOps::Runtime::Replay {
                 } else if (op.dispatchedType == "device.insert") {
                     inserted(adi::detail::signedInteger(op.payload.at("id")));
                 }
-            } else if (op.dispatchedType == "device.loadState") {
-                receipt.targets.at(op.payload.at("dev").get<std::int64_t>()).hasState = true;
+            } else if (op.dispatchedType == "device.loadState" || op.dispatchedType == "device.setParam") {
+                const auto id = op.payload.at("dev").get<std::int64_t>();
+                auto& delivery = receipt.targets.at(id);
+                const bool state = op.dispatchedType == "device.loadState";
+                if (state) delivery.hasState = true;
+                // A local first edit can later be undone by a different connection.
+                // Keep its opening before promotion or replay updates the image.
+                if (!delivery.retainsInstance || !delivery.anchor) continue;
+                auto& device = owner.devices_.at(id);
+                const auto& key = op.payload.at(state ? "role" : "param").get_ref<const std::string&>();
+                if (state) {
+                    const auto open = device.committed.roles.find(key);
+                    if (!device.recorded.stateRoles.contains(key) && open != device.committed.roles.end())
+                        device.outsideStateOpenings.try_emplace(key, open->second);
+                } else {
+                    const auto open = device.committed.parameters.find(key);
+                    if (!device.recorded.parameters.contains(key) && open != device.committed.parameters.end())
+                        device.outsideKnobOpenings.try_emplace(key, open->second);
+                }
             }
         }
         pending.push_back(std::move(receipt));
@@ -1552,12 +1569,16 @@ AppliedDeliveryStatus ParamOps::Runtime::retryApplied(std::int64_t nowMs) {
                 auto& saved = found->second.recorded;
                 if (op.dispatchedType == "device.setParam") {
                     const auto key = op.payload.at("param").get<std::string>();
-                    if (op.payload.at("norm").is_null()) saved.parameters.erase(key);
-                    else saved.parameters[key] = op.payload.at("norm").get<double>();
+                    if (op.payload.at("norm").is_null()) {
+                        saved.parameters.erase(key);
+                        found->second.outsideKnobOpenings.erase(key);
+                    } else saved.parameters[key] = op.payload.at("norm").get<double>();
                 } else {
                     const auto key = op.payload.at("role").get<std::string>();
-                    if (!op.payload.contains("hash") || op.payload.at("hash").is_null()) saved.stateRoles.erase(key);
-                    else saved.stateRoles[key] = op.payload.at("hash").get<std::string>();
+                    if (!op.payload.contains("hash") || op.payload.at("hash").is_null()) {
+                        saved.stateRoles.erase(key);
+                        found->second.outsideStateOpenings.erase(key);
+                    } else saved.stateRoles[key] = op.payload.at("hash").get<std::string>();
                 }
             }
             replay.pending.pop_front();

@@ -14011,6 +14011,33 @@ void outsideBuiltinSample(const std::filesystem::path &dir) {
 #endif
 }
 
+void outsideUndoLocalFirstEdit(const std::filesystem::path &dir) {
+    for (const bool patch : {false, true}) {
+        SharedWindows pair(dir / (patch ? "local-patch.adi" : "local-knob.adi"));
+        const auto start = History(pair.first->store()).head();
+        if (patch) {
+            pair.instance(*pair.first)->patch = 9;
+            check(pair.first->capturePluginState(), "save a first local patch");
+        } else {
+            pair.turn(*pair.first, "gain", 0.8);
+        }
+        const auto end = History(pair.first->store()).head();
+        check(start != end, "the local edit created a history step");
+        pair.other->tick(100);
+        check(pair.other->ops().restoreHistoryHead(start, 200).ok && pair.other->synchronise(),
+              "the other window steps back before the local first edit");
+        pair.first->tick(300);
+        check(pair.follows("gain", 0.25) && pair.instance(*pair.first)->patch == 1,
+              patch ? "outside Undo restores the local opening patch" : "outside Undo restores the local opening knob");
+        check(pair.savesCleanly(), "the original window can save after outside Undo");
+        check(pair.other->ops().restoreHistoryHead(end, 400).ok && pair.other->synchronise(),
+              "the other window steps forward to the local edit");
+        pair.first->tick(500);
+        check((patch ? pair.instance(*pair.first)->patch == 9 : pair.follows("gain", 0.8)) && pair.savesCleanly(),
+              "outside Redo of a local edit follows without resaving");
+    }
+}
+
 void outsideFirstUndo(const std::filesystem::path &dir) {
     for (const bool patch : {false, true}) {
         SharedWindows pair(dir / (patch ? "patch-undo.adi" : "knob-undo.adi"));
@@ -15026,6 +15053,7 @@ int main(int argc, char **argv) {
         outsideDeferredKnob(daily.path());
         outsideWhenQuiet(daily.path());
         outsideBuiltinSample(daily.path());
+        outsideUndoLocalFirstEdit(daily.path());
         outsideFirstUndo(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
