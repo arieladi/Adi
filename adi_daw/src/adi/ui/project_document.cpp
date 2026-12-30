@@ -929,7 +929,8 @@ bool ProjectDocument::pollProjectWrites() {
         // SQLite increments this connection's value only for other connections.
         const auto version = db.execAndGet("PRAGMA main.data_version").getInt64();
         if (version == windowHistory_->version) return true;
-        parameterOps_.followOutsideEdits(*store_, captureNowMs());
+        const auto clone = [this](std::int64_t id, std::string &reason) { return clonePluginEditorDevice(id, reason); };
+        parameterOps_.followOutsideEdits(*store_, captureNowMs(), clone);
         view_.refresh(*store_, session_.overriddenLanes());
         windowHistory_->observeHead(History(*store_).head());
         windowHistory_->version = version;

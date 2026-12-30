@@ -190,8 +190,9 @@ public:
     /// attached, detach its retired entries and retain the session owner for
     /// live automation override. Returns new attachments; call after refresh.
     std::size_t attachSession(Session& s);
+    using EditorClone = std::function<std::unique_ptr<device::DeviceInstance>(std::int64_t, std::string&)>;
     /// Owner thread, when a different connection has written to the project.
-    void followOutsideEdits(const Store& store, std::int64_t nowMs);
+    void followOutsideEdits(const Store& store, std::int64_t nowMs, const EditorClone& = {});
 
     /// N47: source notifications only enqueue owned committed batches. Before
     /// destructive delivery, transfer pending parameter/state input into owned
@@ -239,7 +240,6 @@ public:
     enum class SnapshotGestures { Completed, FinishOpen };
     enum class SnapshotPolicy { RequireAll, UseStoredOnCaptureFailure };
     enum class EditorCapture { Save, Open, Settle, Close };
-    using EditorClone = std::function<std::unique_ptr<device::DeviceInstance>(std::int64_t, std::string&)>;
 
     /// Owner thread, after attachSession. Resolve completed captured gestures,
     /// then durably save live device state without relying on stateEpoch.

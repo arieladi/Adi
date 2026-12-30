@@ -329,7 +329,7 @@ class SilentStateKnobs : public SurfaceKnobs {
     std::uint64_t epoch_ = 0;
 };
 
-class WindowStateKnobs final : public SilentStateKnobs {
+class WindowStateKnobs : public SilentStateKnobs {
   public:
     std::vector<std::uint8_t> saveState(const std::string &role) const override {
         auto bytes = SilentStateKnobs::saveState(role);
@@ -13809,6 +13809,93 @@ void closeChecksCheckpoint(const std::filesystem::path &dir) {
     }
 }
 
+struct SharedWindows {
+    struct Knobs final : WindowStateKnobs {
+        device::ParamValue getParam(const std::string &id) const noexcept override {
+            const auto value = WindowStateKnobs::getParam(id);
+            return device::ParamValue::fromNormalized(static_cast<double>(static_cast<float>(value.normalized)));
+        }
+        const device::DeviceIdentity &identity() const noexcept override { return info; }
+        device::DeviceIdentity info = controls.identity();
+    };
+
+    explicit SharedWindows(const std::filesystem::path &path) {
+        const auto loader = [this](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
+            if (!request.ref || request.ref->uid != "test.shared-knobs") return {};
+            if (auto callback = std::exchange(onLoad, {})) callback();
+            return std::make_unique<Knobs>();
+        };
+        std::string error;
+        first = ui::ProjectDocument::open(path, true, loader, error);
+        rows::PluginRef plugin;
+        plugin.format = "clap";
+        plugin.uid = "test.shared-knobs";
+        plugin.name = "Shared knobs";
+        plugin.subtype = "effect";
+        if (!first || !first->insertPlugin(plugin, 4))
+            throw std::runtime_error("cannot prepare shared knobs");
+        for (const auto &row : first->session().model().devices)
+            if (row.name == plugin.name) id = row.id;
+        other = ui::ProjectDocument::open(path, false, loader, error);
+        if (!other || !instance(*first) || !instance(*other))
+            throw std::runtime_error("missing shared knobs");
+    }
+
+    Knobs *instance(ui::ProjectDocument &doc) const {
+        return dynamic_cast<Knobs *>(doc.session().instanceFor(id));
+    }
+    void turn(ui::ProjectDocument &doc, const std::string &key, double value) const {
+        const auto old = instance(doc)->getParam(key).normalized;
+        if (!doc.parameterGesture(id, key, engine::ParamEventKind::Begin, old) ||
+            !doc.parameterGesture(id, key, engine::ParamEventKind::Value, value) ||
+            !doc.parameterGesture(id, key, engine::ParamEventKind::End, value))
+            throw std::runtime_error("could not turn " + key + " in shared project: " + doc.error());
+    }
+    bool follows(const std::string &key, double value) const {
+        return std::abs(instance(*first)->getParam(key).normalized - value) < 1e-6;
+    }
+    bool savesCleanly() const {
+        const auto head = History(other->store()).head();
+        return first->requirePluginState() && first->pluginStateWarning().empty() && History(first->store()).head() == head;
+    }
+
+    std::int64_t id = 0;
+    std::function<void()> onLoad;
+    std::unique_ptr<ui::ProjectDocument> first, other;
+};
+
+void outsideAfterLocalKnob(const std::filesystem::path &dir) {
+    for (const std::string key : {"gain", "cutoff"}) {
+        SharedWindows pair(dir / (key + "-local.adi"));
+        pair.turn(*pair.first, key, 0.6);
+        pair.other->tick(100);
+        pair.turn(*pair.other, key, 0.85);
+        pair.first->tick(200);
+        check(pair.follows(key, 0.85) && pair.savesCleanly(),
+              "committed float controls and parameter bytes allow a later outside edit");
+    }
+    SharedWindows silent(dir / "silent-local.adi");
+    silent.turn(*silent.first, "gain", 0.6);
+    silent.other->tick(100);
+    silent.instance(*silent.first)->patch = 8;
+    silent.turn(*silent.other, "gain", 0.85);
+    silent.first->tick(200);
+    check(silent.follows("gain", 0.6) && silent.instance(*silent.first)->patch == 8 &&
+              !silent.first->requirePluginState(),
+          "a real silent patch remains protected even after a local knob move");
+
+    SharedWindows automated(dir / "automated-local.adi");
+    auto *local = automated.instance(*automated.first);
+    local->info.format = "internal";
+    automated.turn(*automated.other, "cutoff", 0.4);
+    automated.first->tick(100);
+    local->setParam("cutoff", device::ParamValue::fromNormalized(0.7));
+    automated.turn(*automated.other, "gain", 0.8);
+    automated.first->tick(200);
+    check(automated.follows("cutoff", 0.7) && automated.follows("gain", 0.8),
+          "a built-in follows another knob without replaying the static value over automation");
+}
+
 void outsideDeviceEdits(const std::filesystem::path &path) {
     const auto loader = [](const engine::DeviceRequest &request, std::string &) -> std::unique_ptr<device::DeviceInstance> {
         if (request.ref && request.ref->uid == "test.outside-device")
@@ -14796,6 +14883,7 @@ int main(int argc, char **argv) {
         test::TempDirectory daily("ui_document", "daily-versions");
         automaticDailyVersions(daily.path() / "versions.adi");
         closeChecksCheckpoint(daily.path());
+        outsideAfterLocalKnob(daily.path());
         outsideDeviceEdits(daily.path() / "outside-devices.adi");
         outsideProjectEdits(daily.path() / "outside.adi");
     }
