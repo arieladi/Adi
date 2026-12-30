@@ -2215,7 +2215,7 @@ void StatusBar::paint(juce::Graphics &g) {
         g.setColour(ink);
         if (root_.clipView.audio()) {
             if (const auto *node = root_.clipView.node())
-                root_.arrangement.canvas.paintWaveform(g, *node, node->posTicks, inner.getX(), inner.getRight(),
+                root_.arrangement.canvas.paintWaveform(g, *node, node->muted, node->posTicks, inner.getX(), inner.getRight(),
                                                        inner.getY(), inner.getBottom(), ink);
         } else if (!range)
             g.fillRect(inner.withSizeKeepingCentre(inner.getWidth(), 2.f));

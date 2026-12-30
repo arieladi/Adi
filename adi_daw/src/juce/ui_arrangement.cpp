@@ -6261,7 +6261,8 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         // strip and body alike, inside a thin bright outline (the director's answer of 3 December,
         // as the fades sheet draws selected clips).
         const auto ownColour = c->color ? look::paletteColour(*c->color) : trackColour;
-        const auto baseColour = c->muted || track.muted ? look::mutedClip : ownColour;
+        const bool muted = c->muted || track.muted;
+        const auto baseColour = muted ? look::mutedClip : ownColour;
         const auto clipColour = picked ? baseColour.brighter(0.25f) : baseColour;
         g.setColour(clipColour);
         g.fillRect(left, static_cast<float>(clipY + 1), std::max(1.f, right - left), static_cast<float>(clipHeight - 4));
@@ -6285,10 +6286,10 @@ void ArrangementCanvas::paint(juce::Graphics &g) {
         const bool unavailable = offline ||
             (view.root.clipPlaybackUnavailable && view.root.clipPlaybackUnavailable(c->id));
         if (!offline)
-            paintWaveform(g, *c, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+            paintWaveform(g, *c, muted, contentPos, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                           static_cast<float>(clipY + clipHeight - 3));
         if (!c->audio)
-            paintNotes(g, *c, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
+            paintNotes(g, *c, muted, contentPos, pos + length, left, right, static_cast<float>(clipY + 1 + kClipBarHeight),
                        static_cast<float>(clipY + clipHeight - 3));
         // Its name in its title strip, cut at the clip's end, as Live's (the manual's demo
         // arrangement).
@@ -10204,7 +10205,7 @@ void ArrangementCanvas::paintCurveShaping(juce::Graphics &g, const engine::ClipN
     }
 }
 
-void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos, float left,
+void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode &clip, bool muted, std::int64_t pos, float left,
                                       float right, float top, float bottom, std::optional<juce::Colour> selectorInk) const {
     // Live's audio clip (manual 6.1, chapter 9): its waveform across the body, each channel in a
     // band of its own, inside the clip's source window only. The colour is ADI's until measured.
@@ -10230,7 +10231,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
     const ClipSourceMap source(moved, snapshot != nullptr ? snapshot->tempo.get() : nullptr, rate);
     const float zoom = selectorInk ? 1.f : view.waveformZoomScale();
     const auto gain = std::abs(clip.gainDb) <= 120.f ? std::pow(10.f, clip.gainDb / 20.f) * zoom : 0.f;
-    const auto waveColour = selectorInk.value_or(look::ink.withAlpha(clip.muted ? 0.4f : 0.85f));
+    const auto waveColour = selectorInk.value_or(look::ink.withAlpha(muted ? 0.4f : 0.85f));
     g.setColour(waveColour);
     const int limit = selectorInk ? static_cast<int>(right) : getWidth();
     const auto [from, to] = ArrangementGeometry::visibleColumns(left, right, 0, limit);
@@ -10266,7 +10267,7 @@ void ArrangementCanvas::paintWaveform(juce::Graphics &g, const engine::ClipNode 
         }
         // At overview scales several short repeats can share one pixel and one boundary mark.
         if (!selectorInk && column.repeats && x + 1 < to) {
-            paintLoopTurn(g, x + 1, top, bottom, clip.muted);
+            paintLoopTurn(g, x + 1, top, bottom, muted);
             g.setColour(waveColour);
         }
     }
@@ -10317,7 +10318,7 @@ void ArrangementCanvas::paintLiveMidiTake(juce::Graphics &g, const LiveMidiTake 
     g.setColour(look::record.darker(0.5f));
     g.drawRect(left, top, width, static_cast<float>(height - 4), 1.f);
 }
-void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &clip, std::int64_t pos,
+void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &clip, bool muted, std::int64_t pos,
                                    std::int64_t clipEnd, float left, float right, float top, float bottom) const {
     if (bottom <= top || right <= left || !clip.midiPreview)
         return;
@@ -10346,7 +10347,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
         for (auto turn = firstTurn + firstVisiblePass(firstTurn) * period; turn < visibleEnd; turn += period * stride) {
             const int x = juce::roundToInt(geo.drawableX(turn));
             if (static_cast<float>(x) > left && static_cast<float>(x) < right)
-                paintLoopTurn(g, x, top, bottom, clip.muted);
+                paintLoopTurn(g, x, top, bottom, muted);
         }
     }
     if (bottom - top < 4.f || held.bars.empty())
@@ -10366,7 +10367,7 @@ void ArrangementCanvas::paintNotes(juce::Graphics &g, const engine::ClipNode &cl
         if (x1 <= x0)
             return;
         const float y = top + 1.f + inner - (static_cast<float>(n.key - lowest) + 1.f) * pitch + (pitch - thick) * .5f;
-        g.setColour(look::ink.withAlpha(clip.muted || !n.active ? 0.35f : 0.9f));
+        g.setColour(look::ink.withAlpha(muted || !n.active ? 0.35f : 0.9f));
         g.fillRect(x0, y, std::min(std::max(1.f, x1 - x0), right - x0), thick);
     };
     for (const auto &n : held.bars) {

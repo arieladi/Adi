@@ -11266,21 +11266,27 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
     // SC-90: compare a column through the waveform and through the note, including the ink.
     check(root.command(AppCommands::Undo), "SC-90: start with both clips active");
     for (const auto trackId : {midiTrack, audioTrack}) {
-        const auto column = [&] {
+        const auto clipId = trackId == midiTrack ? midiClip : audioClip;
+        check(root.submitEdit("clip.setLoop", {{"id", clipId}, {"on", true}, {"start", 0}, {"length", 2 * beat}}, "Set Loop"),
+              "SC-90: put a loop turn halfway across the clip");
+        const auto column = [&](int x = 96) {
             geo.selection = {};
             root.frame();
             const auto image = paint();
             const int top = laneTop(root, trackId);
             std::vector<juce::Colour> pixels;
             for (int y = top + 3 + ArrangementCanvas::kClipBarHeight; y < top + geo.heightFor(trackId) - 4; ++y)
-                pixels.push_back(image.getPixelAt(96, y));
+                pixels.push_back(image.getPixelAt(x, y));
             return pixels;
         };
         const auto active = column();
-        const auto clipId = trackId == midiTrack ? midiClip : audioClip;
+        const int turnX = juce::roundToInt(geo.x(2 * beat));
         check(root.submitEdit("clip.setMute", {{"id", clipId}, {"muted", true}}, "Deactivate Clip"),
               "SC-90: deactivate just the clip");
         const auto inactive = column();
+        const auto turn = column(turnX);
+        check(!turn.empty() && turn.front() != look::mutedClip, "SC-90: the muted loop turn is visible above its contents");
+        picture(trackId == midiTrack ? "adi-midi-clip-off.png" : "adi-audio-clip-off.png");
         check(inactive != active && std::ranges::any_of(inactive, [](juce::Colour pixel) { return pixel != look::mutedClip; }),
               "SC-90: the dim clip still shows its contents");
         check(root.command(AppCommands::Undo) && root.submitEdit("track.setMute", {{"id", trackId}, {"muted", true}},
@@ -11288,6 +11294,9 @@ void arrangementClipSelectionPaint(AppCommands &commands, const std::filesystem:
               "SC-90: deactivate the track instead");
         check(column() == inactive, trackId == midiTrack ? "SC-90: a muted track dims the notes like a muted clip"
                                                        : "SC-90: a muted track dims the waveform like a muted clip");
+        check(column(turnX) == turn, trackId == midiTrack ? "SC-90: a muted track dims the MIDI loop turn"
+                                                          : "SC-90: a muted track dims the audio loop turn");
+        picture(trackId == midiTrack ? "adi-midi-track-off.png" : "adi-audio-track-off.png");
         check(root.command(AppCommands::Undo) && column() == active, "SC-90: Undo restores the active clip and its contents");
     }
 }
