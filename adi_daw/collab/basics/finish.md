@@ -3384,3 +3384,13 @@ CLAIMED K03g, SC-547 and DF-W83, core-1, 30 December 2026. Plan ~1,400 lines inc
 ## Session recovery follow-up · core-2 · 30 December 2026
 
 CLAIMED K03h, core-2, 30 December 2026. J171, first touches across a history jump and queued Undo, outside changes under mix automation, and a replacement during clone. Plan 90 source and 155 test lines on codex/session-rescue-2 from 369826c44.
+
+## Tool windows and Arrangement keys · repairs · 2026-12-30
+
+SC-787 · toolEditKeys. Planned 30 source and 100 test lines, final +17 source, +129 tests and one register row. Live 12 §§6.8, 6.9, 6.12, 6.13, 8.1.1.2, 8.4.2, 8.11, 41.2, 41.5 and 41.16 identify the shortcuts and targets. For unhandled keys in tool windows, applied the 30 December ruling. Split, Create and Delete Fades, Consolidate, Crop, Reverse and Rename stay out of the Arrangement when the tool has focus. An explicit enabled main menu choice remains available. No display or format change.
+
+On 9dc99d1de the new checks failed 41 times. Expanded coverage on aacd4f4ba gave 46 failures, including MIDI Tools, MIDI envelopes, Groove Pool and Mix View controls. A plug-in frame already took the default Delete Fades key. Six focused groups passed on becf24520 (2,435 checks). The tests use software peers. Native macOS routing remains unverified.
+
+Full Windows run with warnings as errors on becf24520 reported FAIL. Six validators passed. Of 395 core tests, 392 passed, one optional loudness check skipped, adi_agent_log_tests failed waiting for a lock (15.02 s) and adi_app_control_tests missed a WebSocket reply (17.00 s). Three of four UI suites passed including the shell. adi_ui_document_tests failed take landing and render checks (1653.80 s). Four export and four plug-in suites passed. Three isolated runs each on that same commit all passed. Agent log 1.92, 1.37, 2.41 s. App control 2.90, 3.40, 6.79 s. UI document 899.48, 919.25, 1182.82 s. All 27 GUI workflow targets passed including the rerun and six additional suites.
+
+For win: codex/sc787-tool-keys at becf24520 is ready against #1021 (8492db653). Keep both shortcut guards where codex/keyboard-focus-2 touches the adjacent floating window dispatch.
