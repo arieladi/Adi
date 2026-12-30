@@ -3,6 +3,7 @@
 // No native window, desktop input, audio device or reference plug-in is used.
 #include "../src/juce/ui_shell.hpp"
 #include "adi/ui/project_document.hpp"
+#include "adi/history.hpp"
 #include "juce/builtin_host.hpp"
 #include <cmath>
 #include "temp_directory.hpp"
@@ -157,6 +158,20 @@ void plottedGestures(AppCommands &commands, const std::filesystem::path &directo
         if (event == engine::ParameterPairEvent::Value) ++pairValueMoves;
         return doc->parameterPairGestureExpected(id, values, event, found->runtime, found->instance, pairOwner);
     };
+    for (const auto handle : {gain, frequency, point}) {
+        const auto head = History(doc->store()).head();
+        check(card.pressEqGraph(handle) && card.dragEqHandle(handle.translated(20.f, -12.f)) &&
+                  (std::abs(real("38") - 1000.) > .01 || std::abs(real("39")) > .001),
+              "each EQ handle previews at least one real parameter");
+        check(card.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !pairOwner &&
+                  std::abs(real("38") - 1000.) < .01 && std::abs(real("39")) < .001,
+              "Escape restores both coordinates on single and paired EQ handles");
+        check(!card.dragEqHandle(handle.translated(30.f, -16.f)), "no EQ move after Escape");
+        card.releaseEqHandle();
+        check(History(doc->store()).head() == head && std::abs(real("38") - 1000.) < .01 &&
+                  std::abs(real("39")) < .001, "late EQ release writes no parameter or Undo step");
+    }
+    pairValueMoves = 0;
     check(card.pressEqGraph(point) && pairOwner &&
               card.dragEqHandle(point.translated(20.f, -12.f)),
           "dragging the band itself previews Frequency and Gain under one owner");

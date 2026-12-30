@@ -42614,10 +42614,13 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     root.devices.submit = [&](const std::string &op, Payload payload) {
         return document->deviceAction(op, std::move(payload));
     };
-    int xyUpdates = 0;
+    int xyUpdates = 0, xyBegins = 0, xyCancels = 0, xyEnds = 0;
     root.devices.guardedPairGesture = [&](auto dev, const auto &values, auto event, const auto &runtime,
                                           auto instance, auto &owner) {
         if (event == engine::ParameterPairEvent::Value) ++xyUpdates;
+        if (event == engine::ParameterPairEvent::Begin) ++xyBegins;
+        if (event == engine::ParameterPairEvent::Cancel) ++xyCancels;
+        if (event == engine::ParameterPairEvent::End) ++xyEnds;
         return document->parameterPairGestureExpected(dev, values, event, runtime, instance, owner);
     };
     std::int64_t now = 0;
@@ -42661,8 +42664,23 @@ void hostedPanelXY(AppCommands &commands, const std::filesystem::path &dir) {
     mouse(centre, {});
     mouse(centre, juce::ModifierKeys::leftButtonModifier);
     mouse(corner, juce::ModifierKeys::leftButtonModifier);
+    check(xyUpdates > 0 && knobs->getParam("gain").normalized > .85 &&
+              peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey)),
+          "Escape reaches the hosted pad while the pointer is still down");
+    const auto cancelledAt = xyUpdates;
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, {});
+    frame();
+    check(head() == before && xyBegins == 1 && xyCancels == 1 && !xyEnds && xyUpdates == cancelledAt &&
+              knobs->getParam("0000001f").normalized == .5 && knobs->getParam("gain").normalized == .25,
+          "the hosted pad restores both axes and closes once even on a later move and release");
+    xyUpdates = 0;
+    mouse(centre, {});
+    mouse(centre, juce::ModifierKeys::leftButtonModifier);
+    mouse(corner, juce::ModifierKeys::leftButtonModifier);
     const int beforeRelease = xyUpdates;
     mouse(corner, {});
+    check(xyBegins == 2 && xyEnds == 1 && xyCancels == 1, "fresh X-Y drag gets one normal end");
     check(beforeRelease > 0 && xyUpdates == beforeRelease, "SC-326: no duplicate move on a stationary release");
     frame();
     check(knobs->getParam("0000001f").normalized > .85 && knobs->getParam("gain").normalized > .85 && head() != before,
@@ -59773,6 +59791,7 @@ int main(int argc, char **argv) {
         rackMixer(commands, temp.path(), true);
         loopMetronome(commands, settings, temp.path());
         colorCabTile(commands, temp.path());
+        hostedPanelXY(commands, temp.path());
         midiLearnModes(temp.path());
         groupTracks(commands, temp.path());
         arrangementScrubEdgeScroll(commands, temp.path());

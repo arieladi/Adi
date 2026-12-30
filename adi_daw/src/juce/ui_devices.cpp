@@ -1281,8 +1281,8 @@ bool DevicePanelView::dragEqHandle(juce::Point<float> point) {
 void DevicePanelView::releaseEqHandle() {
     finishEqEdit(false);
 }
-void DevicePanelView::finishEqEdit(bool cancel) {
-    if (!eqPreview_ || !eqPreview_->edit) return;
+bool DevicePanelView::finishEqEdit(bool cancel) {
+    if (!eqPreview_ || !eqPreview_->edit) return false;
     auto pair = std::move(eqPreview_->edit->pair);
     eqPreview_->edit.reset();
     repaint(eqPreviewBounds().toNearestInt());
@@ -1290,8 +1290,9 @@ void DevicePanelView::finishEqEdit(bool cancel) {
         if (parameterPairGesture)
             parameterPairGesture(*pair, cancel ? engine::ParameterPairEvent::Cancel : engine::ParameterPairEvent::End);
     } else {
-        endFunctionParameter();
+        endFunctionParameter(cancel ? engine::ParamEventKind::Cancel : engine::ParamEventKind::End);
     }
+    return true;
 }
 
 namespace {
@@ -1521,6 +1522,8 @@ struct DevicePanelView::HostedXY final : juce::Component {
         const auto safe = SafePointer<HostedXY>(this);
         auto edit = std::make_shared<Drag>(Drag{*view.data, {}, values});
         if (!view.panelTargetCurrent(edit->target) || !safe) return;
+        focusIfShowing(view);
+        if (!safe) return;
         drag = edit;
         if (!view.strip.editPairExpected(edit->target, edit->pair, Event::Begin, edit->owner)) {
             if (safe) finish(true);
@@ -1552,11 +1555,12 @@ struct DevicePanelView::HostedXY final : juce::Component {
         if (safe && drag == edit) finish(false);
     }
     void visibilityChanged() override { if (!isShowing()) finish(true); }
-    void finish(bool cancel) {
+    bool finish(bool cancel) {
         const auto edit = std::move(drag);
-        if (!edit) return;
+        if (!edit) return false;
         repaint();
         view.strip.editPairExpected(edit->target, edit->pair, cancel ? Event::Cancel : Event::End, edit->owner);
+        return true;
     }
 };
 
@@ -2859,7 +2863,8 @@ bool DevicePanelView::requestHotSwap(DevicePanelData expected, std::optional<std
     return true;
 }
 bool DevicePanelView::keyPressed(const juce::KeyPress &k) {
-    if (k == juce::KeyPress::escapeKey && endBuiltinGraph(true))
+    if (k == juce::KeyPress::escapeKey &&
+        (endBuiltinGraph(true) || finishEqEdit(true) || (hostedXY_ && hostedXY_->finish(true))))
         return true;
     if (k == juce::KeyPress::escapeKey && parameterReorder_) {
         parameterReorder_.reset();
