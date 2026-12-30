@@ -4,6 +4,23 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/groove-amount-playback` at `def209517` — LAND
+
+- **Branch:** `codex/groove-amount-playback` (`def209517`, DF-W83 — supersedes `codex/groove-lane` `8882ea19a` and resolves every finding raised there)
+- **Diff checked:** `adi_daw/src/adi/engine/{clip_playback.{hpp,cpp},gesture_preview.cpp,midi_clips.{hpp,cpp},mixer.cpp,session.cpp,warp_clip_player.hpp,warp_laps.hpp,warp_r3_pages.{hpp,cpp}}`, `adi_daw/src/adi/{groove_edit.hpp,material_commands.cpp,warp_commands.cpp}`, `adi_daw/src/adi/ui/automation_mode.hpp`, `adi_daw/src/juce/{ui_arrangement.cpp,ui_shell.cpp}`, `adi_daw/tests/{test_midi_clips.cpp,test_ui_shell.cpp,test_warp_playback.cpp}`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`b7f72dcc8`).
+- **Verdict:** **LAND**
+- **Summary:**
+  - Gates `Global Groove Amount` (`grooveAmount`, 0–130%) on Main strictly on `grooves.available` across `automationChoices`, `automationTarget`, `additionalLaneTarget`, `refreshAdditionalAutomationLanes`, `addAutomatedLanes` (`automation_mode.hpp:252-256`, `ui_shell.cpp:6917,6949,7104,7195,7313`), and shows the disabled `"Global Groove Amount (requires Groove Pool)"` item in the chooser only when Groove Pool tables are absent (`ui_arrangement.cpp:5627`), with `automationCurrent` reading `grooves.pool().amount` (`ui_shell.cpp:7428`).
+  - Shares one compiled Main `grooveAmount` `AutomationLaneProgram` (`clip_playback.cpp:175-186`) between MIDI playback (`midi_clips.cpp:1270-1358`) and audio Warp playback (`warp_commands.cpp:499-566`, `warp_laps.hpp`, `warp_clip_player.hpp`, `warp_r3_pages.{hpp,cpp}`, `material_commands.cpp:700`), while keeping Session slots and `Commit Groove` on the Groove Pool amount.
+  - Preserves per-pass Random (`firstDraw`/`repeatDraw`), raw and projected `tickLimit` (`1 << 50`) bounds, `maxOccurrences` repeat budget, and non-destructive audio Warp maps (with immutable lap-change tables `WarpLaps` and marker/onset budgets).
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Open an older song without Groove Pool tables (or disable the Main `grooveAmount` lane after automating it) and try to automate or play back grooves:** **Does NOT create an orphan/broken lane or get stuck on stale automation.** `automationChoices`/`automationTarget`/`additionalLaneTarget` all require `grooves.available` (`automation_mode.hpp:254`, `ui_shell.cpp:6917,6949,7104`); `readClipProject` (`clip_playback.cpp:175-186`) ignores disabled or empty lanes, returning immediately to `grooves.amount` (verified in `test_midi_clips.cpp:482-485`).
+  2. **Automate `Global Groove Amount` across a long looped MIDI clip with Random groove or an extreme-length/offset clip (or a reversed/looped warped audio clip with authored Warp markers):** **Does NOT overflow ticks, lose Random per-pass timing, overwrite authored Warp markers, or blow up audio-thread memory.** `midi_clips.cpp:1273-1289,1340-1358` checks `[-tickLimit, tickLimit]` (`1LL << 50`, well clear of `INT64_MAX`) before and after `project(...)`, checks `maxOccurrences` before repeat evaluation, and keeps `state->firstDraw` / `state->repeatDraw` separate; `warp_commands.cpp:545-558` and `warp_clip_player.hpp:59-61` cap marker and onset memory at `1'000'000`, project into in-memory `rows::Model` / `WarpLaps` without touching the stored `audio_clips.warp_markers` BLOB (`test_warp_playback.cpp:864`), and `clip_playback.cpp:1932-1940` / `warp_commands.cpp:532` keep reversed clips' ticks aligned.
+  3. **Automate `Global Groove Amount` on a looped warped audio clip (either streaming `WarpClipPlayer` or R3 `WarpR3Pages`, including trimmed clips starting past lap 1) so lap 1 swings and lap 2 plays straight:** **Does NOT freeze all laps on lap 1's amount or race on the audio thread.** `warp_commands.cpp:547-557` starts at `firstLap = max(1, (contentOffsetTicks - loopStartTicks) / loop)`, matching `WarpClipPlayer::lapAt` and `WarpR3Pages::loopLapAt` (`steadyFramesPerTick_` disabled when `!laps_.empty()` at `warp_r3_pages.cpp:90`); `WarpClipPlayer` populates `players_` before its `memory_order_release` store to `compiled_` (`warp_clip_player.hpp:59-66`), and `forLap` reads immutable sorted tables with zero audio-thread allocation (`test_warp_playback.cpp:885-893`).
+
+---
+
 ## 2026-12-30 — Review: `codex/faster-round` at `99890b40d` — LAND
 
 - **Branch:** `codex/faster-round` (`99890b40d`, K03b review repair over `de58c6f19` + merges of `origin/main` `b7f72dcc8` and `codex/faster-tests` `e3af08bcb`)
