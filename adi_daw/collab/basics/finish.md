@@ -2976,6 +2976,11 @@ PD-17 · defaultImport, importOwnership, moveCheck, outsideArchive · planned ab
 
 For win: codex/copy-samples-in at d4eb5b318 is ready
 
+PD-17 review · 30 December · moveCheck, reuseRecordedTake, colorCabTile and oneShotTile. Planned three review patches, final +194/-46 across six files, total +858/-167 against main. A root alias and blank relative paths now report the right location. Reuse a verified take without staging its audio, while Consolidate retains its private recipe folder.
+All eleven regressions failed twice before the repairs, including three checked via a temporary headless tile mirror. Seven complete Linux suites passed 3,325 checks on 424df6dc8. After merging b7f72dcc8 the full warnings-as-errors build passed, 395 suites passed, one loudness skip. Only the library worker priority assertion failed and repeated three times, also 4/4 on unchanged main. Windows needs the full gate, both tile tests with built-ins enabled, short paths, junctions, drive case and Current Project after Undo.
+
+For win: codex/copy-samples-in at 0a58051c8 is ready
+
 ## Note Editor ruler cancellation · l-builder-d · 29 December 2026
 
 CLAIMED SC-225, l-builder-d, 2026-12-29 · Follow-up to the Note Editor drag release after landing 36 on codex/waveform-cancel. Only the loop and marker handles on the Note Editor ruler in `clipViewTime`. Escape clears the selection but leaves the preview and held drag active. Check Escape and Undo through further movement and release. Plan about 30 test and 24 source lines.
