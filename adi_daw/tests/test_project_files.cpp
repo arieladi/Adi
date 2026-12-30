@@ -292,6 +292,41 @@ void projectBackups() {
           "SC-157: a same-name replacement cannot select or rotate the previous song's backups");
 }
 
+// The regular suite uses its normal scratch folder. To exercise the Windows mapping,
+// set TEMP and TMP to an empty mapped folder and run with --mapped-backup-only.
+void backupWithProjectAudio(bool requireMapping) {
+    Fixture fixture;
+    const auto song = fixture.source;
+    const auto sample = fixture.folder / "audio" / "tone.wav";
+    if (requireMapping && (!media::isProjectNetworkLocation(fixture.folder) ||
+                           fixture.folder.root_name().native().size() != 2))
+        throw std::runtime_error("SC-1106 needs a mapped drive for the temporary folder");
+    fixture.store.reset();
+    fs::path written;
+    const auto result = Store::writeProjectBackup(song, 1'800'000'000'000'000, {}, &written);
+    check(result.ok, "SC-1106: write a backup with a project-local recording");
+    if (!result.ok) {
+        std::printf("Backup refused: %s\n", result.error.c_str());
+        return;
+    }
+    const auto listed = Store::projectBackups(song);
+    check(listed.size() == 1 && fs::equivalent(written, listed.front().path),
+          "SC-1106: the backup offered by Restore is the one just written");
+    if (listed.size() != 1) return;
+    StoreError error{};
+    const auto usesRecording = [&](const fs::path& file) {
+        auto opened = Store::open(file, error, true);
+        if (!opened) return false;
+        std::string why;
+        const auto path = media::resolveMedia(media::projectFolder(*opened), media::mediaRow(opened->db(), 10), why);
+        return !path.empty() && fs::equivalent(path, sample);
+    };
+    check(usesRecording(listed.front().path), "SC-1106: the listed backup reaches the same recording");
+    fs::path recovered;
+    check(Store::restoreProjectBackup(song, listed.front().path, recovered).ok && usesRecording(recovered),
+          "SC-1106: restoring beside the song keeps the original audio reachable");
+}
+
 void backupFolderSpelling() {
     Fixture fixture;
     const auto lower = fixture.folder / "backup";
@@ -1470,8 +1505,12 @@ void firstSaveRetryKeepsPublishedAudio() {
 
 int main(int argc, char** argv) {
     try {
-        exportFileOperations();
-        if (argc != 2 || std::string_view(argv[1]) != "--export-file-gate-only") {
+        const bool mappedOnly = argc == 2 && std::string_view(argv[1]) == "--mapped-backup-only";
+        if (!mappedOnly) exportFileOperations();
+        if (mappedOnly) {
+            backupWithProjectAudio(true);
+        } else if (argc != 2 || std::string_view(argv[1]) != "--export-file-gate-only") {
+            backupWithProjectAudio(false);
             projectTemplates();
             projectBackups();
             backupFolderSpelling();

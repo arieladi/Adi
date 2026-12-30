@@ -1405,7 +1405,14 @@ StoreFileResult Store::writeProjectBackup(const fs::path& project, std::int64_t 
                                     "WHERE key IN ('backup_origin','backup_source'))").getInt() != 0)
             return {false, "this file is already a project backup", {}};
         const auto base = media::projectFolder(*source);
-        const auto folder = base / "Backup";
+        auto folder = base / "Backup";
+#ifdef _WIN32
+        // Media hints in the copy use the physical share name. Write under that
+        // same name, as projectBackups does when listing the files for Restore.
+        // Resolve only the parent so a substituted Backup link is still refused.
+        if (base.root_name().native().size() == 2 && media::isProjectNetworkLocation(base))
+            folder = fs::canonical(base) / "Backup";
+#endif
         if (!fs::create_directory(folder) && !fs::is_directory(fs::symlink_status(folder)))
             return {false, "Backup must be a regular directory in the project folder", {}};
         const auto stem = backupBaseName(project) + " - " + backupTimestamp(createdUtc);
