@@ -315,6 +315,49 @@ void wetCopy() {
     check(History(store).undo().ok && digestProject(store).text == state,
           "one Undo restores the original clips, strip and routes");
 }
+void groupMutedOrExternalSoloBounce() {
+    for (const bool muteGroup : {true, false}) {
+        Project p;
+        auto &store = *p.store;
+        auto &db = store.db();
+        db.exec("DELETE FROM routing WHERE id=80");
+        clip_edit::ImportOptions sibling;
+        sibling.source = p.projectDirectory / "input.wav";
+        sibling.track = 22;
+        sibling.clipId = 12;
+        sibling.mediaId = 112;
+        sibling.at = {1, 0};
+        auto imported = clip_edit::prepareImportAudio(store, sibling, 48000.0);
+        if (!clip_edit::commitMaterial(store, imported).ok) throw std::runtime_error("muted sibling fixture");
+        db.exec("UPDATE tracks SET muted=1 WHERE id=22");
+        auto job = p.options().job;
+        job.beginSample = 192;
+        job.endSample = 672;
+        const auto before = hear(p, "group-audible", engine::Precision::Float32, &job);
+        db.exec(muteGroup ? "UPDATE tracks SET muted=1 WHERE id=10" : "UPDATE tracks SET soloed=1 WHERE id=41");
+        const auto state = digestProject(store).text;
+        auto bounced = clip_edit::prepareBounceSelection(store, p.options(), {{10}, {1, 4000000}, {1, 14000000}}, {}, loader());
+        check(bounced.ready(), bounced.error().empty() ? "prepare a gated group bounce" : bounced.error().c_str());
+        if (!bounced.ready()) continue;
+        const auto committed = clip_edit::commitTrackBounce(store, bounced, 7);
+        check(committed.ok, committed.error.empty() ? "commit a gated group bounce" : committed.error.c_str());
+        if (!committed.ok) continue;
+        const auto track = db.execAndGet("SELECT id FROM tracks WHERE name='Parent (Bounce)'").getInt64();
+        check(db.execAndGet("SELECT muted FROM tracks WHERE name='Parent (Bounce)'").getInt() == int(muteGroup) &&
+                  db.execAndGet("SELECT soloed FROM tracks WHERE id=41").getInt() == int(!muteGroup),
+              "SC-532: preserve group mute on the new track and leave outside Solo alone");
+        OpRequest listen;
+        listen.opType = muteGroup ? "track.setMute" : "track.setSolo";
+        listen.payload = {{"id", muteGroup ? track : 41}, {muteGroup ? "muted" : "soloed", false}};
+        check(OpJournal(store).commit(listen).ok, "audition the bounced group");
+        const auto after = hear(p, "group-bounced", engine::Precision::Float32, &job);
+        check(before == after && std::any_of(after.begin(), after.end(), [](float value) { return value != 0; }),
+              muteGroup ? "SC-532: a muted group bounces audibly with a muted child still silent"
+                        : "SC-532: soloing another track cannot silence the group bounce");
+        check(History(store).undo().ok && History(store).undo().ok && digestProject(store).text == state,
+              "undoing the audition and bounce restores the original group");
+    }
+}
 void groupSelectionBounce() {
     Project p;
     auto &store = *p.store;
@@ -633,6 +676,7 @@ int main() {
         selectionBounce();
         command();
         wetCopy();
+        groupMutedOrExternalSoloBounce();
         groupSelectionBounce();
         frozenWetCopy();
         frozenSelectionCoverage();

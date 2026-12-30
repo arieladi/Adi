@@ -314,6 +314,16 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
             pieces[source].push_back({clip.id,left ? begin : start,right ? end : last,clip.name,left,frozenSource});
         }
         if (pieces.empty()) throw std::runtime_error("no active clips to bounce");
+        // A live Group is tapped after its strip. Capture the bus before
+        // its own mute and outside solos, retaining the mix inside the Group.
+        bool unmuteGroup = false;
+        std::vector<std::int64_t> outsideSolos;
+        if (group && !frozen.contains(group)) {
+            for (const auto& track : model.tracks) {
+                if (track.id == group) unmuteGroup = track.muted;
+                else if (track.soloed && !tracks.contains(track.id)) outsideSolos.push_back(track.id);
+            }
+        }
         std::erase_if(model.tracks,[&](const auto &track) { return !pieces.contains(track.id); });
         for (const auto &track : model.tracks) {
             for (const auto &piece : pieces.at(track.id))
@@ -334,9 +344,20 @@ TrackBounce prepareBounceSelection(Store &store, const TrackBounceOptions &setti
         }
         // Isolate disjoint picks before processing effects so a skipped clip
         // cannot feed a delay or compressor on the next selected one.
-        if (!omit.empty()) {
+        if (!omit.empty() || unmuteGroup || !outsideSolos.empty()) {
             control.pinnedProject = render::PinnedProject::capture(store);
             SQLite::Database copy(media::pathUtf8(control.pinnedProject->path()),SQLite::OPEN_READWRITE);
+            if (unmuteGroup) {
+                SQLite::Statement enable(copy, "UPDATE tracks SET muted=0 WHERE id=?");
+                enable.bind(1, group);
+                enable.exec();
+            }
+            SQLite::Statement unsolo(copy, "UPDATE tracks SET soloed=0 WHERE id=?");
+            for (const auto id : outsideSolos) {
+                unsolo.bind(1, id);
+                unsolo.exec();
+                unsolo.reset();
+            }
             SQLite::Statement silence(copy,"UPDATE clips SET muted=1 WHERE id=?");
             for (const auto id : omit) {
                 silence.bind(1,id);
