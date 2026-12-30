@@ -245,6 +245,22 @@ bool resolves(Store& store,std::int64_t id) {
     std::string error;
     return !media::resolveMedia(media::projectFolder(store),media::mediaRow(store.db(),id),error).empty();
 }
+void networkSourceAliases() {
+    using Action = media::NetworkMediaAction;
+    const fs::path mapped = R"(Z:\Song)", referral = R"(\\domain\music\Song)";
+    const fs::path physical = R"(\\storage\audio\Song)", sample = R"(\\storage\audio\Library\take.wav)";
+    const fs::path elsewhere = R"(\\storage\other\Song)", foreign = R"(\\storage\other\take.wav)";
+    const fs::path local = "local";
+    check(media::networkMediaAction(mapped, physical, sample, local) == Action::Copy,
+          "a mapped project can copy a file from its physical share");
+    check(media::networkMediaAction(referral, physical, sample, local) == Action::Copy,
+          "a project reached through a referral can copy its authorized media");
+    check(media::networkMediaAction(mapped, physical, sample, physical) == Action::Link,
+          "a destination on the physical share can keep the link");
+    check(media::networkMediaAction(referral, physical, foreign, elsewhere) == Action::Refuse &&
+              media::networkMediaAction(mapped, physical, foreign, local) == Action::Refuse,
+          "the destination cannot authorize a source link to another share");
+}
 void networkSongToLocal() {
 #if defined(__linux__)
     Fixture f;
@@ -921,6 +937,7 @@ void digestRemovalAndFifo() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
+        networkSourceAliases();
         networkSongToLocal();
         publication(); collection(); collectionCancellation(); collectTakeLaneMedia(); collectActiveAndHistory();
         collectionRefusals(); collectRelink(); exportHistory(); linkedOutputFolder(); extraction(false); extraction(true);

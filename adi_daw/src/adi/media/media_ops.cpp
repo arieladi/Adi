@@ -381,6 +381,18 @@ bool isAbsolutePathText(std::string_view raw, const fs::path& parsed) noexcept {
     return parsed.is_absolute() || isUncPath(raw) || isDevicePath(raw) ||
            (hasDrivePrefix(raw) && raw.size() >= 3 && isSlash(raw[2]));
 }
+NetworkMediaAction networkMediaAction(const fs::path& sourceFolder, const fs::path& physicalFolder,
+                                      const fs::path& physicalFile, const fs::path& destination) {
+    // A mapped drive or a referral can resolve to a different share name.
+    // A link from an unrelated share must never authorize the source.
+    const auto raw = rawPathUtf8(physicalFile);
+    std::string error;
+    if (!pathAllowedFromProject(sourceFolder, physicalFile, raw, error) &&
+        !(isProjectNetworkLocation(physicalFolder) && pathAllowedFromProject(physicalFolder, physicalFile, raw, error)))
+        return NetworkMediaAction::Refuse;
+    return pathAllowedFromProject(destination, physicalFile, raw, error)
+        ? NetworkMediaAction::Link : NetworkMediaAction::Copy;
+}
 bool isProjectNetworkLocation(const fs::path& folder) noexcept {
     if (folder.empty()) return false;
     try {

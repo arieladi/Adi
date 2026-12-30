@@ -385,18 +385,21 @@ bool rebasePaths(Payload& paths,const fs::path& oldFolder,const fs::path& newFol
         if(untitled && oldIsNetwork && !media::pathAllowedFromProject(newFolder,primary,primaryRaw,pathError) &&
            fs::is_regular_file(primary) && matchesHash(primary)) {
             const auto physicalSource = fs::canonical(primary);
-            if(!media::pathAllowedFromProject(oldFolder,physicalSource,media::pathUtf8(physicalSource),pathError))
-                throw std::runtime_error(pathError);
-            if(!fs::is_regular_file(fs::symlink_status(physicalSource)))
-                throw std::runtime_error("project media is not a regular file");
-            const auto leaf = media::detail::portableFilename(original, "Sample-" + expectedHash.substr(0,8) + ".bin");
-            auto& move = untitled->reserveDestination(fs::path("audio") / media::pathFromUtf8(leaf),
-                                                       physicalSource, expectedHash);
-            untitled->stage(physicalSource,move);
-            if(move.hash != expectedHash) throw std::runtime_error("project media changed while saving: " + original);
-            paths["rel_path"] = media::pathUtf8(move.destination);
-            paths["abs_path_hint"] = nullptr;
-            return paths != before;
+            const auto action = media::networkMediaAction(oldFolder, untitled->canonicalSource, physicalSource, newFolder);
+            if (action == media::NetworkMediaAction::Refuse)
+                throw std::runtime_error("network media path is outside the project share");
+            if (action == media::NetworkMediaAction::Copy) {
+                if(!fs::is_regular_file(fs::symlink_status(physicalSource)))
+                    throw std::runtime_error("project media is not a regular file");
+                const auto leaf = media::detail::portableFilename(original, "Sample-" + expectedHash.substr(0,8) + ".bin");
+                auto& move = untitled->reserveDestination(fs::path("audio") / media::pathFromUtf8(leaf),
+                                                           physicalSource, expectedHash);
+                untitled->stage(physicalSource,move);
+                if(move.hash != expectedHash) throw std::runtime_error("project media changed while saving: " + original);
+                paths["rel_path"] = media::pathUtf8(move.destination);
+                paths["abs_path_hint"] = nullptr;
+                return paths != before;
+            }
         }
         if(untitled && !untitled->networkOnly && untitled->relocate(paths,oldFolder,primary))return paths!=before;
 #ifdef _WIN32
