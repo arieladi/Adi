@@ -3087,3 +3087,14 @@ CLAIMED SC-58, recorder, 2026-12-30 · follow-up for SC-679. Point to Capture MI
 
 SC-74 · adjacentTempoMarks in adi_ui_shell_tests (--tempo-marks-only). The beat ruler chooses the nearest visible tempo mark in the three-pixel area. A change just off the left edge no longer takes the click. Planned 15 source and 45 test lines, final +18/−4 source and +51 tests. Four failures at fe7b78ef6. All 21 checks passed after the fix, including one-step Undo. The deliberate assertion probe and two 32-byte debug allocations appeared before and after.
 For win: codex/sc74-tempo-ruler-hit at ccf2e95aa is ready against landing 37. Warnings as errors. All 27 GUI suites, seams, six validators, four export and four plug-in suites passed. In the full core run, 393 passed, one optional loudness test skipped and adi_agent_runtime_tests failed the Stop wait at 27.07 s. It passed three isolated repeats at this commit in 1.28, 1.18 and 3.02 s.
+
+## Cancel held Clip View handles · l-builder-d · 30 December 2026
+
+SC-192 · `sampleEditorMouse` · planned 35 test and 18 source lines, final tests +34 and source +28/−6 (0da33f71e). Escape or Undo ends a waveform marker or loop drag. More movement and release leave the previous edit and the Redo chain intact.
+SC-202 · `clipWarpSwitch` · planned 24 test and 2 source lines, final tests +25 and source +1/−1 (f742683cf). The same guard covers Warp Markers from the press, preserving the source frame, tick and anchors.
+SC-225 · `clipViewTime` · planned 30 test and 24 source lines, final tests +31 and source +26/−8 (5e28bc7d8). Both previews and the ruler selection clear when a Note Editor drag is cancelled. Later motion and release cannot restore them.
+
+In `adi_ui_shell_tests`, test-only 06485cefd failed the six SC-192 and two SC-202 checks. With those fixed, 8b65e3e9d failed only the four new SC-225 checks. Focused shell, full run and all 27 GUI targets passed on 5e28bc7d8 before bringing in landing 37.
+
+For win: codex/waveform-cancel at 1ce400cc8 is ready
+Merged through #1020. Warnings as errors. On that exact commit all six validators, 394 core tests (one optional external loudness check skipped), four window suites, four export suites and four plug-in suites passed. All 27 GUI workflow targets passed, including the six run separately after the full check. Native export passed separately too.
