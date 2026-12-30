@@ -3283,6 +3283,12 @@ CLAIMED K04a recording, core-2, 30 December 2026. J12 findings 7, 2, 3, 1, 5, 6,
 CLAIMED SC-738, core-2, 30 December 2026. J12 2 and 6. Plan 20 source and 150 test lines for the mixed punch tail and monitoring.
 CLAIMED SC-736, core-2, 30 December 2026. J12 3. Plan 35 source and 90 test lines for dropout continuity.
 CLAIMED SC-737, core-2, 30 December 2026. J12 1 and format admission. Plan 45 source and 120 test lines.
+K04a recording, J12-7 pendingLoopStart, J12-5 midiReplaceRecordingMutesOldClipAndMonitorsLive, J12-8 recordedAutomationSurvivesSampleRateChange, midiCrashRecovery, recordWaitsForPlay and J12-4 trackAudioInputRecordingCompensatesSourceLatency. Whole branch plan 360 source and 900 test lines, final +188/-59 source and +891/-15 tests including the three rows below.
+SC-738, b454a2bb6 and a0b8bc81b, mixedPunchOutKeepsCompensatedAudioTail and liveInputMonitoring. Plan 20 source and 150 test lines, final +14/-5 source and +108/-1 tests.
+SC-736, 0d195a1da, dropoutDuringMidiAndAudioRecordingContinues and midiDropoutAcrossLoop. Plan 35 source and 90 test lines, final +8/-0 source and +133/-1 tests.
+SC-737, 6cc4aab54 and a581f733d, unsupportedFormatWhileRecordingLandsTake and unsupportedFormatRefusesRecording. Plan 45 source and 120 test lines, final +13/-3 source and +126/-0 tests.
+Linux core with warnings as errors, main 8492db653. 395/397 passed, one optional loudness comparison skipped. The library worker priority assertion failed in the full run and three isolated low-priority reruns, also three times on main. Two normal-priority reruns passed. All 136 focused recording checks and 72 crash recovery checks passed twice. Window build and GUI checks pending Windows, including recordWaitsForPlay.
+For win: codex/recording-faults at fbc0ccab3 is ready
 
 ## Undo and editing faults · core-2 · 30 December 2026
 
