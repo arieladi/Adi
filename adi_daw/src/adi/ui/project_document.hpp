@@ -219,6 +219,8 @@ class ProjectDocument final : public engine::BlockProcessor {
     // (The 44.1 kHz floor is ruled, ADR-0157.) Any thread; the device's start calls prepare.
     std::optional<std::string> takeFormatProblem();
     void release() override;
+    // Stops playback and discards queued transport commands after the audio callback is detached.
+    void stopDetachedTransport() noexcept;
     void process(const engine::AudioIo &) noexcept override;
     void processDropout(std::int64_t streamStart, std::int32_t frames) noexcept override;
     Store &store() noexcept { return *store_; }

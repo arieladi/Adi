@@ -2673,6 +2673,8 @@ class AdiApplication final : public juce::JUCEApplication,
         manager_.closeAudioDevice();
         bridge_.reset();
         live_.reset();
+        if (document_)
+            document_->stopDetachedTransport();
     }
     void auditionSample(std::filesystem::path path, double fraction) {
         if (audioExport_)
@@ -4092,6 +4094,11 @@ class AdiApplication final : public juce::JUCEApplication,
                                                     audioInputPermission() == AudioInputPermission::granted, openingDevice);
                  error.isNotEmpty())
             audioProblem(error.toStdString());
+        attachAudioCallback(setup.bufferSize);
+    }
+    void attachAudioCallback(int requestedBufferSize) {
+        if (document_)
+            document_->stopDetachedTransport();
         if (document_)
             document_->configureGraphWorkers([this](std::int32_t granted) -> std::uint32_t {
                 if (!settings::graphWorkersEnabled(settings_->get(settings::kGraphWorkersKey), granted))
@@ -4113,7 +4120,7 @@ class AdiApplication final : public juce::JUCEApplication,
                                                    smokeOutput_ == juce::File{} ? &midiOutputFeed_ : nullptr);
         refreshTestTone();
         bridge_ = std::make_unique<device::DeviceBridge>(*live_);
-        bridge_->setRequestedBlockSize(setup.bufferSize);
+        bridge_->setRequestedBlockSize(requestedBufferSize);
         manager_.addAudioCallback(bridge_.get());
         applyInputChannels(); // the tracks' monitoring inputs (N65)
         // The meters are the session's strips', which outlive a device change; a strip bound
@@ -5951,6 +5958,15 @@ class AdiApplication final : public juce::JUCEApplication,
                         page->onSetupChanged = [this](bool applied) {
                             userChoseDevice_ = true; // SC-378: the user's own choice, saved as made
                             systemRecordingInput_ = false; // An input chosen there is the user's.
+                            if (applied && audioEngineOff_ && !bridge_ && manager_.getCurrentAudioDevice() != nullptr) {
+                                audioEngineOff_ = false;
+                                if (root_) {
+                                    root_->status.setAudioDeviceProblem({});
+                                    root_->say("The audio engine is on.");
+                                }
+                                attachAudioCallback(manager_.getAudioDeviceSetup().bufferSize);
+                                return;
+                            }
                             if (applied) {
                                 if (bridge_)
                                     bridge_->acknowledgeDeviceSetup();

@@ -206,6 +206,15 @@ class TransportMailbox {
         write_.store(w + 1, std::memory_order_release);
         return true;
     }
+    // The owner has detached the driver. Do not execute queued seeks or selection starts.
+    void stopDetached(engine::Transport &transport) noexcept {
+        if (transport.playing())
+            stoppedAt_ = transport.position();
+        transport.play(false);
+        publish(transport, {});
+        playPending_.store(false, std::memory_order_release);
+        read_.store(write_.load(std::memory_order_acquire), std::memory_order_release);
+    }
     void drain(engine::Transport &transport) noexcept {
         drain(transport, [&transport](std::int64_t) noexcept { transport.play(true); });
     }

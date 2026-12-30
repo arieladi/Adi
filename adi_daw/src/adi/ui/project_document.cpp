@@ -5739,6 +5739,12 @@ void ProjectDocument::release() {
     playbackActivity_.release();
     deviceStopped_.store(true, std::memory_order_release);
 }
+void ProjectDocument::stopDetachedTransport() noexcept {
+    if (!deviceStopped_.load(std::memory_order_acquire))
+        return;
+    mailbox_.stopDetached(session_.transport());
+    playbackActivity_.release();
+}
 bool ProjectDocument::landTakeHere() {
     return waitForTake(false);
 }

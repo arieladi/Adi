@@ -163,6 +163,47 @@ void newerSongKeepsMpeOutput(const std::filesystem::path &dir) {
     }
 }
 
+void detachedTransportStopsPlayback(const std::filesystem::path &dir) {
+    std::string error;
+    auto document = ui::ProjectDocument::open(dir / "detached-transport.adi", true, {}, error);
+    check(document != nullptr, "SC-385: open project for detached transport stop test");
+    if (!document) return;
+    document->prepare(48000.0, 512);
+    check(document->mailbox().post(ui::TransportMailbox::Command::Play), "SC-385: queue Play");
+    std::array<float, 512> l{}, r{};
+    float *out[]{l.data(), r.data()};
+    engine::AudioIo io{};
+    io.out = out;
+    io.numOut = 2;
+    io.frames = 512;
+    document->process(io);
+    check(document->mailbox().playing() && document->mailbox().desiredPlaying(),
+          "SC-385: transport is playing before turning Audio Engine off");
+    const auto stopped = document->mailbox().position();
+    document->stopDetachedTransport();
+    check(document->mailbox().playing(), "SC-865: never take ownership from a running driver");
+    document->release();
+    document->stopDetachedTransport();
+    check(!document->mailbox().playing() && !document->mailbox().desiredPlaying() &&
+              !document->session().transport().playing(),
+          "SC-385: detaching the audio engine stops playback and clears Play state");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Play), "SC-385: queue Play while detached");
+    check(document->mailbox().post(ui::TransportMailbox::Command::Locate, 7777) &&
+              document->mailbox().post(ui::TransportMailbox::Command::PlaySelection, textproj::kPPQ, 2 * textproj::kPPQ),
+          "SC-865: queue a locate and a beat selection while detached");
+    document->stopDetachedTransport();
+    check(!document->mailbox().desiredPlaying() && document->mailbox().settled(),
+          "SC-385: queued commands are discarded while detached");
+    document->prepare(48000.0, 512);
+    io.streamTimeSamples = 512;
+    document->process(io);
+    check(!document->mailbox().playing() && !document->session().transport().playing(),
+          "SC-385: turning Audio Engine back on does not unexpectedly resume prior playback");
+    check(document->mailbox().position() == stopped && document->session().transport().playbackRemaining() == 0,
+          "SC-865: stale detached Locate and Play Selection cannot move the stopped playhead");
+    document->release();
+}
+
 // SC-384: a rate or buffer the engine cannot use is said in plain words, once, and cleared when a usable
 // format runs again.
 void unusableFormatSaid(const std::filesystem::path &dir) {
@@ -15672,6 +15713,7 @@ int main(int argc, char **argv) {
         }
     }
     deviceGraphWorkers(temp.path());
+    detachedTransportStopsPlayback(temp.path());
     unusableFormatSaid(temp.path());
     newerSongKeepsMpeOutput(temp.path());
     refusedBeginOwnership(temp.path());
