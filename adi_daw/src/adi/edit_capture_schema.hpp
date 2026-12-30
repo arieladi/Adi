@@ -13,6 +13,10 @@ struct CaptureSchema {
         std::vector<std::string> from, to;
     };
     explicit CaptureSchema(SQLite::Database&);
+    // For a range capture only, while the same read transaction remains open.
+    void checkClipLinks(SQLite::Database&);
+    bool noAliases = false;
+    bool noClipData = false;
     std::set<std::string, std::less<>> present;
     std::map<std::string, std::vector<ForeignKey>, std::less<>> effects;
 };

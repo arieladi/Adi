@@ -1318,6 +1318,30 @@ void copySchemaWork() {
     check(!blocked.ok && blocked.error.find("future_child")!=std::string::npos,
           "SC-1101: a new unknown cascade on the last selected clip still refuses");
 }
+void copyLinkWork() {
+    Project p;
+    auto& db = p.store->db();
+    db.exec("DELETE FROM clips; UPDATE tracks SET kind='midi';"
+            "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<64) "
+            "INSERT INTO clips(id,track_id,kind,pos_ticks,length_ticks) SELECT i,21,'midi',(i-1)*100,100 FROM c");
+    int steps = 0;
+    sqlite3_trace_v2(db.getHandle(),SQLITE_TRACE_PROFILE,[](unsigned,void* out,void* raw,void*) {
+        auto* stmt = static_cast<sqlite3_stmt*>(raw);
+        const std::string_view sql(sqlite3_sql(stmt));
+        if (sql.find("alias_of")!=sql.npos)
+            *static_cast<int*>(out) += sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_FULLSCAN_STEP,1);
+        return 0;
+    },&steps);
+    const clip_edit::RangeSelection range{{21},{0,0},{0,1600}};
+    const auto copy = clip_edit::copyRange(*p.store,range,48000);
+    sqlite3_trace_v2(db.getHandle(),0,nullptr,nullptr);
+    std::printf("SC-1102: %d scan steps looking for clip links\n",steps);
+    check(copy.ok && copy.images.size()==16 && steps<=64,"SC-1102: one pass proves there are no clip links");
+    db.exec("UPDATE clips SET alias_of=16 WHERE id=64");
+    const auto linked = clip_edit::copyRange(*p.store,range,48000);
+    check(linked.ok && linked.images.size()==16 && linked.images.back().at("alias_links")==Payload::array({64}),
+          "SC-1102: a new link from beyond the selection is still captured");
+}
 void sparseClipboardAutomation() {
     Project project;
     auto& store=*project.store;
@@ -2774,4 +2798,4 @@ void groupedSplits() {
 }
 } // namespace
 
-int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}
+int main(){try{pasteGrooveAndModulation();authoredClipVolumeEnvelope();authoredManualFadeShapes();clipVolumeThroughFirstBeatWarp();selectedClipVolumeLevelMove();copyClipVolumeWindows();rawMoveOverlap();nativePlacement();stateAndSharing();refusalAndCurves();independentFadeHandles();manualFadeCommands();manualCrossfades();clipboardAndSplits();edgeFadesOnSplit();edgeFadesOnNewClips();edgeFadesOnTimeEdits();silenceAndCurves();rangeCommands();copySchemaWork();copyLinkWork();sparseClipboardAutomation();rangeMoveRefusalsAndNoOps();rangeMoveAutomation();consolidateMidi();consolidateMidiLeavesSlotClips();clockSharing();pureLoopAndCut();loopSetAfterTimeEdit();arrangementTimeLoop();fragmentaryBarRepair();reusedMediaIds();twoPointGeometryAndMute();twoPointOpaqueChildren();twoPointAtomicRefusals();twoPointSplitPayloadBounds();groupedSplits();rangeSurvivorRelations();rangeTailChildrenAndClocks();ordinaryRangeLaneScope();takeToMainRoundTrip();rangeSurvivorExhaustedIds();rangeTimeLaneScope();clipOwnedLaneDeletion();}catch(const std::exception& error){check(false,error.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

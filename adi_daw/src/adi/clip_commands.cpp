@@ -1475,7 +1475,7 @@ RangeCopy copyRangeImpl(Store& store,const RangeSelection& selection,double refe
                 if(root.at(length).is_null())throw std::runtime_error("copy range needs finite clip extents");
                 const auto last=edit::addTime(first,detail::signedInteger(root.at(length)));
                 if(result.clearsRange && last<=begin)continue;
-                if (!schema) schema.emplace(store.db());
+                if (!schema) schema.emplace(store.db()).checkClipLinks(store.db());
                 auto image=captureDeleted(context,id,&*schema);
                 if (purpose == RangeCapture::Move) {
                     if (!root.at("alias_of").is_null() || !image.at("alias_links").empty())

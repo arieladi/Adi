@@ -151,6 +151,12 @@ CaptureSchema::CaptureSchema(SQLite::Database& db) {
     }
 }
 
+void CaptureSchema::checkClipLinks(SQLite::Database& db) {
+    noAliases = db.execAndGet("SELECT NOT EXISTS(SELECT 1 FROM clips WHERE alias_of IS NOT NULL)").getInt()!=0;
+    noClipData = present.contains("automation_data") &&
+        db.execAndGet("SELECT NOT EXISTS(SELECT 1 FROM automation_data WHERE clip_id IS NOT NULL)").getInt()!=0;
+}
+
 namespace {
 void guardReferences(SQLite::Database& db,const std::vector<Change>& changes,const CaptureSchema* schema=nullptr) {
     std::map<Key,const Change*> byKey;
@@ -189,6 +195,11 @@ void guardReferences(SQLite::Database& db,const std::vector<Change>& changes,con
         if (group == schema->effects.end()) continue;
         for (const auto& key : group->second) {
             const auto& table = key.table;
+            // NULL child keys can never participate in a cascade. Only omit
+            // the exact fields checked in this transaction, even on a newer schema.
+            if (key.from.size()==1 &&
+                ((schema->noAliases && table=="clips" && key.from.front()=="alias_of") ||
+                 (schema->noClipData && table=="automation_data" && key.from.front()=="clip_id"))) continue;
             auto target = key.to;
             if(std::all_of(target.begin(),target.end(),[](const auto& column){return column.empty();})) {
                 target={removed.spec->key};if(removed.spec->key2)target.push_back(removed.spec->key2);
