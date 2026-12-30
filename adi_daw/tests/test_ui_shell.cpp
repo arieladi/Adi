@@ -42238,6 +42238,15 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
         check(singleValues() == 1 && singleLog.back().kind == engine::ParamEventKind::End &&
                   std::abs(singleLog.back().value - .65) < .02,
               "SC-455: a stationary release on a single-axis built-in graph sends no duplicate movement");
+        singleLog.clear();
+        view.mouseDown(pressAt(view, start, juce::ModifierKeys::leftButtonModifier));
+        view.mouseDrag(dragAt(view, start, mid, juce::ModifierKeys::leftButtonModifier));
+        check(singleValues() == 1 && view.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+              "Escape handles a single-axis graph drag");
+        view.mouseDrag(dragAt(view, start, release, juce::ModifierKeys::leftButtonModifier));
+        view.mouseUp(dragAt(view, start, release));
+        check(singleLog.size() == 3 && singleValues() == 1 && singleLog.back().kind != engine::ParamEventKind::End,
+              "a cancelled graph handle stops sending values and never commits on release");
     }
     DevicePanelData hosted;
     hosted.id = 17;
@@ -59620,6 +59629,7 @@ int main(int argc, char **argv) {
         clipViewTime(commands, temp.path(), true);
         clipViewClipTime(commands, temp.path());
         sampleEditorMouse(commands, settings, temp.path());
+        builtinPanelWithoutConfigure(commands, temp.path());
         std::printf("%d checks, %d failures (Escape during drags)\n", checks, failures);
         return failures ? 1 : 0;
     }
