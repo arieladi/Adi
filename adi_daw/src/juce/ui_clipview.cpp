@@ -5670,7 +5670,7 @@ void ClipViewPanel::resized() {
     envelopes.setVisible(midi() && envelopesShown());
     audioEnvelopes.setBounds(editorArea());
     audioEnvelopes.setVisible(audioLanes() && envelopesShown());
-    if (audioEnvelopes.isVisible()) audioEnvelopes.sync();
+    if (audioEnvelopes.isVisible() && !audioEnvelopes.dragCurrent()) audioEnvelopes.sync();
     sample.setVisible(audio() && !envelopesShown());
     layoutValueFields();
 }

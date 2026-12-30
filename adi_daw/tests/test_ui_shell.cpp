@@ -34188,6 +34188,35 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                 root.frame();
                 check(editor.hasSelectedBreakpoint() && unchanged() && seq() == head,
                       "SC-217: returning to the starting dot cancels the preview without an edit");
+                const auto holdOffset = [&] {
+                    editor.mouseDown(pressAt(editor, start, juce::ModifierKeys::leftButtonModifier));
+                    editor.mouseDrag(dragAt(editor, start, plot.getCentre(), juce::ModifierKeys::leftButtonModifier));
+                };
+                holdOffset();
+                editor.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
+                editor.mouseUp(dragAt(editor, start, finish));
+                check(unchanged() && seq() == head, "SC-217: releasing after Escape cannot move the breakpoint");
+                for (const bool still : {true, false}) {
+                    const auto bounds = panel.getBounds();
+                    const juce::ModifierKeys held(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier);
+                    editor.mouseDown(pressAt(editor, start, held));
+                    editor.mouseDrag(dragAt(editor, start, finish, held));
+                    panel.setSize(bounds.getWidth() + 100, bounds.getHeight() + 40);
+                    const auto resizedPlot = editor.plotArea().toFloat();
+                    const auto release = still ? finish : resizedPlot.getRelativePoint(.5f, .5f);
+                    editor.mouseUp(dragAt(editor, start, release));
+                    panel.setBounds(bounds);
+                    root.frame();
+                    const auto saved = offsets();
+                    check(resizedPlot != plot && saved.size() == 1 && saved.front().point_id == original.front().point_id &&
+                              saved.front().time == (still ? 3 : 2) * textproj::kPPQ &&
+                              std::abs(saved.front().value - (still ? -4. : 0.)) < .001,
+                          still ? "SC-217: lifting Shift and resizing before a still release keeps the preview"
+                                : "SC-217: a final movement uses the resized envelope plot");
+                    check(seq() != head && root.command(AppCommands::Undo) && unchanged(),
+                          "SC-217: one Undo restores the point after resizing during a drag");
+                    root.frame();
+                }
                 gesture(start, finish);
                 const auto moved = offsets();
                 check(moved.size() == 1 && moved.front().point_id == original.front().point_id &&
@@ -34195,8 +34224,12 @@ void clipWarpSwitch(AppCommands &commands, const std::filesystem::path &dir) {
                       "SC-217: dragging the same point to beat four shifts it back four sixteenths");
                 check(root.command(AppCommands::Undo) && unchanged(), "SC-217: undo the offset drag in one step");
                 root.frame();
+                holdOffset();
                 check(root.command(AppCommands::Undo) && offsets().empty() && knot().points.size() == 1,
                       "SC-217: undo offset drawing without removing the Gain envelope");
+                const auto undone = seq();
+                editor.mouseUp(dragAt(editor, start, finish));
+                check(offsets().empty() && seq() == undone, "SC-217: release cannot bring an undone breakpoint back");
                 root.frame();
                 check(editor.choose(clip_mod::Gain), "SC-217: return to Gain");
             };
