@@ -331,6 +331,7 @@ public:
     struct DriverClock {
         std::int64_t sample = 0, streamedFrames = 0, loopBegin = 0, loopEnd = 0;
         std::uint64_t revision = 0;
+        double sampleRate = 0;
         bool playing = false;
         bool selectionPlayback = false;
     };
@@ -916,6 +917,7 @@ private:
     void retryReaderSwap();
     std::atomic<std::uint64_t> driverClockSequence_{0}, driverRevision_{0};
     std::atomic<std::int64_t> driverSample_{0}, driverStreamed_{0}, driverLoopBegin_{0}, driverLoopEnd_{0};
+    std::atomic<double> driverSampleRate_{0};
     std::atomic<bool> driverPlaying_{false}, driverSelectionPlayback_{false};
     std::atomic<bool> recordingForDevices_{false}; // SC-333
     bool loopApplied_=false,loopOn_=false;

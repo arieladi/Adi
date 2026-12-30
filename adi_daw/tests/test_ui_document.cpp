@@ -6171,6 +6171,81 @@ void arrangementAutomation(const std::filesystem::path &dir) {
     check(!doc->recording() && !doc->session().automationRecording() && !doc->landingTake(),
           "device release stops an automation-only recording without trying to land a take");
 }
+void recordedAutomationSurvivesSampleRateChange(const std::filesystem::path &dir) {
+    std::string error;
+    auto doc = ui::ProjectDocument::open(dir / "automation-rate-switch.adi", true, {}, error);
+    check(doc != nullptr, "Rate switch: open project for automation sample-rate switch");
+    if (!doc)
+        return;
+    constexpr int frames = 128;
+    doc->prepare(96000, frames);
+    check(doc->startRecording(0, 0, false), "Rate switch: start automation recording at 96 kHz");
+    std::array<float, frames> outL{}, outR{};
+    float *outputs[]{outL.data(), outR.data()};
+    engine::AudioIo io;
+    io.out = outputs;
+    io.numOut = 2;
+    io.frames = frames;
+    std::int64_t stream = 0;
+    const auto pump = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            io.streamTimeSamples = stream;
+            doc->process(io);
+            stream += frames;
+        }
+    };
+    // Advance to 2.0 s at 96 kHz (192000 samples = 1500 blocks of 128).
+    pump(1500);
+    const gesture::RelativeScalarSelection volume{gesture::ScalarKind::TrackVolume, 4, {}, {-70, 6, -150}};
+    check(doc->beginMixerDrag(volume, std::nullopt, "Change Track Volume") && doc->mixerDrag(-6),
+          "Rate switch: record -6 dB at 2.0 s (96 kHz)");
+    // Advance to 3.0 s at 96 kHz (288000 samples = 750 more blocks).
+    pump(750);
+    check(doc->mixerDrag(-12), "Rate switch: record -12 dB at 3.0 s (96 kHz)");
+    // Switch device from 96 kHz to 48 kHz while the drag is still open, keep playing to 4.0 s, and move to -18 dB.
+    doc->release();
+    doc->prepare(48000, frames);
+    pump(1);
+    engine::Session::DriverClock observation;
+    check(doc->session().readDriverClock(observation) && observation.sampleRate == 48000 &&
+              observation.sample == 144128, "the published rate and position agree after the switch");
+    doc->tick(stream); // splits the new 48 kHz span cleanly from the 96 kHz span
+    pump(374);         // 375 blocks at 48 kHz = 48000 samples = 1.0 s (now at 4.0 s = 192000 @ 48 kHz)
+    check(doc->mixerDrag(-18), "Rate switch: record -18 dB at 4.0 s after switching to 48 kHz");
+    pump(1); // The outgoing guard at release belongs to the existing curve.
+    check(doc->endMixerDrag(), "Rate switch: release mixer drag after switching to 48 kHz");
+    doc->stopRecording();
+
+    const auto lane = doc->store().db().execAndGet(
+        "SELECT coalesce(max(id),0) FROM automation_lanes WHERE owner_kind='track' AND owner_id=4 AND param_ref='volume'").getInt64();
+    // At 120 BPM: 2.0 s = 4 * kPPQ, 3.0 s = 6 * kPPQ, 4.0 s = 8 * kPPQ.
+    // Without per-span sample rate, 96 kHz samples divided by 48 kHz would land at 8 * kPPQ .. 12 * kPPQ.
+    const auto program = engine::compileAutomation(doc->session().model(), 48000.0);
+    const auto *laneProgram = program ? program->lane(lane) : nullptr;
+    const double at2s = laneProgram ? engine::valueAt(*laneProgram, 96000) : 0.0;   // 2.0 s @ 48 kHz
+    const double at2_5s = laneProgram ? engine::valueAt(*laneProgram, 120000) : 0.0; // 2.5 s @ 48 kHz
+    const double beforeSwitch = laneProgram ? engine::valueAt(*laneProgram, 143800) : 0.0;
+    const double afterSwitch = laneProgram ? engine::valueAt(*laneProgram, 144064) : 0.0;
+    const double at3s = laneProgram ? engine::valueAt(*laneProgram, 144000) : 0.0;   // 3.0 s @ 48 kHz
+    const double at3_5s = laneProgram ? engine::valueAt(*laneProgram, 168000) : 0.0; // 3.5 s @ 48 kHz
+    const double at4s = laneProgram ? engine::valueAt(*laneProgram, 192000) : 0.0;   // 4.0 s @ 48 kHz
+    bool noShiftedPoint = true;
+    if (const auto data = doc->store().getAutomationData(lane, {})) {
+        const StreamReader<AutomationPoint> points(*data, FourCC::Automation);
+        for (std::uint32_t i = 0; i < points.count(); ++i)
+            if (const auto pt = points.at(i); pt && pt->time > 9 * textproj::kPPQ)
+                noShiftedPoint = false;
+    }
+    check(lane != 0 && std::abs(at2s + 6.0) < 0.05 && std::abs(at2_5s + 9.0) < 0.05 &&
+              std::abs(beforeSwitch + 12.0) < 0.05 && noShiftedPoint,
+          "Rate switch: the original 96 kHz span stays between 2 and 3 seconds");
+    check(std::abs(at3s + 12.0) < 0.05 && std::abs(afterSwitch + 12.0) < 0.05,
+          "Rate switch: the first 48 kHz block continues from the held value without a gap");
+    check(std::abs(at3_5s + 15.0) < 0.1 && std::abs(at4s + 18.0) < 0.05,
+          "Rate switch: automation continues to the final value at four seconds");
+    doc->release();
+}
+
 void recordedAutomationLinear(const std::filesystem::path &dir) {
     class ContinuousAndSwitch final : public device::DeviceInstance {
       public:
@@ -14620,6 +14695,7 @@ void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::
 }
 
 void recordingBoundaries(const std::filesystem::path &dir) {
+    recordedAutomationSurvivesSampleRateChange(dir);
     midiReplaceRecordingMutesOldClipAndMonitorsLive(dir);
     arrangementMidiAutoTiming(dir / "midi-auto.adi", false);
     arrangementMidiAutoTiming(dir / "midi-auto-overdub.adi", true);

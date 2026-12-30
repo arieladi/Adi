@@ -1097,12 +1097,12 @@ ProjectDocument::ProjectDocument(std::unique_ptr<Store> s, std::string name)
 void ProjectDocument::AutomationPass::append(std::int64_t sample,double nextValue) {
     AutomationPoint point{};point.time=sample;point.value=nextValue;
     point.curve=static_cast<std::uint8_t>(stepped ? engine::CurveShape::Hold : engine::CurveShape::Linear);
-    auto &span=spans.back();
+    auto &span=spans.back().points;
     if(!span.empty() && span.back().time==sample)span.back()=point;
     else span.push_back(point);
 }
 void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
-    auto &span=spans.back();
+    auto &span=spans.back().points;
     if(span.empty() || sample<=span.back().time)return;
     if(span.size()>=2 && span[span.size()-2].value==held && span.back().value==held)
         span.back().time=sample;
@@ -1111,12 +1111,22 @@ void ProjectDocument::AutomationPass::hold(std::int64_t sample,double held) {
 }
 void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock &clock,bool fromTick) {
     if(spans.empty() || !last.playing)return;
-    const double held=spans.back().back().value;
-    if(clock.revision!=last.revision || !clock.playing) {
+    const double held=spans.back().points.back().value;
+    if(clock.revision!=last.revision || clock.sampleRate!=last.sampleRate || !clock.playing) {
         append(last.sample,held);
         if(clock.playing) {
-            spans.emplace_back();
-            append(clock.sample,held);
+            spans.push_back({clock.sampleRate,{}});
+            // A rate change relocates the transport and clears its streamed
+            // frame count. If it continued at the same song time, cover the
+            // first block too, even when the owner observed it after render.
+            auto first=clock.sample;
+            if(clock.sampleRate!=last.sampleRate && last.sampleRate>0 && clock.sampleRate>0 &&
+               clock.sample>=clock.streamedFrames) {
+                const auto start=clock.sample-clock.streamedFrames;
+                const auto scaled=static_cast<long double>(last.sample)/last.sampleRate*clock.sampleRate;
+                if(std::abs(scaled-static_cast<long double>(start))<=0.5L)first=start;
+            }
+            append(first,held);
         }
         movedSinceTick=false;
     } else if(clock.loopEnd>clock.loopBegin &&
@@ -1124,11 +1134,11 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
         append(clock.loopEnd,held);
         const auto remaining=clock.streamedFrames-last.streamedFrames-(clock.loopEnd-last.sample);
         if(remaining>=clock.loopEnd-clock.loopBegin) {
-            spans.emplace_back();
+            spans.push_back({clock.sampleRate,{}});
             append(clock.loopBegin,held);
             append(clock.loopEnd,held);
         }
-        spans.emplace_back();
+        spans.push_back({clock.sampleRate,{}});
         append(clock.loopBegin,held);
         movedSinceTick=false;
     } else if(fromTick && clock.sample>last.sample) {
@@ -1141,8 +1151,8 @@ void ProjectDocument::AutomationPass::advance(const engine::Session::DriverClock
 void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &clock,double nextValue) {
     advance(clock,false);
     if(!clock.playing)return;
-    if(spans.empty() || !last.playing)spans.emplace_back();
-    auto &span=spans.back();
+    if(spans.empty() || !last.playing)spans.push_back({clock.sampleRate,{}});
+    auto &span=spans.back().points;
     const bool changed=span.empty() || span.back().value!=nextValue;
     if(!stepped && span.size()>=2 && span[span.size()-2].value==span.back().value &&
        span.back().time==clock.sample && span.back().value!=nextValue) {
@@ -1159,8 +1169,8 @@ void ProjectDocument::AutomationPass::value(const engine::Session::DriverClock &
 void ProjectDocument::AutomationPass::close(const engine::Session::DriverClock &clock) {
     advance(clock,false);
     if(!spans.empty() && last.playing) {
-        if(!stepped)hold(last.sample,spans.back().back().value);
-        else append(last.sample,spans.back().back().value);
+        if(!stepped)hold(last.sample,spans.back().points.back().value);
+        else append(last.sample,spans.back().points.back().value);
     }
 }
 
@@ -5845,7 +5855,7 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                 !filter_scale::expanded(store_->db(), laneId, &rows)) {
                 // Decide once for the whole take, including earlier loop passes.
                 const bool dual = std::ranges::any_of(pass.spans, [](const auto& span) {
-                    return std::ranges::any_of(span, [](const auto& point) { return point.value >= .95; });
+                    return std::ranges::any_of(span.points, [](const auto& point) { return point.value >= .95; });
                 });
                 if (dual || (!previous && pass.target.defaultValue >= .95)) {
                     if (previous) filter_scale::promote(store_->db(), rows, laneId, ids.next("extensions"));
@@ -5856,21 +5866,22 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                         rows.set("automation_lanes", laneId, *lane);
                     }
                     for (auto& span : pass.spans)
-                        for (auto& point : span) point.value = filter_scale::previous(point.value);
+                        for (auto& point : span.points) point.value = filter_scale::previous(point.value);
                 }
             }
             const int base=lane->at("time_base");
-            auto native=[&](std::int64_t sample) {
-                const auto nanos=edit::nanosFromSeconds(static_cast<double>(sample)/engineRate_);
-                return base==0?time.ticks(nanos):nanos;
-            };
             for(auto &span:pass.spans) {
-                if(span.empty())continue;
+                if(span.points.empty())continue;
+                const double rate = span.sampleRate > 0 ? span.sampleRate : engineRate_;
+                auto native=[&](std::int64_t sample) {
+                    const auto nanos=edit::nanosFromSeconds(static_cast<double>(sample)/rate);
+                    return base==0?time.ticks(nanos):nanos;
+                };
                 std::vector<automation::NativeSpliceKnot> replacement;
-                const auto first=native(span.front().time);
-                const auto last=native(std::max(span.back().time,edit::addTime(span.front().time,1)));
+                const auto first=native(span.points.front().time);
+                const auto last=native(std::max(span.points.back().time,edit::addTime(span.points.front().time,1)));
                 if(first>=last)continue;
-                for(auto point:span) {
+                for(auto point:span.points) {
                     point.time=native(point.time);
                     if(!replacement.empty() && replacement.back().point.time==point.time)replacement.back().point=point;
                     else replacement.push_back({point,{}});
@@ -5878,7 +5889,7 @@ bool ProjectDocument::commitAutomation(std::vector<AutomationPass> passes,std::v
                 if(replacement.back().point.time<last) {
                     auto end=replacement.back();end.point.time=last;replacement.push_back(end);
                 }
-                automation::stageEnvelopeSplice(*store_,rows,ids,time,laneId,first,last,replacement,engineRate_);
+                automation::stageEnvelopeSplice(*store_,rows,ids,time,laneId,first,last,replacement,rate);
             }
         }
         auto changes=rows.changes();

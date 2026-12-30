@@ -5051,6 +5051,7 @@ const TransportInfo* Session::TimingView::beginBlock()const noexcept {
 void Session::publishDriverClock() noexcept {
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     static_assert(std::atomic<std::int64_t>::is_always_lock_free);
+    static_assert(std::atomic<double>::is_always_lock_free);
     static_assert(std::atomic<bool>::is_always_lock_free);
     // All fields and the sequence use one sequentially-consistent order. This
     // is a bounded atomic snapshot, never an audio-side lock or retry loop.
@@ -5060,6 +5061,10 @@ void Session::publishDriverClock() noexcept {
     driverLoopBegin_.store(transport_.looping() ? transport_.loopBegin() : 0);
     driverLoopEnd_.store(transport_.looping() ? transport_.loopEnd() : 0);
     driverRevision_.store(transport_.revision());
+    // prepareFormat relocates transport in the device clock. A graph can
+    // still carry the previous rate during an active gesture. The format
+    // changes only with the driver quiescent, like the transport relocation.
+    driverSampleRate_.store(spec_.sampleRate);
     driverPlaying_.store(transport_.playing());
     driverSelectionPlayback_.store(transport_.playbackRemaining() > 0);
     driverClockSequence_.fetch_add(1);
@@ -5074,6 +5079,7 @@ bool Session::readDriverClock(DriverClock& result) const noexcept {
         candidate.loopBegin = driverLoopBegin_.load();
         candidate.loopEnd = driverLoopEnd_.load();
         candidate.revision = driverRevision_.load();
+        candidate.sampleRate = driverSampleRate_.load();
         candidate.playing = driverPlaying_.load();
         candidate.selectionPlayback = driverSelectionPlayback_.load();
         if (driverClockSequence_.load() == before) { result = candidate; return true; }

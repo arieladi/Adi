@@ -648,7 +648,11 @@ class ProjectDocument final : public engine::BlockProcessor {
         std::optional<std::int64_t> suspendedLane;
         std::optional<engine::DeviceRuntimeToken> device;
         std::shared_ptr<const gesture::OwnerToken> owner;
-        std::vector<std::vector<AutomationPoint>> spans;
+        struct AutomationSpan {
+            double sampleRate = 0;
+            std::vector<AutomationPoint> points;
+        };
+        std::vector<AutomationSpan> spans;
         engine::Session::DriverClock last;
         bool touched = false, nativeReleased = false, stepped = false, movedSinceTick = false;
         void append(std::int64_t sample,double nextValue);
