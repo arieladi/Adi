@@ -15223,6 +15223,73 @@ void midiFileDrop(AppCommands &commands, const std::filesystem::path &dir) {
     check(kindOf(audioTrack) == "audio" && clipsOn(audioTrack) == 1 && !root.error().empty() &&
               document->ops().nextUndo() && historyBefore && document->ops().nextUndo()->txnId == historyBefore->txnId,
           "SC-567: an audio track holding a clip refuses the MIDI file and stays as it was");
+    // .midi extension on Arrangement, and MIDI/library clip drops on TrackHeaderList and MixerStrip.
+    const auto midiExt = dir / "Scale.midi";
+    writeDropMidi(midiExt);
+    const auto midiExtDrop = juce::StringArray{juce::String::fromUTF8(media::pathUtf8(midiExt).c_str())};
+    const auto beforeHeader = clipsOn(2);
+    arrangement.canvas.filesDropped(midiExtDrop, static_cast<int>(std::lround(arrangement.geometry.x(24 * beat))),
+                                    laneTop(root, 2) + 10);
+    root.frame();
+    check(clipsOn(2) == beforeHeader + 1 && root.command(AppCommands::Undo) && clipsOn(2) == beforeHeader,
+          ".midi file drops onto Arrangement canvas like .mid and .smf");
+    selection.insert = 2 * beat;
+    arrangement.headers.fileDragMove(drop, 42, laneTop(root, 2) + 9);
+    const bool midiHeaderPreview = arrangement.canvas.dropPreviewShown();
+    arrangement.headers.fileDragMove(drop, 42, laneTop(root, audioTrack) + 9);
+    const bool occupiedAudioHeaderPreview = arrangement.canvas.dropPreviewShown();
+    arrangement.headers.fileDragExit(drop);
+    check(midiHeaderPreview && !occupiedAudioHeaderPreview,
+          "TrackHeaderList drag preview lights for MIDI files on MIDI headers and stays off on occupied audio headers");
+    selection.insert = 28 * beat;
+    arrangement.headers.filesDropped(drop, 42, laneTop(root, 2) + 9);
+    root.frame();
+    check(clipsOn(2) == beforeHeader + 1 && root.command(AppCommands::Undo) && clipsOn(2) == beforeHeader,
+          "MIDI file dropped on a MIDI track header imports instead of trying to decode as audio");
+    MixerStrip strip(root.mixerView);
+    strip.bind(2);
+    strip.fileDragEnter(juce::StringArray{drop[0], "Loop.wav"}, 10, 10);
+    const bool mixedMidiStripPreview = strip.dropPreviewShown();
+    strip.fileDragExit(drop);
+    check(mixedMidiStripPreview, "MixerStrip highlights a mixed audio+MIDI drag onto a MIDI track");
+    selection.insert = 32 * beat;
+    strip.filesDropped(drop, 10, 10);
+    root.frame();
+    check(clipsOn(2) == beforeHeader + 1 && root.command(AppCommands::Undo) && clipsOn(2) == beforeHeader,
+          "MIDI file dropped on a Mixer strip imports instead of trying to decode as audio");
+    const auto savedClip = dir / "Saved.clip.adi";
+    const auto clipId = db.execAndGet("SELECT min(id) FROM clips WHERE track_id=2").getInt64();
+    const auto savedResult = library::save(library::capture(document->store(), 2, clipId), savedClip);
+    check(savedResult.ok, "save a library clip fixture for Mixer strip drop");
+    if (savedResult.ok) {
+        const auto savedDrop = juce::StringArray{juce::String::fromUTF8(media::pathUtf8(savedClip).c_str())};
+        const juce::StringArray songDrop{"Session.adi"};
+        check(strip.isInterestedInFileDrag(savedDrop) && arrangement.headers.isInterestedInFileDrag(savedDrop) &&
+                  arrangement.canvas.isInterestedInFileDrag(savedDrop) && !strip.isInterestedInFileDrag(songDrop) &&
+                  !arrangement.headers.isInterestedInFileDrag(songDrop) && !arrangement.canvas.isInterestedInFileDrag(songDrop),
+              "clip destinations accept a saved library clip and leave a song for the window");
+        strip.fileDragEnter(savedDrop, 10, 10);
+        const bool midiClipPreview = strip.dropPreviewShown();
+        strip.fileDragExit(savedDrop);
+        MixerStrip mainStrip(root.mixerView);
+        const auto masterId = db.execAndGet("SELECT id FROM tracks WHERE kind='master' LIMIT 1").getInt64();
+        mainStrip.bind(masterId);
+        mainStrip.fileDragEnter(savedDrop, 10, 10);
+        const bool masterClipPreview = mainStrip.dropPreviewShown();
+        mainStrip.fileDragExit(savedDrop);
+        check(midiClipPreview && !masterClipPreview,
+              "MixerStrip highlights .clip.adi on clip-capable tracks and leaves Master unhighlighted");
+        const auto headBefore = OpJournal(document->store()).headSeq();
+        selection.insert = 36 * beat;
+        strip.filesDropped(savedDrop, 10, 10);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (OpJournal(document->store()).headSeq() == headBefore && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            root.frame();
+        }
+        check(clipsOn(2) == beforeHeader + 1 && root.command(AppCommands::Undo) && clipsOn(2) == beforeHeader,
+              ".clip.adi library clip dropped on a Mixer strip imports cleanly and undoes in one step");
+    }
 }
 void audioDrop(AppCommands &commands, const std::filesystem::path &dir) {
     StoreError err{};

@@ -595,6 +595,15 @@ inline bool isProjectFileDrag(const juce::StringArray &files) {
 inline bool isMediaFileDrag(const juce::StringArray &files) {
     return !files.isEmpty() && !isProjectFileDrag(files);
 }
+// Clip destinations can load a single library clip. Other sample targets
+// continue to decline files ending in .adi so the window can open a song.
+inline bool isLibraryClipDrag(const juce::StringArray &files) {
+    return files.size() == 1 && files[0].endsWithIgnoreCase(".clip.adi");
+}
+inline bool isMidiFileDrop(const juce::String &path) {
+    return path.endsWithIgnoreCase(".mid") || path.endsWithIgnoreCase(".smf") ||
+           path.endsWithIgnoreCase(".midi");
+}
 
 // The window is JUCE's drag container, so a browser row can be dragged onto the lanes (D1).
 class AdiRootComponent final : public juce::Component,
@@ -908,6 +917,8 @@ class AdiRootComponent final : public juce::Component,
     // the new clip and its track are selected. A refusal goes to the Status Bar.
     bool dropAudio(const std::string &utf8Path, std::int64_t track, std::int64_t pos, const std::string &name);
     // `lane`: dropped on an Arrangement lane, where an empty MIDI track becomes an audio track (SC-567).
+    bool dropMediaPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false,
+                        bool lane = false);
     bool dropAudioPaths(const juce::StringArray &, std::int64_t track, std::int64_t pos, bool separate = false,
                         bool lane = false, const AppendMidi &appendMidi = {});
     bool dropMidiFiles(const std::vector<std::pair<std::string, std::string>> &files,

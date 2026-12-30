@@ -6208,18 +6208,19 @@ void TrackHeaderList::itemDropped(const SourceDetails &details) {
     filesDropped(BrowserPanel::droppedFiles(details.description), details.localPosition.x, details.localPosition.y);
 }
 bool TrackHeaderList::isInterestedInFileDrag(const juce::StringArray &files) {
-    return isMediaFileDrag(files);
+    return isMediaFileDrag(files) || isLibraryClipDrag(files);
 }
 void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
-    view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true);
+    const auto midiFiles = static_cast<int>(std::count_if(files.begin(), files.end(), isMidiFileDrop));
+    view.canvas.previewSampleDrop(y, view.geometry.selection.insert, files.size(), true, midiFiles);
 }
 void TrackHeaderList::fileDragExit(const juce::StringArray &) { view.canvas.clearDropPreview(); }
 void TrackHeaderList::filesDropped(const juce::StringArray &files, int, int y) {
     view.canvas.clearDropPreview();
     if (const auto *target = view.geometry.trackAt(view.reader(), y)) {
         focusIfShowing(view.canvas); // as a drop on the lanes
-        if (!view.root.browser.dropLibraryFile(files, target->id, view.geometry.selection.insert))
-            view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
+        view.root.dropMediaPaths(files, target->id, view.geometry.selection.insert,
+                                 juce::ModifierKeys::currentModifiers.isCommandDown(), false);
     }
 }
 void ArrangementCanvas::paint(juce::Graphics &g) {
@@ -12755,14 +12756,9 @@ std::int64_t ArrangementCanvas::clipEdge(std::int64_t tick, bool forward) const 
             consider(l.pos);
     return best;
 }
-namespace {
-bool isMidiFileDrop(const juce::String &path) {
-    return path.endsWithIgnoreCase(".mid") || path.endsWithIgnoreCase(".smf");
-}
-} // namespace
 bool ArrangementCanvas::isInterestedInFileDrag(const juce::StringArray &files) {
     // One file or several, as Live takes them; what each holds is read on the drop.
-    return isMediaFileDrag(files);
+    return isMediaFileDrag(files) || isLibraryClipDrag(files);
 }
 bool ArrangementCanvas::isInterestedInDragSource(const SourceDetails &details) {
     if (BrowserPanel::projectDrag(details.description))
@@ -12822,21 +12818,21 @@ std::int64_t ArrangementCanvas::audioDropTick(int x) const {
 }
 void ArrangementCanvas::fileDragEnter(const juce::StringArray &files, int x, int y) { fileDragMove(files, x, y); }
 void ArrangementCanvas::fileDragMove(const juce::StringArray &files, int x, int y) {
-    const auto tick = audioDropTick(x);
     const auto midiFiles = static_cast<int>(std::count_if(files.begin(), files.end(), isMidiFileDrop));
-    if (midiFiles > 0 && view.reader().get()) {
-        const auto [track, lane] = dropLane(y);
-        if (!track || view.root.takesContent(track->id, true)) {
-            const int left = static_cast<int>(view.geometry.drawableX(tick));
-            setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files.size(), tick});
-            return;
-        }
-    }
-    previewSampleDrop(y, tick, files.size(), false, midiFiles);
+    previewSampleDrop(y, audioDropTick(x), files.size(), false, midiFiles);
 }
 void ArrangementCanvas::previewSampleDrop(int y, std::int64_t tick, int files, bool existingTrackOnly, int midiFiles) {
     const auto [track, lane] = dropLane(y);
-    if (files <= midiFiles || !view.reader().get() || (existingTrackOnly && !track)) {
+    if (!view.reader().get() || (existingTrackOnly && !track)) {
+        clearDropPreview();
+        return;
+    }
+    if (midiFiles > 0 && (!track || view.root.takesContent(track->id, true))) {
+        const int left = static_cast<int>(view.geometry.drawableX(tick));
+        setDropPreview({lane.withX(left).withWidth(2).getIntersection(getLocalBounds()), false, files, tick});
+        return;
+    }
+    if (files <= midiFiles) {
         clearDropPreview();
         return;
     }
@@ -12916,35 +12912,7 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
         return;
     // SC-681: the drag left the keyboard with the Browser. The new clip is selected here, so its keys come here.
     focusIfShowing(*this);
-    if (view.root.browser.dropLibraryFile(files, track ? track->id : 0, audioDropTick(x)))
-        return;
-    // Several files go one after another on that track, or each on a track of its own with Ctrl/Cmd
-    // held, as Live places them; one undo step for them all.
-    juce::StringArray audio;
-    std::vector<std::pair<std::string, std::string>> midi;
-    for (const auto &path : files) {
-        // The name through std::filesystem, as for audio: a path written with forward slashes would
-        // otherwise name the clip with the whole path on Windows.
-        if (isMidiFileDrop(path))
-            midi.emplace_back(path.toStdString(), media::pathUtf8(media::pathFromUtf8(path.toStdString()).stem()));
-        else
-            audio.add(path);
-    }
-    const auto on = track != nullptr ? track->id : 0;
-    const bool onMidi = track != nullptr && isMidiTrack(*track);
-    const auto at = audioDropTick(x);
-    const bool separate = juce::ModifierKeys::currentModifiers.isCommandDown();
-    if (audio.isEmpty()) {
-        view.root.dropMidiFiles(midi, on, at, separate);
-        return;
-    }
-    // Let the audio prompt and worker finish before publishing either half.
-    AdiRootComponent::AppendMidi appendMidi;
-    if (!midi.empty())
-        appendMidi = [owner = juce::Component::SafePointer<AdiRootComponent>(&view.root),
-                      filesToAdd = std::move(midi), target = onMidi ? on : 0, at, separate](auto &batch) {
-            return owner && owner->dropMidiFiles(filesToAdd, target, at, separate, batch.empty() ? nullptr : &batch);
-        };
-    view.root.dropAudioPaths(audio, appendMidi && onMidi ? 0 : on, at, separate, true, appendMidi);
+    view.root.dropMediaPaths(files, track ? track->id : 0, audioDropTick(x),
+                             juce::ModifierKeys::currentModifiers.isCommandDown(), true);
 }
 } // namespace adi::ui
