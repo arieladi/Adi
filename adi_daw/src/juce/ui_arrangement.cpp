@@ -6215,9 +6215,11 @@ void TrackHeaderList::fileDragMove(const juce::StringArray &files, int, int y) {
 void TrackHeaderList::fileDragExit(const juce::StringArray &) { view.canvas.clearDropPreview(); }
 void TrackHeaderList::filesDropped(const juce::StringArray &files, int, int y) {
     view.canvas.clearDropPreview();
-    if (const auto *target = view.geometry.trackAt(view.reader(), y))
+    if (const auto *target = view.geometry.trackAt(view.reader(), y)) {
+        focusIfShowing(view.canvas); // as a drop on the lanes
         if (!view.root.browser.dropLibraryFile(files, target->id, view.geometry.selection.insert))
             view.root.dropAudioPaths(files, target->id, view.geometry.selection.insert);
+    }
 }
 void ArrangementCanvas::paint(juce::Graphics &g) {
     // Live's lanes: grey, every other group of bars a shade lighter, the selected
@@ -10415,6 +10417,7 @@ void ArrangementCanvas::paintGroupLane(juce::Graphics &g, std::size_t at, int y,
 }
 void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
     pressMoved_ = false;
+    lanePress_ = false;
     focusIfShowing(*this);
     view.takeHeaderTarget.reset();
     takeGesture_.reset();
@@ -10581,8 +10584,10 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     clearAutomationValueReadout();
-    if (!panning && !fade && automationSelectionDown(e))
+    if (!panning && !fade && automationSelectionDown(e)) {
+        lanePress_ = true;
         return;
+    }
     if (contextMenuPress_) {
         view.select(e.x, e.y, view.snaps(e.mods), ArrangementView::SelectionPurpose::ContextMenu);
         // In Automation Mode the menu is the envelope's too: its lane's Re-Enable Automation (AU-04).
@@ -10590,6 +10595,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
         return;
     }
     clearAutomationSelection();
+    lanePress_ = panning;
     if (!panning) {
         // Held still at the lanes' edge, a drag repeats, so they keep scrolling.
         beginDragAutoRepeat(ArrangementView::kAutoRepeatMs);
@@ -10646,6 +10652,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
             // The title drag makes a range inside this clip, even when the pointer leaves it (§42.16).
             const auto begin = barClip->posTicks, end = begin + barClip->lengthTicks;
             clipTimeBounds_ = std::pair{begin, end};
+            lanePress_ = true;
             auto &geo = view.geometry;
             auto &sel = geo.selection;
             const auto raw = geo.tick(e.x);
@@ -10672,6 +10679,7 @@ void ArrangementCanvas::mouseDown(const juce::MouseEvent &e) {
             view.changed();
             return;
         }
+        lanePress_ = true;
         // Ctrl/Cmd+click on another clip picks it besides the selected one, or lets it go again
         // (Live's "Select Multiple Items", §42.5). A plain click lets them all go. On its bar the
         // press also begins a drag of every selected clip, which Ctrl copies (mouseUp); a picked
@@ -10997,6 +11005,11 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         updateFadeDrag(e);
         return;
     }
+    updateLaneDrag(e, true);
+}
+void ArrangementCanvas::updateLaneDrag(const juce::MouseEvent &e, bool scroll) {
+    if (!panning)
+        last = e.position;
     // JUCE also reports a drag for a held press. Require pointer movement before
     // changing a time selection, even when a tiny slip crosses a grid line.
     if (movedPastSlop(e))
@@ -11004,7 +11017,8 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     if (clipTimeBounds_) {
         if (!draggingTimeRange_)
             return;
-        view.edgeScroll(e.x, e.y, true, false);
+        if (scroll)
+            view.edgeScroll(e.x, e.y, true, false);
         auto &geo = view.geometry;
         const auto raw = geo.tick(e.x);
         const auto snapped = geo.grid.snap ? geo.snap(raw, raw >= geo.selection.start) : raw;
@@ -11026,7 +11040,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
     }
     if (rangeDrag_) {
         if (!rangeDrag_->cancelled && draggingTimeRange_) {
-            const bool scrolled = view.edgeScroll(e.x, e.y, true, false);
+            const bool scrolled = scroll && view.edgeScroll(e.x, e.y, true, false);
             const auto raw = std::max<std::int64_t>(0, view.geometry.tick(e.x) - grabTicks_);
             const auto down = view.geometry.snap(raw, false), up = view.geometry.snap(raw, true);
             rangeDrag_->to = !view.snaps(e.mods) ? raw : (raw - down <= up - raw ? down : up);
@@ -11045,7 +11059,7 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         clipMoveStarted_ = clipMoveStarted_ || movedPastSlop(e);
         if (!clipMoveStarted_)
             return;
-        const bool scrolled = view.edgeScroll(e.x, e.y, true);
+        const bool scrolled = scroll && view.edgeScroll(e.x, e.y, true);
         selectOnUp_ = false;
         toggleOnUp_ = 0;
         // Ctrl held (Option on the Mac) makes the drag a copy, the originals staying, as Live's and
@@ -11114,7 +11128,8 @@ void ArrangementCanvas::mouseDrag(const juce::MouseEvent &e) {
         // Dragged across lanes, the selection reaches every track between (Live 12 manual 6.9); at
         // the lanes' edge they scroll, and it reaches on.
         const bool envelopeSelection = hasAutomationSelection();
-        view.edgeScroll(e.x, e.y, true);
+        if (scroll)
+            view.edgeScroll(e.x, e.y, true);
         // A time selection covers whole grid cells while snapping (§6.10).
         const auto at = view.geometry.tick(e.x);
         sel.end = view.snaps(e.mods) ? view.geometry.snap(at, at >= sel.start) : at;
@@ -11165,6 +11180,9 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         endCurveShaping();
         return;
     }
+    // The release can arrive beyond the last preview. Use the current view without scrolling again.
+    if (std::exchange(lanePress_, false) && !contextMenuPress_ && !e.mods.isPopupMenu() && e.position != last)
+        updateLaneDrag(e, false);
     if (curveBoxDrag_)
         finishCurveBox(e);
     if (std::exchange(emptyTrackPress_, false)) {
@@ -11356,7 +11374,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
     const auto *dropTrack = moving_ != 0 && getLocalBounds().contains(e.getPosition())
         ? view.geometry.trackAt(view.reader(), e.y) : nullptr;
     if (dropTrack && dropTrack->kind == "return")
-        copying_ = e.mods.testFlags(clipCopyModifier);
+        copying_ = copying_ || e.mods.testFlags(clipCopyModifier);
     const bool returnMove = clipMoveStarted_ && moveOntoReturn(dropTrack);
     if (dropTrack && ((dropTrack->kind == "return" && !returnMove) ||
                       (dropTrack->kind == "group" && view.root.state().foldedGroups.contains(dropTrack->id)))) {
@@ -11425,7 +11443,7 @@ void ArrangementCanvas::mouseUp(const juce::MouseEvent &e) {
         moving_ = 0;
         // One drag, one undo step (§6.7), in time and to another track at once; the selection
         // follows the clip, or its copy when Ctrl copied it (the original staying).
-        if (returnMove || (newTrack && inEmptyTrackArea(e.getPosition()))) {
+        if (returnMove || newTrack) {
             if (!view.root.dropClipOnNewTrack(movingSource_, clip, to, copy)) {
                 repaint();
                 return;
@@ -12895,6 +12913,8 @@ void ArrangementCanvas::filesDropped(const juce::StringArray &files, int x, int 
     const auto [track, bounds] = dropLane(y);
     if (bounds.isEmpty())
         return;
+    // SC-681: the drag left the keyboard with the Browser. The new clip is selected here, so its keys come here.
+    focusIfShowing(*this);
     if (view.root.browser.dropLibraryFile(files, track ? track->id : 0, audioDropTick(x)))
         return;
     // Several files go one after another on that track, or each on a track of its own with Ctrl/Cmd
