@@ -1052,3 +1052,4 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1100 | Adding a step to a history that comfortably fits the Undo limits avoids reading every past edit. | C | Fixed · test `underBudgetWork` | `src/adi/history_archive.cpp` | safety | 3 | Large songs |
 | SC-1101 | Copying many clips checks the song schema once while still refusing unknown cascading changes. | C | Fixed · test `copySchemaWork` | `src/adi/edit_rows.cpp` | edit | 3 | Large songs |
 | SC-1102 | When I copy clips without links or clip envelopes, the editor checks once whether any exist. | C | Fixed · test `copyLinkWork` | `src/adi/clip_image.cpp` | edit | 3 | Large songs |
+| SC-1103 | Copying and pasting on one track avoids searching every other track in the main lane. | C | Fixed · test `selectedTrackWork` | `src/adi/edit_plan.cpp` | edit | 3 | Large songs |

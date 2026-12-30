@@ -502,7 +502,9 @@ std::string clipRangeQuery(const SQLite::Database& db, ClipLaneScope scope) {
     std::string select = "SELECT id FROM clips WHERE track_id=?";
     switch (scope) {
     case ClipLaneScope::MainLane:
-        select += " AND lane_id IS NULL";
+        // SC-1103: use the track index. The lane index also satisfies
+        // ORDER BY id but walks every main-lane clip for each track.
+        select += " AND +lane_id IS NULL";
         break;
     case ClipLaneScope::OneTake:
         select += " AND lane_id=?";
