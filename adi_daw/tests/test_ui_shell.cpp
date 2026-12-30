@@ -35688,6 +35688,80 @@ void clipWarpSwitchWithOnsets(AppCommands &commands, const std::filesystem::path
                 root.frame();
                 check(markers() == authored, "one Undo restores the original authored anchor and both fixed endpoints");
             }
+            // SC-764: in this four-beat file the middle frame sounds at 2.25 beats forward,
+            // 1.75 in reverse. Reflecting frames before interpolation would misplace both onsets.
+            const bool reversed = root.commitEdit(clip_edit::prepareReverse(root.editStore(), std::array{id},
+                                                                           std::nullopt, root.editRate()));
+            root.frame();
+            check(reversed && warped() && panel.node()->audio->reverse && markers() == authored,
+                  "SC-764: Reverse leaves the stored forward map intact");
+            if (reversed && warped() && authored.size() == 3) {
+                auto &sample = panel.sample;
+                const auto snap = sample.time.grid.snap;
+                sample.time.grid.snap = false;
+                const auto endTick = authored.back().tick;
+                const auto shown = endTick - anchor.tick;
+                const auto bandY = sample.waveArea().getY() - 4;
+                const auto point = [&](std::int64_t tick) {
+                    return juce::Point<float>{static_cast<float>(sample.time.x(tick)), static_cast<float>(bandY)};
+                };
+                const auto picture = [&](const char *name) {
+                    const auto shot = sample.createComponentSnapshot(sample.getLocalBounds(), true, 1.f, juce::SoftwareImageType{});
+                    if (const auto folder = juce::SystemStats::getEnvironmentVariable("ADI_UI_PARITY", {}); folder.isNotEmpty()) {
+                        auto stream = juce::File(folder).getChildFile(name).createOutputStream();
+                        check(stream && juce::PNGImageFormat{}.writeImageToStream(shot, *stream), "SC-764: Sample Editor picture");
+                    }
+                    return shot;
+                };
+                const auto image = picture("adi-reverse-markers.png");
+                const auto pixel = [&](std::int64_t tick) { return image.getPixelAt(point(tick).roundToInt().x, bandY); };
+                check(pixel(shown) == look::accent && pixel(anchor.tick) == look::band,
+                      "SC-764: the marker is drawn only at the reversed beat");
+                // 30000 is 5/8 through the first segment, 66000 is 3/8 through the second.
+                const auto early = std::llround(static_cast<double>(endTick - anchor.tick) * 5. / 8.);
+                const auto late = std::llround(static_cast<double>(endTick) - static_cast<double>(anchor.tick) * 5. / 8.);
+                check(pixel(early) != look::band && pixel(late) != look::band,
+                      "SC-764: both transients follow the audible nonlinear clock");
+                constexpr int left = juce::ModifierKeys::leftButtonModifier;
+                const auto press = pressAt(sample, point(shown), left);
+                const auto release = dragAt(sample, point(shown), point(beat), left);
+                sample.mouseDown(press);
+                check(sample.hasSelectedWarpMarker(), "SC-764: the audible marker is clickable");
+                sample.mouseDrag(release);
+                const auto movedTo = shown + sample.time.tick(release.x) - sample.time.tick(press.x);
+                const auto preview = picture("adi-reverse-drag.png");
+                check(preview.getPixelAt(point(movedTo).roundToInt().x, bandY) == look::textBright && markers() == authored,
+                      "SC-764: the preview follows the pointer before release");
+                sample.mouseUp(release);
+                root.frame();
+                auto expected = authored;
+                expected[1].tick = endTick - movedTo;
+                check(markers() == expected, "SC-764: moving earlier moves the same source frame later in the stored map");
+                if (markers() != authored) {
+                    check(root.command(AppCommands::Undo), "SC-764: undo marker drag");
+                    root.frame();
+                }
+                const auto add = pressAt(sample, point(beat), left);
+                sample.mouseDoubleClick(add);
+                root.frame();
+                const auto inserted = markers();
+                const auto stored = endTick - sample.time.tick(add.x);
+                const auto frame = anchor.sourceFrame + std::llround(48000. * static_cast<double>(stored - anchor.tick) /
+                                                                    static_cast<double>(endTick - anchor.tick));
+                check(inserted.size() == 4 && inserted[1] == anchor && inserted[2] == WarpMarker{frame, stored},
+                      "SC-764: double click inserts at the heard frame on the second source segment");
+                if (inserted != authored) {
+                    check(root.command(AppCommands::Undo), "SC-764: undo marker insertion");
+                    root.frame();
+                }
+                sample.time.grid.snap = snap;
+            }
+            if (reversed) {
+                check(root.command(AppCommands::Undo), "SC-764: undo Reverse");
+                root.frame();
+                check(warped() && !panel.node()->audio->reverse && markers() == authored,
+                      "SC-764: Undo returns to the same authored forward map");
+            }
             check(root.command(AppCommands::Undo), "remove the authored anchor before testing the Warp switch");
             root.frame();
         }

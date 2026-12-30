@@ -523,6 +523,7 @@ class SampleEditor final : public juce::Component {
     std::optional<std::int64_t> selectedWarpFrame_, warpContextTick_;
     bool markerRegionSelected_ = false;
     juce::Rectangle<int> warpMarkerArea() const noexcept;
+    std::int64_t reflectWarpTick(std::int64_t tick) const noexcept;
     const WarpMarker *warpMarkerAt(int x) const noexcept;
     std::shared_ptr<const std::vector<std::uint64_t>> transients();
     double setTempo() const noexcept;
