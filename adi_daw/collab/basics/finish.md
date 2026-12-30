@@ -3293,6 +3293,9 @@ For win: codex/recording-faults at fbc0ccab3 is ready
 ## Undo and editing faults · core-2 · 30 December 2026
 
 CLAIMED K04a Undo, core-2, 30 December 2026. J11 findings 1, 2, 6 and 8. Plan 160 source and 260 test lines.
+K04a Undo, J11-1 cyclicEdit and graph, J11-2 rangeTimeLaneScope, J11-6 authoredManualFadeShapes, J11-8 cropMidiEnvelopes. Plan 160 source and 260 test lines, final +170/-91 source and +193/-4 tests.
+Linux core with warnings as errors, main 8492db653. 395/397 passed, one optional loudness comparison skipped. The library worker priority assertion failed in the full run and three isolated low-priority reruns, also three times on main. Two normal-priority reruns passed. The extracted Arrangement crop command passed twice in three cases. Full GUI build and checks pending Windows.
+For win: codex/undo-faults at 8eff0f448 is ready
 
 ## Open plug-in windows and Undo · checker · 30 December 2026
 
