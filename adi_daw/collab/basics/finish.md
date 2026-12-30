@@ -3199,3 +3199,9 @@ CLAIMED DF-W83, recorder, 2026-12-30 · win assigned J100 on codex/groove-amount
 ## MIDI Tool preview and Undo · repairs · 2026-12-30
 
 CLAIMED SC-243, repairs, 2026-12-30 · Assigned J11 finding 4 on codex/midi-tool-preview. Test pending Auto Apply before Reset, transport, recording, rendering, file commands, external edits and Edit menu commands in clipViewTools. Keep Undo steps distinct. Plan about 45 source and 155 test lines. No storage change.
+
+## Mix View time commands and next reservation · repairs · 2026-12-30
+
+CLAIMED SC-681, repairs, 2026-12-30 · Final review on codex/keyboard-focus-2. J108 K1 and device tiles. Check time commands with Mix View control and tile focus, including Ctrl+Shift+X and Ctrl+Shift+Delete. Plan 10 source and 70 test lines.
+
+CLAIMED SC-787, repairs, 2026-12-30 · Reserved per win after #1021, separate branch after MIDI Tool preview. Review Split, fades, Consolidate, Crop, Reverse and Rename keys in tool windows and panels against the Live 12 manual. Keep main menu availability distinct from unhandled keys in tool windows. Preliminary plan 30 source and 100 test lines.
