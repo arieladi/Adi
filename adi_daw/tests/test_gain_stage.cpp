@@ -2,6 +2,9 @@
 #include "temp_directory.hpp"
 #include "adi/engine/session.hpp"
 #include "adi/audio/wav_file.hpp"
+#include "adi/freeze_commands.hpp"
+#include "adi/media/blake3.hpp"
+#include "adi/render/freeze_capture.hpp"
 #include "adi/store.hpp"
 #include "adi/history.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -193,7 +196,85 @@ void stale() {
     check(!result.commit.ok && result.commit.stale && f.gain(1)==6 && f.gain(2)==-3,
           "edit during offline load refuses all gains, including initially empty history");
 }
+void frozenTracksSkipped() {
+    const auto identify = [](Fixture& fixture) {
+        const auto hash = media::blake3File(fixture.dir.path()/"audio.wav");
+        if (!hash) throw std::runtime_error("cannot hash test audio");
+        SQLite::Statement row(fixture.store->db(), "UPDATE media_files SET hash_blake3=?,frames=96000,sample_rate=48000,channels=2 WHERE id=1");
+        row.bind(1,hash.hex);
+        row.exec();
+    };
+    // 1. Frozen audio and MIDI tracks are skipped so unfrozen tracks still gain-stage atomically.
+    {
+        Fixture f;
+        f.store->db().exec("UPDATE tracks SET index_in_parent=4 WHERE id=9;"
+            "INSERT INTO tracks(id,kind,name,index_in_parent) VALUES(4,'audio','Unfrozen',3);"
+            "INSERT INTO mixer_strip(track_id,input_gain_db) VALUES(4,4);"
+            "INSERT INTO clips(id,track_id,kind,time_base,pos_ns,length_ns) VALUES(3,4,'audio',1,0,2000000000);"
+            "INSERT INTO audio_clips(clip_id,media_id,src_start_frames,src_len_frames) VALUES(3,1,0,96000);");
+        render::FreezeCaptureSpec spec;
+        identify(f);
+        spec.tracks = {1, 2};
+        spec.endSample = 96000;
+        spec.session.sampleRate = 48000;
+        spec.session.maxFrames = 512;
+        spec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*f.store, spec, [](const DeviceRequest&, std::string&) {
+            return std::make_unique<Synth>();
+        });
+        if (!captured.ready()) std::printf("Capture error: %s\n", captured.error().c_str());
+        check(captured.ready(), "capture frozen audio and MIDI tracks");
+        if (captured.ready()) {
+            auto prepared = freeze::prepareFreeze(*f.store, std::move(captured), 0, 10);
+            check(prepared.ready(), "prepare frozen audio and MIDI tracks");
+            if (!prepared.ready()) return;
+            const auto frozen = freeze::commitFreeze(*f.store, prepared, 0);
+            if (!frozen.ok) std::printf("Freeze error: %s\n",frozen.error.c_str());
+            check(frozen.ok && f.session.refresh(*f.store), "reload both frozen tracks");
+            if (!frozen.ok) return;
+            check(f.store->db().execAndGet("SELECT COUNT(*) FROM tracks WHERE frozen=1").getInt() == 2,
+                  "commit frozen audio and MIDI tracks");
+            const auto result = f.session.autoGainStage(*f.store);
+            if (!result.commit.ok) std::printf("Stage error: %s\n",result.commit.error.c_str());
+            check(result.commit.ok && result.tracks.size() == 1 && result.tracks[0].trackId == 4 &&
+                      result.commit.seqs.size() == 1 && f.gain(1) == 6 && f.gain(2) == -3 &&
+                      std::abs(f.gain(4) - 5.0102999566) < 0.001,
+                  "autoGainStage skips frozen audio and MIDI tracks and stages unfrozen tracks");
+            check(History(*f.store).undo().ok && f.gain(4) == 4 && f.gain(1) == 6 && f.gain(2) == -3,
+                  "Undo restores the unfrozen track's gain without touching frozen tracks");
+        }
+    }
+    // 2. A frozen Group's child tracks are skipped rather than failing openScope.
+    {
+        Fixture fg;
+        fg.store->db().exec("UPDATE tracks SET parent_id=3 WHERE id=1;");
+        render::FreezeCaptureSpec spec;
+        identify(fg);
+        spec.tracks = {3};
+        spec.wholeGroups = true;
+        spec.endSample = 96000;
+        spec.session.sampleRate = 48000;
+        spec.session.maxFrames = 512;
+        spec.session.channels = 2;
+        auto captured = render::captureFreezeAudio(*fg.store, spec, [](const DeviceRequest&, std::string&) {
+            return std::make_unique<Synth>();
+        });
+        if (!captured.ready()) std::printf("Capture error: %s\n", captured.error().c_str());
+        check(captured.ready(), "capture frozen group");
+        if (captured.ready()) {
+            auto prepared = freeze::prepareFreeze(*fg.store, std::move(captured), 0, 10);
+            check(prepared.ready() && freeze::commitFreeze(*fg.store, prepared, 0).ok && fg.session.refresh(*fg.store),
+                  "commit frozen group");
+            const auto result = fg.session.autoGainStage(*fg.store);
+            if (!result.commit.ok) std::printf("Stage error: %s\n",result.commit.error.c_str());
+            check(result.commit.ok && result.tracks.size() == 1 && result.tracks[0].trackId == 2 &&
+                      fg.gain(1) == 6 && std::abs(fg.gain(2) - 11.0308998699) < 0.001,
+                  "autoGainStage skips children of a frozen group and stages unfrozen tracks");
+        }
+    }
+}
 void modes() {
+    frozenTracksSkipped();
     Fixture small(32),large(4096);
     auto a=small.session.autoGainStage(*small.store),b=large.session.autoGainStage(*large.store);
     check(a.commit.ok && b.commit.ok && a.tracks[0].gainDb==b.tracks[0].gainDb && a.tracks[1].gainDb==b.tracks[1].gainDb,"block-size independent measurements");
