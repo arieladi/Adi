@@ -414,6 +414,96 @@ void grooveHistory() {
           history.undo().ok && pool().forClip(1) && history.redo().ok && pool().patterns.empty(),
           "SC-228: removing a groove clears its assignment and Undo restores both");
 }
+void sessionGrooveAmount(bool benchmark = false, bool moving = true) {
+    constexpr auto beat = textproj::kPPQ;
+    constexpr auto grid = beat / 4;
+    Fixture f(48000, 64);
+    auto& db = f.store->db();
+    test::applyGrooves(db);
+    test::seedSessionMarker(db);
+    db.exec("INSERT INTO scenes(id,ord,name) VALUES(100,0,'Groove');"
+            "INSERT INTO groove_global VALUES(1,0)");
+    NoteRecord hit{};
+    hit.start_ticks = grid + grid / 4;
+    hit.dur_ticks = grid / 2;
+    hit.note_id = 1;
+    hit.vel_on = 47;
+    hit.key = 36;
+    hit.probability = 10000;
+    const auto data = writeStream<NoteRecord>(FourCC::Notes, std::vector<NoteRecord>{hit});
+    SQLite::Statement grooveRow(db, "INSERT INTO groove_pool(id,name,length_ticks,base_ticks,quantize,velocity,data)"
+                                    " VALUES(1,'Late',?,?,100,100,?)");
+    grooveRow.bind(1, static_cast<std::int64_t>(2 * grid));
+    grooveRow.bind(2, static_cast<std::int64_t>(grid));
+    grooveRow.bind(3, data.data(), static_cast<int>(data.size()));
+    grooveRow.exec();
+    const int tracks = benchmark ? 24 : 1;
+    std::vector<LaunchRequest> requests;
+    for (int i = 0; i < tracks; ++i) {
+        const auto id = i ? 100 + i : 1;
+        const auto key = std::to_string(id);
+        if (i)
+            db.exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES("+key+",'midi','Slot',"+key+");"
+                    "INSERT INTO device_chains(id,track_id) VALUES("+key+","+key+");"
+                    "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES("+key+","+key+",0,1,'Recorder')");
+        f.clip(id, grid + 24024, 480480, beat);
+        db.exec("UPDATE clips SET track_id="+key+",loop_enabled=1,loop_start_ticks=0,loop_len_ticks=5765760 WHERE id="+key+";"
+                "INSERT INTO clip_slots(track_id,scene_id,clip_id) VALUES("+key+",100,"+key+");"
+                "INSERT INTO clip_launch(clip_id,launch_quant) VALUES("+key+",8);"
+                "INSERT INTO clip_grooves VALUES("+key+",1)");
+        LaunchRequest request;
+        request.track = request.clip = id;
+        request.scene = 100;
+        requests.push_back(request);
+    }
+    if (moving) {
+        db.exec("INSERT INTO automation_lanes(id,owner_kind,owner_id,param_ref,value_domain,unit,min_value,max_value) "
+                "VALUES(1,'track',9,'grooveAmount','real','%',0,130)");
+        std::vector<AutomationPoint> points;
+        for (int i = 1; i <= 32; ++i) {
+            const auto attack = i * beat + grid + 24024;
+            for (const auto delta : {-24024,0,24024})
+                points.push_back({attack + delta, delta == 0 && i % 2 ? 130. : 0.,0,1,0,0,points.size()+1});
+        }
+        const auto lane = writeStream<AutomationPoint>(FourCC::Automation, points, 1, StreamFlags::SortedByTime);
+        if (!f.store->putAutomationData(1, std::nullopt, lane)) throw std::runtime_error("slot groove automation");
+    }
+    f.load();
+    f.clock = 23888;
+    f.session.transport().locate(f.clock);
+    f.render();
+    for (auto& request : requests) request.incarnation = f.session.launchIncarnation();
+    check(f.session.postLaunchGesture(requests), "DF-W83: launch grooved slots");
+    const auto before = allocations.load();
+    if (benchmark) {
+        for (int i=0; i<512; ++i) f.render();
+        std::array<double, 4096> times{};
+        for (auto& t : times) {
+            const auto start = std::chrono::steady_clock::now();
+            f.render();
+            t = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+        }
+        std::ranges::sort(times);
+        std::printf("Session %d tracks, moving=%d p50 %.3f us p99 %.3f us max %.3f us, events %zu\n",
+                    tracks, moving, times[times.size()/2], times[times.size()*99/100], times.back(), f.instrument->count);
+        check(f.instrument->count > 20, "Session benchmark plays launched notes");
+    } else {
+        while (f.clock < 119900) f.render();
+        const auto& heard = f.instrument->heard;
+        check(f.instrument->count == 12 && f.instrument->balance() == 0,
+              "DF-W83: four Session laps each own one tuned attack and release");
+        for (std::size_t i = 0; i < 4; ++i) {
+            const auto& on = heard[3*i];
+            const auto& off = heard[3*i+2];
+            const auto expected = static_cast<std::int64_t>(i+1)*24000 + (i%2 ? 6000 : 7950);
+            check(on.e.type == EventType::NoteOn && on.clock == expected &&
+                  on.e.value == (i%2 ? 93. : 33.)/127 && off.e.type == EventType::NoteOff &&
+                  off.e.noteId == on.e.noteId && off.clock == expected+2000,
+                  "DF-W83: Session follows Main at each original attack, including the launch offset");
+        }
+    }
+    check(allocations.load()==before,"DF-W83: Session groove playback does not allocate");
+}
 void groovePlayback() {
     constexpr auto grid = textproj::kPPQ / 4;
     Fixture f;
@@ -4126,7 +4216,8 @@ int main(int argc,char** argv){
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "program") clipPrograms(); }
     catch (const std::exception& e) { check(false, e.what()); }
-    try { if (only == "all" || only == "groove") { groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomShortNotes(); grooveRandomLoop(); } }
+    try { if (only == "session-cost") { sessionGrooveAmount(true,false); sessionGrooveAmount(true,true); }
+          if (only == "all" || only == "groove") { sessionGrooveAmount(); groovePlayback(); grooveHistory(); grooveCommit(); grooveExtract(); grooveRandomCommit(); grooveRandomShortNotes(); grooveRandomLoop(); } }
     catch (const std::exception& e) { check(false, e.what()); }
     try { if (only == "all" || only == "meter") armedMidiMeter();
           if (only == "all" || only == "effect") monitoredNoteEffect(); }

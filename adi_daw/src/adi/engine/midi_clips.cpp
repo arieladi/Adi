@@ -1097,9 +1097,21 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
     if (honorMonitoring) {
         impl_->problems.insert(impl_->problems.end(), model.slotProblems.begin(), model.slotProblems.end());
         std::map<std::int64_t, std::vector<rows::Note>> slotNotes;
+        std::shared_ptr<const AutomationLaneProgram> slotAmount;
+        std::map<std::int64_t, std::vector<groove::PreparedHit>> slotHits;
         std::uint64_t index=0;
-        for (const auto& note : model.slotNotes)
-            slotNotes[note.clipId].push_back(project(note,++index,state->firstDraw));
+        for (const auto& note : model.slotNotes) {
+            ++index;
+            const auto* pattern = amount && grooves ? grooves->forClip(note.clipId) : nullptr;
+            if (!pattern) {
+                slotNotes[note.clipId].push_back(project(note,index,state->firstDraw));
+                continue;
+            }
+            if (!slotAmount) slotAmount = std::make_shared<AutomationLaneProgram>(*amount);
+            slotNotes[note.clipId].push_back(note);
+            slotHits[note.clipId].push_back(pattern->prepareHit(note.clipId, note.noteId ? note.noteId : index,
+                                                               note.startTicks, state->firstDraw));
+        }
         std::map<std::int64_t, std::vector<const NoteExpressionCurve*>> slotExpression;
         for (const auto& curve : expressions.curves)
             slotExpression[curve.clipId].push_back(&curve);
@@ -1117,7 +1129,8 @@ MidiClips::MidiClips(const rows::Model& model,Transport& transport,double rate,s
             const auto label = "clip_slots#" + std::to_string(clip.id) + ": ";
             std::vector<std::string> midiProblems;
             auto prepared = LaunchMidiClip::prepare(clip.id,notes,slotExpression[clip.id],slotControllers[clip.id],
-                                                    &midiProblems,clip.midiProgram,&clip);
+                                                    &midiProblems,clip.midiProgram,&clip,slotAmount,
+                                                    std::move(slotHits[clip.id]));
             if (!prepared) {
                 impl_->problems.push_back(label + "invalid MIDI intervals; slot silent");
                 continue;
