@@ -804,6 +804,21 @@ void functions(AppCommands &commands, const std::filesystem::path &directory) {
           "expanded activation recovers an already-disabled native function");
     publication = std::make_shared<ParameterPublication>(*publication);
     publication->back().enabled = true;
+    publication->back().playingEnabled = false;
+    strip.frame(2); native = strip.panels[1].get(); ordinary = strip.panels[0].get();
+    native->enabled.onClick();
+    check(op == "device.setEnabled" && payload.at("enabled").get<bool>() &&
+              payload.at("id").get<std::int64_t>() == 20,
+          "clicking an automated-off native function activates and overrides instead of removing it");
+    publication = std::make_shared<ParameterPublication>(*publication);
+    publication->back().playingEnabled = true;
+    strip.frame(2); native = strip.panels[1].get();
+    native->enabled.onClick();
+    check(op == "device.setEnabled" && !payload.at("enabled").get<bool>() &&
+              payload.at("id").get<std::int64_t>() == 20,
+          "clicking an automated-on native function overrides it off instead of removing it");
+    publication = std::make_shared<ParameterPublication>(*publication);
+    publication->back().playingEnabled.reset();
     strip.frame(2); native = strip.panels[1].get(); ordinary = strip.panels[0].get();
     ordinary->enabled.onClick();
     check(op == "device.setEnabled" && payload.at("id").get<std::int64_t>() == 21,
@@ -2238,6 +2253,32 @@ void cleanCompressor(AppCommands &commands, const std::filesystem::path &directo
         if (!query.executeStep()) return {};
         return query.getColumn(0).getInt() != 0;
     };
+    {
+        const auto previousFeed = strip.publication;
+        const auto previousSubmit = strip.submit;
+        for (const bool playing : {false, true}) {
+            auto automated = std::make_shared<ParameterPublication>(*previousFeed());
+            for (auto &entry : *automated)
+                if (entry.id == found->id) entry.playingEnabled = playing;
+            strip.publication = [automated] { return automated; };
+            bool toggled = false;
+            strip.submit = [&](const std::string &op, Payload p) {
+                toggled = op == "device.setEnabled" && p.at("id") == found->id && p.at("enabled") == !playing;
+                return toggled;
+            };
+            refresh();
+            std::optional<bool> shown;
+            stack.model().forEachVisibleRow([&](const auto &row) {
+                stack.model().forEachChainItem(row.shown, [&](const auto &item) {
+                    if (item.ref.device == found->id && item.pill) shown = item.enabled;
+                });
+            });
+            check(shown == playing, "SC-820: folded dot shows the automated state");
+            check(clickDot(found->id) && toggled, "SC-820: folded dot toggles the sound without deleting the function");
+        }
+        strip.submit = previousSubmit;
+        strip.publication = previousFeed;
+    }
     const bool disabled = doc->deviceAction("device.setEnabled", {{"id", found->id}, {"enabled", false}});
     refresh();
     check(disabled && clickDot(found->id) && enabledInStore(found->id) == true,

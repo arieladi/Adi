@@ -56,7 +56,8 @@ bool sameStructure(const ParameterPublication *a, const ParameterPublication *b)
         const auto &x = (*a)[i], &y = (*b)[i];
         if (x.id != y.id || x.track != y.track || x.chain != y.chain || x.instance != y.instance ||
             x.name != y.name || x.uid != y.uid || x.plugin != y.plugin ||
-            x.available != y.available || x.enabled != y.enabled || x.instrument != y.instrument)
+            x.available != y.available || x.enabled != y.enabled ||
+            x.playingEnabled != y.playingEnabled || x.instrument != y.instrument)
             return false;
     }
     return true;
@@ -590,7 +591,7 @@ void StackTab::refreshRows(const SnapshotReader &reader, stack::TimeMs time) {
         if (state_->publication)
             for (const auto &d : *state_->publication)
                 state_->chain.push_back({d.track, d.id, d.instance,
-                    d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabled,
+                    d.plugin ? stack::ItemClass::Plugin : stack::ItemClass::View, d.name, d.available, d.enabledNow(),
                     !d.plugin && mix::functionForUid(d.uid) != nullptr, d.plugin || folded.contains(d.id)});
         stack::tracksFromSnapshot(reader, root.arrangement.geometry, provider(), state_->chain, state_->input);
         effects(model().setRows(state_->input.input(generation, state_->revision), time), false);
@@ -1090,12 +1091,8 @@ void StackTab::mouseDown(const juce::MouseEvent &e) {
         }
         const auto activator = pillActivator(fx.hit.rect);
         if (button == stack::Button::Left && p.getDistanceFrom(activator.getCentre()) <= activator.getWidth() * .5f) {
-            if (const auto *data = device(target.device); data && data->available) {
-                if (!data->plugin && mix::functionForUid(data->uid) && data->enabled)
-                    root.devices.action("device.remove", {{"id", target.device}});
-                else
-                    root.devices.action("device.setEnabled", {{"id", target.device}, {"enabled", !data->enabled}});
-            }
+            if (const auto *data = device(target.device); data && data->available)
+                root.devices.setEnabledExpected(*data, !data->enabledNow());
             if (alive) layoutRows();
             return;
         }
