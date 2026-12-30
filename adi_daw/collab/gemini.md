@@ -4,6 +4,24 @@ Permanent verification seat (`ADR-0252`): Linux environment (from 25 November: f
 
 ---
 
+## 2026-12-30 — Review: `codex/session-rescue` at `369826c44` — LAND
+
+- **Branch:** `codex/session-rescue` (`369826c44`, J108 S1–S4 over `b6b5ca680`: commits `220f47b34`, `dc83511d8`, `11c406c9f`, `369826c44`, merged with `origin/main` at `9c93046af`)
+- **Diff checked (delta over `b6b5ca680`):** `adi_daw/src/adi/engine/param_ops.cpp`, `adi_daw/src/adi/ui/project_document.hpp`, `adi_daw/src/juce/ui_main.cpp`, `adi_daw/tests/test_ui_document.cpp`
+- **Merge check:** clean, 0 conflicts vs `origin/main` (`8492db653`), `codex/save-rescue` (`a20f254b4`), and `codex/mixed-take-capture` (`0283b1971`).
+- **Verdict:** **LAND** (updates earlier review of `b6b5ca680`)
+- **Summary:**
+  - **J108 S1 (`param_ops.cpp:2648-2673`):** Reads `attached.committed.roles` (instead of empty `live.roles`) for `internal` built-in devices to retain empty-slot opening bytes, and keeps `stateLoaded` false for built-in `sample:*` roles so restoring a sample slot does not skip knob restoration.
+  - **J108 S2 (`param_ops.cpp:597-615,1572-1581`):** Captures opening `outsideKnobOpenings` / `outsideStateOpenings` via `try_emplace` when a local first `device.setParam` / `device.loadState` batch commits (and clears them on local null Undo), allowing a subsequent Undo from another window to restore the witnessed local opening.
+  - **J108 S3 (`param_ops.cpp:2549-2565,2575,2625-2626`):** Adds `sameDevice(id, attached)` verifying `plugin_ref_id`, `remote_host_id`, `format`, and `uid` against `Session`'s `entryFor(id)` both before recall and after clone loading.
+  - **J108 S4 (`project_document.hpp:121-124`, `ui_main.cpp:2864-2865`):** Adds non-throwing `std::filesystem::equivalent` `reopeningSameFile(*next)` and suppresses the close WAL alert only on same-file handoffs (`closeProject(takeSettled, !reopening)`), preserving raw checkpoint handling and warnings when switching to a different file.
+- **Three things a person could do that would lose work (checked from code):**
+  1. **Make a first local knob, patch, or built-in sample edit (e.g., Color Cab) in Window A, then Undo it from Window B's history view:** **Does NOT leave the old knob stuck or fail to clear the built-in sample slot.** `Replay` (`param_ops.cpp:604-615`) records the witnessed first-touch openings into `outsideKnobOpenings`/`outsideStateOpenings`, `followOutsideEdits` (`2650`) reads `attached.committed.roles` for internal devices, and `2662,2673` keep `stateLoaded` unset for `sample:*` roles so sample and knob restores run independently.
+  2. **In Window B, delete a device and insert a different plug-in (or different remote host) that reuses the same device ID before Window A refreshes:** **Does NOT push incompatible state or parameters into Window A's old live plug-in instance.** `sameDevice(id, *attachedPtr)` (`param_ops.cpp:2551-2565`) checks `entry->retired`, `plugin_ref_id`, `remote_host_id`, `format`, and `uid` both before recall (`2575`) and after clone verification (`2626`), skipping recall cleanly until the graph reloads.
+  3. **Reopen the same project via Open Recent or a path alias, vs switch to a different project while another reader still holds the old song's WAL open:** **Does NOT raise a false alert on same-file handoff, nor silence a real WAL checkpoint warning (or discard an uncheckpointed untitled file) when leaving for a different song.** `reopeningSameFile` (`project_document.hpp:121-124`) matches only equivalent paths, `closeProject(takeSettled, !reopening)` (`ui_main.cpp:2865`) still evaluates `warning` for untitled-discard safety and still alerts whenever `!reopening && !warning.empty()`.
+
+---
+
 ## 2026-12-30 — Review: `codex/editing-day` at `3dbdbaad9` — LAND
 
 - **Branch:** `codex/editing-day` (`3dbdbaad9`, J143 patch 01 over `bc5b22e68`: commit `3dbdbaad9`)
