@@ -54,6 +54,7 @@ class NativePdDevice {
     virtual void setTypedMidiMpeZone(bool, int, std::uint16_t) noexcept {}
     virtual void tempo(double) noexcept {}
     virtual void midi(const engine::MpeOut&) noexcept {}
+    virtual void resetMidi() noexcept {}
 };
 
 // A synced core's position for one segment (the devices queue's item 6): its

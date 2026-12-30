@@ -88,6 +88,8 @@ bool parameter(dsp::Redux& core, int id, float value) noexcept {
 }
 
 template <class Core> void midiMessage(Core&, const engine::MpeOut&) noexcept {}
+template <class Core> void resetMidiState(Core&) noexcept {}
+void resetMidiState(dsp::Shifter& core) noexcept { core.bend(0.0); }
 void midiMessage(dsp::Shifter& core, const engine::MpeOut& message) noexcept {
     // Match pd_engine's MIDI wire quantisation and the canvas's notein/bendin
     // wiring. The patch merges channels and ignores other MIDI messages.
@@ -287,6 +289,7 @@ template <class Core> class NativeDevice final : public NativePdDevice {
     }
     bool usesTransportPosition() const noexcept override { return position_ != nullptr; }
     void midi(const engine::MpeOut& message) noexcept override { midiMessage(core_, message); }
+    void resetMidi() noexcept override { resetMidiState(core_); }
     void process(const engine::NodeIo& io, const PdTransport* fallback) noexcept override {
         if (io.frames <= 0 || io.blockOffset < 0 || capacity_ == 0) return;
         if (position_) position_(core_, io, fallback);

@@ -2755,6 +2755,79 @@ void builtinInstrumentPlacement() {
 #endif
 }
 #if ADI_WITH_PD
+// Bypassing or releasing Shifter while pitch bend is held must center bend and reset router state.
+void shifterMidiBypassReset() {
+    auto shifter=load("org.adidaw.builtin.shifter");
+    check(shifter && shifter->setParam("1",ParamValue::fromNormalized(1.0)) &&   // Ring mode (0 latency)
+              shifter->setParam("30",ParamValue::fromNormalized(1.0)) &&          // Mix 100%
+              shifter->setParam("31",ParamValue::fromNormalized(1.0)) &&          // MidiMode On
+              shifter->setParam("33",ParamValue::fromNormalized(0.5)),            // BendRange 12 st
+          "configure Shifter in Ring + MIDI mode for bypass reset check");
+    if(!shifter)return;
+    struct DcSource final : Node {
+        void process(const NodeIo& io) noexcept override {
+            for(std::int32_t c=0;c<io.channels;++c)
+                if(io.out && io.out[c])std::fill_n(io.out[c]+io.blockOffset,io.frames,1.0f);
+        }
+    };
+    DcSource source;
+    DeviceNode node(*shifter);
+    Graph graph;
+    const auto srcId=graph.addNode(source);
+    const auto id=graph.addNode(node);
+    graph.connect(srcId,id);
+    graph.setOutput(id);
+    graph.prepare(48000,1024);
+    std::vector<float> outL(1024,0.f),outR(1024,0.f);
+    float* outs[]{outL.data(),outR.data()};
+    const auto dft=[&](const std::vector<float>& buf,double hz) {
+        double re=0,im=0;
+        for(std::size_t i=0;i<buf.size();++i) {
+            const double ang=2.0*3.14159265358979323846*hz*static_cast<double>(i)/48000.0;
+            re+=buf[i]*std::cos(ang);im-=buf[i]*std::sin(ang);
+        }
+        return std::hypot(re,im)/static_cast<double>(buf.size());
+    };
+    const auto runTwo=[&]() {
+        std::vector<float> captured;
+        captured.reserve(2048);
+        for(int b=0;b<2;++b) {
+            AudioIo io;io.out=outs;io.numOut=2;io.frames=1024;
+            graph.process(io);
+            captured.insert(captured.end(),outL.begin(),outL.end());
+        }
+        return captured;
+    };
+    // Note A4 (69 = 440 Hz) + full bend (+2 st master -> +12 st BendRange => 880 Hz).
+    graph.pushInputEvent(id,{0,EventType::NoteOn,0,69,1,0,1.0});
+    graph.pushInputEvent(id,{0,EventType::NoteExpression,0,static_cast<std::uint16_t>(ExpressionDim::Pitch),0,0,2.0});
+    const auto bent=runTwo();
+    check(dft(bent,880.0)>dft(bent,440.0)*4.0,"Shifter Ring+MIDI bends A4 up an octave to 880 Hz");
+    check(node.needsBypassTransition(0),"Shifter schedules a reset while the wheel is bent");
+    // Bypass while wheel returns to center and key releases.
+    node.setBypassed(true);
+    graph.pushInputEvent(id,{0,EventType::NoteExpression,0,static_cast<std::uint16_t>(ExpressionDim::Pitch),0,0,0.0});
+    graph.pushInputEvent(id,{0,EventType::NoteOff,0,69,1,0,0.0});
+    AudioIo io;io.out=outs;io.numOut=2;io.frames=1024;
+    allocations.store(0,std::memory_order_relaxed);counting=true;
+    {audio::CallbackScope callback;graph.process(io);}
+    counting=false;
+    check(allocations.load(std::memory_order_relaxed)==0,"Shifter bypass does not allocate");
+    check(!node.needsBypassTransition(0),"Shifter bypass transition resets non-typed MIDI once and allows suspension");
+    node.setBypassed(false);
+    const auto afterBypass=runTwo();
+    check(dft(afterBypass,440.0)>dft(afterBypass,880.0)*4.0,
+          "un-bypassing Shifter centers pitch bend back to 440 Hz instead of sticking at 880 Hz");
+    // Also verify release() -> same-rate prepare() centers pitch bend.
+    graph.pushInputEvent(id,{0,EventType::NoteExpression,0,static_cast<std::uint16_t>(ExpressionDim::Pitch),0,0,2.0});
+    const auto beforeRelease=runTwo();
+    check(dft(beforeRelease,880.0)>dft(beforeRelease,440.0)*4.0,"Shifter is bent again before release");
+    shifter->release();
+    shifter->prepare(48000,1024);
+    const auto afterRelease=runTwo();
+    check(dft(afterRelease,440.0)>dft(afterRelease,880.0)*4.0,
+          "Shifter release followed by same-rate prepare centers pitch bend");
+}
 // A song or preset from a stranger can nest a device's state without end; the reader refuses it as damaged.
 void deeplyNestedState() {
     for(const std::uint8_t opener:{std::uint8_t{0x81},std::uint8_t{0x9F},std::uint8_t{0x5F},std::uint8_t{0x7F}}) {
@@ -2770,5 +2843,6 @@ void deeplyNestedState() {
 int main(){try{
 #if ADI_WITH_PD
     deeplyNestedState();
+    shifterMidiBypassReset();
 #endif
     catalogueAndHost();paramsAndState();utilityVersions();lowHighMarker();parameterMarkers();unusedUtilityReference();insertionAndHistory();thirdPartyPlacement();hotSwapPlacement();moveDeviceRange();playingSession();instrumentSession();duplicatePrepareKeepsBuiltinState();structuralExclusiveArm();builtinInstrumentPlacement();}catch(const std::exception& exception){counting=false;check(false,exception.what());}std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

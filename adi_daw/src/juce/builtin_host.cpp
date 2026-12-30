@@ -656,18 +656,21 @@ public:
     void release()override {
         const ReactivationGate::Hold hold(gate_);
         if(native_->usesTypedMidi())native_->resetTypedMidi();
+        else if(info_.midi)native_->resetMidi();
         router_.reset();
         bypassResetPending_.store(false,std::memory_order_relaxed);
         prepared_=false;
     }
     bool needsBypassTransition(std::int32_t)noexcept override {
-        return native_->usesTypedMidi() && bypassResetPending_.load(std::memory_order_relaxed);
+        return (native_->usesTypedMidi() || info_.midi) && bypassResetPending_.load(std::memory_order_relaxed);
     }
     void processBypassTransition(const engine::NodeIo&)noexcept override {
         const ReactivationGate::Pass pass(gate_);
         if(!pass || !prepared_)return;
-        if(native_->usesTypedMidi() && bypassResetPending_.exchange(false,std::memory_order_relaxed))
-            native_->resetTypedMidi();
+        if((native_->usesTypedMidi() || info_.midi) && bypassResetPending_.exchange(false,std::memory_order_relaxed)) {
+            if(native_->usesTypedMidi())native_->resetTypedMidi();
+            else {router_.reset();native_->resetMidi();}
+        }
     }
     void process(const engine::NodeIo& io)noexcept override {
         const ReactivationGate::Pass pass(gate_);
@@ -703,6 +706,7 @@ public:
                 notes.clear();
             }
         } else if(info_.midi) {
+            bypassResetPending_.store(true,std::memory_order_relaxed);
             if(router_.current()!=desired)router_.switchTo(desired,io.blockOffset,messages);
             router_.route(io.events.first,io.events.count,io.blockOffset,messages);
         }
