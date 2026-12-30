@@ -1046,6 +1046,11 @@ class RenderWorkers;
 class Graph final : public BlockProcessor {
     friend struct GraphPdcTestAccess;
 public:
+    /// Upper bound on compensated delay per node/edge (~100 s at 48 kHz).
+    /// Prevents signed 32-bit overflow and multi-gigabyte allocations from a
+    /// plug-in reporting extreme or garbage latency.
+    static constexpr std::int32_t kMaxCompensationSamples = 4'800'000;
+
     Graph();
     ~Graph() override;
 

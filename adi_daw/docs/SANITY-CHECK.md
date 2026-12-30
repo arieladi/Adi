@@ -1076,3 +1076,9 @@ Faults and small gaps found by checking ADI against the Live 12 public manual (c
 | SC-1102 | When I copy clips without links or clip envelopes, the editor checks once whether any exist. | C | Fixed · test `copyLinkWork` | `src/adi/clip_image.cpp` | edit | 3 | Large songs |
 | SC-1103 | Copying and pasting on one track avoids searching every other track in the main lane. | C | Fixed · test `selectedTrackWork` | `src/adi/edit_plan.cpp` | edit | 3 | Large songs |
 | SC-1104 | When I paste clips with envelopes, each automation destination leaves the other clips and their note streams in place while it prepares the edit. | C | Fixed · test `pasteWork` | `src/adi/automation_clipboard.cpp` | edit | 3 | Large songs |
+
+### Plug-ins and recovery, 31 December 2026
+
+| SC | Basic, and what happens today | Grade | State | Where | Queue | Wave | Row |
+|---|---|---|---|---|---|---|---|
+| SC-1200 | Extreme plug-in latency reports and sidechain advances keep delay compensation within 4,800,000 samples per delay line when opening a song or changing latency during playback. | A | Done | `Graph::computeCompensation`, `computePdcOwner` and `escalateLatency`. `testExtremePluginLatencyDoesNotOverflowOrCrash` and `testExtremeSidechainLatency` | plugins | 1 | beside SC-331, DEV-25 |
