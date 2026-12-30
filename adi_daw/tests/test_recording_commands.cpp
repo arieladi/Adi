@@ -1946,11 +1946,11 @@ void loopAtomicRefusalAndDedup() {
     fresh.discard();
 }
 
-void mixedAudioAndMidiLoopUndo(std::int64_t correction=0) {
+void mixedAudioAndMidiLoopUndo(std::int64_t correction=0,bool recoverable=false) {
     Fixture fixture;
     auto& store=*fixture.store;
     store.db().exec("INSERT INTO tracks(id,kind,name) VALUES(23,'midi','Loop Instrument')");
-    auto recorded=fixture.capture(false,Precision::Float32,true,256);
+    auto recorded=fixture.capture(false,Precision::Float32,true,256,{},512,recoverable);
     recorded.placementOffsetSamples=correction;
     const auto audioIds=loopIds(recorded);
     const auto start=fixtureTicks(512),length=fixtureTicks(640)-start;
@@ -1976,6 +1976,12 @@ void mixedAudioAndMidiLoopUndo(std::int64_t correction=0) {
     const auto audioLanes=[&]{return store.db().execAndGet("SELECT count(*) FROM lanes WHERE track_id=21").getInt();};
     const auto midiCount=[&]{return notes::captureNotes(store,210).records().size();};
     const int expectedLanes=correction==0?2:correction==256?0:1;
+    if(recoverable) {
+        const auto folder=recorded.tracks.front().file.parent_path();
+        const auto retried=recording::prepareInterrupted(store,folder.parent_path(),folder,recorded.recordingId(),{});
+        check(!recorded.recordingId().empty() && retried.status==recording::RecoveryStatus::AlreadyPlaced,
+              "SC-1404: a MIDI-only loop landing keeps its recovery receipt when all audio is outside the punch");
+    }
     check(committed.groupTxnIds.size()==2 && audioLanes()==expectedLanes && midiCount()==2 &&
           (expectedLanes>0 || (edit.audioOutsidePunch && std::filesystem::is_regular_file(recorded.tracks.front().file))),
           "mixed loop landing keeps one group per changed pass when some or all audio precedes its corrected start");
@@ -2701,6 +2707,7 @@ int main(int argc,char** argv){try{
     unwarpedRecordingTempoChanges();
     loopPassesAndHistory();loopPartialEdgesAndPriorComp();loopSinglePassBoundaries();loopEmptyCorrectedTrack();loopAtomicRefusalAndDedup();
     mixedAudioAndMidiLoopUndo();mixedAudioAndMidiLoopUndo(-128);mixedAudioAndMidiLoopUndo(128);mixedAudioAndMidiLoopUndo(256);
+    mixedAudioAndMidiLoopUndo(256,true);
     loopReusesOrderedLanes();loopNamesAcrossRecordings();loopMixedReuseAndFallback();loopReuseRefusesUnprovedExtents();
     recoverInterruptedLoop();recoverSubTickLoopTail();recoverPcm24AndReportDeletedTrack();discardOwnedTake();unwritableRecoveryNoteKeepsTheTake();recoveredTakeKeepsItsGaps();recoverRf64();recoverSongDelay();refuseReboundRecoveryFile();
     recordingAfterFolderMove();

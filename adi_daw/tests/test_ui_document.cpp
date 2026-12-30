@@ -15719,6 +15719,69 @@ int crashMidiTakeChild(std::string_view mode, const std::filesystem::path &proje
     std::_Exit(37);
 }
 
+// Recovering a mixed audio+MIDI take whose audio cannot be placed keeps the MIDI and the private
+// WAV, and must still record the receipt so later launches do not re-offer and duplicate the MIDI.
+void mixedMidiOnlyRecoveryReceipt(const std::filesystem::path &dir, const std::filesystem::path &executable) {
+    namespace fs = std::filesystem;
+    const auto exe = fs::canonical(executable);
+    const auto findTakeIn = [](const fs::path &workFolder) -> std::optional<engine::recording_recovery::LaunchTake> {
+        if (!fs::is_directory(workFolder))
+            return std::nullopt;
+        const auto root = fs::canonical(workFolder);
+        for (const auto &take : recording::discoverInterrupted()) {
+            std::error_code ec;
+            if (fs::canonical(take.directory.parent_path(), ec) == root && !ec)
+                return take;
+        }
+        return std::nullopt;
+    };
+    std::string error;
+    const auto project = dir / "sc1404" / "mixed-midi-only-receipt.adi";
+    fs::create_directories(project.parent_path());
+    const auto workFolder = dir / "sc680-mixed-midi-only-receipt-work";
+    {
+        auto init = ui::ProjectDocument::open(project, true, {}, error);
+        check(init != nullptr, "mixed receipt: create project");
+        if (!init)
+            return;
+    }
+    const auto child = scan::runProcess(exe, {"--crash-midi-take", "mixed-linear", media::pathUtf8(project), media::pathUtf8(workFolder)});
+    check(child.status == scan::ProcessStatus::Exited && child.exitCode == 37,
+          "mixed receipt: child crashed mid-take");
+    const auto found = child.status == scan::ProcessStatus::Exited && child.exitCode == 37
+                           ? findTakeIn(workFolder)
+                           : std::nullopt;
+    check(found.has_value(), "mixed receipt: launch discovery finds interrupted mixed take");
+    if (!found)
+        return;
+    auto doc = ui::ProjectDocument::open(project, false, {}, error);
+    check(doc != nullptr, "mixed receipt: reopen project");
+    if (!doc)
+        return;
+    const auto samples = media::projectFolder(doc->store()) / "Samples";
+    fs::create_directories(samples);
+    {
+        std::ofstream block(samples / "Recorded");
+        block << "obstruct audio placement";
+        check(block.good(), "mixed receipt: Recorded is blocked by a regular file");
+    }
+    const auto clipsBefore = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(doc->startTakeRecovery(*found) && doc->settleRecording(),
+          "mixed receipt: recovery runs and settles");
+    const auto landed = doc->takeLanded();
+    const auto clipsAfter = doc->store().db().execAndGet("SELECT count(*) FROM clips").getInt();
+    check(landed && landed->ok && clipsAfter == clipsBefore + 1 &&
+              fs::is_regular_file(found->directory / "take-0.wav"),
+          "mixed receipt: MIDI lands while unplaced audio stays in the private recording folder");
+    check(!findTakeIn(workFolder).has_value(),
+          "mixed receipt: launch discovery no longer re-offers the already-committed take");
+    const bool retry = doc->startTakeRecovery(*found) && doc->settleRecording();
+    const auto second = doc->takeLanded();
+    check(!retry || (second && !second->ok && second->message.find("already") != std::string::npos),
+          "mixed receipt: retrying recovery refuses to duplicate the MIDI clip");
+    fs::remove(samples / "Recorded");
+}
+
 void midiCrashRecovery(const std::filesystem::path &dir, const std::filesystem::path &executable) {
     namespace fs = std::filesystem;
     const auto exe = fs::canonical(executable);
@@ -15974,6 +16037,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--midi-recovery-only") {
         test::TempDirectory dir("ui_document", "midi-recovery");
         midiCrashRecovery(dir.path(), media::pathFromUtf8(argv[0]));
+        mixedMidiOnlyRecoveryReceipt(dir.path(), media::pathFromUtf8(argv[0]));
         std::printf("%d checks, %d failures\n", checks, failures);
         return failures != 0;
     }
@@ -16538,6 +16602,9 @@ int main(int argc, char **argv) {
     groups.run("large", "manyDeviceTickSpeed", [&] { manyDeviceTickSpeed(temp.path()); });
     groups.run("takes", "midiCrashRecovery", [&] {
         midiCrashRecovery(temp.path(), media::pathFromUtf8(argv[0]));
+    });
+    groups.run("takes", "mixedMidiOnlyRecoveryReceipt", [&] {
+        mixedMidiOnlyRecoveryReceipt(temp.path(), media::pathFromUtf8(argv[0]));
     });
     if (!groups.complete()) return 2;
     std::printf("%d checks, %d failures\n", checks, failures);

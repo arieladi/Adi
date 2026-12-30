@@ -1869,6 +1869,8 @@ RecordingEdit prepareLoopCommit(Store& store,const engine::AudioRecordingResult&
             if(!midi.empty()) {
                 auto midiOnly=prepareMidiLoopOverdub(store,midi,recorded.sampleRate);
                 if(!midiOnly.ok || !midiOnly.requests.empty()) {
+                    if(midiOnly.ok && !recorded.recordingId().empty())
+                        midiOnly.attachMidiRecovery(recorded.recordingId(),recorded.recoveryProjectUuid(),{},{},recorded.recovered());
                     midiOnly.audioOutsidePunch=true;
                     return midiOnly;
                 }
@@ -2417,8 +2419,12 @@ CommitResult commit(Store& store,RecordingEdit& edit,Actor actor) {
         rollback->committed=true;
         files->committed=true;
         try{if(!files->stagedTake && !files->keepPrivate)files->source.discard();}catch(...){/* committed assets remain authoritative */}
-        if(!files->midiRecordingId.empty() && !files->midiDirectory.empty())
-            (void)engine::recording_recovery::discardMidiTake(files->midiRecordingId,files->midiDirectory,files->midiOwnership);
+        if(!files->midiRecordingId.empty()) {
+            if(!files->midiDirectory.empty())
+                (void)engine::recording_recovery::discardMidiTake(files->midiRecordingId,files->midiDirectory,files->midiOwnership);
+            else
+                engine::recording_recovery::forgetLaunchTake(files->midiRecordingId);
+        }
     } else if(auto warning=rollback->rollback();!warning.empty()) {
         if(!result.error.empty())result.error+='\n';
         result.error+=warning;

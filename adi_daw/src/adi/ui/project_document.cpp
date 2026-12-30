@@ -6939,10 +6939,16 @@ ProjectDocument::TakeLanded ProjectDocument::commitMidiTake(MidiRecording &midi,
                 outcome.message += " MIDI recording ended: " + problem + ".";
             return outcome;
         }
-        if (midi.ownsRecoveryDir && !midi.recoveryId.empty()) {
-            edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, midi.recoveryDir,
-                                    std::move(midi.recoveryOwnership), midi.recoveredTake);
-            midi.ownsRecoveryDir = false;
+        if (!midi.recoveryId.empty()) {
+            if (midi.ownsRecoveryDir) {
+                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, midi.recoveryDir,
+                                        std::move(midi.recoveryOwnership), midi.recoveredTake);
+                midi.ownsRecoveryDir = false;
+            } else {
+                // Audio stayed in its private folder; still record the receipt so this take is not
+                // re-offered and duplicated on later launches.
+                edit.attachMidiRecovery(midi.recoveryId, midi.recoveryProjectUuid, {}, {}, midi.recoveredTake);
+            }
         }
         outcome.clips.reserve(edit.midiLandings.size());
         outcome.message = midi.recoveredTake
