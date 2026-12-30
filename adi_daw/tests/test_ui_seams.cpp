@@ -32,6 +32,7 @@
 #include "adi/media/media_ops.hpp"
 #include "adi/textproj.hpp"
 #include "adi/ui/meters.hpp"
+#include "adi/ui/shared_analysis.hpp"
 #include "adi/ui/midi_tracks.hpp"
 #include "adi/ui/range_edits.hpp"
 #include "adi/ui/meter_edits.hpp"
@@ -956,6 +957,19 @@ void checkTrackMoveRouting() {
     }
 }
 
+
+void filterListenWeighting() {
+    section("SC-807: Filter Listen follows the actual Main meter weighting");
+    using Weight = dsp::StereoEnvelopeMeter::Weighting;
+    for (const auto mode : {Weight::Standard, Weight::A, Weight::C, Weight::K}) {
+        ui::SharedAnalysis::StereoMeterProfile profile;
+        profile.weighting = mode;
+        profile.kScale = true;
+        check(profile.effectiveWeighting() == Weight::Standard, "K-scale always auditions Flat");
+        profile.kScale = false;
+        check(profile.effectiveWeighting() == mode, "dBFS restores the selected weighting");
+    }
+}
 
 void groupAndUngroupAsBatches() {
     section("Group Tracks and Ungroup Tracks: one batch each, from the snapshot (Live 12 manual 18.3)");
@@ -3362,6 +3376,7 @@ int main() {
     metersCountBars();
     soloReturnAudibility();
     checkTrackMoveRouting();
+    filterListenWeighting();
     groupAndUngroupAsBatches();
     insertTrackMovesTheReturnsAndMainDown();
     deleteTrackAndUngroupComeBackWhole();
