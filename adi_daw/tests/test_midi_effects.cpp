@@ -639,6 +639,93 @@ void mpeControl() {
     f.play({note(EventType::NoteOff, 7)});
     check(!f.instrument.heldNotes().any(), "MPE release stays with its transformed identity");
 }
+void disarmFlushesThroughMidiEffect() {
+    struct Probe final : DeviceInstance {
+        DeviceIdentity id{"vst3", "test.probe", "Probe", "ADI", "1"};
+        int ons = 0, offs = 0;
+        std::array<int,128> held{};
+        bool pedal = false;
+        const DeviceIdentity& identity() const noexcept override { return id; }
+        bool loaded() const noexcept override { return true; }
+        EventFlow eventFlow() const noexcept override { return EventFlow::Consume; }
+        void process(const NodeIo& io) noexcept override {
+            for (const auto& e : io.events) {
+                if (e.type == EventType::Controller && e.paramId == 64) pedal = e.value >= .5;
+                if (e.dim >= held.size()) continue;
+                if (e.type == EventType::NoteOn) { ++ons; ++held[e.dim]; }
+                else if (e.type == EventType::NoteOff && held[e.dim] > 0) { ++offs; --held[e.dim]; }
+            }
+            if (io.out)
+                for (std::int32_t c = 0; c < io.channels; ++c)
+                    if (io.out[c])
+                        for (std::int32_t i = 0; i < io.frames; ++i)
+                            io.out[c][io.blockOffset + i] = 0.f;
+        }
+    };
+    for (const char* slug : {"pitch", "arpeggiator"}) {
+        test::TempDirectory dir{"midi_effects", slug};
+        StoreError error{};
+        auto store = Store::createNewProject(dir.path() / "song.adi", error);
+        if (!store) { check(false, "create disarm test song"); return; }
+        auto& db = store->db();
+        db.exec("UPDATE tracks SET monitor_mode=2, record_armed=1 WHERE id=2;"
+                "INSERT INTO plugin_refs(id,format,uid,name,subtype) VALUES(90,'vst3','test.probe','Probe','instrument');"
+                "INSERT INTO device_chains(id,track_id) VALUES(90,2);"
+                "INSERT INTO devices(id,chain_id,ord,plugin_ref_id,name) VALUES(91,90,0,90,'Probe');");
+        const auto insert = prepareBuiltinInsert(*store, std::string("org.adidaw.builtin.") + slug, 2);
+        check(insert.ok && commitBuiltinInsert(*store, insert).ok, "insert MIDI effect ahead of instrument");
+        const bool pitchEffect = std::string_view(slug) == "pitch";
+        if (pitchEffect) {
+            OpRequest transpose;
+            transpose.opType = "device.setParam";
+            transpose.payload = {{"dev", insert.deviceId}, {"param", "1"}, {"norm", 140. / 256.}};
+            check(OpJournal(*store).commit(transpose).ok, "transpose live notes up an octave");
+        } else {
+            OpRequest fast;
+            fast.opType = "device.setParam";
+            fast.payload = {{"dev", insert.deviceId}, {"param", "2"}, {"norm", 0.0}}; // Sync off
+            check(OpJournal(*store).commit(fast).ok, "turn off arpeggiator sync");
+            OpRequest rate;
+            rate.opType = "device.setParam";
+            rate.payload = {{"dev", insert.deviceId}, {"param", "3"}, {"norm", 0.0}}; // fast free rate
+            check(OpJournal(*store).commit(rate).ok, "set fast arpeggiator rate");
+        }
+        Probe* probe = nullptr;
+        Session session;
+        auto loader = withBuiltinDevices([&](const DeviceRequest&, std::string&) -> std::unique_ptr<DeviceInstance> {
+            auto p = std::make_unique<Probe>();
+            probe = p.get();
+            return p;
+        });
+        check(session.load(*store, loader, {2, 48000, 128}), "load live MIDI effect session");
+        if (!probe) return;
+        std::array<float, 128> l{}, r{};
+        float* out[]{l.data(), r.data()};
+        std::int64_t sample = 0;
+        const auto step = [&](int blocks) {
+            for (int b = 0; b < blocks; ++b) {
+                AudioIo io;
+                io.out = out; io.numOut = 2; io.frames = 128; io.streamTimeSamples = sample;
+                session.process(io);
+                sample += 128;
+            }
+        };
+        check(session.enqueueMidiInput(sample, {0, EventType::NoteOn, 0, 60, 1, 0, .75}), "play live key");
+        check(session.enqueueMidiInput(sample, {0, EventType::Controller, 0, 0, 0, 64, 1}), "press pedal");
+        step(6);
+        check(probe->pedal && probe->ons >= 1 && (!pitchEffect || probe->held[72] == 1),
+              "MIDI effect delivers the pedal and the processed attack to the instrument");
+        // Both ways of ending monitoring must release the effect's transformed voices.
+        db.exec(pitchEffect ? "UPDATE tracks SET monitor_mode=0 WHERE id=2"
+                            : "UPDATE tracks SET record_armed=0 WHERE id=2");
+        check(session.refresh(*store), "stop monitoring while key and pedal are held");
+        step(2);
+        const int onsAfterDisarm = probe->ons;
+        step(16);
+        check(!probe->pedal && probe->offs == probe->ons && probe->ons == onsAfterDisarm,
+              "disarming flushes through the MIDI effect with no hanging note or runaway arpeggiator");
+    }
+}
 } // namespace
 void adi::test::countReplacedNew() noexcept { if (audio::onAudioThread) ++allocations; }
 int main() {
@@ -668,6 +755,7 @@ int main() {
     lifetime("midi-monitor");
     mpeControl();
     lifetime("mpe-control");
+    disarmFlushesThroughMidiEffect();
     check(!allocations, "MIDI effects allocate nothing on the audio thread");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
