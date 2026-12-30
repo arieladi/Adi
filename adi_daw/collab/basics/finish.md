@@ -2965,6 +2965,8 @@ CLAIMED K01, core-1, 29 December 2026. adi_editing_day planned ~950 lines plus f
 CLAIMED K02, core-2, 29 December 2026. Plan ~500 lines for group selection, count checks, CTest scheduling and event waits.
 K02, core-2, 29 December 2026. Planned ~500 lines, final +1680 / -911 in 36 files including fixture moves. adi_group_selection_tests, adi_history_retention_fuzz_tests, adi_ui_document_tests, adi_clip_playback_tests, adi_library_tests and 13 more split Linux suites. 363 groups matched, 169183 in-group checks. Two workers 446 passed, one optional skip, zero failed. Round 1757 to 1933 s, half-time target missed. Four workers 1910 s, unchanged adi_history_list_tests failed once, three isolated passes. Window gate pending for adi_ui_shell_tests and full UI set.
 For win: codex/faster-tests at be68ec82c is ready for review and Windows verification.
+K02 review, core-2, 30 December 2026. Original plan ~500 lines, final +1695/-918 over main, including +14/-6 for the review repair. The allocation check found 11 of 12 before. All 15 registrations of 12 suites now pass, including every adi_warp_playback_tests part. validate_ci rejects stale counts. After merging b7f72dcc8 all 13 selected Debug tests passed across migration, document, group selection and library. Windows gate pending.
+For win: codex/faster-tests at e3af08bcb is ready
 
 ## Imported samples · core-3 · 2026-12-29
 
