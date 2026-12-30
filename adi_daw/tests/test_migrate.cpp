@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
+#include <optional>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -3040,7 +3042,69 @@ void testUpgradeOnAFullDisk() {
     }
 }
 
+// PROBE (temporary): a 1.30 song whose safety copy cannot be written.
+void probeRouting30Refused(const std::string& mode) {
+    section(("PROBE 1.30 -> 1.31 refused copy: " + mode).c_str());
+    adi::test::TempDirectory temp("migrate", "probe-routing");
+    const auto song = buildSongAt30(temp.path(), "song.adi");
+    const auto bytes = readFile(song);
+    const auto names = namesIn(temp.path());
+    std::string marker30Before;
+    {
+        SQLite::Database old(media::pathUtf8(song), SQLite::OPEN_READONLY);
+        marker30Before = std::to_string(old.execAndGet("SELECT count(*) FROM extensions").getInt());
+    }
+    adi::test::TempDirectory elsewhere("migrate", "probe-elsewhere");
+    media::PublishHooks hooks;
+    bool expectSpace = false;
+    if (mode == "rename") hooks.rename = [](const fs::path&, const fs::path&) { return std::make_error_code(std::errc::permission_denied); };
+    else if (mode == "quota") { hooks.syncFile = quotaUsedUp; expectSpace = true; }
+    std::optional<SafetyCopyVolume> volume;
+    if (mode != "ro" && mode != "fulldisk" && mode != "fullupgrade") volume.emplace(hooks);
+    FullDisk disk{media::pathUtf8(temp.path().filename()), mode == "fullupgrade"};
+    std::optional<ScopedFullDisk> full;
+    if (mode == "fulldisk" || mode == "fullupgrade") { full.emplace(disk); expectSpace = true; }
+    if (mode == "ro") fs::permissions(temp.path(), fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        StoreError error{};
+        const auto opened = Store::open(song, error);
+        check(opened && error == StoreError::Ok && opened->readOnly(), mode + ": opens read-only (" + toString(error) + ")");
+        if (!opened) break;
+        std::printf("   message: %s\n   cause: %s\n", opened->lastError().c_str(), opened->upgradeRefusalCause().c_str());
+        check(opened->schemaMinor() == 30 && !opened->upgradedFromMinor() && opened->upgradeBackupPath().empty(), mode + ": not upgraded");
+        check((opened->lastError().find("space") != std::string::npos) == expectSpace &&
+              opened->lastError().find("Save As") != std::string::npos, mode + ": sentence " + opened->lastError());
+        check(opened->db().execAndGet("SELECT count(*) FROM track_inputs").getInt() == 0 &&
+              opened->db().execAndGet("SELECT count(*) FROM track_outputs").getInt() == 0 &&
+              opened->db().execAndGet("SELECT count(*) FROM clip_warp_settings").getInt() == 2, mode + ": tables read");
+        check(opened->essentialExtensionProblem().empty(), mode + ": no essential problem: " + opened->essentialExtensionProblem());
+        check(!addRemark(*opened), mode + ": edit refused");
+        if (attempt == 0) {
+            if (mode == "ro") fs::permissions(temp.path(), fs::perms::owner_write, fs::perm_options::add); // keep names check; but elsewhere is writable anyway
+            full.reset(); volume.reset();
+            const auto saved = opened->saveAs(elsewhere.path() / "Saved.adi");
+            check(saved.ok && !opened->readOnly() && opened->schemaMinor() == kSchemaMinor &&
+                  opened->db().execAndGet("PRAGMA user_version").getInt() == kUserVersion &&
+                  opened->db().execAndGet("SELECT count(*) FROM extensions WHERE ns='org.adidaw.track-routing' AND key='audio_io' AND min_reader=1031").getInt() == 1 &&
+                  !opened->essentialExtensionProblem(1030).empty(),
+                  mode + ": Save As gives a 1.31 song with its marker: " + saved.error + " / " + opened->essentialExtensionProblem(1030));
+            std::printf("   saved marker ids: %s\n", [&]{ std::string o; SQLite::Statement q(opened->db(), "SELECT id||':'||ns FROM extensions ORDER BY id"); while (q.executeStep()) o += q.getColumn(0).getString() + " "; return o; }().c_str());
+            if (mode == "ro") fs::permissions(temp.path(), fs::perms::owner_write, fs::perm_options::remove);
+            if (mode == "rename" || mode == "quota") volume.emplace(hooks);
+            if (mode == "fulldisk" || mode == "fullupgrade") full.emplace(disk);
+        }
+    }
+    full.reset(); volume.reset();
+    if (mode == "ro") fs::permissions(temp.path(), fs::perms::owner_write, fs::perm_options::add);
+    check(readFile(song) == bytes && namesIn(temp.path()) == names, mode + ": song and folder unchanged");
+    StoreError e2{};
+    auto later = Store::open(song, e2);
+    check(later && !later->readOnly() && later->upgradedFromMinor() == 30, mode + ": later open upgrades" + refusalOf(later));
+    (void)marker30Before;
+}
+
 int runAll() {
+    if (const char* m = std::getenv("ADI_PROBE")) { std::string all(m); size_t a=0; while (a<=all.size()) { auto b=all.find(',',a); if(b==std::string::npos)b=all.size(); probeRouting30Refused(all.substr(a,b-a)); a=b+1;} std::printf("\nPROBE %d checks, %d failure(s)\n", g_checks, g_failures); return g_failures?1:0; }
     std::printf("adi_migrate_tests -- ADR-0144, SPEC 11\n\n");
     testUpgradeEachMinor();
     testEmbeddedMediaSurvives();
