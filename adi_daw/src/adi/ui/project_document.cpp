@@ -3380,7 +3380,14 @@ void setClipboardDeviceState(DeviceCopy &copy, const device::DeviceInstance &ins
         const auto hash = media::blake3Bytes(bytes);
         if (!hash)
             throw std::runtime_error("The plug-in state could not be hashed for Copy.");
-        roles[role] = {{"role", role}, {"hash", hash.hex}, {"hint", instance.identity().format}};
+        std::string hint = instance.identity().format;
+        if (const auto existing = roles.find(role); existing != roles.end() &&
+            existing->second.contains("hint") && existing->second.at("hint").is_string()) {
+            const auto &savedHint = existing->second.at("hint").get_ref<const std::string &>();
+            if (!savedHint.empty())
+                hint = savedHint;
+        }
+        roles[role] = {{"role", role}, {"hash", hash.hex}, {"hint", std::move(hint)}};
         if (hashes.insert(hash.hex).second)
             copy.stateBlobs.push_back({hash.hex, std::move(bytes)});
     }
