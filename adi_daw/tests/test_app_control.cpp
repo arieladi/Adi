@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "adi/control/agent_runtime.hpp"
+#include "adi/control/consent_file.hpp"
 #include "adi/control/mcp.hpp"
 #include "adi/device_presets.hpp"
 #include "adi/ui/plugin_scan.hpp"
@@ -778,6 +779,102 @@ void testResponseFrameLimits() {
     app.stop();
 }
 
+void testLoopbackStandingConsentSurvivesReconnect() {
+    test::TempDirectory temp("app_control", "standing_consent");
+    useTestHome(temp.path() / "home");
+    std::string error;
+    auto document = ui::ProjectDocument::open(temp.path() / "Standing consent.adi", true, {}, error);
+    if (!document) throw std::runtime_error("open standing consent document: " + error);
+    OpRequest create;
+    create.opType = "track.create";
+    create.payload = {{"id", 101}, {"kind", "audio"}, {"name", "Bass"}, {"index", 0}};
+    require(document->ops().submit(std::move(create)).ok, "create track for standing consent");
+    const auto uuid = document->store().projectUuid();
+
+    OwnerTurns owner;
+    AppControlOptions options;
+    options.tier = Tier::Observe;
+    AppControl app([&owner](Task task) { owner.post(std::move(task)); }, std::move(options));
+    app.attach(document.get());
+    if (!app.start(error)) throw std::runtime_error("start standing consent app control: " + error);
+    const auto session = app.session();
+    require(session.has_value(), "standing consent listener started");
+    const Json read = {{"project", uuid}};
+
+    {
+        Client once("ws://localhost:" + std::to_string(session->port) + "/mcp");
+        once.set_bearer_token_auth(session->token);
+        once.set_connection_timeout(2s);
+        once.set_read_timeout(3s);
+        require(owner.roundTrip([&] { return static_cast<bool>(once.connect()); }), "connect one-time client");
+        const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(once, frame); }); };
+        call(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
+        require(needsConsent(call(callTool(2, "project_read", read, "once"))), "approve a single read");
+        approveDisclosure(app, uuid, ConsentData::TrackNames);
+        once.close();
+    }
+    {
+        Client first("ws://localhost:" + std::to_string(session->port) + "/mcp");
+        first.set_bearer_token_auth(session->token);
+        first.set_connection_timeout(2s);
+        first.set_read_timeout(3s);
+        require(owner.roundTrip([&] { return static_cast<bool>(first.connect()); }), "connect first client");
+        const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(first, frame); }); };
+        call(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
+        require(needsConsent(call(callTool(2, "project_read", read, "standing-1"))),
+                "a reconnect cannot spend the previous connection's one-time approval");
+        const auto questions = app.takeConsentQuestions();
+        require(questions.size() == 1 && questions.front().destination.externalMcp,
+                "external loopback MCP read asks for a separate standing grant");
+        require(app.answerConsent(questions.front(), ConsentTerm::UntilRevoked),
+                "approve standing consent until revoked");
+        require(toolError(call(callTool(3, "project_read", read, "standing-1"))) == 0,
+                "first client reads after standing approval");
+        first.close();
+    }
+    const auto ledgerAfterFirst = adi::control::detail::readConsentFile(adi::control::detail::consentFilePath(), ConsentLedger::kMaxFileBytes);
+    require(ledgerAfterFirst.has_value(), "standing grant persisted to ledger");
+    const auto grantsAfterFirst = Json::parse(*ledgerAfterFirst).at("grants").size();
+    require(grantsAfterFirst > 0, "standing grant stored ledger rows");
+
+    {
+        Client second("ws://localhost:" + std::to_string(session->port) + "/mcp");
+        second.set_bearer_token_auth(session->token);
+        second.set_connection_timeout(2s);
+        second.set_read_timeout(3s);
+        require(owner.roundTrip([&] { return static_cast<bool>(second.connect()); }), "connect second client");
+        const auto call = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(second, frame); }); };
+        call(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
+        const auto reply = call(callTool(2, "project_read", read, "standing-2"));
+        require(toolError(reply) == 0 && app.takeConsentQuestions().empty() &&
+                reply.at("structuredContent").at("tracks").dump().find("Bass") != std::string::npos,
+                "reconnected loopback client reuses standing consent without re-prompting or leaking rows");
+        second.close();
+    }
+    const auto ledgerAfterSecond = adi::control::detail::readConsentFile(adi::control::detail::consentFilePath(), ConsentLedger::kMaxFileBytes);
+    require(ledgerAfterSecond.has_value() &&
+            Json::parse(*ledgerAfterSecond).at("grants").size() == grantsAfterFirst,
+            "reconnecting does not leak additional rows into the consent ledger");
+    app.stop();
+    const auto retired = adi::control::detail::readConsentFile(adi::control::detail::consentFilePath(),
+                                                                 ConsentLedger::kMaxFileBytes);
+    require(retired && Json::parse(*retired).at("grants").empty(), "stopped pairing leaves no grants");
+    if (!app.start(error)) throw std::runtime_error("restart with a new pairing: " + error);
+    const auto next = app.session();
+    require(next.has_value(), "new listener started");
+    Client fresh("ws://localhost:" + std::to_string(next->port) + "/mcp");
+    fresh.set_bearer_token_auth(next->token);
+    fresh.set_connection_timeout(2s);
+    fresh.set_read_timeout(3s);
+    require(owner.roundTrip([&] { return static_cast<bool>(fresh.connect()); }), "connect new pairing");
+    const auto freshCall = [&](const Json& frame) { return owner.roundTrip([&] { return exchange(fresh, frame); }); };
+    freshCall(request(1, "initialize", {{"protocolVersion", "2025-11-25"}}));
+    require(needsConsent(freshCall(callTool(2, "project_read", read, "fresh"))),
+            "a new pairing does not inherit the previous pairing's standing grant");
+    fresh.close();
+    app.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -788,6 +885,7 @@ int main(int argc, char** argv) {
         testLiveDragAndSyncGuard();
         testAgentToolTimeoutAfterTaken(std::filesystem::absolute(argv[0]));
         testResponseFrameLimits();
+        testLoopbackStandingConsentSurvivesReconnect();
         std::puts("PASS -- loopback app control, consent, review, Stop Agent and shutdown");
         return 0;
     } catch (const std::exception& exception) {

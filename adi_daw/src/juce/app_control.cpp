@@ -148,7 +148,9 @@ public:
     bool start(std::string& error) {
         if (listener) return true;
         auto token = makeSessionToken();
-        if (token.empty()) {
+        // Identify the pairing independently of its bearer token.
+        const auto pairing = makeSessionToken();
+        if (token.empty() || pairing.empty()) {
             error = "could not generate the control session token";
             return false;
         }
@@ -158,7 +160,9 @@ public:
             [this](LoopbackRoute route, SessionId id, std::string_view frame, Reply reply) {
                 return dispatch(route, id, frame, std::move(reply));
             },
-            [this](LoopbackRoute route, SessionId id, bool connected) { connection(route, id, connected); });
+            [this, pairing](LoopbackRoute route, SessionId id, bool connected) {
+                connection(route, id, connected, pairing);
+            });
         if (!next->start(error)) return false;
         SessionDiscovery record{next->port(), std::move(token)};
         if (options.writeDiscoveryFile && !discovery.publish(record)) {
@@ -166,6 +170,7 @@ public:
             error = "could not publish the control session discovery file";
             return false;
         }
+        activePairing = pairing;
         activeSession = std::move(record);
         listener = std::move(next);
         return true;
@@ -176,6 +181,10 @@ public:
         if (listener) listener->stop();
         listener.reset();
         activeSession.reset();
+        activePairing.clear();
+        // Retire grants when the pairing can no longer reconnect.
+        for (const auto& request : pairingGrants) (void)ledger.revoke(request);
+        pairingGrants.clear();
         std::lock_guard lock(questionMutex);
         questions.clear();
     }
@@ -192,14 +201,15 @@ public:
         }
     }
 
-    void connection(LoopbackRoute route, SessionId id, bool connected) {
+    void connection(LoopbackRoute route, SessionId id, bool connected, const std::string& pairing) {
         if (connected) {
             auto client = std::make_shared<Client>();
             auto credential = makeSessionToken();
             if (credential.empty()) return;
             client->mcp.credential = std::move(credential);
+            const auto scope = (route == LoopbackRoute::Mcp ? "loopback:mcp:" : "loopback:rpc:") + pairing;
             client->mcp.readDestination = std::make_shared<ConsentDestination>(
-                ConsentDestination{client->mcp.credential, "external control client", true});
+                ConsentDestination{scope, "external control client", true, id});
             grants.grant(client->mcp.credential, std::min(options.tier, Tier::Propose));
             service.audit().record({service.now(), "connect", "external control client", "", 0, "loopback"});
             if (route == LoopbackRoute::Mcp) {
@@ -317,6 +327,8 @@ public:
     McpEndpoint mcp;
     SessionDiscoveryFile discovery;
     std::optional<SessionDiscovery> activeSession;
+    std::string activePairing;
+    std::vector<ConsentRequest> pairingGrants;
     std::mutex clientMutex;
     std::unordered_map<SessionId, std::shared_ptr<Client>> clients;
     std::mutex questionMutex;
@@ -366,6 +378,20 @@ std::vector<ConsentRequest> AppControl::takeConsentQuestions() {
 }
 
 bool AppControl::answerConsent(const ConsentRequest& request, ConsentTerm term) {
+    const auto& destination = request.destination;
+    if (destination.externalMcp && destination.connectionInstance != 0) {
+        const auto& pairing = impl_->activePairing;
+        if (pairing.empty() || (destination.connection != "loopback:mcp:" + pairing &&
+                                destination.connection != "loopback:rpc:" + pairing))
+            return false;
+        auto& scopes = impl_->pairingGrants;
+        if (std::none_of(scopes.begin(), scopes.end(), [&](const ConsentRequest& other) {
+                return other.projectUuid == request.projectUuid &&
+                       other.destination.connection == destination.connection &&
+                       other.capability == request.capability;
+            }))
+            scopes.push_back(request);
+    }
     return impl_->ledger.grant(request, term, nowMicros() / 1'000'000);
 }
 

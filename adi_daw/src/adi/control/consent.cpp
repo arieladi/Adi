@@ -60,7 +60,10 @@ std::string onceKey(const ConsentRequest& request) {
     });
     Json data = Json::array();
     for (const auto& item : sorted) data.push_back({static_cast<int>(item.kind), item.bytes});
-    return fingerprint(Json::array({request.disclosureFingerprint, std::move(data)}));
+    auto key = Json::array({request.disclosureFingerprint, std::move(data)});
+    if (request.destination.connectionInstance != 0)
+        key.push_back(request.destination.connectionInstance);
+    return fingerprint(key);
 }
 
 bool isKey(const Json& value) {
