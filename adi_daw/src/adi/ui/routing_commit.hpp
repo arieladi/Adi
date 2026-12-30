@@ -9,6 +9,13 @@
 #include <functional>
 
 namespace adi::ui {
+inline bool sendPlanned(const engine::GraphPlan& plan, std::int64_t id) {
+    return std::ranges::any_of(plan.edges, [id](const auto& edge) {
+        return edge.kind == "send" && edge.routingId == id;
+    });
+}
+inline constexpr auto missingSend = "This send is outside the signal path. Check its routing first.";
+
 // A hierarchy edit rewires default outputs even without a routing op.
 // Validate the complete batch while its writes can still be rolled back.
 inline SubmitResult submitRoutingBatch(OpSubmitter& submitter, std::vector<OpRequest> requests,
@@ -19,6 +26,13 @@ inline SubmitResult submitRoutingBatch(OpSubmitter& submitter, std::vector<OpReq
         CommitOptions options;
     } edit{std::move(requests),{}};
     try {
+        // Disabled sends are still planned. An old project may already
+        // contain an omitted edge, so enabling it produces no new problem.
+        std::vector<std::int64_t> requiredSends;
+        for (const auto& request : edit.requests)
+            if (request.opType == "routing.setGain" ||
+                (request.opType == "routing.setEnabled" && request.payload.at("enabled").get<bool>()))
+                requiredSends.push_back(request.payload.at("id").get<std::int64_t>());
         const auto baseline = [&] {
             SQLite::Transaction read(store.db(),SQLite::TransactionBehavior::DEFERRED);
             edit.options.expectHead.emplace(OpJournal(store).headSeq());
@@ -36,6 +50,11 @@ inline SubmitResult submitRoutingBatch(OpSubmitter& submitter, std::vector<OpReq
             for (const auto& problem : plan.problems)
                 if (std::ranges::find(baseline.problems,problem)==baseline.problems.end()) {
                     error = problem;
+                    return false;
+                }
+            for (const auto id : requiredSends)
+                if (!sendPlanned(plan,id)) {
+                    error = missingSend;
                     return false;
                 }
             return !validate || validate(candidate,error);

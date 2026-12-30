@@ -44586,6 +44586,67 @@ void selectedAudioOutputs(AppCommands &commands, const std::filesystem::path &di
     document->release();
 }
 
+void cyclicSendRefused(AppCommands &commands, const std::filesystem::path &dir) {
+    std::string error;
+    auto document = openProjectWithReturns(dir / "cyclic-send-refused.adi", error);
+    check(document != nullptr, "cyclic send project opens");
+    if (!document)
+        return;
+    {
+        OpRequest create;
+        create.opType = "track.create";
+        create.payload = {{"id", 10}, {"kind", "audio"}, {"name", "Loop Target"}, {"index", 10}};
+        check(document->ops().submit(std::move(create)).ok && document->synchronise(),
+              "create track with no default send rows");
+    }
+    document->prepare(48000, 64);
+    AdiRootComponent root(document->view(), document->ops(), document->mailbox(), commands, document->views(),
+                          document->sessionState(), "cyclic-send-refused");
+    root.afterEdit = [&] { document->synchronise(); };
+    root.validateAudioRouting = [&](const rows::Model &model, std::string &why) {
+        return document->session().validateRouting(model, why);
+    };
+    root.setSize(1440, 1200);
+    root.frame();
+
+    std::int64_t topReturn = 0;
+    for (const auto &t : root.current()->tracks)
+        if (t && t->kind == "return" && t->parent == 0) {
+            topReturn = t->id;
+            break;
+        }
+    check(topReturn == 6 && root.setTrackAudioOutput(topReturn, 10),
+          "route top-level return Audio To Track 10");
+    root.frame();
+
+    MixerStrip *strip10 = nullptr;
+    for (const auto &strip : root.mixer.strips())
+        if (strip && strip->track() == 10)
+            strip10 = strip.get();
+    check(strip10 != nullptr, "find MixerStrip for Track 10");
+    if (strip10) {
+        std::size_t sendIndex = strip10->sendKnobs().size();
+        for (std::size_t i = 0; i < strip10->sendKnobs().size(); ++i)
+            if (strip10->sendsTo(i) == topReturn) {
+                sendIndex = i;
+                break;
+            }
+        check(sendIndex < strip10->sendKnobs().size(), "Track 10 exposes Send knob for topReturn");
+        if (sendIndex < strip10->sendKnobs().size()) {
+            const auto headBefore = OpJournal(document->store()).headSeq();
+            strip10->sendKnobs()[sendIndex]->setValue(-6.0, juce::sendNotificationSync);
+            root.frame();
+            check(OpJournal(document->store()).headSeq() == headBefore &&
+                      findSend(root.current()->sends, 10, topReturn) == nullptr &&
+                      !root.error().empty() &&
+                      strip10->sendKnobs()[sendIndex]->getValue() == kSendFloorDb &&
+                      engine::planGraph(rows::readModel(document->store())).problems.empty(),
+                  "turning up a send that would loop back from a Return's Audio To is refused and reverts");
+        }
+    }
+    document->release();
+}
+
 void midiOutputBlockEpoch() {
     constexpr std::uint32_t first = 0x20903c7fu, retired = 0x2090407fu, fresh = 0x2090437fu;
     MidiOutputFeed feed;
@@ -64008,6 +64069,7 @@ int main(int argc, char **argv) {
     trace("lockEnvelopes", [&] { lockEnvelopes(temp.path()); });
     trace("sendArrowKeys", [&] { sendArrowKeys(commands, temp.path()); });
     trace("sendKnobs", [&] { sendKnobs(commands, temp.path()); });
+    trace("cyclicSendRefused", [&] { cyclicSendRefused(commands, temp.path()); });
     trace("mixerSendOverflow", [&] { mixerSendOverflow(commands, temp.path()); });
     trace("audioDrop", [&] { audioDrop(commands, temp.path()); });
     trace("deviceDropInstructions", [&] { deviceDropInstructions(commands, temp.path()); });

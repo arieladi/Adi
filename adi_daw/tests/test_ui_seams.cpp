@@ -1126,6 +1126,46 @@ void groupAndUngroupAsBatches() {
     check(sub.undo().ok, "undo");
 }
 
+void cyclicSendBatches() {
+    section("SC-804: validate send batches before committing");
+    test::TempDirectory temp("ui_seams","cyclic_send");
+    for (int action=0; action<4; ++action) {
+        auto song = freshProject(temp.path()/("send"+std::to_string(action)+".adi"));
+        check(song != nullptr,"create send project");
+        if (!song) return;
+        song->db().exec("INSERT INTO tracks(id,kind,name,index_in_parent) VALUES"
+                        "(1,'master','Main',3),(2,'return','A',1),(3,'audio','Target',0),(4,'return','B',2);"
+                        "INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind) VALUES"
+                        "(1,'track',2,'track',3,'main')");
+        if (action >= 2)
+            song->db().exec("INSERT INTO routing(id,src_kind,src_id,dst_kind,dst_id,kind,gain_db,enabled) VALUES"
+                            "(2,'track',3,'track',2,'send',-150,0)");
+        engine::ProjectView view;
+        view.refresh(*song);
+        ui::OpSubmitter sub(*song,view);
+        const auto initial = view.current();
+        const auto head = OpJournal(*song).headSeq();
+        auto edit = action == 0 ? ui::setSend(*initial,3,2,-6) :
+                    action == 1 ? ui::prepareSendAutomation(*initial,3,2) :
+                    action == 2 ? ui::enableSend(*initial,3,2,true) :
+                                  ui::enableAllSends(*initial,3,{2,4},true);
+        check(edit.refusal.empty() && !edit.ops.empty(),"send action produced a concrete batch");
+        const auto result = ui::submitRoutingBatch(sub,std::move(edit.ops));
+        check(!result.ok && !result.error.empty() && initial == view.current() &&
+              head == OpJournal(*song).headSeq(),"refuse cyclic send action "+std::to_string(action));
+        if (!result.ok && action == 0) {
+            for (const auto source : {2,4}) {
+                auto feedback = ui::enableSend(*view.current(),source,6-source,true);
+                check(ui::submitRoutingBatch(sub,std::move(feedback.ops)).ok,
+                      "Return to Return feedback remains legal");
+            }
+            const auto plan = engine::planGraph(rows::readModel(*song));
+            check(!plan.cycle && std::ranges::any_of(plan.edges,[](const auto& edge){return edge.feedback;}),
+                  "the planner keeps the return feedback edge");
+        }
+    }
+}
+
 void sendsAsBatches() {
     section("Sends: one knob per return, a new send's row and level as one batch (ADR-0203 d3)");
     adi::test::TempDirectory temp("ui_seams", "sends");
@@ -3240,6 +3280,7 @@ int main() {
     insertTrackMovesTheReturnsAndMainDown();
     deleteTrackAndUngroupComeBackWhole();
     returnsStandBeforeMain();
+    cyclicSendBatches();
     sendsAsBatches();
     audioDropAsOneStep();
     rangeEditsAsBatches();

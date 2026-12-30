@@ -2645,6 +2645,11 @@ void MixerStrip::beginLive(const ValueSlider &control, gesture::ScalarKind kind,
     const bool together = std::find(picked.begin(), picked.end(), track_) != picked.end() && picked.size() > 1;
     if (together && kind != gesture::ScalarKind::RoutingGain)
         selected = picked;
+    if (kind == gesture::ScalarKind::RoutingGain &&
+        !panel_.root.checkSendPaths(selected.empty() ? std::vector<std::int64_t>{id} : selected)) {
+        cancelled_ = true;
+        return;
+    }
     // Begun where the rows stand: heard from the first move, and a click that does not move writes nothing.
     live_ = panel_.root.beginMixerDrag({kind, id, selected, domain}, std::nullopt, label);
     if (live_)
@@ -2698,19 +2703,24 @@ void MixerStrip::commitSend(std::size_t index) {
         return;
     const auto track = track_, returnTrack = returns_[index];
     const auto *existing = findSend(current->sends, track, returnTrack);
+    const double fallback = std::clamp(sendLevel(existing), kSendFloorDb, kSendTopDb);
     auto edit = setSend(*current, track, returnTrack, sends_[index]->getValue());
     if (!edit.refusal.empty()) {
         // A new row with no routing id left (N39): nothing lands, so the knob goes back to its row's
         // level, fully down without one, and the Status Bar says why.
-        sends_[index]->setValue(std::clamp(sendLevel(existing), kSendFloorDb, kSendTopDb),
-                                juce::dontSendNotification);
+        sends_[index]->setValue(fallback, juce::dontSendNotification);
         panel_.root.say(edit.refusal);
         return;
     }
     const auto safe = SafePointer<MixerStrip>(this);
     // A new send first acquires an automation target when its routing row lands.
     const bool followNewSend = !existing && panel_.root.automationMode();
-    if (panel_.root.submitEdits(std::move(edit.ops)) && safe && followNewSend && safe->track_ == track)
+    if (!panel_.root.submitRoutingEdits(std::move(edit.ops))) {
+        if (safe && safe->track_ == track && index < safe->sends_.size())
+            safe->sends_[index]->setValue(fallback, juce::dontSendNotification);
+        return;
+    }
+    if (safe && followNewSend && safe->track_ == track)
         safe->followSendAutomation(returnTrack);
 }
 void MixerStrip::enableSend(std::size_t index, bool on) {
@@ -2721,7 +2731,7 @@ void MixerStrip::enableSend(std::size_t index, bool on) {
     if (!edit.refusal.empty())
         panel_.root.say(edit.refusal);
     else
-        panel_.root.submitEdits(std::move(edit.ops));
+        panel_.root.submitRoutingEdits(std::move(edit.ops));
 }
 void MixerStrip::enableAllSends() {
     const auto current = panel_.root.current();
@@ -2731,7 +2741,7 @@ void MixerStrip::enableAllSends() {
     if (!edit.refusal.empty())
         panel_.root.say(edit.refusal);
     else
-        panel_.root.submitEdits(std::move(edit.ops));
+        panel_.root.submitRoutingEdits(std::move(edit.ops));
 }
 namespace {
 void unavailableMixerItem(juce::PopupMenu &menu, const char *text, const char *reason, const char *shortcut = "") {
@@ -2825,6 +2835,9 @@ void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t
     const auto found = std::find(returns.begin(), returns.end(), destination);
     if (found == returns.end())
         return;
+    if (const auto *route = findSend(current->sends, track, destination);
+        route && !root.checkSendPaths({route->id}))
+        return;
     auto preparation = prepareSendAutomation(*current, track, destination);
     if (!preparation.refusal.empty()) {
         root.say(std::move(preparation.refusal));
@@ -2839,7 +2852,7 @@ void showSendAutomation(AdiRootComponent &root, std::int64_t track, std::int64_t
         preparation.ops.push_back(automation::createLane(lane));
         preparation.ops.front().label = "Add Automation Lane";
     }
-    if (!root.submitEdits(std::move(preparation.ops)))
+    if (!root.submitRoutingEdits(std::move(preparation.ops)))
         return;
     if (const auto snapshot = root.current())
         if (const auto *send = findSend(snapshot->sends, track, destination)) {
@@ -2858,7 +2871,8 @@ void armSendMidiMap(AdiRootComponent &root, std::int64_t track, std::int64_t des
     if (std::find(returns.begin(), returns.end(), destination) == returns.end())
         return;
     if (const auto *existing = findSend(current->sends, track, destination)) {
-        root.armMidiMap(sendTarget(existing->id, current->tracks, destination));
+        if (root.checkSendPaths({existing->id}))
+            root.armMidiMap(sendTarget(existing->id, current->tracks, destination));
         return;
     }
     auto preparation = prepareSendAutomation(*current, track, destination);
@@ -2866,7 +2880,7 @@ void armSendMidiMap(AdiRootComponent &root, std::int64_t track, std::int64_t des
         root.say(std::move(preparation.refusal));
         return;
     }
-    if (!root.submitEdits(std::move(preparation.ops)))
+    if (!root.submitRoutingEdits(std::move(preparation.ops)))
         return;
     if (const auto snapshot = root.current())
         if (const auto *send = findSend(snapshot->sends, track, destination))
@@ -2904,7 +2918,7 @@ juce::PopupMenu MixerStrip::sendMenuItems(std::size_t index) {
             returnsFor(snapshot->tracks, id, destinations);
             auto edit = adi::ui::enableAllSends(*snapshot, id, destinations, !on);
             if (edit.refusal.empty())
-                root.submitEdits(std::move(edit.ops));
+                root.submitRoutingEdits(std::move(edit.ops));
             else
                 root.say(std::move(edit.refusal));
         }

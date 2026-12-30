@@ -3974,6 +3974,18 @@ bool AdiRootComponent::submitEdits(std::vector<OpRequest> ops, const RackAutoSel
     ops.front().selBefore = session_.advisory();
     return edited(submitter_.submit(std::move(ops)), copiedRacks);
 }
+bool AdiRootComponent::checkSendPaths(const std::vector<std::int64_t> &ids) {
+    try {
+        const auto plan = trackRenderDocument_ ? engine::planGraph(trackRenderDocument_->session().model())
+                                               : engine::planGraph(rows::readModel(editStore()));
+        for (const auto id : ids)
+            if (!sendPlanned(plan, id))
+                return fail(missingSend);
+        return true;
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+}
 bool AdiRootComponent::submitRoutingEdits(std::vector<OpRequest> ops) {
     if (ops.empty())
         return true;
