@@ -3153,6 +3153,10 @@ Windows gate pending for ui_shell.cpp. Exercise Ctrl+B with group mute or outsid
 
 For win: codex/bounce-coverage at e0a098670 is ready
 
+CLAIMED J13-1, core-3, 2026-12-30 · Carry manual automation overrides into offline sessions, plan 250 lines with audio fixture.
+CLAIMED J13-2, core-3, 2026-12-30 · Cue Switches and hidden Solo during export, plan 40 lines.
+CLAIMED J13-3, core-3, 2026-12-30 · Keep audition switches out of saved state, history and renders, plan 145 lines.
+
 ## Joined keyboard review · repairs · 2026-12-30
 
 J98 on #1020 includes the remaining audio, analysis, marker and focus changes. Shared guards and checks count once under SC-681. Counts below are added source/test lines. The follow-up budget was about 100/210 beyond the original plans. Combined diff +94/−27 source and +376/−5 tests. No design or format change.
