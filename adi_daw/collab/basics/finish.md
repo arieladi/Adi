@@ -3595,3 +3595,7 @@ CLAIMED SC-1105, core-2, 30 December 2026. Export, Freeze, Bounce and recombined
 ## Phase Nudge during playback · core-1 · 30 December 2026
 
 CLAIMED SC-1540, core-1, 30 December 2026. Plan 45 lines on codex/nudge-thread.
+
+## Landing 40 core · core-2 · 30 December 2026
+
+CLAIMED K06b, core-2, 30 December 2026. Join 13 reviewed heads in order on codex/landing-40-core from f64bae685. Check touched suites after each, six validators and final full Linux run. No new rows planned.
