@@ -450,7 +450,7 @@ class DevicePanelView final : public juce::Component,
     bool pressBuiltinGraph(juce::Point<float>);
     bool dragBuiltinGraph(juce::Point<float>);
     void releaseBuiltinGraph(juce::Point<float>);
-    void endBuiltinGraph(bool cancel = false);
+    bool endBuiltinGraph(bool cancel = false);
     friend class DeviceChainStrip;
 };
 class DeviceChainStrip final : public juce::Component,

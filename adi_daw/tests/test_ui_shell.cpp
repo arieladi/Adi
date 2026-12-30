@@ -42245,7 +42245,7 @@ void builtinPanelWithoutConfigure(AppCommands &commands, const std::filesystem::
               "Escape handles a single-axis graph drag");
         view.mouseDrag(dragAt(view, start, release, juce::ModifierKeys::leftButtonModifier));
         view.mouseUp(dragAt(view, start, release));
-        check(singleLog.size() == 3 && singleValues() == 1 && singleLog.back().kind != engine::ParamEventKind::End,
+        check(singleLog.size() == 3 && singleValues() == 1 && singleLog.back().kind == engine::ParamEventKind::Cancel,
               "a cancelled graph handle stops sending values and never commits on release");
     }
     DevicePanelData hosted;

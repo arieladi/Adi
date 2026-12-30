@@ -2858,6 +2858,8 @@ bool DevicePanelView::requestHotSwap(DevicePanelData expected, std::optional<std
     return true;
 }
 bool DevicePanelView::keyPressed(const juce::KeyPress &k) {
+    if (k == juce::KeyPress::escapeKey && endBuiltinGraph(true))
+        return true;
     if (k == juce::KeyPress::escapeKey && parameterReorder_) {
         parameterReorder_.reset();
         return true;

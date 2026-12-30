@@ -870,15 +870,17 @@ void DevicePanelView::releaseBuiltinGraph(juce::Point<float> point) {
     }
     endBuiltinGraph();
 }
-void DevicePanelView::endBuiltinGraph(bool cancel) {
-    if (!builtinCard_ || !builtinCard_->drag) return;
+bool DevicePanelView::endBuiltinGraph(bool cancel) {
+    if (!builtinCard_ || !builtinCard_->drag) return false;
     auto drag = std::move(*builtinCard_->drag);
     builtinCard_->drag.reset();
     if (drag.pair) {
         strip.editPairExpected(drag.target, *drag.pair,
             cancel ? engine::ParameterPairEvent::Cancel : engine::ParameterPairEvent::End, drag.owner);
     } else {
-        strip.editExpected(drag.target, drag.single, engine::ParamEventKind::End, drag.last);
+        strip.editExpected(drag.target, drag.single,
+                           cancel ? engine::ParamEventKind::Cancel : engine::ParamEventKind::End, drag.last);
     }
+    return true;
 }
 } // namespace adi::ui
