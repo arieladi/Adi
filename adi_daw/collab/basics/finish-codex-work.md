@@ -841,3 +841,17 @@ SC-414 steps. Use 120 BPM, 4/4, two empty MIDI tracks and two audio tracks witho
 The 60-second queue speed suite passed all nine checks, 19.37×, 17.19× and 14.80× real time for 8, 400 and 950 clips. A local comparison using the same built libraries, the two actual songs, 512-frame blocks, the same encoding and an inline host callback counted 5,173 and 5,630 host calls. For the 48 kHz song, changing placement to absolute time took 1.80 seconds and changing the original to float took 1.51. Neither explains the window delay.
 
 For investigation, src/adi/render/queue.cpp:1261–1277 services the host synchronously every block even with zero devices. src/juce/ui_main.cpp:1518–1522 posts that work to the message loop, and src/adi/render/host_dispatch.hpp waits for completion. The speed suite at tests/test_render_queue.cpp:309–311 bypasses the message loop. The gap is consistent with about 10–11 ms per call. This is a lead to measure, not proof of the cause. I recommend profiling that wait in the real window and testing a device-free path against the same PCM before changing any host scheduling. No claim on this larger change.
+
+## Browser search, tuning removal and an old scan notice · Codex work seat · 30 December 2026
+
+Main a191e7a88, Windows. Checked the three requested claim logs and the latest main through 8492db653.
+
+CLAIMED beside SC-142 / SC-421, codex-work/scan-notice, clear only the stale first-scan Status Bar message when the listing is ready. For the repair pass after the walk. No search or indexing changes.
+
+| Row | Result | What I saw |
+| --- | --- | --- |
+| SC-421 | Works | 200,000 numbered Reed samples in 200 folders, with the result limit at 17. I typed reed during the first scan. When it ended, Reed000000 through Reed000016 appeared without retyping. Adding digits one by one narrowed to ten and then just Reed199999. Adding 0 gave no hits, and Backspace restored one, ten and 17. Sorting reed1999 by Name reversed the range to Reed199999 through Reed199983. No keys lost or visible stalls after indexing. The timing checks passed in the suite. The first listing took about 70 seconds on both opens, separate from typing. |
+| SC-241 | Works | Double-clicked Seven.scl, a seven-step tuning. Its section showed Seven, A3 at 440 Hz, keys 0–127. Clicking the section outlined it. Delete removed the song tuning, kept the source file and gave one Undo Remove Tuning. Redo removed it, Undo restored it. I took a snapshot and reopened. The tuning was present before indexing finished. Edit → Delete removed it and Undo brought it back. |
+| Beside SC-142 | Does not work | Click Samples while the first scan is running. Wait until the spinner disappears and playable names fill the list. The Status Bar still says indexing is in progress and that samples will appear later. It survived sorting and moving to Tunings. Repeated after reopening with no query. |
+
+src/juce/ui_browser.cpp:3527 sets the first-scan notice. setLibrarySnapshot at line 798 marks the listing ready and refills it without retiring the notice. src/juce/ui_main.cpp:913–918 replaces only the explicit rescan line on success. The existing check at tests/test_ui_shell.cpp:15554 confirms the notice appears. I will check the ready transition too, including preserving a newer unrelated message.
